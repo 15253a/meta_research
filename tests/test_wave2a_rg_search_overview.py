@@ -1141,6 +1141,12 @@ def test_review_medium2_rg_overview_pins_current_question_and_root_at_depth6_and
         assert tight is not None
         tight_refs = [n["ref"] for n in tight["question_tree"]["nodes"]]
         assert q_current in tight_refs, tight_refs
+        tight_1600 = build_rg_overview(
+            graph, memory, quest_ref=q1.quest_ref, current_question_ref=q_current, max_bytes=1600
+        )
+        assert tight_1600 is not None
+        assert len(canonical_json(tight_1600).encode("utf-8")) <= 1600
+        assert q_current in [n["ref"] for n in tight_1600["question_tree"]["nodes"]]
     finally:
         runtime.close()
 
@@ -1874,5 +1880,114 @@ def test_patch_rg_overview_pass3_preserves_all_six_sections_with_32hex_ids_and_d
         assert str(lit_args["version_ref"]).startswith("question_literature_revision_")
     finally:
         runtime.close()
+
+
+def test_patch_rg_overview_all_six_readers_dispatch_live_through_production_gateway(tmp_path):
+    from meta_research.rg_overview import build_rg_overview
+    from test_baseline_discovery_search import _baseline, _variant
+    from test_public_plan_stage import _confirm_direct_quest
+    from test_research_datasets import _asset
+    from test_root_workspace import _accepted, _call, _channel, _make
+
+    runtime = _make(tmp_path / "rg-ov-live-gw")
+    try:
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        human = runtime.owners.human_collaboration
+
+        confirmed = _confirm_direct_quest(runtime)
+        quest = str(confirmed["quest_ref"])
+        q_ref = str(confirmed["question_ref"])
+
+        admitted = runtime.idea_stage.start("rg-ov-live-dispatch")
+        request_ref = admitted["stage_run_request"]["request_ref"]
+        run = runtime.owners.agent_runtime.query_idea_stage_run(request_ref)
+        channel = _channel(
+            runtime,
+            SimpleNamespace(
+                run_ref=run.run_ref,
+                attempt_ref=run.attempt_ref,
+                root_session_ref=run.root_session_ref,
+                fence_ref=run.fence_ref,
+                capability_binding_hash=run.runtime_binding_hash,
+                root_kind="idea",
+                phase="primary",
+            ),
+        )
+
+        b_ref = _baseline(runtime, SimpleNamespace(quest_ref=quest), "gw-live-method", meaning="Live gateway method")
+        _variant(runtime, b_ref, "gw-live-var", description="Live gateway variant")
+        graph.register_dataset(
+            semantic_key="gw:live-ds",
+            name="Live Gateway Dataset",
+            meaning="Dataset dispatched via SemanticMcpGateway",
+            quest_ref=quest,
+            idempotency_key="gw-live-ds",
+        )
+        graph.register_environment(
+            semantic_key="gw:live-env",
+            name="Live Gateway Env",
+            meaning="Environment dispatched via SemanticMcpGateway",
+            source="/opt/gw-live",
+            quest_ref=quest,
+            idempotency_key="gw-live-env",
+        )
+        paper_asset = _asset(runtime, content=b"Live gateway paper body", key="gw-live-lit")
+        graph.accept_asset_role(binding=paper_asset, role="evidence", quest_ref=quest, idempotency_key="gw-live-lit-role")
+        graph.register_literature(
+            quest_ref=quest,
+            record_ref="doi:10.1000/gw-live-lit",
+            title="Live Gateway Paper",
+            source="Venue 2026",
+            fulltext_status="obtained",
+            asset_bindings=[paper_asset.as_dict()],
+            idempotency_key="gw-live-lit-reg",
+        )
+        runtime.owners.agent_runtime.open_human_request(
+            request_kind="offline_action",
+            obligation="Provide hardware serial for live gateway check",
+            business_purpose="Verify human_interaction.read pointer dispatch",
+            target_assertion={"quest_ref": quest, "question_ref": q_ref},
+            acceptance_conditions=("Reply with serial",),
+            direct_waiter={"waiter_ref": "w-gw-live", "generation": 1, "target_assertion": {"quest_ref": quest}, "wait_scope": "local", "other_blockers": []},
+            quest_ref=quest,
+            idempotency_key="gw-live-hr",
+        )
+
+        overview = build_rg_overview(
+            graph,
+            memory,
+            human_collaboration=human,
+            quest_ref=quest,
+            current_question_ref=q_ref,
+        )
+        assert overview is not None
+
+        for sec in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests"):
+            nr = overview[sec]["next_reader"]
+            nr_payload = _accepted(
+                _call(runtime, channel, "tools.call", operation_id=nr["operation_id"], arguments=nr["arguments"])
+            )
+            assert isinstance(nr_payload, dict) and nr_payload["items"], (sec, nr, nr_payload)
+
+        for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
+            assert len(overview[sec]["pointers"]) >= 1, sec
+            ptr_reader = overview[sec]["pointers"][0]["reader"]
+            ptr_payload = _accepted(
+                _call(
+                    runtime,
+                    channel,
+                    "tools.call",
+                    operation_id=ptr_reader["operation_id"],
+                    arguments=ptr_reader["arguments"],
+                )
+            )
+            assert isinstance(ptr_payload, dict), (sec, ptr_reader, ptr_payload)
+
+        assert overview["human_requests"]["next_reader"]["operation_id"] == "human_interaction.read"
+        assert overview["human_requests"]["pointers"][0]["reader"]["operation_id"] == "human_interaction.read"
+    finally:
+        runtime.close()
+
 
 

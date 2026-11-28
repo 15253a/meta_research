@@ -18,7 +18,7 @@ from meta_research.dataset_contract import (
 )
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
 from meta_research.read_snapshot_cache import snapshot_cached
-from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, score_semantic_fields
+from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, safe_json_dict, score_semantic_fields
 
 
 _FACTS = {
@@ -330,10 +330,10 @@ class ResearchDatasetOwnerMixin:
                     scored = []
                     for row in all_rows:
                         d_ref = str(row.dataset_ref)
-                        fields = extract_semantic_fields(json.loads(row.payload_json), allow_hex64=parsed.allow_hex64)
+                        fields = extract_semantic_fields(safe_json_dict(row.payload_json), allow_hex64=parsed.allow_hex64)
                         fields.append(("dataset_ref", d_ref, 1))
                         for vrow in versions_by_dataset.get(d_ref, ()):
-                            fields.extend(extract_semantic_fields(json.loads(vrow.payload_json), allow_hex64=parsed.allow_hex64))
+                            fields.extend(extract_semantic_fields(safe_json_dict(vrow.payload_json), allow_hex64=parsed.allow_hex64))
                             fields.append(("dataset_version_ref", str(vrow.dataset_version_ref), 1))
                         match = score_semantic_fields(parsed, fields)
                         if match is not None:
@@ -369,16 +369,16 @@ class ResearchDatasetOwnerMixin:
                     scored = []
                     for row in all_rows:
                         r_ref = str(row.dataset_reference_ref)
-                        fields = extract_semantic_fields(json.loads(row.payload_json), allow_hex64=parsed.allow_hex64)
+                        fields = extract_semantic_fields(safe_json_dict(row.payload_json), allow_hex64=parsed.allow_hex64)
                         fields.append(("dataset_reference_ref", r_ref, 1))
                         vrow = ver_map.get(str(row.dataset_version_ref))
                         if vrow is not None:
                             revision_identities.append([str(vrow.dataset_version_ref), str(vrow.payload_hash)])
-                            fields.extend(extract_semantic_fields(json.loads(vrow.payload_json), allow_hex64=parsed.allow_hex64))
+                            fields.extend(extract_semantic_fields(safe_json_dict(vrow.payload_json), allow_hex64=parsed.allow_hex64))
                             drow = ds_map.get(str(vrow.dataset_ref))
                             if drow is not None:
                                 revision_identities.append([str(drow.dataset_ref), str(drow.payload_hash)])
-                                fields.extend(extract_semantic_fields(json.loads(drow.payload_json), allow_hex64=parsed.allow_hex64))
+                                fields.extend(extract_semantic_fields(safe_json_dict(drow.payload_json), allow_hex64=parsed.allow_hex64))
                         match = score_semantic_fields(parsed, fields)
                         if match is not None:
                             scored.append((match.sort_key, r_ref, row))

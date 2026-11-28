@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 from typing import Iterable, Sequence
 
@@ -357,3 +358,14 @@ def _brief_value(value: object, *, depth: int = 0) -> str:
                 parts.append(f"{k}={sub}")
         return "; ".join(parts)
     return ""
+
+
+def safe_json_dict(raw: object) -> dict[str, object]:
+    """Decode a JSON object payload tolerantly, returning {} on malformed input."""
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}

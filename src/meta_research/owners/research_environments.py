@@ -13,7 +13,7 @@ from sqlalchemy import text
 
 from meta_research.dataset_contract import dataset_asset_binding, dataset_metadata, dataset_text
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
-from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, score_semantic_fields
+from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, safe_json_dict, score_semantic_fields
 
 
 _FACTS = {
@@ -319,13 +319,13 @@ class ResearchEnvironmentOwnerMixin:
                 scored = []
                 for row in all_rows:
                     ref_id = str(row._mapping[key])
-                    fields = extract_semantic_fields(json.loads(row.payload_json), allow_hex64=parsed.allow_hex64)
+                    fields = extract_semantic_fields(safe_json_dict(row.payload_json), allow_hex64=parsed.allow_hex64)
                     fields.append((key, ref_id, 1))
                     if operation == "reference":
                         erow = env_map.get(str(row.environment_ref))
                         if erow is not None:
                             revision_identities.append([str(erow.environment_ref), str(erow.payload_hash)])
-                            fields.extend(extract_semantic_fields(json.loads(erow.payload_json), allow_hex64=parsed.allow_hex64))
+                            fields.extend(extract_semantic_fields(safe_json_dict(erow.payload_json), allow_hex64=parsed.allow_hex64))
                     match = score_semantic_fields(parsed, fields)
                     if match is not None:
                         scored.append((match.sort_key, ref_id, row))

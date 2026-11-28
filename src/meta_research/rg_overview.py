@@ -399,7 +399,7 @@ def _build_baselines(
             for row in conn.execute(
                 text(
                     "SELECT v.baseline_ref, count(*) AS cnt, "
-                    "sum(CASE WHEN r.status IN ('executed','completed') THEN 1 ELSE 0 END) AS done_cnt "
+                    "sum(CASE WHEN r.status = 'executed' THEN 1 ELSE 0 END) AS done_cnt "
                     "FROM rg_variant_runs r "
                     "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
                     "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
@@ -947,7 +947,10 @@ def _enforce_budget(
     for limit_label, limit_line in ((18, 12), (12, 0)):
         for entry in entries:
             entry["label"] = _trim(entry.get("label", ""), limit_label)
-            entry["one_line"] = _trim(entry.get("one_line", ""), limit_line) if limit_line else ""
+            if limit_line:
+                entry["one_line"] = _trim(entry.get("one_line", ""), limit_line)
+            else:
+                entry.pop("one_line", None)
         if _utf8_bytes(overview) <= max_bytes:
             return overview
 
