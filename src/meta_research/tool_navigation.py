@@ -93,6 +93,7 @@ _COMPACT_SCHEMA_KEYS = (
     "enum",
     "const",
     "default",
+    "pattern",
     "minimum",
     "maximum",
     "minLength",
@@ -110,6 +111,8 @@ def compact_input_schema(schema: object, *, depth: int = 0) -> dict[str, object]
     for key in _COMPACT_SCHEMA_KEYS:
         if key in schema:
             compact[key] = schema[key]
+    if any(branch in schema for branch in ("oneOf", "anyOf", "allOf")):
+        compact["has_branch_constraints"] = True
     required = schema.get("required")
     if isinstance(required, list) and required:
         compact["required"] = list(required)

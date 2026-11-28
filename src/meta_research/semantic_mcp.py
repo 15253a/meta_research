@@ -121,9 +121,18 @@ _STAGE_CONTEXT_CONVERGED_LEGACY_IDS: frozenset[str] = frozenset(
         "research_memory.plan_evidence.read",
         "research_memory.reasoning_evidence.read",
         "research_graph.reasoning_context.read",
-        "research_graph.question_history.read",
     }
 )
+
+# Verified reader-driven exact readers: hidden in default catalog ONLY when
+# their parent `.page` operation (which emits exact readers to them) is visible
+# in the current session. All remain registered, callable, and in view="all_contracts".
+_READER_DRIVEN_EXACT_READERS: dict[str, str] = {
+    "research_graph.literature.read": "research_graph.literature.page",
+    "research_graph.formal_results.read": "research_graph.baselines.page",
+    "research_graph.target_formal_results.read": "research_graph.baselines.page",
+    "research_memory.assets.lifecycle": "research_memory.assets.page",
+}
 
 _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
     {
@@ -145,27 +154,6 @@ _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
         "research_memory.snapshot.read",
         "agent_runtime.host_compute.observe",
         "research_graph.quest_receipt.verify",
-        # Wave 2B: reader-driven exact readers & secondary/specialized operations
-        # (all stay registered, authorized, callable directly / via returned readers, and in view="all_contracts")
-        "research_graph.datasets.read",
-        "research_graph.environments.read",
-        "research_graph.literature.read",
-        "research_graph.formal_results.read",
-        "research_graph.target_formal_results.read",
-        "research_graph.question_relations.read",
-        "research_graph.question_relations.record",
-        "research_graph.artifact_roles.adjust",
-        "research_graph.datasets.register_version",
-        "research_graph.datasets.reference",
-        "research_graph.datasets.derive",
-        "research_graph.environments.reference",
-        "research_graph.literature.reference",
-        "research_memory.assets.lifecycle",
-        "research_memory.assets.current",
-        "research_memory.assets.retire",
-        "advancement_engine.reasoning_stage_run.observe",
-        "agent_runtime.target_run.observe",
-        "assistant.content.generate",
     }
 )
 
@@ -913,11 +901,15 @@ class SemanticMcpGateway:
                 if self._unavailable_reason(op.semantic_operation_id, context) is None
             ]
         if not include_internal:
+            visible_ids = {op.semantic_operation_id for op in operations}
             hidden = set(_CATALOG_DEFAULT_HIDDEN_OPERATION_IDS)
-            if "human_interaction.read" in self._operations:
+            if "human_interaction.read" in visible_ids:
                 hidden.update(_HUMAN_INTERACTION_CONVERGED_LEGACY_IDS)
-            if "research_memory.stage_context.read" in self._operations:
+            if "research_memory.stage_context.read" in visible_ids:
                 hidden.update(_STAGE_CONTEXT_CONVERGED_LEGACY_IDS)
+            for exact_reader_id, parent_page_id in _READER_DRIVEN_EXACT_READERS.items():
+                if parent_page_id in visible_ids:
+                    hidden.add(exact_reader_id)
             operations = [
                 op
                 for op in operations

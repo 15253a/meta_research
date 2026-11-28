@@ -102,6 +102,13 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
         return read_target_research_notes(agent_runtime, research_memory, context, arguments)
     if source == 'creation_basis':
         from meta_research.creation_basis import read_creation_basis
+        if 'context_pack_ref' in arguments:
+            if context.root_kind in {'idea', 'plan', 'bundle', 'reasoning'}:
+                req = _request(advancement_engine, agent_runtime, context)
+                if arguments['context_pack_ref'] != req.context_pack_ref:
+                    raise SemanticMcpError('stage_context_ref_unbound')
+            else:
+                raise SemanticMcpError('stage_context_ref_unbound')
         if 'basis_ref' not in arguments or 'expected_basis_hash' not in arguments:
             missing = 'basis_ref' if 'basis_ref' not in arguments else 'expected_basis_hash'
             raise SemanticMcpError('semantic_input_schema_mismatch', {
@@ -114,11 +121,13 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
             'expected_basis_hash': arguments['expected_basis_hash'],
             'view': arguments.get('view', 'understanding'),
         }
-        for key in ('source_quest_ref', 'material_key', 'snapshot_ref', 'entry_path', 'offset', 'limit'):
+        for key in ('source_quest_ref', 'material_key', 'snapshot_ref', 'entry_path', 'offset'):
             if key in arguments:
                 basis_args[key] = arguments[key]
+        if 'limit' in arguments:
+            basis_args['limit'] = min(int(arguments['limit']), 65536)
         result = read_creation_basis(research_memory, agent_runtime, human_collaboration, context, basis_args)
-        return {'offset_unit': 'utf8_bytes', **result, 'source': 'creation_basis'}
+        return {'offset_unit': 'bytes', **result, 'source': 'creation_basis'}
     if source == 'plan_evidence_page':
         from meta_research.semantic_owner_gateway import _read_plan_evidence_page
         page_args: dict[str, object] = {}
@@ -127,7 +136,7 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
         elif 'offset' in arguments:
             page_args['offset'] = arguments['offset']
         if 'limit' in arguments:
-            page_args['limit'] = arguments['limit']
+            page_args['limit'] = min(int(arguments['limit']), 256)
         result = _read_plan_evidence_page(advancement_engine, agent_runtime, research_graph, context, page_args)
         if 'context_pack_ref' in arguments and arguments['context_pack_ref'] != result['context_pack_ref']:
             raise SemanticMcpError('stage_context_ref_unbound')
@@ -150,7 +159,7 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
         if 'offset' in arguments:
             pe_args['offset'] = arguments['offset']
         if 'limit' in arguments:
-            pe_args['limit'] = arguments['limit']
+            pe_args['limit'] = min(int(arguments['limit']), 32768)
         result = _read_plan_evidence_content(advancement_engine, agent_runtime, research_graph, research_memory, context, pe_args)
         if 'context_pack_ref' in arguments and arguments['context_pack_ref'] != result['context_pack_ref']:
             raise SemanticMcpError('stage_context_ref_unbound')
@@ -168,19 +177,38 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
         elif 'offset' in arguments:
             re_args['offset'] = arguments['offset']
         if 'limit' in arguments:
-            re_args['limit'] = arguments['limit']
+            re_args['limit'] = min(int(arguments['limit']), 32)
         if 'max_bytes' in arguments:
             re_args['max_bytes'] = arguments['max_bytes']
         result = _read_reasoning_evidence(advancement_engine, agent_runtime, context, re_args)
         return {**result, 'source': 'reasoning_evidence', 'offset_unit': 'items'}
     if source == 'reasoning_context':
         from meta_research.semantic_owner_gateway import _read_reasoning_context, _reasoning_stage_run
-        if 'context_pack_ref' in arguments:
-            req, _run = _reasoning_stage_run(advancement_engine, agent_runtime, context)
-            if arguments['context_pack_ref'] != req.context_pack_ref:
-                raise SemanticMcpError('stage_context_ref_unbound')
-        result = _read_reasoning_context(advancement_engine, agent_runtime, context, {})
-        return {**result, 'source': 'reasoning_context', 'offset_unit': 'utf8_bytes'}
+        req, _run = _reasoning_stage_run(advancement_engine, agent_runtime, context)
+        if 'context_pack_ref' in arguments and arguments['context_pack_ref'] != req.context_pack_ref:
+            raise SemanticMcpError('stage_context_ref_unbound')
+        raw_context = _read_reasoning_context(advancement_engine, agent_runtime, context, {})
+        try:
+            page = context_read_page(
+                raw_context,
+                path=arguments.get('path', []),
+                offset=arguments.get('offset', 0),
+                limit=min(int(arguments.get('limit', 8192)), 16384),
+                cache=page_cache,
+                identity=(req.context_pack_ref, req.context_pack_hash, 'reasoning_context'),
+            )
+        except ContextReadError as error:
+            raise SemanticMcpError(error.code, error.details) from error
+        except ValueError as error:
+            raise SemanticMcpError(str(error)) from error
+        return {
+            **page,
+            'context_pack_ref': req.context_pack_ref,
+            'context_pack_hash': req.context_pack_hash,
+            'source': 'reasoning_context',
+            'source_ref': req.request_ref,
+            'index_page': None,
+        }
 
     request=_request(advancement_engine,agent_runtime,context)
     if arguments.get('context_pack_ref')!=request.context_pack_ref:
@@ -271,7 +299,7 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
         # representation hit. Current history has no exact revision identity.
         identity = None if source in {'question_history', 'question_index', 'evidence_index', 'research_notes', 'creation_sources'} else (
             request.context_pack_ref, request.context_pack_hash, source, source_ref, arguments.get('version_ref'))
-        page=context_read_page(value,path=arguments.get('path',[]),offset=arguments.get('offset',0),limit=arguments.get('limit',8192),
+        page=context_read_page(value,path=arguments.get('path',[]),offset=arguments.get('offset',0),limit=min(int(arguments.get('limit',8192)),16384),
             cache=page_cache, identity=identity)
     except ContextReadError as error:
         raise SemanticMcpError(error.code, error.details) from error
@@ -295,8 +323,8 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
     page_cache = ExactContextPages()
     return (SemanticOperation(semantic_operation_id=STAGE_CONTEXT_OPERATION_ID,
         owning_module='research_memory',
-        description='Unified reader for frozen stage inputs, research notes, creation basis, plan evidence, reasoning evidence/context, and scoped history. IMPORTANT offset units: source=plan_evidence uses CHARACTER offsets (offset_unit="chars"); source=plan_evidence_page and source=reasoning_evidence paginate by item index (offset_unit="items"); all other sources use UTF-8 BYTE offsets (offset_unit="utf8_bytes"). Always check the returned offset_unit before advancing offset.',
-        return_description='Returns exact bound data with an explicit offset_unit ("chars" for plan_evidence, "items" for plan_evidence_page/reasoning_evidence, "utf8_bytes" for all JSON/byte readers). For UTF-8 byte streams, returns <=16384 bytes with exact content_hash; next_offset=null ends the stream. For index_page sources, follow index_page.next_offset via index_offset and reset byte offset to 0.',
+        description='Unified reader for frozen stage inputs, research notes, creation basis, plan evidence, reasoning evidence/context, and scoped history. IMPORTANT offset units: source=plan_evidence uses CHARACTER offsets (offset_unit="chars"); source=plan_evidence_page and source=reasoning_evidence paginate by item index (offset_unit="items"); source=creation_basis returns "utf8_bytes" for view=understanding, "bytes" for raw file chunks, or "entries" for directory listings; all other JSON sources use UTF-8 BYTE offsets (offset_unit="utf8_bytes"). Always check the returned offset_unit before advancing offset.',
+        return_description='Returns exact bound data with an explicit offset_unit ("chars" for plan_evidence, "items" for plan_evidence_page/reasoning_evidence, "bytes"/"entries" for creation_basis source/literature views, "utf8_bytes" for all JSON byte readers). Oversized limit values are safely clamped to each source\'s server bound. For UTF-8 byte streams, returns <=16384 bytes with exact content_hash; next_offset=null ends the stream. For index_page sources, follow index_page.next_offset via index_offset and reset byte offset to 0.',
         error_descriptions={
             'semantic_call_scope_stale': 'The current stage root, attempt or fence no longer matches the Owner; recover through the current authorized root.',
             'stage_context_ref_unbound': 'context_pack_ref must match this stage request\'s frozen context.',

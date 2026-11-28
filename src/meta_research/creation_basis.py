@@ -1093,14 +1093,15 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
                     "path": ["material_key"], "message": "material_key is required for view=source.",
                     "correction": "Use a material_key from this basis's sources.",
                 })
-            page = memory.creation_bases.read_source(basis, arguments["material_key"], arguments.get("offset", 0), arguments.get("limit", 8192))
+            page = memory.creation_bases.read_source(basis, arguments["material_key"], arguments.get("offset", 0), min(int(arguments.get("limit", 8192)), 65536))
             content = page.pop("content")
             if isinstance(content, bytes):
                 try:
                     page["text"] = content.decode("utf-8")
                 except UnicodeDecodeError:
                     page["content_base64"] = base64.b64encode(content).decode()
-            return {"offset_unit": "utf8_bytes", **page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
+            # Preserve "entries" for directory listings; default to raw "bytes" for file byte windows.
+            return {"offset_unit": "bytes", **page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
         if arguments["view"] == "literature":
             relation = memory.creation_bases._literature_relations(basis).get(arguments.get("snapshot_ref"))
             if relation is None:
@@ -1109,8 +1110,9 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
             if memory.query_literature_snapshot(snapshot["snapshot_ref"]).snapshot_hash != snapshot["snapshot_hash"]:
                 raise OwnerConflict("creation_literature_unbound")
             page = memory.read_literature_content_page(snapshot["snapshot_ref"],
-                entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=arguments.get("limit", 8192))
-            return {"offset_unit": "utf8_bytes", **page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
+                entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=min(int(arguments.get("limit", 8192)), 65536))
+            # Preserve page offset_unit if supplied (e.g. "utf8_bytes" or "bytes"); default to raw "bytes".
+            return {"offset_unit": "bytes", **page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
         value = {"understanding": memory.creation_bases.understanding_view(basis), "sources": memory.creation_bases.source_views(basis),
             "corrections": basis["corrections"], "search_assessment": basis["search_assessment"],
             "literature_snapshot": basis["literature_snapshot"], "predecessor": basis["predecessor"],

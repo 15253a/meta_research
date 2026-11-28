@@ -94,6 +94,7 @@ def read_human_interaction(
     arguments: dict[str, object],
 ) -> dict[str, object]:
     """Read human requests, responses, proactive inputs, formal guidance, or treatments."""
+    explicit_entry_kind = "entry_kind" in arguments
     entry_kind = str(arguments.get("entry_kind") or "requests")
     selected_quest = arguments.get("source_quest_ref")
     request_ref = arguments.get("request_ref")
@@ -125,6 +126,44 @@ def read_human_interaction(
                 human_collaboration=human_collaboration,
             )
         carry_quest = quest_ref if selected_quest is not None else None
+
+        # Reject contradictory entry_kind + selector combinations upfront instead of silently switching modes.
+        has_req_selectors = request_ref is not None or response_ref is not None
+        has_guidance_selectors = constraint_ref is not None or treatment_ref is not None
+        if has_req_selectors and has_guidance_selectors:
+            raise OwnerConflict(
+                "research_help_selection_invalid",
+                {
+                    "message": "Cannot mix request/response selectors with guidance/treatment selectors.",
+                    "correction": "Supply selectors matching one entry_kind only.",
+                },
+            )
+        if version_ref is not None and not (has_req_selectors or has_guidance_selectors):
+            raise OwnerConflict(
+                "research_help_selection_invalid",
+                {
+                    "path": ["version_ref"],
+                    "message": "version_ref requires an exact record selector.",
+                    "correction": "Omit version_ref for listings or supply the matching selector.",
+                },
+            )
+        if explicit_entry_kind:
+            contradictory = (
+                (entry_kind == "inputs" and (has_req_selectors or has_guidance_selectors or version_ref is not None))
+                or (entry_kind == "requests" and (response_ref is not None or has_guidance_selectors))
+                or (entry_kind == "responses" and (has_guidance_selectors or (version_ref is not None and response_ref is None)))
+                or (entry_kind == "guidance" and (has_req_selectors or treatment_ref is not None))
+                or (entry_kind == "treatments" and has_req_selectors)
+            )
+            if contradictory:
+                raise OwnerConflict(
+                    "research_help_selection_invalid",
+                    {
+                        "path": ["entry_kind"],
+                        "message": f"Selectors do not match entry_kind={entry_kind}.",
+                        "correction": "Align entry_kind with the supplied selectors or follow the returned item reader.",
+                    },
+                )
 
         # --- Exact full-record reads (byte-paginated with offset_unit="utf8_bytes") ---
         if treatment_ref is not None:
@@ -342,6 +381,16 @@ def read_human_interaction(
                         "correction": "Restart from the first page without cursor when switching entry_kind.",
                     },
                 )
+            cursor_revision = decoded_cursor.get("query_revision")
+            if not isinstance(cursor_revision, str) or not cursor_revision:
+                raise OwnerConflict(
+                    "research_help_cursor_invalid",
+                    {
+                        "path": ["cursor"],
+                        "message": "Pagination cursor is missing its query_revision.",
+                        "correction": "Restart from the first page without cursor.",
+                    },
+                )
 
         if entry_kind == "requests":
             req_limit = min(limit, 12)
@@ -354,8 +403,20 @@ def read_human_interaction(
                 limit=req_limit,
                 query=query,
             )
+            if decoded_cursor is not None and decoded_cursor["query_revision"] != page["query_revision"]:
+                raise OwnerConflict(
+                    "research_query_changed",
+                    {
+                        "path": ["cursor"],
+                        "message": "Human request records changed while paging.",
+                        "correction": "Restart from the first page without cursor.",
+                    },
+                )
             items = [_format_request_item(item, carry_quest) for item in page["items"]]
-            next_offset_val = (int(decoded_cursor["offset"]) if decoded_cursor else 0) + req_limit
+            next_offset_val = min(
+                (int(decoded_cursor["offset"]) if decoded_cursor else 0) + req_limit,
+                2**63 - 1,
+            )
             next_cursor = (
                 encode_page_cursor(
                     offset=next_offset_val,

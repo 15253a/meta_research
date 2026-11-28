@@ -38,7 +38,7 @@ def read_target_research_notes(agent_runtime, research_memory, context, argument
                                      for proof in handle.accepted_input_asset_proofs),
             offset=arguments.get("index_offset", 0), version_ref=version_ref)
         page = context_read_page(value, path=arguments.get("path", []),
-            offset=arguments.get("offset", 0), limit=arguments.get("limit", 8192))
+            offset=arguments.get("offset", 0), limit=min(int(arguments.get("limit", 8192)), 16384))
     except (OwnerConflict, ValueError) as error:
         raise SemanticMcpError(str(error)) from error
     return {**page, "target_ref": handle.target_ref, "target_run_ref": handle.target_run_ref,

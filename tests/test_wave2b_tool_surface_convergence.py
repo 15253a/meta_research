@@ -846,12 +846,62 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
     }))
     assert r_ev["request_ref"] == "req:r1"
     assert r_ev["total_target_commits"] == 1
+    assert r_ev["offset_unit"] == "items"
 
     r_ctx = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
         "source": "reasoning_context",
     }))
-    assert r_ctx["request_ref"] == "req:r1"
-    assert r_ctx["research_context"] == {"notes": "中文推理上下文"}
+    assert r_ctx["offset_unit"] == "utf8_bytes"
+    r_ctx_decoded = json.loads(r_ctx["text"])
+    assert r_ctx_decoded["request_ref"] == "req:r1"
+    assert r_ctx_decoded["research_context"] == {"notes": "中文推理上下文"}
+    # Verify reasoning_context actually paginates with path/offset/limit!
+    r_ctx_sub = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
+        "source": "reasoning_context",
+        "path": ["research_context"],
+        "offset": 0,
+        "limit": 12,
+    }))
+    assert r_ctx_sub["offset_unit"] == "utf8_bytes"
+    assert r_ctx_sub["next_offset"] is not None
+
+    # M3: Server-side per-source limit clamping — advertised default=8192 and max=65536 NEVER fail!
+    r_ev_big = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
+        "source": "reasoning_evidence", "limit": 8192,
+    }))
+    assert r_ev_big["offset_unit"] == "items"
+    pe_page_big = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "source": "plan_evidence_page", "limit": 8192,
+    }))
+    assert pe_page_big["offset_unit"] == "items"
+    pe_big = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "source": "plan_evidence",
+        "target_commit_ref": "tc:1",
+        "asset_version_ref": "ver:1",
+        "content_hash": evidence_hash,
+        "role_ref": "role:1",
+        "limit": 65536,
+    }))
+    assert pe_big["offset_unit"] == "chars"
+    assert pe_big["text"] == chinese_evidence
+    cp_big = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "context_pack_ref": "ctx:p1", "source": "context_pack", "limit": 65536,
+    }))
+    assert cp_big["offset_unit"] == "utf8_bytes"
+    tn_big = _accepted(_call(gateway, conn_t.token, "research_memory.stage_context.read", {
+        "source": "research_notes", "limit": 65536,
+    }))
+    assert tn_big["offset_unit"] == "utf8_bytes"
+
+    # Minor 4: stage root passing mismatched context_pack_ref on source=creation_basis fails closed!
+    bad_cb = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "context_pack_ref": "ctx:wrong",
+        "source": "creation_basis",
+        "basis_ref": "cb:1",
+        "expected_basis_hash": "a" * 64,
+    })
+    assert bad_cb["isError"] is True
+    assert bad_cb["structuredContent"]["code"] == "stage_context_ref_unbound"
 
     # Cross-role security: plan CANNOT read reasoning_context, target CANNOT read context_pack!
     assert _call(gateway, conn_p.token, "research_memory.stage_context.read", {"source": "reasoning_context"})["isError"] is True
@@ -891,18 +941,34 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_graph.literature.page",
             "human_interaction.read",
         }
-        converged_legacy_hidden = {
+        hc_converged_legacy = {
             "human_request.read",
             "human_request.responses.page",
             "human_collaboration.inputs.page",
             "human_collaboration.guidance.page",
             "human_collaboration.guidance.treatments.page",
+        }
+        stage_converged_legacy = {
             "research_memory.creation_basis.read",
             "research_memory.research_notes.read",
             "research_graph.plan_evidence.page",
             "research_memory.plan_evidence.read",
             "research_memory.reasoning_evidence.read",
             "research_graph.reasoning_context.read",
+        }
+        standalone_stage_tools_must_be_visible = {
+            "assistant.content.generate",
+            "research_memory.assets.retire",
+            "research_memory.assets.current",
+            "research_graph.datasets.read",
+            "research_graph.datasets.register_version",
+            "research_graph.datasets.reference",
+            "research_graph.datasets.derive",
+            "research_graph.environments.read",
+            "research_graph.environments.reference",
+            "research_graph.literature.reference",
+            "research_graph.question_relations.read",
+            "research_graph.artifact_roles.adjust",
         }
         unrelated_writes_denied = (
             "research_graph.datasets.register",
@@ -939,11 +1005,22 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                 # Universal invariants on default catalog
                 assert all(item["callable_in_current_session"] is True for item in items), role
                 assert all(item["access_mode"] != "reconcile" for item in items), role
-                assert not (ids & converged_legacy_hidden), (role, ids & converged_legacy_hidden)
+                assert not (ids & hc_converged_legacy), (role, ids & hc_converged_legacy)
 
                 if role in ("idea", "plan", "bundle", "target", "reasoning"):
-                    assert 24 <= len(items) <= 30, f"{role} default visible={len(items)} ops={sorted(ids)}"
+                    # Honest convergence: converged legacy wrappers hidden, ZERO standalone tools hidden!
+                    assert not (ids & stage_converged_legacy), (role, ids & stage_converged_legacy)
                     assert rg_six <= ids, (role, rg_six - ids)
+                    assert standalone_stage_tools_must_be_visible <= ids, (
+                        role,
+                        standalone_stage_tools_must_be_visible - ids,
+                    )
+                    if role != "target":
+                        assert "research_graph.question_relations.record" in ids
+                    if role == "reasoning":
+                        assert "advancement_engine.reasoning_stage_run.observe" in ids
+                    if role == "target":
+                        assert "agent_runtime.target_run.observe" in ids
                     # Human interaction converges cleanly to 4 intuitive tools in default catalog!
                     hc_ops = {op_id for op_id in ids if op_id.startswith(("human_request.", "human_interaction.", "human_guidance.", "human_collaboration."))}
                     assert hc_ops == {
@@ -960,6 +1037,8 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
 
                 elif role == "acquisition":
                     assert len(items) <= 12, f"acquisition default visible={len(items)} ops={sorted(ids)}"
+                    # M1: acquisition does NOT have stage_context.read, so creation_basis.read stays visible!
+                    assert "research_memory.creation_basis.read" in ids
                     # Unrelated write operations + acquisition.request are Owner-gated (root_kind_not_owner)!
                     for forbidden in (*unrelated_writes_denied, "agent_runtime.acquisition.request"):
                         assert forbidden not in ids
@@ -969,6 +1048,8 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                         assert denied["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
 
                 elif role == "deepfetch":
+                    # M1: deepfetch does NOT have stage_context.read, so creation_basis.read MUST stay visible!
+                    assert "research_memory.creation_basis.read" in ids
                     # DeepFetch gets ZERO unrelated RG/RM write operations!
                     for forbidden in unrelated_writes_denied:
                         assert forbidden not in ids
@@ -978,6 +1059,13 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                         assert denied["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
 
                 elif role == "companion":
+                    # M4: Companion MUST see assistant.content.generate and standalone read tools in default catalog!
+                    assert "assistant.content.generate" in ids
+                    assert "research_graph.datasets.read" in ids
+                    assert "research_graph.environments.read" in ids
+                    assert "research_graph.question_relations.read" in ids
+                    assert "research_memory.assets.current" in ids
+                    assert not (ids & stage_converged_legacy), (role, ids & stage_converged_legacy)
                     # Companion view="all_contracts" STILL returns ALL granted contracts (including reconcile & cross-role)!
                     all_page = _accepted(
                         _call(gateway, conn.token, "tools.catalog.page", {"view": "all_contracts", "limit": 100})
@@ -985,7 +1073,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                     all_ids = {item["operation_id"] for item in all_page["items"]}
                     assert all_ids == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
                     assert any(item["access_mode"] == "reconcile" for item in all_page["items"])
-                    assert converged_legacy_hidden <= all_ids
+                    assert (hc_converged_legacy | stage_converged_legacy) <= all_ids
                     # Companion effects remain Owner-gated!
                     denied = _call(gateway, conn.token, "human_request.open", {})
                     assert denied["isError"] is True
@@ -994,6 +1082,287 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                 print(f"WAVE2B_GATEWAY_METRIC role={role} default_visible={len(items)}")
             finally:
                 gateway.revoke_channel(conn.token)
+
+        # M1: Protected Creation narrow channel (no stage_context.read) MUST keep creation_basis.read visible!
+        pc_conn, _ = gateway.issue_channel(
+            run_ref="run-protected-creation",
+            attempt_ref="att-pc",
+            root_session_ref="sess-pc",
+            fence_ref="fence-pc",
+            capability_binding_hash="d" * 64,
+            operation_ids=(
+                "tools.catalog.page",
+                "tools.contracts.read",
+                "research_memory.creation_basis.read",
+                "research_memory.content.read",
+            ),
+            root_kind=None,
+            phase="creation_materials",
+        )
+        try:
+            pc_page = _accepted(_call(gateway, pc_conn.token, "tools.catalog.page", {"view": "operations", "limit": 50}))
+            pc_ids = {item["operation_id"] for item in pc_page["items"]}
+            assert "research_memory.creation_basis.read" in pc_ids
+            assert "research_memory.content.read" in pc_ids
+        finally:
+            gateway.revoke_channel(pc_conn.token)
+
+        # M1: Narrow channel with legacy human_request.read (and NO human_interaction.read) keeps it visible!
+        narrow_hc, _ = gateway.issue_channel(
+            run_ref="run-narrow-hc",
+            attempt_ref="att-hc",
+            root_session_ref="sess-hc",
+            fence_ref="fence-hc",
+            capability_binding_hash="e" * 64,
+            operation_ids=(
+                "tools.catalog.page",
+                "tools.contracts.read",
+                "human_request.read",
+            ),
+            root_kind="idea",
+            phase="primary",
+        )
+        try:
+            nhc_page = _accepted(_call(gateway, narrow_hc.token, "tools.catalog.page", {"view": "operations", "limit": 50}))
+            nhc_ids = {item["operation_id"] for item in nhc_page["items"]}
+            assert "human_request.read" in nhc_ids
+        finally:
+            gateway.revoke_channel(narrow_hc.token)
+
         print(f"WAVE2B_COUNTS={counts}")
     finally:
         runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. M2 + Minor 3: Cursor hardening (64-bit bounds, bool v, base64url chars,
+#    mandatory query_revision, requests staleness) & contradictory selectors
+# ---------------------------------------------------------------------------
+
+
+def test_7_cursor_hardening_staleness_and_contradictory_human_selectors(tmp_path):
+    import base64
+    from meta_research.research_pagination import decode_page_cursor, encode_page_cursor
+    from test_public_idea_stage import _confirm_direct_quest, _DeterministicDraftingAdapter, _DeterministicIdeaSkill, _DeterministicProbe
+
+    def _raw_cur(obj: dict) -> str:
+        return "cur1_" + base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).decode("ascii").rstrip("=")
+
+    # M2 unit checks on encode_page_cursor / decode_page_cursor
+    with pytest.raises(OwnerConflict) as exc:
+        encode_page_cursor(offset=10**20)
+    assert exc.value.code == "research_cursor_invalid"
+
+    for bad_cursor in (
+        _raw_cur({"v": True, "offset": 1, "query_revision": "rev1"}),
+        _raw_cur({"v": 1, "offset": 10**20, "query_revision": "rev1"}),
+        _raw_cur({"v": 1, "offset": True, "query_revision": "rev1"}),
+        _raw_cur({"v": 1, "offset": -1, "query_revision": "rev1"}),
+        "cur1_abc+def",
+        "cur1_abc/def",
+        "cur1_abc def",
+        "cur1_abc=def",
+        "cur1_",
+    ):
+        with pytest.raises(OwnerConflict) as dec_exc:
+            decode_page_cursor(bad_cursor)
+        assert dec_exc.value.code == "research_cursor_invalid", bad_cursor
+
+    # Live runtime checks on human_interaction.read
+    drafting = _DeterministicDraftingAdapter()
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "wave2b-m2-cursor"),
+        host_compute_probe=_DeterministicProbe(),
+        proposal_drafter=drafting,
+        intent_drafting_provider=drafting,
+        idea_skill_provider=_DeterministicIdeaSkill(),
+        power_inhibitor=OperatorAttestedPowerInhibitor(),
+        startup_power_probe=False,
+        startup_harness_diagnostics=False,
+    )
+    try:
+        quest = _confirm_direct_quest(runtime)
+        quest_ref = quest["quest_ref"]
+        hc = runtime.owners.human_collaboration
+        ar = runtime.owners.agent_runtime
+
+        admitted = runtime.idea_stage.start("m2-cursor-idea")
+        run = ar.query_idea_stage_run(admitted["stage_run_request"]["request_ref"])
+        assert run is not None
+        channel = runtime.harnesses.issue_resident_mcp_channel(
+            run_ref=run.run_ref,
+            attempt_ref=run.attempt_ref,
+            root_session_ref=run.root_session_ref,
+            fence_ref=run.fence_ref,
+            capability_binding_hash=run.runtime_binding_hash,
+            operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"],
+            root_kind="idea",
+            phase="primary",
+            subject_policy="operation_tree",
+        )
+        gw = runtime.harnesses._gateway
+
+        # Seed 2 requests and 2 inputs
+        for idx in (1, 2):
+            assertion = {"quest_ref": quest_ref, "idx": idx}
+            opened = ar.open_human_request(
+                request_kind="offline_action",
+                obligation=f"M2 obligation {idx}",
+                business_purpose=f"M2 request {idx}",
+                target_assertion=assertion,
+                acceptance_conditions=("ack",),
+                direct_waiter={
+                    "waiter_ref": f"m2:w{idx}",
+                    "generation": 1,
+                    "target_assertion": assertion,
+                    "wait_scope": "local",
+                    "other_blockers": [],
+                },
+                quest_ref=quest_ref,
+                idempotency_key=f"m2-req-{idx}",
+            )
+            req_ref = opened["request_ref"]
+            hc.submit_research_input(
+                quest_ref=quest_ref,
+                text_content=f"M2 input {idx}",
+                idempotency_key=f"m2-inp-{idx}",
+            )
+        guide = hc.submit_human_guidance(
+            quest_ref=quest_ref,
+            original_text="M2 guidance",
+            strength=3,
+            idempotency_key="m2-guide-1",
+        )
+
+        # (a) Oversized offset=10**20 cursor returns clean research_cursor_invalid (NEVER semantic_operation_failed!)
+        huge_err = _call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "inputs",
+            "cursor": _raw_cur({"v": 1, "offset": 10**20, "query_revision": "r", "entry_kind": "inputs"}),
+        })
+        assert huge_err["isError"] is True
+        assert huge_err["structuredContent"]["code"] == "research_cursor_invalid"
+
+        # (b) Revision-less tampered cur1_ cursor is rejected (cannot bypass staleness!)
+        no_rev_err = _call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "inputs",
+            "cursor": _raw_cur({"v": 1, "offset": 1, "entry_kind": "inputs"}),
+        })
+        assert no_rev_err["isError"] is True
+        assert no_rev_err["structuredContent"]["code"] == "research_help_cursor_invalid"
+
+        # (c) Tampered query_revision on entry_kind="requests" cursor is rejected with research_query_changed!
+        req_p1 = _accepted(_call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "requests", "limit": 1,
+        }))
+        assert req_p1["next_cursor"] is not None
+        decoded_req_cur = decode_page_cursor(req_p1["next_cursor"])
+        tampered_req_cur = encode_page_cursor(
+            offset=int(decoded_req_cur["offset"]),
+            query_revision="0" * 64,
+            extra={"entry_kind": "requests", "help_cursor": decoded_req_cur["help_cursor"]},
+        )
+        stale_req = _call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "requests", "limit": 1, "cursor": tampered_req_cur,
+        })
+        assert stale_req["isError"] is True
+        assert stale_req["structuredContent"]["code"] == "research_query_changed"
+
+        # (d) Minor 3: Contradictory entry_kind + selector combinations fail closed with research_help_selection_invalid!
+        guide_item = _accepted(_call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "guidance",
+        }))["items"][0]
+        guide_version_ref = guide_item["reader"]["arguments"]["version_ref"]
+        for bad_combo in (
+            {"entry_kind": "inputs", "request_ref": req_ref},
+            {"entry_kind": "inputs", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
+            {"entry_kind": "requests", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
+            {"entry_kind": "guidance", "request_ref": req_ref},
+            {"entry_kind": "treatments", "request_ref": req_ref},
+            {"entry_kind": "requests", "request_ref": req_ref, "response_ref": "resp_fake"},
+        ):
+            err = _call(gw, channel.connection.token, "human_interaction.read", bad_combo)
+            assert err["isError"] is True, bad_combo
+            assert err["structuredContent"]["code"] == "research_help_selection_invalid", (bad_combo, err)
+    finally:
+        runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Minor 1 & Minor 2: compact_input_schema pattern + branch constraints,
+#    and creation_basis truthful offset_unit ("entries" / "bytes" / "utf8_bytes")
+# ---------------------------------------------------------------------------
+
+
+def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
+    from meta_research.creation_basis import read_creation_basis
+    from meta_research.tool_navigation import compact_input_schema
+
+    # Minor 1: preserve pattern & flag oneOf/anyOf/allOf branch constraints
+    raw_schema = {
+        "type": "object",
+        "properties": {
+            "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "verbose prose stripped"},
+            "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        },
+        "oneOf": [{"required": ["hash"]}, {"required": ["choice"]}],
+    }
+    compact = compact_input_schema(raw_schema)
+    assert compact["has_branch_constraints"] is True
+    assert compact["properties"]["hash"]["pattern"] == "^[0-9a-f]{64}$"
+    assert "description" not in compact["properties"]["hash"]
+    assert compact["properties"]["choice"]["has_branch_constraints"] is True
+
+    # Minor 2: creation_basis view=source preserves "entries" for dirs, defaults to "bytes" for files,
+    # and view=understanding returns "utf8_bytes"
+    fake_basis = {
+        "basis_ref": "cb:test",
+        "basis_hash": "a" * 64,
+        "kind": "existing_work",
+        "understanding": {"summary": "测试理解"},
+        "sources": [],
+        "corrections": [],
+        "search_assessment": {},
+        "literature_snapshot": None,
+        "predecessor": None,
+    }
+    from contextlib import nullcontext
+    fake_db = SimpleNamespace(
+        read=lambda: nullcontext(SimpleNamespace(execute=lambda *a, **kw: SimpleNamespace(first=lambda: (1,)))),
+    )
+    fake_cb = SimpleNamespace(
+        query=lambda ref, h: fake_basis,
+        reference=lambda b: {"basis_ref": b["basis_ref"], "basis_hash": b["basis_hash"], "kind": b["kind"]},
+        understanding_view=lambda b: b["understanding"],
+        source_views=lambda b: [],
+        read_source=lambda b, key, off, lim: (
+            {"offset_unit": "entries", "entries": ["a.py"], "content": None}
+            if key == "dir_key"
+            else {"content": b"\x89PNG\r\n\x1a\n", "offset": off, "next_offset": None}
+        ),
+    )
+    fake_memory = SimpleNamespace(creation_bases=fake_cb, _database=fake_db)
+    fake_runtime = SimpleNamespace(
+        verify_root_agent_runtime_scope=lambda **kw: {"quest_ref": "q:1"},
+    )
+    fake_ctx = SimpleNamespace(
+        phase="primary", root_kind="idea", run_ref="r1", attempt_ref="a1",
+        root_session_ref="s1", fence_ref="f1", capability_binding_hash="b" * 64,
+    )
+    dir_res = read_creation_basis(
+        fake_memory, fake_runtime, None, fake_ctx,
+        {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "source", "material_key": "dir_key"},
+    )
+    assert dir_res["offset_unit"] == "entries"
+
+    bin_res = read_creation_basis(
+        fake_memory, fake_runtime, None, fake_ctx,
+        {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "source", "material_key": "bin_key"},
+    )
+    assert bin_res["offset_unit"] == "bytes"
+    assert "content_base64" in bin_res
+
+    und_res = read_creation_basis(
+        fake_memory, fake_runtime, None, fake_ctx,
+        {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "understanding"},
+    )
+    assert und_res["offset_unit"] == "utf8_bytes"
