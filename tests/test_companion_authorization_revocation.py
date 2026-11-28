@@ -33,9 +33,14 @@ def test_cross_quest_readers_and_discovery_recheck_confirmed_human_revocation(tm
             _accepted(_call(runtime, channel, operation, source_quest_ref=other, **args))
         question_page = _accepted(_call(runtime, channel, "research_graph.questions.page", source_quest_ref=other))
         for item in question_page["items"]:
-            _accepted(_call(runtime, channel, "research_memory.content.read", **item["reader"]))
-            history_reader = dict(item["history_reader"])
-            _accepted(_call(runtime, channel, history_reader.pop("operation"), **history_reader))
+            q_reader = item["reader"]["arguments"] if "arguments" in item["reader"] else item["reader"]
+            _accepted(_call(runtime, channel, item["reader"].get("operation_id", "research_memory.content.read"), **q_reader))
+            history_reader = item["history_reader"]
+            if "arguments" in history_reader:
+                _accepted(_call(runtime, channel, history_reader["operation_id"], **history_reader["arguments"]))
+            else:
+                copy = dict(history_reader)
+                _accepted(_call(runtime, channel, copy.pop("operation"), **copy))
         exact = _accepted(_call(runtime, channel, "research_memory.content.read", source_quest_ref=other,
             source_ref=asset.version_ref, version_ref=asset.version_ref))["selected_evidence_binding"]["reader"]
         assert _accepted(_call(runtime, channel, exact["operation"], **exact["args"]))["text"] == "Other Quest exact original."

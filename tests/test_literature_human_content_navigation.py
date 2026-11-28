@@ -50,13 +50,14 @@ def _directory_asset(runtime, tmp_path, quest, key):
 
 
 def _assert_directory_content(runtime, channel, reader):
-    directory = _accepted(_call(runtime, channel, "research_memory.content.read", **reader))
+    args = reader.get("arguments", reader)
+    directory = _accepted(_call(runtime, channel, "research_memory.content.read", **args))
     assert {entry["path"] for entry in directory["entries"]} == {"article.txt", "appendix.bin"}, directory
     original = _accepted(_call(runtime, channel, "research_memory.content.read",
-        **reader, entry_path="article.txt"))
+        **args, entry_path="article.txt"))
     assert original["text"] == "An original with a negative observation."
     binary = _accepted(_call(runtime, channel, "research_memory.content.read",
-        **reader, entry_path="appendix.bin"))
+        **args, entry_path="appendix.bin"))
     assert binary["encoding"] == "base64"
     assert base64.b64decode(binary["text"]) == b"\xff\x00appendix\x80"
 
@@ -81,7 +82,8 @@ def test_literature_directory_original_and_reading_bindings_are_navigable(tmp_pa
         page = _accepted(_call(runtime, channel, "research_graph.literature.page", query="multiple-files"))
         item, = page["items"]
         for descriptor, expected in ((item["reader"], registered), (item["judgments"][0]["reader"], usage)):
-            op, args = descriptor["operation"], {key: value for key, value in descriptor.items() if key != "operation"}
+            op = descriptor["operation_id"]
+            args = descriptor["arguments"]
             assert _accepted(_call(runtime, channel, op, **args))["result"] == expected
         selected_item = item if selected == "original" else item["judgments"][0]
         _assert_directory_content(runtime, channel, selected_item["readers"][0])

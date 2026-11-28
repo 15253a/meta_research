@@ -87,6 +87,8 @@ def test_method_recipe_and_bound_evaluation_text_find_the_parent_baseline(runtim
     assert selected["items"][0]["evaluations"][0]["protocol"] == {
         "description": "Evaluation-only-token"}
     assert _refs(graph.query_baselines(query="recipe-only-token evaluation-only-token",
+                                      quest_ref=quest.quest_ref)) == [baseline]
+    assert _refs(graph.query_baselines(query='"recipe-only-token evaluation-only-token"',
                                       quest_ref=quest.quest_ref)) == []
 
 
@@ -119,12 +121,13 @@ def test_child_matches_do_not_duplicate_pagination_or_bypass_method_hash(runtime
             key = f"{index}-{suffix}"
             variant = _variant(runtime, baseline, key, description="shared-needle")
             _evaluation(runtime, quest, variant, key, description="shared-needle")
+    expected_order = sorted([older, newer])
     first = graph.query_baselines(query="shared-needle", quest_ref=quest.quest_ref, limit=1)
-    assert _refs(first) == [newer]
+    assert _refs(first) == [expected_order[0]]
     assert first["next_offset"] == 1
     second = graph.query_baselines(query="shared-needle", quest_ref=quest.quest_ref, limit=1, offset=1,
                                    query_revision=first["query_revision"])
-    assert _refs(second) == [older]
+    assert _refs(second) == [expected_order[1]]
     assert second["next_offset"] is None
     assert _refs(graph.query_baselines(quest_ref=quest.quest_ref)) == [newer, older]
     method_hash = graph.query_baseline(older)["method_contract_hash"]

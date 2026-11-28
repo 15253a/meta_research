@@ -18,6 +18,7 @@ from meta_research.dataset_contract import (
 )
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
 from meta_research.read_snapshot_cache import snapshot_cached
+from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, safe_json_dict, score_semantic_fields
 
 
 _FACTS = {
@@ -265,13 +266,15 @@ class ResearchDatasetOwnerMixin:
             raise OwnerConflict("dataset_page_invalid")
         dataset_text(query, "query", optional=True)
         filters = (semantic_key, dataset_ref, question_ref, dataset_version_ref)
+        non_question_filters = (semantic_key, dataset_ref, dataset_version_ref)
         if (sum(value is not None for value in filters) > 1
-                or query and any(value is not None for value in filters)
+                or (query and any(value is not None for value in non_question_filters))
                 or direction not in {"sources", "derived", "both"}
                 or dataset_version_ref is None and direction != "both"):
             raise OwnerConflict("dataset_page_filter_invalid", {
-                "message": "Use query alone or one of semantic_key, dataset_ref, question_ref, dataset_version_ref. direction=sources/derived requires dataset_version_ref.",
-                "correction": "Keep one filter; use direction=both unless reading version lineage."})
+                "message": "Use query (optionally with question_ref) or one of semantic_key, dataset_ref, question_ref, dataset_version_ref. direction=sources/derived requires dataset_version_ref.",
+                "correction": "Keep one filter (query may combine with question_ref); use direction=both unless reading version lineage."})
+        parsed = parse_query(query)
         operation, clauses, params = "register", [], {"offset": offset, "limit": limit}
         if semantic_key is not None:
             dataset_text(semantic_key, "semantic_key")
@@ -292,18 +295,6 @@ class ResearchDatasetOwnerMixin:
                 "derived": "source_dataset_version_ref = :filter",
                 "both": "(source_dataset_version_ref = :filter OR derived_dataset_version_ref = :filter)",
             }[direction]]
-        elif query:
-            version_match = (
-                "matched_version.dataset_ref = rg_datasets.dataset_ref "
-                "AND instr(lower(matched_version.payload_json), lower(:filter)) > 0"
-            )
-            if quest_ref is not None:
-                version_match += " AND " + self._dataset_scope_clause("register_version", "matched_version")
-            clauses = [
-                "(instr(lower(rg_datasets.payload_json), lower(:filter)) > 0 OR "
-                "EXISTS (SELECT 1 FROM rg_dataset_versions matched_version WHERE " + version_match + "))"
-            ]
-            params["filter"] = query
         table, key, _schema = _FACTS[operation]
         if quest_ref is not None:
             clauses.append(self._dataset_scope_clause(operation, table))
@@ -311,13 +302,94 @@ class ResearchDatasetOwnerMixin:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._database.read_snapshot() as connection:
             from meta_research.research_pagination import bind_page, page_state
-            identities = connection.execute(text(f"SELECT {key},payload_hash FROM {table}{where} ORDER BY {key}"), params).all()
-            revision = bind_page({"entry":"datasets","quest_ref":quest_ref,"query":query,"semantic_key":semantic_key,
-                "dataset_ref":dataset_ref,"question_ref":question_ref,"dataset_version_ref":dataset_version_ref,
-                "direction":direction,"limit":limit},[list(row) for row in identities],offset=offset,query_revision=query_revision)
-            total = len(identities)
-            rows = connection.execute(text(f"SELECT * FROM {table}{where} ORDER BY accepted_at, {key} LIMIT :limit OFFSET :offset"), params).all()
-            items = [self._dataset_record(operation, row) for row in rows]
+            if parsed.is_empty:
+                identities = connection.execute(text(f"SELECT {key},payload_hash FROM {table}{where} ORDER BY {key}"), params).all()
+                revision = bind_page({"entry":"datasets","quest_ref":quest_ref,"query":query,"semantic_key":semantic_key,
+                    "dataset_ref":dataset_ref,"question_ref":question_ref,"dataset_version_ref":dataset_version_ref,
+                    "direction":direction,"limit":limit},[list(row) for row in identities],offset=offset,query_revision=query_revision)
+                total = len(identities)
+                rows = connection.execute(text(f"SELECT * FROM {table}{where} ORDER BY accepted_at, {key} LIMIT :limit OFFSET :offset"), params).all()
+                items = [self._dataset_record(operation, row) for row in rows]
+            else:
+                all_rows = connection.execute(text(f"SELECT * FROM {table}{where} ORDER BY accepted_at, {key}"), params).all()
+                revision_identities = [[row._mapping[key], row.payload_hash] for row in all_rows]
+                if operation == "register":
+                    ver_where = ""
+                    ver_params = {}
+                    if quest_ref is not None:
+                        ver_where = " WHERE " + self._dataset_scope_clause("register_version", "rg_dataset_versions")
+                        ver_params["quest_scope"] = quest_ref
+                    ver_rows = connection.execute(
+                        text("SELECT dataset_ref, dataset_version_ref, payload_json, payload_hash FROM rg_dataset_versions" + ver_where + " ORDER BY dataset_version_ref"),
+                        ver_params,
+                    ).all()
+                    versions_by_dataset: dict[str, list] = {}
+                    for vrow in ver_rows:
+                        versions_by_dataset.setdefault(str(vrow.dataset_ref), []).append(vrow)
+                        revision_identities.append([str(vrow.dataset_version_ref), str(vrow.payload_hash)])
+                    scored = []
+                    for row in all_rows:
+                        d_ref = str(row.dataset_ref)
+                        fields = extract_semantic_fields(safe_json_dict(row.payload_json), allow_hex64=parsed.allow_hex64)
+                        fields.append(("dataset_ref", d_ref, 1))
+                        for vrow in versions_by_dataset.get(d_ref, ()):
+                            fields.extend(extract_semantic_fields(safe_json_dict(vrow.payload_json), allow_hex64=parsed.allow_hex64))
+                            fields.append(("dataset_version_ref", str(vrow.dataset_version_ref), 1))
+                        match = score_semantic_fields(parsed, fields)
+                        if match is not None:
+                            scored.append((match.sort_key, d_ref, row))
+                else:
+                    # operation == "reference" (query + question_ref combined!)
+                    ver_map = {}
+                    ds_map = {}
+                    if all_rows:
+                        ver_refs = sorted({str(row.dataset_version_ref) for row in all_rows})
+                        v_rows = connection.execute(
+                            text(
+                                "SELECT dataset_version_ref, dataset_ref, payload_json, payload_hash "
+                                "FROM rg_dataset_versions "
+                                "WHERE dataset_version_ref IN (SELECT value FROM json_each(:refs)) "
+                                "ORDER BY dataset_version_ref"
+                            ),
+                            {"refs": canonical_json(ver_refs)},
+                        ).all()
+                        ver_map = {str(v.dataset_version_ref): v for v in v_rows}
+                        ds_refs = sorted({str(v.dataset_ref) for v in v_rows})
+                        if ds_refs:
+                            d_rows = connection.execute(
+                                text(
+                                    "SELECT dataset_ref, payload_json, payload_hash "
+                                    "FROM rg_datasets "
+                                    "WHERE dataset_ref IN (SELECT value FROM json_each(:refs)) "
+                                    "ORDER BY dataset_ref"
+                                ),
+                                {"refs": canonical_json(ds_refs)},
+                            ).all()
+                            ds_map = {str(d.dataset_ref): d for d in d_rows}
+                    scored = []
+                    for row in all_rows:
+                        r_ref = str(row.dataset_reference_ref)
+                        fields = extract_semantic_fields(safe_json_dict(row.payload_json), allow_hex64=parsed.allow_hex64)
+                        fields.append(("dataset_reference_ref", r_ref, 1))
+                        vrow = ver_map.get(str(row.dataset_version_ref))
+                        if vrow is not None:
+                            revision_identities.append([str(vrow.dataset_version_ref), str(vrow.payload_hash)])
+                            fields.extend(extract_semantic_fields(safe_json_dict(vrow.payload_json), allow_hex64=parsed.allow_hex64))
+                            drow = ds_map.get(str(vrow.dataset_ref))
+                            if drow is not None:
+                                revision_identities.append([str(drow.dataset_ref), str(drow.payload_hash)])
+                                fields.extend(extract_semantic_fields(safe_json_dict(drow.payload_json), allow_hex64=parsed.allow_hex64))
+                        match = score_semantic_fields(parsed, fields)
+                        if match is not None:
+                            scored.append((match.sort_key, r_ref, row))
+                dedup_identities = [list(pair) for pair in sorted({(str(a), str(b)) for a, b in revision_identities})]
+                revision = bind_page({"entry":"datasets","quest_ref":quest_ref,"query":query,"semantic_key":semantic_key,
+                    "dataset_ref":dataset_ref,"question_ref":question_ref,"dataset_version_ref":dataset_version_ref,
+                    "direction":direction,"limit":limit}, dedup_identities, offset=offset, query_revision=query_revision)
+                # Time-neutral relevance ranking: score DESC, deterministic stable ref ASC
+                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+                total = len(scored)
+                items = [self._dataset_record(operation, entry[2]) for entry in scored[offset:offset + limit]]
         next_offset = offset + len(items) if offset + len(items) < total else None
         return {"kind": operation, "items": items, "total": total, "offset": offset,
                 "limit": limit, "next_offset": next_offset, "query_revision":revision,
@@ -431,7 +503,8 @@ class ResearchDatasetOwnerMixin:
                 connection.execute(text("UPDATE research_graph_state SET revision = revision + 1 WHERE singleton = 'owner'"))
                 self._feed.record(connection, f"research_graph.dataset_{operation}_accepted", {key: ref, "payload_hash": payload_hash})
                 result = {"schema_ref": schema, key: ref, **payload, "payload_hash": payload_hash,
-                          "accepted_at": now, "receipt": _receipt(schema, ref, payload_hash, receipt_ref, now)}
+                          "accepted_at": now, "receipt": _receipt(schema, ref, payload_hash, receipt_ref, now),
+                          "one_line": _dataset_one_line(operation, payload, ref)}
                 if operation == "register_version":
                     from meta_research.resource_selections import selection_readers
                     result.update(selection_readers(payload, ref))
@@ -489,7 +562,8 @@ class ResearchDatasetOwnerMixin:
             self._verify_dataset_research_scope(payload["question_ref"], payload["research_ref"])
         result = {"schema_ref": schema, key: mapping[key], **payload, "payload_hash": row.payload_hash,
                   "accepted_at": row.accepted_at,
-                  "receipt": _receipt(schema, mapping[key], row.payload_hash, row.receipt_ref, row.accepted_at)}
+                  "receipt": _receipt(schema, mapping[key], row.payload_hash, row.receipt_ref, row.accepted_at),
+                  "one_line": _dataset_one_line(operation, payload, mapping[key])}
         if operation in {"register", "register_version"} and "origin_quest_ref" not in result:
             result["origin_quest_ref"] = mapping["origin_quest_ref"]
         if operation == "register_version":
@@ -505,6 +579,24 @@ class ResearchDatasetOwnerMixin:
                 if self.query_dataset_version(ref) is None:
                     raise OwnerConflict("dataset_asset_reference_invalid")
         return tuple(f"dataset-version:{ref}" for ref in refs)
+
+
+def _dataset_one_line(operation: str, payload: dict, ref: str) -> str:
+    if operation == "register":
+        return compact_one_line(payload.get("name"), payload.get("semantic_key"), payload.get("meaning"), max_chars=200) or ref
+    if operation == "register_version":
+        return compact_one_line(payload.get("version_label"), payload.get("meaning"), max_chars=200) or ref
+    if operation == "reference":
+        return compact_one_line(
+            f"ref:{payload.get('dataset_version_ref')}",
+            payload.get("purpose") or payload.get("notes") or f"question:{payload.get('question_ref')}",
+            max_chars=200,
+        ) or ref
+    return compact_one_line(
+        f"{payload.get('source_dataset_version_ref')} -> {payload.get('derived_dataset_version_ref')}",
+        payload.get("processing"),
+        max_chars=200,
+    ) or ref
 
 
 def _receipt_hash(schema, ref, payload_hash, receipt_ref, accepted_at):

@@ -535,6 +535,14 @@ class IdeaStageWorker:
             )
             if basis is not None and creation_bases.reference(basis) == creation_binding:
                 creation_understanding = creation_bases.understanding_view(basis)
+        from meta_research.rg_overview import build_rg_overview
+        rg_overview = build_rg_overview(
+            self._research_graph,
+            self._research_memory,
+            quest_ref=current.question.quest_ref,
+            current_question_ref=current.question.question_ref,
+            human_collaboration=self._human_collaboration,
+        )
         skill_request = IdeaSkillRequest(
             native_replacement_context=self._agent_runtime.query_stage_native_replacement_context(
                 run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref),
@@ -581,6 +589,7 @@ class IdeaStageWorker:
                 run.replayable_primary_attempts if job_ref == base_job_ref else ()
             ),
             creation_understanding=creation_understanding,
+            rg_overview=rg_overview,
         )
         if run.primary_draft is None:
             try:

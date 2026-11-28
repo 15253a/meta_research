@@ -133,7 +133,8 @@ def _frozen_goal_text(context_pack: dict) -> str | None:
 
 def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                        context_pack_hash: str, _observe: bool = True,
-                       extra_required_material: dict[str, object] | None = None) -> dict[str, object]:
+                       extra_required_material: dict[str, object] | None = None,
+                       rg_overview: dict[str, object] | None = None) -> dict[str, object]:
     """Deliver exact current science and label each optional section's completeness."""
     previewed_sections: set[str] = set()
 
@@ -232,6 +233,8 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     view["human_guidance_reader"] = human_research_reader()
     if stage in {"idea", "plan", "bundle", "reasoning"}:
         view["formal_human_guidance_reader"] = {"operation": "human_guidance.read"}
+    if rg_overview is not None:
+        view["rg_overview"] = rg_overview
     predecessors = context_pack.get("prior_accepted_bindings", [])
     if isinstance(predecessors, list):
         view["predecessor_research_notes_readers"] = [
@@ -304,7 +307,8 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     while optional_view_bytes() > CONTEXT_VIEW_MAX_BYTES:
         candidates = [(len(_json(v).encode()), k) for k, v in sections.items()
                       if k not in scientific_inputs
-                      and not (isinstance(v, dict) and v.get("omitted_from_preview"))]
+                      and not (isinstance(v, dict) and v.get("omitted_from_preview"))
+                      and len(_json(v).encode()) > len(_json({"omitted_from_preview": True, "reader": reader([k])}).encode())]
         if not candidates:
             handoff_notes = view.get("current_handoff_notes")
             if isinstance(handoff_notes, list) and handoff_notes:
@@ -343,6 +347,21 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 }
                 view["section_delivery"]["current_handoff_notes"] = "omitted"
                 continue
+            overview = view.get("rg_overview")
+            if isinstance(overview, dict):
+                if not overview.get("omitted_from_preview"):
+                    view["rg_overview"] = {
+                        "schema_ref": overview.get("schema_ref"),
+                        "omitted_from_preview": True,
+                        "counts": {
+                            k: overview[k].get("count")
+                            for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests")
+                            if isinstance(overview.get(k), dict)
+                        },
+                    }
+                    continue
+                view.pop("rg_overview", None)
+                continue
             raise ValueError("context_presentation_identity_too_large")
         _, key = max(candidates)
         sections[key] = {"omitted_from_preview": True, "reader": reader([key])}
@@ -359,11 +378,13 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
 
 def stage_context_json(stage: str, context_pack: dict, *, context_pack_ref: str,
                        context_pack_hash: str,
-                       extra_required_material: dict[str, object] | None = None) -> str:
+                       extra_required_material: dict[str, object] | None = None,
+                       rg_overview: dict[str, object] | None = None) -> str:
     """Render once and reuse its actual byte representation for diagnostics."""
     view = stage_context_view(stage, context_pack, context_pack_ref=context_pack_ref,
                               context_pack_hash=context_pack_hash, _observe=False,
-                              extra_required_material=extra_required_material)
+                              extra_required_material=extra_required_material,
+                              rg_overview=rg_overview)
     rendered, section_sizes, required_size = _encode_context_view(view,
         measure=LOGGER.isEnabledFor(logging.INFO))
     _observe_context_projection(stage, context_pack, view, context_pack_ref, context_pack_hash,

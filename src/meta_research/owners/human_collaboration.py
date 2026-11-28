@@ -2076,9 +2076,12 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 or not isinstance(query, str) or len(query) > 1024):
             raise OwnerConflict("research_help_page_invalid")
         from meta_research.research_pagination import bind_page, page_state
+        from meta_research.rg_semantic_search import extract_semantic_fields, parse_query, score_semantic_fields
+        parsed = parse_query(query)
         parameters = {"quest_ref": quest_ref, "limit": limit + 1, "query": query}
         clause = ""
         previous_revision = None
+        cursor_offset = 0
         if cursor is not None:
             try:
                 before = json.loads(cursor)
@@ -2088,10 +2091,16 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     or len(before[1]) > 96 or not isinstance(before[2], str)):
                     raise ValueError("cursor")
                 previous_revision = before[2]
-                parameters.update(before_time=before[0], before_ref=before[1])
+                if parsed.is_empty:
+                    parameters.update(before_time=before[0], before_ref=before[1])
+                else:
+                    if type(before[0]) is not int or before[0] < 0:
+                        raise ValueError("cursor")
+                    cursor_offset = before[0]
             except (TypeError, ValueError) as error:
                 raise OwnerConflict("research_help_cursor_invalid") from error
-            clause = " AND (created_at < :before_time OR (created_at = :before_time AND request_ref < :before_ref))"
+            if parsed.is_empty:
+                clause = " AND (created_at < :before_time OR (created_at = :before_time AND request_ref < :before_ref))"
         with self._database.read_snapshot() as connection:
             requests = connection.execute(text(
                 "SELECT request_ref,identity_hash,revision,status,is_current,updated_at "
@@ -2106,25 +2115,68 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             revision = bind_page({"entry": "human_requests", "quest_ref": quest_ref, "query": query},
                 {"requests": [list(row) for row in requests], "responses": [list(row) for row in responses]},
                 offset=int(cursor is not None), query_revision=previous_revision)
-            rows = connection.execute(text(
-                "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref"
-                " AND (:query='' OR instr(lower(obligation),lower(:query))>0 "
-                "OR instr(lower(business_purpose),lower(:query))>0 "
-                "OR instr(lower(target_assertion_json),lower(:query))>0 "
-                "OR EXISTS (SELECT 1 FROM hc_human_request_responses resp "
-                "WHERE resp.request_ref = owner_human_requests.request_ref "
-                "AND (instr(lower(resp.note),lower(:query))>0 "
-                "OR instr(lower(resp.facts_json),lower(:query))>0)))"
-                + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
-            ), parameters).all()
-            items = []
-            for row in rows[:limit]:
-                items.append(self._research_help_summary(connection, row))
-        tail = rows[limit - 1] if len(rows) > limit else None
+            if parsed.is_empty:
+                rows = connection.execute(text(
+                    "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref"
+                    + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
+                ), parameters).all()
+                items = [self._research_help_summary(connection, row) for row in rows[:limit]]
+                tail = rows[limit - 1] if len(rows) > limit else None
+                next_cursor = None if tail is None else canonical_json([float(tail.created_at), tail.request_ref, revision])
+            else:
+                all_rows = connection.execute(text(
+                    "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref ORDER BY request_ref"
+                ), parameters).all()
+                resp_rows = connection.execute(text(
+                    "SELECT s.request_ref, s.decision, s.note, s.facts_json FROM hc_human_request_responses s "
+                    "JOIN owner_human_requests r ON r.request_ref = s.request_ref "
+                    "WHERE r.quest_ref = :quest_ref ORDER BY s.rowid"
+                ), parameters).all()
+                resps_by_req: dict[str, list] = {}
+                for rrow in resp_rows:
+                    resps_by_req.setdefault(str(rrow.request_ref), []).append(rrow)
+                scored = []
+                for row in all_rows:
+                    req_ref = str(row.request_ref)
+                    fields = [
+                        ("request_ref", req_ref, 1),
+                        ("kind", str(row.kind or ""), 2),
+                        ("status", str(row.status or ""), 1),
+                        ("obligation", str(row.obligation or ""), 3),
+                        ("business_purpose", str(row.business_purpose or ""), 2),
+                    ]
+                    try:
+                        ta = json.loads(row.target_assertion_json) if row.target_assertion_json else {}
+                    except (TypeError, ValueError):
+                        ta = {}
+                    fields.extend(extract_semantic_fields(ta, allow_hex64=parsed.allow_hex64))
+                    for rrow in resps_by_req.get(req_ref, ()):
+                        if rrow.decision:
+                            fields.append(("decision", str(rrow.decision), 3))
+                        if rrow.note:
+                            fields.append(("note", str(rrow.note), 2))
+                        try:
+                            facts = json.loads(rrow.facts_json) if rrow.facts_json else {}
+                        except (TypeError, ValueError):
+                            facts = {}
+                        fields.extend(extract_semantic_fields(facts, allow_hex64=parsed.allow_hex64))
+                    match = score_semantic_fields(parsed, fields)
+                    if match is not None:
+                        scored.append((match.sort_key, req_ref, row))
+                # Time-neutral relevance ranking: score DESC, request_ref ASC
+                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+                page_entries = scored[cursor_offset:cursor_offset + limit]
+                items = [self._research_help_summary(connection, entry[2]) for entry in page_entries]
+                has_more = cursor_offset + limit < len(scored)
+                next_cursor = (
+                    canonical_json([cursor_offset + limit, page_entries[-1][1], revision])
+                    if has_more and page_entries
+                    else None
+                )
         return {"items": items, "limit": limit,
                 "query_revision": revision,
-                **page_state(items, 1 if tail is not None else None, offset=int(cursor is not None), query=query),
-                "next_cursor": None if tail is None else canonical_json([float(tail.created_at), tail.request_ref, revision])}
+                **page_state(items, 1 if next_cursor is not None else None, offset=int(cursor is not None), query=query),
+                "next_cursor": next_cursor}
 
     def _research_help_summary(self, connection, row, *, include_latest=True):
         """Verify the issuing Owner's request artifact without preparing its lifecycle."""

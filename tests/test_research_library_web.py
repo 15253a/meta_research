@@ -33,6 +33,9 @@ def test_authenticated_user_can_explicitly_add_input_and_choose_output_language(
   assert leaf["kind"]=="HumanInput" and leaf["content_hash"]==value["content_hash"]
   questions=client.get("/api/v1/research-library/questions",params={"quest_ref":q.quest_ref}).json()
   assert questions["items"][0]["question_ref"]==q.question_ref
+  assert questions["items"][0]["history_reader"]["question_ref"]==q.question_ref
+  assert questions["items"][0]["history_reader"]["operation"]=="research_graph.question_history.read"
+  assert questions["items"][0]["reader"]["source_ref"]==q.question_ref
   history=client.get("/api/v1/research-library/questions",params={"quest_ref":q.quest_ref,"question_ref":q.question_ref})
   assert history.status_code==200 and history.json()["items"]==[]
   assert client.get("/api/v1/research-library/questions",params={"quest_ref":q.quest_ref,"question_ref":other.question_ref}).status_code==409
