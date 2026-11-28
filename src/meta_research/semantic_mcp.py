@@ -29,7 +29,13 @@ from meta_research.work_material_contract import (
     RUNTIME_MATERIAL_OPERATION_IDS,
 )
 from meta_research.tool_navigation import (
-    PURPOSES, call_tool, common_operations, operation_summary, purpose_overview, purpose_paths,
+    PURPOSES,
+    call_tool,
+    common_operations,
+    normalize_reader_call,
+    operation_summary,
+    purpose_overview,
+    purpose_paths,
 )
 
 
@@ -76,34 +82,14 @@ TOOL_DISCOVERY_OPERATION_IDS = (
 ROOT_AGENT_COMMON_OPERATION_IDS = (
     *TOOL_DISCOVERY_OPERATION_IDS,
     *RUNTIME_MATERIAL_OPERATION_IDS,
-    "research_memory.assets.page",
-    "research_memory.assets.lifecycle",
-    "research_memory.assets.current",
-    "research_memory.assets.intake",
-    "research_memory.assets.intake.reconcile",
-    "research_memory.assets.retire",
-    "research_memory.assets.retire.reconcile",
-    "research_graph.questions.page",
-    "research_graph.literature.page",
     "research_memory.content.read",
     "research_memory.creation_basis.read",
+    "human_interaction.read",
     "human_request.read",
     "human_request.responses.page",
     "human_collaboration.inputs.page",
     "human_collaboration.guidance.page",
     "human_collaboration.guidance.treatments.page",
-    "research_graph.baselines.page",
-    "research_graph.baselines.read",
-    "research_graph.target_formal_results.read",
-    "research_graph.formal_results.read",
-    "research_graph.question_history.read",
-    "research_graph.question_relations.read",
-    "research_graph.artifact_roles.adjust",
-    "research_graph.artifact_roles.adjust.reconcile",
-    *ROOT_AGENT_DATASET_OPERATION_IDS,
-    *ROOT_AGENT_ENVIRONMENT_OPERATION_IDS,
-    *ROOT_AGENT_LITERATURE_OPERATION_IDS,
-    *ROOT_AGENT_ACQUISITION_OPERATION_IDS,
     *ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS,
 )
 
@@ -116,6 +102,28 @@ _ROLE_ONLY_OPERATION_OWNERS: dict[str, frozenset[RootAgentKind]] = {
     for operation_id in ALL_ROOT_ROLE_OPERATION_IDS
     if operation_id not in ROOT_AGENT_COMMON_OPERATION_IDS
 }
+
+_HUMAN_INTERACTION_CONVERGED_LEGACY_IDS: frozenset[str] = frozenset(
+    {
+        "human_request.read",
+        "human_request.responses.page",
+        "human_collaboration.inputs.page",
+        "human_collaboration.guidance.page",
+        "human_collaboration.guidance.treatments.page",
+    }
+)
+
+_STAGE_CONTEXT_CONVERGED_LEGACY_IDS: frozenset[str] = frozenset(
+    {
+        "research_memory.creation_basis.read",
+        "research_memory.research_notes.read",
+        "research_graph.plan_evidence.page",
+        "research_memory.plan_evidence.read",
+        "research_memory.reasoning_evidence.read",
+        "research_graph.reasoning_context.read",
+        "research_graph.question_history.read",
+    }
+)
 
 _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
     {
@@ -137,6 +145,27 @@ _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
         "research_memory.snapshot.read",
         "agent_runtime.host_compute.observe",
         "research_graph.quest_receipt.verify",
+        # Wave 2B: reader-driven exact readers & secondary/specialized operations
+        # (all stay registered, authorized, callable directly / via returned readers, and in view="all_contracts")
+        "research_graph.datasets.read",
+        "research_graph.environments.read",
+        "research_graph.literature.read",
+        "research_graph.formal_results.read",
+        "research_graph.target_formal_results.read",
+        "research_graph.question_relations.read",
+        "research_graph.question_relations.record",
+        "research_graph.artifact_roles.adjust",
+        "research_graph.datasets.register_version",
+        "research_graph.datasets.reference",
+        "research_graph.datasets.derive",
+        "research_graph.environments.reference",
+        "research_graph.literature.reference",
+        "research_memory.assets.lifecycle",
+        "research_memory.assets.current",
+        "research_memory.assets.retire",
+        "advancement_engine.reasoning_stage_run.observe",
+        "agent_runtime.target_run.observe",
+        "assistant.content.generate",
     }
 )
 
@@ -568,7 +597,9 @@ class SemanticMcpGateway:
         if not isinstance(arguments, dict):
             return 200, _jsonrpc_error(request_id, -32602, "invalid_params")
         if operation_id == "tools.call":
-            problem = _schema_problem(arguments, call_tool()["inputSchema"])
+            normalized_call = normalize_reader_call(arguments)
+            checked_call = normalized_call if normalized_call is not None else arguments
+            problem = _schema_problem(checked_call, call_tool()["inputSchema"])
             if problem is not None:
                 return 200, {"jsonrpc": "2.0", "id": request_id,
                              "result": _contract_tool_error(
@@ -577,8 +608,8 @@ class SemanticMcpGateway:
                                  error_audit_store=self._error_audit_store)}
             # Select the original identity before all existing authorization,
             # validation and dispatch. Never recurse or create an effect identity.
-            operation_id = str(arguments["operation_id"])
-            arguments = arguments["arguments"]
+            operation_id = str(checked_call["operation_id"])
+            arguments = checked_call["arguments"]
         operation = self._operations.get(operation_id)
         if operation is None or operation_id not in operation_ids:
             if operation is not None and operation.access_mode in {"effect", "reconcile"}:
@@ -782,6 +813,8 @@ class SemanticMcpGateway:
                                       "description": "Default true: list only operations callable in the current session. Pass false (or view=all_contracts) to inspect cross-role contracts."},
                     "include_reconcile": {"type": "boolean", "default": False,
                                           "description": "Default false: hide .reconcile recovery twins and internal plumbing from default discovery. Pass true (or view=all_contracts) to include them."},
+                    "detail": {"type": "boolean", "default": False,
+                               "description": "Default false: return concise summaries. Pass true to include compact input_schema and returns summary inline on each item so callers can skip tools.contracts.read."},
                     "offset": {"type": "integer", "minimum": 0, "default": 0,
                                "description": "Entry offset. A nonzero offset requires this filtered page's catalog_hash."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20,
@@ -880,10 +913,15 @@ class SemanticMcpGateway:
                 if self._unavailable_reason(op.semantic_operation_id, context) is None
             ]
         if not include_internal:
+            hidden = set(_CATALOG_DEFAULT_HIDDEN_OPERATION_IDS)
+            if "human_interaction.read" in self._operations:
+                hidden.update(_HUMAN_INTERACTION_CONVERGED_LEGACY_IDS)
+            if "research_memory.stage_context.read" in self._operations:
+                hidden.update(_STAGE_CONTEXT_CONVERGED_LEGACY_IDS)
             operations = [
                 op
                 for op in operations
-                if op.semantic_operation_id not in _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS
+                if op.semantic_operation_id not in hidden
             ]
         if include_reconcile is False:
             operations = [op for op in operations if op.access_mode != "reconcile"]
@@ -950,10 +988,11 @@ class SemanticMcpGateway:
                       and (module is None or operation.owning_module == module)
                       and query in (operation.semantic_operation_id + " " + operation.owning_module + " " + operation.description).casefold()]
         view = "operations" if all_contracts else (raw_view or ("operations" if purpose or topic or query or module else "overview"))
+        detail = bool(arguments.get("detail", False))
         catalog_hash = canonical_hash({"grant": context.channel_grant_ref, "query": query, "owning_module": module,
             "purpose": purpose, "topic": topic, "view": raw_view or view,
             "callable_only": callable_only, "include_reconcile": include_reconcile,
-            "include_internal": include_internal,
+            "include_internal": include_internal, "detail": detail,
             "registered_catalog": self._catalog_hash,
             "operations": [operation.semantic_operation_id for operation in operations]})
         offset, limit = int(arguments.get("offset", 0)), int(arguments.get("limit", 20))
@@ -970,7 +1009,7 @@ class SemanticMcpGateway:
             }
             by_name = {op.semantic_operation_id: op for op in operations}
             overview_items = [
-                self._operation_summary(by_name[item["operation_id"]], context)
+                self._operation_summary(by_name[item["operation_id"]], context, detail=detail)
                 for item in common_operations(operations)
             ]
             enriched_purposes = []
@@ -1011,19 +1050,19 @@ class SemanticMcpGateway:
             }
         topics = sorted({t for operation in operations for p, t in purpose_paths(operation.semantic_operation_id, operation.owning_module, operation.access_mode)
                          if p == purpose}) if purpose else []
-        return {"items": [self._operation_summary(operation, context) for operation in operations[offset:offset + limit]],
-                "topics": [{"topic": value, "reader": {"operation": "tools.catalog.page", "arguments": {"purpose": purpose, "topic": value}}}
+        return {"items": [self._operation_summary(operation, context, detail=detail) for operation in operations[offset:offset + limit]],
+                "topics": [{"topic": value, "reader": {"operation_id": "tools.catalog.page", "arguments": {"purpose": purpose, "topic": value}}}
                            for value in topics],
                 "offset": offset, "next_offset": offset + limit if offset + limit < len(operations) else None,
                 "total": len(operations), "catalog_hash": catalog_hash}
 
     def _operation_summary(
-        self, operation: SemanticOperation, context: SemanticCallContext
+        self, operation: SemanticOperation, context: SemanticCallContext, *, detail: bool = False
     ) -> dict[str, object]:
         reason = self._unavailable_reason(operation.semantic_operation_id, context)
         owners = _ROLE_ONLY_OPERATION_OWNERS.get(operation.semantic_operation_id)
         return {
-            **operation_summary(operation),
+            **operation_summary(operation, detail=detail),
             "callable_in_current_session": reason is None,
             **({"owner_root_kinds": sorted(owners)} if owners else {}),
         }

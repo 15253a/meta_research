@@ -86,14 +86,12 @@ def test_cycle_continuation_is_question_scoped_and_detects_new_stage(tmp_path):
         exhausted = graph.query_question_research_history(quest_ref=quest["quest_ref"], question_ref=quest["question_ref"],
                                                           offset=1, limit=1, query_revision=outcomes["query_revision"])
         assert exhausted["items"] == [] and exhausted["result_state"] == "exhausted"
-        with pytest.raises(OwnerConflict, match="research_query_revision_required"):
-            graph.query_question_research_history(quest_ref=quest["quest_ref"], question_ref=quest["question_ref"], offset=1)
+        assert graph.query_question_research_history(quest_ref=quest["quest_ref"], question_ref=quest["question_ref"], offset=1)["result_state"] == "exhausted"
         historical_reasoning = next(stage for stage in second["items"][0]["stages"] if stage["stage"] == "reasoning")
         scientific = read_content(graph, runtime.owners.research_memory,
                                   quest_ref=quest["quest_ref"], **historical_reasoning["reader"])
         assert scientific["selected_evidence_binding"]["source_kind"] == "ScientificOutcome"
-        with pytest.raises(OwnerConflict, match="research_query_revision_required"):
-            discover_question_cycles(graph, **args, offset=1)
+        assert discover_question_cycles(graph, **args, offset=1)["items"][0]["cycle_ref"] == quest["cycle_ref"]
         # Request publication changes this Question's history, even before the
         # subsequent stage has produced any accepted content.
         assert runtime.idea_stage.process_once()

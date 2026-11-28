@@ -35,7 +35,9 @@ def _primary_paths(name: str, owner: str) -> tuple[tuple[str, str], ...]:
         return (("Tools", "Contracts"),)
     if name == "advancement_engine.research_time.read":
         return (("WF", "Research time and work planning"), ("HC", "Research time extensions"))
-    if name.startswith(("human_request.", "human_guidance.", "human_collaboration.")):
+    if name.startswith(("human_request.", "human_guidance.", "human_collaboration.", "human_interaction.")):
+        if name == "human_interaction.read":
+            return (("HC", "Requests and replies"), ("RG", "Human Interact"))
         paths = [("HC", "Requests and replies" if name.startswith("human_request.") else "Guidance and feedback")]
         if name in {
             "human_request.read",
@@ -86,26 +88,116 @@ def _clean_summary(description: str, *, max_chars: int = _SUMMARY_MAX_CHARS) -> 
     return clipped + "…"
 
 
-def operation_summary(operation) -> dict[str, object]:
-    return {
+_COMPACT_SCHEMA_KEYS = (
+    "type",
+    "enum",
+    "const",
+    "default",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+)
+
+
+def compact_input_schema(schema: object, *, depth: int = 0) -> dict[str, object]:
+    """Produce a compact input schema for inline catalog discovery without verbose prose."""
+    if not isinstance(schema, dict) or depth > 4:
+        return {}
+    compact: dict[str, object] = {}
+    for key in _COMPACT_SCHEMA_KEYS:
+        if key in schema:
+            compact[key] = schema[key]
+    required = schema.get("required")
+    if isinstance(required, list) and required:
+        compact["required"] = list(required)
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        compact["properties"] = {
+            prop_name: compact_input_schema(prop_schema, depth=depth + 1)
+            for prop_name, prop_schema in properties.items()
+        }
+    items = schema.get("items")
+    if isinstance(items, dict):
+        compact["items"] = compact_input_schema(items, depth=depth + 1)
+    return compact
+
+
+def normalize_reader_call(payload: object) -> dict[str, object] | None:
+    """Normalize canonical or legacy reader descriptors into {'operation_id', 'arguments'}.
+
+    Supported forms (canonical + one-version legacy compatibility):
+    1. Canonical: {'operation_id': '<op>', 'arguments': {...}}
+    2. Legacy operation+arguments: {'operation': '<op>', 'arguments': {...}}
+    3. Legacy operation/operation_id+args: {'operation'|'operation_id': '<op>', 'args': {...}}
+    4. Legacy flat top-level: {'operation'|'operation_id': '<op>', '<k>': ...}
+    Returns None for ambiguous, conflicting, or structurally invalid inputs.
+    """
+    if not isinstance(payload, dict):
+        return None
+    has_op_id = "operation_id" in payload
+    has_op = "operation" in payload
+    if has_op_id == has_op:
+        return None
+    op_key = "operation_id" if has_op_id else "operation"
+    op_val = payload[op_key]
+    if not isinstance(op_val, str) or not 1 <= len(op_val) <= 256:
+        return None
+    has_arguments = "arguments" in payload
+    has_args = "args" in payload
+    if has_arguments and has_args:
+        return None
+    if has_arguments:
+        if set(payload) != {op_key, "arguments"} or not isinstance(payload["arguments"], dict):
+            return None
+        return {"operation_id": op_val, "arguments": dict(payload["arguments"])}
+    if has_args:
+        if set(payload) != {op_key, "args"} or not isinstance(payload["args"], dict):
+            return None
+        return {"operation_id": op_val, "arguments": dict(payload["args"])}
+    flat_args = {key: value for key, value in payload.items() if key != op_key}
+    return {"operation_id": op_val, "arguments": flat_args}
+
+
+def operation_summary(operation, *, detail: bool = False) -> dict[str, object]:
+    summary: dict[str, object] = {
         "operation_id": operation.semantic_operation_id,
         "owning_module": operation.owning_module,
         "access_mode": operation.access_mode,
         "summary": _clean_summary(operation.description),
         "required_arguments": list(operation.input_schema.get("required", [])),
-        "contract_reader": {"operation": "tools.contracts.read", "arguments": {"operation_id": operation.semantic_operation_id}},
+        "contract_reader": {
+            "operation_id": "tools.contracts.read",
+            "arguments": {"operation_id": operation.semantic_operation_id},
+        },
         "reconciliation_operation_id": operation.reconciliation_operation_id,
     }
+    if detail:
+        summary["input_schema"] = compact_input_schema(operation.input_schema)
+        summary["returns"] = (
+            _clean_summary(operation.return_description)
+            if getattr(operation, "return_description", "")
+            else ""
+        )
+    return summary
 
 
 def purpose_overview(operations) -> list[dict[str, object]]:
     present = {purpose for op in operations for purpose, _ in purpose_paths(op.semantic_operation_id, op.owning_module, op.access_mode)}
     return [{"purpose": purpose, "summary": summary,
-             "reader": {"operation": "tools.catalog.page", "arguments": {"purpose": purpose}}}
+             "reader": {"operation_id": "tools.catalog.page", "arguments": {"purpose": purpose}}}
             for purpose, summary in PURPOSES.items() if purpose in present]
 
 
-def common_operations(operations):
+def common_operations(operations, *, detail: bool = False):
+    by_name = {op.semantic_operation_id: op for op in operations}
+    human_entry = (
+        "human_interaction.read"
+        if "human_interaction.read" in by_name
+        else "human_request.read"
+    )
     priority = (
         "research_memory.content.read",
         "research_graph.questions.page",
@@ -113,15 +205,14 @@ def common_operations(operations):
         "research_graph.datasets.page",
         "research_graph.environments.page",
         "research_graph.literature.page",
-        "human_request.read",
+        human_entry,
     )
-    by_name = {op.semantic_operation_id: op for op in operations}
-    return [operation_summary(by_name[name]) for name in priority if name in by_name]
+    return [operation_summary(by_name[name], detail=detail) for name in priority if name in by_name]
 
 
 def call_tool() -> dict[str, object]:
     # Transport projection, not a grant or a second semantic operation registry.
-    return {"name": "tools.call", "description": "Call one exact operation with its original arguments. Known readers can be called directly; otherwise use tools.catalog.page and tools.contracts.read as needed. The target's live grant, input/output contract, handler and errors apply unchanged.",
+    return {"name": "tools.call", "description": "Call one exact operation with its original arguments using canonical {operation_id, arguments} (legacy reader descriptors are also accepted). Known readers can be called directly; otherwise use tools.catalog.page(detail=true) or tools.contracts.read as needed. The target's live grant, input/output contract, handler and errors apply unchanged.",
             "inputSchema": {"type": "object", "additionalProperties": False,
                 "required": ["operation_id", "arguments"], "properties": {
                     "operation_id": {"type": "string", "minLength": 1, "maxLength": 256},

@@ -470,7 +470,7 @@ def test_external_content_generation_is_owner_gated_before_provider_call():
 @pytest.mark.parametrize(
     ("operation_id", "owner_kinds"),
     (
-        ("research_memory.stage_context.read", {"idea", "plan", "bundle", "reasoning"}),
+        ("research_graph.plan_evidence.page", {"plan"}),
         ("research_graph.reasoning_context.read", {"reasoning"}),
     ),
 )
@@ -631,6 +631,7 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
         "research_graph.question_relations.read",
         "research_graph.question_relations.record",
         "research_graph.question_relations.record.reconcile",
+        "human_interaction.read",
         "human_request.responses.page",
         "human_collaboration.inputs.page",
         "human_collaboration.guidance.page",

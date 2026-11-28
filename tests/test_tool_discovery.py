@@ -27,7 +27,7 @@ def test_purpose_paths_cover_each_registered_role_grant_without_expansion(tmp_pa
         reached = set()
         for purpose in overview["purposes"]:
             reader = purpose["reader"]
-            assert reader["operation"] == "tools.catalog.page"
+            assert reader["operation_id"] == "tools.catalog.page"
             reached.update(item["operation_id"] for item in
                 catalog_operations(gateway.dispatch, token.token, **reader["arguments"]))
         assert reached == available

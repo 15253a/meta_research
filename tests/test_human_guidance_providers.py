@@ -81,7 +81,10 @@ class _GuidanceRunner(_SignedRunner):
             "jsonrpc": "2.0", "id": 0, "method": "tools/list"})
         assert status == 200
         assert {item["name"] for item in catalog["result"]["tools"]} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
-        assert {item["operation_id"] for item in catalog_operations(self.runtime.harnesses.dispatch_mcp, token, purpose="HC")} >= {
+        default_hc_ops = {item["operation_id"] for item in catalog_operations(self.runtime.harnesses.dispatch_mcp, token, purpose="HC")}
+        assert default_hc_ops >= {"human_guidance.read", "human_guidance.feedback"}
+        assert not any(op.endswith(".reconcile") for op in default_hc_ops)
+        assert {item["operation_id"] for item in catalog_operations(self.runtime.harnesses.dispatch_mcp, token, purpose="HC", include_reconcile=True)} >= {
             "human_guidance.read", "human_guidance.feedback",
             "human_guidance.read.reconcile", "human_guidance.feedback.reconcile"}
         inbox = _tool(self.runtime, token, "human_guidance.read")

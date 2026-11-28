@@ -36,8 +36,7 @@ def test_question_page_binds_query_and_owner_state_not_other_quests(tmp_path):
         with pytest.raises(OwnerConflict, match='research_query_changed'):
             discover_questions(graph, memory, quest_ref=question.quest_ref,
                                offset=1, query_revision=first['query_revision'])
-        with pytest.raises(OwnerConflict, match='research_query_revision_required'):
-            discover_questions(graph, memory, quest_ref=question.quest_ref, offset=1)
+        assert discover_questions(graph, memory, quest_ref=question.quest_ref, offset=1)['result_state'] == 'exhausted'
     finally:
         runtime.close()
 

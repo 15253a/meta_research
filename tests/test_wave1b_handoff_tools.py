@@ -457,7 +457,7 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
             "research_graph.datasets.page",
             "research_graph.environments.page",
             "research_graph.literature.page",
-            "human_request.read",
+            "human_interaction.read",
         }
         hidden_plumbing = {
             "advancement_engine.bundle_stage_run.observe",
@@ -554,7 +554,7 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
         assert schemas["research_graph.plan_evidence.page"]["properties"]["limit"]["default"] == 32
         assert schemas["research_memory.plan_evidence.read"]["properties"]["offset"]["default"] == 0
         assert schemas["research_memory.plan_evidence.read"]["properties"]["limit"]["default"] == 8192
-        assert set(schemas["research_memory.stage_context.read"]["required"]) == {"context_pack_ref", "source"}
+        assert set(schemas["research_memory.stage_context.read"]["required"]) == {"source"}
         assert "offset" not in schemas["research_memory.stage_context.read"]["required"]
         assert "limit" not in schemas["research_memory.stage_context.read"]["required"]
         assert "path" not in schemas["research_memory.stage_context.read"]["required"]

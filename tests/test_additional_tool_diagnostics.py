@@ -124,13 +124,10 @@ def test_owner_pagination_details_survive_actual_reader_and_grant(tmp_path, read
         continued = _call(runtime, channel, operation, **arguments)
         assert not continued["isError"], continued
         if reader == "stage":
-            required = _call(runtime, channel, operation, **arguments, index_offset=1)
-            detail = required["structuredContent"]["details"]
-            assert required["structuredContent"]["code"] == "research_query_revision_required"
-            assert detail["next_action"] == "correct_input"
-            assert detail["feedback_stage_agent"] is True
-            assert detail["path"] == ["query_revision"]
-            assert "index_offset=0" in detail["correction"] and "offset=0" in detail["correction"]
+            # Omitting query_revision on index_offset > 0 succeeds (relieved in Wave 2B),
+            # while explicit query_revision still continues cleanly and detects Owner changes.
+            without_rev = _call(runtime, channel, operation, **arguments, index_offset=1)
+            assert not without_rev["isError"], without_rev
             revision = continued["structuredContent"]["index_page"]["query_revision"]
             next_page = _call(runtime, channel, operation, **arguments, index_offset=1, query_revision=revision)
             assert not next_page["isError"], next_page

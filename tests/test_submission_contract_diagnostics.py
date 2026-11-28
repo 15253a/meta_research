@@ -120,9 +120,10 @@ def test_guidance_read_names_missing_selection_before_effect_and_same_operation_
             operation_ids=tuple(item.semantic_operation_id for item in operations),
             root_kind="idea", phase="primary", guidance_binding=cut.binding)
         observed["errors"] = [
-            _call(gateway, channel, "human_guidance.read", **arguments)
-            for arguments in ({"effect_id": "original-read"}, {"offset": 1},
-                              {"delivery_ref": delivery.delivery_ref})]
+            _call(gateway, channel, "human_guidance.read", **{"effect_id": "original-read"}),
+            _call(gateway, channel, "human_guidance.read", **{"offset": 1}),
+            _call(gateway, channel, "human_guidance.read.reconcile", **{"delivery_ref": delivery.delivery_ref}),
+        ]
         observed["before"] = human.query_guidance_deliveries(observed["guide_ref"])
         command = {"delivery_ref": delivery.delivery_ref, "effect_id": "original-read"}
         observed["corrected"] = _call(gateway, channel, "human_guidance.read", **command)

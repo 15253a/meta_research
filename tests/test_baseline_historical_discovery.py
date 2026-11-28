@@ -101,8 +101,7 @@ def test_continuation_detects_insert_delete_and_scope_change_but_not_other_owner
     runtime, graph, quest, baseline, variant = completed_work
     _baseline(runtime, SimpleNamespace(quest_ref=quest), "newer-method", accepted_at=9999999999.0)
     first = graph.query_baselines(quest_ref=quest, limit=1)
-    with pytest.raises(OwnerConflict, match="research_query_revision_required"):
-        graph.query_baselines(quest_ref=quest, limit=1, offset=1)
+    assert graph.query_baselines(quest_ref=quest, limit=1, offset=1)["items"][0]["baseline_ref"] == baseline
     with runtime._database.write() as connection:
         connection.execute(text("UPDATE research_graph_state SET revision=revision+1 WHERE singleton='owner'"))
     second = graph.query_baselines(quest_ref=quest, limit=1, offset=1, query_revision=first["query_revision"])

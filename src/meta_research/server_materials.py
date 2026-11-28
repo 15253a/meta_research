@@ -247,14 +247,14 @@ class ServerFiles:
                 raise OwnerConflict("material_source_changed")
         return result
 
-    def read(self, selection, *, path: str, observation_ref: str, offset=0, max_bytes=65536):
+    def read(self, selection, *, path: str, observation_ref: str | None = None, offset=0, max_bytes=65536):
         if type(offset) is not int or not 0 <= offset <= 2**63 - 1 or type(max_bytes) is not int or not 1 <= max_bytes <= 65536:
             raise OwnerConflict("material_range_invalid")
         absolute = self._referenced_path(selection, path)
         with self._open_reference(selection, path) as (descriptor, before):
             if before["kind"] != "file":
                 raise OwnerConflict("material_file_required")
-            if before["observation_ref"] != observation_ref:
+            if observation_ref is not None and before["observation_ref"] != observation_ref:
                 raise OwnerConflict("material_source_changed")
             content = os.pread(descriptor, max_bytes, offset)
             if observation(os.fstat(descriptor)) != before:
