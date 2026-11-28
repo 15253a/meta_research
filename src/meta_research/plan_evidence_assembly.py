@@ -33,6 +33,8 @@ _TARGET_COMMIT_LOOKUP_CONFLICT_CODES = frozenset(
         "target_commit_query_invalid",
         "target_commit_evidence_authority_unavailable",
         "plan_evidence_catalog_pagination_required",
+        "plan_evidence_catalog_invalid",
+        "plan_evidence_source_invalid",
     }
 )
 _GENERIC_LOOKUP_CONFLICT_CODES = frozenset(
@@ -97,17 +99,35 @@ def normalize_selected_evidence_binding(
                     diagnostic=f"selected_evidence_bindings[{index}].source_binding must be a nonempty object.",
                 )
         elif key == "reader":
-            if (
-                not isinstance(value, dict)
-                or set(value) != {"operation", "args"}
-                or not _nonempty_str(value.get("operation"))
-                or not isinstance(value.get("args"), dict)
-                or not value["args"]
-            ):
+            if not isinstance(value, dict):
                 raise PlanContractError(
                     "plan_selected_evidence_invalid",
-                    diagnostic=f"selected_evidence_bindings[{index}].reader must be {{operation, args}}.",
+                    diagnostic=f"selected_evidence_bindings[{index}].reader must be {{operation, args}} or {{operation_id, arguments}}.",
                 )
+            keys = set(value)
+            if (
+                keys == {"operation", "args"}
+                and _nonempty_str(value.get("operation"))
+                and isinstance(value.get("args"), dict)
+                and value["args"]
+            ):
+                normalized[key] = deepcopy(value)
+            elif (
+                keys == {"operation_id", "arguments"}
+                and _nonempty_str(value.get("operation_id"))
+                and isinstance(value.get("arguments"), dict)
+                and value["arguments"]
+            ):
+                normalized[key] = {
+                    "operation": value["operation_id"],
+                    "args": deepcopy(value["arguments"]),
+                }
+            else:
+                raise PlanContractError(
+                    "plan_selected_evidence_invalid",
+                    diagnostic=f"selected_evidence_bindings[{index}].reader must be {{operation, args}} or {{operation_id, arguments}}.",
+                )
+            continue
         normalized[key] = deepcopy(value)
     return normalized
 
@@ -266,13 +286,13 @@ def assemble_selected_evidence_binding_list(
         seen_refs.add(ref)
         normalized_entries.append(entry)
 
-    # Identify refs needing live Owner resolution (partial entries not covered by frozen_catalog).
+    # Identify refs needing live Owner resolution (all entries not covered by frozen_catalog).
     target_wanted: set[str] = set()
     source_ref_hints: dict[str, str] = {}
     if research_graph is not None and quest_ref:
         for entry in normalized_entries:
             ref = cast(str, entry["evidence_ref"])
-            if ref in frozen_by_ref or is_complete_selected_evidence_binding(entry):
+            if ref in frozen_by_ref:
                 continue
             if ref.startswith("evidence_") or entry.get("source_kind") == "TargetCommit":
                 target_wanted.add(ref)
@@ -300,11 +320,8 @@ def assemble_selected_evidence_binding_list(
                 )
             )
             continue
-        if is_complete_selected_evidence_binding(entry):
-            assembled.append(entry)
-            continue
         if research_graph is None or not quest_ref:
-            # Adapter-only boundary without live RG: preserve normalized partial entry
+            # Adapter-only boundary without live RG: preserve normalized entry
             # so PlanStageWorker resolves it (and validate_plan_document fails closed if skipped).
             assembled.append(entry)
             continue

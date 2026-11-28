@@ -27093,13 +27093,13 @@ def _decode_bundle_value(value: object, annotation: object) -> object:
         if type(value) is not dict:
             raise TypeError("canonical record storage")
         record_fields = fields(annotation)
-        if annotation is AcceptedMeasurementClosure:
-            if "root_completion_receipt" not in value:
-                # Root completion added a wire discriminator without changing the
-                # canonical bytes of already-persisted native closures.
-                value = {**value, "root_completion_receipt": None}
-            if "measurement_unit_keys" not in value:
-                value = {**value, "measurement_unit_keys": []}
+        if (
+            annotation is AcceptedMeasurementClosure
+            and "root_completion_receipt" not in value
+        ):
+            # Root completion added a wire discriminator without changing the
+            # canonical bytes of already-persisted native closures.
+            value = {**value, "root_completion_receipt": None}
         if set(value) != {item.name for item in record_fields}:
             raise TypeError("record fields changed")
         hints = get_type_hints(annotation)
@@ -29837,11 +29837,6 @@ def _validate_persisted_target_terminal(
             or terminal.execution_fence_ref != final_handle.execution_fence_ref
             or terminal.experiment_keys != candidate.experiment_keys
             or terminal.measurement_unit_key != candidate.measurement_unit_keys[0]
-            or terminal.measurement_unit_keys != (
-                candidate.measurement_unit_keys
-                if len(candidate.measurement_unit_keys) > 1
-                else ()
-            )
             or terminal.held_fixed_bindings != candidate.held_fixed_bindings
             or terminal.implementation_revision_ref
             != current_preflight.implementation_revision_ref

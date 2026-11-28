@@ -11,7 +11,7 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 
 ## 1. 视角定位：RG 六入口与两类工作区
 
-- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Bundle 阶段重点看 `datasets`、`environments`、`baselines`、`human_requests`，快速定位精确数据版本、可复用脚本、运行环境与人类补给；需要复核历史实现或参数时按 `query` 精准检索并精读原件，严禁按创建时间忽略早期资产。
+- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Bundle 阶段重点看 `datasets`、`environments`、`baselines`、`human_requests`，快速定位精确数据版本、可复用脚本、运行环境与人类补给；需要复核历史实现或参数时按 `query` 精准检索并精读原件，若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包上述六入口按需继续，严禁按创建时间忽略早期资产。
 - **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读持久、不受 3 轮清理影响，试跑或改写前须复制到当前工作区；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可直接用原生文件工具查看本轮及前两轮的探索脚本与 Target 输出，但工作台临时路径不等于 Target 正式输入——凡需供下游 Target 冻结消费或跨轮正式复用的材料，必须先经 RM `intake` 入库。
 - **轻量前台交接**：沿用既有 `current_handoff_notes` / `scientific_handoff` 与 `StrategyUpdate.notes` 传递关键认识、取舍与限制，不重复转抄整包 Plan 或冗长过程日志。
 
@@ -19,7 +19,7 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 
 首轮完整理解已接纳 FormalPlan 的 obligations、coverage、gap Brief、notes 与完整采用来源（沿 `reuse_material_refs` 定位来源并按实际用途选用）。Bundle 为全部 Brief 推导 `required_measurement_unit_keys`（cells）与 `held_fixed_slots`，保留 Plan 原文承诺；未安排的 gap 不造虚假 Brief 或 Target。
 
-合理把握 Target 粒度：同一脚本或一次执行自然产出多个指标/多个 cell 时，可合并为单个 Target（`measurement_unit_keys` 可覆盖 1 个或多个所需 cell，主 cell 填在 `measurement_contract.measurement_unit_key`，同一 cell 不可跨 Target 重复），只在执行、资源或复现边界不同时拆分。`implementation_revision_ref` 可省略或填 `null`，由系统在执行后自动计算真实代码指纹；Baseline 草案保持合理方法信息，允许 Target 按真实实施细化或跨 Baseline 归属。按实际动作与 Quest 授权填写 `risk_class`；共享已接纳输入且无数据依赖的 Target 可并行派发。
+合理把握 Target 与 `cell` 粒度：严守 `1 Target = 1 cell` 硬契约（`measurement_unit_keys` 只填 1 个所需 cell 且须匹配 `measurement_contract.measurement_unit_key`，同一 cell 不可跨 Target 重复）。**`cell` 按独立执行/资源/复现边界切分，不要按单个指标或单条 run 切碎**：同脚本自然产出的多个指标直接放进同一 `cell` 的 `required_metrics`，同脚本对照/消融用同一 Target 内的多条 `formal_runs`，跨 Brief 共享的同一次实验在多份 Brief 中复用同一 `cell` 名称即可。`implementation_revision_ref` 可省略或填 `null`，由系统在执行后自动计算真实代码指纹；Baseline 草案保持合理方法信息，允许 Target 按真实实施细化或跨 Baseline 归属。按实际动作与 Quest 授权填写 `risk_class`；共享已接纳输入且无数据依赖的 Target 可并行派发。
 
 采用滚动推进：派发一批 Target 时保持 `strategy_complete=false`，待已派发 Target 完成并经 Owner 正式接纳 `TargetCommit` 后，根据真实结果与 `research_notes` 决定追加下一批、声明 `replan_required`（涉及冻结科学承诺实质变化时交 Reasoning 与后继 Cycle），或在全部所需 cells 已被覆盖后以 `candidates=[]`、`strategy_complete=true` 封口并交出完整汇总 notes。已启动的 `TargetRun` 沿既有运行观察、wake 或对账，不重复创建。
 

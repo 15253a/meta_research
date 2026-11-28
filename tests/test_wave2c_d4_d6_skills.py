@@ -66,594 +66,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ---------------------------------------------------------------------------
-# D4: Multi-cell single Target tests
-# ---------------------------------------------------------------------------
-
-
-def test_d4_multi_cell_target_contract_and_rolling_strategy_accepts_multiple_cells_and_keeps_invariants() -> None:
-    from test_bundle_target_contract import _candidate, _contract, _plan, _update
-
-    plan, contract = _contract()
-    multi = _candidate(contract, "target-ab", "cell-a")
-    multi["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-b"]
-
-    parsed = formal_target_candidate_from_dict(multi, completion_contract=contract)
-    assert parsed.candidate.measurement_unit_keys == ("cell-a", "cell-b")
-    assert parsed.measurement_contract.measurement_unit_key == "cell-a"
-
-    # Schema allows >= 1 measurement_unit_keys (no maxItems: 1).
-    candidate_schema = _formal_target_candidate_schema(_bundle_template_request())["properties"]["candidate"]
-    cells_schema = candidate_schema["properties"]["measurement_unit_keys"]
-    assert cells_schema.get("minItems") == 1
-    assert cells_schema.get("maxItems") is None or cells_schema["maxItems"] > 1
-
-    # Rolling strategy completes cleanly with 1 multi-cell Target covering both required cells of experiment-a.
-    state = start_rolling_strategy(contract)
-    update = strategy_update_from_dict(
-        _update(1, [multi], complete=True),
-        completion_contract=contract,
-    )
-    completed = apply_strategy_update(state, update, completion_contract=contract)
-    assert completed.strategy.strategy_complete is True
-    assert completed.candidates[0].candidate.measurement_unit_keys == ("cell-a", "cell-b")
-
-    # validate_target_plan + rolling_strategy_state round-trip accept a multi-cell initial strategy.
-    state_dict = rolling_strategy_state_to_dict(completed, completion_contract=contract)
-    reparsed_state = rolling_strategy_state_from_dict(state_dict, completion_contract=contract)
-    assert reparsed_state == completed
-
-    target_plan = {
-        "schema_ref": TARGET_PLAN_SCHEMA_REF,
-        "kind": "TargetPlan",
-        "formal_plan_ref": "formal_plan:d4-test",
-        "context_pack_ref": "context_pack:d4-test",
-        "completion_contract": normalized_completion_contract_to_dict(contract),
-        "initial_strategy_update": _update(1, [multi], complete=True),
-        "source_bindings": {
-            "formal_plan_ref": "formal_plan:d4-test",
-            "plan_document_hash": contract.plan_document_hash,
-            "context_pack_ref": "context_pack:d4-test",
-            "context_pack_hash": "0" * 64,
-        },
-        "notes": "Single script produces both cell-a and cell-b.",
-    }
-    plan_hash = validate_target_plan(
-        target_plan,
-        formal_plan_ref="formal_plan:d4-test",
-        context_pack_ref="context_pack:d4-test",
-        context_pack_hash="0" * 64,
-        plan_document=plan,
-    )
-    assert len(plan_hash) == 64
-
-    # Multi-experiment candidate covering distinct required cells from two experiments.
-    two_exp_plan = _plan(second_experiment=True)
-    two_exp_contract = build_normalized_completion_contract(
-        two_exp_plan,
-        (
-            {
-                "experiment_key": "experiment-a",
-                "held_fixed_slots": ["shared-model"],
-                "required_measurement_unit_keys": ["cell-a"],
-            },
-            {
-                "experiment_key": "experiment-b",
-                "held_fixed_slots": ["shared-model"],
-                "required_measurement_unit_keys": ["cell-c"],
-            },
-        ),
-    )
-    joint = _candidate(
-        two_exp_contract,
-        "target-joint",
-        "cell-a",
-        experiment_keys=("experiment-a", "experiment-b"),
-    )
-    joint["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-c"]
-    joint_update = strategy_update_from_dict(
-        _update(1, [joint], complete=True),
-        completion_contract=two_exp_contract,
-    )
-    joint_state = apply_strategy_update(
-        start_rolling_strategy(two_exp_contract),
-        joint_update,
-        completion_contract=two_exp_contract,
-    )
-    assert joint_state.strategy.strategy_complete is True
-
-    # Invariant 1: Empty measurement_unit_keys still rejected.
-    empty = copy.deepcopy(multi)
-    empty["candidate"]["measurement_unit_keys"] = []
-    with pytest.raises(BundleTargetContractError):
-        formal_target_candidate_from_dict(empty, completion_contract=contract)
-
-    # Invariant 2: Duplicate cell within same candidate still rejected.
-    dup_inner = copy.deepcopy(multi)
-    dup_inner["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-a"]
-    with pytest.raises(BundleTargetContractError):
-        formal_target_candidate_from_dict(dup_inner, completion_contract=contract)
-
-    # Invariant 3: Unrequired cell still rejected.
-    unrequired = copy.deepcopy(multi)
-    unrequired["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-not-in-brief"]
-    with pytest.raises(BundleTargetContractError, match="candidate_measurement_cell_not_required"):
-        formal_target_candidate_from_dict(unrequired, completion_contract=contract)
-
-    # Invariant 4: Experiment with zero covered cells in a multi-experiment candidate still rejected.
-    uncovered_exp = _candidate(
-        two_exp_contract,
-        "target-uncovered-exp",
-        "cell-a",
-        experiment_keys=("experiment-a", "experiment-b"),
-    )
-    uncovered_exp["candidate"]["measurement_unit_keys"] = ["cell-a"]
-    with pytest.raises(BundleTargetContractError, match="candidate_measurement_cell_not_required"):
-        formal_target_candidate_from_dict(uncovered_exp, completion_contract=two_exp_contract)
-
-    # Invariant 5: Same cell appearing in two different Targets still strictly rejected.
-    three_cell_contract = build_normalized_completion_contract(
-        plan,
-        (
-            {
-                "experiment_key": "experiment-a",
-                "held_fixed_slots": ["shared-model"],
-                "required_measurement_unit_keys": ["cell-a", "cell-b", "cell-c"],
-            },
-        ),
-    )
-    t1 = _candidate(three_cell_contract, "target-1", "cell-a")
-    t1["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-b"]
-    t2 = _candidate(three_cell_contract, "target-2", "cell-b")
-    t2["candidate"]["measurement_unit_keys"] = ["cell-b", "cell-c"]
-    overlap_update = strategy_update_from_dict(
-        _update(1, [t1, t2], complete=False),
-        completion_contract=three_cell_contract,
-    )
-    with pytest.raises(BundleTargetContractError, match="measurement_cell_appears_in_two_targets"):
-        apply_strategy_update(
-            start_rolling_strategy(three_cell_contract),
-            overlap_update,
-            completion_contract=three_cell_contract,
-        )
-
-    # Invariant 6: strategy_complete=True still fails if any required cell is missing.
-    incomplete_update = strategy_update_from_dict(
-        _update(1, [t1], complete=True),
-        completion_contract=three_cell_contract,
-    )
-    with pytest.raises(BundleTargetContractError, match="completed_strategy_cell_coverage_invalid"):
-        apply_strategy_update(
-            start_rolling_strategy(three_cell_contract),
-            incomplete_update,
-            completion_contract=three_cell_contract,
-        )
-
-
-def test_d4_bundle_completion_multi_cell_closure_realizes_all_covered_cells_and_preserves_wire_compat() -> None:
-    from test_bundle_completion_contract import _candidate, _closure, _plan
-
-    request, plan = _plan({"experiment-a": ("cell-a", "cell-b")})
-    briefs = {brief.experiment_key: brief for brief in plan.briefs}
-    candidate = _candidate("target-ab", ("experiment-a",), ("cell-a", "cell-b"))
-
-    assert verify_candidate(candidate, briefs) == {"shared-model": "implementation-shared"}
-    verify_completion_cells(plan, {"target-ab": candidate})
-
-    # Duplicate cell across two targets still rejected in bundle_completion.
-    t_dup = _candidate("target-b", ("experiment-a",), ("cell-b",))
-    with pytest.raises(BundleProtocolError, match="appears in two Targets"):
-        verify_completion_cells(plan, {"target-ab": candidate, "target-b": t_dup})
-
-    # Single-cell closure preserves byte-for-byte wire compat (omits empty measurement_unit_keys).
-    single_closure = _closure("target-a", ("experiment-a",), "cell-a")
-    assert "measurement_unit_keys" not in projection_plain_value(single_closure)
-    single_digest = validate_closed_bundle_projection(single_closure)
-    single_doc = canonical_projection_bytes(single_closure).decode("utf-8")
-    assert _stored_bundle_record(single_doc, single_digest, AcceptedMeasurementClosure, "invalid") == single_closure
-    assert _decode_stored_record(single_doc, single_digest, AcceptedMeasurementClosure) == single_closure
-
-    # Non-canonical 1-element measurement_unit_keys on a single-cell closure must fail closed.
-    non_canonical_single = replace(single_closure, measurement_unit_keys=("cell-a",))
-    with pytest.raises(
-        BundleProtocolError,
-        match="single-cell measurement closure must omit measurement_unit_keys",
-    ):
-        verify_accepted_closure(non_canonical_single, briefs)
-
-    # Multi-cell closure realizes both cell-a and cell-b, builds realized report, and roundtrips cleanly.
-    multi_closure = replace(
-        single_closure,
-        target_ref="target-ab",
-        measurement_unit_keys=("cell-a", "cell-b"),
-    )
-    verify_accepted_closure(multi_closure, briefs)
-    assert result_sets(plan, {"target-ab": multi_closure}) == (("experiment-a",), ())
-    report = build_report("realized", request, plan, {"target-ab": multi_closure})
-    assert report.disposition == "realized"
-    assert report.realized_experiment_keys == ("experiment-a",)
-    assert report.remaining_experiment_keys == ()
-
-    multi_digest = validate_closed_bundle_projection(multi_closure)
-    multi_doc = canonical_projection_bytes(multi_closure).decode("utf-8")
-    assert _stored_bundle_record(multi_doc, multi_digest, AcceptedMeasurementClosure, "invalid") == multi_closure
-    assert _decode_stored_record(multi_doc, multi_digest, AcceptedMeasurementClosure) == multi_closure
-
-
-def test_d4_end_to_end_multi_cell_target_graph_check_result_finalizer_and_target_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    from test_target_launch_admission import _ready_launch
-    from test_target_root_finalizer import (
-        _CurrentBindingBundleSkill,
-        _EvidenceReader,
-        _current_bundle_runtime,
-        _root_finalizer_fixture,
-    )
-
-    class _MultiCellBundleSkill(_CurrentBindingBundleSkill):
-        def _target_plan(self, request):
-            plan = super()._target_plan(request)
-            exp = plan["completion_contract"]["experiments"][0]
-            exp["brief"]["required_measurement_unit_keys"] = ["cell:primary", "cell:secondary"]
-            cand = plan["initial_strategy_update"]["candidates"][0]
-            cand["candidate"]["measurement_unit_keys"] = ["cell:primary", "cell:secondary"]
-            cand["measurement_contract"]["measurement_unit_key"] = "cell:primary"
-            plan["initial_strategy_update"]["strategy_complete"] = True
-            return plan
-
-    runtime = _current_bundle_runtime(tmp_path / "d4-e2e", bundle_skill=_MultiCellBundleSkill())
-    try:
-        ready = _ready_launch(runtime)
-        runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(
-            tmp_path / "d4-e2e-unused",
-            runtime=runtime,
-            ready=ready,
-        )
-        # Verify Target candidate in RG carries both cells.
-        projection = runtime.owners.research_graph.query_target_candidate_projection(target_ref=handle.target_ref)
-        assert projection is not None
-        assert projection.candidate.measurement_unit_keys == ("cell:primary", "cell:secondary")
-        assert authority.measurement_unit_key == "cell:primary"
-
-        # Write a multi-run outputs/result.json covering both metrics/cells and validate via --check-result.
-        required_keys = list(authority.measurement_contract.protocol_version.required_metric_keys)
-        metrics_1 = {key: 0.91 + 0.01 * idx for idx, key in enumerate(required_keys)}
-        metrics_2 = {key: 0.85 + 0.01 * idx for idx, key in enumerate(required_keys)}
-        result_path = workspace / "outputs" / "result.json"
-        result_doc = json.loads(result_path.read_text(encoding="utf-8"))
-        result_doc["metrics"] = metrics_1
-        result_doc["formal_runs"] = [
-            {
-                "run_key": "cell-primary-run",
-                "artifact_paths": ["logs/train.log"],
-                "checkpoint_paths": result_doc["formal_runs"][0]["checkpoint_paths"],
-                "evaluations": [{"attempt_key": "eval-primary", "metrics": metrics_1, "artifact_paths": []}],
-            },
-            {
-                "run_key": "cell-secondary-run",
-                "artifact_paths": ["logs/train.log"],
-                "checkpoint_paths": [],
-                "evaluations": [{"attempt_key": "eval-secondary", "metrics": metrics_2, "artifact_paths": []}],
-            },
-        ]
-        result_path.write_text(canonical_json(result_doc), encoding="utf-8")
-
-        monkeypatch.chdir(workspace)
-        proto_arg = canonical_json({
-            "protocol_version_ref": authority.identities.protocol_version_ref,
-            "result_schema_ref": authority.measurement_contract.result_schema_ref,
-            "required_metric_keys": required_keys,
-            "optional_metric_keys": list(authority.measurement_contract.protocol_version.optional_metric_keys),
-        })
-        assert check_result_main(["--check-result", proto_arg]) == 0
-        check_out = json.loads(capsys.readouterr().out)
-        assert check_out["status"] == "keys_match"
-
-        # Finalize through real RM + real RG accept_target_commit_from_root_completion.
-        finalizer = TargetRunFinalizer(
-            lifecycle=lifecycle,
-            memory=memory,
-            workspace_resolver=runtime.target_run_authorities.agent_runtime,
-            evidence_reader=_EvidenceReader(evidence),
-            measurement_authority=runtime.owners.research_graph,
-            graph_authority=runtime.owners.research_graph,
-        )
-        outcome = finalizer.finalize(handle=handle, evidence=evidence)
-        assert outcome.status == "completed", outcome
-        assert outcome.target_commit_ref is not None
-
-        runtime.owners.agent_runtime.publish_target_root_completion(
-            target_ref=handle.target_ref,
-            completion_ref=outcome.completion_ref,
-            target_commit_ref=outcome.target_commit_ref,
-        )
-        transition = runtime.owners.research_graph.query_target_root_commit_transition(handle.target_ref)
-        assert transition is not None
-        terminal = transition.canonical_terminal
-        assert isinstance(terminal, AcceptedMeasurementClosure)
-        assert terminal.measurement_unit_key == "cell:primary"
-        assert terminal.measurement_unit_keys == ("cell:primary", "cell:secondary")
-
-        # FormalPlan projection realizes the multi-cell experiment from this single TargetCommit!
-        plan_proj = runtime.owners.research_graph.query_target_formal_plan_projection(graph_ref=authority.graph_ref)
-        assert plan_proj is not None
-        realized, remaining = result_sets(plan_proj.formal_plan, {handle.target_ref: terminal})
-        assert len(realized) == 1 and remaining == ()
-
-        # Advance real BundleStageWorker to realized StageCommit via AgentRuntime.accept_bundle_report!
-        for _ in range(12):
-            if runtime.bundle_stage.query_current()["stage_commit"] is not None:
-                break
-            assert runtime.bundle_stage.process_once()
-        bundle_current = runtime.bundle_stage.query_current()
-        bundle_commit = bundle_current["stage_commit"]
-        assert bundle_commit is not None
-        assert bundle_commit["disposition"] == "completed"
-        assert bundle_commit["outcome_kind"] == "BundleReport"
-        assert bundle_current["bundle_report"]["disposition"] == "realized"
-
-        # Verify real SQLite TargetCommitEvidenceCatalog ref-only backfill & cross-Quest isolation.
-        graph_record = runtime.owners.research_graph.query_target_graph(
-            bundle_current["stage_run_request"]["request_ref"]
-        )
-        assert graph_record is not None
-        _, real_catalog = runtime.owners.research_graph.query_plan_evidence_page(
-            quest_ref=graph_record.quest_ref,
-        )
-        assert real_catalog
-        real_ev_ref = str(real_catalog[0]["evidence_ref"])
-        assembled_real = assemble_plan_selected_evidence_bindings(
-            {"source_bindings": {"selected_evidence_bindings": [{"evidence_ref": real_ev_ref}]}},
-            research_graph=runtime.owners.research_graph,
-            quest_ref=graph_record.quest_ref,
-        )
-        assert assembled_real["source_bindings"]["selected_evidence_bindings"][0]["source_kind"] == "TargetCommit"
-        assert assembled_real["source_bindings"]["selected_evidence_bindings"][0]["source_ref"] == outcome.target_commit_ref
-        with pytest.raises(PlanContractError, match="plan_selected_evidence_unknown"):
-            assemble_plan_selected_evidence_bindings(
-                {"source_bindings": {"selected_evidence_bindings": [{"evidence_ref": real_ev_ref}]}},
-                research_graph=runtime.owners.research_graph,
-                quest_ref="quest_foreign_other",
-            )
-    finally:
-        runtime.close()
-
-
-def test_d4_rg_root_commit_transition_binds_terminal_measurement_unit_keys_to_target_spec(
-    tmp_path: Path,
-) -> None:
-    from sqlalchemy import text
-    from test_target_launch_admission import _ready_launch
-    from test_target_root_finalizer import (
-        _CurrentBindingBundleSkill,
-        _EvidenceReader,
-        _current_bundle_runtime,
-        _root_finalizer_fixture,
-    )
-
-    def _tamper_terminal_unit_keys(
-        runtime, *, target_ref: str, original_terminal: AcceptedMeasurementClosure, unit_keys: tuple[str, ...],
-    ) -> None:
-        tampered_terminal = replace(original_terminal, measurement_unit_keys=unit_keys)
-        tampered_json = canonical_projection_bytes(tampered_terminal).decode("utf-8")
-        tampered_hash = validate_closed_bundle_projection(tampered_terminal)
-        with runtime.owners.research_graph._database.fenced_write() as connection:
-            commit_row = connection.execute(
-                text("SELECT * FROM rg_target_commits WHERE target_ref = :target_ref"),
-                {"target_ref": target_ref},
-            ).first()
-            assert commit_row is not None
-            closure = json.loads(commit_row.closure_json)
-            closure["accepted_measurement"] = projection_plain_value(tampered_terminal)
-            closure_json = canonical_json(closure)
-            closure_hash = canonical_hash(closure)
-            receipt_hash = _receipt_hash(
-                TARGET_COMMIT_RECEIPT_KIND,
-                commit_row.commit_ref,
-                {
-                    "target_ref": commit_row.target_ref,
-                    "target_run_ref": commit_row.target_run_ref,
-                    "evaluation_attempt_ref": commit_row.evaluation_attempt_ref,
-                    "target_spec_hash": commit_row.target_spec_hash,
-                    "closure_hash": closure_hash,
-                    "result_disposition": commit_row.result_disposition,
-                },
-            )
-            connection.execute(
-                text(
-                    "UPDATE rg_target_root_measurements "
-                    "SET accepted_measurement_json = :am_json, accepted_measurement_hash = :am_hash "
-                    "WHERE target_ref = :target_ref"
-                ),
-                {"am_json": tampered_json, "am_hash": tampered_hash, "target_ref": target_ref},
-            )
-            connection.execute(
-                text(
-                    "UPDATE rg_target_commits "
-                    "SET closure_json = :c_json, closure_hash = :c_hash, receipt_hash = :r_hash "
-                    "WHERE target_ref = :target_ref"
-                ),
-                {"c_json": closure_json, "c_hash": closure_hash, "r_hash": receipt_hash, "target_ref": target_ref},
-            )
-
-    class _MultiCellBundleSkill(_CurrentBindingBundleSkill):
-        def _target_plan(self, request):
-            plan = super()._target_plan(request)
-            exp = plan["completion_contract"]["experiments"][0]
-            exp["brief"]["required_measurement_unit_keys"] = ["cell:primary", "cell:secondary"]
-            cand = plan["initial_strategy_update"]["candidates"][0]
-            cand["candidate"]["measurement_unit_keys"] = ["cell:primary", "cell:secondary"]
-            cand["measurement_contract"]["measurement_unit_key"] = "cell:primary"
-            plan["initial_strategy_update"]["strategy_complete"] = True
-            return plan
-
-    # Case A & B: Multi-cell Target rejects extra cell AND silently dropped ().
-    multi_rt = _current_bundle_runtime(tmp_path / "d4-rg-tamper-multi", bundle_skill=_MultiCellBundleSkill())
-    try:
-        ready = _ready_launch(multi_rt)
-        multi_rt, lifecycle, memory, _authority, handle, _ws, evidence = _root_finalizer_fixture(
-            tmp_path / "d4-rg-tamper-multi-unused", runtime=multi_rt, ready=ready,
-        )
-        outcome = TargetRunFinalizer(
-            lifecycle=lifecycle,
-            memory=memory,
-            workspace_resolver=multi_rt.target_run_authorities.agent_runtime,
-            evidence_reader=_EvidenceReader(evidence),
-            measurement_authority=multi_rt.owners.research_graph,
-            graph_authority=multi_rt.owners.research_graph,
-        ).finalize(handle=handle, evidence=evidence)
-        assert outcome.status == "completed"
-        baseline = multi_rt.owners.research_graph._query_target_root_commit_transition(handle.target_ref)
-        assert baseline is not None
-        assert baseline.canonical_terminal.measurement_unit_keys == ("cell:primary", "cell:secondary")
-
-        # Extra unrequested cell must fail closed.
-        _tamper_terminal_unit_keys(
-            multi_rt,
-            target_ref=handle.target_ref,
-            original_terminal=baseline.canonical_terminal,
-            unit_keys=("cell:primary", "cell:secondary", "cell:extra"),
-        )
-        with pytest.raises(OwnerConflict, match="target_root_commit_transition_invalid"):
-            multi_rt.owners.research_graph._query_target_root_commit_transition(handle.target_ref)
-
-        # Silently dropped () on a multi-cell Target must fail closed.
-        _tamper_terminal_unit_keys(
-            multi_rt,
-            target_ref=handle.target_ref,
-            original_terminal=baseline.canonical_terminal,
-            unit_keys=(),
-        )
-        with pytest.raises(OwnerConflict, match="target_root_commit_transition_invalid"):
-            multi_rt.owners.research_graph._query_target_root_commit_transition(handle.target_ref)
-    finally:
-        multi_rt.close()
-
-    # Case C: Single-cell Target rejects non-canonical 1-element (cell,).
-    single_rt = _current_bundle_runtime(tmp_path / "d4-rg-tamper-single", bundle_skill=_CurrentBindingBundleSkill())
-    try:
-        ready = _ready_launch(single_rt)
-        single_rt, lifecycle, memory, _authority, handle, _ws, evidence = _root_finalizer_fixture(
-            tmp_path / "d4-rg-tamper-single-unused", runtime=single_rt, ready=ready,
-        )
-        outcome = TargetRunFinalizer(
-            lifecycle=lifecycle,
-            memory=memory,
-            workspace_resolver=single_rt.target_run_authorities.agent_runtime,
-            evidence_reader=_EvidenceReader(evidence),
-            measurement_authority=single_rt.owners.research_graph,
-            graph_authority=single_rt.owners.research_graph,
-        ).finalize(handle=handle, evidence=evidence)
-        assert outcome.status == "completed"
-        baseline = single_rt.owners.research_graph._query_target_root_commit_transition(handle.target_ref)
-        assert baseline is not None
-        assert baseline.canonical_terminal.measurement_unit_keys == ()
-        primary_cell = baseline.canonical_terminal.measurement_unit_key
-
-        _tamper_terminal_unit_keys(
-            single_rt,
-            target_ref=handle.target_ref,
-            original_terminal=baseline.canonical_terminal,
-            unit_keys=(primary_cell,),
-        )
-        with pytest.raises(OwnerConflict, match="target_root_commit_transition_invalid"):
-            single_rt.owners.research_graph._query_target_root_commit_transition(handle.target_ref)
-    finally:
-        single_rt.close()
-
-
-def test_d4_ar_persisted_terminal_validator_enforces_exact_measurement_unit_keys() -> None:
-    from test_bundle_completion_contract import _candidate, _closure, _plan
-
-    _request, plan = _plan({"experiment-a": ("cell-a", "cell-b", "cell-other")})
-    multi_candidate = _candidate("target-ab", ("experiment-a",), ("cell-a", "cell-b"))
-    single_candidate = _candidate("target-a", ("experiment-a",), ("cell-a",))
-
-    def _handoff_for(terminal: AcceptedMeasurementClosure):
-        preflight = SimpleNamespace(
-            implementation_revision_ref=terminal.implementation_revision_ref,
-            review_scope=SimpleNamespace(
-                candidate_revision_binding=SimpleNamespace(content_hash_ref=terminal.implementation_provenance_refs[1]),
-            ),
-            implementation_acceptance_receipt=SimpleNamespace(receipt_ref=terminal.implementation_provenance_refs[2]),
-            code_review=terminal.code_review,
-        )
-        handle = SimpleNamespace(
-            target_ref=terminal.target_ref,
-            target_run_ref=terminal.target_run_ref,
-            execution_attempt_ref=terminal.execution_attempt_ref,
-            execution_fence_ref=terminal.execution_fence_ref,
-        )
-        return SimpleNamespace(terminal=terminal, code_review_preflights=(preflight,)), handle
-
-    base = _closure("target-ab", ("experiment-a",), "cell-a")
-    base = replace(
-        base,
-        implementation_provenance_refs=(
-            base.implementation_revision_ref,
-            "content-hash-1",
-            "receipt-impl-1",
-        ),
-    )
-
-    # Multi-cell candidate accepts exact ("cell-a", "cell-b").
-    good_multi = replace(base, measurement_unit_keys=("cell-a", "cell-b"))
-    handoff, handle = _handoff_for(good_multi)
-    _validate_persisted_target_terminal(
-        handoff,
-        candidate=multi_candidate,
-        formal_plan=plan,
-        final_handle=handle,
-        measurement_transition_verified=True,
-    )
-
-    # Multi-cell candidate rejects dropped measurement_unit_keys=().
-    dropped_multi = replace(base, measurement_unit_keys=())
-    handoff, handle = _handoff_for(dropped_multi)
-    with pytest.raises(OwnerConflict, match="target_run_handoff_terminal_invalid"):
-        _validate_persisted_target_terminal(
-            handoff,
-            candidate=multi_candidate,
-            formal_plan=plan,
-            final_handle=handle,
-            measurement_transition_verified=True,
-        )
-
-    # Multi-cell candidate rejects mismatched second cell ("cell-a", "cell-other").
-    wrong_multi = replace(base, measurement_unit_keys=("cell-a", "cell-other"))
-    handoff, handle = _handoff_for(wrong_multi)
-    with pytest.raises(OwnerConflict, match="target_run_handoff_terminal_invalid"):
-        _validate_persisted_target_terminal(
-            handoff,
-            candidate=multi_candidate,
-            formal_plan=plan,
-            final_handle=handle,
-            measurement_transition_verified=True,
-        )
-
-    # Single-cell candidate accepts () and rejects non-canonical ("cell-a",).
-    good_single = replace(base, target_ref="target-a", measurement_unit_keys=())
-    handoff, handle = _handoff_for(good_single)
-    _validate_persisted_target_terminal(
-        handoff,
-        candidate=single_candidate,
-        formal_plan=plan,
-        final_handle=handle,
-        measurement_transition_verified=True,
-    )
-    bad_single = replace(good_single, measurement_unit_keys=("cell-a",))
-    handoff, handle = _handoff_for(bad_single)
-    with pytest.raises(OwnerConflict, match="target_run_handoff_terminal_invalid"):
-        _validate_persisted_target_terminal(
-            handoff,
-            candidate=single_candidate,
-            formal_plan=plan,
-            final_handle=handle,
-            measurement_transition_verified=True,
-        )
-
-
-# ---------------------------------------------------------------------------
 # D6: selected_evidence_bindings auto-backfill + strict anti-forgery tests
 # ---------------------------------------------------------------------------
 
@@ -941,7 +353,7 @@ def test_d6_end_to_end_plan_stage_auto_backfills_all_source_kinds_and_rejects_fo
             plan_skill.target_evidence_ref = str(submitted["input_ref"])
         elif kind == "LiteratureSnapshot":
             page = discover_literature(runtime.owners.research_graph, runtime.owners.research_memory, quest_ref=quest_ref)
-            rev_ref = page["items"][0]["reader"]["version_ref"]
+            rev_ref = page["items"][0]["reader"].get("arguments", page["items"][0]["reader"])["version_ref"]
             revision = runtime.owners.research_memory.query_question_literature_revision_ref(
                 question_ref=page["items"][0]["question_ref"],
                 revision_ref=rev_ref,
@@ -1311,3 +723,294 @@ def test_wave2c_research_guidance_long_wait_agent_discipline() -> None:
     assert "300" in body and "600" in body
     assert "10 秒" in body or "10s" in body
     assert "list_agents" in body
+
+
+def test_patch_d4_reverted_to_single_cell_per_target_with_bundle_skill_guidance() -> None:
+    from test_bundle_target_contract import _candidate, _contract
+
+    _plan, contract = _contract()
+    multi = _candidate(contract, "target-ab", "cell-a")
+    multi["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-b"]
+    with pytest.raises(BundleTargetContractError):
+        formal_target_candidate_from_dict(multi, completion_contract=contract)
+
+    candidate_schema = _formal_target_candidate_schema(_bundle_template_request())["properties"]["candidate"]
+    assert candidate_schema["properties"]["measurement_unit_keys"].get("maxItems") == 1
+
+    bundle_skill_md = (REPO_ROOT / "src/meta_research/skills/bundle_stage/SKILL.md").read_text(encoding="utf-8")
+    bundle_contract_md = (
+        REPO_ROOT / "src/meta_research/skills/bundle_stage/references/contract.md"
+    ).read_text(encoding="utf-8")
+    for text_body in (bundle_skill_md, bundle_contract_md):
+        assert "1 个所需 cell" in text_body or "单一所需 cell" in text_body
+        assert "required_metrics" in text_body
+        assert "formal_runs" in text_body
+
+
+def test_patch_plan_accepts_canonical_operation_id_arguments_reader_and_normalizes(tmp_path: Path) -> None:
+    from jsonschema import Draft202012Validator
+    from meta_research.idea_skill import _compile_codex_output_schema, _decode_codex_provider_output
+    from meta_research.plan_skill import (
+        _encode_file_binding_objects,
+        _plan_envelope_schema,
+        _schema_template_request as _plan_template_request,
+    )
+    from test_plan_skill_adapter import _SequenceRunner, _fake_codex, _plan, _request
+
+    raw_evidence = {
+        "schema_ref": "meta-research/evidence-ref/v1",
+        "evidence_ref": "evidence_patch_001",
+        "asset_version_ref": "asset_version_patch_001",
+        "asset_ref": "asset_patch_001",
+        "content_hash": "a" * 64,
+        "manifest_hash": "b" * 64,
+        "target_commit_root_ref": "target_commit_patch_001",
+        "provenance_closure_refs": ["target_1", "run_1", "eval_1"],
+        "capabilities": ["experiment_result", "metric_result", "query_support"],
+        "eligibility_token_ref": "receipt_role_patch_001",
+        "integrity_receipt_ref": "receipt_asset_patch_001",
+        "availability_receipt_ref": "receipt_asset_patch_001",
+        "currentness_receipt_ref": "receipt_role_patch_001",
+        "asset_receipt": {
+            "issuer": "research_memory",
+            "kind": "asset_version_accepted",
+            "receipt_ref": "receipt_asset_patch_001",
+            "subject_ref": "asset_version_patch_001",
+            "payload_hash": "c" * 64,
+        },
+        "role_ref": "role_patch_001",
+        "role_receipt": {
+            "issuer": "research_graph",
+            "kind": "asset_role_accepted",
+            "receipt_ref": "receipt_role_patch_001",
+            "subject_ref": "role_patch_001",
+            "payload_hash": "d" * 64,
+        },
+    }
+    expected_full = target_adoption_binding(raw_evidence)
+    canonical_args = copy.deepcopy(expected_full["reader"]["args"])
+    canonical_entry = {
+        "evidence_ref": expected_full["evidence_ref"],
+        "source_kind": expected_full["source_kind"],
+        "source_ref": expected_full["source_ref"],
+        "source_binding": copy.deepcopy(expected_full["source_binding"]),
+        "reader": {
+            "operation_id": expected_full["reader"]["operation"],
+            "arguments": canonical_args,
+        },
+    }
+
+    wire_plan = _plan()
+    for derived in ("source_bindings", "evidence_reuse_set", "gap_set", "idea_trace", "bundle_disposition"):
+        wire_plan.pop(derived)
+    wire_plan["answer_contract"].pop("answer_contract_hash")
+    wire_plan["notes"] = "Canonical operation_id/arguments reader normalization test."
+    wire_plan["experiment_briefs"][0]["reuse_material_refs"] = [expected_full["evidence_ref"]]
+    wire_plan["selected_evidence_bindings"] = [copy.deepcopy(canonical_entry)]
+    wire_plan["evidence_accounting"] = None
+
+    # 1. Direct JSON wire schema accepts canonical {operation_id, arguments}
+    req = replace(
+        _request(),
+        context_pack={
+            **_request().context_pack,
+            "evidence_catalog": [raw_evidence],
+            "evidence_reference_revision": 1,
+        },
+    )
+    req = replace(req, context_pack_hash=canonical_hash(req.context_pack))
+    wire_schema = _plan_document_schema(req)
+    compiled_schema = _compile_codex_output_schema(wire_schema)
+    encoded_wire = copy.deepcopy(wire_plan)
+    encoded_wire["selected_evidence_bindings"][0]["source_binding"] = canonical_json(canonical_entry["source_binding"])
+    encoded_wire["selected_evidence_bindings"][0]["reader"]["arguments"] = canonical_json(canonical_args)
+    assert Draft202012Validator(compiled_schema).is_valid(encoded_wire)
+
+    # 2. plan_candidate.json file decoding accepts canonical {operation_id, arguments}
+    envelope = {"plan": copy.deepcopy(wire_plan)}
+    _encode_file_binding_objects(envelope)
+    assert isinstance(envelope["plan"]["selected_evidence_bindings"][0]["reader"]["arguments"], str)
+    env_schema = _plan_envelope_schema(req)
+    assert Draft202012Validator(_compile_codex_output_schema(env_schema)).is_valid(envelope)
+    decoded_plan = _decode_codex_provider_output(envelope, env_schema)["plan"]
+    assert decoded_plan["selected_evidence_bindings"][0]["reader"] == canonical_entry["reader"]
+
+    # 3. Direct assemble_plan_selected_evidence_bindings normalizes {operation_id, arguments} -> {operation, args}
+    assembled = assemble_plan_selected_evidence_bindings(
+        {"source_bindings": {"selected_evidence_bindings": [copy.deepcopy(canonical_entry)]}},
+        frozen_catalog=[raw_evidence],
+        quest_ref="quest_1",
+    )
+    assert assembled["source_bindings"]["selected_evidence_bindings"] == [expected_full]
+
+    # 4. CodexPlanSkillAdapter.execute(req) end-to-end normalizes {operation_id, arguments} -> {operation, args}
+    runner = _SequenceRunner([{"plan": copy.deepcopy(encoded_wire)}])
+    adapter = CodexPlanSkillAdapter(
+        tmp_path / "provider",
+        executable=str(_fake_codex(tmp_path / "codex")),
+        process_runner=runner,
+        model_ref="test-model",
+    )
+    adapter_req = replace(req, runtime_binding=adapter.runtime_binding())
+    res = adapter.execute(adapter_req)
+    assert res.final_plan["source_bindings"]["selected_evidence_bindings"] == [expected_full]
+    assert set(res.final_plan["source_bindings"]["selected_evidence_bindings"][0]["reader"]) == {"operation", "args"}
+
+
+def test_patch_complete_five_field_binding_outside_catalog_verified_live_and_catalog_errors_recoverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from meta_research.plan_stage import RecoverablePlanSkillCandidateError
+    from test_public_reasoning_stage import (
+        _DeterministicIdeaSkill,
+        _DeterministicReasoningSkill,
+        _confirm_deepfetch_quest,
+        _reasoning_runtime,
+    )
+    from test_public_plan_stage import _finish_idea_stage
+    from test_plan_owner_acceptance import _DoiInsteadOfSnapshotPlan, _GenericPlan, _advance_to_domain_decision
+
+    # 1. Forged/invalid complete 5-field binding outside frozen_catalog MUST NOT skip live RG verification.
+    fake_rg = SimpleNamespace(
+        resolve_reasoning_historical_evidence_leaf=lambda **kw: None,
+        query_plan_evidence_catalog=lambda **kw: (0, ()),
+        query_plan_evidence_page=lambda **kw: ({"next_offset": None}, ()),
+    )
+    forged = {
+        "evidence_ref": "doi:10.1234/forged-paper",
+        "source_kind": "LiteratureSnapshot",
+        "source_ref": "doi:10.1234/forged-paper",
+        "source_binding": {"kind": "LiteratureSnapshot", "ref": "doi:10.1234/forged-paper"},
+        "reader": {
+            "operation": "research_memory.content.read",
+            "args": {"source_ref": "doi:10.1234/forged-paper", "version_ref": "doi:10.1234/forged-paper"},
+        },
+    }
+    with pytest.raises(PlanContractError, match="plan_selected_evidence_unknown"):
+        assemble_plan_selected_evidence_bindings(
+            {"source_bindings": {"selected_evidence_bindings": [forged]}},
+            frozen_catalog=(),
+            research_graph=fake_rg,
+            quest_ref="quest_1",
+        )
+
+    # 2. PlanStageWorker turns plan_evidence_catalog_invalid into RecoverablePlanSkillCandidateError (same session, no Cycle isolation).
+    runtime = _reasoning_runtime(
+        tmp_path / "catalog-invalid-recoverable",
+        reasoning_skill=_DeterministicReasoningSkill(),
+        idea_skill=_DeterministicIdeaSkill(),
+        plan_skill=_DoiInsteadOfSnapshotPlan(),
+    )
+    try:
+        quest = _confirm_deepfetch_quest(runtime)
+        _finish_idea_stage(runtime)
+        req = SimpleNamespace(
+            context_pack={"evidence_catalog": []},
+            accepted_question=SimpleNamespace(quest_ref=quest["quest_ref"]),
+        )
+        broken_catalog_rg = SimpleNamespace(
+            query_plan_evidence_catalog=Mock(side_effect=OwnerConflict("plan_evidence_catalog_invalid")),
+            query_plan_evidence_page=Mock(side_effect=OwnerConflict("plan_evidence_catalog_invalid")),
+            resolve_reasoning_historical_evidence_leaf=Mock(side_effect=OwnerConflict("plan_evidence_catalog_invalid")),
+        )
+        monkeypatch.setattr(runtime.plan_stage, "_research_graph", broken_catalog_rg)
+        with pytest.raises(RecoverablePlanSkillCandidateError, match="plan_evidence_catalog_invalid"):
+            runtime.plan_stage._assemble_plan_document_evidence(
+                req,
+                {"source_bindings": {"selected_evidence_bindings": [{"evidence_ref": "evidence_missing_commit"}]}},
+            )
+    finally:
+        runtime.close()
+
+    # 3. ResearchGraph.decide_formal_plan turns plan_evidence_catalog_invalid from verify_plan_evidence_catalog
+    #    into a formal Owner rejection receipt (no Cycle isolation), and Plan recovers in the same native session.
+    class _RetryUpdatingPlan(_GenericPlan):
+        def _document(self, request):
+            doc = super()._document(request)
+            if request.owner_feedback:
+                doc["coverage"][0]["evidence_uses"][0]["supported_claim"] += " (revised after feedback)"
+            return doc
+
+    rg_skill = _RetryUpdatingPlan("LiteratureSnapshot")
+    runtime2 = _reasoning_runtime(
+        tmp_path / "rg-catalog-invalid-recoverable",
+        reasoning_skill=_DeterministicReasoningSkill(),
+        idea_skill=_DeterministicIdeaSkill(),
+        plan_skill=rg_skill,
+    )
+    rg_skill.runtime = runtime2
+    try:
+        _confirm_deepfetch_quest(runtime2)
+        _finish_idea_stage(runtime2)
+        for _ in range(8):
+            pre_cur = runtime2.plan_stage.query_current()
+            if pre_cur["plan_acceptance"]["content"]["status"] == "accepted":
+                break
+            assert runtime2.plan_stage.process_once()
+        else:
+            raise AssertionError("Plan content was not accepted before RG decision")
+        original_verify = runtime2.owners.research_graph._receipt_verifier.verify_plan_evidence_catalog
+        calls = {"count": 0}
+
+        def _fail_first_catalog(**kwargs):
+            if kwargs.get("selected_evidence_refs") is not None and calls["count"] == 0:
+                calls["count"] += 1
+                raise OwnerConflict("plan_evidence_catalog_invalid")
+            return original_verify(**kwargs)
+
+        monkeypatch.setattr(
+            runtime2.owners.research_graph._receipt_verifier,
+            "verify_plan_evidence_catalog",
+            _fail_first_catalog,
+        )
+        _cur, decision, _sub = _advance_to_domain_decision(runtime2)
+        assert calls["count"] == 1
+        assert decision.decision == "rejected"
+        assert decision.reason_code == "plan_evidence_catalog_invalid"
+
+        # Same native session recovers on retry without Cycle isolation!
+        for _ in range(12):
+            cur = runtime2.plan_stage.query_current()
+            if cur["stage_commit"] is not None:
+                break
+            assert runtime2.plan_stage.process_once()
+        else:
+            raise AssertionError(f"Same session did not commit after catalog rejection: {cur}")
+        assert cur["plan_acceptance"]["domain"]["status"] == "accepted"
+    finally:
+        runtime2.close()
+
+
+def test_patch_plan_prompt_and_all_five_skills_aligned_and_within_4_to_6kb(tmp_path: Path) -> None:
+    from test_plan_skill_adapter import _SequenceRunner, _fake_codex, _plan, _request
+
+    runner = _SequenceRunner([{"plan": _plan()}])
+    adapter = CodexPlanSkillAdapter(
+        tmp_path / "provider",
+        executable=str(_fake_codex(tmp_path / "codex")),
+        process_runner=runner,
+        model_ref="test-model",
+    )
+    adapter.generate_draft(_request(runtime_binding=adapter.runtime_binding()))
+    _, primary_prompt, _ = runner.calls[0]
+    prompt_instructions = primary_prompt.split("AcceptedQuestionBinding=", 1)[0]
+    assert "research_memory.stage_context.read" in prompt_instructions
+    assert "human_interaction.read" in prompt_instructions
+    assert "human_request.read" not in prompt_instructions
+    assert "plan_candidate.json" in prompt_instructions and "null" in prompt_instructions
+    assert '{"evidence_ref":' in prompt_instructions
+
+    for rel_path in _FIVE_SKILLS:
+        body = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        size = len(body.encode("utf-8"))
+        assert 4096 <= size <= 6144, f"{rel_path} size={size} out of 4..6 KB"
+        assert "rg_overview" in body and "六入口" in body
+        assert "计数" in body or "省略" in body
+
+    plan_md = (REPO_ROOT / "src/meta_research/skills/plan_stage/SKILL.md").read_text(encoding="utf-8")
+    assert "stage_context.read" in plan_md
+    assert "human_interaction.read" in plan_md
+    assert "plan_candidate.json" in plan_md and "null" in plan_md
+
+    target_md = (REPO_ROOT / "src/meta_research/skills/target-execution/SKILL.md").read_text(encoding="utf-8")
+    assert "inputs/manifest.json" in target_md

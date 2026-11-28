@@ -11,15 +11,15 @@ description: 将当前 Question、完整 IdeaSet 和必要前驱交接转化为�
 
 ## 1. 视角定位：RG 六入口与两类工作区
 
-- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Plan 阶段重点看 `baselines`、`datasets`、`environments`（快速判断哪些已有成果可直接复用、哪些关键缺口未补）与 `question_tree`（研究树全貌与最新认识），再按需用 `.page(query=...)` 无时间偏见地检索早期或近期资产并精读原文。
+- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Plan 阶段重点看 `baselines`、`datasets`、`environments`（快速判断哪些已有成果可直接复用、哪些关键缺口未补）与 `question_tree`（研究树全貌与最新认识），再按需用 `.page(query=...)` 无时间偏见地检索早期或近期资产并精读原文；若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包上述六入口按需继续。
 - **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读且不受 3 轮清理影响，改写或试跑须先复制到当前工作区；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可用原生文件工具直接核对近期脚本、草稿或 Target 原始输出，跨轮正式复用与长期保存必须经 RM `intake` 入库，规则见[材料与保管](../references/materials-and-custody.md)。
 - **轻量前台交接**：直接利用既有 `current_handoff_notes` 与 `scientific_handoff` 把握前序关键认识与限制，结合本轮 `cycle_focus` 原文（见[Cycle 工作](../references/cycle-work.md)）聚焦真正会改变规划取舍的未知，不自动继承旧 Plan 的 covered/gap 结论。
 
 ## 2. 围绕判断调查与采用证据
 
-先明确哪项未知会改变本轮安排，再选对应入口查证，不要为了走形式泛读全库。读已有工作时保留当时的目标、条件、实际结果与限制，优先复用仍适用的成果；工具的未命中、未完分页、无记录与原件不可读含义不同，不能由空页推出没有历史。
+先明确哪项未知会改变本轮安排，再按需用 `research_memory.stage_context.read(source=...)`、`research_graph.*`、`human_interaction.read` 与 `research_memory.content.read` 查证冻结输入、人类协作或历史积累，不要为了走形式泛读全库。读已有工作时保留当时的目标、条件、实际结果与限制，优先复用仍适用的成果；工具的未命中、未完分页、无记录与原件不可读含义不同，不能由空页推出没有历史。
 
-正式采用的来源统一写入 `selected_evidence_bindings`（涵盖科学支持与 Brief 计划复用材料）：只需提供准确 `evidence_ref`，装配层会自动从 Owner 回填 `source_kind`、`source_ref`、`source_binding` 与 `reader`（也可原样提供 reader 返回的完整对象）。无需逐条对全库历史 TargetCommit 填报台账，`evidence_accounting` 为可选项，仅在确需显式记录处置理由时填写。
+正式采用的来源统一写入 `selected_evidence_bindings`（涵盖科学支持与 Brief 计划复用材料）：只需提供准确 `evidence_ref`，装配层会自动从 Owner 核验并回填。**两种合法写法**：直出 JSON 须显式给其余 4 键填 `null`（如 `{"evidence_ref": "ev:1", "source_kind": null, "source_ref": null, "source_binding": null, "reader": null}`）；写入 `plan_candidate.json` 可只写 `{"evidence_ref": "ev:1"}`（也可原样提供 reader 返回的完整对象）。无需逐条对全库历史 TargetCommit 填报台账，`evidence_accounting` 为可选项，仅在确需显式记录处置理由时填写。
 
 ## 3. 形成义务、覆盖判断与 Brief
 

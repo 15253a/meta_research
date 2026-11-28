@@ -11,7 +11,7 @@ description: 分析本轮工作，经 RG 六入口审视整体路线与关键关
 
 ## 1. 视角定位：RG 六入口与两类工作区
 
-- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Reasoning 阶段综合全部六入口审视整棵研究树与跨周期资产，写入新的 `ScientificOutcome`（自动成为下一轮 `question_tree` 的最新一句话认识），并用 `research_graph.question_relations.record` 维护关键问题关系；严禁因资产较早创建就忽视其价值。
+- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Reasoning 阶段综合全部六入口审视整棵研究树与跨周期资产，写入新的 `ScientificOutcome`（自动成为下一轮 `question_tree` 的最新一句话认识），并用 `research_graph.question_relations.record` 维护关键问题关系；若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包六入口按需继续；严禁因资产较早创建就忽视其价值。
 - **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读持久、不受 3 轮清理影响；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可用原生文件工具直接核对本轮 Target 原始输出、图与日志，但科学结论的正式依据须锚定 Owner 接纳链。跨轮保留材料须经 RM `intake` 入库；按共享生命周期安排后继读取与正式保管，工作区清理由系统执行（见[交接与工作区收尾](../references/materials-and-custody.md#交接与工作区收尾)）。
 - **轻量前台交接**：通过既有 `scientific_handoff` 与 `current_handoff_notes` 沉淀本轮核心认识、变化原因、关键未决处与下一步优先理由，保持精炼可读，避免重复堆砌历史细节。
 

@@ -215,26 +215,17 @@ def _closure(
     )
 
 
-def test_candidate_keeps_required_measurement_cells_and_exact_held_fixed_slots() -> None:
-    _, plan = _plan({"experiment-a": ("cell-a", "cell-b")})
+def test_candidate_keeps_one_measurement_cell_and_exact_held_fixed_slots() -> None:
+    _, plan = _plan({"experiment-a": ("cell-a",)})
     briefs = {brief.experiment_key: brief for brief in plan.briefs}
     candidate = _candidate("target-a", ("experiment-a",), ("cell-a",))
 
     assert _verify_candidate(candidate, briefs) == {
         "shared-model": "implementation-shared"
     }
-    assert _verify_candidate(
-        replace(candidate, measurement_unit_keys=("cell-a", "cell-b")),
-        briefs,
-    ) == {"shared-model": "implementation-shared"}
-    with pytest.raises(BundleProtocolError, match="at least one measurement cell"):
+    with pytest.raises(BundleProtocolError, match="exactly one measurement cell"):
         _verify_candidate(
-            replace(candidate, measurement_unit_keys=()),
-            briefs,
-        )
-    with pytest.raises(BundleProtocolError, match="not required by its ExperimentBrief"):
-        _verify_candidate(
-            replace(candidate, measurement_unit_keys=("cell-a", "cell-unknown")),
+            replace(candidate, measurement_unit_keys=("cell-a", "cell-b")),
             briefs,
         )
     with pytest.raises(BundleProtocolError, match="held-fixed"):

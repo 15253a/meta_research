@@ -484,15 +484,19 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             "research_memory.plan_evidence.read with the exact commit/version/hash/role to read content. "
             "Discovery pages are bounded indexes, not an exhaustive history or an adopted set. "
             "Read exact sources before citing them, and preserve the adopted binding returned by the reader. "
-            "Use research_graph.questions.page, research_graph.question_history.read, human_request.read, "
+            "Use research_memory.stage_context.read(source=...), research_graph.questions.page, "
+            "research_graph.question_history.read, human_interaction.read, "
             "and research_memory.content.read to discover and read "
-            "same-Quest human input, earlier ScientificOutcome, or accepted AssetVersion relevant to this Plan. "
+            "frozen stage inputs, same-Quest human input, earlier ScientificOutcome, or accepted AssetVersion relevant to this Plan. "
             "Return the complete actually adopted set in selected_evidence_bindings, including sources "
-            "used only for ExperimentBrief.reuse_material_refs. You only need to supply evidence_ref "
-            "(leaving source_kind, source_ref, source_binding, and reader null on direct JSON or omitted in "
-            "plan_candidate.json) and the assembly layer will backfill the authoritative Owner binding; "
+            "used only for ExperimentBrief.reuse_material_refs. You only need to supply evidence_ref: "
+            "on direct JSON output fill null for the 4 optional keys "
+            '({"evidence_ref": "ev:1", "source_kind": null, "source_ref": null, "source_binding": null, "reader": null}), '
+            "or in plan_candidate.json write only "
+            '{"evidence_ref": "ev:1"} '
+            "and the assembly layer will backfill the authoritative Owner binding; "
             "supplying the reader's exact verbatim selected_evidence_binding "
-            "{evidence_ref, source_kind, source_ref, source_binding, reader} also remains accepted. "
+            "{evidence_ref, source_kind, source_ref, source_binding, reader} (with {operation, args} or {operation_id, arguments}) also remains accepted. "
             "The source kind is TargetCommit, HumanInput, ScientificOutcome, AssetVersion or LiteratureSnapshot. "
             "Use its evidence_ref in coverage.evidence_uses with the supported claim and support boundary. "
             "Preserve human input scope and distinguish reported opinion from observation or assessment. "
@@ -890,8 +894,11 @@ def _encode_file_binding_objects(envelope: object) -> None:
         if isinstance(binding.get("source_binding"), dict):
             binding["source_binding"] = canonical_json(binding["source_binding"])
         reader = binding.get("reader")
-        if isinstance(reader, dict) and isinstance(reader.get("args"), dict):
-            reader["args"] = canonical_json(reader["args"])
+        if isinstance(reader, dict):
+            if isinstance(reader.get("args"), dict):
+                reader["args"] = canonical_json(reader["args"])
+            if isinstance(reader.get("arguments"), dict):
+                reader["arguments"] = canonical_json(reader["arguments"])
 
 
 
@@ -1111,6 +1118,12 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
                     "additionalProperties": False,
                     "properties": {"operation": text, "args": domain_object},
                     "required": ["operation", "args"],
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"operation_id": text, "arguments": domain_object},
+                    "required": ["operation_id", "arguments"],
                 },
             ],
         },

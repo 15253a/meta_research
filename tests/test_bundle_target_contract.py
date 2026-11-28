@@ -679,17 +679,12 @@ def test_formal_wrapper_requires_explicit_owner_admission_risk() -> None:
         formal_target_candidate_from_dict(unknown, completion_contract=contract)
 
 
-def test_candidate_allows_multi_cell_and_rejects_unrequired_unknown_dependency_and_semantic_drift() -> None:
+def test_candidate_rejects_multi_cell_unknown_dependency_and_semantic_drift() -> None:
     _, contract = _contract()
     multi = _candidate(contract, "target-a", "cell-a")
     multi["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-b"]
-    parsed_multi = formal_target_candidate_from_dict(multi, completion_contract=contract)
-    assert parsed_multi.candidate.measurement_unit_keys == ("cell-a", "cell-b")
-
-    unrequired = _candidate(contract, "target-a", "cell-a")
-    unrequired["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-missing"]
-    with pytest.raises(BundleTargetContractError, match="candidate_measurement_cell_not_required"):
-        formal_target_candidate_from_dict(unrequired, completion_contract=contract)
+    with pytest.raises(BundleTargetContractError, match="exactly_one_measurement_cell"):
+        formal_target_candidate_from_dict(multi, completion_contract=contract)
 
     semantic_drift = _candidate(contract, "target-a", "cell-a")
     semantic_drift["semantic_inputs"][0]["goal"] = "缩小后的目标"

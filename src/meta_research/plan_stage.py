@@ -817,6 +817,17 @@ class PlanStageWorker:
             raise RecoverablePlanSkillCandidateError(
                 str(error), diagnostic=error.diagnostic
             ) from error
+        except OwnerConflict as error:
+            if error.code not in {"plan_evidence_catalog_invalid", "plan_evidence_source_invalid"}:
+                raise
+            raise RecoverablePlanSkillCandidateError(
+                error.code,
+                diagnostic=(
+                    str(error.details.get("message") or error.code)
+                    if isinstance(error.details, dict)
+                    else error.code
+                ),
+            ) from error
 
     def _assemble_plan_draft_evidence(
         self, request: StageRunRequest, draft: PlanSkillDraft

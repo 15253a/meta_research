@@ -7275,8 +7275,8 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or authority.target_spec_hash != target.spec_hash
             or candidate_projection.source_spec_hash != target.spec_hash
             or candidate.experiment_keys != authority.experiment_keys
-            or not candidate.measurement_unit_keys
-            or candidate.measurement_unit_keys[0] != authority.measurement_unit_key
+            or candidate.measurement_unit_keys
+            != (authority.measurement_unit_key,)
             or policy not in {"required", "optional", "forbidden"}
         ):
             raise OwnerConflict("target_root_commit_domain_invalid")
@@ -8049,23 +8049,6 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             raise OwnerConflict(
                 "target_root_commit_transition_invalid"
             ) from error
-        candidate_spec = (
-            target.spec.get("candidate") if isinstance(target.spec, dict) else None
-        )
-        raw_cells = (
-            candidate_spec.get("measurement_unit_keys")
-            if isinstance(candidate_spec, dict)
-            else None
-        )
-        if (
-            not isinstance(raw_cells, list)
-            or not raw_cells
-            or not all(isinstance(u, str) and bool(u) for u in raw_cells)
-            or len(raw_cells) != len(set(raw_cells))
-            or raw_cells[0] != authority_row.measurement_unit_key
-        ):
-            raise OwnerConflict("target_root_commit_transition_invalid")
-        expected_unit_keys = tuple(raw_cells) if len(raw_cells) > 1 else ()
         receipt_kind = (FORMAL_MEASUREMENT_RECEIPT_KIND if root_row.metric_result_ref
                         is not None else "target_root_work_accepted")
         receipt_subject = (root_row.evaluation_attempt_ref if root_row.metric_result_ref
@@ -8108,7 +8091,6 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or authority_row.experiment_keys_hash != canonical_hash(experiment_keys)
             or terminal.experiment_keys != tuple(experiment_keys)
             or terminal.measurement_unit_key != authority_row.measurement_unit_key
-            or terminal.measurement_unit_keys != expected_unit_keys
             or terminal.protocol_version_ref != authority_row.protocol_version_ref
             or terminal.evaluation_ref != authority_row.evaluation_ref
             or root_row.metrics_json != canonical_json(metrics)
@@ -12610,7 +12592,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             # An unresolvable candidate reference needs correction by the Plan
             # Session, not repeated acceptance of the same sealed document.
             # Receipt, lineage and infrastructure failures still fail closed.
-            if error.code != "plan_evidence_source_invalid":
+            if error.code not in {"plan_evidence_source_invalid", "plan_evidence_catalog_invalid"}:
                 raise
             decision = "rejected"
             reason_code = error.code
@@ -20999,11 +20981,6 @@ def _native_target_commit_material(
         current=True,
         protocol_internal_parts=authority.protocol_parts,
         protocol_aggregation_proof=authority.protocol_aggregation_proof,
-        measurement_unit_keys=(
-            candidate.measurement_unit_keys
-            if len(candidate.measurement_unit_keys) > 1
-            else ()
-        ),
     )
     try:
         verify_accepted_closure(
@@ -21388,11 +21365,6 @@ def _target_root_commit_material(
         root_completion_receipt=completion_proof,
         protocol_internal_parts=authority.protocol_parts,
         protocol_aggregation_proof=authority.protocol_aggregation_proof,
-        measurement_unit_keys=(
-            candidate.measurement_unit_keys
-            if len(candidate.measurement_unit_keys) > 1
-            else ()
-        ),
     )
     try:
         verify_accepted_closure(

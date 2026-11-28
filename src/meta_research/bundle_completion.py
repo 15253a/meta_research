@@ -127,32 +127,20 @@ def _verify_candidate(
         raise BundleProtocolError("Target candidate repeats an ExperimentKey")
     if not set(candidate.experiment_keys) <= known_experiment_keys:
         raise BundleProtocolError("Target candidate references an unknown ExperimentKey")
-    if not candidate.measurement_unit_keys:
+    if len(candidate.measurement_unit_keys) != 1:
         raise BundleProtocolError(
-            "one result-bearing Target must contain at least one measurement cell"
+            "one result-bearing Target must contain exactly one measurement cell"
         )
-    if len(candidate.measurement_unit_keys) != len(set(candidate.measurement_unit_keys)):
-        raise BundleProtocolError("Target candidate repeats a measurement cell")
-    units = tuple(
-        _require_ref(unit, "Target measurement cell")
-        for unit in candidate.measurement_unit_keys
+    unit = _require_ref(
+        candidate.measurement_unit_keys[0],
+        "Target measurement cell",
     )
     if candidate.local_label in candidate.depends_on_labels:
         raise BundleProtocolError("Target candidate has a self dependency")
-    required_by_experiment: dict[str, set[str]] = {}
     for experiment_key in candidate.experiment_keys:
         brief = briefs_by_key[experiment_key]
         _validate_brief(brief)
-        required_by_experiment[experiment_key] = set(
-            brief.required_measurement_unit_keys
-        )
-    union_required = set().union(*required_by_experiment.values())
-    if any(unit not in union_required for unit in units):
-        raise BundleProtocolError(
-            "Target measurement cell is not required by its ExperimentBrief"
-        )
-    for required_units in required_by_experiment.values():
-        if not (set(units) & required_units):
+        if unit not in brief.required_measurement_unit_keys:
             raise BundleProtocolError(
                 "Target measurement cell is not required by its ExperimentBrief"
             )
@@ -230,17 +218,14 @@ def _verify_completion_cells(
         if label != candidate.local_label:
             raise BundleProtocolError("candidate mapping changed its local label")
         bindings = _verify_candidate(candidate, briefs_by_key)
-        for unit in candidate.measurement_unit_keys:
-            previous_label = target_by_unit.setdefault(unit, label)
-            if previous_label != label:
-                raise BundleProtocolError(
-                    "independent measurement cell appears in two Targets"
-                )
+        unit = candidate.measurement_unit_keys[0]
+        previous_label = target_by_unit.setdefault(unit, label)
+        if previous_label != label:
+            raise BundleProtocolError(
+                "independent measurement cell appears in two Targets"
+            )
         for experiment_key in candidate.experiment_keys:
-            required_units = set(briefs_by_key[experiment_key].required_measurement_unit_keys)
-            for unit in candidate.measurement_unit_keys:
-                if unit in required_units:
-                    planned_cells[(experiment_key, unit)] += 1
+            planned_cells[(experiment_key, unit)] += 1
             established = held_fixed_by_experiment.setdefault(experiment_key, {})
             for slot in briefs_by_key[experiment_key].held_fixed_slots:
                 previous_revision = established.setdefault(slot, bindings[slot])
@@ -370,32 +355,13 @@ def _verify_accepted_closure(
         raise BundleProtocolError("measurement closure has invalid ExperimentKey coverage")
     if not set(closure.experiment_keys) <= set(briefs_by_key):
         raise BundleProtocolError("measurement closure references an unknown ExperimentKey")
-    if closure.measurement_unit_keys:
-        if len(closure.measurement_unit_keys) < 2:
+    for experiment_key in closure.experiment_keys:
+        if closure.measurement_unit_key not in (
+            briefs_by_key[experiment_key].required_measurement_unit_keys
+        ):
             raise BundleProtocolError(
-                "single-cell measurement closure must omit measurement_unit_keys"
+                "measurement closure does not match its ExperimentBrief cell"
             )
-        if len(closure.measurement_unit_keys) != len(set(closure.measurement_unit_keys)):
-            raise BundleProtocolError("measurement closure repeats a measurement cell")
-        for unit in closure.measurement_unit_keys:
-            _require_ref(unit, "measurement cell")
-        if closure.measurement_unit_keys[0] != closure.measurement_unit_key:
-            raise BundleProtocolError(
-                "measurement closure primary cell does not match measurement_unit_keys[0]"
-            )
-    covered_units = closure.measurement_unit_keys or (closure.measurement_unit_key,)
-    required_by_experiment = {
-        experiment_key: set(briefs_by_key[experiment_key].required_measurement_unit_keys)
-        for experiment_key in closure.experiment_keys
-    }
-    union_required = set().union(*required_by_experiment.values())
-    if any(unit not in union_required for unit in covered_units) or any(
-        not (set(covered_units) & required_units)
-        for required_units in required_by_experiment.values()
-    ):
-        raise BundleProtocolError(
-            "measurement closure does not match its ExperimentBrief cell"
-        )
     if len(closure.checkpoint_artifact_refs) != len(
         set(closure.checkpoint_artifact_refs)
     ):
@@ -605,12 +571,9 @@ def _result_sets(
             if value in identities[name]:
                 raise BundleProtocolError(f"two Targets selected one {name}")
             identities[name].add(value)
-        covered_units = closure.measurement_unit_keys or (closure.measurement_unit_key,)
-        closure_bindings = _binding_map(closure.held_fixed_bindings)
         for experiment_key in closure.experiment_keys:
-            for unit in covered_units:
-                if unit in required_by_experiment[experiment_key]:
-                    accepted_cells[(experiment_key, unit)] += 1
+            accepted_cells[(experiment_key, closure.measurement_unit_key)] += 1
+            closure_bindings = _binding_map(closure.held_fixed_bindings)
             established = held_fixed_by_experiment.setdefault(experiment_key, {})
             for slot in briefs_by_key[experiment_key].held_fixed_slots:
                 previous_revision = established.setdefault(

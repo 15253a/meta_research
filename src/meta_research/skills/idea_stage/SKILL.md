@@ -11,7 +11,7 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 
 ## 1. 视角定位：RG 六入口与两类工作区
 
-- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮总览卡严格时间中立，覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Idea 阶段重点看 `question_tree`（研究树脉络与最新认识）、`literature`（领域方向与文献判断）以及 `baselines` / `datasets`（已有基础，避免凭空构想），按需再沿[研究导航](../references/research-navigation.md)分页检索与精读精确原文；本阶段只读不写 RG。
+- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮总览卡严格时间中立，覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Idea 阶段重点看 `question_tree`（研究树脉络与最新认识）、`literature`（领域方向与文献判断）以及 `baselines` / `datasets`（已有基础，避免凭空构想），按需再沿[研究导航](../references/research-navigation.md)分页检索与精读精确原文；若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包六入口按需继续；本阶段只读不写 RG。
 - **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读且不受 3 轮清理影响，试跑或改写须先复制到当前工作区；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可用原生文件工具直接核对近期草稿或产出，需跨轮正式复用或长期保存的材料必须经 RM `intake` 入库，细节见[材料与保管](../references/materials-and-custody.md)。
 - **轻量前台交接**：延续前序认识与取舍时直接复用既有 `current_handoff_notes` 与 `scientific_handoff`，保留关键印象与证据边界，不堆砌冗长历史流水账。
 

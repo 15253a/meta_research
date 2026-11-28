@@ -2495,7 +2495,10 @@ def _formal_target_candidate_schema(
                         "uniqueItems": True,
                         "items": _plan_semantic_text_schema(),
                     },
-                    "measurement_unit_keys": _ref_array_schema(min_items=1),
+                    "measurement_unit_keys": {
+                        **_ref_array_schema(min_items=1),
+                        "maxItems": 1,
+                    },
                     "held_fixed_bindings": {
                         "type": "array",
                         "uniqueItems": True,
