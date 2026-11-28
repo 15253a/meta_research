@@ -333,6 +333,7 @@ def create_semantic_owner_gateway(
         ),
     ]
     if human_collaboration is not None:
+        from meta_research.human_interaction_operations import human_interaction_operations
         from meta_research.human_research_context import human_research_context_operations
         from meta_research.human_guidance_operations import human_guidance_operations
         from meta_research.quest_goal_operations import quest_goal_operations
@@ -341,6 +342,8 @@ def create_semantic_owner_gateway(
             research_graph=research_graph,
             human_collaboration=human_collaboration,
         ))
+        operations.extend(human_interaction_operations(
+            agent_runtime=agent_runtime, human_collaboration=human_collaboration))
         operations.extend(human_research_context_operations(
             agent_runtime=agent_runtime, human_collaboration=human_collaboration))
     from meta_research.question_relations import (
@@ -365,7 +368,8 @@ def create_semantic_owner_gateway(
                     agent_runtime=agent_runtime,
                 ),
                 *stage_context_operations(advancement_engine=advancement_engine,
-                    agent_runtime=agent_runtime,research_graph=research_graph,research_memory=research_memory),
+                    agent_runtime=agent_runtime,research_graph=research_graph,research_memory=research_memory,
+                    human_collaboration=human_collaboration),
                 *_plan_evidence_operations(
                     advancement_engine=advancement_engine, agent_runtime=agent_runtime,
                     research_graph=research_graph, research_memory=research_memory,
@@ -900,9 +904,11 @@ def _plan_evidence_operations(
                 "context_pack_ref": _string(), "source_binding": {"type": "object"},
                 "selected_evidence_binding": {"type": "object"},
                 "frozen_for_plan": {"type": "boolean"}, "text": {"type": "string"},
+                "offset": {"type": "integer"},
+                "offset_unit": {"type": "string", "const": "chars"},
                 "total_characters": {"type": "integer"},
                 "next_offset": {"type": ["integer", "null"]},
-            }, "required": ["context_pack_ref", "source_binding", "frozen_for_plan", "text", "total_characters", "next_offset"], "additionalProperties": False},
+            }, "required": ["context_pack_ref", "source_binding", "frozen_for_plan", "text", "offset_unit", "total_characters", "next_offset"], "additionalProperties": False},
             handler=lambda context, arguments: _read_plan_evidence_content(
                 advancement_engine, agent_runtime, research_graph, research_memory,
                 context, arguments,
@@ -993,6 +999,8 @@ def _read_plan_evidence_content(advancement_engine, agent_runtime, research_grap
         "context_pack_ref": request.context_pack_ref, "source_binding": binding,
         "selected_evidence_binding": target_adoption_binding(binding),
         "frozen_for_plan": frozen is not None, "text": body[offset:next_offset],
+        "offset": offset,
+        "offset_unit": "chars",
         "total_characters": len(body),
         "next_offset": next_offset if next_offset < len(body) else None,
     }

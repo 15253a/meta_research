@@ -114,20 +114,97 @@ CODEX_ROOT_FEATURE_INVENTORY_NAMES = (
     "unified_exec",
 )
 
+_RESEARCH_GRAPH_READ_OPERATION_IDS: tuple[str, ...] = (
+    "research_graph.questions.page",
+    "research_graph.question_history.read",
+    "research_graph.question_relations.read",
+    "research_graph.baselines.page",
+    "research_graph.baselines.read",
+    "research_graph.target_formal_results.read",
+    "research_graph.formal_results.read",
+    "research_graph.datasets.page",
+    "research_graph.datasets.read",
+    "research_graph.environments.page",
+    "research_graph.environments.read",
+    "research_graph.literature.page",
+    "research_graph.literature.read",
+    "research_memory.assets.page",
+    "research_memory.assets.lifecycle",
+    "research_memory.assets.current",
+)
+
+_RESEARCH_GRAPH_WRITE_OPERATION_IDS: tuple[str, ...] = (
+    "research_memory.assets.intake",
+    "research_memory.assets.intake.reconcile",
+    "research_memory.assets.retire",
+    "research_memory.assets.retire.reconcile",
+    "research_graph.artifact_roles.adjust",
+    "research_graph.artifact_roles.adjust.reconcile",
+    "research_graph.datasets.register",
+    "research_graph.datasets.register.reconcile",
+    "research_graph.datasets.register_version",
+    "research_graph.datasets.register_version.reconcile",
+    "research_graph.datasets.reference",
+    "research_graph.datasets.reference.reconcile",
+    "research_graph.datasets.derive",
+    "research_graph.datasets.derive.reconcile",
+    "research_graph.environments.register",
+    "research_graph.environments.register.reconcile",
+    "research_graph.environments.reference",
+    "research_graph.environments.reference.reconcile",
+    "research_graph.literature.register",
+    "research_graph.literature.register.reconcile",
+    "research_graph.literature.reference",
+    "research_graph.literature.reference.reconcile",
+)
+
+_RESEARCH_ACQUISITION_OPERATION_IDS: tuple[str, ...] = (
+    "agent_runtime.acquisition.request",
+    "agent_runtime.acquisition.request.reconcile",
+)
+
+_STAGE_SHARED_OPERATION_IDS: tuple[str, ...] = (
+    "assistant.content.generate",
+    "advancement_engine.research_time.read",
+    *GUIDANCE_OPERATION_IDS,
+    *GOAL_OPERATION_IDS,
+    *_RESEARCH_GRAPH_READ_OPERATION_IDS,
+    *_RESEARCH_GRAPH_WRITE_OPERATION_IDS,
+    *_RESEARCH_ACQUISITION_OPERATION_IDS,
+    "research_memory.research_notes.read",
+    "research_memory.stage_context.read",
+)
+
 ROOT_ROLE_OPERATION_DELTAS: dict[RootAgentKind, tuple[str, ...]] = {
-    "deepfetch": ("deepfetch_source_action",),
+    "deepfetch": (
+        "deepfetch_source_action",
+        *_RESEARCH_ACQUISITION_OPERATION_IDS,
+        "research_graph.questions.page",
+        "research_graph.literature.page",
+        "research_graph.literature.read",
+    ),
     "acquisition": (),
-    "companion": ("assistant.content.generate",),
-    "idea": ("assistant.content.generate", "advancement_engine.research_time.read", *GUIDANCE_OPERATION_IDS, *GOAL_OPERATION_IDS, "research_graph.question_relations.record", "research_graph.question_relations.record.reconcile", "research_memory.research_notes.read", "research_memory.stage_context.read"),
-    "plan": ("assistant.content.generate", "advancement_engine.research_time.read", *GUIDANCE_OPERATION_IDS, *GOAL_OPERATION_IDS, "research_graph.question_relations.record", "research_graph.question_relations.record.reconcile", "research_memory.research_notes.read", "research_memory.stage_context.read", "research_graph.plan_evidence.page", "research_memory.plan_evidence.read"),
-    "bundle": ("assistant.content.generate",
-        "advancement_engine.research_time.read",
-        *GUIDANCE_OPERATION_IDS,
-        *GOAL_OPERATION_IDS,
+    "companion": (
+        "assistant.content.generate",
+        *_RESEARCH_GRAPH_READ_OPERATION_IDS,
+        "research_memory.stage_context.read",
+    ),
+    "idea": (
+        *_STAGE_SHARED_OPERATION_IDS,
         "research_graph.question_relations.record",
         "research_graph.question_relations.record.reconcile",
-        "research_memory.research_notes.read",
-        "research_memory.stage_context.read",
+    ),
+    "plan": (
+        *_STAGE_SHARED_OPERATION_IDS,
+        "research_graph.question_relations.record",
+        "research_graph.question_relations.record.reconcile",
+        "research_graph.plan_evidence.page",
+        "research_memory.plan_evidence.read",
+    ),
+    "bundle": (
+        *_STAGE_SHARED_OPERATION_IDS,
+        "research_graph.question_relations.record",
+        "research_graph.question_relations.record.reconcile",
         "advancement_engine.bundle_stage_run.observe",
         "advancement_engine.bundle_exhaustion.submit",
         "advancement_engine.bundle_exhaustion.reconcile",
@@ -141,16 +218,15 @@ ROOT_ROLE_OPERATION_DELTAS: dict[RootAgentKind, tuple[str, ...]] = {
         "agent_runtime.target_frontier.read",
         "agent_runtime.bundle_inbox.read",
     ),
-    "target": ("assistant.content.generate", "advancement_engine.research_time.read", *GUIDANCE_OPERATION_IDS, *GOAL_OPERATION_IDS, "research_memory.research_notes.read", "agent_runtime.target_run.observe",
-               "agent_runtime.target_run.progress"),
-    "reasoning": ("assistant.content.generate",
-        "advancement_engine.research_time.read",
-        *GUIDANCE_OPERATION_IDS,
-        *GOAL_OPERATION_IDS,
+    "target": (
+        *_STAGE_SHARED_OPERATION_IDS,
+        "agent_runtime.target_run.observe",
+        "agent_runtime.target_run.progress",
+    ),
+    "reasoning": (
+        *_STAGE_SHARED_OPERATION_IDS,
         "research_graph.question_relations.record",
         "research_graph.question_relations.record.reconcile",
-        "research_memory.research_notes.read",
-        "research_memory.stage_context.read",
         "advancement_engine.reasoning_stage_run.observe",
         "research_memory.reasoning_evidence.read",
         "research_graph.reasoning_context.read",
@@ -547,10 +623,19 @@ def codex_feature_diagnostics(
     )
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
 def validate_root_capability_diagnostics(
     value: object,
     *,
     root_kind: RootAgentKind | None = None,
+    allow_historical_profile_hash: bool = False,
 ) -> dict[str, object]:
     """Validate one diagnostic by reconstructing the canonical projection.
 
@@ -584,10 +669,17 @@ def validate_root_capability_diagnostics(
     profile = root_capability_profile(observed_kind)
 
     observed_profile_hash = value.get("capability_profile_hash")
-    allowed_profile_hashes = {profile.digest}
-    if observed_kind in RESEARCH_STAGES and observed_profile_hash not in allowed_profile_hashes:
-        allowed_profile_hashes.update(root_capability_profile(observed_kind, model).digest
-                                      for model in SUPPORTED_CODEX_MODEL_REFS if model != profile.model_ref)
+    if allow_historical_profile_hash:
+        valid_profile_hash = _is_sha256_hex(observed_profile_hash)
+    else:
+        allowed_profile_hashes = {profile.digest}
+        if observed_kind in RESEARCH_STAGES and observed_profile_hash not in allowed_profile_hashes:
+            allowed_profile_hashes.update(root_capability_profile(observed_kind, model).digest
+                                          for model in SUPPORTED_CODEX_MODEL_REFS if model != profile.model_ref)
+        valid_profile_hash = (
+            isinstance(observed_profile_hash, str)
+            and observed_profile_hash in allowed_profile_hashes
+        )
     entry_path = value.get("entry_path")
     availability = value.get("availability")
     usage = value.get("usage")
@@ -596,8 +688,7 @@ def validate_root_capability_diagnostics(
     provider_inventory = value.get("provider_feature_inventory")
     if (
         value.get("schema_ref") != ROOT_CAPABILITY_DIAGNOSTIC_SCHEMA
-        or not isinstance(observed_profile_hash, str)
-        or observed_profile_hash not in allowed_profile_hashes
+        or not valid_profile_hash
         or entry_path not in ROOT_CAPABILITY_ENTRY_PATHS
         or not isinstance(availability, dict)
         or set(availability) != set(profile.capabilities)

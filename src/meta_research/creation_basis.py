@@ -1036,94 +1036,100 @@ class CreationBasisMemory:
         return {"relative_root": basis_path.removesuffix("/basis.json"), "manifest": manifest, "context_hash": canonical_hash(manifest)}
 
 
+def read_creation_basis(memory, runtime, collaboration, context, arguments):
+    try:
+        basis = memory.creation_bases.query(arguments["basis_ref"], arguments["expected_basis_hash"])
+        exact_request_basis = None
+        if context.phase == "creation_materials":
+            operation = collaboration._creation_material_operation(context)
+            operation.authorize(context)
+            work = getattr(operation, "work", None)
+            historical = work is not None and work.read_basis_historical
+            identity = basis.get("input_identity")
+            if work is not None and work.read_basis != memory.creation_bases.reference(basis):
+                raise OwnerConflict("creation_basis_unbound")
+            if historical:
+                if identity is None or (identity["anchor"]["kind"], identity["anchor"]["ref"]) != (operation.inputs.anchor.kind, operation.inputs.anchor.ref):
+                    raise OwnerConflict("creation_basis_unbound")
+            else:
+                if (identity is None or identity["anchor"] != operation.inputs.anchor.as_dict()
+                    or identity["material_set_hash"] != operation.inputs.set_hash):
+                    raise OwnerConflict("creation_basis_unbound")
+                memory.creation_bases.require_current(basis)
+            scope = {}
+            exact_request_basis = memory.creation_bases.reference(basis)
+        else:
+            if arguments.get("source_quest_ref") is not None:
+                from meta_research.research_content import _reading_quest
+                quest_ref = _reading_quest(
+                    runtime,
+                    context,
+                    source_quest_ref=arguments["source_quest_ref"],
+                    human_collaboration=collaboration,
+                )
+                scope = {"quest_ref": quest_ref}
+            else:
+                scope = runtime.verify_root_agent_runtime_scope(root_kind=context.root_kind, run_ref=context.run_ref,
+                    attempt_ref=context.attempt_ref, root_session_ref=context.root_session_ref,
+                    fence_ref=context.fence_ref, runtime_binding_hash=context.capability_binding_hash)
+                if context.root_kind == "deepfetch":
+                    run = runtime.query_deepfetch_run_by_ref(context.run_ref)
+                    request = collaboration.query_deepfetch_request(run.request_ref)
+                    exact_request_basis = request.scope.get("creation_basis")
+        if exact_request_basis is not None:
+            if exact_request_basis != memory.creation_bases.reference(basis):
+                raise OwnerConflict("creation_basis_unbound")
+        elif scope.get("quest_ref"):
+            with memory._database.read() as connection:
+                visible = connection.execute(text("SELECT 1 FROM rm_question_creation_bases WHERE quest_ref=:quest AND basis_ref=:basis"),
+                    {"quest": scope["quest_ref"], "basis": basis["basis_ref"]}).first()
+            if visible is None:
+                raise OwnerConflict("creation_basis_unbound")
+        else:
+            raise OwnerConflict("creation_basis_unbound")
+        if arguments["view"] == "source":
+            if "material_key" not in arguments:
+                raise SemanticMcpError("semantic_input_schema_mismatch", {
+                    "path": ["material_key"], "message": "material_key is required for view=source.",
+                    "correction": "Use a material_key from this basis's sources.",
+                })
+            page = memory.creation_bases.read_source(basis, arguments["material_key"], arguments.get("offset", 0), min(int(arguments.get("limit", 8192)), 65536))
+            content = page.pop("content")
+            if isinstance(content, bytes):
+                try:
+                    page["text"] = content.decode("utf-8")
+                except UnicodeDecodeError:
+                    page["content_base64"] = base64.b64encode(content).decode()
+            # Preserve "entries" for directory listings; default to raw "bytes" for file byte windows.
+            return {"offset_unit": "bytes", **page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
+        if arguments["view"] == "literature":
+            relation = memory.creation_bases._literature_relations(basis).get(arguments.get("snapshot_ref"))
+            if relation is None:
+                raise OwnerConflict("creation_literature_unbound")
+            snapshot = relation["snapshot"]
+            if memory.query_literature_snapshot(snapshot["snapshot_ref"]).snapshot_hash != snapshot["snapshot_hash"]:
+                raise OwnerConflict("creation_literature_unbound")
+            page = memory.read_literature_content_page(snapshot["snapshot_ref"],
+                entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=min(int(arguments.get("limit", 8192)), 65536))
+            # Preserve page offset_unit if supplied (e.g. "utf8_bytes" or "bytes"); default to raw "bytes".
+            return {"offset_unit": "bytes", **page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
+        value = {"understanding": memory.creation_bases.understanding_view(basis), "sources": memory.creation_bases.source_views(basis),
+            "corrections": basis["corrections"], "search_assessment": basis["search_assessment"],
+            "literature_snapshot": basis["literature_snapshot"], "predecessor": basis["predecessor"],
+            "applicability": basis.get("applicability"), "inherited_literature": basis.get("inherited_literature", []),
+            "prepared_understanding": (None if basis["predecessor"] is None else memory.creation_bases.query(
+                basis["predecessor"]["basis_ref"], basis["predecessor"]["basis_hash"])["understanding"])}
+        return {**context_read_page(value, path=[], offset=arguments.get("offset", 0), limit=min(arguments.get("limit", 8192), 16384)),
+            "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
+    except (OwnerConflict, ContextReadError) as error:
+        raise SemanticMcpError(error.code, error.details) from error
+    except KeyError as error:
+        raise SemanticMcpError("creation_basis_unbound") from error
+
+
 def creation_basis_operations(memory, runtime, collaboration):
     def read(context, arguments):
-        try:
-            basis = memory.creation_bases.query(arguments["basis_ref"], arguments["expected_basis_hash"])
-            exact_request_basis = None
-            if context.phase == "creation_materials":
-                operation = collaboration._creation_material_operation(context)
-                operation.authorize(context)
-                work = getattr(operation, "work", None)
-                historical = work is not None and work.read_basis_historical
-                identity = basis.get("input_identity")
-                if work is not None and work.read_basis != memory.creation_bases.reference(basis):
-                    raise OwnerConflict("creation_basis_unbound")
-                if historical:
-                    if identity is None or (identity["anchor"]["kind"], identity["anchor"]["ref"]) != (operation.inputs.anchor.kind, operation.inputs.anchor.ref):
-                        raise OwnerConflict("creation_basis_unbound")
-                else:
-                    if (identity is None or identity["anchor"] != operation.inputs.anchor.as_dict()
-                        or identity["material_set_hash"] != operation.inputs.set_hash):
-                        raise OwnerConflict("creation_basis_unbound")
-                    memory.creation_bases.require_current(basis)
-                scope = {}
-                exact_request_basis = memory.creation_bases.reference(basis)
-            else:
-                if arguments.get("source_quest_ref") is not None:
-                    from meta_research.research_content import _reading_quest
-                    quest_ref = _reading_quest(
-                        runtime,
-                        context,
-                        source_quest_ref=arguments["source_quest_ref"],
-                        human_collaboration=collaboration,
-                    )
-                    scope = {"quest_ref": quest_ref}
-                else:
-                    scope = runtime.verify_root_agent_runtime_scope(root_kind=context.root_kind, run_ref=context.run_ref,
-                        attempt_ref=context.attempt_ref, root_session_ref=context.root_session_ref,
-                        fence_ref=context.fence_ref, runtime_binding_hash=context.capability_binding_hash)
-                    if context.root_kind == "deepfetch":
-                        run = runtime.query_deepfetch_run_by_ref(context.run_ref)
-                        request = collaboration.query_deepfetch_request(run.request_ref)
-                        exact_request_basis = request.scope.get("creation_basis")
-            if exact_request_basis is not None:
-                if exact_request_basis != memory.creation_bases.reference(basis):
-                    raise OwnerConflict("creation_basis_unbound")
-            elif scope.get("quest_ref"):
-                with memory._database.read() as connection:
-                    visible = connection.execute(text("SELECT 1 FROM rm_question_creation_bases WHERE quest_ref=:quest AND basis_ref=:basis"),
-                        {"quest": scope["quest_ref"], "basis": basis["basis_ref"]}).first()
-                if visible is None:
-                    raise OwnerConflict("creation_basis_unbound")
-            else:
-                raise OwnerConflict("creation_basis_unbound")
-            if arguments["view"] == "source":
-                if "material_key" not in arguments:
-                    raise SemanticMcpError("semantic_input_schema_mismatch", {
-                        "path": ["material_key"], "message": "material_key is required for view=source.",
-                        "correction": "Use a material_key from this basis's sources.",
-                    })
-                page = memory.creation_bases.read_source(basis, arguments["material_key"], arguments.get("offset", 0), arguments.get("limit", 8192))
-                content = page.pop("content")
-                if isinstance(content, bytes):
-                    try:
-                        page["text"] = content.decode("utf-8")
-                    except UnicodeDecodeError:
-                        page["content_base64"] = base64.b64encode(content).decode()
-                return {**page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
-            if arguments["view"] == "literature":
-                relation = memory.creation_bases._literature_relations(basis).get(arguments.get("snapshot_ref"))
-                if relation is None:
-                    raise OwnerConflict("creation_literature_unbound")
-                snapshot = relation["snapshot"]
-                if memory.query_literature_snapshot(snapshot["snapshot_ref"]).snapshot_hash != snapshot["snapshot_hash"]:
-                    raise OwnerConflict("creation_literature_unbound")
-                page = memory.read_literature_content_page(snapshot["snapshot_ref"],
-                    entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=arguments.get("limit", 8192))
-                return {**page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
-            value = {"understanding": memory.creation_bases.understanding_view(basis), "sources": memory.creation_bases.source_views(basis),
-                "corrections": basis["corrections"], "search_assessment": basis["search_assessment"],
-                "literature_snapshot": basis["literature_snapshot"], "predecessor": basis["predecessor"],
-                "applicability": basis.get("applicability"), "inherited_literature": basis.get("inherited_literature", []),
-                "prepared_understanding": (None if basis["predecessor"] is None else memory.creation_bases.query(
-                    basis["predecessor"]["basis_ref"], basis["predecessor"]["basis_hash"])["understanding"])}
-            return {**context_read_page(value, path=[], offset=arguments.get("offset", 0), limit=min(arguments.get("limit", 8192), 16384)),
-                "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
-        except (OwnerConflict, ContextReadError) as error:
-            raise SemanticMcpError(error.code, error.details) from error
-        except KeyError as error:
-            raise SemanticMcpError("creation_basis_unbound") from error
+        return read_creation_basis(memory, runtime, collaboration, context, arguments)
     return (SemanticOperation(semantic_operation_id="research_memory.creation_basis.read", owning_module="research_memory",
         description="Read the exact authorized existing-work basis, source or prior literature. Companion may pass source_quest_ref for another currently HC-authorized Quest. Applicability distinguishes retained claims, changed scope and unresolved creation limits. Protected reassessment can read only its exact historical predecessor. DeepFetch can read its bound basis and exact prior snapshots with view=literature and snapshot_ref; reuse never creates a new run or snapshot binding. Unselected or linked historical bytes may be unavailable. Imported work retains external provenance.",
         input_schema={"type": "object", "additionalProperties": False, "properties": {

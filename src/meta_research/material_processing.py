@@ -80,19 +80,26 @@ class MaterialProcessingMixin:
             reasons=None, limitations=None, selections=None, reconcile=False):
         self._material_scope(context, reconcile=reconcile)
         key = self._material_effect_key(context, effect_id, "feedback")
+        normalized_changes = "" if changes is None else changes
+        normalized_continuing_work = "" if continuing_work is None else continuing_work
+        normalized_reasons = "" if reasons is None else reasons
+        normalized_limitations = "" if limitations is None else limitations
+        normalized_selections = [] if selections is None else selections
         command = None if reconcile else {"reference_ref": reference_ref,
-            "understanding": understanding, "disposition": disposition, "changes": changes,
-            "continuing_work": continuing_work, "reasons": reasons, "limitations": limitations,
-            "selections": selections}
+            "understanding": understanding, "disposition": disposition,
+            "changes": normalized_changes, "continuing_work": normalized_continuing_work,
+            "reasons": normalized_reasons, "limitations": normalized_limitations,
+            "selections": normalized_selections}
         replay = self._material_effect(key, command)
         if replay is not None and (reconcile or replay.get("state") != "pending"):
             return replay
         if reconcile:
             return {"state": "absent"}
-        if (any(not isinstance(value, str) or not value.strip() or len(value) > 8192
-                for value in (understanding, changes, continuing_work, reasons, limitations))
+        if (not isinstance(understanding, str) or not understanding.strip() or len(understanding) > 8192
+            or any(not isinstance(value, str) or len(value) > 8192
+                for value in (normalized_changes, normalized_continuing_work, normalized_reasons, normalized_limitations))
             or disposition not in {"adopted", "considered", "deferred", "not_used"}
-            or not isinstance(selections, list) or len(selections) > 100):
+            or not isinstance(normalized_selections, list) or len(normalized_selections) > 100):
             raise OwnerConflict("material_feedback_invalid")
         reference = self.query_work_material(reference_ref)
         self._authorize_material(reference, context)
@@ -103,7 +110,7 @@ class MaterialProcessingMixin:
         ):
             raise OwnerConflict("material_root_read_required")
         location = self._root_workspaces.bind_runtime(context).location
-        validated = [self._selected_material_source(context, reference, selected) for selected in selections]
+        validated = [self._selected_material_source(context, reference, selected) for selected in normalized_selections]
         self._reserve_material_effect(context, key, "feedback", command, reference_ref)
         guidance_context = ({"source_guidance": reference["source_guidance"]}
             if "source_guidance" in reference else {})
@@ -287,12 +294,17 @@ def _locally_readable_source(reference: dict[str, object]) -> bool:
 
 
 def material_processing_operations(human):
-    strings = {key: {"type": "string", "minLength": 1, "maxLength": 8192}
-        for key in ("understanding", "changes", "continuing_work", "reasons", "limitations")}
+    optional_strings = {
+        key: {"type": "string", "maxLength": 8192, "default": ""}
+        for key in ("changes", "continuing_work", "reasons", "limitations")
+    }
     effect = {"effect_id": {"type": "string", "minLength": 1, "maxLength": 128}}
-    properties = {**effect, **strings, "reference_ref": {"type": "string", "minLength": 1, "maxLength": 96},
+    properties = {**effect,
+        "understanding": {"type": "string", "minLength": 1, "maxLength": 8192},
+        **optional_strings,
+        "reference_ref": {"type": "string", "minLength": 1, "maxLength": 96},
         "disposition": {"type": "string", "enum": ["adopted", "considered", "deferred", "not_used"]},
-        "selections": {"type": "array", "maxItems": 100, "items": {"type": "object",
+        "selections": {"type": "array", "maxItems": 100, "default": [], "items": {"type": "object",
             "properties": {"source": {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["original_file", "workspace_file"]},
                 "path": {"type": "string"}, "observation_ref": {"type": "string", "minLength": 1},
@@ -310,13 +322,15 @@ def material_processing_operations(human):
             raise SemanticMcpError(error.code, error.details) from error
     return (
         SemanticOperation(PROCESSING_OPERATION_IDS[0], "human_collaboration",
-            "Declare the material's actual understanding, adopted/considered/deferred/not_used disposition, "
-            "research changes, continuing work, reasons and limitations. Receipt and reading do not prove scientific support. "
-            "Choose original_file (relative path plus observation_ref) and/or workspace_file (workspace_ref,path,expected_sha256) "
+            "Declare the material's actual understanding and adopted/considered/deferred/not_used disposition "
+            "(optional: changes, continuing_work, reasons, limitations, selections). Receipt and reading do not prove scientific support. "
+            "Optionally choose original_file (relative path plus observation_ref) and/or workspace_file (workspace_ref,path,expected_sha256) "
             "with custody managed or linked_local and actual purpose. Selected content passes existing RM intake and RG source-material "
-            "role acceptance; the receipt supplies exact content readers and use. An empty list retains neither. "
+            "role acceptance; the receipt supplies exact content readers and use. An empty or omitted selections list retains neither. "
             "Adopted accepts either an MCP read receipt or locally verified source availability; the declaration itself proves no conclusion. Retry unchanged effect_id or reconcile.",
-            call, {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False},
+            call, {"type": "object", "properties": properties,
+                   "required": ["effect_id", "reference_ref", "understanding", "disposition"],
+                   "additionalProperties": False},
             {"type": "object"}, "effect", PROCESSING_OPERATION_IDS[1]),
         SemanticOperation(PROCESSING_OPERATION_IDS[1], "human_collaboration",
             "Recover this root's exact committed material feedback without rebinding its original receiver.",

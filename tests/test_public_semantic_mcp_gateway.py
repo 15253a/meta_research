@@ -8,7 +8,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from meta_research.composition import build_production_runtime
+from meta_research.deepfetch import DeepFetchUnavailable
 from meta_research.harness import HarnessAdmissionError, HarnessProbeRequest
+from meta_research.owners.common import canonical_hash
 from meta_research.paths import prepare_data_root
 from meta_research.power_inhibitors import OperatorAttestedPowerInhibitor
 from meta_research.quest_drafting import HostComputeDevice, HostComputeSnapshot
@@ -31,11 +33,13 @@ from test_public_idea_stage import (
     _DeterministicDraftingAdapter, _DeterministicIdeaSkill, _DeterministicProbe,
     _confirm_direct_quest,
 )
+from test_public_manual_question_lifecycle import DeterministicManualDeepFetchProvider
 
 
-def _acquisition_effect_runtime(path, provider):
+def _acquisition_effect_runtime(path, provider, *, deepfetch_provider=None):
     drafting = _DeterministicDraftingAdapter()
     return build_production_runtime(prepare_data_root(path), acquisition_provider=provider,
+        deepfetch_provider=deepfetch_provider,
         host_compute_probe=_DeterministicProbe(), proposal_drafter=drafting,
         intent_drafting_provider=drafting, idea_skill_provider=_DeterministicIdeaSkill(),
         power_inhibitor=OperatorAttestedPowerInhibitor())
@@ -814,14 +818,86 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
     tmp_path,
 ) -> None:
     provider = ObtainingAcquisitionProvider()
-    runtime = _acquisition_effect_runtime(tmp_path / "root-acquisition-effect", provider)
+
+    class _DeepFetchAcquisitionCaller(DeterministicManualDeepFetchProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_execute = None
+            self.invoked = False
+
+        def execute(self, request):
+            self.invoked = True
+            assert self.on_execute is not None
+            self.on_execute(request)
+            raise DeepFetchUnavailable("second_root_checked")
+
+    deepfetch_caller = _DeepFetchAcquisitionCaller()
+    runtime = _acquisition_effect_runtime(
+        tmp_path / "root-acquisition-effect",
+        provider,
+        deepfetch_provider=deepfetch_caller,
+    )
     client, write_headers = _authenticated_client(runtime)
     try:
-        initialization_id, _saved, session_ref = _open_ready_acquisition(
-            client,
-            write_headers,
-            prefix="root-acquisition-effect",
+        opened = client.post(
+            "/api/v1/quest-initializations",
+            headers={**write_headers, "Idempotency-Key": "root-acquisition-effect-open"},
+            json={},
+        ).json()
+        initialization_id = opened["initialization_id"]
+        probed = client.post(
+            f"/api/v1/quest-initializations/{initialization_id}/compute-probe",
+            headers={**write_headers, "Idempotency-Key": "root-acquisition-effect-compute"},
+            json={"selected_device_uuids": ["GPU-idea-test"]},
+        ).json()
+        draft = dict(probed["quest_draft"]["value"])
+        draft.update(
+            {
+                "goal": "Share one Quest Acquisition Session across authorized Root kinds.",
+                "completion_criteria": "Both Idea and DeepFetch reuse the same session.",
+                "time_budget": "30d",
+                "route": "deepfetch",
+                "background_and_initial_direction": "Check multi-root acquisition sharing.",
+                "literature": {
+                    **draft["literature"],
+                    "mode": "oa_then_institution",
+                    "library_entry_url": "https://library.example.edu/resources",
+                },
+            }
         )
+        saved_response = client.put(
+            f"/api/v1/quest-initializations/{initialization_id}/draft",
+            headers={**write_headers, "Idempotency-Key": "root-acquisition-effect-save"},
+            json={
+                "expected_draft_revision": probed["quest_draft"]["revision"],
+                "expected_draft_hash": probed["quest_draft"]["hash"],
+                "draft": draft,
+            },
+        )
+        saved_response.raise_for_status()
+        saved = saved_response.json()
+        prepared_response = client.post(
+            f"/api/v1/quest-initializations/{initialization_id}/acquisition-session",
+            headers={**write_headers, "Idempotency-Key": "root-acquisition-effect-preflight"},
+            json={
+                "expected_draft_revision": saved["quest_draft"]["revision"],
+                "expected_draft_hash": saved["quest_draft"]["hash"],
+            },
+        )
+        prepared_response.raise_for_status()
+        session_ref = prepared_response.json()["acquisition_session"]["session_ref"]
+        queued_response = client.post(
+            f"/api/v1/quest-initializations/{initialization_id}/proposal-generations",
+            headers={**write_headers, "Idempotency-Key": "root-acquisition-effect-proposal"},
+            json={
+                "expected_draft_revision": saved["quest_draft"]["revision"],
+                "expected_draft_hash": saved["quest_draft"]["hash"],
+            },
+        )
+        assert queued_response.status_code == 202, queued_response.text
+        issued_deepfetch = runtime.owners.human_collaboration.query_next_deepfetch_request()
+        assert issued_deepfetch is not None
+
         quest_ref, idea_scope = _admitted_idea_scope(runtime)
         bound = runtime.owners.agent_runtime.bind_acquisition_session_to_quest(
             initialization_id,
@@ -829,8 +905,8 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
         )
         assert bound is not None and bound.session_ref == session_ref
 
-        def channel_for(root_kind: str, suffix: str):
-            scope = {
+        def channel_for(root_kind: str, suffix: str, *, custom_scope=None):
+            scope = custom_scope or {
                 "quest_ref": quest_ref,
                 "run_ref": f"{root_kind}-caller-{suffix}",
                 "attempt_ref": f"{root_kind}-attempt-{suffix}",
@@ -841,7 +917,7 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
             }
             if root_kind == "idea":
                 scope = idea_scope
-            else:
+            elif custom_scope is None:
                 runtime.owners.agent_runtime.register_external_root_task_scope(
                     root_kind=root_kind, root_runtime_scope=scope,
                 )
@@ -918,123 +994,164 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
         assert reconciled["structuredContent"] == first_value
         assert len(provider.batches) == 1
 
+        # Acquisition provider root itself is NOT permitted to invoke recursive acquisition.request.
         acquisition = channel_for("acquisition", "a")
-        second = call(
+        acquisition_denied = call(
             acquisition.connection.token,
-            3,
+            30,
             ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
             {
-                "effect_id": "acquisition-fulltext-2",
+                "effect_id": "acquisition-self-denied",
                 "targets": [
                     {
-                        "paper_id": "paper:acquisition-fulltext-2a",
-                        "title": "First Acquisition full-text target",
-                        "arxiv_id": "2401.00002",
-                        "source_urls": ["https://example.test/fulltext-2a"],
-                    },
-                    {
-                        "paper_id": "paper:acquisition-fulltext-2b",
-                        "title": "Second Acquisition full-text target",
-                        "doi": "10.1000/acquisition-fulltext-2b",
-                        "source_urls": ["https://example.test/fulltext-2b"],
-                    },
-                ],
-            },
-        )
-        assert second["isError"] is False
-        assert second["structuredContent"]["status"] == "obtained"
-        assert [
-            item["paper_id"]
-            for item in second["structuredContent"]["results"]
-        ] == [
-            "paper:acquisition-fulltext-2a",
-            "paper:acquisition-fulltext-2b",
-        ]
-        assert len(provider.batches) == 2
-        assert [len(batch.papers) for batch in provider.batches] == [1, 2]
-        assert all(batch.session_ref == session_ref for batch in provider.batches)
-
-        forged_route = call(
-            acquisition.connection.token,
-            4,
-            ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
-            {
-                "effect_id": "forged-route",
-                "targets": [
-                    {
-                        "paper_id": "paper:forged-route",
-                        "title": "Caller must not select routing",
+                        "paper_id": "paper:acquisition-denied",
+                        "title": "Acquisition root must not call acquisition.request",
                         "source_urls": [],
                     }
                 ],
-                "provider": "caller-selected",
-                "session_ref": "caller-selected",
-                "route_policy": "caller-selected",
-                "target_dir": "/tmp/caller-selected",
-                "return_path": "/tmp/caller-selected.pdf",
             },
         )
-        assert forged_route["isError"] is True
-        assert forged_route["structuredContent"]["code"] == (
-            "semantic_input_schema_mismatch"
-        )
+        assert acquisition_denied["isError"] is True
+        assert acquisition_denied["structuredContent"]["code"] == "capability_unavailable"
+        assert acquisition_denied["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+        assert len(provider.batches) == 1
 
-        too_many_sources = call(
-            acquisition.connection.token,
-            5,
-            ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
-            {
-                "effect_id": "too-many-source-urls",
-                "targets": [
-                    {
-                        "paper_id": "paper:too-many-source-urls",
-                        "title": "Bound the provider work for one target",
-                        "source_urls": [
-                            f"https://example.test/source-{index}"
-                            for index in range(21)
-                        ],
-                    }
-                ],
-            },
-        )
-        assert too_many_sources["isError"] is True
-        assert too_many_sources["structuredContent"]["code"] == (
-            "semantic_input_schema_mismatch"
-        )
-        assert too_many_sources["structuredContent"]["details"]["path"] == [
-            "targets",
-            0,
-            "source_urls",
-        ]
-        assert too_many_sources["structuredContent"]["details"]["requirement"] == "maxItems"
-        assert too_many_sources["structuredContent"]["details"]["expected"] == 20
-        assert len(provider.batches) == 2
+        # DeepFetch is a second authorized root kind sharing the exact same Acquisition Session.
+        def _exercise_deepfetch(request) -> None:
+            deepfetch = channel_for(
+                "deepfetch",
+                "d",
+                custom_scope={
+                    "run_ref": request.run_ref,
+                    "attempt_ref": request.attempt_ref,
+                    "root_session_ref": request.root_session_ref,
+                    "fence_ref": request.fence_ref,
+                    "runtime_binding_hash": canonical_hash(request.runtime_binding.as_dict()),
+                },
+            )
+            second = call(
+                deepfetch.connection.token,
+                3,
+                ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
+                {
+                    "effect_id": "deepfetch-fulltext-2",
+                    "targets": [
+                        {
+                            "paper_id": "paper:deepfetch-fulltext-2a",
+                            "title": "First DeepFetch full-text target",
+                            "arxiv_id": "2401.00002",
+                            "source_urls": ["https://example.test/fulltext-2a"],
+                        },
+                        {
+                            "paper_id": "paper:deepfetch-fulltext-2b",
+                            "title": "Second DeepFetch full-text target",
+                            "doi": "10.1000/deepfetch-fulltext-2b",
+                            "source_urls": ["https://example.test/fulltext-2b"],
+                        },
+                    ],
+                },
+            )
+            assert second["isError"] is False, second
+            assert second["structuredContent"]["status"] == "obtained"
+            assert [
+                item["paper_id"]
+                for item in second["structuredContent"]["results"]
+            ] == [
+                "paper:deepfetch-fulltext-2a",
+                "paper:deepfetch-fulltext-2b",
+            ]
+            assert len(provider.batches) == 2
+            assert [len(batch.papers) for batch in provider.batches] == [1, 2]
+            assert all(batch.session_ref == session_ref for batch in provider.batches)
 
-        duplicate_target = call(
-            acquisition.connection.token,
-            6,
-            ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
-            {
-                "effect_id": "duplicate-paper-id",
-                "targets": [
-                    {
-                        "paper_id": "paper:dup",
-                        "title": "First duplicate paper",
-                        "source_urls": [],
-                    },
-                    {
-                        "paper_id": "paper:dup",
-                        "title": "Second duplicate paper",
-                        "source_urls": [],
-                    },
-                ],
-            },
-        )
-        assert duplicate_target["isError"] is True
-        assert duplicate_target["structuredContent"]["code"] == (
-            "acquisition_batch_request_invalid"
-        )
-        assert len(provider.batches) == 2
+            forged_route = call(
+                deepfetch.connection.token,
+                4,
+                ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
+                {
+                    "effect_id": "forged-route",
+                    "targets": [
+                        {
+                            "paper_id": "paper:forged-route",
+                            "title": "Caller must not select routing",
+                            "source_urls": [],
+                        }
+                    ],
+                    "provider": "caller-selected",
+                    "session_ref": "caller-selected",
+                    "route_policy": "caller-selected",
+                    "target_dir": "/tmp/caller-selected",
+                    "return_path": "/tmp/caller-selected.pdf",
+                },
+            )
+            assert forged_route["isError"] is True
+            assert forged_route["structuredContent"]["code"] == (
+                "semantic_input_schema_mismatch"
+            )
+
+            too_many_sources = call(
+                deepfetch.connection.token,
+                5,
+                ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
+                {
+                    "effect_id": "too-many-source-urls",
+                    "targets": [
+                        {
+                            "paper_id": "paper:too-many-source-urls",
+                            "title": "Bound the provider work for one target",
+                            "source_urls": [
+                                f"https://example.test/source-{index}"
+                                for index in range(21)
+                            ],
+                        }
+                    ],
+                },
+            )
+            assert too_many_sources["isError"] is True
+            assert too_many_sources["structuredContent"]["code"] == (
+                "semantic_input_schema_mismatch"
+            )
+            assert too_many_sources["structuredContent"]["details"]["path"] == [
+                "targets",
+                0,
+                "source_urls",
+            ]
+            assert too_many_sources["structuredContent"]["details"]["requirement"] == "maxItems"
+            assert too_many_sources["structuredContent"]["details"]["expected"] == 20
+            assert len(provider.batches) == 2
+
+            duplicate_target = call(
+                deepfetch.connection.token,
+                6,
+                ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
+                {
+                    "effect_id": "duplicate-paper-id",
+                    "targets": [
+                        {
+                            "paper_id": "paper:dup",
+                            "title": "First duplicate paper",
+                            "source_urls": [],
+                        },
+                        {
+                            "paper_id": "paper:dup",
+                            "title": "Second duplicate paper",
+                            "source_urls": [],
+                        },
+                    ],
+                },
+            )
+            assert duplicate_target["isError"] is True
+            assert duplicate_target["structuredContent"]["code"] == (
+                "acquisition_batch_request_invalid"
+            )
+            assert len(provider.batches) == 2
+
+        deepfetch_caller.on_execute = _exercise_deepfetch
+        with pytest.raises(DeepFetchUnavailable, match="second_root_checked"):
+            runtime.owners.agent_runtime.execute_deepfetch(
+                issued_deepfetch, deepfetch_caller
+            )
+        assert deepfetch_caller.invoked is True
 
         Path(first_value["results"][0]["verified_path"]).write_bytes(
             b"drifted-after-owner-proof"

@@ -270,7 +270,12 @@ class HumanGuidanceMixin:
         if offset >= len(document) or document[offset] & 0xC0 == 0x80:
             raise OwnerConflict("guidance_read_bounds_invalid")
         command = {"delivery_ref": delivery_ref, "offset": offset, "limit": limit}
-        key = _effect_key(binding, "read", effect_id)
+        effective_effect_id = effect_id
+        if effective_effect_id is None and not reconcile:
+            effective_effect_id = "delivery-read:" + canonical_hash(
+                {"delivery_ref": delivery_ref, "offset": offset, "limit": limit}
+            )
+        key = _effect_key(binding, "read", effective_effect_id)
         with self._database.read_snapshot() as connection:
             replay = _effect(connection, key, "read", command)
             if replay is not None:
@@ -556,7 +561,10 @@ def _summary(delivery):
         "applies_to_work": delivery.applies_to_work,
         "background_only": not delivery.applies_to_work,
         "needs_treatment": delivery.needs_treatment,
-        "reader": {"operation": "human_guidance.read", "delivery_ref": delivery.delivery_ref},
+        "reader": {
+            "operation_id": "human_guidance.read",
+            "arguments": {"delivery_ref": delivery.delivery_ref},
+        },
         "prior_treatment": None if delivery.prior_treatment_json is None
             else decoded_object(delivery.prior_treatment_json)}
 

@@ -113,7 +113,8 @@ class RootOperationDiagnosticStore:
                 "root_kind": root_kind,
                 "diagnostics": diagnostics,
                 "diagnostics_hash": canonical_hash(diagnostics),
-            }
+            },
+            allow_historical_profile_hash=False,
         )
         try:
             self._records.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -246,7 +247,10 @@ class RootOperationDiagnosticStore:
             raise RootOperationDiagnosticError(
                 "root_operation_diagnostic_record_invalid"
             ) from error
-        record = self._validated_record(payload)
+        record = self._validated_record(
+            payload,
+            allow_historical_profile_hash=True,
+        )
         if path != self._path_for(record.operation_ref):
             raise RootOperationDiagnosticError(
                 "root_operation_diagnostic_record_invalid"
@@ -256,6 +260,8 @@ class RootOperationDiagnosticStore:
     @staticmethod
     def _validated_record(
         value: dict[str, object],
+        *,
+        allow_historical_profile_hash: bool = False,
     ) -> RootOperationDiagnosticRecord:
         operation_ref = value.get("operation_ref")
         root_kind = value.get("root_kind")
@@ -288,6 +294,7 @@ class RootOperationDiagnosticStore:
             validated = validate_root_capability_diagnostics(
                 diagnostics,
                 root_kind=cast(RootAgentKind, root_kind),
+                allow_historical_profile_hash=allow_historical_profile_hash,
             )
         except ValueError as error:
             raise RootOperationDiagnosticError(

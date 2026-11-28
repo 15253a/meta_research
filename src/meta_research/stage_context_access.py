@@ -96,11 +96,133 @@ def _request(advancement_engine, agent_runtime, context):
         raise SemanticMcpError('semantic_call_scope_stale') from error
 
 
-def read_stage_context(advancement_engine, agent_runtime, research_graph, research_memory, context, arguments, *, page_cache=None):
+def read_stage_context(advancement_engine, agent_runtime, research_graph, research_memory, context, arguments, *, page_cache=None, human_collaboration=None):
+    source = arguments.get('source')
+    if source in {'research_notes', 'research_note_body'} and context.root_kind == 'target':
+        return read_target_research_notes(agent_runtime, research_memory, context, arguments)
+    if source == 'creation_basis':
+        from meta_research.creation_basis import read_creation_basis
+        if 'context_pack_ref' in arguments:
+            if context.root_kind in {'idea', 'plan', 'bundle', 'reasoning'}:
+                req = _request(advancement_engine, agent_runtime, context)
+                if arguments['context_pack_ref'] != req.context_pack_ref:
+                    raise SemanticMcpError('stage_context_ref_unbound')
+            else:
+                raise SemanticMcpError('stage_context_ref_unbound')
+        if 'basis_ref' not in arguments or 'expected_basis_hash' not in arguments:
+            missing = 'basis_ref' if 'basis_ref' not in arguments else 'expected_basis_hash'
+            raise SemanticMcpError('semantic_input_schema_mismatch', {
+                'path': [missing],
+                'message': f'{missing} is required for source=creation_basis.',
+                'correction': 'Supply basis_ref and expected_basis_hash from the bound creation basis.',
+            })
+        basis_args = {
+            'basis_ref': arguments['basis_ref'],
+            'expected_basis_hash': arguments['expected_basis_hash'],
+            'view': arguments.get('view', 'understanding'),
+        }
+        for key in ('source_quest_ref', 'material_key', 'snapshot_ref', 'entry_path', 'offset'):
+            if key in arguments:
+                basis_args[key] = arguments[key]
+        if 'limit' in arguments:
+            basis_args['limit'] = min(int(arguments['limit']), 65536)
+        result = read_creation_basis(research_memory, agent_runtime, human_collaboration, context, basis_args)
+        return {'offset_unit': 'bytes', **result, 'source': 'creation_basis'}
+    if source == 'plan_evidence_page':
+        from meta_research.semantic_owner_gateway import _read_plan_evidence_page
+        page_args: dict[str, object] = {}
+        if 'index_offset' in arguments:
+            page_args['offset'] = arguments['index_offset']
+        elif 'offset' in arguments:
+            page_args['offset'] = arguments['offset']
+        if 'limit' in arguments:
+            page_args['limit'] = min(int(arguments['limit']), 256)
+        result = _read_plan_evidence_page(advancement_engine, agent_runtime, research_graph, context, page_args)
+        if 'context_pack_ref' in arguments and arguments['context_pack_ref'] != result['context_pack_ref']:
+            raise SemanticMcpError('stage_context_ref_unbound')
+        return {**result, 'source': 'plan_evidence_page', 'offset_unit': 'items'}
+    if source == 'plan_evidence':
+        from meta_research.semantic_owner_gateway import _read_plan_evidence_content
+        for req_key in ('target_commit_ref', 'asset_version_ref', 'content_hash', 'role_ref'):
+            if req_key not in arguments:
+                raise SemanticMcpError('semantic_input_schema_mismatch', {
+                    'path': [req_key],
+                    'message': f'{req_key} is required for source=plan_evidence.',
+                    'correction': 'Supply target_commit_ref, asset_version_ref, content_hash and role_ref from plan_evidence_page.',
+                })
+        pe_args = {
+            'target_commit_ref': arguments['target_commit_ref'],
+            'asset_version_ref': arguments['asset_version_ref'],
+            'content_hash': arguments['content_hash'],
+            'role_ref': arguments['role_ref'],
+        }
+        if 'offset' in arguments:
+            pe_args['offset'] = arguments['offset']
+        if 'limit' in arguments:
+            pe_args['limit'] = min(int(arguments['limit']), 32768)
+        result = _read_plan_evidence_content(advancement_engine, agent_runtime, research_graph, research_memory, context, pe_args)
+        if 'context_pack_ref' in arguments and arguments['context_pack_ref'] != result['context_pack_ref']:
+            raise SemanticMcpError('stage_context_ref_unbound')
+        # CRITICAL OFFSET UNIT GUARD: plan_evidence slices by UTF-8 characters, never bytes.
+        return {**result, 'source': 'plan_evidence', 'offset_unit': 'chars'}
+    if source == 'reasoning_evidence':
+        from meta_research.semantic_owner_gateway import _read_reasoning_evidence, _reasoning_stage_run
+        if 'context_pack_ref' in arguments:
+            req, _run = _reasoning_stage_run(advancement_engine, agent_runtime, context)
+            if arguments['context_pack_ref'] != req.context_pack_ref:
+                raise SemanticMcpError('stage_context_ref_unbound')
+        re_args: dict[str, object] = {}
+        if 'index_offset' in arguments:
+            re_args['offset'] = arguments['index_offset']
+        elif 'offset' in arguments:
+            re_args['offset'] = arguments['offset']
+        if 'limit' in arguments:
+            re_args['limit'] = min(int(arguments['limit']), 32)
+        if 'max_bytes' in arguments:
+            re_args['max_bytes'] = arguments['max_bytes']
+        result = _read_reasoning_evidence(advancement_engine, agent_runtime, context, re_args)
+        return {**result, 'source': 'reasoning_evidence', 'offset_unit': 'items'}
+    if source == 'reasoning_context':
+        from meta_research.semantic_owner_gateway import _read_reasoning_context, _reasoning_stage_run
+        req, _run = _reasoning_stage_run(advancement_engine, agent_runtime, context)
+        if 'context_pack_ref' in arguments and arguments['context_pack_ref'] != req.context_pack_ref:
+            raise SemanticMcpError('stage_context_ref_unbound')
+        raw_context = _read_reasoning_context(advancement_engine, agent_runtime, context, {})
+        try:
+            page = context_read_page(
+                raw_context,
+                path=arguments.get('path', []),
+                offset=arguments.get('offset', 0),
+                limit=min(int(arguments.get('limit', 8192)), 16384),
+                cache=page_cache,
+                identity=(req.context_pack_ref, req.context_pack_hash, 'reasoning_context'),
+            )
+        except ContextReadError as error:
+            raise SemanticMcpError(error.code, error.details) from error
+        except ValueError as error:
+            raise SemanticMcpError(str(error)) from error
+        return {
+            **page,
+            'context_pack_ref': req.context_pack_ref,
+            'context_pack_hash': req.context_pack_hash,
+            'source': 'reasoning_context',
+            'source_ref': req.request_ref,
+            'index_page': None,
+        }
+
+    if not arguments.get('context_pack_ref'):
+        raise SemanticMcpError(
+            'semantic_input_schema_mismatch',
+            {
+                'recovery_owner': 'agent',
+                'path': ['context_pack_ref'],
+                'message': f"source={source!r} requires context_pack_ref.",
+                'correction': 'Pass context_pack_ref from provider_context_view alongside source.',
+            },
+        )
     request=_request(advancement_engine,agent_runtime,context)
     if arguments.get('context_pack_ref')!=request.context_pack_ref:
         raise SemanticMcpError('stage_context_ref_unbound')
-    source=arguments.get('source')
     pack=request.context_pack
     question=request.accepted_question
     source_ref=request.context_pack_ref
@@ -187,7 +309,7 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
         # representation hit. Current history has no exact revision identity.
         identity = None if source in {'question_history', 'question_index', 'evidence_index', 'research_notes', 'creation_sources'} else (
             request.context_pack_ref, request.context_pack_hash, source, source_ref, arguments.get('version_ref'))
-        page=context_read_page(value,path=arguments.get('path',[]),offset=arguments.get('offset',0),limit=arguments.get('limit',8192),
+        page=context_read_page(value,path=arguments.get('path',[]),offset=arguments.get('offset',0),limit=min(int(arguments.get('limit',8192)),16384),
             cache=page_cache, identity=identity)
     except ContextReadError as error:
         raise SemanticMcpError(error.code, error.details) from error
@@ -207,12 +329,12 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
         'source':source,'source_ref':source_ref,'index_page':index_page}
 
 
-def stage_context_operations(*, advancement_engine, agent_runtime, research_graph, research_memory):
+def stage_context_operations(*, advancement_engine, agent_runtime, research_graph, research_memory, human_collaboration=None):
     page_cache = ExactContextPages()
     return (SemanticOperation(semantic_operation_id=STAGE_CONTEXT_OPERATION_ID,
         owning_module='research_memory',
-        description='Read exact frozen stage inputs or accepted history within the authenticated current Question/Quest. Bundle sources require the supplied source_ref and version_ref. version_ref pins the whole source; content_hash identifies the selected JSON path. JSON path is not a filesystem path. For byte/index pagination and errors, read this operation\'s tools.contracts.read contract.',
-        return_description='Return <=16384 UTF-8 JSON bytes with exact source hash; next_offset=null ends the byte stream, while complete only means this page contains the entire source. Then follow index_page.next_offset with index_offset and reset byte offset to 0; history pages 12 outcomes/Questions or 32 evidence references. For question_history, carry index_page.query_revision as query_revision when continuing; keep it for byte pages of that index page. Changed Owner history requires restarting at index_offset=0 and byte offset=0 without the old revision.',
+        description='Unified reader for frozen stage inputs, research notes, creation basis, plan evidence, reasoning evidence/context, and scoped history. IMPORTANT offset units: source=plan_evidence uses CHARACTER offsets (offset_unit="chars"); source=plan_evidence_page and source=reasoning_evidence paginate by item index (offset_unit="items"); source=creation_basis returns "utf8_bytes" for view=understanding, "bytes" for raw file chunks, or "entries" for directory listings; all other JSON sources use UTF-8 BYTE offsets (offset_unit="utf8_bytes"). Always check the returned offset_unit before advancing offset.',
+        return_description='Returns exact bound data with an explicit offset_unit ("chars" for plan_evidence, "items" for plan_evidence_page/reasoning_evidence, "bytes"/"entries" for creation_basis source/literature views, "utf8_bytes" for all JSON byte readers). Oversized limit values are safely clamped to each source\'s server bound. For UTF-8 byte streams, returns <=16384 bytes with exact content_hash; next_offset=null ends the stream. For index_page sources, follow index_page.next_offset via index_offset and reset byte offset to 0.',
         error_descriptions={
             'semantic_call_scope_stale': 'The current stage root, attempt or fence no longer matches the Owner; recover through the current authorized root.',
             'stage_context_ref_unbound': 'context_pack_ref must match this stage request\'s frozen context.',
@@ -220,21 +342,46 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
             'stage_bundle_version_unbound': 'The source version hash does not match. Never substitute a newer version.',
             'stage_predecessor_source_unbound': 'The requested predecessor is not the exact accepted predecessor bound to this successor.',
             'stage_context_page_invalid': 'The history index offset is invalid; use the returned index_page continuation.',
-            'research_query_revision_required': 'A question_history continuation requires the query_revision returned by its first index page.',
             'research_query_changed': 'The Question scope or its Owner history changed; restart the history query from its first page.',
+            'plan_evidence_ref_unbound': 'The requested plan evidence binding is not accepted in this Plan Quest.',
+            'creation_basis_unbound': 'The requested creation basis is not authorized for the current scope.',
         },
         input_schema={'type':'object','properties':{
             'context_pack_ref':{'type':'string','minLength':1,'maxLength':256},
-            'source':{'type':'string','enum':['context_pack','question','literature_records','creation_understanding','creation_corrections','creation_sources','scientific_outcome','predecessor_closure','question_history','question_index','evidence_index','bundle_initial_target_plan','bundle_target','bundle_target_commit']},
+            'source':{'type':'string','enum':[
+                'context_pack','question','literature_records',
+                'creation_understanding','creation_corrections','creation_sources','creation_basis',
+                'research_notes','research_note_body',
+                'plan_evidence_page','plan_evidence',
+                'reasoning_evidence','reasoning_context',
+                'scientific_outcome','predecessor_closure',
+                'question_history','question_index','evidence_index',
+                'bundle_initial_target_plan','bundle_target','bundle_target_commit',
+            ]},
             'source_ref':{'type':'string','maxLength':256},
             'version_ref':{'type':'string','pattern':'^[0-9a-f]{64}$'},
+            'predecessor_ref':{'type':'string','minLength':1,'maxLength':256},
             'query_revision':{'type':'string','pattern':'^[0-9a-f]{64}$'},
             'path':{'type':'array','maxItems':16,'default':[],'items':{'type':'string','maxLength':256}},
-            'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1,'maximum':16384,'default':8192},
-            'index_offset':{'type':'integer','minimum':0,'default':0}},
-            'required':['context_pack_ref','source'],'additionalProperties':False},
+            'offset':{'type':'integer','minimum':0,'default':0,'description':'Offset in characters for source=plan_evidence (offset_unit=chars), item index for plan_evidence_page/reasoning_evidence, or UTF-8 bytes for all other sources (offset_unit=utf8_bytes).'},
+            'limit':{'type':'integer','minimum':1,'maximum':65536,'default':8192,'description':'Chunk size in the source\'s offset_unit (chars for plan_evidence up to 32768, items for plan_evidence_page/reasoning_evidence, UTF-8 bytes for other sources).'},
+            'index_offset':{'type':'integer','minimum':0,'default':0},
+            'max_bytes':{'type':'integer','minimum':1024,'maximum':32768,'default':16384},
+            'basis_ref':{'type':'string','minLength':1,'maxLength':256},
+            'expected_basis_hash':{'type':'string','minLength':64,'maxLength':64},
+            'view':{'type':'string','enum':['understanding','source','literature'],'default':'understanding'},
+            'material_key':{'type':'string','maxLength':256},
+            'snapshot_ref':{'type':'string','minLength':1,'maxLength':256},
+            'entry_path':{'type':'string','minLength':1,'maxLength':4096},
+            'source_quest_ref':{'type':'string','minLength':1,'maxLength':256},
+            'target_commit_ref':{'type':'string','minLength':1,'maxLength':256},
+            'asset_version_ref':{'type':'string','minLength':1,'maxLength':256},
+            'content_hash':{'type':'string','pattern':'^[0-9a-f]{64}$'},
+            'role_ref':{'type':'string','minLength':1,'maxLength':256},
+        },
+            'required':['source'],'additionalProperties':False},
         output_schema={'type':'object'},
-        handler=lambda context,arguments:read_stage_context(advancement_engine,agent_runtime,research_graph,research_memory,context,arguments,page_cache=page_cache)),
+        handler=lambda context,arguments:read_stage_context(advancement_engine,agent_runtime,research_graph,research_memory,context,arguments,page_cache=page_cache,human_collaboration=human_collaboration)),
         SemanticOperation(semantic_operation_id='research_memory.research_notes.read',
             owning_module='research_memory',
             description='Read bounded research-note summaries or an exact immutable note version. For Stage/Target scope and byte/index pagination, read this operation\'s tools.contracts.read contract. Explanations do not replace formal metrics or input bindings.',

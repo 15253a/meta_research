@@ -170,9 +170,9 @@ def _assert_progressive_readers_and_revocation(runtime, quest, observed):
     channel = _channel(runtime, _external_context(scope))
     operations = _accepted(_call(runtime, channel, 'tools.catalog.page', view='operations',
         purpose='RG', topic='Human Interact'))
-    selected = next(item for item in operations['items'] if item['operation_id'] == 'human_request.read')
+    selected = next(item for item in operations['items'] if item['operation_id'] == 'human_interaction.read')
     contract_reader = selected['contract_reader']
-    contract = _accepted(_call(runtime, channel, contract_reader['operation'], **contract_reader['arguments']))
+    contract = _accepted(_call(runtime, channel, contract_reader['operation_id'], **contract_reader['arguments']))
     assert 'treatment_ref' in contract['inputSchema']['properties']
     directory = _accepted(_call(runtime, channel, 'tools.call', operation_id='human_request.read',
         arguments={'entry_kind': 'guidance', 'source_quest_ref': quest}))
