@@ -94,12 +94,18 @@ def test_literature_empty_scan_page_is_not_absence_and_reader_stays_exact(tmp_pa
         selected = first_page['items'][0]
         result = read_content(graph, memory, quest_ref=args['quest_ref'], **selected['reader'], limit=128)
         assert result['returned_bytes'] <= 128 and result['source_ref'] == selected['reader']['source_ref']
-        # A newly changed judgment is part of this directory's result cut even
-        # when the literature revision itself stays unchanged.
+        # Unrelated stage commits that do not cite any literature record must NOT
+        # invalidate literature pagination, whereas genuine literature fact changes must.
         with graph._database.write() as connection:
             connection.execute(text("UPDATE rm_idea_outcome_contents SET payload_hash=:hash WHERE "
                 "request_ref IN (SELECT request_ref FROM ae_stage_run_requests WHERE quest_ref=:quest)"),
                 {'hash':'0' * 64,'quest':args['quest_ref']})
+        still_valid = discover_literature(graph, memory, quest_ref=args['quest_ref'], limit=1,
+            offset=first_page['next_offset'], query_revision=first_page['query_revision'])
+        assert len(still_valid['items']) == 1
+        graph.register_literature(quest_ref=args['quest_ref'], record_ref='doi:10.1000/changed-lit',
+            title='Newly registered literature', source='Publisher', fulltext_status='missing',
+            asset_bindings=[], idempotency_key='lit-rev-change')
         with pytest.raises(OwnerConflict, match='research_query_changed'):
             discover_literature(graph, memory, quest_ref=args['quest_ref'], limit=1,
                 offset=first_page['next_offset'], query_revision=first_page['query_revision'])

@@ -2953,6 +2953,14 @@ class BundleStageWorker:
             if replayable_primary_attempts
             else ()
         )
+        from meta_research.rg_overview import build_rg_overview
+        rg_overview = build_rg_overview(
+            self._research_graph,
+            self._research_memory,
+            quest_ref=request.accepted_question.quest_ref,
+            current_question_ref=request.accepted_question.question_ref,
+            human_collaboration=self._human_collaboration,
+        )
         skill_request = BundleSkillRequest(
             native_replacement_context=self._agent_runtime.query_stage_native_replacement_context(
                 run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref),
@@ -2985,6 +2993,7 @@ class BundleStageWorker:
             ),
             replayable_primary_attempts=replayable_primary_attempts,
             replayable_inbox_checkpoints=replayable_inbox_checkpoints,
+            rg_overview=rg_overview,
         )
         if run.primary_draft is None:
             try:

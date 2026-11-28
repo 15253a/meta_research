@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 from meta_research.dataset_contract import dataset_asset_binding, dataset_metadata, dataset_text
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
+from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, score_semantic_fields
 
 
 _FACTS = {
@@ -156,7 +157,8 @@ class ResearchEnvironmentOwnerMixin:
                 connection.execute(text("UPDATE research_graph_state SET revision=revision+1 WHERE singleton='owner'"))
                 self._feed.record(connection, f"research_graph.environment_{operation}_accepted", {key: ref, "payload_hash": digest})
                 result = {key: ref, **payload, "schema_ref": f"meta-research/environment-{operation}/v2",
-                          "payload_hash": digest, "receipt": receipt, "accepted_at": now}
+                          "payload_hash": digest, "receipt": receipt, "accepted_at": now,
+                          "one_line": _environment_one_line(operation, payload, ref)}
                 if operation == "register":
                     from meta_research.resource_selections import selection_readers
                     result.update(selection_readers(payload, ref))
@@ -231,7 +233,8 @@ class ResearchEnvironmentOwnerMixin:
         else:
             self._verify_environment_sources(operation, payload)
         result = {key: ref, **payload, "schema_ref": f"meta-research/environment-{operation}/v2",
-                  "payload_hash": row.payload_hash, "receipt": receipt, "accepted_at": row.accepted_at}
+                  "payload_hash": row.payload_hash, "receipt": receipt, "accepted_at": row.accepted_at,
+                  "one_line": _environment_one_line(operation, payload, ref)}
         if operation == "register":
             from meta_research.resource_selections import selection_readers
             result.update(selection_readers(payload, ref))
@@ -272,10 +275,12 @@ class ResearchEnvironmentOwnerMixin:
         _validate(dataset_text, query, "query", optional=True)
         filters = {field: value for field, value in (("environment_ref", environment_ref),
                     ("question_ref", question_ref), ("semantic_key", semantic_key)) if value is not None}
-        if len(filters) > 1 or query and filters:
+        non_question_filters = {k: v for k, v in filters.items() if k != "question_ref"}
+        if len(filters) > 1 or (query and non_question_filters):
             raise OwnerConflict("environment_page_filter_invalid", {
-                "message": "Use query alone or one of environment_ref, question_ref, semantic_key.",
-                "correction": "Keep one filter and remove the conflicting fields."})
+                "message": "Use query (optionally with question_ref) or one of environment_ref, question_ref, semantic_key.",
+                "correction": "Keep one filter (query may combine with question_ref) and remove the conflicting fields."})
+        parsed = parse_query(query)
         operation = "reference" if environment_ref is not None or question_ref is not None else "register"
         table, key, _ = _FACTS[operation]
         clauses, params = [], {"limit": limit, "offset": offset, "quest": quest_ref}
@@ -283,20 +288,44 @@ class ResearchEnvironmentOwnerMixin:
             _validate(dataset_text, value, field)
             clauses.append(f"{field}=:filter")
             params["filter"] = value
-        if query:
-            clauses.append("instr(lower(payload_json),lower(:query))>0")
-            params["query"] = query
         if quest_ref is not None:
             clauses.append(self._environment_scope_clause(operation))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._database.read_snapshot() as connection:
             from meta_research.research_pagination import bind_page, page_state
-            identities = connection.execute(text(f"SELECT {key},payload_hash FROM {table}{where} ORDER BY {key}"), params).all()
-            revision = bind_page({"entry":"environments","quest_ref":quest_ref,"query":query,
-                "filters":filters,"limit":limit},[list(row) for row in identities],offset=offset,query_revision=query_revision)
-            total = len(identities)
-            rows = connection.execute(text(f"SELECT * FROM {table}{where} ORDER BY accepted_at,{key} LIMIT :limit OFFSET :offset"), params).all()
-            items = [self._environment_record(operation, row) for row in rows]
+            if parsed.is_empty:
+                identities = connection.execute(text(f"SELECT {key},payload_hash FROM {table}{where} ORDER BY {key}"), params).all()
+                revision = bind_page({"entry":"environments","quest_ref":quest_ref,"query":query,
+                    "filters":filters,"limit":limit},[list(row) for row in identities],offset=offset,query_revision=query_revision)
+                total = len(identities)
+                rows = connection.execute(text(f"SELECT * FROM {table}{where} ORDER BY accepted_at,{key} LIMIT :limit OFFSET :offset"), params).all()
+                items = [self._environment_record(operation, row) for row in rows]
+            else:
+                all_rows = connection.execute(text(f"SELECT * FROM {table}{where} ORDER BY accepted_at,{key}"), params).all()
+                revision_identities = [[row._mapping[key], row.payload_hash] for row in all_rows]
+                env_map = {}
+                if operation == "reference" and all_rows:
+                    env_rows = connection.execute(text("SELECT environment_ref, payload_json, payload_hash FROM rg_environments ORDER BY environment_ref")).all()
+                    env_map = {str(erow.environment_ref): erow for erow in env_rows}
+                scored = []
+                for row in all_rows:
+                    ref_id = str(row._mapping[key])
+                    fields = extract_semantic_fields(json.loads(row.payload_json), allow_hex64=parsed.allow_hex64)
+                    fields.append((key, ref_id, 1))
+                    if operation == "reference":
+                        erow = env_map.get(str(row.environment_ref))
+                        if erow is not None:
+                            revision_identities.append([str(erow.environment_ref), str(erow.payload_hash)])
+                            fields.extend(extract_semantic_fields(json.loads(erow.payload_json), allow_hex64=parsed.allow_hex64))
+                    match = score_semantic_fields(parsed, fields)
+                    if match is not None:
+                        scored.append((match.sort_key, float(row.accepted_at), ref_id, row))
+                revision = bind_page({"entry":"environments","quest_ref":quest_ref,"query":query,
+                    "filters":filters,"limit":limit}, sorted(revision_identities), offset=offset, query_revision=query_revision)
+                # Time-neutral relevance ranking: score DESC, deterministic tie-break (accepted_at ASC, ref ASC)
+                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1], entry[2]))
+                total = len(scored)
+                items = [self._environment_record(operation, entry[3]) for entry in scored[offset:offset + limit]]
             if operation == "register" and quest_ref is not None:
                 for item in items:
                     self._verify_environment_visibility(item, quest_ref=quest_ref)
@@ -329,3 +358,19 @@ class ResearchEnvironmentOwnerMixin:
                 if self.query_environment(ref) is None:
                     raise OwnerConflict("environment_asset_reference_invalid")
         return tuple(f"environment:{ref}" for ref in refs)
+
+
+def _environment_one_line(operation: str, payload: dict, ref: str) -> str:
+    if operation == "register":
+        return compact_one_line(
+            payload.get("name"),
+            payload.get("semantic_key"),
+            payload.get("source"),
+            payload.get("meaning"),
+            max_chars=200,
+        ) or ref
+    return compact_one_line(
+        f"ref:{payload.get('environment_ref')}",
+        payload.get("purpose") or payload.get("notes") or f"question:{payload.get('question_ref')}",
+        max_chars=200,
+    ) or ref

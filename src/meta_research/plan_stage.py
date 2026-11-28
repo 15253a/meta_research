@@ -503,6 +503,13 @@ class PlanStageWorker:
                 {"invocation_ref": invocation.invocation_ref, "job_ref": job_ref}
             )[:64]
         )
+        from meta_research.rg_overview import build_rg_overview
+        rg_overview = build_rg_overview(
+            self._research_graph,
+            self._research_memory,
+            quest_ref=request.accepted_question.quest_ref,
+            current_question_ref=request.accepted_question.question_ref,
+        )
         skill_request = PlanSkillRequest(
             native_replacement_context=self._agent_runtime.query_stage_native_replacement_context(
                 run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref),
@@ -551,6 +558,7 @@ class PlanStageWorker:
             replayable_primary_attempts=(
                 run.replayable_primary_attempts if job_ref == base_job_ref else ()
             ),
+            rg_overview=rg_overview,
         )
         if run.primary_draft is None:
             try:

@@ -199,7 +199,13 @@ def _request_content_hash(request):
 
 
 def _response_summary(response, request_ref):
-    return {"response_ref": response["response_ref"], "decision": response.get("decision"),
+    from meta_research.rg_semantic_search import compact_one_line, summarize_structured_dict
+    decision = response.get("decision")
+    note_text = str(response.get("note") or "").strip()
+    facts_brief = summarize_structured_dict(response.get("facts") or {}, max_chars=100) if not note_text else ""
+    one_line = compact_one_line(f"[{decision}]" if decision else None, note_text or facts_brief, max_chars=160)
+    return {"response_ref": response["response_ref"], "decision": decision,
+            "one_line": one_line,
             "note": bounded_text(response.get("note", ""), 1024),
             "facts": bounded_text(response.get("facts", {}), 512),
             "response_content_hash": canonical_hash(response),
@@ -208,14 +214,26 @@ def _response_summary(response, request_ref):
 
 
 def _request_summary(request):
+    from meta_research.rg_semantic_search import compact_one_line, summarize_structured_dict
     responses = request.get("responses", [])
+    latest = _response_summary(responses[-1], request["request_ref"]) if responses else None
+    asked = compact_one_line(request.get("business_purpose") or request.get("obligation"), max_chars=96)
+    if responses:
+        raw_latest = responses[-1]
+        dec = raw_latest.get("decision") or ""
+        reply_body = str(raw_latest.get("note") or "").strip() or summarize_structured_dict(raw_latest.get("facts") or {}, max_chars=72)
+        answered = f"答复: [{dec}] {reply_body}".strip() if dec else f"答复: {reply_body}".strip()
+    else:
+        answered = "待答复"
+    one_line = compact_one_line(f"[{request['status']}] 请求: {asked}", answered, max_chars=200)
     return {"request_ref": request["request_ref"], "kind": request["kind"],
             "status": request["status"], "current": request.get("current"),
+            "one_line": one_line,
             "request_content_hash": _request_content_hash(request),
             "obligation": bounded_text(request["obligation"], 512),
             "business_purpose": bounded_text(request["business_purpose"], 1024),
             "response_count": request.get("response_count", len(responses)),
-            "latest_response": _response_summary(responses[-1], request["request_ref"]) if responses else None,
+            "latest_response": latest,
             "responses_reader": {"operation": HUMAN_RESEARCH_READ_OPERATION, "entry_kind": "responses",
                                  "request_ref": request["request_ref"], "response_offset": 0},
             "reader": {**human_research_reader(), "request_ref": request["request_ref"],

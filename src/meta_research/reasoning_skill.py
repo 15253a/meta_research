@@ -252,6 +252,7 @@ class ReasoningSkillRequest:
     research_time_budget_revision: str | None = None
     replayable_primary_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = ()
+    rg_overview: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -1321,7 +1322,7 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             f"context_pack_ref={request.context_pack_ref}\n"
             f"context_pack_hash={request.context_pack_hash}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
-            f"provider_context_view={stage_context_json('reasoning', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash)}\n"
+            f"provider_context_view={stage_context_json('reasoning', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}\n"
             "Additional exact sources are available through the authenticated stage context reader. "
             "The literature preview is not a citation limit: use source=literature_records "
             "to page the exact frozen revision and cite any verified record in that revision; "

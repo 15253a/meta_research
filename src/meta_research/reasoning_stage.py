@@ -890,6 +890,13 @@ class ReasoningStageWorker:
             self._advancement_engine,
             request.accepted_question.quest_ref,
         )
+        from meta_research.rg_overview import build_rg_overview
+        rg_overview = build_rg_overview(
+            self._research_graph,
+            self._research_memory,
+            quest_ref=request.accepted_question.quest_ref,
+            current_question_ref=request.accepted_question.question_ref,
+        )
         return ReasoningSkillRequest(
             native_replacement_context=self._agent_runtime.query_stage_native_replacement_context(
                 run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref),
@@ -928,6 +935,7 @@ class ReasoningStageWorker:
             research_time_budget_revision=research_time_budget_revision,
             replayable_primary_attempts=replayable_primary_attempts,
             replayable_continuation_attempts=replayable_continuation_attempts,
+            rg_overview=rg_overview,
         )
 
     def _owner_rejection_context(

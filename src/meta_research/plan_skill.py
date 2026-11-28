@@ -96,6 +96,7 @@ class PlanSkillRequest:
     attempt_ref: str | None = None
     fence_ref: str | None = None
     replayable_primary_attempts: tuple[tuple[str, str, int], ...] = ()
+    rg_overview: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -527,7 +528,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             f"{canonical_json(request.context_pack['accepted_question_binding'])}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             f"完整 IdeaSet={canonical_json(request.accepted_idea_set)}\n"
-            f"provider_context_view={stage_context_json('plan', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash)}"
+            f"provider_context_view={stage_context_json('plan', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "plan") +
             "继续当前原生会话的 Plan 工作。处理本次反馈，交回完整候选。\n"

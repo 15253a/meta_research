@@ -263,6 +263,7 @@ class BundleSkillRequest:
     provider_feedback: dict[str, object] | None = None
     replayable_primary_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_inbox_checkpoints: tuple[dict[str, object], ...] = ()
+    rg_overview: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -1488,7 +1489,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"{canonical_json(list(request.predecessor_rejections))}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             + STAGE_CONTEXT_DELIVERY_GUIDANCE
-            + f"provider_context_view={stage_context_json('bundle', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash)}"
+            + f"provider_context_view={stage_context_json('bundle', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "bundle") +
             "继续原 Bundle 根，处理本次反馈并按原合同返回完整 target_plan 或 exhaustion_assessment。"

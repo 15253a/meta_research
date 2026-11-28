@@ -12,6 +12,13 @@ from meta_research.plan_contract import adoption_binding_with_reader_quest
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 from meta_research.research_pagination import bind_page, page_state
 from meta_research.accepted_materials import DeepFetchAcceptedMaterials
+from meta_research.rg_semantic_search import (
+    compact_one_line,
+    extract_semantic_fields,
+    parse_query,
+    score_semantic_fields,
+    summarize_structured_dict,
+)
 
 
 _UNSELECTED = object()
@@ -379,28 +386,52 @@ def _reader(value, source_quest_ref):
 def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=12, query_revision=None, source_quest_ref=None):
     if type(offset)is not int or offset<0 or type(limit)is not int or not 1<=limit<=100:
         raise OwnerConflict("research_library_page_invalid")
+    parsed = parse_query(query)
     with graph._database.read_snapshot() as c:
         revision = c.execute(text("SELECT question_ref,status,updated_at FROM rg_question_lifecycle "
             "WHERE quest_ref=:quest ORDER BY question_ref"), {"quest": quest_ref}).all()
         revision = bind_page({"entry": "questions", "quest_ref": quest_ref, "query": query, "limit": limit},
             [list(row) for row in revision], offset=offset, query_revision=query_revision)
-        rows=c.execute(text("""SELECT l.question_ref,l.status FROM rg_question_lifecycle l
-            LEFT JOIN rg_questions a ON a.question_ref=l.question_ref
-            LEFT JOIN rg_manual_questions b ON b.question_ref=l.question_ref
-            LEFT JOIN rg_autonomous_questions d ON d.question_ref=l.question_ref
-            LEFT JOIN rm_formal_question_contents ac ON ac.content_ref=a.content_ref
-            LEFT JOIN rm_manual_question_contents bc ON bc.content_ref=b.content_ref
-            LEFT JOIN rm_autonomous_question_contents dc ON dc.content_ref=d.content_ref
-            WHERE l.quest_ref=:quest AND (:query='' OR instr(lower(COALESCE(ac.content_json,bc.content_json,dc.question_json)),lower(:query))>0)
-            ORDER BY l.updated_at DESC,l.question_ref LIMIT :limit OFFSET :offset"""),
-            {"quest":quest_ref,"query":query,"limit":limit+1,"offset":offset}).all()
+        if parsed.is_empty:
+            rows=c.execute(text("""SELECT l.question_ref,l.status FROM rg_question_lifecycle l
+                WHERE l.quest_ref=:quest
+                ORDER BY l.updated_at DESC,l.question_ref LIMIT :limit OFFSET :offset"""),
+                {"quest":quest_ref,"limit":limit+1,"offset":offset}).all()
+            page_rows = rows[:limit]
+            has_more = len(rows) > limit
+        else:
+            all_rows = c.execute(text("""SELECT l.question_ref,l.status,
+                COALESCE(ac.content_json,bc.content_json,dc.question_json) AS body_json
+                FROM rg_question_lifecycle l
+                LEFT JOIN rg_questions a ON a.question_ref=l.question_ref
+                LEFT JOIN rg_manual_questions b ON b.question_ref=l.question_ref
+                LEFT JOIN rg_autonomous_questions d ON d.question_ref=l.question_ref
+                LEFT JOIN rm_formal_question_contents ac ON ac.content_ref=a.content_ref
+                LEFT JOIN rm_manual_question_contents bc ON bc.content_ref=b.content_ref
+                LEFT JOIN rm_autonomous_question_contents dc ON dc.content_ref=d.content_ref
+                WHERE l.quest_ref=:quest ORDER BY l.question_ref"""),
+                {"quest": quest_ref}).all()
+            scored = []
+            for row in all_rows:
+                try:
+                    raw_body = json.loads(row.body_json) if row.body_json else {}
+                except (TypeError, ValueError):
+                    raw_body = {}
+                fields = extract_semantic_fields(raw_body, allow_hex64=parsed.allow_hex64)
+                fields.append(("question_ref", str(row.question_ref), 1))
+                match = score_semantic_fields(parsed, fields)
+                if match is not None:
+                    scored.append((match.sort_key, str(row.question_ref), row))
+            # Time-neutral relevance ranking: score DESC, question_ref ASC
+            scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+            page_rows = [entry[2] for entry in scored[offset:offset + limit]]
+            has_more = offset + limit < len(scored)
         items=[]
         from meta_research.owners.research_graph import (
             _latest_accepted_outcomes_by_question,
             _scientific_outcome_one_line,
         )
         from meta_research.question_relations import question_creation_basis_descriptor
-        page_rows = rows[:limit]
         latest_outcomes = (
             _latest_accepted_outcomes_by_question(
                 c,
@@ -442,12 +473,19 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=12
                     if latest_outcome_disposition:
                         latest_outcome_one_line = f"[{latest_outcome_disposition}]"
             title = body.get("title", q.question_ref)
+            unknown_summary = compact_one_line(body.get("unknown_statement", ""), max_chars=200)
+            one_line = compact_one_line(
+                f"[{row.status}] {title}",
+                latest_outcome_one_line or unknown_summary,
+                max_chars=200,
+            ) or str(q.question_ref)
             items.append({
                 "question_ref": q.question_ref,
                 "title": title,
                 "name": title,
                 "parent_question_ref": q.parent_question_ref,
-                "summary": body.get("unknown_statement", "")[:1200],
+                "one_line": one_line,
+                "summary": unknown_summary,
                 "status": row.status,
                 "latest_outcome_ref": latest_outcome_ref,
                 "latest_outcome_disposition": latest_outcome_disposition,
@@ -457,7 +495,7 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=12
                 "reader": _reader({"source_ref": q.question_ref, "version_ref": q.content_ref}, source_quest_ref),
                 "history_reader": _reader({"operation": "research_graph.question_history.read", "question_ref": q.question_ref, "offset": 0, "limit": 12}, source_quest_ref),
             })
-    next_offset = offset + limit if len(rows) > limit else None
+    next_offset = offset + limit if has_more else None
     return {"items":items,"offset":offset,"next_offset":next_offset,"query_revision":revision,
             **page_state(items,next_offset,offset=offset,query=query)}
 
@@ -485,20 +523,11 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise OwnerConflict("research_library_page_invalid")
     normalized_filter = None if record_ref is None else _normalize_literature_record_ref(record_ref)
-    query_cf = query.casefold() if query else ""
+    parsed = parse_query(query)
     with memory._database.read_snapshot() as c:
         revisions = c.execute(text("SELECT revision_ref,revision_number FROM rm_question_literature_revisions "
             "WHERE quest_ref=:quest ORDER BY revision_ref"), {"quest": quest_ref}).all()
-        judgment_revisions = []
-        for table, _, _ in _STAGE_CONTENT:
-            judgment_revisions.extend(list(row) for row in c.execute(text(
-                f"SELECT a.content_ref,a.payload_hash FROM {table} a "
-                "JOIN ae_stage_run_requests r ON r.request_ref=a.request_ref "
-                "WHERE r.quest_ref=:quest ORDER BY a.content_ref"), {"quest": quest_ref}).all())
         ordinary_revisions = c.execute(text("SELECT ref,payload_hash FROM rg_literature_facts WHERE quest_ref=:quest ORDER BY ref"), {"quest": quest_ref}).all()
-        query_revision_token = bind_page({"entry":"literature","quest_ref":quest_ref,"query":query,
-            "record_ref":record_ref,"limit":limit}, [list(row) for row in revisions] + judgment_revisions + [list(row) for row in ordinary_revisions],
-            offset=offset, query_revision=query_revision)
 
         df_rows = c.execute(text("""
             SELECT r.revision_ref, r.question_ref,
@@ -508,6 +537,27 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
               AND r.revision_number=(SELECT max(x.revision_number) FROM rm_question_literature_revisions x WHERE x.question_ref=r.question_ref)
             ORDER BY r.accepted_at DESC, r.revision_ref, record_ref"""),
             {"quest": quest_ref}).all()
+        # Decouple query_revision from unrelated stage commits: only include stage
+        # content rows that actually reference one of this quest's literature records.
+        df_record_set = sorted({str(row.record_ref) for row in df_rows if row.record_ref})
+        judgment_revisions_set: set[tuple[str, str]] = set()
+        if df_record_set:
+            for table, _, _ in _STAGE_CONTENT:
+                document_column = "plan_document_json" if table == "rm_plan_documents" else "payload_json"
+                for rec in df_record_set:
+                    for row in c.execute(text(
+                        f"SELECT a.content_ref,a.payload_hash FROM {table} a "
+                        "JOIN ae_stage_run_requests r ON r.request_ref=a.request_ref "
+                        f"WHERE r.quest_ref=:quest AND instr(lower(a.{document_column}),lower(:record))>0 "
+                        "ORDER BY a.content_ref"),
+                        {"quest": quest_ref, "record": rec},
+                    ).all():
+                        judgment_revisions_set.add((str(row.content_ref), str(row.payload_hash)))
+        judgment_revisions = [list(pair) for pair in sorted(judgment_revisions_set)]
+        query_revision_token = bind_page({"entry":"literature","quest_ref":quest_ref,"query":query,
+            "record_ref":record_ref,"limit":limit}, [list(row) for row in revisions] + judgment_revisions + [list(row) for row in ordinary_revisions],
+            offset=offset, query_revision=query_revision)
+
         manual_reg_rows = c.execute(text(
             "SELECT ref, payload_json, accepted_at FROM rg_literature_facts "
             "WHERE quest_ref=:quest AND kind='register' ORDER BY accepted_at DESC, ref"),
@@ -557,6 +607,7 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
             group["max_accepted_at"] = max(group["max_accepted_at"], float(row.accepted_at))
 
         filtered = []
+        scored_groups = []
         for group in sorted(groups.values(), key=lambda g: (-g["max_accepted_at"], g["canonical"])):
             df_papers = []
             for row in group["deepfetch"]:
@@ -565,26 +616,35 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                     raise OwnerConflict("literature_revision_invalid")
                 snapshot = get_snapshot(revision["literature_snapshot_ref"])
                 df_papers.append((row, _deepfetch_paper_for_record(snapshot, row.record_ref)))
-            if query_cf:
-                matched = query_cf in group["canonical"].casefold()
-                if not matched:
-                    matched = any(query_cf in row.payload_json.casefold() for row in group["manual"])
-                if not matched:
-                    matched = any(
-                        query_cf in ref_row.payload_json.casefold()
-                        for reg in group["manual"]
-                        for ref_row in refs_by_lit.get(reg.ref, ())
-                    )
-                if not matched:
-                    matched = any(
-                        query_cf in row.record_ref.casefold()
-                        or query_cf in json.dumps(paper, ensure_ascii=False).casefold()
-                        for row, paper in df_papers
-                    )
-                if not matched:
-                    continue
             group["df_papers"] = df_papers
-            filtered.append(group)
+            if not parsed.is_empty:
+                fields = [("record_ref", group["canonical"], 3)]
+                for reg in group["manual"]:
+                    try:
+                        reg_payload = json.loads(reg.payload_json)
+                    except (TypeError, ValueError):
+                        reg_payload = {}
+                    fields.extend(extract_semantic_fields(reg_payload, allow_hex64=parsed.allow_hex64))
+                    fields.append(("literature_ref", str(reg.ref), 1))
+                    for ref_row in refs_by_lit.get(reg.ref, ()):
+                        try:
+                            ref_payload = json.loads(ref_row.payload_json)
+                        except (TypeError, ValueError):
+                            ref_payload = {}
+                        fields.extend(extract_semantic_fields(ref_payload, allow_hex64=parsed.allow_hex64))
+                for row, paper in df_papers:
+                    fields.append(("record_ref", str(row.record_ref), 3))
+                    fields.extend(extract_semantic_fields(paper, allow_hex64=parsed.allow_hex64))
+                match = score_semantic_fields(parsed, fields)
+                if match is None:
+                    continue
+                scored_groups.append((match.sort_key, group["canonical"], group))
+            else:
+                filtered.append(group)
+        if not parsed.is_empty:
+            # Time-neutral relevance ranking: score DESC, canonical ref ASC
+            scored_groups.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+            filtered = [entry[2] for entry in scored_groups]
 
         items = []
         for group in filtered[offset:offset + limit]:
@@ -616,7 +676,7 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                             "question_ref": usage["question_ref"],
                             "research_ref": usage["research_ref"],
                             "purpose": usage["purpose"][:1200],
-                            "summary": usage["reading_summary"][:1200],
+                            "summary": compact_one_line(usage["reading_summary"], max_chars=200),
                             "reader": _reader({"operation": "research_graph.literature.read", "literature_ref": ref_row.ref}, source_quest_ref),
                             "readers": j_readers,
                         })
@@ -657,10 +717,10 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                             value = getattr(accepted, field)
                             judgments.append({
                                 "question_ref": source.question_ref,
-                                "summary": json.dumps(value, ensure_ascii=False)[:1200],
+                                "summary": summarize_structured_dict(value, max_chars=200),
                                 "reader": _reader({"source_ref": source.content_ref, "version_ref": source.payload_hash}, source_quest_ref),
                             })
-                df_abstract = str(primary_paper.get("abstract") or primary_paper.get("summary") or "")[:1200]
+                df_abstract = compact_one_line(primary_paper.get("abstract") or primary_paper.get("summary") or "", max_chars=200)
                 df_reader = _reader({"source_ref": primary_df.record_ref, "version_ref": primary_df.revision_ref}, source_quest_ref)
                 if item is None:
                     item = {
@@ -678,6 +738,13 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                     item["deepfetch_reader"] = df_reader
                     if df_abstract:
                         item["summary"] = df_abstract
+            first_judgment = next((j.get("summary") or j.get("purpose") for j in item["judgments"] if j.get("summary") or j.get("purpose")), None)
+            item["one_line"] = compact_one_line(
+                item.get("name") or item.get("record_ref"),
+                f"[{item['fulltext_status']}]" if item.get("fulltext_status") else None,
+                first_judgment or item.get("summary") or item.get("source"),
+                max_chars=200,
+            ) or str(item.get("record_ref") or "")
             items.append(item)
     next_offset = offset + limit if offset + limit < len(filtered) else None
     return {"items": items, "offset": offset, "next_offset": next_offset, "query_revision": query_revision_token,
