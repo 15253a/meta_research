@@ -182,7 +182,7 @@ def test_rg_baseline_seven_layer_branch_match_matched_hits_read_query_and_time_n
             assert isinstance(hit["granularity_note"], str) and 0 < len(hit["granularity_note"]) <= 160
             assert isinstance(hit["snippet"], str) and 0 < len(hit["snippet"]) <= 140
             assert not hit["snippet"].lstrip().startswith("{")
-            assert isinstance(hit["reader"], dict) and "operation" in hit["reader"]
+            assert isinstance(hit["reader"], dict) and set(hit["reader"]) == {"operation_id", "arguments"}
 
         # Cross-variant mismatch ("bandpass" on v1 + "leave-one-out" on v2) MUST NOT false-match!
         cross_variant = graph.query_baselines(
@@ -767,12 +767,12 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
         "quest_ref": "quest:1",
         "current_question_ref": "question:1",
         "time_neutral_note": "Bounded structural map; use next_reader to search all cycles.",
-        "question_tree": {"count": 1, "active_count": 1, "nodes": [], "next_reader": {"operation": "research_graph.questions.page", "args": {"offset": 0, "limit": 25}}},
-        "baselines": {"count": 1, "pointers": [], "next_reader": {"operation": "research_graph.baselines.page", "args": {"offset": 0, "limit": 25}}},
-        "datasets": {"count": 0, "pointers": [], "next_reader": {"operation": "research_graph.datasets.page", "args": {"offset": 0, "limit": 25}}},
-        "environments": {"count": 0, "pointers": [], "next_reader": {"operation": "research_graph.environments.page", "args": {"offset": 0, "limit": 25}}},
-        "literature": {"count": 0, "pointers": [], "next_reader": {"operation": "research_graph.literature.page", "args": {"offset": 0, "limit": 25}}},
-        "human_requests": {"count": 0, "open_count": 0, "pointers": [], "next_reader": {"operation": "human_request.read", "args": {"offset": 0, "limit": 8192}}},
+        "question_tree": {"count": 1, "active_count": 1, "nodes": [], "next_reader": {"operation_id": "research_graph.questions.page", "arguments": {"offset": 0, "limit": 25}}},
+        "baselines": {"count": 1, "pointers": [], "next_reader": {"operation_id": "research_graph.baselines.page", "arguments": {"offset": 0, "limit": 25}}},
+        "datasets": {"count": 0, "pointers": [], "next_reader": {"operation_id": "research_graph.datasets.page", "arguments": {"offset": 0, "limit": 25}}},
+        "environments": {"count": 0, "pointers": [], "next_reader": {"operation_id": "research_graph.environments.page", "arguments": {"offset": 0, "limit": 25}}},
+        "literature": {"count": 0, "pointers": [], "next_reader": {"operation_id": "research_graph.literature.page", "arguments": {"offset": 0, "limit": 25}}},
+        "human_requests": {"count": 0, "open_count": 0, "pointers": [], "next_reader": {"operation_id": "human_interaction.read", "arguments": {"entry_kind": "requests", "limit": 12}}},
     }
 
     # A. Direct presentation-layer check: Exact Replay (context_pack_hash) 100% unchanged!
@@ -1308,4 +1308,466 @@ def test_review_minor1_context_view_tight_budget_never_crashes_from_rg_overview(
     assert trimmed["source_context_pack_hash"] == pack_hash
     assert "rg_overview" not in trimmed
     assert len(canonical_json(trimmed).encode("utf-8")) <= base_bytes + 20
+
+
+# ---------------------------------------------------------------------------
+# 5. Review Patches (canonical readers, literature truncation/boundaries,
+#    rg_overview Owner verification, and baselines.read(relation='runs') revision)
+# ---------------------------------------------------------------------------
+
+
+def test_patch_canonical_operation_id_arguments_readers_and_human_interaction_limits(tmp_path):
+    from meta_research.rg_overview import build_rg_overview
+    from test_baseline_discovery_search import _baseline, _variant
+    from test_research_datasets import _asset, _quest, _runtime
+
+    runtime = _runtime(tmp_path / "patch-canonical-readers")
+    try:
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        human = runtime.owners.human_collaboration
+        q = _quest(runtime, "patch-canonical")
+        quest = q.quest_ref
+
+        b_ref = _baseline(runtime, SimpleNamespace(quest_ref=quest), "patch-method", meaning="Canonical reader method")
+        _variant(runtime, b_ref, "patch-var", description="Variant with matched_hits reader")
+
+        ds = graph.register_dataset(
+            semantic_key="patch:ds", name="Patch Dataset", meaning="Dataset meaning",
+            quest_ref=quest, idempotency_key="patch-ds",
+        )
+        env = graph.register_environment(
+            semantic_key="patch:env", name="Patch Env", meaning="Env meaning",
+            source="/opt/patch", quest_ref=quest, idempotency_key="patch-env",
+        )
+        paper_asset = _asset(runtime, content=b"Paper body", key="patch-lit-asset")
+        graph.accept_asset_role(binding=paper_asset, role="evidence", quest_ref=quest, idempotency_key="patch-lit-role")
+        lit = graph.register_literature(
+            quest_ref=quest, record_ref="doi:10.1000/patch-canon",
+            title="Patch Canonical Paper", source="Venue 2026", fulltext_status="obtained",
+            asset_bindings=[paper_asset.as_dict()], idempotency_key="patch-lit",
+        )
+        note_asset = _asset(runtime, content=b"Reading judgment body", key="patch-lit-note")
+        graph.accept_asset_role(binding=note_asset, role="evidence", quest_ref=quest, idempotency_key="patch-lit-note-role")
+        graph.reference_literature(
+            quest_ref=quest, literature_ref=lit["ref"], question_ref=q.question_ref,
+            purpose="Check canonical reader", reading_summary="Concise note",
+            reading_bindings=[note_asset.as_dict()], idempotency_key="patch-lit-ref",
+        )
+        runtime.owners.agent_runtime.open_human_request(
+            request_kind="offline_action",
+            obligation="Confirm calibration gain",
+            business_purpose="Need gain factor",
+            target_assertion={"quest_ref": quest, "question_ref": q.question_ref},
+            acceptance_conditions=("Reply with gain factor",),
+            direct_waiter={"waiter_ref": "w-patch", "generation": 1, "target_assertion": {"quest_ref": quest}, "wait_scope": "local", "other_blockers": []},
+            quest_ref=quest,
+            idempotency_key="patch-hr-open",
+        )
+
+        overview = build_rg_overview(
+            graph, memory, quest_ref=quest, current_question_ref=q.question_ref, human_collaboration=human,
+        )
+        assert overview is not None
+        for section in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests"):
+            nr = overview[section]["next_reader"]
+            assert set(nr) == {"operation_id", "arguments"}, (section, nr)
+            for ptr in overview[section].get("pointers", []):
+                assert set(ptr["reader"]) == {"operation_id", "arguments"}, (section, ptr["reader"])
+                assert isinstance(ptr["reader"]["operation_id"], str) and ptr["reader"]["operation_id"]
+                assert isinstance(ptr["reader"]["arguments"], dict) and ptr["reader"]["arguments"]
+
+        hr_nr = overview["human_requests"]["next_reader"]
+        assert hr_nr == {
+            "operation_id": "human_interaction.read",
+            "arguments": {"entry_kind": "requests", "limit": 12},
+        }
+        assert hr_nr["arguments"]["limit"] <= 100
+        hr_ptr_reader = overview["human_requests"]["pointers"][0]["reader"]
+        assert hr_ptr_reader["operation_id"] == "human_interaction.read"
+        assert hr_ptr_reader["arguments"]["entry_kind"] == "requests"
+        assert hr_ptr_reader["arguments"]["byte_limit"] == 8192
+        assert "limit" not in hr_ptr_reader["arguments"]
+
+        q_card = discover_questions(graph, memory, quest_ref=quest)["items"][0]
+        assert set(q_card["reader"]) == {"operation_id", "arguments"}
+        assert q_card["reader"]["operation_id"] == "research_memory.content.read"
+        assert set(q_card["history_reader"]) == {"operation_id", "arguments"}
+        assert q_card["history_reader"]["operation_id"] == "research_graph.question_history.read"
+
+        lit_card = discover_literature(graph, memory, quest_ref=quest)["items"][0]
+        assert set(lit_card["reader"]) == {"operation_id", "arguments"}
+        assert lit_card["reader"]["operation_id"] == "research_graph.literature.read"
+        for r in lit_card["readers"]:
+            assert set(r) == {"operation_id", "arguments"}
+            assert r["operation_id"] == "research_memory.content.read"
+        j = lit_card["judgments"][0]
+        assert set(j["reader"]) == {"operation_id", "arguments"}
+        assert j["reader"]["operation_id"] == "research_graph.literature.read"
+        for r in j["readers"]:
+            assert set(r) == {"operation_id", "arguments"}
+            assert r["operation_id"] == "research_memory.content.read"
+
+        b_search = graph.query_baselines(quest_ref=quest, query="Canonical reader method")
+        for hit in b_search["items"][0]["matched_hits"]:
+            assert set(hit["reader"]) == {"operation_id", "arguments"}
+    finally:
+        runtime.close()
+
+
+def test_patch_literature_preserves_early_judgments_beyond_12_and_uses_exact_doi_boundaries(tmp_path):
+    from test_literature_bounded_content import CorpusProvider
+    from test_public_plan_stage import _DeterministicIdeaSkill
+    from test_reasoning_summary_decision_flow import SummarySkill, runtime_at, seed_checkpoint
+
+    class _EarlyDoiCorpusProvider(CorpusProvider):
+        paper_count = 0
+
+        def execute(self, request):
+            result = self.result()
+            papers = (
+                {"title": "Early Paper", "url": "https://example.org/early/1", "doi": "10.1000/early.1",
+                 "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
+                {"title": "Short DOI Paper", "url": "https://example.org/short/1", "doi": "10.1000/1",
+                 "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
+                {"title": "Long DOI Paper", "url": "https://example.org/long/10", "doi": "10.1000/10",
+                 "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
+            )
+            fulltexts = tuple(
+                {"paper_url": p["url"], "media_type": "text/plain", "content": f"Full text for {p['doi']}"}
+                for p in papers
+            )
+            return replace(result, papers=papers, fulltexts=fulltexts, papers_ledger=None)
+
+    class _EarlyDoiIdeaSkill(_DeterministicIdeaSkill):
+        def __init__(self) -> None:
+            super().__init__(no_viable=True)
+
+        def generate_draft(self, request):
+            draft = super().generate_draft(request)
+            outcome = deepcopy(draft.draft)
+            outcome["exploration_scope"] = "Cycle 1 early judgment: See doi:10.1000/early.1. Next and 参见doi:10.1000/1。"
+            return replace(draft, draft=outcome)
+
+        def finalize_draft(self, request, draft):
+            result = super().finalize_draft(request, draft)
+            return replace(result, final_outcome=deepcopy(draft.draft))
+
+    runtime = runtime_at(tmp_path / "lit-patch3", SummarySkill("decline"), _EarlyDoiCorpusProvider())
+    runtime.idea_stage._provider = _EarlyDoiIdeaSkill()
+    try:
+        request, checkpoint = seed_checkpoint(runtime)
+        for _ in range(10):
+            runtime.autonomous_creation.process_once()
+            view = runtime.autonomous_creation.query(checkpoint.checkpoint_ref)
+            if view and view["deepfetch"]["status"] == "queued":
+                break
+        assert runtime.deepfetch.process_once()
+        view = runtime.autonomous_creation.query(checkpoint.checkpoint_ref)
+        graph, memory = runtime.owners.research_graph, runtime.owners.research_memory
+        snapshot = memory.query_literature_snapshot(view["deepfetch"]["literature_snapshot_ref"])
+        memory.ensure_question_literature_revision(
+            question_binding=request.accepted_question,
+            source_snapshot_binding=snapshot.as_context_binding(),
+            idempotency_key="patch3-lit-rev",
+        )
+        quest_ref = request.accepted_question.quest_ref
+
+        with memory._database.read() as conn:
+            early_row = conn.execute(
+                text(
+                    "SELECT a.* FROM rm_idea_outcome_contents a "
+                    "JOIN ae_stage_run_requests r ON r.request_ref=a.request_ref "
+                    "WHERE r.quest_ref=:quest LIMIT 1"
+                ),
+                {"quest": quest_ref},
+            ).mappings().first()
+            assert early_row is not None
+            base_attempt = dict(
+                conn.execute(
+                    text("SELECT * FROM ar_stage_attempts WHERE attempt_ref=:ref"),
+                    {"ref": early_row["attempt_ref"]},
+                ).mappings().first()
+            )
+            base_fence = dict(
+                conn.execute(
+                    text("SELECT * FROM ar_execution_fences WHERE fence_ref=:ref"),
+                    {"ref": early_row["fence_ref"]},
+                ).mappings().first()
+            )
+
+        synthetic_outcomes: dict[str, dict[str, object]] = {}
+        cases: list[tuple[str, dict[str, object], float]] = [
+            (f"late_{idx:02d}", {"summary": f"Cycle {idx + 2} note on doi:10.1000/early.1"}, float(early_row["accepted_at"]) + 100.0 + idx)
+            for idx in range(14)
+        ] + [
+            (tag, {"summary": text_note}, float(early_row["accepted_at"]) + 500.0 + offset_idx)
+            for offset_idx, (tag, text_note) in enumerate([
+                ("doi_long_10", "Compare doi:10.1000/10 only."),
+                ("doi_long_v2", "Compare doi:10.1000/1.v2 only."),
+                ("doi_long_supp", "Compare doi:10.1000/1-supp only."),
+                ("doi_long_fig", "Compare doi:10.1000/1/fig1 only."),
+                ("doi_bad_prefix", "Compare xdoi:10.1000/1 only."),
+                ("doi_valid_prose", "See doi:10.1000/1. Next."),
+            ])
+        ]
+        with memory._database.write() as conn:
+            for gen_offset, (tag, payload, accepted_at) in enumerate(cases, start=100):
+                a_ref = f"idea_attempt_{tag}"
+                f_ref = f"idea_fence_{tag}"
+                s_ref = f"idea_sub_{tag}"
+                c_ref = f"idea_content_{tag}"
+                synthetic_outcomes[s_ref] = payload
+                attempt_row = {
+                    **base_attempt,
+                    "attempt_ref": a_ref,
+                    "fence_ref": f_ref,
+                    "generation": gen_offset,
+                    "submission_ref": s_ref,
+                    "execution_receipt_ref": f"ar_exec_rcpt_{tag}",
+                }
+                fence_row = {
+                    **base_fence,
+                    "fence_ref": f_ref,
+                    "attempt_ref": a_ref,
+                    "generation": gen_offset,
+                }
+                conn.execute(
+                    text(
+                        "INSERT INTO ar_stage_attempts ("
+                        + ", ".join(attempt_row.keys())
+                        + ") VALUES ("
+                        + ", ".join(f":{k}" for k in attempt_row.keys())
+                        + ")"
+                    ),
+                    attempt_row,
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO ar_execution_fences ("
+                        + ", ".join(fence_row.keys())
+                        + ") VALUES ("
+                        + ", ".join(f":{k}" for k in fence_row.keys())
+                        + ")"
+                    ),
+                    fence_row,
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO rm_idea_outcome_contents (content_ref, request_ref, run_ref, attempt_ref, fence_ref, "
+                        "submission_ref, outcome_kind, outcome_json, outcome_hash, review_json, reviewed_draft_json, "
+                        "reviewed_draft_hash, review_hash, payload_json, payload_hash, object_path, execution_receipt_ref, "
+                        "execution_receipt_hash, receipt_ref, receipt_hash, accepted_at) VALUES (:content_ref, :request_ref, "
+                        ":run_ref, :attempt_ref, :fence_ref, :submission_ref, :outcome_kind, :outcome_json, :outcome_hash, "
+                        ":review_json, :reviewed_draft_json, :reviewed_draft_hash, :review_hash, :payload_json, :payload_hash, "
+                        ":object_path, :execution_receipt_ref, :execution_receipt_hash, :receipt_ref, :receipt_hash, :accepted_at)"
+                    ),
+                    {
+                        "content_ref": c_ref,
+                        "request_ref": early_row["request_ref"],
+                        "run_ref": early_row["run_ref"],
+                        "attempt_ref": a_ref,
+                        "fence_ref": f_ref,
+                        "submission_ref": s_ref,
+                        "outcome_kind": early_row["outcome_kind"],
+                        "outcome_json": canonical_json(payload),
+                        "outcome_hash": canonical_hash(payload),
+                        "review_json": early_row["review_json"],
+                        "reviewed_draft_json": early_row["reviewed_draft_json"],
+                        "reviewed_draft_hash": early_row["reviewed_draft_hash"],
+                        "review_hash": early_row["review_hash"],
+                        "payload_json": canonical_json(payload),
+                        "payload_hash": canonical_hash(payload),
+                        "object_path": early_row["object_path"],
+                        "execution_receipt_ref": f"ar_exec_rcpt_{tag}",
+                        "execution_receipt_hash": early_row["execution_receipt_hash"],
+                        "receipt_ref": f"rm_idea_rcpt_{tag}",
+                        "receipt_hash": "0" * 64,
+                        "accepted_at": accepted_at,
+                    },
+                )
+
+        orig_query_idea = memory.query_idea_outcome_content
+        def _query_idea_compat(sub_ref: str):
+            if sub_ref in synthetic_outcomes:
+                out = synthetic_outcomes[sub_ref]
+                return SimpleNamespace(
+                    content_ref=sub_ref.replace("idea_sub_", "idea_content_"),
+                    payload_hash=canonical_hash(out),
+                    outcome=out,
+                )
+            return orig_query_idea(sub_ref)
+
+        memory.query_idea_outcome_content = _query_idea_compat
+        try:
+            early_page = discover_literature(graph, memory, quest_ref=quest_ref, record_ref="doi:10.1000/early.1")
+            assert len(early_page["items"]) == 1
+            early_judgments = early_page["items"][0]["judgments"]
+            assert len(early_judgments) == 15
+            earliest = next(
+                j for j in early_judgments
+                if j["reader"]["arguments"]["source_ref"] == early_row["content_ref"]
+            )
+            exact_early = read_content(graph, memory, quest_ref=quest_ref, **earliest["reader"]["arguments"])
+            assert "doi:10.1000/early.1" in exact_early["text"]
+
+            short_page = discover_literature(graph, memory, quest_ref=quest_ref, record_ref="doi:10.1000/1")
+            assert len(short_page["items"]) == 1
+            short_judgments = short_page["items"][0]["judgments"]
+            assert {j["reader"]["arguments"]["source_ref"] for j in short_judgments} == {
+                early_row["content_ref"],
+                "idea_content_doi_valid_prose",
+            }
+        finally:
+            memory.query_idea_outcome_content = orig_query_idea
+    finally:
+        runtime.close()
+
+
+def test_patch_rg_overview_verifies_environment_and_human_request_pointers_via_owner(tmp_path):
+    from meta_research.rg_overview import build_rg_overview
+    from test_research_datasets import _quest, _runtime
+
+    runtime = _runtime(tmp_path / "patch-owner-verify")
+    try:
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        human = runtime.owners.human_collaboration
+        q = _quest(runtime, "owner-verify")
+        quest = q.quest_ref
+
+        env_ok = graph.register_environment(
+            semantic_key="env:valid", name="Valid GPU Env", meaning="Healthy verified env",
+            source="/opt/valid", quest_ref=quest, idempotency_key="env-valid",
+        )
+        env_bad = graph.register_environment(
+            semantic_key="env:corrupt", name="Corrupt GPU Env", meaning="Tampered env",
+            source="/opt/corrupt", quest_ref=quest, idempotency_key="env-bad",
+        )
+        graph.reference_environment(
+            environment_ref=env_bad["environment_ref"], question_ref=q.question_ref,
+            purpose="Rank corrupt env highest before verification", idempotency_key="env-bad-ref",
+        )
+        with graph._database.write() as conn:
+            conn.execute(
+                text("UPDATE rg_environments SET payload_hash=:h WHERE environment_ref=:ref"),
+                {"h": "f" * 64, "ref": env_bad["environment_ref"]},
+            )
+
+        hr_ok = runtime.owners.agent_runtime.open_human_request(
+            request_kind="offline_action",
+            obligation="Valid human request",
+            business_purpose="Legit help",
+            target_assertion={"quest_ref": quest, "question_ref": q.question_ref},
+            acceptance_conditions=("Reply",),
+            direct_waiter={"waiter_ref": "w-ok", "generation": 1, "target_assertion": {"quest_ref": quest}, "wait_scope": "local", "other_blockers": []},
+            quest_ref=quest,
+            idempotency_key="hr-valid",
+        )
+        hr_bad = runtime.owners.agent_runtime.open_human_request(
+            request_kind="offline_action",
+            obligation="Corrupt human request",
+            business_purpose="Tampered help",
+            target_assertion={"quest_ref": quest, "question_ref": q.question_ref},
+            acceptance_conditions=("Reply",),
+            direct_waiter={"waiter_ref": "w-bad", "generation": 1, "target_assertion": {"quest_ref": quest}, "wait_scope": "local", "other_blockers": []},
+            quest_ref=quest,
+            idempotency_key="hr-bad",
+        )
+        with graph._database.write() as conn:
+            conn.execute(
+                text("UPDATE owner_human_requests SET is_current=0 WHERE request_ref=:ref"),
+                {"ref": hr_bad["request_ref"]},
+            )
+
+        for hc_arg in (human, None):
+            overview = build_rg_overview(
+                graph, memory, quest_ref=quest, current_question_ref=q.question_ref, human_collaboration=hc_arg,
+            )
+            assert overview is not None
+            assert [p["ref"] for p in overview["environments"]["pointers"]] == [env_ok["environment_ref"]]
+            assert overview["environments"]["count"] == 1
+            assert [p["ref"] for p in overview["human_requests"]["pointers"]] == [hr_ok["request_ref"]]
+            assert overview["human_requests"]["count"] == 1
+            assert overview["human_requests"]["open_count"] == 1
+            assert graph.query_environment(env_ok["environment_ref"], quest_ref=quest) is not None
+            assert human.query_research_help_request(hr_ok["request_ref"], quest_ref=quest) is not None
+    finally:
+        runtime.close()
+
+
+def test_patch_baselines_read_runs_revision_detects_newly_attached_manifest(tmp_path):
+    from test_root_formal_entities import _accept
+    from test_target_root_finalizer import _completion_handoff, _root_finalizer_fixture
+
+    runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
+    try:
+        path = workspace / "outputs/result.json"
+        document = json.loads(path.read_text())
+        checkpoints = [
+            item.relative_path
+            for item in _completion_handoff(workspace, evidence).artifacts
+            if item.role == "checkpoint"
+        ]
+        document["formal_runs"] = [
+            {
+                "run_key": "run-alpha",
+                "checkpoint_paths": checkpoints,
+                "evaluations": [{"attempt_key": "eval-a", "metrics": document["metrics"]}],
+            },
+            {
+                "run_key": "run-beta",
+                "checkpoint_paths": checkpoints,
+                "evaluations": [{"attempt_key": "eval-b", "metrics": document["metrics"]}],
+            },
+        ]
+        path.write_text(canonical_json(document))
+        _accept(runtime, lifecycle, memory, handle, evidence)
+
+        graph = runtime.owners.research_graph
+        quest = graph.query_target_graph(authority.stage_request_ref).quest_ref
+        target_baseline = authority.identities.baseline_ref
+
+        with graph._database.write() as conn:
+            saved_link = conn.execute(
+                text("SELECT * FROM rg_target_root_formal_entities WHERE run_key = 'run-beta'"),
+            ).mappings().first()
+            assert saved_link is not None
+            saved_row = dict(saved_link)
+            conn.execute(
+                text("DELETE FROM rg_target_root_formal_entities WHERE link_ref = :link_ref"),
+                {"link_ref": saved_row["link_ref"]},
+            )
+
+        page1 = graph.query_baseline_relations(
+            target_baseline, relation="runs", quest_ref=quest, query="run-", offset=0, limit=1,
+        )
+        assert len(page1["items"]) == 1
+        assert page1["next_offset"] == 1
+
+        # Associate manifest to run-beta without touching rg_variant_runs!
+        with graph._database.write() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO rg_target_root_formal_entities "
+                    "(link_ref, measurement_ref, ordinal, run_key, attempt_key, variant_run_ref, "
+                    "evaluation_attempt_ref, metric_result_ref, target_commit_ref) "
+                    "VALUES (:link_ref, :measurement_ref, :ordinal, :run_key, :attempt_key, "
+                    ":variant_run_ref, :evaluation_attempt_ref, :metric_result_ref, :target_commit_ref)"
+                ),
+                saved_row,
+            )
+
+        with pytest.raises(OwnerConflict, match="research_query_changed"):
+            graph.query_baseline_relations(
+                target_baseline,
+                relation="runs",
+                quest_ref=quest,
+                query="run-",
+                offset=1,
+                limit=1,
+                query_revision=page1["query_revision"],
+            )
+    finally:
+        runtime.close()
 

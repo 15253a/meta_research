@@ -2857,6 +2857,11 @@ def create_app(
         graph=runtime.owners.research_graph;memory=runtime.owners.research_memory
         if graph.query_quest_by_ref(quest_ref) is None:raise OwnerConflict("research_library_quest_invalid")
         args={"quest_ref":quest_ref,"query":query,"offset":offset,"limit":limit,"query_revision":query_revision}
+        def _unwrap_library_reader(reader):
+            if (isinstance(reader,dict) and reader.get("operation_id")=="research_memory.content.read"
+                    and isinstance(reader.get("arguments"),dict)):
+                return dict(reader["arguments"])
+            return reader
         if entry=="questions":
             if view=="relations":
                 page=graph.query_question_relations(quest_ref=quest_ref,question_ref=question_ref,
@@ -2906,6 +2911,8 @@ def create_app(
                 return result
             page=discover_questions(graph,memory,**args)
             for item in page["items"]:
+                if "reader" in item:
+                    item["reader"]=_unwrap_library_reader(item["reader"])
                 cb=item.get("creation_basis")
                 if isinstance(cb,dict) and cb.get("basis_ref") and cb.get("basis_hash"):
                     item["creation_basis_reader"]={"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]}
@@ -2913,8 +2920,13 @@ def create_app(
         if entry=="literature":
             page=discover_literature(graph,memory,**args)
             for item in page["items"]:
-                readers=list(item.get("readers") or [])
-                deepfetch_reader=item.get("deepfetch_reader")
+                if "reader" in item:
+                    item["reader"]=_unwrap_library_reader(item["reader"])
+                readers=[_unwrap_library_reader(r) for r in (item.get("readers") or [])]
+                item["readers"]=readers
+                deepfetch_reader=_unwrap_library_reader(item.get("deepfetch_reader"))
+                if deepfetch_reader is not None:
+                    item["deepfetch_reader"]=deepfetch_reader
                 if not (isinstance(item.get("reader"),dict) and item["reader"].get("source_ref")):
                     if readers:
                         item["reader"]=dict(readers[0])
@@ -2929,7 +2941,10 @@ def create_app(
                                and r.get("version_ref")==deepfetch_reader.get("version_ref") for r in readers):
                         item["readers"]=[*readers,dict(deepfetch_reader)]
                 for judgment in item.get("judgments") or []:
-                    j_reader=judgment.get("reader")
+                    if "readers" in judgment:
+                        judgment["readers"]=[_unwrap_library_reader(r) for r in (judgment.get("readers") or [])]
+                    j_reader=_unwrap_library_reader(judgment.get("reader"))
+                    judgment["reader"]=j_reader
                     if not (isinstance(j_reader,dict) and j_reader.get("source_ref")):
                         if judgment.get("reference_ref") and judgment.get("payload_hash"):
                             judgment["reader"]={"source_ref":judgment["reference_ref"],"version_ref":judgment["payload_hash"]}
@@ -2941,8 +2956,11 @@ def create_app(
         if entry=="baselines":
             def _flatten_baseline_reader(record: dict[str,object]) -> dict[str,object]:
                 raw_reader=record.get("reader")
-                if isinstance(raw_reader,dict) and isinstance(raw_reader.get("args"),dict):
-                    return {**record,"reader":{"operation":raw_reader.get("operation"),**raw_reader["args"]}}
+                if isinstance(raw_reader,dict):
+                    if isinstance(raw_reader.get("arguments"),dict):
+                        return {**record,"reader":{"operation":raw_reader.get("operation_id"),**raw_reader["arguments"]}}
+                    if isinstance(raw_reader.get("args"),dict):
+                        return {**record,"reader":{"operation":raw_reader.get("operation"),**raw_reader["args"]}}
                 return record
             if baseline_ref:
                 result=graph.query_baseline(baseline_ref,quest_ref=quest_ref)

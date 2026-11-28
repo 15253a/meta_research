@@ -2742,8 +2742,13 @@ class SQLiteTargetRunGraphAuthority:
         }
         if include_rg_overview:
             from meta_research.rg_overview import build_rg_overview
+            overview_graph = (
+                self._domain_reader
+                if hasattr(self._domain_reader, "query_environment") and hasattr(self._domain_reader, "_database")
+                else self
+            )
             rg_overview = build_rg_overview(
-                self,
+                overview_graph,
                 self._memory,
                 quest_ref=graph.quest_ref,
                 current_question_ref=question_binding["question_ref"],

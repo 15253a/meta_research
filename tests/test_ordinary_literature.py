@@ -28,8 +28,8 @@ def test_ordinary_paper_and_reading_are_discoverable_with_distinct_origins(tmp_p
         item = next(i for i in page["items"] if i.get("literature_ref") == registered["ref"])
         assert item["source"] == registered["source"]
         assert item["judgments"][0]["reference_ref"] == usage["ref"]
-        assert read_content(graph, memory, quest_ref=q.quest_ref, **item["readers"][0])["text"] == "External authors: results and limits"
-        assert read_content(graph, memory, quest_ref=q.quest_ref, **item["judgments"][0]["readers"][0])["text"] == "Our analysis: evidence is inconclusive"
+        assert read_content(graph, memory, quest_ref=q.quest_ref, **item["readers"][0]["arguments"])["text"] == "External authors: results and limits"
+        assert read_content(graph, memory, quest_ref=q.quest_ref, **item["judgments"][0]["readers"][0]["arguments"])["text"] == "Our analysis: evidence is inconclusive"
         assert graph.query_literature(registered["ref"], quest_ref=q.quest_ref) == registered
         assert graph.reconcile_literature_operation(operation="register", idempotency_key="register") == registered
         foreign = SimpleNamespace(quest_ref="foreign",question_ref="foreign-question")
@@ -176,10 +176,10 @@ def test_accepted_target_reading_is_indexed_by_bundle_with_original_provenance(t
         assert len(item["judgments"]) == 1
         judgment=item["judgments"][0]
         assert judgment["reference_ref"]==use["ref"] and judgment["research_ref"]==handle.target_ref
-        content=_accepted(_call(runtime,channel,"research_memory.content.read",**judgment["readers"][0]))
+        content=_accepted(_call(runtime,channel,"research_memory.content.read",**judgment["readers"][0]["arguments"]))
         assert content["text"]==body
         assert content["selected_evidence_binding"]["source_kind"]=="AssetVersion"
-        original=_accepted(_call(runtime,channel,"research_memory.content.read",**item["readers"][0]))
+        original=_accepted(_call(runtime,channel,"research_memory.content.read",**item["readers"][0]["arguments"]))
         assert original["text"]=="External author original"
         assert reg["source"]=="External author, publisher"
     finally:

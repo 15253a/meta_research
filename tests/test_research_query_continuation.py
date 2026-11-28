@@ -92,8 +92,9 @@ def test_literature_empty_scan_page_is_not_absence_and_reader_stays_exact(tmp_pa
             offset=first_page['next_offset'], query_revision=first_page['query_revision'])
         assert len(second_page['items']) == 1
         selected = first_page['items'][0]
-        result = read_content(graph, memory, quest_ref=args['quest_ref'], **selected['reader'], limit=128)
-        assert result['returned_bytes'] <= 128 and result['source_ref'] == selected['reader']['source_ref']
+        sel_reader = selected['reader'].get('arguments', selected['reader'])
+        result = read_content(graph, memory, quest_ref=args['quest_ref'], **sel_reader, limit=128)
+        assert result['returned_bytes'] <= 128 and result['source_ref'] == sel_reader['source_ref']
         # Unrelated stage commits that do not cite any literature record must NOT
         # invalidate literature pagination, whereas genuine literature fact changes must.
         with graph._database.write() as connection:

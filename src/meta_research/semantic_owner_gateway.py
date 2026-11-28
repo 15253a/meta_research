@@ -490,7 +490,9 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                         for record in (item, *item.get("matched_hits", [])):
                             descriptor = record.get("reader")
                             if isinstance(descriptor, dict):
-                                if "args" in descriptor:
+                                if isinstance(descriptor.get("arguments"), dict):
+                                    descriptor["arguments"] = {**descriptor["arguments"], "source_quest_ref": selected_quest}
+                                elif isinstance(descriptor.get("args"), dict):
                                     descriptor["args"] = {**descriptor["args"], "source_quest_ref": selected_quest}
                                 else:
                                     descriptor["source_quest_ref"] = selected_quest
@@ -510,7 +512,9 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                         for record in (item, *item.get("runs", [])):
                             descriptor = record.get("reader")
                             if descriptor is not None:
-                                if "args" in descriptor:
+                                if isinstance(descriptor.get("arguments"), dict):
+                                    descriptor["arguments"] = {**descriptor["arguments"], "source_quest_ref": selected_quest}
+                                elif isinstance(descriptor.get("args"), dict):
                                     descriptor["args"] = {**descriptor["args"], "source_quest_ref": selected_quest}
                                 else:
                                     descriptor["source_quest_ref"] = selected_quest

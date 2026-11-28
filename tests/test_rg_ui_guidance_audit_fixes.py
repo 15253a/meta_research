@@ -936,7 +936,7 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         assert len(merged["items"]) == 1
         card = merged["items"][0]
         assert set(card["question_refs"]) == {q1_ref, q2_ref}
-        assert card["deepfetch_reader"]["source_ref"] == "doi:10.1000/example.one"
+        assert card["deepfetch_reader"]["arguments"]["source_ref"] == "doi:10.1000/example.one"
         assert len(card["readers"]) == 1
         assert any(
             j.get("reference_ref") and "Manual judgment" in j["summary"]

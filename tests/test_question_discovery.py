@@ -8,7 +8,7 @@ def test_discovery_finds_question_by_clue_and_reads_exact_content(tmp_path):
   page=discover_questions(r.owners.research_graph,r.owners.research_memory,quest_ref=q.quest_ref,query="证据",limit=1)
   assert len(page["items"])==1
   item=page["items"][0];assert item["question_ref"]==q.question_ref
-  content=read_content(r.owners.research_graph,r.owners.research_memory,quest_ref=q.quest_ref,**item["reader"])
+  content=read_content(r.owners.research_graph,r.owners.research_memory,quest_ref=q.quest_ref,**item["reader"]["arguments"])
   assert "证据" in content["text"]
   assert discover_questions(r.owners.research_graph,r.owners.research_memory,quest_ref=q.quest_ref,query="证据",offset=1,limit=1,query_revision=page["query_revision"])["items"]==[]
  finally:r.close()
@@ -40,7 +40,7 @@ def test_question_entry_paginates_and_keeps_pruned_questions_readable(tmp_path):
   assert len(all_items)==3 and second["next_offset"] is None
   pruned=next(x for x in all_items if x["question_ref"]==children[0].question_ref)
   assert pruned["status"]=="pruned"
-  assert read_content(graph,r.owners.research_memory,quest_ref=q.quest_ref,**pruned["reader"])["text"]
+  assert read_content(graph,r.owners.research_memory,quest_ref=q.quest_ref,**pruned["reader"]["arguments"])["text"]
   scope=_scope(r,quest_ref=q.quest_ref)
   op=question_history_operations(research_graph=graph,agent_runtime=r.owners.agent_runtime)
   gateway=SemanticMcpGateway((op,))

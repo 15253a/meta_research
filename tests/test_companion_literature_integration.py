@@ -59,15 +59,20 @@ def test_production_companion_reads_exact_other_quest_literature_but_cannot_writ
         page = _accepted(_call(runtime, companion, "research_graph.literature.page", source_quest_ref=other))
         item, = page["items"]
         for descriptor, expected in ((item["reader"], record), (item["judgments"][0]["reader"], usage)):
-            selected = dict(descriptor)
-            operation = selected.pop("operation")
-            exact = _accepted(_call(runtime, companion, operation, **selected))
+            if "arguments" in descriptor:
+                exact = _accepted(_call(runtime, companion, descriptor["operation_id"], **descriptor["arguments"]))
+            else:
+                selected = dict(descriptor)
+                operation = selected.pop("operation")
+                exact = _accepted(_call(runtime, companion, operation, **selected))
             assert exact["result"] == expected
-        original = _accepted(_call(runtime, companion, "research_memory.content.read", **item["readers"][0]))
+        orig_reader = item["readers"][0].get("arguments", item["readers"][0])
+        original = _accepted(_call(runtime, companion, "research_memory.content.read", **orig_reader))
         assert original["text"] == "External authors: selected first version."
         assert original["selected_evidence_binding"]["source_binding"]["version_ref"] == paper.version_ref
+        j_reader = item["judgments"][0]["readers"][0].get("arguments", item["judgments"][0]["readers"][0])
         reading = _accepted(_call(runtime, companion, "research_memory.content.read",
-            **item["judgments"][0]["readers"][0]))
+            **j_reader))
         assert reading["text"] == "Our reading: the evidence has limits."
         denied_idea = _call(runtime, idea, "research_graph.literature.read", source_quest_ref=other, literature_ref=record["ref"])
         assert denied_idea["isError"] and denied_idea["structuredContent"]["code"] == "content_quest_not_authorized"
@@ -75,7 +80,7 @@ def test_production_companion_reads_exact_other_quest_literature_but_cannot_writ
         for operation, args in (("research_graph.literature.page", {}),
                 ("research_graph.literature.read", {"literature_ref": record["ref"]}),
                 ("research_graph.literature.read", {"literature_ref": usage["ref"]}),
-                ("research_memory.content.read", {k: v for k, v in item["readers"][0].items() if k != "source_quest_ref"})):
+                ("research_memory.content.read", {k: v for k, v in orig_reader.items() if k != "source_quest_ref"})):
             denied = _call(runtime, companion, operation, source_quest_ref=other, **args)
             assert denied["isError"] and denied["structuredContent"]["code"] == "content_quest_not_authorized"
     finally:

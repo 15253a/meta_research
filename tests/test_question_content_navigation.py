@@ -20,13 +20,16 @@ def _companion(runtime):
 
 
 def _arguments(descriptor):
+    if isinstance(descriptor.get("arguments"), dict):
+        return descriptor["arguments"]
     return descriptor.get("args", {key: value for key, value in descriptor.items()
-                                    if key != "operation"})
+                                    if key not in {"operation", "operation_id"}})
 
 
 def _follow(runtime, channel, descriptor, **extra):
+    operation = descriptor.get("operation_id", descriptor.get("operation", "research_memory.content.read"))
     return _accepted(_call(runtime, channel,
-        descriptor.get("operation", "research_memory.content.read"),
+        operation,
         **{**_arguments(descriptor), **extra}))
 
 

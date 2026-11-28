@@ -373,7 +373,7 @@ def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0
                     or authority.get("effective_decision") != "granted"):
                 raise OwnerConflict("research_query_changed")
             items.append({"quest_ref": row.quest_ref, "goal": json.loads(row.goal_json).get("goal", ""),
-                "reader": {"operation": "research_graph.questions.page", "args": {"source_quest_ref": row.quest_ref}}})
+                "reader": _canonical_reader("research_graph.questions.page", {"source_quest_ref": row.quest_ref})})
     next_offset = offset + limit if offset + limit < len(rows) else None
     return {"items": items, "offset": offset, "next_offset": next_offset, "query_revision": revision,
         **page_state(items, next_offset, offset=offset, query=query)}
@@ -381,6 +381,22 @@ def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0
 
 def _reader(value, source_quest_ref):
     return value if source_quest_ref is None else {**value, "source_quest_ref": source_quest_ref}
+
+
+def _canonical_reader(operation_id: str, arguments: dict[str, object], source_quest_ref: str | None = None) -> dict[str, object]:
+    args = dict(arguments)
+    if source_quest_ref is not None:
+        args["source_quest_ref"] = source_quest_ref
+    return {"operation_id": operation_id, "arguments": args}
+
+
+def _compile_record_ref_pattern(rec_low: str) -> re.Pattern[str]:
+    """Match a canonical record_ref with ASCII boundaries without splitting on CJK prose."""
+    return re.compile(
+        r"(?<![A-Za-z0-9_./:-])"
+        + re.escape(rec_low)
+        + r"(?![A-Za-z0-9_/\-:~%#?=&+])(?!\.[A-Za-z0-9_])"
+    )
 
 
 def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=12, query_revision=None, source_quest_ref=None):
@@ -492,8 +508,8 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=12
                 "latest_outcome_one_line": latest_outcome_one_line,
                 "relation_count": relation_count,
                 "creation_basis": creation_basis,
-                "reader": _reader({"source_ref": q.question_ref, "version_ref": q.content_ref}, source_quest_ref),
-                "history_reader": _reader({"operation": "research_graph.question_history.read", "question_ref": q.question_ref, "offset": 0, "limit": 12}, source_quest_ref),
+                "reader": _canonical_reader("research_memory.content.read", {"source_ref": q.question_ref, "version_ref": q.content_ref}, source_quest_ref),
+                "history_reader": _canonical_reader("research_graph.question_history.read", {"question_ref": q.question_ref, "offset": 0, "limit": 12}, source_quest_ref),
             })
     next_offset = offset + limit if has_more else None
     return {"items":items,"offset":offset,"next_offset":next_offset,"query_revision":revision,
@@ -545,7 +561,7 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
             if row.record_ref
             and (normalized_filter is None or _normalize_literature_record_ref(row.record_ref) == normalized_filter)
         })
-        target_records_low = [(rec, rec.casefold()) for rec in df_record_set]
+        target_records_low = [(rec, rec.casefold(), _compile_record_ref_pattern(rec.casefold())) for rec in df_record_set]
         judgment_revisions_set: set[tuple[str, str]] = set()
         stage_sources_by_rec: dict[str, list[tuple[str, str, str, str, str, str]]] = {}
         if target_records_low:
@@ -562,16 +578,15 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                     if not doc_low:
                         continue
                     matched_any = False
-                    for rec, rec_low in target_records_low:
-                        if rec_low in doc_low:
+                    for rec, rec_low, rec_pattern in target_records_low:
+                        if rec_low in doc_low and rec_pattern.search(doc_low):
                             matched_any = True
                             bucket = stage_sources_by_rec.setdefault(rec, [])
-                            if len(bucket) < 12:
-                                bucket.append((
-                                    method, field,
-                                    str(row.content_ref), str(row.payload_hash),
-                                    str(row.submission_ref), str(row.question_ref),
-                                ))
+                            bucket.append((
+                                method, field,
+                                str(row.content_ref), str(row.payload_hash),
+                                str(row.submission_ref), str(row.question_ref),
+                            ))
                     if matched_any:
                         judgment_revisions_set.add((str(row.content_ref), str(row.payload_hash)))
         judgment_revisions = [list(pair) for pair in sorted(judgment_revisions_set)]
@@ -679,18 +694,18 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                     for b in reg["asset_bindings"]:
                         if b["version_ref"] not in seen_versions:
                             seen_versions.add(b["version_ref"])
-                            readers.append(_reader({"source_ref": b["version_ref"], "version_ref": b["version_ref"]}, source_quest_ref))
+                            readers.append(_canonical_reader("research_memory.content.read", {"source_ref": b["version_ref"], "version_ref": b["version_ref"]}, source_quest_ref))
                 for reg in verified_regs:
                     for ref_row in refs_by_lit.get(reg["ref"], ()):
                         usage = graph.query_literature(ref_row.ref, quest_ref=quest_ref)
-                        j_readers = [_reader({"source_ref": b["version_ref"], "version_ref": b["version_ref"]}, source_quest_ref) for b in usage["reading_bindings"]]
+                        j_readers = [_canonical_reader("research_memory.content.read", {"source_ref": b["version_ref"], "version_ref": b["version_ref"]}, source_quest_ref) for b in usage["reading_bindings"]]
                         target = graph.literature_reading_target(usage["research_ref"])
                         if j_readers and target is not None:
                             from meta_research.research_notes import query_target_research_notes
                             for reader in j_readers:
-                                note = query_target_research_notes(memory._database, memory, target, version_ref=reader["version_ref"])[0]
+                                note = query_target_research_notes(memory._database, memory, target, version_ref=reader["arguments"]["version_ref"])[0]
                                 if note["entry_path"] is not None:
-                                    reader["entry_path"] = note["entry_path"]
+                                    reader["arguments"]["entry_path"] = note["entry_path"]
                         judgments.append({
                             "reference_ref": ref_row.ref,
                             "payload_hash": usage["payload_hash"],
@@ -698,7 +713,7 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                             "research_ref": usage["research_ref"],
                             "purpose": usage["purpose"][:1200],
                             "summary": compact_one_line(usage["reading_summary"], max_chars=200),
-                            "reader": _reader({"operation": "research_graph.literature.read", "literature_ref": ref_row.ref}, source_quest_ref),
+                            "reader": _canonical_reader("research_graph.literature.read", {"literature_ref": ref_row.ref}, source_quest_ref),
                             "readers": j_readers,
                         })
                 item = {
@@ -708,7 +723,7 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                     "name": preferred["title"],
                     "source": preferred["source"][:1200],
                     "fulltext_status": preferred["fulltext_status"],
-                    "reader": _reader({"operation": "research_graph.literature.read", "literature_ref": preferred["ref"]}, source_quest_ref),
+                    "reader": _canonical_reader("research_graph.literature.read", {"literature_ref": preferred["ref"]}, source_quest_ref),
                     "readers": readers,
                     "judgments": judgments,
                 }
@@ -733,10 +748,10 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                         judgments.append({
                             "question_ref": question_ref,
                             "summary": summarize_structured_dict(value, max_chars=200),
-                            "reader": _reader({"source_ref": content_ref, "version_ref": payload_hash}, source_quest_ref),
+                            "reader": _canonical_reader("research_memory.content.read", {"source_ref": content_ref, "version_ref": payload_hash}, source_quest_ref),
                         })
                 df_abstract = compact_one_line(primary_paper.get("abstract") or primary_paper.get("summary") or "", max_chars=200)
-                df_reader = _reader({"source_ref": primary_df.record_ref, "version_ref": primary_df.revision_ref}, source_quest_ref)
+                df_reader = _canonical_reader("research_memory.content.read", {"source_ref": primary_df.record_ref, "version_ref": primary_df.revision_ref}, source_quest_ref)
                 if item is None:
                     item = {
                         "record_ref": primary_df.record_ref,

@@ -293,8 +293,24 @@ class BaselineIdentityQueries:
                 where += " AND x.subject_kind='evaluation_attempt'"
             revision_rows = connection.execute(text("SELECT DISTINCT " + metadata + source + where
                 + " ORDER BY 1"), params).all()
-            revision = bind_page(scope, [list(row) for row in revision_rows],
-                                 offset=offset, query_revision=query_revision)
+            revision_data: list[object] = [list(row) for row in revision_rows]
+            if relation == "runs":
+                manifest_rows = connection.execute(
+                    text(
+                        "SELECT DISTINCT l.link_ref, l.variant_run_ref, m.manifest_ref, "
+                        "d.result_document_hash, d.payload_hash"
+                        + _RUNS
+                        + " JOIN rg_target_root_formal_entities l ON l.variant_run_ref=r.variant_run_ref"
+                        " JOIN rg_target_root_measurements m ON m.measurement_ref=l.measurement_ref"
+                        " JOIN rm_target_root_completion_manifests d ON d.manifest_ref=m.manifest_ref"
+                        + where
+                        + " ORDER BY l.link_ref, m.manifest_ref"
+                    ),
+                    params,
+                ).all()
+                if manifest_rows:
+                    revision_data.append([list(row) for row in manifest_rows])
+            revision = bind_page(scope, revision_data, offset=offset, query_revision=query_revision)
             if parsed.is_empty:
                 rows = connection.execute(text("SELECT DISTINCT " + fields + source + where
                     + " ORDER BY " + order + " LIMIT :limit OFFSET :offset"), params).all()
@@ -833,7 +849,7 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         label = f"{m_key}@{row.method_version}" if (m_key and row.method_version) else str(m_key or b_ref)
         baselines[b_ref] = make_node(
             "baseline", b_ref, None, f"Baseline {label}",
-            {"operation": "research_graph.baselines.read", "args": {"baseline_ref": b_ref}},
+            {"operation_id": "research_graph.baselines.read", "arguments": {"baseline_ref": b_ref}},
             fields,
         )
 
@@ -859,7 +875,7 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         fields = extract_semantic_fields(recipe, allow_hex64=parsed.allow_hex64) + [("variant_ref", v_ref, 1)]
         node = make_node(
             "variant", v_ref, v_ref, f"Variant {v_ref}: {brief}",
-            {"operation": "research_graph.baselines.read", "args": {"baseline_ref": b_ref, "variant_ref": v_ref}},
+            {"operation_id": "research_graph.baselines.read", "arguments": {"baseline_ref": b_ref, "variant_ref": v_ref}},
             fields,
         )
         variants_by_b.setdefault(b_ref, []).append(node)
@@ -879,7 +895,7 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         fields = extract_semantic_fields(protocol, allow_hex64=parsed.allow_hex64) + [("evaluation_ref", e_ref, 1)]
         node = make_node(
             "evaluation", e_ref, v_ref, f"Evaluation {e_ref} on variant {v_ref}",
-            {"operation": "research_graph.baselines.read", "args": {"baseline_ref": b_ref, "relation": "evaluations", "evaluation_ref": e_ref}},
+            {"operation_id": "research_graph.baselines.read", "arguments": {"baseline_ref": b_ref, "relation": "evaluations", "evaluation_ref": e_ref}},
             fields,
         )
         evals_by_v.setdefault(v_ref, {})[e_ref] = node
@@ -907,7 +923,7 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
             fields.extend(run_manifests[r_ref])
         node = make_node(
             "variant_run", r_ref, v_ref, f"Run {rk} [{row.status}] on variant {v_ref}",
-            {"operation": "research_graph.formal_results.read", "args": {"ref": r_ref}},
+            {"operation_id": "research_graph.formal_results.read", "arguments": {"ref": r_ref}},
             fields,
         )
         runs_by_v.setdefault(v_ref, []).append(node)
@@ -939,7 +955,7 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
             fields.append(("formal_rejection_code", str(row.formal_rejection_code), 2))
         node = make_node(
             "evaluation_attempt", a_ref, v_ref, f"Attempt {ak} [{row.status}] on run {run_label.get(r_ref, r_ref)}",
-            {"operation": "research_graph.formal_results.read", "args": {"ref": a_ref}},
+            {"operation_id": "research_graph.formal_results.read", "arguments": {"ref": a_ref}},
             fields,
         )
         attempts_by_r.setdefault(r_ref, []).append((node, e_ref))
@@ -961,7 +977,7 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         fields.append(("metric_result_ref", m_ref, 1))
         node = make_node(
             "metric_result", m_ref, v_ref, f"Metrics on attempt {attempt_label.get(a_ref, a_ref)}",
-            {"operation": "research_graph.formal_results.read", "args": {"ref": a_ref}},
+            {"operation_id": "research_graph.formal_results.read", "arguments": {"ref": a_ref}},
             fields,
         )
         metrics_by_a.setdefault(a_ref, []).append(node)
@@ -990,7 +1006,7 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         node = make_node(
             "artifact", role_ref, v_ref,
             f"Artifact {row.display_name} (role={row.role}) on {row.subject_kind} {row.subject_ref}",
-            {"operation": "research_memory.content.read", "args": {"source_ref": str(row.version_ref), "version_ref": str(row.version_ref)}},
+            {"operation_id": "research_memory.content.read", "arguments": {"source_ref": str(row.version_ref), "version_ref": str(row.version_ref)}},
             fields,
         )
         artifacts_by_subject.setdefault((str(row.subject_kind), str(row.subject_ref)), []).append(node)

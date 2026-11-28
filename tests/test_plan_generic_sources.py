@@ -40,7 +40,7 @@ class _GenericPlan(_DeterministicPlanSkill):
             item=page['items'][0];ref=item['input_ref'];reader=item['reader']
         elif self.kind=='LiteratureSnapshot':
             page=discover_literature(graph,memory,quest_ref=quest)
-            ref=page['items'][0]['reader']['version_ref']
+            ref=page['items'][0]['reader']['arguments']['version_ref']
             revision=memory.query_question_literature_revision_ref(question_ref=page['items'][0]['question_ref'],revision_ref=ref)
             ref=revision['literature_snapshot_ref']
             allowed=_plan_document_schema(request)['properties']['selected_evidence_bindings']['items']['properties']['source_kind']['enum']
@@ -121,7 +121,7 @@ def test_initial_snapshot_requires_verified_question_adoption(tmp_path):
         quest=_confirm_deepfetch_quest(runtime)
         memory=runtime.owners.research_memory;graph=runtime.owners.research_graph
         record=discover_literature(graph,memory,quest_ref=quest['quest_ref'])['items'][0]
-        revision=memory.query_question_literature_revision_ref(question_ref=record['question_ref'],revision_ref=record['reader']['version_ref'])
+        revision=memory.query_question_literature_revision_ref(question_ref=record['question_ref'],revision_ref=record['reader']['arguments']['version_ref'])
         ref=revision['literature_snapshot_ref']
         assert memory.query_literature_snapshot(ref).quest_ref is None
         assert graph.resolve_reasoning_historical_evidence_leaf(quest_ref=quest['quest_ref'],ref=ref)['kind']=='LiteratureSnapshot'

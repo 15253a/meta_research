@@ -1,7 +1,10 @@
-"""O(1) bounded, strictly time-neutral Research Graph overview for all 5 stages.
+"""O(1) output-bounded, strictly time-neutral Research Graph overview for all 5 stages.
 
-Presentation-layer only: never written into immutable context_pack_json or
-frozen_input_manifest_path, so Exact Replay (context_pack_hash) stays byte-identical.
+Output bytes are strictly O(1) (<= 2.5 KB); Wave 2 intentionally retains
+per-Quest SQL table reads and defers SQL aggregate/bounded-candidate pushdown
+to Wave 3. Presentation-layer only: never written into immutable
+context_pack_json or frozen_input_manifest_path, so Exact Replay
+(context_pack_hash) stays byte-identical.
 """
 from __future__ import annotations
 
@@ -10,11 +13,12 @@ from typing import Any
 
 from sqlalchemy import text
 
-from meta_research.owners.common import canonical_json
+from meta_research.owners.common import OwnerConflict, canonical_json
 from meta_research.rg_semantic_search import compact_one_line, summarize_structured_dict
 
 RG_OVERVIEW_SCHEMA_REF = "meta-research/rg-overview/v1"
 RG_OVERVIEW_MAX_BYTES = 2560
+_OWNER_VERIFY_CANDIDATE_CAP = 16
 
 
 def _loads(raw: object) -> dict[str, Any]:
@@ -57,7 +61,7 @@ def build_rg_overview(
     human_collaboration: object | None = None,
     max_bytes: int = RG_OVERVIEW_MAX_BYTES,
 ) -> dict[str, object] | None:
-    """Build a ~1.5-2.5 KB O(1) time-neutral map of all 6 RG entrypoints in one read snapshot."""
+    """Build an output-O(1) (<= 2.5 KB) time-neutral map of all 6 RG entrypoints."""
     if not isinstance(quest_ref, str) or not quest_ref:
         return None
     database = getattr(research_graph, "_database", None)
@@ -98,7 +102,7 @@ def build_rg_overview(
             current_question_ref=current_question_ref,
             ancestors=ancestors,
         )
-        environments = _build_environments(
+        environments, env_candidates = _build_environments(
             conn,
             tables,
             quest_ref=quest_ref,
@@ -112,13 +116,54 @@ def build_rg_overview(
             current_question_ref=current_question_ref,
             ancestors=ancestors,
         )
-        human_requests = _build_human_requests(
+        human_requests, hr_candidates = _build_human_requests(
             conn,
             tables,
             quest_ref=quest_ref,
             current_question_ref=current_question_ref,
             ancestors=ancestors,
+            verify_inline=not callable(getattr(human_collaboration, "query_research_help_request", None)),
         )
+
+    query_environment = getattr(research_graph, "query_environment", None)
+    if env_candidates and callable(query_environment):
+        verified_envs: list[dict[str, object]] = []
+        invalid_envs = 0
+        for ptr in env_candidates:
+            try:
+                env_record = query_environment(str(ptr["ref"]), quest_ref=quest_ref)
+            except (OwnerConflict, ValueError, KeyError):
+                env_record = None
+            if env_record is None:
+                invalid_envs += 1
+                continue
+            verified_envs.append(ptr)
+            if len(verified_envs) >= 2:
+                break
+        environments["pointers"] = verified_envs
+        environments["count"] = max(len(verified_envs), int(environments["count"]) - invalid_envs)
+
+    query_help = getattr(human_collaboration, "query_research_help_request", None)
+    if hr_candidates is not None and callable(query_help):
+        verified_hrs: list[dict[str, object]] = []
+        invalid_hrs = 0
+        invalid_open_hrs = 0
+        for ptr in hr_candidates:
+            try:
+                hr_record = query_help(str(ptr["ref"]), quest_ref=quest_ref)
+            except (OwnerConflict, ValueError, KeyError):
+                hr_record = None
+            if hr_record is None:
+                invalid_hrs += 1
+                if ptr.get("status") == "open":
+                    invalid_open_hrs += 1
+                continue
+            verified_hrs.append(ptr)
+            if len(verified_hrs) >= 2:
+                break
+        human_requests["pointers"] = verified_hrs
+        human_requests["count"] = max(len(verified_hrs), int(human_requests["count"]) - invalid_hrs)
+        human_requests["open_count"] = max(0, int(human_requests["open_count"]) - invalid_open_hrs)
 
     overview: dict[str, object] = {
         "schema_ref": RG_OVERVIEW_SCHEMA_REF,
@@ -308,7 +353,7 @@ def _build_question_tree(
         "count": len(by_ref),
         "active_count": active_count,
         "nodes": [by_ref[ref] for ref in selected_refs],
-        "next_reader": {"operation": "research_graph.questions.page", "args": {"limit": 25}},
+        "next_reader": {"operation_id": "research_graph.questions.page", "arguments": {"limit": 25}},
     }, ancestors
 
 
@@ -320,7 +365,7 @@ def _build_baselines(
     current_question_ref: str | None,
     ancestors: set[str],
 ) -> dict[str, object]:
-    next_reader = {"operation": "research_graph.baselines.page", "args": {"limit": 25}}
+    next_reader = {"operation_id": "research_graph.baselines.page", "arguments": {"limit": 25}}
     if "rg_experiment_baselines" not in tables:
         return {"count": 0, "pointers": [], "next_reader": next_reader}
     has_mv = "rg_baseline_method_versions" in tables
@@ -403,7 +448,7 @@ def _build_baselines(
             "label": label,
             "status": status,
             "one_line": one_line,
-            "reader": {"operation": "research_graph.baselines.read", "args": {"baseline_ref": b_ref}},
+            "reader": {"operation_id": "research_graph.baselines.read", "arguments": {"baseline_ref": b_ref}},
         }
         scored.append(((-q_score, -reuse, -done, b_ref), pointer))
     scored.sort(key=lambda item: item[0])
@@ -422,7 +467,7 @@ def _build_datasets(
     current_question_ref: str | None,
     ancestors: set[str],
 ) -> dict[str, object]:
-    next_reader = {"operation": "research_graph.datasets.page", "args": {"limit": 25}}
+    next_reader = {"operation_id": "research_graph.datasets.page", "arguments": {"limit": 25}}
     if "rg_datasets" not in tables:
         return {"count": 0, "pointers": [], "next_reader": next_reader}
     rows = conn.execute(
@@ -499,7 +544,7 @@ def _build_datasets(
             "label": label,
             "status": "referenced" if ref_counts.get(d_ref, 0) > 0 else "registered",
             "one_line": one_line,
-            "reader": {"operation": "research_graph.datasets.read", "args": {"dataset_ref": d_ref}},
+            "reader": {"operation_id": "research_graph.datasets.read", "arguments": {"dataset_ref": d_ref}},
         }
         scored.append(((-q_score, -reuse, d_ref), pointer))
     scored.sort(key=lambda item: item[0])
@@ -517,10 +562,10 @@ def _build_environments(
     quest_ref: str,
     current_question_ref: str | None,
     ancestors: set[str],
-) -> dict[str, object]:
-    next_reader = {"operation": "research_graph.environments.page", "args": {"limit": 25}}
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    next_reader = {"operation_id": "research_graph.environments.page", "arguments": {"limit": 25}}
     if "rg_environments" not in tables:
-        return {"count": 0, "pointers": [], "next_reader": next_reader}
+        return {"count": 0, "pointers": [], "next_reader": next_reader}, []
     rows = conn.execute(
         text(
             "SELECT e.environment_ref, e.semantic_key, e.payload_json FROM rg_environments e "
@@ -532,7 +577,7 @@ def _build_environments(
         {"quest": quest_ref},
     ).all()
     if not rows:
-        return {"count": 0, "pointers": [], "next_reader": next_reader}
+        return {"count": 0, "pointers": [], "next_reader": next_reader}, []
 
     ref_counts: dict[str, int] = {}
     linked_questions: dict[str, set[str]] = {}
@@ -566,15 +611,16 @@ def _build_environments(
             "label": label,
             "status": "referenced" if reuse > 0 else "registered",
             "one_line": one_line,
-            "reader": {"operation": "research_graph.environments.read", "args": {"environment_ref": e_ref}},
+            "reader": {"operation_id": "research_graph.environments.read", "arguments": {"environment_ref": e_ref}},
         }
         scored.append(((-q_score, -reuse, e_ref), pointer))
     scored.sort(key=lambda item: item[0])
+    candidates = [item[1] for item in scored[:_OWNER_VERIFY_CANDIDATE_CAP]]
     return {
         "count": len(rows),
-        "pointers": [item[1] for item in scored[:2]],
+        "pointers": candidates[:2],
         "next_reader": next_reader,
-    }
+    }, candidates
 
 
 def _build_literature(
@@ -585,7 +631,7 @@ def _build_literature(
     current_question_ref: str | None,
     ancestors: set[str],
 ) -> dict[str, object]:
-    next_reader = {"operation": "research_graph.literature.page", "args": {"limit": 25}}
+    next_reader = {"operation_id": "research_graph.literature.page", "arguments": {"limit": 25}}
     entries: dict[str, dict[str, Any]] = {}
 
     def ensure(canonical: str) -> dict[str, Any]:
@@ -600,7 +646,7 @@ def _build_literature(
                 "reuse": 0,
                 "obtained": 0,
                 "manual_seen": False,
-                "reader": {"operation": "research_graph.literature.page", "args": {"record_ref": canonical}},
+                "reader": {"operation_id": "research_graph.literature.page", "arguments": {"record_ref": canonical}},
             }
             entries[canonical] = entry
         return entry
@@ -627,7 +673,7 @@ def _build_literature(
                 item["label"] = _trim(title, 48)
                 item["status"] = fulltext
                 item["one_line"] = _trim(f"{title} ({fulltext})", 72)
-                item["reader"] = {"operation": "research_graph.literature.read", "args": {"literature_ref": str(row.ref)}}
+                item["reader"] = {"operation_id": "research_graph.literature.read", "arguments": {"literature_ref": str(row.ref)}}
                 item["manual_seen"] = True
             item["obtained"] = max(item["obtained"], is_obtained)
         for row in conn.execute(
@@ -669,10 +715,10 @@ def _build_literature(
             item = ensure(canonical)
             item["questions"].add(str(row.question_ref))
             item["reuse"] += 1
-            if item["reader"]["operation"] == "research_graph.literature.page":
+            if item["reader"]["operation_id"] == "research_graph.literature.page":
                 item["reader"] = {
-                    "operation": "research_memory.content.read",
-                    "args": {"source_ref": raw_rec, "version_ref": str(row.revision_ref)},
+                    "operation_id": "research_memory.content.read",
+                    "arguments": {"source_ref": raw_rec, "version_ref": str(row.revision_ref)},
                 }
 
     if not entries:
@@ -701,6 +747,35 @@ def _build_literature(
     }
 
 
+def _verify_human_request_row(conn, *, quest_ref: str, request_ref: str, has_evaluations: bool = False) -> bool:
+    from meta_research.owners.human_requests import _public_request, _verify_request_state_integrity
+
+    full_row = conn.execute(
+        text("SELECT * FROM owner_human_requests WHERE request_ref = :ref AND quest_ref = :quest"),
+        {"ref": request_ref, "quest": quest_ref},
+    ).first()
+    if full_row is None:
+        return False
+    evaluation = (
+        conn.execute(
+            text("SELECT * FROM owner_human_request_evaluations WHERE request_ref = :ref ORDER BY sequence DESC LIMIT 1"),
+            {"ref": request_ref},
+        ).first()
+        if has_evaluations
+        else None
+    )
+    disposition = conn.execute(
+        text("SELECT * FROM owner_human_request_dispositions WHERE request_ref = :ref"),
+        {"ref": request_ref},
+    ).first()
+    try:
+        _verify_request_state_integrity(conn, full_row, disposition)
+        _public_request(full_row, (), evaluation, disposition, {}, {}, (), ())
+        return True
+    except (OwnerConflict, ValueError, KeyError, TypeError):
+        return False
+
+
 def _build_human_requests(
     conn,
     tables: set[str],
@@ -708,10 +783,14 @@ def _build_human_requests(
     quest_ref: str,
     current_question_ref: str | None,
     ancestors: set[str],
-) -> dict[str, object]:
-    next_reader = {"operation": "human_request.read", "args": {"limit": 8192}}
+    verify_inline: bool = False,
+) -> tuple[dict[str, object], list[dict[str, object]] | None]:
+    next_reader = {
+        "operation_id": "human_interaction.read",
+        "arguments": {"entry_kind": "requests", "limit": 12},
+    }
     if "owner_human_requests" not in tables:
-        return {"count": 0, "open_count": 0, "pointers": [], "next_reader": next_reader}
+        return {"count": 0, "open_count": 0, "pointers": [], "next_reader": next_reader}, None
     rows = conn.execute(
         text(
             "SELECT request_ref, kind, status, obligation, business_purpose, target_assertion_json "
@@ -720,7 +799,7 @@ def _build_human_requests(
         {"quest": quest_ref},
     ).all()
     if not rows:
-        return {"count": 0, "open_count": 0, "pointers": [], "next_reader": next_reader}
+        return {"count": 0, "open_count": 0, "pointers": [], "next_reader": next_reader}, None
 
     latest_resp: dict[str, tuple[int, str, str]] = {}
     if "hc_human_request_responses" in tables:
@@ -765,16 +844,45 @@ def _build_human_requests(
             "label": _trim(row.obligation or row.kind or req_ref, 44),
             "status": status,
             "one_line": one_line,
-            "reader": {"operation": "human_request.read", "args": {"request_ref": req_ref}},
+            "reader": {
+                "operation_id": "human_interaction.read",
+                "arguments": {"entry_kind": "requests", "request_ref": req_ref, "byte_limit": 8192},
+            },
         }
         scored.append(((-is_open, -q_score, -int(cnt > 0), -cnt, req_ref), pointer))
     scored.sort(key=lambda pair: pair[0])
+    candidates = [pair[1] for pair in scored[:_OWNER_VERIFY_CANDIDATE_CAP]]
+    total_count = len(rows)
+    if verify_inline and "owner_human_request_dispositions" in tables:
+        verified: list[dict[str, object]] = []
+        invalid = 0
+        invalid_open = 0
+        for ptr in candidates:
+            if not _verify_human_request_row(
+                conn,
+                quest_ref=quest_ref,
+                request_ref=str(ptr["ref"]),
+                has_evaluations="owner_human_request_evaluations" in tables,
+            ):
+                invalid += 1
+                if ptr.get("status") == "open":
+                    invalid_open += 1
+                continue
+            verified.append(ptr)
+            if len(verified) >= 2:
+                break
+        return {
+            "count": max(len(verified), total_count - invalid),
+            "open_count": max(0, open_count - invalid_open),
+            "pointers": verified,
+            "next_reader": next_reader,
+        }, None
     return {
-        "count": len(rows),
+        "count": total_count,
         "open_count": open_count,
-        "pointers": [pair[1] for pair in scored[:2]],
+        "pointers": candidates[:2],
         "next_reader": next_reader,
-    }
+    }, candidates
 
 
 def _enforce_budget(
@@ -829,14 +937,17 @@ def _enforce_budget(
     if _utf8_bytes(overview) <= max_bytes:
         return overview
 
-    # Pass 3: compact remaining 1-per-section pointers (drop redundant one_line if label suffices) before ever dropping to 0
-    for sec in sections:
-        for ptr in overview[sec]["pointers"]:  # type: ignore[index]
-            ptr["one_line"] = _trim(ptr["one_line"], 16)
-    for node in overview["question_tree"]["nodes"]:  # type: ignore[index]
-        node["one_line"] = _trim(node["one_line"], 16)
-    if _utf8_bytes(overview) <= max_bytes:
-        return overview
+    # Pass 3: compact remaining 1-per-section pointers before ever dropping any section to 0
+    for limit_label, limit_line in ((18, 12), (12, 0)):
+        for sec in sections:
+            for ptr in overview[sec]["pointers"]:  # type: ignore[index]
+                ptr["label"] = _trim(ptr["label"], limit_label)
+                ptr["one_line"] = _trim(ptr["one_line"], limit_line) if limit_line else ""
+        for node in overview["question_tree"]["nodes"]:  # type: ignore[index]
+            node["label"] = _trim(node["label"], limit_label)
+            node["one_line"] = _trim(node["one_line"], limit_line) if limit_line else ""
+        if _utf8_bytes(overview) <= max_bytes:
+            return overview
 
     # Pass 4 (extreme cap fallback): drop remaining pointers only if still above max_bytes
     changed = True

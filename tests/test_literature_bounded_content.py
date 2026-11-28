@@ -71,13 +71,14 @@ def test_discovery_and_pages_do_not_load_the_corpus(tmp_path,monkeypatch):
         assert len(page["items"])==2 and page["next_offset"]==2
         assert not reads
         item=page["items"][0]
-        content=read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item["reader"],offset=0,limit=8192)
+        item_reader=item["reader"].get("arguments",item["reader"])
+        content=read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,offset=0,limit=8192)
         assert content["offset_unit"]=="bytes" and content["returned_bytes"]<=8192
         selected=content["access_path"]
         assert set(reads)=={selected} and reads[selected]==Path(selected).stat().st_size
         first_reads=reads[selected]
         for _ in range(8):
-            content=read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item["reader"],offset=content["next_offset"],limit=8192)
+            content=read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,offset=content["next_offset"],limit=8192)
         _,read_peak=tracemalloc.get_traced_memory();tracemalloc.stop()
         # Each independent open must verify mutable physical custody; only
         # the selected body is scanned, never the rest of the corpus.
@@ -91,10 +92,10 @@ def test_discovery_and_pages_do_not_load_the_corpus(tmp_path,monkeypatch):
         with source.open("r+b") as f:f.write(b"X")
         os.utime(source,ns=(before.st_atime_ns,before.st_mtime_ns))
         with pytest.raises(OwnerConflict,match="content_drifted"):
-            read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item["reader"],limit=8192)
+            read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,limit=8192)
         source.unlink()
         with pytest.raises(OwnerConflict,match="literature_content_unavailable"):
-            read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item["reader"],limit=8192)
+            read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,limit=8192)
     finally:
         if tracemalloc.is_tracing():tracemalloc.stop()
         runtime.close()
@@ -131,9 +132,9 @@ def test_exact_literature_pages_recover_and_revalidate_authority(tmp_path, monke
         assert body["text"] == full["fulltexts"][0]["content"]
         assert body["entry_hash"] == descriptor["body"]["sha256"]
         with pytest.raises(OwnerConflict, match="content_entry_invalid"):
-            read_content(runtime.owners.research_graph, memory, quest_ref=quest_ref, **item["reader"], entry_path="fulltexts/wrong")
+            read_content(runtime.owners.research_graph, memory, quest_ref=quest_ref, **item["reader"].get("arguments", item["reader"]), entry_path="fulltexts/wrong")
         with pytest.raises(OwnerConflict, match="content_source_unbound"):
-            memory.read_literature_content_page(snapshot_ref, record_ref=item["reader"]["source_ref"], evidence_basis_ref="forged")
+            memory.read_literature_content_page(snapshot_ref, record_ref=item["reader"].get("arguments", item["reader"])["source_ref"], evidence_basis_ref="forged")
 
         with memory._database.read() as connection:
             row = connection.execute(text("SELECT receipt_hash, fulltexts_object_path FROM rm_literature_snapshots WHERE snapshot_ref=:ref"), {"ref": snapshot_ref}).first()
