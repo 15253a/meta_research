@@ -29837,6 +29837,11 @@ def _validate_persisted_target_terminal(
             or terminal.execution_fence_ref != final_handle.execution_fence_ref
             or terminal.experiment_keys != candidate.experiment_keys
             or terminal.measurement_unit_key != candidate.measurement_unit_keys[0]
+            or terminal.measurement_unit_keys != (
+                candidate.measurement_unit_keys
+                if len(candidate.measurement_unit_keys) > 1
+                else ()
+            )
             or terminal.held_fixed_bindings != candidate.held_fixed_bindings
             or terminal.implementation_revision_ref
             != current_preflight.implementation_revision_ref

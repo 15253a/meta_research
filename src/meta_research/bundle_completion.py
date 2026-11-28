@@ -371,6 +371,10 @@ def _verify_accepted_closure(
     if not set(closure.experiment_keys) <= set(briefs_by_key):
         raise BundleProtocolError("measurement closure references an unknown ExperimentKey")
     if closure.measurement_unit_keys:
+        if len(closure.measurement_unit_keys) < 2:
+            raise BundleProtocolError(
+                "single-cell measurement closure must omit measurement_unit_keys"
+            )
         if len(closure.measurement_unit_keys) != len(set(closure.measurement_unit_keys)):
             raise BundleProtocolError("measurement closure repeats a measurement cell")
         for unit in closure.measurement_unit_keys:

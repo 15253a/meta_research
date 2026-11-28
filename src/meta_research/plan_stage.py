@@ -613,6 +613,11 @@ class PlanStageWorker:
                             candidate=error.rejected_candidate,
                             failure_code=error.code,
                             detail_code=error.rejected_detail_code,
+                            diagnostic=(
+                                "\n".join(error.rejected_feedback)
+                                if error.rejected_feedback
+                                else None
+                            ),
                         )
                         provider_safe = False
                         self._set_transient_error_from(error)
@@ -725,6 +730,11 @@ class PlanStageWorker:
                     candidate=error.rejected_candidate,
                     failure_code="plan_local_result_contract_invalid",
                     detail_code=error.rejected_detail_code,
+                    diagnostic=(
+                        "\n".join(error.rejected_feedback)
+                        if error.rejected_feedback
+                        else None
+                    ),
                 )
                 self._transient_error = "plan_local_result_contract_invalid"
                 return _CycleStep(True)

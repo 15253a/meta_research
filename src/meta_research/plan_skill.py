@@ -582,6 +582,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
                     job_ref=request.job_ref, operation_name="primary", native_session_ref=primary_session,
                     failure_code="plan_primary_result_contract_invalid", detail_code=str(error),
                     rejected_candidate=primary_output,
+                    diagnostic=error.diagnostic,
                 ) from error
         if not isinstance(plan_value, dict):
             raise self._sealed_result_failure(
@@ -604,6 +605,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
                 failure_code="plan_primary_result_contract_invalid",
                 detail_code=str(error),
                 rejected_candidate=primary_output,
+                diagnostic=error.diagnostic,
             ) from error
         return PlanSkillDraft(
             draft=derived_draft,
@@ -699,11 +701,27 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         final_value = draft.draft
         # The final document and substantive review contents remain validated
         # through ``validate_plan_skill_result``.
+        try:
+            derived_final_plan = _with_derived_answer_contract_hash(
+                cast(dict[str, object], final_value), request
+            )
+        except PlanSkillContractError as error:
+            raise self._sealed_result_failure(
+                job_ref=None,
+                operation_name="local",
+                native_session_ref=draft.primary_session_ref,
+                failure_code="plan_local_result_contract_invalid",
+                detail_code=str(error),
+                rejected_candidate=(
+                    cast(dict[str, object], final_value)
+                    if isinstance(final_value, dict)
+                    else {"plan": final_value}
+                ),
+                diagnostic=error.diagnostic,
+            ) from error
         return PlanSkillResult(
             reviewed_draft=draft.draft,
-            final_plan=_with_derived_answer_contract_hash(
-                cast(dict[str, object], final_value), request
-            ),
+            final_plan=derived_final_plan,
             primary_session_ref=draft.primary_session_ref,
             review_mode="advisory_unobserved",
             reviewer_agent_ref=None,
@@ -726,6 +744,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         failure_code: str,
         detail_code: str | None = None,
         rejected_candidate: dict[str, object] | None = None,
+        diagnostic: str | None = None,
     ) -> PlanSkillUnavailable:
         checkpoint = None
         if job_ref is not None:
@@ -747,6 +766,11 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
                 (detail_code or failure_code)
                 if rejected_candidate is not None
                 else None
+            ),
+            rejected_feedback=(
+                (diagnostic,)
+                if diagnostic and rejected_candidate is not None
+                else ()
             ),
         )
 

@@ -8049,6 +8049,23 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             raise OwnerConflict(
                 "target_root_commit_transition_invalid"
             ) from error
+        candidate_spec = (
+            target.spec.get("candidate") if isinstance(target.spec, dict) else None
+        )
+        raw_cells = (
+            candidate_spec.get("measurement_unit_keys")
+            if isinstance(candidate_spec, dict)
+            else None
+        )
+        if (
+            not isinstance(raw_cells, list)
+            or not raw_cells
+            or not all(isinstance(u, str) and bool(u) for u in raw_cells)
+            or len(raw_cells) != len(set(raw_cells))
+            or raw_cells[0] != authority_row.measurement_unit_key
+        ):
+            raise OwnerConflict("target_root_commit_transition_invalid")
+        expected_unit_keys = tuple(raw_cells) if len(raw_cells) > 1 else ()
         receipt_kind = (FORMAL_MEASUREMENT_RECEIPT_KIND if root_row.metric_result_ref
                         is not None else "target_root_work_accepted")
         receipt_subject = (root_row.evaluation_attempt_ref if root_row.metric_result_ref
@@ -8091,10 +8108,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or authority_row.experiment_keys_hash != canonical_hash(experiment_keys)
             or terminal.experiment_keys != tuple(experiment_keys)
             or terminal.measurement_unit_key != authority_row.measurement_unit_key
-            or (
-                bool(terminal.measurement_unit_keys)
-                and terminal.measurement_unit_keys[0] != authority_row.measurement_unit_key
-            )
+            or terminal.measurement_unit_keys != expected_unit_keys
             or terminal.protocol_version_ref != authority_row.protocol_version_ref
             or terminal.evaluation_ref != authority_row.evaluation_ref
             or root_row.metrics_json != canonical_json(metrics)

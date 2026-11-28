@@ -27,6 +27,20 @@ _ALLOWED_BINDING_KEYS = frozenset(
 )
 _OPTIONAL_BINDING_KEYS = ("source_kind", "source_ref", "source_binding", "reader")
 _ALL_SOURCE_KINDS = frozenset({"TargetCommit", *GENERIC_EVIDENCE_KINDS})
+_TARGET_COMMIT_LOOKUP_CONFLICT_CODES = frozenset(
+    {
+        "target_commit_evidence_query_invalid",
+        "target_commit_query_invalid",
+        "target_commit_evidence_authority_unavailable",
+        "plan_evidence_catalog_pagination_required",
+    }
+)
+_GENERIC_LOOKUP_CONFLICT_CODES = frozenset(
+    {
+        "plan_evidence_source_invalid",
+        "asset_quest_scope_invalid",
+    }
+)
 
 
 def _nonempty_str(value: object) -> bool:
@@ -156,20 +170,24 @@ def _resolve_target_commit_bindings(
     catalog_query = getattr(research_graph, "query_plan_evidence_catalog", None)
     hinted_commits = tuple(dict.fromkeys(source_ref_hints.values()))
     if hinted_commits and callable(catalog_query):
-        try:
-            _rev, catalog = catalog_query(
-                quest_ref=quest_ref,
-                target_commit_refs=hinted_commits,
-                current_only=True,
-            )
-        except OwnerConflict:
-            catalog = ()
-        for item in catalog:
-            if not isinstance(item, dict):
-                continue
-            ref = item.get("evidence_ref")
-            if isinstance(ref, str) and ref in wanted_refs:
-                resolved[ref] = target_adoption_binding(deepcopy(item))
+        for offset in range(0, len(hinted_commits), 256):
+            batch = hinted_commits[offset : offset + 256]
+            try:
+                _rev, catalog = catalog_query(
+                    quest_ref=quest_ref,
+                    target_commit_refs=batch,
+                    current_only=True,
+                )
+            except OwnerConflict as error:
+                if error.code not in _TARGET_COMMIT_LOOKUP_CONFLICT_CODES:
+                    raise
+                catalog = ()
+            for item in catalog:
+                if not isinstance(item, dict):
+                    continue
+                ref = item.get("evidence_ref")
+                if isinstance(ref, str) and ref in wanted_refs:
+                    resolved[ref] = target_adoption_binding(deepcopy(item))
     remaining = wanted_refs - set(resolved)
     page_query = getattr(research_graph, "query_plan_evidence_page", None)
     if not remaining or not callable(page_query):
@@ -178,7 +196,9 @@ def _resolve_target_commit_bindings(
     while remaining:
         try:
             page, catalog = page_query(quest_ref=quest_ref, offset=offset, limit=256)
-        except OwnerConflict:
+        except OwnerConflict as error:
+            if error.code not in _TARGET_COMMIT_LOOKUP_CONFLICT_CODES:
+                raise
             break
         for item in catalog:
             if not isinstance(item, dict):
@@ -208,7 +228,9 @@ def _resolve_generic_binding(
         return adopted_source_binding(
             research_graph, quest_ref=quest_ref, source_ref=evidence_ref
         )
-    except OwnerConflict:
+    except OwnerConflict as error:
+        if error.code not in _GENERIC_LOOKUP_CONFLICT_CODES:
+            raise
         return None
 
 
