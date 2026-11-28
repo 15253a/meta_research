@@ -132,7 +132,7 @@ def build_rg_overview(
         for ptr in env_candidates:
             try:
                 env_record = query_environment(str(ptr["ref"]), quest_ref=quest_ref)
-            except (OwnerConflict, ValueError, KeyError):
+            except (OwnerConflict, ValueError, KeyError, TypeError):
                 env_record = None
             if env_record is None:
                 invalid_envs += 1
@@ -151,7 +151,7 @@ def build_rg_overview(
         for ptr in hr_candidates:
             try:
                 hr_record = query_help(str(ptr["ref"]), quest_ref=quest_ref)
-            except (OwnerConflict, ValueError, KeyError):
+            except (OwnerConflict, ValueError, KeyError, TypeError):
                 hr_record = None
             if hr_record is None:
                 invalid_hrs += 1
@@ -937,15 +937,32 @@ def _enforce_budget(
     if _utf8_bytes(overview) <= max_bytes:
         return overview
 
+    entries = [
+        entry
+        for sec in sections
+        for entry in overview[sec]["pointers"]  # type: ignore[index]
+    ] + list(overview["question_tree"]["nodes"])  # type: ignore[index]
+
     # Pass 3: compact remaining 1-per-section pointers before ever dropping any section to 0
     for limit_label, limit_line in ((18, 12), (12, 0)):
-        for sec in sections:
-            for ptr in overview[sec]["pointers"]:  # type: ignore[index]
-                ptr["label"] = _trim(ptr["label"], limit_label)
-                ptr["one_line"] = _trim(ptr["one_line"], limit_line) if limit_line else ""
-        for node in overview["question_tree"]["nodes"]:  # type: ignore[index]
-            node["label"] = _trim(node["label"], limit_label)
-            node["one_line"] = _trim(node["one_line"], limit_line) if limit_line else ""
+        for entry in entries:
+            entry["label"] = _trim(entry.get("label", ""), limit_label)
+            entry["one_line"] = _trim(entry.get("one_line", ""), limit_line) if limit_line else ""
+        if _utf8_bytes(overview) <= max_bytes:
+            return overview
+
+    # Pass 3b: omit empty prose fields and shorten header note so 6 non-empty sections stay populated
+    overview["time_neutral_note"] = "Bounded RG map; use next_reader."
+    for entry in entries:
+        entry.pop("one_line", None)
+    if _utf8_bytes(overview) <= max_bytes:
+        return overview
+    for limit_label in (8, 0):
+        for entry in entries:
+            if limit_label:
+                entry["label"] = _trim(entry.get("label", ""), limit_label)
+            else:
+                entry.pop("label", None)
         if _utf8_bytes(overview) <= max_bytes:
             return overview
 

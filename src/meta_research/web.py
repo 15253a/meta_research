@@ -2999,8 +2999,13 @@ def create_app(
                 }
                 return {"items":[variant_item],"next_offset":None,"query_revision":variant_page["query_revision"],
                         "result_state":"matches","scan_complete":True}
+            def _flatten_baseline_list_item(record: dict[str,object]) -> dict[str,object]:
+                item={**_flatten_baseline_reader(record),"name":record.get("method_key") or record["baseline_ref"],"ref":record["baseline_ref"]}
+                if isinstance(item.get("matched_hits"),list):
+                    item["matched_hits"]=[_flatten_baseline_reader(hit) if isinstance(hit,dict) else hit for hit in item["matched_hits"]]
+                return item
             page=graph.query_baselines(**args)
-            page["items"]=[{**x,"name":x.get("method_key") or x["baseline_ref"],"ref":x["baseline_ref"]} for x in page["items"]]
+            page["items"]=[_flatten_baseline_list_item(x) for x in page["items"]]
             return page
         if entry=="datasets":
             if dataset_ref:args={**args,"dataset_ref":dataset_ref,"query":""}

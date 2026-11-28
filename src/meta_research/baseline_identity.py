@@ -517,7 +517,10 @@ class BaselineIdentityQueries:
                 item["one_line"] = one_line
                 item["summary"] = one_line
                 item["match_kind"] = "exact_content_candidate" if method_contract_hash else "text_candidate"
-                item["reader"] = {"operation": "research_graph.baselines.read", "args": {"baseline_ref": ref}}
+                item["reader"] = {
+                    "operation_id": "research_graph.baselines.read",
+                    "arguments": {"baseline_ref": ref},
+                }
                 if ref in hits_by_baseline:
                     item["matched_hits"] = hits_by_baseline[ref]
                 items.append(item)
@@ -657,7 +660,8 @@ def _baseline_relation_item(connection, relation, row, baseline_ref, *, exact_ev
         run_or_attempt = inputs.get("run_key") or inputs.get("attempt_key") or getattr(row, key)
         one_line = compact_one_line(f"[{row.status}] {run_or_attempt}", summarize_structured_dict(inputs, max_chars=120), max_chars=200)
         result.update(status=row.status, input_binding_ref=row.input_binding_ref,
-                      one_line=one_line, summary=one_line)
+                      one_line=one_line,
+                      summary=str(inputs.get("run_key") or inputs.get("attempt_key") or row.status)[:600])
     if relation == "metrics":
         metrics_obj = _safe_json(getattr(row, "metrics_json", None))
         metric_summary = ", ".join(f"{k}={v}" for k, v in list(metrics_obj.items())[:5]) if isinstance(metrics_obj, dict) else ""

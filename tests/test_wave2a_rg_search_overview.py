@@ -224,6 +224,7 @@ def test_rg_baseline_seven_layer_branch_match_matched_hits_read_query_and_time_n
         )
         assert len(r_filtered["items"]) == 1
         assert "eda-baseline-run" in r_filtered["items"][0]["one_line"]
+        assert r_filtered["items"][0]["summary"] == "eda-baseline-run"
 
         a_filtered = graph.query_baseline_relations(
             target_baseline, relation="artifacts", quest_ref=quest, query="result_content"
@@ -1409,8 +1410,30 @@ def test_patch_canonical_operation_id_arguments_readers_and_human_interaction_li
             assert r["operation_id"] == "research_memory.content.read"
 
         b_search = graph.query_baselines(quest_ref=quest, query="Canonical reader method")
+        assert b_search["items"][0]["reader"] == {
+            "operation_id": "research_graph.baselines.read",
+            "arguments": {"baseline_ref": b_ref},
+        }
         for hit in b_search["items"][0]["matched_hits"]:
             assert set(hit["reader"]) == {"operation_id", "arguments"}
+
+        from test_rg_ui_guidance_audit_fixes import _web_client
+
+        client = _web_client(runtime)
+        web_page = client.get(
+            "/api/v1/research-library/baselines",
+            params={"quest_ref": quest, "query": "Canonical reader method"},
+        )
+        assert web_page.status_code == 200, web_page.text
+        web_item = web_page.json()["items"][0]
+        assert web_item["reader"] == {
+            "operation": "research_graph.baselines.read",
+            "baseline_ref": b_ref,
+        }
+        for web_hit in web_item["matched_hits"]:
+            assert isinstance(web_hit["reader"], dict)
+            assert web_hit["reader"]["operation"].startswith("research_graph.")
+            assert "operation_id" not in web_hit["reader"] and "arguments" not in web_hit["reader"]
     finally:
         runtime.close()
 
@@ -1770,4 +1793,86 @@ def test_patch_baselines_read_runs_revision_detects_newly_attached_manifest(tmp_
             )
     finally:
         runtime.close()
+
+
+def test_patch_rg_overview_pass3_preserves_all_six_sections_with_32hex_ids_and_deepfetch_lit(tmp_path):
+    from meta_research.rg_overview import RG_OVERVIEW_MAX_BYTES, build_rg_overview
+    from test_baseline_discovery_search import _baseline, _variant
+    from test_literature_bounded_content import CorpusProvider, make_corpus
+    from test_public_manual_question_lifecycle import _confirm_waived_manual_question
+
+    class _DeepFetchLitProvider(CorpusProvider):
+        paper_count = 1
+        repeats = 5
+
+    runtime, request, _snapshot, _revision = make_corpus(tmp_path / "pass3-6sec-deepfetch", _DeepFetchLitProvider())
+    try:
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        human = runtime.owners.human_collaboration
+        root_q = request.accepted_question
+        quest = root_q.quest_ref
+
+        # Seed a real second question node so question_tree has >=2 nodes with real 32-hex IDs.
+        _confirm_waived_manual_question(
+            human, quest_ref=quest, parent_question_ref=root_q.question_ref, key_prefix="pass3-child"
+        )
+        for _ in range(8):
+            if not human.reconcile_once():
+                break
+        child_q = next(q.question_ref for q in graph.query_question_tree(quest) if q.question_ref != root_q.question_ref)
+
+        # Populate all remaining 4 pointer sections alongside DeepFetch literature with long labels/descriptions.
+        b_ref = _baseline(
+            runtime, SimpleNamespace(quest_ref=quest), "pass3-long-baseline-method-name",
+            meaning="Detailed method contract description exceeding Pass 3a prose budget for realistic 32-hex IDs",
+        )
+        _variant(runtime, b_ref, "pass3-variant", description="Detailed variant description for Pass 3 budget stress test")
+        graph.register_dataset(
+            semantic_key="pass3:long-dataset",
+            name="Realistic Production Multimodal Physiological Dataset v2026",
+            meaning="Large multimodal dataset meaning string intentionally long enough to test Pass 3b budget",
+            quest_ref=quest,
+            idempotency_key="pass3-ds",
+        )
+        graph.register_environment(
+            semantic_key="pass3:long-env",
+            name="Isolated A100 CUDA 12.4 Training & Evaluation Environment",
+            meaning="Long environment meaning string intentionally exceeding Pass 3a allowance before compaction",
+            source="/opt/envs/pass3-cuda124-long-path",
+            quest_ref=quest,
+            idempotency_key="pass3-env",
+        )
+        runtime.owners.agent_runtime.open_human_request(
+            request_kind="offline_action",
+            obligation="Confirm hardware calibration parameter table for long-running A100 physiological pipeline",
+            business_purpose="Need verified offline calibration constants before formal multi-seed evaluation",
+            target_assertion={"quest_ref": quest, "question_ref": child_q},
+            acceptance_conditions=("Supply calibration table",),
+            direct_waiter={"waiter_ref": "w-pass3", "generation": 1, "target_assertion": {"quest_ref": quest}, "wait_scope": "local", "other_blockers": []},
+            quest_ref=quest,
+            idempotency_key="pass3-hr",
+        )
+
+        overview = build_rg_overview(
+            graph,
+            memory,
+            human_collaboration=human,
+            quest_ref=quest,
+            current_question_ref=child_q,
+        )
+        assert overview is not None
+        assert len(canonical_json(overview).encode("utf-8")) <= RG_OVERVIEW_MAX_BYTES
+        node_refs = [node["ref"] for node in overview["question_tree"]["nodes"]]
+        assert len(node_refs) >= 2 and child_q in node_refs
+        for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
+            assert overview[sec]["count"] >= 1, sec
+            assert len(overview[sec]["pointers"]) >= 1, f"{sec} dropped under default budget: {overview[sec]}"
+            ptr_reader = overview[sec]["pointers"][0]["reader"]
+            assert set(ptr_reader) == {"operation_id", "arguments"}, (sec, ptr_reader)
+        lit_args = overview["literature"]["pointers"][0]["reader"]["arguments"]
+        assert str(lit_args["version_ref"]).startswith("question_literature_revision_")
+    finally:
+        runtime.close()
+
 
