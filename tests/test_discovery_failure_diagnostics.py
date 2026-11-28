@@ -88,7 +88,9 @@ def test_discovery_revision_diagnostics_lead_to_valid_continuation(admitted, ope
     first = _call(runtime, channel, operation, limit=1)
     assert not first['isError']
     revision = first['structuredContent']['query_revision']
-    assert not _call(runtime, channel, operation, offset=1, limit=1)['isError']
+    missing = failure(_call(runtime, channel, operation, offset=1, limit=1), 'research_query_revision_required')
+    assert missing['path'] == ['query_revision']
+    assert 'query_revision' in missing['correction']
     changed = failure(_call(runtime, channel, operation, offset=1, limit=1, query_revision='0' * 64), 'research_query_changed')
     assert 'offset=0' in changed['correction']
     assert not _call(runtime, channel, operation, offset=1, limit=1, query_revision=revision)['isError']

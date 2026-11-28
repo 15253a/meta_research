@@ -210,6 +210,16 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
             'index_page': None,
         }
 
+    if not arguments.get('context_pack_ref'):
+        raise SemanticMcpError(
+            'semantic_input_schema_mismatch',
+            {
+                'recovery_owner': 'agent',
+                'path': ['context_pack_ref'],
+                'message': f"source={source!r} requires context_pack_ref.",
+                'correction': 'Pass context_pack_ref from provider_context_view alongside source.',
+            },
+        )
     request=_request(advancement_engine,agent_runtime,context)
     if arguments.get('context_pack_ref')!=request.context_pack_ref:
         raise SemanticMcpError('stage_context_ref_unbound')

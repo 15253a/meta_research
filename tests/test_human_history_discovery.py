@@ -63,7 +63,8 @@ def test_input_pages_bind_query_scope_and_detect_changed_records(tmp_path):
                                     idempotency_key=f"input-{i}")
         first = hc.query_research_inputs(quest_ref=quest, query="negative", limit=1)
         assert first["result_state"] == "matches"
-        assert hc.query_research_inputs(quest_ref=quest, query="negative", limit=1, offset=first["next_offset"])["items"]
+        with pytest.raises(OwnerConflict, match="research_query_revision_required"):
+            hc.query_research_inputs(quest_ref=quest, query="negative", limit=1, offset=first["next_offset"])
         second = hc.query_research_inputs(quest_ref=quest, query="negative", limit=1,
             offset=first["next_offset"], query_revision=first["query_revision"])
         assert first["items"][0]["input_ref"] != second["items"][0]["input_ref"]

@@ -51,7 +51,7 @@ def test_stage_history_reader_continues_and_rejects_changed_owner_revision():
     assert second["isError"] is False
     assert json.loads(second["structuredContent"]["text"])["items"] == [outcomes[-1]]
     assert second["structuredContent"]["index_page"]["next_offset"] is None
-    assert call(index_offset=12)["isError"] is False
+    assert call(index_offset=12)["structuredContent"]["code"] == "research_query_revision_required"
     outcomes.append({"outcome_ref": "new-outcome"})
     changed = call(**second_args)
     assert changed["isError"] is True

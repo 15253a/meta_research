@@ -123,7 +123,8 @@ def test_question_entry_reaches_reasoning_and_related_question_content_with_cont
         assert _exact_json(runtime, channel, stage["reader"], quest)
         no_revision = _call(runtime, channel, "research_graph.question_history.read",
             source_quest_ref=quest, question_ref=question, offset=1, limit=1)
-        assert not no_revision["isError"]
+        assert no_revision["isError"]
+        assert no_revision["structuredContent"]["code"] == "research_query_revision_required"
         assert runtime.idea_stage.process_once()
         changed = _call(runtime, channel, "research_graph.question_history.read", source_quest_ref=quest,
             question_ref=question, limit=1, offset=first["next_offset"], query_revision=first["query_revision"])

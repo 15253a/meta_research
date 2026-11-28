@@ -198,8 +198,9 @@ def test_2b_pagination_cursor_and_optional_query_revision_with_strict_mismatch_c
     scope = {"entry": "questions", "quest_ref": "q:1"}
     rev1 = bind_page(scope, ["r1", "r2"], offset=0)
 
-    # Omitting query_revision on offset > 0 succeeds without forcing 64-char hash copy.
-    assert bind_page(scope, ["r1", "r2"], offset=12) == rev1
+    # Omitting both query_revision and cursor on offset > 0 MUST still guard ledger scans.
+    with pytest.raises(OwnerConflict, match="research_query_revision_required"):
+        bind_page(scope, ["r1", "r2"], offset=12)
 
     # Opaque cursor round-trips offset + query_revision and verifies revision strictly.
     cursor = encode_page_cursor(offset=12, query_revision=rev1, extra={"entry_kind": "inputs"})
@@ -902,6 +903,15 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
     })
     assert bad_cb["isError"] is True
     assert bad_cb["structuredContent"]["code"] == "stage_context_ref_unbound"
+
+    # P1-3 fix: omitting context_pack_ref on sources that require it raises recoverable schema mismatch with path.
+    missing_cp = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "source": "question_history",
+    })
+    assert missing_cp["isError"] is True
+    assert missing_cp["structuredContent"]["code"] == "semantic_input_schema_mismatch"
+    assert missing_cp["structuredContent"]["details"]["path"] == ["context_pack_ref"]
+    assert missing_cp["structuredContent"]["details"]["correction"]
 
     # Cross-role security: plan CANNOT read reasoning_context, target CANNOT read context_pack!
     assert _call(gateway, conn_p.token, "research_memory.stage_context.read", {"source": "reasoning_context"})["isError"] is True

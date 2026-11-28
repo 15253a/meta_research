@@ -119,7 +119,7 @@ def bind_page(
     offset=0,
     query_revision=None,
     cursor=None,
-    require_revision=False,
+    require_revision=True,
 ):
     current = canonical_hash({"scope": scope, "owner_revision": revision})
     effective_revision = query_revision
