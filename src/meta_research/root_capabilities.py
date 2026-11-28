@@ -623,10 +623,19 @@ def codex_feature_diagnostics(
     )
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
 def validate_root_capability_diagnostics(
     value: object,
     *,
     root_kind: RootAgentKind | None = None,
+    allow_historical_profile_hash: bool = False,
 ) -> dict[str, object]:
     """Validate one diagnostic by reconstructing the canonical projection.
 
@@ -660,10 +669,17 @@ def validate_root_capability_diagnostics(
     profile = root_capability_profile(observed_kind)
 
     observed_profile_hash = value.get("capability_profile_hash")
-    allowed_profile_hashes = {profile.digest}
-    if observed_kind in RESEARCH_STAGES and observed_profile_hash not in allowed_profile_hashes:
-        allowed_profile_hashes.update(root_capability_profile(observed_kind, model).digest
-                                      for model in SUPPORTED_CODEX_MODEL_REFS if model != profile.model_ref)
+    if allow_historical_profile_hash:
+        valid_profile_hash = _is_sha256_hex(observed_profile_hash)
+    else:
+        allowed_profile_hashes = {profile.digest}
+        if observed_kind in RESEARCH_STAGES and observed_profile_hash not in allowed_profile_hashes:
+            allowed_profile_hashes.update(root_capability_profile(observed_kind, model).digest
+                                          for model in SUPPORTED_CODEX_MODEL_REFS if model != profile.model_ref)
+        valid_profile_hash = (
+            isinstance(observed_profile_hash, str)
+            and observed_profile_hash in allowed_profile_hashes
+        )
     entry_path = value.get("entry_path")
     availability = value.get("availability")
     usage = value.get("usage")
@@ -672,8 +688,7 @@ def validate_root_capability_diagnostics(
     provider_inventory = value.get("provider_feature_inventory")
     if (
         value.get("schema_ref") != ROOT_CAPABILITY_DIAGNOSTIC_SCHEMA
-        or not isinstance(observed_profile_hash, str)
-        or observed_profile_hash not in allowed_profile_hashes
+        or not valid_profile_hash
         or entry_path not in ROOT_CAPABILITY_ENTRY_PATHS
         or not isinstance(availability, dict)
         or set(availability) != set(profile.capabilities)

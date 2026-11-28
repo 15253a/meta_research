@@ -348,3 +348,191 @@ def test_authenticated_public_api_exposes_the_same_signed_diagnostic(
         ]
     finally:
         runtime.close()
+
+
+def test_diagnostic_store_and_public_api_read_pre_upgrade_sealed_profile_hash_alongside_current(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from meta_research.owners.common import canonical_hash
+    from meta_research.provider_supervisor import write_transport_envelope
+    from meta_research.root_operation_diagnostics import (
+        ROOT_OPERATION_DIAGNOSTIC_RECORD_SCHEMA,
+    )
+
+    monkeypatch.setenv("META_RESEARCH_TRUST_SSH_LOOPBACK", "1")
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "upgrade-diagnostics"),
+        startup_harness_diagnostics=False,
+    )
+    try:
+        store = runtime.root_operation_diagnostics
+        current_ref = root_operation_diagnostic_ref(
+            "bundle",
+            source_ref="bundle-run:current",
+            phase="primary",
+        )
+        current_diag = project_codex_post_turn_diagnostics(
+            _pre_turn("bundle"),
+            _completed_stdout(),
+        )
+        current_record = store.record(
+            operation_ref=current_ref,
+            root_kind="bundle",
+            diagnostics=current_diag,
+        )
+
+        old_op_ref = root_operation_diagnostic_ref(
+            "bundle",
+            source_ref="bundle-run:pre-upgrade",
+            phase="primary",
+        )
+        old_profile_hash = "a" * 64
+        assert old_profile_hash != root_capability_profile("bundle").digest
+        old_diag = project_codex_post_turn_diagnostics(
+            _pre_turn("bundle"),
+            _completed_stdout(),
+        )
+        old_diag["capability_profile_hash"] = old_profile_hash
+        old_payload: dict[str, object] = {
+            "schema_ref": ROOT_OPERATION_DIAGNOSTIC_RECORD_SCHEMA,
+            "operation_ref": old_op_ref,
+            "root_kind": "bundle",
+            "diagnostics": old_diag,
+            "diagnostics_hash": canonical_hash(old_diag),
+        }
+        store._records.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_transport_envelope(
+            store._path_for(old_op_ref),
+            old_payload,
+            store._key_for_write(),
+        )
+
+        loaded_old = store.query(old_op_ref)
+        assert loaded_old is not None
+        assert loaded_old.diagnostics["capability_profile_hash"] == old_profile_hash
+
+        page = store.query_page()
+        assert page["status"] == "observed"
+        assert {item["operation_ref"] for item in page["items"]} == {
+            current_ref,
+            old_op_ref,
+        }
+
+        app = create_app(
+            runtime,
+            base_url="http://127.0.0.1:8766",
+            control_key="control-key",
+        )
+        with TestClient(app, base_url="http://127.0.0.1:8766") as client:
+            response = client.get("/api/v1/root-capability-diagnostics")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "observed"
+        assert {item["operation_ref"] for item in body["items"]} == {
+            current_ref,
+            old_op_ref,
+        }
+        assert body["items"] == [
+            record.as_public_dict()
+            for record in sorted(
+                (current_record, loaded_old),
+                key=lambda rec: store._path_for(rec.operation_ref).name,
+            )
+        ]
+    finally:
+        runtime.close()
+
+
+def test_diagnostic_store_keeps_strict_current_hash_on_write_and_rejects_malformed_or_tampered_historical_reads(
+    tmp_path: Path,
+) -> None:
+    from meta_research.owners.common import canonical_hash
+    from meta_research.provider_supervisor import write_transport_envelope
+    from meta_research.root_operation_diagnostics import (
+        ROOT_OPERATION_DIAGNOSTIC_RECORD_SCHEMA,
+    )
+
+    store = RootOperationDiagnosticStore(tmp_path / "strict-diagnostics")
+    old_profile_hash = "b" * 64
+    assert old_profile_hash != root_capability_profile("bundle").digest
+    stale_diag = project_codex_post_turn_diagnostics(
+        _pre_turn("bundle"),
+        _completed_stdout(),
+    )
+    stale_diag["capability_profile_hash"] = old_profile_hash
+
+    with pytest.raises(
+        RootOperationDiagnosticError,
+        match="root_operation_diagnostic_record_invalid",
+    ):
+        store.record(
+            operation_ref=root_operation_diagnostic_ref(
+                "bundle",
+                source_ref="bundle-run:stale-write",
+                phase="primary",
+            ),
+            root_kind="bundle",
+            diagnostics=stale_diag,
+        )
+
+    store._records.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = store._key_for_write()
+
+    for bad_hash in ("A" * 64, "short", "g" * 64):
+        bad_op_ref = root_operation_diagnostic_ref(
+            "bundle",
+            source_ref=f"bundle-run:bad-hash-{bad_hash}",
+            phase="primary",
+        )
+        bad_diag = project_codex_post_turn_diagnostics(
+            _pre_turn("bundle"),
+            _completed_stdout(),
+        )
+        bad_diag["capability_profile_hash"] = bad_hash
+        write_transport_envelope(
+            store._path_for(bad_op_ref),
+            {
+                "schema_ref": ROOT_OPERATION_DIAGNOSTIC_RECORD_SCHEMA,
+                "operation_ref": bad_op_ref,
+                "root_kind": "bundle",
+                "diagnostics": bad_diag,
+                "diagnostics_hash": canonical_hash(bad_diag),
+            },
+            key,
+        )
+        with pytest.raises(
+            RootOperationDiagnosticError,
+            match="root_operation_diagnostic_record_invalid",
+        ):
+            store.query(bad_op_ref)
+
+    tampered_op_ref = root_operation_diagnostic_ref(
+        "bundle",
+        source_ref="bundle-run:tampered",
+        phase="primary",
+    )
+    tampered_diag = project_codex_post_turn_diagnostics(
+        _pre_turn("bundle"),
+        _completed_stdout(),
+    )
+    tampered_diag["capability_profile_hash"] = old_profile_hash
+    wrong_hash = canonical_hash(tampered_diag)
+    tampered_diag["entry_path"] = "resume"
+    write_transport_envelope(
+        store._path_for(tampered_op_ref),
+        {
+            "schema_ref": ROOT_OPERATION_DIAGNOSTIC_RECORD_SCHEMA,
+            "operation_ref": tampered_op_ref,
+            "root_kind": "bundle",
+            "diagnostics": tampered_diag,
+            "diagnostics_hash": wrong_hash,
+        },
+        key,
+    )
+    with pytest.raises(
+        RootOperationDiagnosticError,
+        match="root_operation_diagnostic_record_invalid",
+    ):
+        store.query(tampered_op_ref)
