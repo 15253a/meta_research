@@ -7275,8 +7275,8 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or authority.target_spec_hash != target.spec_hash
             or candidate_projection.source_spec_hash != target.spec_hash
             or candidate.experiment_keys != authority.experiment_keys
-            or candidate.measurement_unit_keys
-            != (authority.measurement_unit_key,)
+            or not candidate.measurement_unit_keys
+            or candidate.measurement_unit_keys[0] != authority.measurement_unit_key
             or policy not in {"required", "optional", "forbidden"}
         ):
             raise OwnerConflict("target_root_commit_domain_invalid")
@@ -8091,6 +8091,10 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or authority_row.experiment_keys_hash != canonical_hash(experiment_keys)
             or terminal.experiment_keys != tuple(experiment_keys)
             or terminal.measurement_unit_key != authority_row.measurement_unit_key
+            or (
+                bool(terminal.measurement_unit_keys)
+                and terminal.measurement_unit_keys[0] != authority_row.measurement_unit_key
+            )
             or terminal.protocol_version_ref != authority_row.protocol_version_ref
             or terminal.evaluation_ref != authority_row.evaluation_ref
             or root_row.metrics_json != canonical_json(metrics)
@@ -20981,6 +20985,11 @@ def _native_target_commit_material(
         current=True,
         protocol_internal_parts=authority.protocol_parts,
         protocol_aggregation_proof=authority.protocol_aggregation_proof,
+        measurement_unit_keys=(
+            candidate.measurement_unit_keys
+            if len(candidate.measurement_unit_keys) > 1
+            else ()
+        ),
     )
     try:
         verify_accepted_closure(
@@ -21365,6 +21374,11 @@ def _target_root_commit_material(
         root_completion_receipt=completion_proof,
         protocol_internal_parts=authority.protocol_parts,
         protocol_aggregation_proof=authority.protocol_aggregation_proof,
+        measurement_unit_keys=(
+            candidate.measurement_unit_keys
+            if len(candidate.measurement_unit_keys) > 1
+            else ()
+        ),
     )
     try:
         verify_accepted_closure(

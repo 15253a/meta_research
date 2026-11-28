@@ -579,6 +579,7 @@ class PlanStageWorker:
                 try:
                     self._provider_boundary_attempted = True
                     draft = provider.generate_draft(skill_request)
+                    draft = self._assemble_plan_draft_evidence(request, draft)
                     draft_hash = validate_plan_skill_draft(skill_request, draft)
                 except PlanSkillUnavailable as error:
                     if (
@@ -708,6 +709,7 @@ class PlanStageWorker:
         try:
             self._provider_boundary_attempted = True
             result = provider.finalize_draft(skill_request, draft)
+            result = self._assemble_plan_result_evidence(request, result)
             draft_hash, plan_hash, _review_hash = validate_plan_skill_result(
                 skill_request,
                 result,
@@ -786,6 +788,50 @@ class PlanStageWorker:
         finish_job = getattr(self._provider, "finish_job", None)
         if callable(finish_job):
             finish_job(job_ref)
+
+    def _assemble_plan_document_evidence(
+        self, request: StageRunRequest, document: dict[str, object]
+    ) -> dict[str, object]:
+        from meta_research.plan_evidence_assembly import (
+            assemble_plan_selected_evidence_bindings,
+        )
+        frozen_catalog = request.context_pack.get("evidence_catalog")
+        try:
+            return assemble_plan_selected_evidence_bindings(
+                document,
+                frozen_catalog=frozen_catalog if isinstance(frozen_catalog, list) else (),
+                research_graph=self._research_graph,
+                quest_ref=request.accepted_question.quest_ref,
+            )
+        except PlanSkillContractError as error:
+            raise RecoverablePlanSkillCandidateError(
+                str(error), diagnostic=error.diagnostic
+            ) from error
+
+    def _assemble_plan_draft_evidence(
+        self, request: StageRunRequest, draft: PlanSkillDraft
+    ) -> PlanSkillDraft:
+        return PlanSkillDraft(
+            draft=self._assemble_plan_document_evidence(request, draft.draft),
+            primary_session_ref=draft.primary_session_ref,
+            adapter_kind=draft.adapter_kind,
+        )
+
+    def _assemble_plan_result_evidence(self, request: StageRunRequest, result):
+        from meta_research.plan_skill import PlanSkillResult
+
+        return PlanSkillResult(
+            reviewed_draft=self._assemble_plan_document_evidence(
+                request, result.reviewed_draft
+            ),
+            final_plan=self._assemble_plan_document_evidence(
+                request, result.final_plan
+            ),
+            primary_session_ref=result.primary_session_ref,
+            review_mode=result.review_mode,
+            reviewer_agent_ref=result.reviewer_agent_ref,
+            adapter_kind=result.adapter_kind,
+        )
 
     def _reject_completion_candidate(
         self,

@@ -543,6 +543,11 @@ def _decode_bundle_value(value: object, annotation: object) -> object:
         if type(value) is not dict:
             raise TypeError("non-canonical record")
         record_fields = fields(annotation)
+        if annotation is AcceptedMeasurementClosure:
+            if "root_completion_receipt" not in value:
+                value = {**value, "root_completion_receipt": None}
+            if "measurement_unit_keys" not in value:
+                value = {**value, "measurement_unit_keys": []}
         if set(value) != {item.name for item in record_fields}:
             raise TypeError("record fields changed")
         hints = _record_type_hints(annotation)
@@ -4085,8 +4090,9 @@ class SQLiteTargetRunGraphAuthority:
             or row.receipt_hash != receipt.payload_hash
             or manifest.generic_binding_ref != row.generic_binding_ref
             or candidate_projection.candidate.experiment_keys != experiment_keys
-            or candidate_projection.candidate.measurement_unit_keys
-            != (row.measurement_unit_key,)
+            or not candidate_projection.candidate.measurement_unit_keys
+            or candidate_projection.candidate.measurement_unit_keys[0]
+            != row.measurement_unit_key
         ):
             raise OwnerConflict("target_generic_measurement_integrity_invalid")
         return AcceptedTargetGenericMeasurement(

@@ -525,6 +525,7 @@ class AcceptedMeasurementClosure:
     root_completion_receipt: Optional[ReceiptProof] = None
     protocol_internal_parts: Tuple[ProtocolPart, ...] = ()
     protocol_aggregation_proof: Optional[ProtocolAggregationProof] = None
+    measurement_unit_keys: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,14 +758,14 @@ def projection_plain_value(value: object) -> object:
                         else projection_plain_value(getattr(value, item.name)))
             for item in fields(value)
         }
-        # ``root_completion_receipt`` is an additive wire discriminator.  Its
-        # absence keeps every pre-existing/native closure byte-for-byte
-        # canonical; only the new root variant emits the field.
-        if (
-            type(value) is AcceptedMeasurementClosure
-            and value.root_completion_receipt is None
-        ):
-            projected.pop("root_completion_receipt")
+        # ``root_completion_receipt`` and ``measurement_unit_keys`` are additive
+        # wire fields.  Omitting their defaults keeps every single-cell and
+        # pre-existing native closure byte-for-byte canonical.
+        if type(value) is AcceptedMeasurementClosure:
+            if value.root_completion_receipt is None:
+                projected.pop("root_completion_receipt")
+            if not value.measurement_unit_keys:
+                projected.pop("measurement_unit_keys")
         return projected
     if type(value) is tuple:
         return [projection_plain_value(item) for item in value]

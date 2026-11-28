@@ -5,28 +5,28 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 
 # Idea：形成研究构想
 
-结合当前 Question、研究交接与有效目标，围绕直接收到的本轮 `cycle_focus` 原文及实际来源提出值得投入的构想，再由 Plan 细化本轮工作。候选可以针对广泛缺口或具体假设；让 Plan 看清为什么此刻值得研究、在什么条件下成立、什么证据会改变判断。数量服从实质区别与研究需要。
+结合当前 Question、研究交接与有效目标，围绕本轮 `cycle_focus` 原文及实际来源提出值得投入的研究构想，供 Plan 细化执行方案；若在当前探索范围内确无可行方向，则形成有依据的 NoViableCandidate 交 Reasoning 综合。候选可以针对广泛缺口或具体假设，重点让 Plan 看清为什么此刻值得研究、成立条件是什么、哪些观察会改变判断；数量服从实质区别与研究需要，不为凑数重造同义项。
 
-开始工作时，按[输入与交接](references/io-contract.md)取得当前科学输入并辨明来源；构造结果、处理拒绝或提出 ExhaustionProposal 时，读[候选与闭包契约](references/contract.md)。已有完整且仍有效的正文直接使用。
+开始工作时，按[输入与交接](references/io-contract.md)取得当前科学输入并辨明来源；构造候选、处理拒绝或提出 ExhaustionProposal 时读[候选与闭包契约](references/contract.md)。已有完整且仍有效的正文直接使用，不重复拉取。
 
-## 1. 读取与形成候选
+## 1. 视角定位：RG 六入口与两类工作区
 
-从完整当前科学交接继续，结合 Quest 目标、完成标准、有效持续条件、研究风格及实际工作状态判断构想的价值。按系统共同研究指导审视前提和已有认识；有据调整投入时，在既有 notes 中说明理由，保留收到的 focus 原文，其含义与首轮来源见[Cycle 工作](../references/cycle-work.md)。需要追溯历史、比较方法或复用成果时，读[研究导航](../references/research-navigation.md)，沿相关入口取得影响判断的精确原文与限制。检索、取得、精读和比较文献可以是本阶段的主要工作。
+- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮总览卡严格时间中立，覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Idea 阶段重点看 `question_tree`（研究树脉络与最新认识）、`literature`（领域方向与文献判断）以及 `baselines` / `datasets`（已有基础，避免凭空构想），按需再沿[研究导航](../references/research-navigation.md)分页检索与精读精确原文；本阶段只读不写 RG。
+- **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读且不受 3 轮清理影响，试跑或改写须先复制到当前工作区；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可用原生文件工具直接核对近期草稿或产出，需跨轮正式复用或长期保存的材料必须经 RM `intake` 入库，细节见[材料与保管](../references/materials-and-custody.md)。
+- **轻量前台交接**：延续前序认识与取舍时直接复用既有 `current_handoff_notes` 与 `scientific_handoff`，保留关键印象与证据边界，不堆砌冗长历史流水账。
 
-接收、加工、选择保管或接续工作材料时，读[材料与保管](../references/materials-and-custody.md)。按当前需要理解已有材料，保留实际读过的部分、可支持的认识和仍待深入的内容。正式证据、研究观察、推断与未知各按事实表达；必要材料缺失时，明确其对当前判断的影响。
+## 2. 调查、构思与形成候选
 
-需要人的参与、收到正式指导或答复时，读[人类协作](../references/human-guidance.md)，结合确认原文、适用范围和已有处理接着工作。发现新问题线索或需要重审 Quest 目标时，读[Cycle 工作](../references/cycle-work.md)；在本阶段职责内判断目标演化，保留供 Reasoning 综合的新问题线索与依据。
+从当前科学交接继续，结合 Quest 目标、完成标准、有效持续条件与研究风格评估构想价值；有据调整投入时在 notes 中说明理由并保留收到的 `cycle_focus` 原文（含义见[Cycle 工作](../references/cycle-work.md)）。检索、取得、精读与比较文献可以是本阶段的主要工作。收到正式指导、人类答复或需要人工协作时，读[人类协作](../references/human-guidance.md)，区分正式证据、研究观察、推断与未知。
 
-形成构想时，善于从具体研究现象中抽象问题的结构，从哲学视角审视概念、前提与解释框架，辨析不同问题之间的内在联系及关键差异。结合当前证据与约束，寻找解释、方法、关键条件、比较或核验方向，合并语义重复，说明适用条件、假设、风险及可改变判断的观察。已有构想仍适用时说明延续理由；正式复用由后继入口与 skip 接纳处理，不为凑候选重造同义内容。
+形成构想时，从具体现象中抽象问题结构，审视概念、前提与解释框架，辨析不同问题间的内在联系与关键差异；合并语义重复，写清适用条件、关键假设、风险及可推翻判断的观察。已有构想仍适用时说明延续理由，正式复用由后继跳过路径处理。发现新问题线索或需重审整体目标时，在本阶段职责内判断并保留依据供 Reasoning 综合。技术失败或单次受阻不代替研究不可行判断。
 
-草稿能够说明候选的价值与证据边界，或明确当前探索范围内不能继续 Plan 的科学理由、限制与可推翻条件后，进入独立审阅。技术失败或一次受阻不代替研究不可行判断。
+## 3. 独立审阅、修订与交接
 
-## 2. 独立审阅与交接
+安排投入、委派或长等待纪律见[研究指导](../references/research-guidance.md)。根 Session 连续完成草稿后，自主委派原生独立子智能体审阅完整草稿与原始关键依据，重点检验科学价值、前提漏洞、文献/数据原件与指标语义是否准确，而非纠缠表单拼写；根核实反馈并自主修订后提交最终结果。若后续仅需处理纯字段或纯格式修正，直接修正后重交即可，不重复触发科学审阅。
 
-安排投入、委派或接续会话时，读[研究指导](../references/research-guidance.md)。根 Session 连续形成草稿、自主委派独立子 Agent 审阅完整草稿与必要依据、取得反馈并修订，再提交完整最终内容。具体分工、材料、上下文和调用方式由根组织；根核实关键依据并作最终取舍，实际反馈保留在原生执行记录中。
-
-独立反馈已取得、问题已处理且最终内容满足本阶段职责时，按[正式交接](references/io-contract.md#输出与交接)提交。保留实际分歧、未决事项及其对后继工作的影响；已接纳 IdeaSet 供 Plan 选择，已接纳 NoViableCandidate 交 Reasoning 综合。正式接纳以真实 Owner 结果为准。正常内部审阅持续在根内完成，需要 resume 时仅追加实际新增的业务输入。
+独立反馈已处理且最终内容满足本阶段职责时，按[正式交接](references/io-contract.md#输出与交接)提交，保留实际分歧与未决事项。已接纳 IdeaSet 交 Plan 选择，已接纳 NoViableCandidate 交 Reasoning 综合；正式接纳以真实 Owner 结果为准，续轮时仅处理新增增量输入。
 
 ## 权限边界
 
-在当前授权工作空间与材料范围内自主研究。正式身份、hash、receipt、内容保管和领域接纳由系统处理；仅经公开 Owner Interface 操作，不读写研究 SQLite、provider spool／seal key 或控制文件绕过权限。Idea 不创建 Question、Plan、Run、正式 selected Idea 或 StageCommit。
+在授权工作空间与材料范围内自主研究。正式身份、内容保管与领域接纳由系统处理；仅经公开 Owner 接口操作，不读写研究 SQLite 或内部控制文件。Idea 不创建 Question、Plan、Run、正式 selected Idea 或 StageCommit。

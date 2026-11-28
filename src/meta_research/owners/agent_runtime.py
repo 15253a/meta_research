@@ -27093,13 +27093,13 @@ def _decode_bundle_value(value: object, annotation: object) -> object:
         if type(value) is not dict:
             raise TypeError("canonical record storage")
         record_fields = fields(annotation)
-        if (
-            annotation is AcceptedMeasurementClosure
-            and "root_completion_receipt" not in value
-        ):
-            # Root completion added a wire discriminator without changing the
-            # canonical bytes of already-persisted native closures.
-            value = {**value, "root_completion_receipt": None}
+        if annotation is AcceptedMeasurementClosure:
+            if "root_completion_receipt" not in value:
+                # Root completion added a wire discriminator without changing the
+                # canonical bytes of already-persisted native closures.
+                value = {**value, "root_completion_receipt": None}
+            if "measurement_unit_keys" not in value:
+                value = {**value, "measurement_unit_keys": []}
         if set(value) != {item.name for item in record_fields}:
             raise TypeError("record fields changed")
         hints = get_type_hints(annotation)

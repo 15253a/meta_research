@@ -18,13 +18,13 @@
 
 Plan 提供每份 Brief 的 goal、characteristics、boundary_constraints、semantic_delta；Bundle 原样承接这些语义，并在 normalization_inputs 为全部 Brief 推导 required_measurement_unit_keys 与 held_fixed_slots。cell 描述所列 Brief 中应完成和报告的工作责任，不预设正向结果或达标；Brief 可以只推进关联 gap 的一部分。未安排 gap 不生成虚假 Brief、cell 或 Target；它们保留在完整 Plan 中，其真实不足和不安排理由不因 Bundle 工作而丢失。准备工作可有自己的责任，但它只覆盖准备事实；实质研究义务仍须由对应研究结果支撑。Protocol 把实际评价、缺测、停止和汇总规则说清，保持 Plan 已明确的比较条件；未被固定的实施细节按研究需要决定。
 
-cells 的切分在首次规范化接纳前由 Bundle 确定；现行滚动合同接纳后保留同一 completion_contract_hash，后续批次追加候选，不重写已冻结的 cell 身份或已接纳 Target spec。尚未提交的候选、实施选择与顺序可据结果调整。每个 Target 的 measurement_unit_keys 恰含一个 cell；该粒度约束正式提交，不限定研究工作本质或 Brief 数量。需要改变已冻结科学承诺时，通过 replan_required 交给 Reasoning 与后继 Cycle。
+cells 的切分在首次规范化接纳前由 Bundle 确定；现行滚动合同接纳后保留同一 completion_contract_hash，后续批次追加候选，不重写已冻结的 cell 身份或已接纳 Target spec。尚未提交的候选、实施选择与顺序可据结果调整。每个 Target 的 `measurement_unit_keys` 至少覆盖一个所需 cell；同一脚本自然产出多指标/多 cell 时可合并为单个 Target（`measurement_contract.measurement_unit_key` 填主 cell 即 `measurement_unit_keys[0]`），但同一 cell 仍不能同时出现在两个 Target 中。需要改变已冻结科学承诺时，通过 replan_required 交给 Reasoning 与后继 Cycle。
 
 ## 策略、粒度与风险
 
 Bundle 在 Session 内维护可修改的滚动策略：未解 Brief／cells、已接纳上游闭包、候选和真实依赖、方法复用、资源并行、结果覆盖、阻塞及语义风险。它是决策材料，不是正式 Target、frontier、Run 或 receipt。可先形成并开展一批 Target；该批工作结束、结果完成必要接纳与读取后，再根据实际所得和剩余责任决定下一批，或判断是否收口。批内独立工作可并行，后续工作沿真实依赖安排；起步不要求列尽未来所有 Target。
 
-RG 冻结 Target 的 `experiment_keys`、目标、输入、cells、可选的初始 `implementation_revision_ref`（可省略或填 `null`，执行后由 `target_run_finalizer` 自动计算实际代码指纹）、承诺和依赖。Plan 可以有多份 Brief；一份 Brief 可由多个 Target 实现，一个 Target 可履行多份 Brief 共有的责任。现有候选允许多个 experiment_keys，但每 Target 的 measurement_unit_keys 恰含一个 cell，且该 cell 必须被每份所列 Brief 要求；其内部可以有多个实际 Run。映射按实际责任成立，不为凑固定数量拆分或合并。
+RG 冻结 Target 的 `experiment_keys`、目标、输入、cells、可选的初始 `implementation_revision_ref`（可省略或填 `null`，执行后由 `target_run_finalizer` 自动计算实际代码指纹）、承诺和依赖。Plan 可以有多份 Brief；一份 Brief 可由多个 Target 实现，一个 Target 也可履行多个 Brief 的责任并在 `measurement_unit_keys` 覆盖 1 个或多个所需 cell（每个所列 Brief 至少覆盖其一项所需 cell，每项 cell 均须归属所列 Brief 且不得跨 Target 重复）；其内部可以有多个实际 Run。映射按实际责任与执行/资源/复现边界成立，不为凑固定数量拆分或合并。
 
 保持 Plan 的科学目的、支持要求、增量与明确固定边界；已安排工作的真实前置条件不能因其被称为未安排 gap 而省略，后续发现影响冻结承诺或依赖的变化按既有调整／replan 职责处理；Characteristics 中的普通实现建议可据真实情况调整，理由写入既有策略 notes。实际 Target 工作按所用方法、实现版本和输入如实交接；初始方法建议不锁死跨 Baseline 归属。调整不改写已固定的指标、比较条件或 held-fixed 内容。仅真正消费新产物或以其自适应选择后续路线时建立依赖；共享已接纳材料可以并行。
 

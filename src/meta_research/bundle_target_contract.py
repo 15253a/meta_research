@@ -1246,17 +1246,24 @@ def _verify_candidate(
     )
     if not set(experiment_keys) <= set(briefs_by_key):
         raise BundleTargetContractError("candidate_references_unknown_experiment")
-    if len(candidate.measurement_unit_keys) != 1:
-        raise BundleTargetContractError("candidate_must_cover_exactly_one_measurement_cell")
-    unit = _ref(candidate.measurement_unit_keys[0], "measurement cell")
+    units = _canonical_string_tuple(
+        candidate.measurement_unit_keys, "measurement cell"
+    )
     dependencies = _canonical_string_tuple(
         candidate.depends_on_labels, "candidate dependencies", allow_empty=True
     )
     if candidate.local_label in dependencies:
         raise BundleTargetContractError("candidate_self_dependency")
-    for key in experiment_keys:
-        if unit not in briefs_by_key[key].required_measurement_unit_keys:
-            raise BundleTargetContractError("candidate_measurement_cell_not_required")
+    required_by_experiment = {
+        key: set(briefs_by_key[key].required_measurement_unit_keys)
+        for key in experiment_keys
+    }
+    union_required = set().union(*required_by_experiment.values())
+    if any(unit not in union_required for unit in units) or any(
+        not (set(units) & required_units)
+        for required_units in required_by_experiment.values()
+    ):
+        raise BundleTargetContractError("candidate_measurement_cell_not_required")
     expected_slots = {
         slot
         for key in experiment_keys
@@ -1301,10 +1308,10 @@ def _verify_candidate_set(
             raise BundleTargetContractError("strategy_repeats_target_label")
         bindings = _verify_candidate(candidate, briefs)
         by_label[candidate.local_label] = candidate
-        unit = candidate.measurement_unit_keys[0]
-        previous = used_units.setdefault(unit, candidate.local_label)
-        if previous != candidate.local_label:
-            raise BundleTargetContractError("measurement_cell_appears_in_two_targets")
+        for unit in candidate.measurement_unit_keys:
+            previous = used_units.setdefault(unit, candidate.local_label)
+            if previous != candidate.local_label:
+                raise BundleTargetContractError("measurement_cell_appears_in_two_targets")
         for key in candidate.experiment_keys:
             established = held_by_experiment.setdefault(key, {})
             for slot in briefs[key].held_fixed_slots:
@@ -1319,12 +1326,15 @@ def _verify_completion_cells(
     contract: NormalizedCompletionContract,
 ) -> None:
     _verify_candidate_set(candidates, contract)
+    briefs = {item.brief.experiment_key: item.brief for item in contract.experiments}
     counts: Counter[tuple[str, str]] = Counter()
     for formal in candidates:
         candidate = formal.candidate
-        unit = candidate.measurement_unit_keys[0]
         for key in candidate.experiment_keys:
-            counts[(key, unit)] += 1
+            required_units = set(briefs[key].required_measurement_unit_keys)
+            for unit in candidate.measurement_unit_keys:
+                if unit in required_units:
+                    counts[(key, unit)] += 1
     expected = {
         (item.brief.experiment_key, unit)
         for item in contract.experiments
