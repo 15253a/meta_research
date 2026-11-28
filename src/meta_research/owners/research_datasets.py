@@ -337,16 +337,35 @@ class ResearchDatasetOwnerMixin:
                             fields.append(("dataset_version_ref", str(vrow.dataset_version_ref), 1))
                         match = score_semantic_fields(parsed, fields)
                         if match is not None:
-                            scored.append((match.sort_key, float(row.accepted_at), d_ref, row))
+                            scored.append((match.sort_key, d_ref, row))
                 else:
                     # operation == "reference" (query + question_ref combined!)
                     ver_map = {}
                     ds_map = {}
                     if all_rows:
-                        v_rows = connection.execute(text("SELECT dataset_version_ref, dataset_ref, payload_json, payload_hash FROM rg_dataset_versions ORDER BY dataset_version_ref")).all()
+                        ver_refs = sorted({str(row.dataset_version_ref) for row in all_rows})
+                        v_rows = connection.execute(
+                            text(
+                                "SELECT dataset_version_ref, dataset_ref, payload_json, payload_hash "
+                                "FROM rg_dataset_versions "
+                                "WHERE dataset_version_ref IN (SELECT value FROM json_each(:refs)) "
+                                "ORDER BY dataset_version_ref"
+                            ),
+                            {"refs": canonical_json(ver_refs)},
+                        ).all()
                         ver_map = {str(v.dataset_version_ref): v for v in v_rows}
-                        d_rows = connection.execute(text("SELECT dataset_ref, payload_json, payload_hash FROM rg_datasets ORDER BY dataset_ref")).all()
-                        ds_map = {str(d.dataset_ref): d for d in d_rows}
+                        ds_refs = sorted({str(v.dataset_ref) for v in v_rows})
+                        if ds_refs:
+                            d_rows = connection.execute(
+                                text(
+                                    "SELECT dataset_ref, payload_json, payload_hash "
+                                    "FROM rg_datasets "
+                                    "WHERE dataset_ref IN (SELECT value FROM json_each(:refs)) "
+                                    "ORDER BY dataset_ref"
+                                ),
+                                {"refs": canonical_json(ds_refs)},
+                            ).all()
+                            ds_map = {str(d.dataset_ref): d for d in d_rows}
                     scored = []
                     for row in all_rows:
                         r_ref = str(row.dataset_reference_ref)
@@ -362,14 +381,15 @@ class ResearchDatasetOwnerMixin:
                                 fields.extend(extract_semantic_fields(json.loads(drow.payload_json), allow_hex64=parsed.allow_hex64))
                         match = score_semantic_fields(parsed, fields)
                         if match is not None:
-                            scored.append((match.sort_key, float(row.accepted_at), r_ref, row))
+                            scored.append((match.sort_key, r_ref, row))
+                dedup_identities = [list(pair) for pair in sorted({(str(a), str(b)) for a, b in revision_identities})]
                 revision = bind_page({"entry":"datasets","quest_ref":quest_ref,"query":query,"semantic_key":semantic_key,
                     "dataset_ref":dataset_ref,"question_ref":question_ref,"dataset_version_ref":dataset_version_ref,
-                    "direction":direction,"limit":limit}, sorted(revision_identities), offset=offset, query_revision=query_revision)
-                # Time-neutral relevance ranking: score DESC, deterministic tie-break (accepted_at ASC, ref ASC — NEVER accepted_at DESC)
-                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1], entry[2]))
+                    "direction":direction,"limit":limit}, dedup_identities, offset=offset, query_revision=query_revision)
+                # Time-neutral relevance ranking: score DESC, deterministic stable ref ASC
+                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
                 total = len(scored)
-                items = [self._dataset_record(operation, entry[3]) for entry in scored[offset:offset + limit]]
+                items = [self._dataset_record(operation, entry[2]) for entry in scored[offset:offset + limit]]
         next_offset = offset + len(items) if offset + len(items) < total else None
         return {"kind": operation, "items": items, "total": total, "offset": offset,
                 "limit": limit, "next_offset": next_offset, "query_revision":revision,

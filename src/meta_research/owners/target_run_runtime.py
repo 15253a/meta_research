@@ -2598,17 +2598,23 @@ class SQLiteTargetRunGraphAuthority:
 
     def query_target_reading_context(self, *, target_ref: str,
                                     research_note_directory: Path | None = None):
-        return self.query_target_research_context(target_ref=target_ref,
-            research_note_directory=research_note_directory)
+        with self._database.read_snapshot():
+            return self._read_target_research_context(
+                target_ref=target_ref,
+                research_note_directory=research_note_directory,
+                include_rg_overview=True,
+            )
 
     def query_target_research_context(self, *, target_ref: str,
                                      research_note_directory: Path | None = None) -> dict[str, object]:
         with self._database.read_snapshot():
             return self._read_target_research_context(target_ref=target_ref,
-                research_note_directory=research_note_directory)
+                research_note_directory=research_note_directory,
+                include_rg_overview=False)
 
     def _read_target_research_context(self, *, target_ref: str,
-                                    research_note_directory: Path | None = None) -> dict[str, object]:
+                                    research_note_directory: Path | None = None,
+                                    include_rg_overview: bool = False) -> dict[str, object]:
         """Read the exact research purpose attached to this accepted Target.
 
         Keep currentness/proof reconstruction in Owners. Return only its selected
@@ -2734,15 +2740,16 @@ class SQLiteTargetRunGraphAuthority:
             "operation": "research_memory.research_notes.read", "source": "research_notes",
             "path": [], "offset": 0, "limit": 8192, "index_offset": 0,
         }
-        from meta_research.rg_overview import build_rg_overview
-        rg_overview = build_rg_overview(
-            self,
-            self._memory,
-            quest_ref=graph.quest_ref,
-            current_question_ref=question_binding["question_ref"],
-        )
-        if rg_overview is not None:
-            result["rg_overview"] = rg_overview
+        if include_rg_overview:
+            from meta_research.rg_overview import build_rg_overview
+            rg_overview = build_rg_overview(
+                self,
+                self._memory,
+                quest_ref=graph.quest_ref,
+                current_question_ref=question_binding["question_ref"],
+            )
+            if rg_overview is not None:
+                result["rg_overview"] = rg_overview
         if research_note_directory is not None:
             from meta_research.research_notes import materialize_note_body
             upstream_refs = [target_ref, *json.loads(row.dependency_refs_json)]

@@ -307,7 +307,8 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     while optional_view_bytes() > CONTEXT_VIEW_MAX_BYTES:
         candidates = [(len(_json(v).encode()), k) for k, v in sections.items()
                       if k not in scientific_inputs
-                      and not (isinstance(v, dict) and v.get("omitted_from_preview"))]
+                      and not (isinstance(v, dict) and v.get("omitted_from_preview"))
+                      and len(_json(v).encode()) > len(_json({"omitted_from_preview": True, "reader": reader([k])}).encode())]
         if not candidates:
             handoff_notes = view.get("current_handoff_notes")
             if isinstance(handoff_notes, list) and handoff_notes:
@@ -347,16 +348,19 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 view["section_delivery"]["current_handoff_notes"] = "omitted"
                 continue
             overview = view.get("rg_overview")
-            if isinstance(overview, dict) and not overview.get("omitted_from_preview"):
-                view["rg_overview"] = {
-                    "schema_ref": overview.get("schema_ref"),
-                    "omitted_from_preview": True,
-                    "counts": {
-                        k: overview[k].get("count")
-                        for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests")
-                        if isinstance(overview.get(k), dict)
-                    },
-                }
+            if isinstance(overview, dict):
+                if not overview.get("omitted_from_preview"):
+                    view["rg_overview"] = {
+                        "schema_ref": overview.get("schema_ref"),
+                        "omitted_from_preview": True,
+                        "counts": {
+                            k: overview[k].get("count")
+                            for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests")
+                            if isinstance(overview.get(k), dict)
+                        },
+                    }
+                    continue
+                view.pop("rg_overview", None)
                 continue
             raise ValueError("context_presentation_identity_too_large")
         _, key = max(candidates)

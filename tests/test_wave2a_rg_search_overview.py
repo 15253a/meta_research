@@ -904,17 +904,408 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
     assert json.loads(reasoning_view_json)["rg_overview"] == sample_overview
     assert canonical_hash(reasoning_pack) == reasoning_pack_hash
 
-    # F. Target stage: real SQLiteTargetRunGraphAuthority injects rg_overview in query_target_research_context
-    #    OUTSIDE frozen_input_manifest_path & without mutating context_pack_hash!
+    # F. Target stage: query_target_research_context stays 100% immutable (NO rg_overview),
+    #    while query_target_reading_context injects live rg_overview OUTSIDE frozen_input_manifest_path!
+    #    Mutating RG between materialize & verify/re-materialize MUST preserve byte-identical manifest.json.
     t_runtime, _lifecycle, _memory, _authority, handle, _workspace, _evidence = _root_finalizer_fixture(tmp_path / "target-ov")
     try:
-        t_ctx = t_runtime.target_run_authorities.research_graph.query_target_research_context(
-            target_ref=handle.target_ref
-        )
-        assert "rg_overview" in t_ctx
-        t_ov = t_ctx["rg_overview"]
+        t_graph = t_runtime.target_run_authorities.research_graph
+        t_agent = t_runtime.target_run_authorities.agent_runtime
+
+        frozen_ctx = t_graph.query_target_research_context(target_ref=handle.target_ref)
+        assert "rg_overview" not in frozen_ctx
+
+        reading_ctx = t_graph.query_target_reading_context(target_ref=handle.target_ref)
+        assert "rg_overview" in reading_ctx
+        t_ov = reading_ctx["rg_overview"]
         assert t_ov["schema_ref"] == "meta-research/rg-overview/v1"
         assert len(canonical_json(t_ov).encode("utf-8")) <= 2560
         assert set(t_ov) >= {"question_tree", "baselines", "datasets", "environments", "literature", "human_requests"}
+
+        # Exact Replay check: materialize -> mutate RG -> verify & re-materialize -> byte-identical manifest!
+        paths_before = t_agent.materialize_target_workspace_inputs(handle=handle)
+        manifest_path = Path(paths_before[0])
+        assert manifest_path.name == "manifest.json" and manifest_path.is_file()
+        manifest_bytes_before = manifest_path.read_bytes()
+        research_ctx_path = manifest_path.parent / "research-context.json"
+        assert "rg_overview" not in json.loads(research_ctx_path.read_text(encoding="utf-8"))
+
+        quest_ref = str(t_ov["quest_ref"])
+        t_runtime.owners.research_graph.register_dataset(
+            semantic_key="mid-run:mutation-ds",
+            name="Mid-run mutated dataset",
+            meaning="Registered while Target is active",
+            quest_ref=quest_ref,
+            idempotency_key="mid-run-ds",
+        )
+        t_runtime.owners.research_graph.register_environment(
+            semantic_key="mid-run:mutation-env",
+            name="Mid-run mutated env",
+            meaning="Registered while Target is active",
+            source="/tmp/mid-run-env",
+            quest_ref=quest_ref,
+            idempotency_key="mid-run-env",
+        )
+
+        # Must NOT fail with target_run_workspace_input_integrity_invalid!
+        t_agent.verify_target_workspace_inputs(handle=handle)
+        paths_after = t_agent.materialize_target_workspace_inputs(handle=handle)
+        assert Path(paths_after[0]).read_bytes() == manifest_bytes_before
+
+        # Meanwhile live reading context sees the newly registered Dataset & Environment!
+        reading_ctx_after = t_graph.query_target_reading_context(target_ref=handle.target_ref)
+        assert reading_ctx_after["rg_overview"]["datasets"]["count"] == t_ov["datasets"]["count"] + 1
+        assert reading_ctx_after["rg_overview"]["environments"]["count"] == t_ov["environments"]["count"] + 1
     finally:
         t_runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial review regressions (Mediums 1-5 & Minors)
+# ---------------------------------------------------------------------------
+
+
+def test_review_medium4_duplicate_quoted_unquoted_terms_and_hr_float_cursor(tmp_path):
+    from meta_research.rg_semantic_search import extract_semantic_fields, parse_query, score_semantic_fields
+    from test_research_datasets import _quest, _runtime
+
+    fields = extract_semantic_fields({"name": "ECG peak amplitude analysis"})
+    q_dup1 = parse_query('"ecg" ecg')
+    assert q_dup1.terms == ("ecg",)
+    assert score_semantic_fields(q_dup1, fields) is not None
+
+    q_dup2 = parse_query('"peak" peak amplitude')
+    assert q_dup2.terms == ("peak", "amplitude")
+    assert score_semantic_fields(q_dup2, fields) is not None
+
+    # HR query cursor must reject float offsets instead of silently truncating
+    runtime = _runtime(tmp_path / "hr-float-cursor")
+    try:
+        q = _quest(runtime, "hr-cursor")
+        hc = runtime.owners.human_collaboration
+        with pytest.raises(OwnerConflict, match="research_help_cursor_invalid"):
+            hc.query_research_help_page(
+                quest_ref=q.quest_ref,
+                query="something",
+                cursor=canonical_json([1.5, "req_1", "a" * 64]),
+            )
+    finally:
+        runtime.close()
+
+
+def test_review_medium1_rg_overview_reads_reasoning_scientific_outcome_json_claim(tmp_path):
+    from meta_research.rg_overview import build_rg_overview
+    from test_research_datasets import _quest, _runtime
+
+    runtime = _runtime(tmp_path / "rg-ov-claim")
+    try:
+        root_q = _quest(runtime, "reasoning-claim-root")
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        sci_outcome = {
+            "quest_ref": root_q.quest_ref,
+            "question_ref": root_q.question_ref,
+            "disposition": "affirmed",
+            "claim": "四次刺激事件均引起显著皮电峰值上升，ECG心率同步加快。",
+        }
+        # In production rm_reasoning_contents, payload_json nests scientific_outcome under outcome.scientific_outcome,
+        # while scientific_outcome_json holds the scientific outcome directly!
+        payload_wrapper = {
+            "schema_ref": "meta-research/reasoning-attempt-execution/v1",
+            "outcome": {"scientific_outcome": sci_outcome},
+            "reviewed_draft": {},
+            "review": {},
+        }
+        h1 = "1" * 64
+        h2 = "2" * 64
+        h3 = "3" * 64
+        h4 = "4" * 64
+        h5 = "5" * 64
+        h6 = "6" * 64
+        h7 = "7" * 64
+        h8 = "8" * 64
+        h9 = "9" * 64
+        h10 = "a" * 64
+        h11 = "b" * 64
+        h12 = "c" * 64
+        with runtime._database.write() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO rm_reasoning_contents ("
+                    "content_ref, request_ref, cycle_ref, foreground_epoch, context_pack_ref, "
+                    "context_pack_json, context_pack_hash, stage_request_receipt_ref, stage_request_receipt_hash, "
+                    "run_ref, attempt_ref, fence_ref, submission_ref, outcome_json, payload_json, payload_hash, "
+                    "scientific_outcome_ref, scientific_outcome_json, outcome_hash, scientific_disposition, "
+                    "transition_kind, transition_ref, transition_json, transition_hash, "
+                    "evidence_closure_json, evidence_closure_hash, reviewed_draft_json, reviewed_draft_hash, "
+                    "review_json, review_hash, object_path, execution_receipt_kind, execution_receipt_ref, "
+                    "execution_receipt_hash, receipt_ref, receipt_hash, accepted_at"
+                    ") VALUES ("
+                    "'rc:m1', 'req:m1', 'cyc:m1', 1, 'ctx:m1', '{}', :h1, 'sr:m1', :h2, "
+                    "'run:m1', 'att:m1', 'f:m1', 'sub:m1', '{}', :payload, :h3, "
+                    "'out:m1', :sci, :h4, 'affirmed', "
+                    "'next_cycle_proposal', 'tr:m1', :trans, :h5, "
+                    "'[]', :h6, '{}', :h7, '{}', :h8, 'obj/m1', 'reasoning_attempt_execution', 'er:m1', :h9, 'rr:m1', :h10, 100.0)"
+                ),
+                {
+                    "h1": h1, "h2": h2, "h3": h3, "h4": h4, "h5": h5,
+                    "h6": h6, "h7": h7, "h8": h8, "h9": h9, "h10": h10,
+                    "payload": canonical_json(payload_wrapper),
+                    "sci": canonical_json(sci_outcome),
+                    "trans": canonical_json({
+                        "source_quest_ref": root_q.quest_ref,
+                        "source_question_ref": root_q.question_ref,
+                    }),
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO rg_reasoning_outcome_decisions ("
+                    "decision_ref, request_ref, submission_ref, run_ref, attempt_ref, fence_ref, "
+                    "reasoning_content_ref, reasoning_content_receipt_ref, reasoning_content_receipt_hash, "
+                    "payload_hash, scientific_outcome_ref, outcome_hash, scientific_disposition, "
+                    "transition_kind, transition_ref, transition_json, transition_hash, "
+                    "reviewed_draft_hash, review_hash, decision, outcome_ref, "
+                    "feedback_json, feedback_hash, receipt_ref, receipt_hash, decided_at"
+                    ") VALUES ("
+                    "'dec:m1', 'req:m1', 'sub:m1', 'run:m1', 'att:m1', 'f:m1', "
+                    "'rc:m1', 'rr:m1', :h10, :h3, 'out:m1', :h4, 'affirmed', "
+                    "'next_cycle_proposal', 'tr:m1', :trans, :h5, "
+                    ":h7, :h8, 'accepted', 'out:m1', '[]', :h11, 'drr:m1', :h12, 100.0)"
+                ),
+                {
+                    "h3": h3, "h4": h4, "h5": h5, "h7": h7, "h8": h8,
+                    "h10": h10, "h11": h11, "h12": h12,
+                    "trans": canonical_json({
+                        "source_quest_ref": root_q.quest_ref,
+                        "source_question_ref": root_q.question_ref,
+                    }),
+                },
+            )
+
+        overview = build_rg_overview(
+            graph, memory, quest_ref=root_q.quest_ref, current_question_ref=root_q.question_ref
+        )
+        assert overview is not None
+        root_node = next(n for n in overview["question_tree"]["nodes"] if n["ref"] == root_q.question_ref)
+        assert "四次刺激事件均引起显著皮电峰值上升" in root_node["one_line"]
+    finally:
+        runtime.close()
+
+
+def test_review_medium2_rg_overview_pins_current_question_and_root_at_depth6_and_tight_budget(tmp_path):
+    from meta_research.rg_overview import build_rg_overview
+    from test_public_manual_question_lifecycle import _confirm_waived_manual_question
+    from test_research_datasets import _quest, _runtime
+
+    runtime = _runtime(tmp_path / "rg-ov-depth6")
+    try:
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        human = runtime.owners.human_collaboration
+
+        # Build a 6-deep chain: Q1 -> Q2 -> Q3 -> Q4 -> Q5 -> Q6
+        q1 = _quest(runtime, "depth-q1")
+        chain = [q1.question_ref]
+        parent = q1.question_ref
+        for depth in range(2, 7):
+            _confirm_waived_manual_question(
+                human, quest_ref=q1.quest_ref, parent_question_ref=parent, key_prefix=f"depth-q{depth}"
+            )
+            for _ in range(8):
+                if not human.reconcile_once():
+                    break
+            known = set(chain)
+            new_q = next(q.question_ref for q in graph.query_question_tree(q1.quest_ref) if q.question_ref not in known)
+            chain.append(new_q)
+            parent = new_q
+
+        assert len(chain) == 6
+        q_root, q_current = chain[0], chain[-1]
+
+        overview = build_rg_overview(
+            graph, memory, quest_ref=q1.quest_ref, current_question_ref=q_current
+        )
+        assert overview is not None
+        node_refs = [n["ref"] for n in overview["question_tree"]["nodes"]]
+        assert q_root in node_refs, node_refs
+        assert q_current in node_refs, node_refs
+        # Root comes before current in display order
+        assert node_refs.index(q_root) < node_refs.index(q_current)
+
+        # Even under extreme tight budget trimming (Pass 4), current_question_ref is NEVER evicted!
+        tight = build_rg_overview(
+            graph, memory, quest_ref=q1.quest_ref, current_question_ref=q_current, max_bytes=1200
+        )
+        assert tight is not None
+        tight_refs = [n["ref"] for n in tight["question_tree"]["nodes"]]
+        assert q_current in tight_refs, tight_refs
+    finally:
+        runtime.close()
+
+
+def test_review_medium3_literature_stage_scan_bounded_to_three_queries(tmp_path):
+    from sqlalchemy import event
+    from test_literature_bounded_content import CorpusProvider, make_corpus
+
+    class TenPaperProvider(CorpusProvider):
+        paper_count = 10
+        repeats = 5
+
+    runtime, request, _snapshot, _revision = make_corpus(tmp_path / "lit-sql-count", TenPaperProvider())
+    try:
+        graph, memory = runtime.owners.research_graph, runtime.owners.research_memory
+        quest_ref = request.accepted_question.quest_ref
+        statements: list[str] = []
+
+        def capture(conn, cursor, statement, params, context, many):
+            statements.append(statement)
+
+        event.listen(memory._database._engine, "before_cursor_execute", capture)
+        try:
+            page = discover_literature(graph, memory, quest_ref=quest_ref, limit=10)
+        finally:
+            event.remove(memory._database._engine, "before_cursor_execute", capture)
+
+        assert len(page["items"]) == 10
+        stage_queries = [
+            s for s in statements
+            if any(tbl in s for tbl in ("rm_idea_outcome_contents", "rm_plan_documents", "rm_reasoning_contents"))
+        ]
+        # Strictly <= 3 SQL queries (1 per _STAGE_CONTENT table), NEVER O(R x S) = 30+!
+        assert len(stage_queries) <= 3, f"Expected <=3 stage queries, got {len(stage_queries)}"
+    finally:
+        runtime.close()
+
+
+def test_review_medium5_rg_overview_scopes_dataset_versions_to_quest_and_lit_obtained_precedence(tmp_path):
+    from meta_research.rg_overview import build_rg_overview
+    from test_research_datasets import _asset, _quest, _runtime
+
+    runtime = _runtime(tmp_path / "rg-ov-scope")
+    try:
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        q_a = _quest(runtime, "quest-a")
+        q_b = _quest(runtime, "quest-b")
+
+        # Two datasets visible in Quest A: d_a (1 version in Quest A) vs d_b (0 versions in Quest A, 6 private versions in Quest B)
+        d_a = graph.register_dataset(
+            semantic_key="scope:ds-a", name="Quest A Dataset", meaning="Owned by Quest A",
+            quest_ref=q_a.quest_ref, idempotency_key="ds-a",
+        )
+        d_b = graph.register_dataset(
+            semantic_key="scope:ds-b", name="Shared Dataset B", meaning="Shared identity",
+            idempotency_key="ds-b",
+        )
+        a_asset = _asset(runtime, content=b"quest-a-data", key="qa-asset")
+        graph.accept_asset_role(binding=a_asset, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="qa-role")
+        v_a = graph.register_dataset_version(
+            dataset_ref=d_a["dataset_ref"], version_label="qa-v1", meaning="Quest A v1",
+            selections=[{"asset_binding": a_asset.as_dict(), "path": None}],
+            quest_ref=q_a.quest_ref, idempotency_key="qa-v1",
+        )
+        # Also make d_b visible in Quest A via 1 shared version with 0 references vs d_a with 1 version in Quest A,
+        # OR make both referenced once in Quest A so ver_counts is the tie-breaker!
+        b_shared_asset = _asset(runtime, content=b"shared-v0", key="shared-v0")
+        graph.accept_asset_role(binding=b_shared_asset, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="qa-shared-role")
+        v_b_shared = graph.register_dataset_version(
+            dataset_ref=d_b["dataset_ref"], version_label="shared-v0", meaning="Shared v0",
+            selections=[{"asset_binding": b_shared_asset.as_dict(), "path": None}],
+            quest_ref=q_a.quest_ref, idempotency_key="vb-shared",
+        )
+        # Quest A adds a 2nd version to d_a (so Quest A sees 2 versions of d_a vs 1 version of d_b)
+        a_asset2 = _asset(runtime, content=b"quest-a-data-v2", key="qa-asset-2")
+        graph.accept_asset_role(binding=a_asset2, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="qa-role-2")
+        graph.register_dataset_version(
+            dataset_ref=d_a["dataset_ref"], version_label="qa-v2", meaning="Quest A v2",
+            selections=[{"asset_binding": a_asset2.as_dict(), "path": None}],
+            quest_ref=q_a.quest_ref, idempotency_key="qa-v2",
+        )
+        # Quest B registers 6 PRIVATE versions of d_b (never referenced in Quest A!)
+        for idx in range(6):
+            priv = _asset(runtime, content=f"quest-b-private-{idx}".encode(), key=f"qb-priv-{idx}")
+            graph.accept_asset_role(binding=priv, role="evidence", quest_ref=q_b.quest_ref, idempotency_key=f"qb-role-{idx}")
+            graph.register_dataset_version(
+                dataset_ref=d_b["dataset_ref"], version_label=f"qb-priv-v{idx}", meaning="Private to Quest B",
+                selections=[{"asset_binding": priv.as_dict(), "path": None}],
+                quest_ref=q_b.quest_ref, idempotency_key=f"qb-v-{idx}",
+            )
+
+        # Make sure d_b is visible in Quest A (same ref count = 1 for both d_a and d_b)
+        graph.reference_dataset(dataset_version_ref=v_a["dataset_version_ref"], question_ref=q_a.question_ref, idempotency_key="ref-da")
+        graph.reference_dataset(dataset_version_ref=v_b_shared["dataset_version_ref"], question_ref=q_a.question_ref, idempotency_key="ref-db")
+
+        overview_a = build_rg_overview(graph, memory, quest_ref=q_a.quest_ref, current_question_ref=q_a.question_ref)
+        assert overview_a is not None
+        ds_refs = [p["ref"] for p in overview_a["datasets"]["pointers"]]
+        # d_a has 2 Quest-A versions vs d_b's 1 Quest-A version -> d_a MUST rank first (Quest B's 6 private versions MUST NOT leak!)
+        assert ds_refs[0] == d_a["dataset_ref"], ds_refs
+
+        # Minor 3 check: duplicate manual literature rows preserve "obtained" precedence over "missing"
+        paper_asset = _asset(runtime, content=b"Full text of paper", key="lit-fulltext")
+        graph.accept_asset_role(binding=paper_asset, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="lit-role")
+        graph.register_literature(
+            quest_ref=q_a.quest_ref, record_ref="doi:10.1000/dup-paper",
+            title="Duplicate Paper Obtained", source="Venue", fulltext_status="obtained",
+            asset_bindings=[paper_asset.as_dict()], idempotency_key="lit-obtained",
+        )
+        graph.register_literature(
+            quest_ref=q_a.quest_ref, record_ref="doi:10.1000/dup-paper",
+            title="Duplicate Paper Missing Later", source="Venue", fulltext_status="missing",
+            asset_bindings=[], idempotency_key="lit-missing",
+        )
+        overview_lit = build_rg_overview(graph, memory, quest_ref=q_a.quest_ref, current_question_ref=q_a.question_ref)
+        assert overview_lit is not None
+        lit_ptr = next(p for p in overview_lit["literature"]["pointers"] if p["ref"] == "doi:10.1000/dup-paper")
+        assert lit_ptr["status"] == "obtained"
+    finally:
+        runtime.close()
+
+
+def test_review_minor1_context_view_tight_budget_never_crashes_from_rg_overview(monkeypatch):
+    import meta_research.context_presentation as presentation
+
+    pack = {"schema_ref": "meta-research/idea-context-pack/v4", "cycle_ref": "cycle:1"}
+    pack_hash = canonical_hash(pack)
+    base_view = stage_context_view(
+        "idea",
+        pack,
+        context_pack_ref="ctx:tight",
+        context_pack_hash=pack_hash,
+        rg_overview=None,
+    )
+    base_bytes = len(canonical_json(base_view).encode("utf-8"))
+    big_overview = {
+        "schema_ref": "meta-research/rg-overview/v1",
+        "question_tree": {"count": 5, "nodes": [{"ref": f"q{i}", "one_line": "x" * 100} for i in range(5)]},
+        "baselines": {"count": 10, "pointers": [{"ref": f"b{i}", "one_line": "y" * 100} for i in range(5)]},
+    }
+
+    # Tier 1: medium-tight budget degrades rg_overview to compact omitted_from_preview stub
+    monkeypatch.setattr(presentation, "CONTEXT_VIEW_MAX_BYTES", base_bytes + 400)
+    degraded = stage_context_view(
+        "idea",
+        pack,
+        context_pack_ref="ctx:tight",
+        context_pack_hash=pack_hash,
+        rg_overview=big_overview,
+    )
+    assert degraded["source_context_pack_hash"] == pack_hash
+    assert degraded["rg_overview"]["omitted_from_preview"] is True
+    assert degraded["rg_overview"]["counts"]["baselines"] == 10
+    assert len(canonical_json(degraded).encode("utf-8")) <= base_bytes + 400
+
+    # Tier 2: ultra-tight budget (fits base view, cannot fit even the stub) pops rg_overview cleanly without crashing
+    monkeypatch.setattr(presentation, "CONTEXT_VIEW_MAX_BYTES", base_bytes + 20)
+    trimmed = stage_context_view(
+        "idea",
+        pack,
+        context_pack_ref="ctx:tight",
+        context_pack_hash=pack_hash,
+        rg_overview=big_overview,
+    )
+    assert trimmed["source_context_pack_hash"] == pack_hash
+    assert "rg_overview" not in trimmed
+    assert len(canonical_json(trimmed).encode("utf-8")) <= base_bytes + 20
+

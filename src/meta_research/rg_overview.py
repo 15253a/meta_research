@@ -108,7 +108,6 @@ def build_rg_overview(
         literature = _build_literature(
             conn,
             tables,
-            research_memory=research_memory,
             quest_ref=quest_ref,
             current_question_ref=current_question_ref,
             ancestors=ancestors,
@@ -173,8 +172,16 @@ def _build_question_tree(
             joins.append("LEFT JOIN rm_autonomous_question_contents dc ON dc.content_ref = d.content_ref")
             json_parts.append("dc.question_json")
 
-    parent_expr = f"COALESCE({', '.join(parent_parts)})" if parent_parts else "NULL"
-    json_expr = f"COALESCE({', '.join(json_parts)})" if json_parts else "NULL"
+    parent_expr = (
+        parent_parts[0]
+        if len(parent_parts) == 1
+        else (f"COALESCE({', '.join(parent_parts)})" if parent_parts else "NULL")
+    )
+    json_expr = (
+        json_parts[0]
+        if len(json_parts) == 1
+        else (f"COALESCE({', '.join(json_parts)})" if json_parts else "NULL")
+    )
     rows = conn.execute(
         text(
             f"SELECT l.question_ref, l.status, {parent_expr} AS parent_ref, {json_expr} AS body_json "
@@ -186,10 +193,11 @@ def _build_question_tree(
 
     outcome_by_q: dict[str, str] = {}
     if "rg_reasoning_outcome_decisions" in tables and "rm_reasoning_contents" in tables:
+        from meta_research.owners.research_graph import _scientific_outcome_one_line
         out_rows = conn.execute(
             text(
                 "SELECT json_extract(d.transition_json,'$.source_question_ref') AS q_ref, "
-                "d.scientific_disposition, c.payload_json "
+                "d.scientific_disposition, c.scientific_outcome_json "
                 "FROM rg_reasoning_outcome_decisions d "
                 "LEFT JOIN rm_reasoning_contents c ON c.content_ref = d.reasoning_content_ref "
                 "WHERE d.decision = 'accepted' "
@@ -202,12 +210,14 @@ def _build_question_tree(
             q_ref = getattr(row, "q_ref", None)
             if not isinstance(q_ref, str) or not q_ref or q_ref in outcome_by_q:
                 continue
-            payload = _loads(row.payload_json)
-            sci = payload.get("scientific_outcome") if isinstance(payload.get("scientific_outcome"), dict) else payload
-            claim = sci.get("claim") or sci.get("summary") or sci.get("statement") or ""
-            disp = sci.get("disposition") or row.scientific_disposition or ""
-            prefix = f"[{disp}] " if disp else ""
-            outcome_by_q[q_ref] = _trim(prefix + str(claim), 72) if (claim or disp) else ""
+            sci = _loads(row.scientific_outcome_json)
+            line = _scientific_outcome_one_line(
+                sci,
+                fallback_disposition=row.scientific_disposition,
+                max_chars=72,
+            )
+            if line:
+                outcome_by_q[q_ref] = line
 
     by_ref: dict[str, dict[str, Any]] = {}
     children_count: dict[str, int] = {}
@@ -231,7 +241,7 @@ def _build_question_tree(
         if parent_ref:
             children_count[parent_ref] = children_count.get(parent_ref, 0) + 1
 
-    # Ancestor chain from current_question_ref back to root
+    # Ancestor chain from current_question_ref back to root (current first, root last)
     ancestors: set[str] = set()
     chain_order: list[str] = []
     cursor = current_question_ref
@@ -246,20 +256,22 @@ def _build_question_tree(
     if current_question_ref and current_question_ref in by_ref:
         ancestors.add(current_question_ref)
 
-    roots = [ref for ref, item in by_ref.items() if item["parent_ref"] is None]
+    roots = sorted(ref for ref, item in by_ref.items() if item["parent_ref"] is None)
     for root in roots:
         ancestors.add(root)
 
-    # Select up to 4 structurally central nodes (current, root, ancestors, active children/outcomes)
-    selected_refs: list[str] = []
+    # Pin current_question_ref and root(s) FIRST so depth >= 5 never drops current_question_ref!
+    selected_set: list[str] = []
     def add_ref(ref: str | None) -> None:
-        if ref and ref in by_ref and ref not in selected_refs and len(selected_refs) < 4:
-            selected_refs.append(ref)
+        if ref and ref in by_ref and ref not in selected_set and len(selected_set) < 4:
+            selected_set.append(ref)
 
-    for ref in reversed(chain_order):
-        add_ref(ref)
-    for root in sorted(roots):
+    add_ref(current_question_ref)
+    for root in roots:
         add_ref(root)
+    # Next pin immediate parent of current_question_ref, then remaining ancestors from current upward
+    for ref in chain_order[1:]:
+        add_ref(ref)
     if current_question_ref:
         direct_children = sorted(
             (ref for ref, item in by_ref.items() if item["parent_ref"] == current_question_ref),
@@ -278,6 +290,19 @@ def _build_question_tree(
     )
     for ref in remaining:
         add_ref(ref)
+
+    # Present selected nodes in intuitive root -> ancestor -> current -> child order
+    chain_root_to_current = list(reversed(chain_order))
+    chain_pos = {ref: idx for idx, ref in enumerate(chain_root_to_current)}
+    selected_refs = sorted(
+        selected_set,
+        key=lambda ref: (
+            0 if ref in chain_pos else 1,
+            chain_pos.get(ref, 10**6),
+            0 if by_ref[ref]["parent_ref"] is None else 1,
+            ref,
+        ),
+    )
 
     return {
         "count": len(by_ref),
@@ -421,7 +446,15 @@ def _build_datasets(
     linked_questions: dict[str, set[str]] = {}
     if "rg_dataset_versions" in tables:
         for row in conn.execute(
-            text("SELECT dataset_ref, count(*) AS cnt FROM rg_dataset_versions GROUP BY dataset_ref")
+            text(
+                "SELECT v.dataset_ref, count(*) AS cnt FROM rg_dataset_versions v "
+                "WHERE v.origin_quest_ref = :quest OR EXISTS ("
+                "SELECT 1 FROM rg_dataset_references r JOIN rg_question_lifecycle q "
+                "ON q.question_ref = r.question_ref "
+                "WHERE r.dataset_version_ref = v.dataset_version_ref AND q.quest_ref = :quest) "
+                "GROUP BY v.dataset_ref"
+            ),
+            {"quest": quest_ref},
         ).all():
             ver_counts[str(row.dataset_ref)] = int(row.cnt)
         if "rg_dataset_references" in tables:
@@ -548,7 +581,6 @@ def _build_literature(
     conn,
     tables: set[str],
     *,
-    research_memory: object | None,
     quest_ref: str,
     current_question_ref: str | None,
     ancestors: set[str],
@@ -567,6 +599,7 @@ def _build_literature(
                 "questions": set(),
                 "reuse": 0,
                 "obtained": 0,
+                "manual_seen": False,
                 "reader": {"operation": "research_graph.literature.page", "args": {"record_ref": canonical}},
             }
             entries[canonical] = entry
@@ -588,11 +621,15 @@ def _build_literature(
             item = ensure(canonical)
             title = str(payload.get("title") or canonical)
             fulltext = str(payload.get("fulltext_status") or "registered")
-            item["label"] = _trim(title, 48)
-            item["status"] = fulltext
-            item["obtained"] = max(item["obtained"], 1 if fulltext == "obtained" else 0)
-            item["one_line"] = _trim(f"{title} ({fulltext})", 72)
-            item["reader"] = {"operation": "research_graph.literature.read", "args": {"literature_ref": str(row.ref)}}
+            is_obtained = 1 if fulltext == "obtained" else 0
+            # Preserve "obtained" precedence over "missing"/"waiting_user" for duplicate registrations
+            if not item["manual_seen"] or (is_obtained and not item["obtained"]):
+                item["label"] = _trim(title, 48)
+                item["status"] = fulltext
+                item["one_line"] = _trim(f"{title} ({fulltext})", 72)
+                item["reader"] = {"operation": "research_graph.literature.read", "args": {"literature_ref": str(row.ref)}}
+                item["manual_seen"] = True
+            item["obtained"] = max(item["obtained"], is_obtained)
         for row in conn.execute(
             text(
                 "SELECT payload_json FROM rg_literature_facts "
@@ -619,7 +656,8 @@ def _build_literature(
                 "SELECT r.revision_ref, r.question_ref, json_extract(e.value,'$.ref') AS record_ref "
                 "FROM rm_question_literature_revisions r, json_each(r.records_json) e "
                 "WHERE r.quest_ref = :quest "
-                "AND r.revision_number = (SELECT max(x.revision_number) FROM rm_question_literature_revisions x WHERE x.question_ref = r.question_ref)"
+                "AND r.revision_number = (SELECT max(x.revision_number) FROM rm_question_literature_revisions x WHERE x.question_ref = r.question_ref) "
+                "ORDER BY r.accepted_at DESC, r.revision_ref, record_ref"
             ),
             {"quest": quest_ref},
         ).all()
@@ -816,7 +854,24 @@ def _enforce_budget(
             continue
         nodes = overview["question_tree"]["nodes"]  # type: ignore[index]
         if len(nodes) > 1:
-            nodes.pop()
-            changed = True
+            # Always protect current_question_ref (and root until only 2 nodes remain)
+            drop_idx = next(
+                (
+                    i
+                    for i in range(len(nodes) - 1, -1, -1)
+                    if nodes[i]["ref"] != current_question_ref and nodes[i]["parent_ref"] is not None
+                ),
+                next(
+                    (
+                        i
+                        for i in range(len(nodes) - 1, -1, -1)
+                        if nodes[i]["ref"] != current_question_ref
+                    ),
+                    None,
+                ),
+            )
+            if drop_idx is not None:
+                nodes.pop(drop_idx)
+                changed = True
 
     return overview

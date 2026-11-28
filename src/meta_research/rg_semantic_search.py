@@ -79,7 +79,7 @@ class ParsedQuery:
 
     @property
     def terms(self) -> tuple[str, ...]:
-        return self.phrases + self.tokens
+        return tuple(dict.fromkeys(self.phrases + self.tokens))
 
     @property
     def is_empty(self) -> bool:
@@ -110,7 +110,7 @@ def parse_query(query: str) -> ParsedQuery:
             phrases.append(phrase)
     remainder = _QUOTED_RE.sub(" ", raw)
     tokens: list[str] = []
-    seen_tokens: set[str] = set()
+    seen_tokens: set[str] = set(seen_phrases)
     for part in remainder.split():
         cleaned = part.strip(_EDGE_PUNCT).casefold()
         if cleaned and cleaned not in seen_tokens:

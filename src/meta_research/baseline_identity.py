@@ -307,19 +307,22 @@ class BaselineIdentityQueries:
                     + " ORDER BY " + order), params).all()
                 run_manifests = _run_manifest_fields(connection, baseline_ref=baseline_ref, quest_ref=quest_ref, allow_hex64=parsed.allow_hex64) if relation == "runs" else {}
                 scored = []
+                ref_key = _RELATION_REF_KEY[relation]
                 for row in all_rows:
-                    item = _baseline_relation_item(connection, relation, row, baseline_ref,
-                                                   exact_evaluation=evaluation_ref is not None)
                     sem_fields = _relation_row_semantic_fields(relation, row, allow_hex64=parsed.allow_hex64, run_manifests=run_manifests)
                     match = score_semantic_fields(parsed, sem_fields)
                     if match is None:
                         continue
-                    item["snippet"] = extract_snippet(match.best_text, parsed.terms, max_chars=140)
-                    ref_id = str(item.get(_RELATION_REF_KEY[relation]) or "")
-                    scored.append((match.sort_key, ref_id, item))
+                    ref_id = str(getattr(row, ref_key, ""))
+                    scored.append((match.sort_key, ref_id, match.best_text, row))
                 scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
                 page_entries = scored[offset:offset + limit]
-                items = [entry[2] for entry in page_entries]
+                items = []
+                for _sort_key, _ref_id, best_text, row in page_entries:
+                    item = _baseline_relation_item(connection, relation, row, baseline_ref,
+                                                   exact_evaluation=evaluation_ref is not None)
+                    item["snippet"] = extract_snippet(best_text, parsed.terms, max_chars=140)
+                    items.append(item)
                 next_offset = offset + limit if offset + limit < len(scored) else None
         return {"items": items, "relation": relation, "offset": offset, "next_offset": next_offset,
                 "query_revision": revision, **page_state(items, next_offset, offset=offset, query=query)}
@@ -405,6 +408,7 @@ class BaselineIdentityQueries:
                         for rrow in run_rows:
                             rfields = extract_semantic_fields(json.loads(rrow.inputs_json), allow_hex64=parsed.allow_hex64)
                             rfields.append(("status", str(rrow.status), 1))
+                            rfields.append(("variant_run_ref", str(rrow.variant_run_ref), 1))
                             rfields.extend(run_manifests.get(rrow.variant_run_ref, ()))
                             rmatch = score_semantic_fields(parsed, rfields)
                             if rmatch is not None:
@@ -423,6 +427,7 @@ class BaselineIdentityQueries:
                         matched_evals = []
                         for erow in eval_rows:
                             efields = extract_semantic_fields(json.loads(erow.protocol_json), allow_hex64=parsed.allow_hex64)
+                            efields.append(("evaluation_ref", str(erow.evaluation_ref), 1))
                             ematch = score_semantic_fields(parsed, efields)
                             if ematch is not None:
                                 matched_evals.append((ematch.sort_key, erow.evaluation_ref, erow))
@@ -668,7 +673,7 @@ def _baseline_one_line(item: dict, contract: dict) -> str:
 
 def _run_manifest_fields(connection, *, baseline_ref=None, quest_ref=None, allow_hex64=False):
     rows = connection.execute(text(
-        "SELECT l.variant_run_ref, l.run_key, d.result_document_json "
+        "SELECT DISTINCT l.variant_run_ref, l.run_key, d.result_document_json "
         "FROM rg_target_root_formal_entities l "
         "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
         "JOIN rm_target_root_completion_manifests d ON d.manifest_ref = tm.manifest_ref "
@@ -773,8 +778,6 @@ def _select_matched_hits(nodes, parsed):
             )
         )
         best = pool.pop(0)
-        if selected and not (set(best["hits"]) - covered) and len(selected) >= 3:
-            break
         covered.update(best["hits"])
         best_val = max(best["hits"].values(), key=lambda item: (item[0], item[1], -len(item[2])))[2]
         selected.append({

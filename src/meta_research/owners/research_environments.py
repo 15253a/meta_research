@@ -305,7 +305,16 @@ class ResearchEnvironmentOwnerMixin:
                 revision_identities = [[row._mapping[key], row.payload_hash] for row in all_rows]
                 env_map = {}
                 if operation == "reference" and all_rows:
-                    env_rows = connection.execute(text("SELECT environment_ref, payload_json, payload_hash FROM rg_environments ORDER BY environment_ref")).all()
+                    env_refs = sorted({str(row.environment_ref) for row in all_rows})
+                    env_rows = connection.execute(
+                        text(
+                            "SELECT environment_ref, payload_json, payload_hash "
+                            "FROM rg_environments "
+                            "WHERE environment_ref IN (SELECT value FROM json_each(:refs)) "
+                            "ORDER BY environment_ref"
+                        ),
+                        {"refs": canonical_json(env_refs)},
+                    ).all()
                     env_map = {str(erow.environment_ref): erow for erow in env_rows}
                 scored = []
                 for row in all_rows:
@@ -319,13 +328,14 @@ class ResearchEnvironmentOwnerMixin:
                             fields.extend(extract_semantic_fields(json.loads(erow.payload_json), allow_hex64=parsed.allow_hex64))
                     match = score_semantic_fields(parsed, fields)
                     if match is not None:
-                        scored.append((match.sort_key, float(row.accepted_at), ref_id, row))
+                        scored.append((match.sort_key, ref_id, row))
+                dedup_identities = [list(pair) for pair in sorted({(str(a), str(b)) for a, b in revision_identities})]
                 revision = bind_page({"entry":"environments","quest_ref":quest_ref,"query":query,
-                    "filters":filters,"limit":limit}, sorted(revision_identities), offset=offset, query_revision=query_revision)
-                # Time-neutral relevance ranking: score DESC, deterministic tie-break (accepted_at ASC, ref ASC)
-                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1], entry[2]))
+                    "filters":filters,"limit":limit}, dedup_identities, offset=offset, query_revision=query_revision)
+                # Time-neutral relevance ranking: score DESC, deterministic stable ref ASC
+                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
                 total = len(scored)
-                items = [self._environment_record(operation, entry[3]) for entry in scored[offset:offset + limit]]
+                items = [self._environment_record(operation, entry[2]) for entry in scored[offset:offset + limit]]
             if operation == "register" and quest_ref is not None:
                 for item in items:
                     self._verify_environment_visibility(item, quest_ref=quest_ref)

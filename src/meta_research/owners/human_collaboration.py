@@ -2094,9 +2094,9 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 if parsed.is_empty:
                     parameters.update(before_time=before[0], before_ref=before[1])
                 else:
-                    cursor_offset = int(before[0])
-                    if cursor_offset < 0:
+                    if type(before[0]) is not int or before[0] < 0:
                         raise ValueError("cursor")
+                    cursor_offset = before[0]
             except (TypeError, ValueError) as error:
                 raise OwnerConflict("research_help_cursor_invalid") from error
             if parsed.is_empty:

@@ -537,21 +537,42 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
               AND r.revision_number=(SELECT max(x.revision_number) FROM rm_question_literature_revisions x WHERE x.question_ref=r.question_ref)
             ORDER BY r.accepted_at DESC, r.revision_ref, record_ref"""),
             {"quest": quest_ref}).all()
-        # Decouple query_revision from unrelated stage commits: only include stage
-        # content rows that actually reference one of this quest's literature records.
-        df_record_set = sorted({str(row.record_ref) for row in df_rows if row.record_ref})
+        # Decouple query_revision from unrelated stage commits in at most 3 SQL queries
+        # (one per _STAGE_CONTENT table, instead of O(R x S) per-record SQL scans).
+        df_record_set = sorted({
+            str(row.record_ref)
+            for row in df_rows
+            if row.record_ref
+            and (normalized_filter is None or _normalize_literature_record_ref(row.record_ref) == normalized_filter)
+        })
+        target_records_low = [(rec, rec.casefold()) for rec in df_record_set]
         judgment_revisions_set: set[tuple[str, str]] = set()
-        if df_record_set:
-            for table, _, _ in _STAGE_CONTENT:
+        stage_sources_by_rec: dict[str, list[tuple[str, str, str, str, str, str]]] = {}
+        if target_records_low:
+            for table, method, field in _STAGE_CONTENT:
                 document_column = "plan_document_json" if table == "rm_plan_documents" else "payload_json"
-                for rec in df_record_set:
-                    for row in c.execute(text(
-                        f"SELECT a.content_ref,a.payload_hash FROM {table} a "
-                        "JOIN ae_stage_run_requests r ON r.request_ref=a.request_ref "
-                        f"WHERE r.quest_ref=:quest AND instr(lower(a.{document_column}),lower(:record))>0 "
-                        "ORDER BY a.content_ref"),
-                        {"quest": quest_ref, "record": rec},
-                    ).all():
+                stage_rows = c.execute(text(
+                    f"SELECT a.content_ref,a.payload_hash,a.submission_ref,r.question_ref,a.{document_column} AS doc_json "
+                    f"FROM {table} a JOIN ae_stage_run_requests r ON r.request_ref=a.request_ref "
+                    "WHERE r.quest_ref=:quest ORDER BY a.accepted_at DESC, a.content_ref"),
+                    {"quest": quest_ref},
+                ).all()
+                for row in stage_rows:
+                    doc_low = str(row.doc_json or "").casefold()
+                    if not doc_low:
+                        continue
+                    matched_any = False
+                    for rec, rec_low in target_records_low:
+                        if rec_low in doc_low:
+                            matched_any = True
+                            bucket = stage_sources_by_rec.setdefault(rec, [])
+                            if len(bucket) < 12:
+                                bucket.append((
+                                    method, field,
+                                    str(row.content_ref), str(row.payload_hash),
+                                    str(row.submission_ref), str(row.question_ref),
+                                ))
+                    if matched_any:
                         judgment_revisions_set.add((str(row.content_ref), str(row.payload_hash)))
         judgment_revisions = [list(pair) for pair in sorted(judgment_revisions_set)]
         query_revision_token = bind_page({"entry":"literature","quest_ref":quest_ref,"query":query,
@@ -699,27 +720,21 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                 question_refs = list(dict.fromkeys(row.question_ref for row, _ in group["df_papers"]))
                 seen_stage = set()
                 df_records = list(dict.fromkeys(row.record_ref for row, _ in group["df_papers"]))
-                for table, method, field in _STAGE_CONTENT:
-                    document_column = "plan_document_json" if table == "rm_plan_documents" else "payload_json"
-                    for rec in df_records:
-                        sources = c.execute(text(f"SELECT a.content_ref,a.payload_hash,a.submission_ref,r.question_ref FROM {table} a "
-                            "JOIN ae_stage_run_requests r ON r.request_ref=a.request_ref "
-                            f"WHERE r.quest_ref=:quest AND instr(lower(a.{document_column}),lower(:record))>0 ORDER BY a.accepted_at DESC LIMIT 12"),
-                            {"quest": quest_ref, "record": rec}).all()
-                        for source in sources:
-                            key = (source.content_ref, source.payload_hash)
-                            if key in seen_stage:
-                                continue
-                            seen_stage.add(key)
-                            accepted = getattr(memory, method)(source.submission_ref)
-                            if accepted is None:
-                                raise OwnerConflict("literature_judgment_source_invalid")
-                            value = getattr(accepted, field)
-                            judgments.append({
-                                "question_ref": source.question_ref,
-                                "summary": summarize_structured_dict(value, max_chars=200),
-                                "reader": _reader({"source_ref": source.content_ref, "version_ref": source.payload_hash}, source_quest_ref),
-                            })
+                for rec in df_records:
+                    for method, field, content_ref, payload_hash, submission_ref, question_ref in stage_sources_by_rec.get(rec, ()):
+                        key = (content_ref, payload_hash)
+                        if key in seen_stage:
+                            continue
+                        seen_stage.add(key)
+                        accepted = getattr(memory, method)(submission_ref)
+                        if accepted is None:
+                            raise OwnerConflict("literature_judgment_source_invalid")
+                        value = getattr(accepted, field)
+                        judgments.append({
+                            "question_ref": question_ref,
+                            "summary": summarize_structured_dict(value, max_chars=200),
+                            "reader": _reader({"source_ref": content_ref, "version_ref": payload_hash}, source_quest_ref),
+                        })
                 df_abstract = compact_one_line(primary_paper.get("abstract") or primary_paper.get("summary") or "", max_chars=200)
                 df_reader = _reader({"source_ref": primary_df.record_ref, "version_ref": primary_df.revision_ref}, source_quest_ref)
                 if item is None:

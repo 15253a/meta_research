@@ -63,8 +63,9 @@ def test_version_keyword_cannot_match_another_quests_version_of_visible_dataset(
     referenced_version(runtime, hidden, two, "other-dataset", meaning="NDA other material")
     assert graph.query_datasets(quest_ref=one.quest_ref)["items"] == [shared]
     assert graph.query_datasets(query="NDA", quest_ref=one.quest_ref)["items"] == []
-    assert graph.query_datasets(query="NDA", quest_ref=two.quest_ref)["items"] == [shared, hidden]
-    assert graph.query_datasets(query="NDA")["items"] == [shared, hidden]
+    expected_pair = sorted([shared, hidden], key=lambda item: item["dataset_ref"])
+    assert graph.query_datasets(query="NDA", quest_ref=two.quest_ref)["items"] == expected_pair
+    assert graph.query_datasets(query="NDA")["items"] == expected_pair
 
 
 def test_matching_versions_do_not_duplicate_cards_or_change_pagination(runtime):
@@ -74,12 +75,13 @@ def test_matching_versions_do_not_duplicate_cards_or_change_pagination(runtime):
     referenced_version(runtime, first, question, "first-a", notes="NDA first")
     referenced_version(runtime, first, question, "first-b", notes="NDA later")
     referenced_version(runtime, second, question, "second-a", notes="NDA second")
+    expected_order = sorted([first, second], key=lambda item: item["dataset_ref"])
     page = graph.query_datasets(query="NDA", quest_ref=question.quest_ref, offset=0, limit=1)
-    assert page["items"] == [first]
+    assert page["items"] == [expected_order[0]]
     assert page["total"] == 2
     assert page["next_offset"] == 1
     page = graph.query_datasets(query="NDA", quest_ref=question.quest_ref, offset=1, limit=1,
                                 query_revision=page["query_revision"])
-    assert page["items"] == [second]
+    assert page["items"] == [expected_order[1]]
     assert page["total"] == 2
     assert page["next_offset"] is None
