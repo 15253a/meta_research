@@ -125,45 +125,46 @@ def build_rg_overview(
             verify_inline=not callable(getattr(human_collaboration, "query_research_help_request", None)),
         )
 
-    query_environment = getattr(research_graph, "query_environment", None)
-    if env_candidates and callable(query_environment):
-        verified_envs: list[dict[str, object]] = []
-        invalid_envs = 0
-        for ptr in env_candidates:
-            try:
-                env_record = query_environment(str(ptr["ref"]), quest_ref=quest_ref)
-            except (OwnerConflict, ValueError, KeyError, TypeError):
-                env_record = None
-            if env_record is None:
-                invalid_envs += 1
-                continue
-            verified_envs.append(ptr)
-            if len(verified_envs) >= 2:
-                break
-        environments["pointers"] = verified_envs
-        environments["count"] = max(len(verified_envs), int(environments["count"]) - invalid_envs)
+        # Verify selected pointers inside the same read_snapshot (re-entrant ContextVar) so counts and pointers share one cut.
+        query_environment = getattr(research_graph, "query_environment", None)
+        if env_candidates and callable(query_environment):
+            verified_envs: list[dict[str, object]] = []
+            invalid_envs = 0
+            for ptr in env_candidates:
+                try:
+                    env_record = query_environment(str(ptr["ref"]), quest_ref=quest_ref)
+                except (OwnerConflict, ValueError, KeyError, TypeError):
+                    env_record = None
+                if env_record is None:
+                    invalid_envs += 1
+                    continue
+                verified_envs.append(ptr)
+                if len(verified_envs) >= 2:
+                    break
+            environments["pointers"] = verified_envs
+            environments["count"] = max(len(verified_envs), int(environments["count"]) - invalid_envs)
 
-    query_help = getattr(human_collaboration, "query_research_help_request", None)
-    if hr_candidates is not None and callable(query_help):
-        verified_hrs: list[dict[str, object]] = []
-        invalid_hrs = 0
-        invalid_open_hrs = 0
-        for ptr in hr_candidates:
-            try:
-                hr_record = query_help(str(ptr["ref"]), quest_ref=quest_ref)
-            except (OwnerConflict, ValueError, KeyError, TypeError):
-                hr_record = None
-            if hr_record is None:
-                invalid_hrs += 1
-                if ptr.get("status") == "open":
-                    invalid_open_hrs += 1
-                continue
-            verified_hrs.append(ptr)
-            if len(verified_hrs) >= 2:
-                break
-        human_requests["pointers"] = verified_hrs
-        human_requests["count"] = max(len(verified_hrs), int(human_requests["count"]) - invalid_hrs)
-        human_requests["open_count"] = max(0, int(human_requests["open_count"]) - invalid_open_hrs)
+        query_help = getattr(human_collaboration, "query_research_help_request", None)
+        if hr_candidates is not None and callable(query_help):
+            verified_hrs: list[dict[str, object]] = []
+            invalid_hrs = 0
+            invalid_open_hrs = 0
+            for ptr in hr_candidates:
+                try:
+                    hr_record = query_help(str(ptr["ref"]), quest_ref=quest_ref)
+                except (OwnerConflict, ValueError, KeyError, TypeError):
+                    hr_record = None
+                if hr_record is None:
+                    invalid_hrs += 1
+                    if ptr.get("status") == "open":
+                        invalid_open_hrs += 1
+                    continue
+                verified_hrs.append(ptr)
+                if len(verified_hrs) >= 2:
+                    break
+            human_requests["pointers"] = verified_hrs
+            human_requests["count"] = max(len(verified_hrs), int(human_requests["count"]) - invalid_hrs)
+            human_requests["open_count"] = max(0, int(human_requests["open_count"]) - invalid_open_hrs)
 
     overview: dict[str, object] = {
         "schema_ref": RG_OVERVIEW_SCHEMA_REF,

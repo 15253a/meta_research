@@ -2913,6 +2913,9 @@ def create_app(
             for item in page["items"]:
                 if "reader" in item:
                     item["reader"]=_unwrap_library_reader(item["reader"])
+                hr=item.get("history_reader")
+                if isinstance(hr,dict) and isinstance(hr.get("arguments"),dict):
+                    item["history_reader"]={"operation":hr.get("operation_id"),**hr["arguments"]}
                 cb=item.get("creation_basis")
                 if isinstance(cb,dict) and cb.get("basis_ref") and cb.get("basis_hash"):
                     item["creation_basis_reader"]={"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]}
