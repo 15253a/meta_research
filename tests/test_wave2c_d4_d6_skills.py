@@ -1014,3 +1014,12 @@ def test_patch_plan_prompt_and_all_five_skills_aligned_and_within_4_to_6kb(tmp_p
 
     target_md = (REPO_ROOT / "src/meta_research/skills/target-execution/SKILL.md").read_text(encoding="utf-8")
     assert "inputs/manifest.json" in target_md
+    assert "outputs/analysis/research-note.md" in target_md
+
+    from meta_research.rg_overview import build_rg_overview
+    from meta_research.root_capabilities import ROOT_ROLE_OPERATION_DELTAS
+    from meta_research.semantic_mcp import ROOT_AGENT_COMMON_OPERATION_IDS
+
+    assert "human_interaction.read" in ROOT_AGENT_COMMON_OPERATION_IDS
+    assert "research_memory.stage_context.read" in ROOT_ROLE_OPERATION_DELTAS["plan"]
+    assert callable(build_rg_overview)

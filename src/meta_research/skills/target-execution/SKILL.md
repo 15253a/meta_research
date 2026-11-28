@@ -12,7 +12,7 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 ## 1. 视角定位：RG 六入口与两类工作区
 
 - **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Target 阶段重点看 `baselines`、`datasets`、`environments`（核对精确冻结输入、可复用方法实现与对比基准，按需沿[研究导航](../references/research-navigation.md)读取原文；若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包六入口按需继续；本 Target 冻结输入仍以 `inputs/manifest.json` 核对为准），并作为主要写入者通过正式交接登记真实 `VariantRun`、`Dataset`、`Environment` 及（若有评价）`EvaluationAttempt` 与 `MetricResult`。
-- **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读持久、不受 3 轮清理影响，改写或试跑前复制到本 Target 工作区；Workspace A（含本 Target 工作目录及 3 轮窗口内的同 Cycle Stage 目录）可用原生文件工具核对暂存资料，其中本 Target `inputs/` 冻结只读、`implementation/` 存方法与代码、`outputs/` 存产物与 `research-note.md`。超 3 轮窗口后工作区会自动清理，任何需长期保留或供下游复用的产物必须纳入本次正式交接经 RM `intake` 入库（详见[材料与保管](../references/materials-and-custody.md)）。
+- **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读持久、不受 3 轮清理影响，改写或试跑前复制到本 Target 工作区；Workspace A（含本 Target 工作目录及 3 轮窗口内的同 Cycle Stage 目录）可用原生文件工具核对暂存资料，其中本 Target `inputs/` 冻结只读、`implementation/` 存方法与代码、`outputs/` 存产物与 `outputs/analysis/research-note.md`。超 3 轮窗口后工作区会自动清理，任何需长期保留或供下游复用的产物必须纳入本次正式交接经 RM `intake` 入库（详见[材料与保管](../references/materials-and-custody.md)）。
 - **轻量前台交接**：在 `outputs/analysis/research-note.md`（及既有 `current_handoff_notes`）开头写清简短摘要、核心认识、局限与新问题线索，方便后续 Bundle 与 Reasoning 快速把握重点，不堆砌冗长流水。
 
 ## 2. 实施、观察和修订

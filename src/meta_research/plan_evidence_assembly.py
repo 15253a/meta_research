@@ -132,13 +132,6 @@ def normalize_selected_evidence_binding(
     return normalized
 
 
-def is_complete_selected_evidence_binding(entry: dict[str, object]) -> bool:
-    return (
-        set(entry) == _ALLOWED_BINDING_KEYS
-        and all(entry.get(key) is not None for key in _ALLOWED_BINDING_KEYS)
-    )
-
-
 def _merge_and_verify_binding(
     supplied: dict[str, object],
     authoritative: dict[str, object],
