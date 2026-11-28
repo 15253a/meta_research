@@ -525,7 +525,7 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
     return (
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.page", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 在当前 Quest 发现可复用的 Baseline 方法版本。query 匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明及 Artifact 描述。文本或内容匹配只提供候选，由 Agent 明确选择；沿分页发现，再用选中的 baseline_ref 读取完整不可变方法合同及关联实体。",
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 在当前 Quest 发现可复用的 Baseline 方法版本。query 匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明及 Artifact 描述。文本或内容匹配只提供候选，由 Agent 明确选择；沿分页发现，再用选中的 baseline_ref 读取完整不可变方法合同及关联实体。返回的 reader 与 matched_hits[].reader 采用 {\"operation_id\", \"arguments\"} 结构，直接以该 operation_id 与 arguments 调用。",
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
                 "query": {"type": "string", "maxLength": 1024},
                 "method_contract_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -546,7 +546,7 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: read(context, arguments, page=True)),
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Baseline 方法版本，并用 variant_ref、relation、query、offset 和 limit 按需筛选展开关联实体。Bundle 在初始 Target 候选的 measurement_contract.baseline_forward_contract 中声明复用；Target 在 formal_runs 的 baseline_forward_contract 中引用实际 Baseline，或用 variant_ref 复用精确 Variant，遵循正式工作交接契约。relation 可独立选择 variants/runs/evaluations/attempts/metrics/artifacts；更深 ref 过滤须提供 relation；可选 query 直接按语义词元筛选目标子层。按返回 reader.operation/args 准确读取。以 next_offset 和 query_revision 续页，保持过滤与limit；缺修订 research_query_revision_required，范围或Owner记录变化 research_query_changed 后从0重开。result_state 区分 matches/page_pending/no_match/no_records/exhausted，scan_complete 只说明本查询扫描结束。每次实际工作的数据和证据另行绑定。",
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Baseline 方法版本，并用 variant_ref、relation、query、offset 和 limit 按需筛选展开关联实体。Bundle 在初始 Target 候选的 measurement_contract.baseline_forward_contract 中声明复用；Target 在 formal_runs 的 baseline_forward_contract 中引用实际 Baseline，或用 variant_ref 复用精确 Variant，遵循正式工作交接契约。relation 可独立选择 variants/runs/evaluations/attempts/metrics/artifacts；更深 ref 过滤须提供 relation；可选 query 直接按语义词元筛选目标子层。按返回 reader 调用：含 operation_id/arguments 时以该 operation_id 与 arguments 调用，含 operation/args 时以该 operation 与 args 调用。以 next_offset 和 query_revision 续页，保持过滤与limit；缺修订 research_query_revision_required，范围或Owner记录变化 research_query_changed 后从0重开。result_state 区分 matches/page_pending/no_match/no_records/exhausted，scan_complete 只说明本查询扫描结束。每次实际工作的数据和证据另行绑定。",
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "baseline_ref": _string(max_length=1024),
                 "variant_ref": _string(max_length=1024),
                 "variant_run_ref": _string(max_length=1024),

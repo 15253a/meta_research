@@ -471,18 +471,27 @@ def _build_datasets(
     next_reader = {"operation_id": "research_graph.datasets.page", "arguments": {"limit": 25}}
     if "rg_datasets" not in tables:
         return {"count": 0, "pointers": [], "next_reader": next_reader}
-    rows = conn.execute(
-        text(
-            "SELECT d.dataset_ref, d.semantic_key, d.payload_json FROM rg_datasets d "
-            "WHERE d.origin_quest_ref = :quest OR EXISTS ("
-            "SELECT 1 FROM rg_dataset_versions v JOIN rg_dataset_references r "
-            "ON r.dataset_version_ref = v.dataset_version_ref "
-            "JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
-            "WHERE v.dataset_ref = d.dataset_ref AND q.quest_ref = :quest) "
-            "ORDER BY d.dataset_ref"
-        ),
-        {"quest": quest_ref},
-    ).all()
+    if {"rg_dataset_versions", "rg_dataset_references"} <= tables:
+        rows = conn.execute(
+            text(
+                "SELECT d.dataset_ref, d.semantic_key, d.payload_json FROM rg_datasets d "
+                "WHERE d.origin_quest_ref = :quest OR EXISTS ("
+                "SELECT 1 FROM rg_dataset_versions v JOIN rg_dataset_references r "
+                "ON r.dataset_version_ref = v.dataset_version_ref "
+                "JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
+                "WHERE v.dataset_ref = d.dataset_ref AND q.quest_ref = :quest) "
+                "ORDER BY d.dataset_ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
+    else:
+        rows = conn.execute(
+            text(
+                "SELECT d.dataset_ref, d.semantic_key, d.payload_json FROM rg_datasets d "
+                "WHERE d.origin_quest_ref = :quest ORDER BY d.dataset_ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
     if not rows:
         return {"count": 0, "pointers": [], "next_reader": next_reader}
 
@@ -491,17 +500,21 @@ def _build_datasets(
     deriv_counts: dict[str, int] = {}
     linked_questions: dict[str, set[str]] = {}
     if "rg_dataset_versions" in tables:
-        for row in conn.execute(
-            text(
+        if "rg_dataset_references" in tables:
+            ver_sql = (
                 "SELECT v.dataset_ref, count(*) AS cnt FROM rg_dataset_versions v "
                 "WHERE v.origin_quest_ref = :quest OR EXISTS ("
                 "SELECT 1 FROM rg_dataset_references r JOIN rg_question_lifecycle q "
                 "ON q.question_ref = r.question_ref "
                 "WHERE r.dataset_version_ref = v.dataset_version_ref AND q.quest_ref = :quest) "
                 "GROUP BY v.dataset_ref"
-            ),
-            {"quest": quest_ref},
-        ).all():
+            )
+        else:
+            ver_sql = (
+                "SELECT v.dataset_ref, count(*) AS cnt FROM rg_dataset_versions v "
+                "WHERE v.origin_quest_ref = :quest GROUP BY v.dataset_ref"
+            )
+        for row in conn.execute(text(ver_sql), {"quest": quest_ref}).all():
             ver_counts[str(row.dataset_ref)] = int(row.cnt)
         if "rg_dataset_references" in tables:
             for row in conn.execute(
@@ -567,16 +580,25 @@ def _build_environments(
     next_reader = {"operation_id": "research_graph.environments.page", "arguments": {"limit": 25}}
     if "rg_environments" not in tables:
         return {"count": 0, "pointers": [], "next_reader": next_reader}, []
-    rows = conn.execute(
-        text(
-            "SELECT e.environment_ref, e.semantic_key, e.payload_json FROM rg_environments e "
-            "WHERE e.origin_quest_ref = :quest OR EXISTS ("
-            "SELECT 1 FROM rg_environment_references r JOIN rg_question_lifecycle q "
-            "ON q.question_ref = r.question_ref WHERE r.environment_ref = e.environment_ref "
-            "AND q.quest_ref = :quest) ORDER BY e.environment_ref"
-        ),
-        {"quest": quest_ref},
-    ).all()
+    if "rg_environment_references" in tables:
+        rows = conn.execute(
+            text(
+                "SELECT e.environment_ref, e.semantic_key, e.payload_json FROM rg_environments e "
+                "WHERE e.origin_quest_ref = :quest OR EXISTS ("
+                "SELECT 1 FROM rg_environment_references r JOIN rg_question_lifecycle q "
+                "ON q.question_ref = r.question_ref WHERE r.environment_ref = e.environment_ref "
+                "AND q.quest_ref = :quest) ORDER BY e.environment_ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
+    else:
+        rows = conn.execute(
+            text(
+                "SELECT e.environment_ref, e.semantic_key, e.payload_json FROM rg_environments e "
+                "WHERE e.origin_quest_ref = :quest ORDER BY e.environment_ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
     if not rows:
         return {"count": 0, "pointers": [], "next_reader": next_reader}, []
 

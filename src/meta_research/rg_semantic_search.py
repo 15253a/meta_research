@@ -118,6 +118,9 @@ def parse_query(query: str) -> ParsedQuery:
             seen_tokens.add(cleaned)
             tokens.append(cleaned)
     full = _collapse(raw.replace('"', " ")).casefold()
+    if not phrases and not tokens:
+        # Preserve punctuation-only non-empty queries as a literal search term instead of treating them as empty.
+        tokens.append(raw.casefold())
     allow_hex64 = bool(_QUERY_HEX_RE.search(full))
     return ParsedQuery(
         raw=raw,

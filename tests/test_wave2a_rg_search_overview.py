@@ -1990,4 +1990,163 @@ def test_patch_rg_overview_all_six_readers_dispatch_live_through_production_gate
         runtime.close()
 
 
+def test_patch_punctuation_only_query_does_not_match_all_records(tmp_path):
+    from meta_research.rg_semantic_search import parse_query
+    from test_baseline_discovery_search import _baseline, _variant
+    from test_public_plan_stage import _confirm_direct_quest
+    from test_research_datasets import _asset
+    from test_root_workspace import _make
+
+    for q in ("?", "??", "！！", '""'):
+        parsed = parse_query(q)
+        assert not parsed.is_empty, q
+        assert parsed.terms == (q.casefold(),), (q, parsed)
+    assert parse_query("   ").is_empty
+
+    runtime = _make(tmp_path / "rg-punct-query")
+    try:
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        human = runtime.owners.human_collaboration
+
+        confirmed = _confirm_direct_quest(runtime)
+        quest = str(confirmed["quest_ref"])
+        q_ref = str(confirmed["question_ref"])
+
+        b_ref = _baseline(runtime, SimpleNamespace(quest_ref=quest), "punct-method", meaning="Clean method without marks")
+        _variant(runtime, b_ref, "punct-var", description="Variant without punctuation")
+        graph.register_dataset(
+            semantic_key="punct:ds",
+            name="Punct Dataset",
+            meaning="Clean dataset description",
+            quest_ref=quest,
+            idempotency_key="punct-ds",
+        )
+        graph.register_environment(
+            semantic_key="punct:env",
+            name="Punct Env",
+            meaning="Clean environment description",
+            source="/opt/clean-env",
+            quest_ref=quest,
+            idempotency_key="punct-env",
+        )
+        paper_asset = _asset(runtime, content=b"Clean paper content", key="punct-lit")
+        graph.accept_asset_role(binding=paper_asset, role="evidence", quest_ref=quest, idempotency_key="punct-lit-role")
+        graph.register_literature(
+            quest_ref=quest,
+            record_ref="doi:10.1000/punct-clean",
+            title="Clean Title",
+            source="Venue 2026",
+            fulltext_status="obtained",
+            asset_bindings=[paper_asset.as_dict()],
+            idempotency_key="punct-lit-reg",
+        )
+        runtime.owners.agent_runtime.open_human_request(
+            request_kind="offline_action",
+            obligation="Clean obligation text",
+            business_purpose="Verify punctuation query filtering",
+            target_assertion={"quest_ref": quest, "question_ref": q_ref},
+            acceptance_conditions=("Clean condition",),
+            direct_waiter={"waiter_ref": "w-punct", "generation": 1, "target_assertion": {"quest_ref": quest}, "wait_scope": "local", "other_blockers": []},
+            quest_ref=quest,
+            idempotency_key="punct-hr",
+        )
+
+        for probe in ("?", "??!"):
+            q_res = discover_questions(graph, memory, quest_ref=quest, query=probe)
+            l_res = discover_literature(graph, memory, quest_ref=quest, query=probe)
+            b_res = graph.query_baselines(quest_ref=quest, query=probe)
+            d_res = graph.query_datasets(quest_ref=quest, query=probe)
+            e_res = graph.query_environments(quest_ref=quest, query=probe)
+            h_res = human.query_research_help_page(quest_ref=quest, query=probe)
+            for label, page in (
+                ("questions", q_res),
+                ("literature", l_res),
+                ("baselines", b_res),
+                ("datasets", d_res),
+                ("environments", e_res),
+                ("human_requests", h_res),
+            ):
+                assert page["items"] == [], (label, probe, page)
+                assert page["result_state"] == "no_match", (label, probe, page)
+    finally:
+        runtime.close()
+
+
+def test_patch_companion_mcp_dispatches_cross_quest_literature_canonical_readers(tmp_path):
+    from meta_research.composition import build_production_runtime
+    from meta_research.paths import prepare_data_root
+    from test_companion_authorization_revocation import revoke_quest_authority
+    from test_dataset_effect_scope_recovery import _scope
+    from test_public_idea_stage import _DeterministicIdeaSkill
+    from test_public_manual_question_lifecycle import DeterministicDraftingAdapter, DeterministicProbe, _accept_root_question
+    from test_research_datasets import _asset
+    from test_root_workspace import _accepted, _call, _channel, _external_context
+
+    drafting = DeterministicDraftingAdapter()
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "companion-lit-canon"),
+        proposal_drafter=drafting,
+        intent_drafting_provider=drafting,
+        host_compute_probe=DeterministicProbe(),
+        idea_skill_provider=_DeterministicIdeaSkill(),
+    )
+    try:
+        current, _ = _accept_root_question(runtime, "current")
+        other, question = _accept_root_question(runtime, "other")
+        graph = runtime.owners.research_graph
+        paper = _asset(runtime, key="paper", content=b"External authors: selected canonical version.")
+        note = _asset(runtime, key="note", content=b"Our reading: canonical reader dispatch verified.")
+        for asset in (paper, note):
+            graph.accept_asset_role(binding=asset, role="evidence", quest_ref=other, idempotency_key="role-" + asset.version_ref)
+        record = graph.register_literature(
+            quest_ref=other,
+            record_ref="doi:10.1000/canonical-companion",
+            title="Canonical Companion Paper",
+            source="External venue; 2026",
+            fulltext_status="obtained",
+            asset_bindings=[paper.as_dict()],
+            idempotency_key="register-canonical-companion",
+        )
+        usage = graph.reference_literature(
+            quest_ref=other,
+            literature_ref=record["ref"],
+            question_ref=question,
+            purpose="Verify canonical companion reader dispatch",
+            reading_summary="Verified summary",
+            reading_bindings=[note.as_dict()],
+            idempotency_key="reference-canonical-companion",
+        )
+
+        companion = _channel(runtime, _external_context(_scope(runtime, quest_ref=current)))
+        page = _accepted(_call(runtime, companion, "tools.call", operation_id="research_graph.literature.page", arguments={"source_quest_ref": other}))
+        (item,) = page["items"]
+
+        for label, descriptor in (
+            ("item.reader", item["reader"]),
+            ("judgment.reader", item["judgments"][0]["reader"]),
+            ("item.readers[0]", item["readers"][0]),
+            ("judgment.readers[0]", item["judgments"][0]["readers"][0]),
+        ):
+            assert set(descriptor) == {"operation_id", "arguments"}, (label, descriptor)
+            assert descriptor["arguments"]["source_quest_ref"] == other, (label, descriptor)
+
+        got_record = _accepted(_call(runtime, companion, "tools.call", operation_id=item["reader"]["operation_id"], arguments=item["reader"]["arguments"]))
+        assert got_record["result"] == record
+        got_usage = _accepted(_call(runtime, companion, "tools.call", operation_id=item["judgments"][0]["reader"]["operation_id"], arguments=item["judgments"][0]["reader"]["arguments"]))
+        assert got_usage["result"] == usage
+        got_paper = _accepted(_call(runtime, companion, "tools.call", operation_id=item["readers"][0]["operation_id"], arguments=item["readers"][0]["arguments"]))
+        assert got_paper["text"] == "External authors: selected canonical version."
+        got_note = _accepted(_call(runtime, companion, "tools.call", operation_id=item["judgments"][0]["readers"][0]["operation_id"], arguments=item["judgments"][0]["readers"][0]["arguments"]))
+        assert got_note["text"] == "Our reading: canonical reader dispatch verified."
+
+        revoke_quest_authority(runtime.owners.human_collaboration, other)
+        for desc in (item["reader"], item["readers"][0]):
+            denied = _call(runtime, companion, "tools.call", operation_id=desc["operation_id"], arguments=desc["arguments"])
+            assert denied["isError"] and denied["structuredContent"]["code"] == "content_quest_not_authorized", desc
+    finally:
+        runtime.close()
+
+
+
 

@@ -2970,7 +2970,7 @@ def create_app(
                 if result is None:return {"items":[],"next_offset":None}
                 if relation is not None:
                     page=graph.query_baseline_relations(baseline_ref,relation=relation,variant_ref=variant_ref,
-                        quest_ref=quest_ref,offset=offset,limit=limit,query_revision=query_revision)
+                        quest_ref=quest_ref,query=query,offset=offset,limit=limit,query_revision=query_revision)
                     normalized=[]
                     for item in page["items"]:
                         row=_flatten_baseline_reader(item)
@@ -2981,7 +2981,7 @@ def create_app(
                     return page
                 if variant_ref is None:
                     page=graph.query_baseline_relations(baseline_ref,relation="variants",
-                        quest_ref=quest_ref,offset=offset,limit=limit,query_revision=query_revision)
+                        quest_ref=quest_ref,query=query,offset=offset,limit=limit,query_revision=query_revision)
                     page["items"]=[{**_flatten_baseline_reader(item),"ref":item["variant_ref"]} for item in page["items"]]
                     return page
                 variant_page=graph.query_baseline_relations(baseline_ref,relation="variants",variant_ref=variant_ref,
