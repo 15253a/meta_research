@@ -12592,7 +12592,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             # An unresolvable candidate reference needs correction by the Plan
             # Session, not repeated acceptance of the same sealed document.
             # Receipt, lineage and infrastructure failures still fail closed.
-            if error.code != "plan_evidence_source_invalid":
+            if error.code not in {"plan_evidence_source_invalid", "plan_evidence_catalog_invalid"}:
                 raise
             decision = "rejected"
             reason_code = error.code

@@ -1,44 +1,34 @@
 ---
 name: plan-stage
-description: 将当前 Question、完整 IdeaSet 和必要前驱交接转化为本轮研究工作；用于 Plan 的调查、证据判断、Brief、独立审阅与续接修订。
+description: 将当前 Question、完整 IdeaSet 和必要前驱交接转化为本轮研究计划；用于 Plan 调查、证据判断、Brief、独立审阅与修订。
 ---
 
 # Plan：组织值得开展的研究
 
-接住当前认识，判断本轮值得继续什么、可以复用什么、还需取得什么观察，并交出后续能开展工作的 Plan。Question 可以跨多轮推进，一轮也可以只完成阅读、分析、准备或负结果调查。
+接住当前认识，判断本轮值得继续什么、可以复用什么、还需取得什么观察，并交出后续能开展工作的 Plan。Question 可跨多轮推进，一轮也可只完成阅读、分析、数据准备或负结果调查。
 
-输入与输出语义见[Plan 合同](references/contract.md)。需要选工具、理解返回、采用来源或处理接纳反馈时，读[工具与 Owner 操作](references/owner-operations.md)；查找研究积累时读[研究导航](../references/research-navigation.md)，安排投入与委派时读[研究指导](../references/research-guidance.md)。
+输出与交付语义见[Plan 合同](references/contract.md)，工具调用与接纳反馈见[工具与 Owner 操作](references/owner-operations.md)，查找研究积累读[研究导航](../references/research-navigation.md)，安排投入与委派读[研究指导](../references/research-guidance.md)。
 
-## 接住本轮任务
+## 1. 视角定位：RG 六入口与两类工作区
 
-理解当前完整 Question、目标与有效条件，以及**本轮明确绑定的一份完整 IdeaSet 中的全部 Idea**。正常路径使用本 Cycle 前一 Idea 阶段的正式产物；跳过 Idea 时使用前驱 Reasoning 明确沿用的准确集合。其原始来源可以更早，仍保留原身份。本轮接续目的来自实际前驱 Reasoning，不能用 IdeaSet 的生产轮次代替。
+- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Plan 阶段重点看 `baselines`、`datasets`、`environments`（快速判断哪些已有成果可直接复用、哪些关键缺口未补）与 `question_tree`（研究树全貌与最新认识），再按需用 `.page(query=...)` 无时间偏见地检索早期或近期资产并精读原文；若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包上述六入口按需继续。
+- **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读且不受 3 轮清理影响，改写或试跑须先复制到当前工作区；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可用原生文件工具直接核对近期脚本、草稿或 Target 原始输出，跨轮正式复用与长期保存必须经 RM `intake` 入库，规则见[材料与保管](../references/materials-and-custody.md)。
+- **轻量前台交接**：直接利用既有 `current_handoff_notes` 与 `scientific_handoff` 把握前序关键认识与限制，结合本轮 `cycle_focus` 原文（见[Cycle 工作](../references/cycle-work.md)）聚焦真正会改变规划取舍的未知，不自动继承旧 Plan 的 covered/gap 结论。
 
-应用组织首轮及必要续轮／恢复的业务 user 时，按[本次阶段定位](../references/cycle-work.md#本次阶段定位)直接在开头说明请求绑定的 Cycle 身份／已有序号、当前为 Plan 阶段，以及本 Cycle 的 `cycle_focus` 原文；准确来源随输入保留。正常后继中，重心由上一 Cycle 的 Reasoning 为本 Cycle 给出。结合实际材料自主确定本轮责任、投入和具体安排，必要取舍及理由留在既有 notes；首个 Cycle 的起步来源及与稳定 Question、有效指导和正式承诺的关系见[本轮重心](../references/cycle-work.md#本轮重心)。经过或跳过 Idea 都保留这份焦点。
+## 2. 围绕判断调查与采用证据
 
-结合必要交接，辨认已有判断及限制、未决问题和本次投入理由。前两轮的其他 IdeaSet、草稿与中间认识按需读取，更远构想从 RG Question 发现；已知准确引用直接读。复用 IdeaSet 后仍重新判断本轮义务和覆盖，旧 Plan 的 covered、gap 与 Brief 不自动继承。
+先明确哪项未知会改变本轮安排，再按需用 `research_memory.stage_context.read(source=...)`、`research_graph.*`、`human_interaction.read` 与 `research_memory.content.read` 查证冻结输入、人类协作或历史积累，不要为了走形式泛读全库。读已有工作时保留当时的目标、条件、实际结果与限制，优先复用仍适用的成果；工具的未命中、未完分页、无记录与原件不可读含义不同，不能由空页推出没有历史。
 
-## 围绕判断调查
+正式采用的来源统一写入 `selected_evidence_bindings`（涵盖科学支持与 Brief 计划复用材料）：只需提供准确 `evidence_ref`，装配层会自动从 Owner 核验并回填。**两种合法写法**：直出 JSON 须显式给其余 4 键填 `null`（如 `{"evidence_ref": "ev:1", "source_kind": null, "source_ref": null, "source_binding": null, "reader": null}`）；写入 `plan_candidate.json` 可只写 `{"evidence_ref": "ev:1"}`（也可原样提供 reader 返回的完整对象）。无需逐条对全库历史 TargetCommit 填报台账，`evidence_accounting` 为可选项，仅在确需显式记录处置理由时填写。
 
-先明确哪项未知会改变本轮安排，再选择能回答它的入口。近期脚本、工作副本或暂存认识可沿本次已获授路径用原生文件；研究积累及关系从 RG 查找，方法、方案、实际执行、产物和评价从 Baseline 进入，再沿准确 reader 读 RM 正文。当前协作和交接可直接用 HC／WF；入口按问题选择，不按材料年龄固定分流。
+## 3. 形成义务、覆盖判断与 Brief
 
-读已有工作时保留当时的目标、条件、实际结果与限制。优先复用仍适用的成果；需要复核时说明影响当前判断的疑点、条件变化或预期增量。阅读、分析、数据准备、脚本与子 Agent 都可用于形成依据，工具分组不缩减已获授能力。工作副本和暂存分析可供思考，正式支持仍沿准确来源与接纳事实采用；保管取舍见[材料与保管](../references/materials-and-custody.md)。
+选择本轮承担的 obligations，说明要调查或交付什么、足以履责的最小支持及复盘边界；只追溯实际相关的 Question 字段与 Idea。逐项判断：`covered` 说明已实际履责的支持主张与边界；`gap` 如实保留已有支持与未履行部分。不能靠删除未完成责任或降低标准把失败改写成 covered。
 
-已有信息足以说明本轮工作目的、支持边界和下一步取舍，且没有尚未处理、会改变该取舍的关键已知依据时，可以形成计划。若冲突、遗漏或未读原件可能改变安排，就继续有针对性地调查。工具的未命中、未完分页、无记录、权限问题和原件不可读含义不同，按返回继续或处理，不能由空页推出没有历史。确实没有相关记录的新任务也可依据当前 Question、IdeaSet 和现有材料开展工作。
+值得本轮推进的缺口用 ExperimentBrief 承接，写清目的、边界条件、相对已有工作的增量及可选的 `reuse_material_refs`；未安排 Brief 的 gap 在 `insufficiency` 中写明实际不足、本轮不安排理由及限制。Brief 非空则进入 Bundle（由 Bundle 组织实际 Target 粒度与执行顺序）；Brief 为空则由系统核验后跳过 Bundle 直接交 Reasoning 综合（跳过不代表所有责任已履行）。若关键材料、权限或人工答复缺失且无可独立推进的工作，按[人类协作](../references/human-guidance.md)求助并等待，不提交未完成 Plan。
 
-## 形成义务、支持与 Brief
+## 4. 独立审阅、修订与交接
 
-选择本轮交给判断、安排与复盘的 obligations：说明要调查或交付什么，怎样的观察、支持或产物足以履行责任，以及需要复盘的边界。它们不保证正结果、全部在当轮完成或解决整个 Question。只追溯实际相关的 Question 字段和 Idea；取舍全部候选之后，无需逐项重复候选。草稿可随认识、重心、投入和有效指导修订，同时重审受影响的覆盖与 Brief，保留重要变更理由；不能靠删除未完成责任或降低支持标准把失败改写成 covered。
+提交前在连续工作中委派原生独立子智能体，提供完整草稿与关键原始依据/产物路径，重点核验：工作是否有实质研究意义、已有成果与原始指标语义是否被正确引用、已安排工作与未安排缺口的取舍是否充分，质疑遗漏与过早放弃；根核实反馈后自主修订并提交最终内容。若收到反馈后仅需修正纯字段或纯格式问题（未改变科学判断与计划承诺），直接修正重交，不重复触发科学审阅。
 
-对每项义务分别判断已有支持与本轮安排：`covered` 说明已实际履责的支持主张和适用边界；`gap` 如实保留已有支持与未履行部分。值得本轮开展的补充工作用 Brief 承接，可以只推进部分缺口；未安排 Brief 的 gap，在既有 `insufficiency` 中同时说明实际不足、为何本轮不安排及其依据与限制。可开展不等于本轮值得开展，但困难、耗时或一次未命中本身不足以支持放下。未安排且缺少有依据的取舍时，规划仍未完成，应继续调查或修订。有效指导与交付要求继续保留；没有选入本轮的其他未知放在必要 notes 中。负结果、定性分析及人类输入按真实内容判断研究价值。
-
-Brief 交代目的、需要取得的观察或产物、边界条件、相对已有工作的增量及实际 Idea 来路，可以有多份，由 Bundle 组织实际 Target，不预定一份 Brief 恰好一个 Target。计划复用的脚本、数据等沿统一来源集合准确引用，供后继选择；普通材料可以修复或替换，明确固定的科学条件仍须保持，具体边界见 Plan 合同。阅读、数据整理、分析、负结果调查和写作均可成为有研究目的的工作。Bundle／Target 决定具体实现、方法归属、依赖与执行顺序。规划形成充分判断后，Brief 非空则进入 Bundle，其他未安排的 gap 仍保留；Brief 为空则由 AE 核验正式 Plan 后跳过 Bundle，交 Reasoning 综合。跳过不表示所有责任已履行，也不表示 Question 已完成。
-
-材料、授权或答复仍是作出当前规划判断的必要条件时，保留已完成认识，处理可独立继续的工作，按问题尝试恢复或通过 HC 求助。无可独立继续的工作且请求成功后，结束本次执行并交回系统等待，不自行轮询，也不结束原 Session 或提交未完成 Plan；正式答复后由系统恢复原根，具体步骤见[工具与 Owner 操作](references/owner-operations.md)。若现有依据已足以决定本轮不安排某项工作，可按上述 gap 规则交接；已有 HumanRequest、在途承诺及有效人类条件仍按原生命周期处理，不因该判断被静默关闭或绕过。Idea 的 NoViable 沿既有流程处理，本阶段不另造 Plan NoViable。
-
-## 独立审阅、修订与续接
-
-在连续工作中委派原生独立子 Agent，提供完整草稿、具体审阅问题及必要依据和获授入口。让其审视工作是否有意义、已有成果是否被合理使用、支持是否充分，以及已安排工作与未安排缺口的取舍是否有依据，质疑遗漏与过早放弃。根取得反馈后核实并自行决定修订，随后交付最终科学内容；审阅者的批准不是正式接纳条件。
-
-新指导、求助答复、拒绝反馈或必要恢复到来时，沿原工作处理实际变化，重审受影响的义务、来源、覆盖和 Brief，保留仍适用的认识。指导的正文、范围、力度及处理见[人类协作](../references/human-guidance.md)；涉及整体目标或已承诺核心科学语义时，按[Cycle 工作与目标演化](../references/cycle-work.md)处理。
-
-最终交接包括本轮责任、已有支持及限制、剩余缺口、Brief 与未安排理由、真实采用来源，以及必要 notes。写作等产物责任按[Plan 合同的两个时点](references/contract.md#写作与产物交付)判断，已有科学支持不替代尚未完成的交付。准确绑定、receipt 与阶段推进由平台按实际结果处理；Plan 不把文件写成、工具成功或审阅完成当作正式接纳。
+收到新指导、人工答复或拒绝反馈时沿原根会话修订受影响部分，保留仍适用的认识；正式绑定与阶段推进由 Owner 按实际内容接纳。

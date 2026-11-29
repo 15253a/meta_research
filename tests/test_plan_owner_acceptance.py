@@ -160,6 +160,50 @@ class _DoiInsteadOfSnapshotPlan(_GenericPlan):
 def test_invalid_plan_source_is_rejected_and_corrected_in_same_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 1. Real worker path: live RG assembly catches forged DOI complete 5-field binding
+    #    upfront and turns it into recoverable same-session feedback (no Cycle isolation).
+    worker_skill = _DoiInsteadOfSnapshotPlan()
+    worker_runtime = _reasoning_runtime(
+        tmp_path / "upfront-invalid-literature-reference",
+        reasoning_skill=_DeterministicReasoningSkill(),
+        idea_skill=_DeterministicIdeaSkill(),
+        plan_skill=worker_skill,
+    )
+    worker_skill.runtime = worker_runtime
+    try:
+        _confirm_deepfetch_quest(worker_runtime)
+        _finish_idea_stage(worker_runtime)
+
+        retry_state = None
+        retry_run = None
+        for _step in range(6):
+            assert worker_runtime.plan_stage.process_once()
+            retry_state = worker_runtime.plan_stage.query_current()
+            retry_run = retry_state["run"]
+            if retry_run is not None and retry_run["attempt_generation"] == 2:
+                break
+        else:
+            raise AssertionError(f"Expected upfront rejection to advance to attempt_generation==2: {retry_state}")
+        assert retry_run["native_session_ref"] is not None
+        assert retry_state["stage_commit"] is None
+        first_native_session = retry_run["native_session_ref"]
+        first_run_ref = retry_run["run_ref"]
+        for _step in range(12):
+            worker_completed = worker_runtime.plan_stage.query_current()
+            if worker_completed["stage_commit"] is not None:
+                break
+            assert worker_runtime.plan_stage.process_once()
+        else:
+            raise AssertionError("Upfront-rejected Plan did not recover")
+        assert worker_completed["plan_acceptance"]["domain"]["status"] == "accepted"
+        assert worker_completed["run"]["run_ref"] == first_run_ref
+        assert worker_skill.requests[-1].native_session_ref == first_native_session
+        assert worker_skill.requests[-1].owner_rejection_kind == "completion"
+    finally:
+        worker_runtime.close()
+
+    # 2. RG defense-in-depth path: if a malformed sealed PlanDocument reaches RG directly,
+    #    decide_formal_plan formally rejects it with plan_evidence_source_invalid and recovers in same session.
     plan_skill = _DoiInsteadOfSnapshotPlan()
     runtime = _reasoning_runtime(
         tmp_path / "incorrect-literature-reference",
@@ -171,6 +215,8 @@ def test_invalid_plan_source_is_rejected_and_corrected_in_same_session(
     try:
         _confirm_deepfetch_quest(runtime)
         _finish_idea_stage(runtime)
+        monkeypatch.setattr(runtime.plan_stage, "_assemble_plan_draft_evidence", lambda _req, draft: draft)
+        monkeypatch.setattr(runtime.plan_stage, "_assemble_plan_result_evidence", lambda _req, result: result)
 
         current, decision, submission_ref = _advance_to_domain_decision(runtime)
         original_run = current["run"]
