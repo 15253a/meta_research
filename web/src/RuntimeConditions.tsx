@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchQuestRuntimeConditions, fetchQuestRuntimeDevices, ProductError, researchStages, saveQuestRuntimeConditions, type QuestRuntimeConditions, type ResearchStyle, type LiteratureConfiguration, type StageModels, type QuestResearchTime as ResearchTime } from "./api";
 import { RESEARCH_STYLES, researchStyleLabel } from "./researchStyle";
 import { ExternalMcpSettings } from "./ExternalMcpSettings";
+import { CodexFastModeSetting } from "./OutputLanguage";
 import { SearchSourcesSettings } from "./SearchSourcesSettings";
 import { MetaTrace } from "./MetaTrace";
 import { TimeBudgetField } from "./TimeBudgetField";
@@ -320,7 +321,8 @@ function RuntimeConditionsDialog({ questRef, questionRef, onClose }: { questRef:
         <button type="submit" className="runtime-conditions-save" disabled={!basis || loading || saving || conflict || invalidBudget || !text.trim() || text.length > MAX_CONDITIONS_LENGTH || (!timeBudgetChange && text === basis.text && researchStyle === (basis.research_style ?? "balanced") && JSON.stringify(library) === JSON.stringify(basis.literature_configuration) && !stageModelsChanged(stageModels, basis.stage_models))}>
           {saving ? "正在保存…" : "保存运行条件"}</button></footer>
     </form> : <><header className="runtime-conditions-pre-quest"><MetaTrace variant="brief" /><h2 id="runtime-conditions-title">修改配置</h2><button type="button" aria-label="关闭修改配置" onClick={onClose}>×</button></header><p className="runtime-pre-quest-note">尚无当前 Quest。可管理共享搜索源和系统通用 MCP；图书馆与全文获取在新建研究任务的初始化草稿中配置。</p><section className="runtime-deepfetch" aria-label="DeepFetch 配置"><h3>DeepFetch 配置</h3><SearchSourcesSettings scope={{ kind: "shared-only" }} /></section></>}
-    <section className="runtime-system" aria-label="系统配置"><h3>系统配置</h3><p>通用 MCP 服务于整个系统的研究 Agent，按已选根类型授权；视频理解等通用能力无需登记为搜索源。</p>
+    <section className="runtime-system" aria-label="系统配置"><h3>系统配置</h3><p>Codex Fast 默认对所有根阶段新轮次开启，也可在此实时切换；通用 MCP 服务于整个系统的研究 Agent，按已选根类型授权；视频理解等通用能力无需登记为搜索源。</p>
+    <CodexFastModeSetting />
     <ExternalMcpSettings />
     </section>
   </dialog>;

@@ -34,7 +34,9 @@ from meta_research.codex_runtime import (
     CODEX_REASONING_EFFORT_BINDING,
     CODEX_REASONING_SUMMARY_CONFIG,
     codex_root_reasoning_preset_config,
+    codex_service_tier_arguments,
 )
+from meta_research.native_guidance import live_native_argv, sealed_native_cli_version
 
 from meta_research.provider_supervisor import (
     _OPERATION_SCOPE_FIELDS,
@@ -2370,6 +2372,42 @@ class CodexDeepFetchAdapter:
         ):
             raise ValueError("deepfetch reconciliation argv invalid")
         arguments = cast(list[str], argv)
+        if (
+            len(arguments) >= 4
+            and arguments[1:3] == ["-m", "meta_research.native_codex_bridge"]
+        ):
+            def bridge_option(name: str) -> str:
+                positions = [
+                    index for index, value in enumerate(arguments) if value == name
+                ]
+                if len(positions) != 1 or positions[0] + 1 >= len(arguments):
+                    raise ValueError("deepfetch reconciliation argv invalid")
+                return arguments[positions[0] + 1]
+
+            native_argv_path = directory / "native-provider-argv.json"
+            if (
+                "--passthrough-exec" not in arguments
+                or arguments[-1] != "-"
+                or bridge_option("--provider-argv")
+                not in {str(native_argv_path), str(native_argv_path.resolve())}
+                or bridge_option("--operation-directory")
+                not in {str(directory), str(directory.resolve())}
+                or bridge_option("--output-schema")
+                != str(directory / "output-schema.json")
+                or bridge_option("--output-last-message")
+                != str(directory / "last-message.json")
+                or native_argv_path.is_symlink()
+                or not native_argv_path.is_file()
+            ):
+                raise ValueError("deepfetch reconciliation argv invalid")
+            launch = read_transport_envelope(native_argv_path, transport_key)
+            sealed_native_cli_version(launch)
+            inner_argv = launch.get("argv")
+            if not isinstance(inner_argv, list) or any(
+                not isinstance(item, str) for item in inner_argv
+            ):
+                raise ValueError("deepfetch reconciliation argv invalid")
+            arguments = cast(list[str], inner_argv)
 
         def option(name: str) -> str:
             positions = [
@@ -3185,6 +3223,7 @@ class CodexDeepFetchAdapter:
                     codex_root_reasoning_preset_config(self._model_ref),
                     "--config",
                     CODEX_REASONING_SUMMARY_CONFIG,
+                    *codex_service_tier_arguments(self._workspace),
                     *capability_profile.codex_arguments(output_language=read_output_language(self._workspace)),
                     "--sandbox",
                     self._sandbox_mode,
@@ -3470,11 +3509,13 @@ class CodexDeepFetchAdapter:
             result_path,
         )
         if not receipt_path.exists():
-            if not created and any(path.exists() for path in effect_paths):
-                raise DeepFetchUnavailable(
-                    "deepfetch_provider_reconciliation_pending",
-                    durable_outcome="pending",
-                )
+            if not created:
+                if any(path.exists() for path in effect_paths):
+                    raise DeepFetchUnavailable(
+                        "deepfetch_provider_reconciliation_pending",
+                        durable_outcome="pending",
+                    )
+                (directory / "native-provider-argv.json").unlink(missing_ok=True)
             durable_argv_kwargs = {
                 "job_ref": job_ref,
                 "runtime_binding_hash": canonical_hash(
@@ -3492,6 +3533,16 @@ class CodexDeepFetchAdapter:
             )
             if request.literature_access_mode == "provided_only":
                 argv = provided_only_cli_arguments(argv, writable_root=self._workspace, resident_mcp=access is not None)
+            try:
+                argv = live_native_argv(
+                    argv,
+                    directory,
+                    enabled=isinstance(self._runner, _CancellableProcessRunner),
+                    force_transport=True,
+                    passthrough_exec=True,
+                )
+            except (OSError, ValueError, KeyError, TypeError, ProviderSupervisorError) as error:
+                raise DeepFetchUnavailable("deepfetch_provider_spool_invalid") from error
             supervisor_request_path = directory / "supervisor-request.json"
             try:
                 write_supervisor_request(
@@ -3632,6 +3683,7 @@ class CodexDeepFetchAdapter:
             codex_root_reasoning_preset_config(self._model_ref),
             "--config",
             CODEX_REASONING_SUMMARY_CONFIG,
+            *codex_service_tier_arguments(self._workspace),
             *capability_profile.codex_arguments(output_language=read_output_language(self._workspace)),
             "--sandbox",
             self._sandbox_mode,

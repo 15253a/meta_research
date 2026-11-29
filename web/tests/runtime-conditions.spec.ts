@@ -407,3 +407,30 @@ test("advanced GPU edits cannot revive removed metadata or silently widen incons
   await expect(dialog(page).getByRole("status")).toContainText("已保存");
   expect(savedJson(state.writes[0].text).selected_devices).toEqual(devices);
 });
+
+test("system settings toggle Codex Fast mode via /api/v1/preferences", async ({ page }) => {
+  await workspace(page, structuredText());
+  const updates: unknown[] = [];
+  let fastMode = true;
+  await page.route("**/api/v1/preferences", async route => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ output_language: "zh", codex_fast_mode: fastMode }) });
+    }
+    if (req.method() === "PUT") {
+      const body = req.postDataJSON();
+      updates.push(body);
+      fastMode = Boolean(body.codex_fast_mode);
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ output_language: "zh", codex_fast_mode: fastMode }) });
+    }
+    return route.abort();
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "修改配置", exact: true }).click();
+  const toggle = dialog(page).getByRole("switch", { name: "Codex Fast 快速通道" });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  expect(updates).toEqual([{ codex_fast_mode: false }]);
+});

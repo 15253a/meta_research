@@ -44,7 +44,7 @@ def test_s1a_upstream_capacity_backoff_schedule_and_auto_park(
         if getattr(health, "parked", False):
             parked_seen.set()
             raise asyncio.CancelledError()
-        if len(recorded_sleeps) >= 8:
+        if len(recorded_sleeps) >= 15:
             raise asyncio.CancelledError()
 
     monkeypatch.setattr(web_mod.asyncio, "sleep", fake_sleep)
@@ -73,10 +73,10 @@ def test_s1a_upstream_capacity_backoff_schedule_and_auto_park(
 
     asyncio.run(exercise())
 
-    # Consecutive upstream capacity failures must follow 30->60->120->240->480s,
-    # then park cleanly on the 6th failure (exceeding threshold 5).
-    assert calls == 6
-    assert recorded_sleeps[:5] == [30.0, 60.0, 120.0, 240.0, 480.0]
+    # Consecutive upstream capacity failures must retry every 30s up to 12 times,
+    # then park cleanly on the 13th failure (exceeding threshold 12).
+    assert calls == 13
+    assert recorded_sleeps[:12] == [30.0] * 12
     assert parked_seen.is_set()
     assert health.parked is True
     assert health.status == "unavailable"
@@ -131,7 +131,7 @@ def test_s1a_upstream_backoff_resets_after_successful_progress(
 
     asyncio.run(exercise())
 
-    assert recorded_sleeps == [30.0, 60.0, 120.0, 0, 30.0, 60.0]
+    assert recorded_sleeps == [30.0, 30.0, 30.0, 0, 30.0, 30.0]
     assert health.parked is False
     assert health.retry_count == 2
 
@@ -1196,7 +1196,7 @@ def test_s1a_s1b_e2e_stage_and_target_upstream_capacity_flows_to_backoff_and_par
     assert getattr(idle_exc.value, "upstream_classification", None) == "native_turn_idle_timeout"
 
     # Part 2: Stage path -> ProviderOperationUnavailable(code="codex_operation_failed", upstream_classification="upstream_capacity")
-    # triggers exact 30->60->120->240->480s backoff and parking in _process_background_operation!
+    # triggers fixed 30s retry x12 and parks on the 13th failure in _process_background_operation!
     orig_asyncio_sleep = asyncio.sleep
     stage_err = ProviderOperationUnavailable("codex_operation_failed", upstream_classification="upstream_capacity")
     assert stage_err.code == "codex_operation_failed"
@@ -1206,7 +1206,7 @@ def test_s1a_s1b_e2e_stage_and_target_upstream_capacity_flows_to_backoff_and_par
 
     async def fake_stage_sleep(delay: float) -> None:
         stage_sleeps.append(delay)
-        if stage_health.parked or len(stage_sleeps) >= 8:
+        if stage_health.parked or len(stage_sleeps) >= 15:
             raise asyncio.CancelledError()
 
     monkeypatch.setattr(web_mod.asyncio, "sleep", fake_stage_sleep)
@@ -1225,7 +1225,7 @@ def test_s1a_s1b_e2e_stage_and_target_upstream_capacity_flows_to_backoff_and_par
             )
 
     asyncio.run(run_stage())
-    assert stage_sleeps[:5] == [30.0, 60.0, 120.0, 240.0, 480.0]
+    assert stage_sleeps[:12] == [30.0] * 12
     assert stage_health.parked is True
     assert stage_health.last_error == "worker_parked:codex_operation_failed"
 
@@ -1284,11 +1284,11 @@ def test_s1a_s1b_e2e_stage_and_target_upstream_capacity_flows_to_backoff_and_par
             await web_mod._process_target_runs(target_runtime, target_health)
 
     asyncio.run(run_target())
-    assert target_calls == 6
+    assert target_calls == 13
     assert target_health.parked is True
     assert target_health.last_error == "worker_parked:provider_failed"
-    assert len(recorded_due_deltas) == 5
-    for observed, expected in zip(recorded_due_deltas, (30, 60, 120, 240, 480), strict=True):
+    assert len(recorded_due_deltas) == 12
+    for observed, expected in zip(recorded_due_deltas, (30,) * 12, strict=True):
         assert abs(observed - expected) <= 2
 
 

@@ -160,7 +160,18 @@ def native_human_input_history(workspace, native_session_ref, *, exclude_directo
                 if isinstance(error.__cause__, FileNotFoundError):
                     raise OwnerConflict("human_input_delivery_pending") from error
                 raise
-            turn = recovered.get("turn")
+            candidate_turns = [recovered.get("turn")]
+            prior_turns = recovered.get("prior_turns")
+            if isinstance(prior_turns, list):
+                candidate_turns.extend(prior_turns)
+            turn = next(
+                (
+                    candidate
+                    for candidate in candidate_turns
+                    if isinstance(candidate, dict) and candidate.get("id") == sent["turn_id"]
+                ),
+                None,
+            )
             if (
                 recovered.get("thread_id") != native_session_ref
                 or not isinstance(turn, dict)

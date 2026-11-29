@@ -65,6 +65,12 @@
 .external-mcp-roots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .runtime-conditions-dialog .external-mcp-roots label { display: flex; align-items: center; gap: 8px; }
 .external-mcp-root-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.codex-fast-mode-setting { display: grid; gap: 8px; margin-bottom: 14px; padding: 14px 16px; border: 1px solid #d8deea; border-radius: 10px; background: #f8faff; }
+.codex-fast-mode-toggle { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.codex-fast-mode-toggle input[type=checkbox] { margin-top: 3px; width: 16px; height: 16px; flex: 0 0 auto; }
+.codex-fast-mode-toggle span { display: grid; gap: 4px; }
+.codex-fast-mode-toggle small { color: #54607a; font-size: 12px; line-height: 1.5; }
+.codex-fast-mode-error { color: #b42318; font-size: 12px; }
 @media (max-width: 600px) {
   .runtime-conditions-entry { padding: 7px 10px; font-size: 12px; }
   .runtime-conditions-dialog form { padding: 18px; gap: 14px; }

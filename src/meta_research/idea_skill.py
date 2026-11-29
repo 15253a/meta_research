@@ -78,6 +78,7 @@ from meta_research.codex_runtime import (
     CODEX_REASONING_EFFORT_BINDING,
     CODEX_REASONING_SUMMARY_CONFIG,
     codex_root_reasoning_preset_config,
+    codex_service_tier_arguments,
 )
 from meta_research.idea_contract import (
     DISPOSITION_ACTIONS,
@@ -2777,6 +2778,7 @@ class CodexIdeaSkillAdapter:
             codex_root_reasoning_preset_config(model_ref),
             "--config",
             CODEX_REASONING_SUMMARY_CONFIG,
+            *codex_service_tier_arguments(self._workspace),
             *(
                 value
                 for feature in _DISABLED_CODEX_FEATURES
@@ -2803,9 +2805,19 @@ class CodexIdeaSkillAdapter:
             argv.extend(["resume", native_session_ref, "-"])
         try:
             try:
-                argv = live_native_argv(argv, directory, enabled=isinstance(runner, _CancellableProcessRunner),
-                    force_transport=self._root_agent_kind == "acquisition",
-                    passthrough_exec=self._root_agent_kind == "acquisition" and execution_access_mode == "provided_only")
+                argv = live_native_argv(
+                    argv,
+                    directory,
+                    enabled=isinstance(runner, _CancellableProcessRunner),
+                    force_transport=self._root_agent_kind in {"acquisition", "companion"},
+                    passthrough_exec=(
+                        self._root_agent_kind == "companion"
+                        or (
+                            self._root_agent_kind == "acquisition"
+                            and execution_access_mode == "provided_only"
+                        )
+                    ),
+                )
             except (OSError, ValueError, KeyError, TypeError, ProviderSupervisorError) as error:
                 raise IdeaSkillUnavailable("codex_operation_spool_invalid") from error
             environment = (
