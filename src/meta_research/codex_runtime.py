@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 
 # Visible models returned by Codex CLI 0.169.0's ``model/list`` endpoint on
 # 2026-11-21. Keep the tuple ordered like the CLI so the Web selector and the
@@ -80,3 +82,57 @@ CODEX_REASONING_SUMMARY_CONFIG = f'model_reasoning_summary="{CODEX_REASONING_SUM
 CODEX_REASONING_EFFORT_BINDING = (
     f"codex-effective:reasoning.effort={CODEX_REASONING_EFFORT}"
 )
+
+SUPPORTED_CODEX_SERVICE_TIERS: tuple[str, ...] = (
+    "fast",
+    "priority",
+    "ultrafast",
+    "standard",
+)
+DEFAULT_CODEX_SERVICE_TIER = "fast"
+
+
+def _configured_service_tier() -> str:
+    raw = os.environ.get("META_RESEARCH_CODEX_SERVICE_TIER")
+    if raw is None or not raw.strip():
+        return DEFAULT_CODEX_SERVICE_TIER
+    normalized = raw.strip().lower()
+    if normalized not in SUPPORTED_CODEX_SERVICE_TIERS:
+        supported = ", ".join(SUPPORTED_CODEX_SERVICE_TIERS)
+        raise ValueError(
+            f"Unsupported META_RESEARCH_CODEX_SERVICE_TIER={raw!r}; expected one of: {supported}"
+        )
+    return normalized
+
+
+CODEX_SERVICE_TIER = _configured_service_tier()
+
+
+def read_codex_fast_mode(workspace: Path | str | None = None) -> bool:
+    """Read next-turn Codex Fast preference from user-preferences.json without altering immutable bindings."""
+
+    if workspace is None:
+        return True
+    current = Path(workspace).absolute()
+    for directory in (current, *current.parents):
+        if (directory / "data-root.json").is_file():
+            try:
+                preference = json.loads(
+                    (directory / "user-preferences.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                return True
+            if isinstance(preference, dict) and isinstance(
+                preference.get("codex_fast_mode"), bool
+            ):
+                return preference["codex_fast_mode"]
+            return True
+    return True
+
+
+def codex_service_tier_arguments(workspace: Path | str | None = None) -> tuple[str, ...]:
+    """Return Codex CLI service_tier flags for the next turn when fast mode is enabled."""
+
+    if CODEX_SERVICE_TIER == "standard" or not read_codex_fast_mode(workspace):
+        return ()
+    return ("--config", f'service_tier="{CODEX_SERVICE_TIER}"')

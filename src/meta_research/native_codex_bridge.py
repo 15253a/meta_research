@@ -16,13 +16,20 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from meta_research.owners.common import canonical_hash
 from meta_research.human_guidance import live_guidance_prompt
 
 from meta_research.provider_supervisor import (
-    read_transport_key_for_operation, read_transport_envelope, write_transport_envelope, read_supervisor_request,
+    ProviderSupervisorError,
+    read_transport_key_for_operation,
+    read_transport_envelope,
+    write_transport_envelope,
+    read_supervisor_request,
+    sealed_transport_envelope,
+    transport_canonical_json,
 )
 
 
@@ -31,8 +38,26 @@ MAX_STDOUT_LINE_BYTES = 64 * 1024 * 1024
 DEFAULT_TURN_IDLE_TIMEOUT_SECONDS = 900.0
 DEFAULT_TURN_ACTIVE_TOOL_IDLE_TIMEOUT_SECONDS = 3600.0
 DEFAULT_TURN_INTERRUPT_GRACE_SECONDS = 2.0
+DEFAULT_RECONNECT_RETRY_SECONDS = 30.0
+MAX_RECONNECT_RETRY_ATTEMPTS = 24
 _READ_CHUNK_BYTES = 65536
-_ACTIVE_TOOL_ITEM_TYPES = frozenset({"commandExecution", "collabAgentToolCall", "mcpToolCall"})
+_ACTIVE_TOOL_ITEM_TYPES = frozenset({"commandExecution", "collabAgentToolCall", "mcpToolCall", "webSearch"})
+_EXEC_ACTIVE_TOOL_ITEM_TYPES = frozenset({"command_execution", "mcp_tool_call", "collab_tool_call", "web_search"})
+_RECONNECT_CONTINUE_PROMPT = (
+    "上一轮因上游容量波动中断，请基于当前线程中已有的全部指令、上下文与进展继续完成本回合任务并按要求输出最终结果。"
+)
+_RECONNECT_ERROR_MARKERS = (
+    "reconnecting",
+    "at capacity",
+    "too many requests",
+    "temporarily unavailable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "overloaded",
+    "rate limit",
+    "rate_limit",
+)
 _HTTP_CAPACITY_STATUS_RE = re.compile(
     r"(?:\b(?:http|status|code|error|err)\s*[:=_\-/ ]*\s*(?:429|529)\b"
     r"|\b(?:429|529)\s+(?:too many requests|overloaded|rate limit|capacity)\b)"
@@ -279,6 +304,97 @@ class NativeTerminalTurnError(RuntimeError):
         self.classification = classification
 
 
+def _is_reconnect_error_text(message: str | None) -> bool:
+    if not isinstance(message, str) or not message:
+        return False
+    lowered = message.lower()
+    return (
+        any(marker in lowered for marker in _RECONNECT_ERROR_MARKERS)
+        or bool(_HTTP_CAPACITY_STATUS_RE.search(lowered))
+        or bool(_HTTP_TRANSIENT_STATUS_RE.search(lowered))
+    )
+
+
+def _replace_transport_envelope(
+    path: Path, payload: dict[str, object], key: bytes
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = transport_canonical_json(sealed_transport_envelope(payload, key))
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _read_known_turn(directory: Path, key: bytes) -> dict[str, object] | None:
+    for name in ("native-active-turn-id.json", "native-turn-id.json"):
+        candidate = directory / name
+        if candidate.exists():
+            return read_transport_envelope(candidate, key)
+    return None
+
+
+def _build_exec_resume_argv(command: list[str], thread_id: str) -> list[str]:
+    if len(command) >= 3 and command[-3] == "resume" and command[-1] == "-":
+        return [*command[:-2], thread_id, "-"]
+    if command and command[-1] == "-":
+        return [*command[:-1], "resume", thread_id, "-"]
+    return [*command, "resume", thread_id]
+
+
+def _terminate_exec_process(proc: subprocess.Popen[bytes]) -> int:
+    if proc.poll() is not None:
+        return proc.returncode
+    if os.name == "posix":
+        pgid = proc.pid
+        waitid = getattr(os, "waitid", None)
+        wnowait = getattr(os, "WNOWAIT", 0)
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            proc.terminate()
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            # Inspect without reaping proc.pid while grandchildren in pgid may still run.
+            if waitid is not None and wnowait:
+                try:
+                    info = waitid(os.P_PID, pgid, os.WEXITED | wnowait | os.WNOHANG)
+                    if info is not None:
+                        break
+                except ChildProcessError:
+                    break
+            elif proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if proc.poll() is None:
+                proc.kill()
+        if proc.poll() is None:
+            return proc.wait(timeout=5)
+        return proc.returncode
+    proc.terminate()
+    try:
+        return proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait(timeout=5)
+
+
 class NativeCodexBridge:
     def __init__(
         self,
@@ -289,6 +405,8 @@ class NativeCodexBridge:
         turn_idle_timeout_seconds: float | None = None,
         turn_active_tool_idle_timeout_seconds: float | None = None,
         turn_interrupt_grace_seconds: float | None = None,
+        reconnect_retry_seconds: float | None = None,
+        max_reconnect_retries: int | None = None,
         max_stdout_bytes: int | None = None,
         max_stdout_line_bytes: int | None = None,
     ):
@@ -307,6 +425,7 @@ class NativeCodexBridge:
         self._reader_stop = threading.Event()
         self._seen = set()
         self._next_reconcile = {}
+        self._prior_turn_ids: set[str] = set()
         self._active_item_ids: set[str] = set()
         self._anonymous_active_items = 0
         self.process = None
@@ -335,6 +454,19 @@ class NativeCodexBridge:
             if turn_interrupt_grace_seconds is None
             else turn_interrupt_grace_seconds
         )
+        self.reconnect_retry_seconds = (
+            float(DEFAULT_RECONNECT_RETRY_SECONDS)
+            if reconnect_retry_seconds is None
+            else float(reconnect_retry_seconds)
+        )
+        self.max_reconnect_retries = (
+            MAX_RECONNECT_RETRY_ATTEMPTS
+            if max_reconnect_retries is None
+            else int(max_reconnect_retries)
+        )
+        self._reconnect_since: float | None = None
+        self._reconnect_retries = 0
+        self._turn_start_parameters: dict[str, object] | None = None
         self.max_stdout_bytes = (
             _env_positive_int("META_RESEARCH_NATIVE_MAX_STDOUT_BYTES", MAX_STDOUT_BYTES)
             if max_stdout_bytes is None
@@ -427,8 +559,28 @@ class NativeCodexBridge:
             return
         if self.thread_id is not None and params.get("threadId", self.thread_id) != self.thread_id:
             return
+        if method == "turn/completed":
+            turn = params.get("turn", {})
+            completed_turn_id = turn.get("id") if isinstance(turn, dict) else None
+            if isinstance(completed_turn_id, str) and completed_turn_id in self._prior_turn_ids:
+                return
+            if self.turn_id is not None and completed_turn_id != self.turn_id:
+                raise ValueError("native_turn_identity_mismatch")
+        else:
+            event_turn_id = (
+                params.get("turn", {}).get("id")
+                if method == "turn/started" and isinstance(params.get("turn"), dict)
+                else params.get("turnId")
+            )
+            if isinstance(event_turn_id, str) and (
+                event_turn_id in self._prior_turn_ids
+                or (self.turn_id is not None and event_turn_id != self.turn_id)
+            ):
+                return
         if method != "error":
             self._last_activity = time.monotonic()
+            if isinstance(method, str) and method.startswith("item/"):
+                self._reconnect_since = None
             if method != "turn/completed":
                 # Real forward progress supersedes any earlier recovered transient error.
                 self.last_error = None
@@ -499,6 +651,13 @@ class NativeCodexBridge:
             }
             if classification is not None:
                 event["classification"] = classification
+            is_reconnect_notice = (
+                bool(will_retry)
+                or classification == "upstream_transient"
+                or _is_reconnect_error_text(message)
+            )
+            if is_reconnect_notice and self._reconnect_since is None:
+                self._reconnect_since = time.monotonic()
             self.last_error = event
             self.last_error_classification = classification
             _emit(event)
@@ -538,15 +697,16 @@ class NativeCodexBridge:
     def _save_state(self, path, value):
         write_transport_envelope(path, value, self.key)
 
-    def _observed_input(self, command_id, text):
+    def _observed_input(self, command_id, text, *, turn_id: str | None = None):
+        target_turn_id = self.turn_id if turn_id is None else turn_id
         cursor, visited = None, set()
         while True:
             result = self.request("thread/items/list", {"threadId": self.thread_id,
-                "turnId": self.turn_id, "limit": 100, "sortDirection": "desc", "cursor": cursor})
+                "turnId": target_turn_id, "limit": 100, "sortDirection": "desc", "cursor": cursor})
             if not isinstance(result, dict):
                 raise ValueError("native_input_reconciliation_invalid")
             for entry in result.get("data", []):
-                if entry.get("turnId") != self.turn_id:
+                if entry.get("turnId") != target_turn_id:
                     raise ValueError("native_turn_identity_mismatch")
                 item = entry.get("item", {})
                 if (item.get("type") == "userMessage" and item.get("clientId") == command_id
@@ -560,6 +720,45 @@ class NativeCodexBridge:
                 raise ValueError("native_input_cursor_invalid")
             visited.add(cursor)
 
+    def _reconcile_interrupted_turn_guidance(self, interrupted_turn_id: str) -> None:
+        guidance_dir = self.directory / "live-guidance"
+        if not guidance_dir.is_dir():
+            return
+        for path in sorted(guidance_dir.glob("*.sending")):
+            command_id = path.stem
+            result_path = path.with_suffix(".receipt")
+            if result_path.exists():
+                self._seen.add(command_id)
+                continue
+            try:
+                sent = read_transport_envelope(path, self.key)
+            except (OSError, ValueError, ProviderSupervisorError):
+                continue
+            if (
+                set(sent) != {"id", "thread_id", "turn_id", "text"}
+                or sent["id"] != command_id
+                or sent["thread_id"] != self.thread_id
+                or sent["turn_id"] != interrupted_turn_id
+                or not isinstance(sent["text"], str)
+                or not sent["text"]
+            ):
+                continue
+            try:
+                observed = self._observed_input(
+                    command_id, sent["text"], turn_id=interrupted_turn_id
+                )
+            except (ValueError, TimeoutError, EOFError, NativeRpcError, OSError):
+                continue
+            self._save_state(
+                result_path,
+                {
+                    **sent,
+                    "status": "accepted" if observed else "not_delivered",
+                    "reconciled": True,
+                },
+            )
+            self._seen.add(command_id)
+
     def poll_guidance(self):
         if not self.thread_id or not self.turn_id or self.terminal is not None:
             return
@@ -567,6 +766,7 @@ class NativeCodexBridge:
         if closed.exists():
             read_transport_envelope(closed, self.key)
             return
+        valid_turn_ids = {tid for tid in (self.turn_id, *self._prior_turn_ids) if tid}
         commands = [(path, read_transport_envelope(path, self.key))
                     for path in (self.directory / "live-guidance").glob("*.json")]
         for path, command in sorted(commands,
@@ -596,12 +796,20 @@ class NativeCodexBridge:
                 sent = read_transport_envelope(sending_path, self.key)
                 if (set(sent) != {"id", "thread_id", "turn_id", "text"}
                         or sent["id"] != command_id or sent["thread_id"] != self.thread_id
-                        or sent["turn_id"] != self.turn_id
+                        or sent["turn_id"] not in valid_turn_ids
                         or not isinstance(sent["text"], str) or not sent["text"]):
                     raise ValueError("native_guidance_send_identity_invalid")
-                observed = self._observed_input(command_id, sent["text"])
+                observed = self._observed_input(
+                    command_id, sent["text"], turn_id=sent["turn_id"]
+                )
                 if observed:
                     self._save_state(result_path, {**sent, "status": "accepted", "reconciled": True})
+                    self._seen.add(command_id)
+                elif sent["turn_id"] in self._prior_turn_ids:
+                    self._save_state(
+                        result_path,
+                        {**sent, "status": "not_delivered", "reconciled": True},
+                    )
                     self._seen.add(command_id)
                 # Absence from a live or partial history is no proof of failed
                 # delivery. Keep the original send unresolved; never retransmit.
@@ -686,6 +894,17 @@ class NativeCodexBridge:
                 raise ValueError("native_turn_identity_missing")
             self._save_state(self.directory / "native-turn-id.json", {"thread_id": self.thread_id,
                 "turn_id": self.turn_id, "client_user_message_id": input_id})
+            self._turn_start_parameters = dict(parameters)
+            _replace_transport_envelope(
+                self.directory / "native-active-turn-id.json",
+                {
+                    "thread_id": self.thread_id,
+                    "turn_id": self.turn_id,
+                    "client_user_message_id": input_id,
+                    "attempt": 0,
+                },
+                self.key,
+            )
             self._last_activity = time.monotonic()
             while self.terminal is None:
                 self.poll_guidance()
@@ -696,6 +915,71 @@ class NativeCodexBridge:
                 if record is not None:
                     self.notification(record)
                 has_active_tool = bool(self._active_item_ids) or self._anonymous_active_items > 0
+                if (
+                    self.terminal is None
+                    and not has_active_tool
+                    and self._reconnect_since is not None
+                    and self.reconnect_retry_seconds > 0
+                    and self._reconnect_retries < self.max_reconnect_retries
+                    and (time.monotonic() - self._reconnect_since) >= self.reconnect_retry_seconds
+                ):
+                    elapsed = time.monotonic() - self._reconnect_since
+                    self._reconnect_retries += 1
+                    _emit({
+                        "type": "meta_research.native_reconnect_retry",
+                        "thread_id": self.thread_id,
+                        "turn_id": self.turn_id,
+                        "attempt": self._reconnect_retries,
+                        "elapsed_seconds": round(elapsed, 3),
+                    })
+                    self._interrupt_turn_best_effort()
+                    if self.terminal is None:
+                        self.last_error_classification = "upstream_transient"
+                        aborted = True
+                        raise TimeoutError("native_reconnect_interrupt_unconfirmed")
+                    if self.terminal.get("status") != "interrupted":
+                        break
+                    interrupted_turn_id = self.turn_id
+                    if isinstance(interrupted_turn_id, str) and interrupted_turn_id:
+                        self._reconcile_interrupted_turn_guidance(interrupted_turn_id)
+                        self._prior_turn_ids.add(interrupted_turn_id)
+                    self._reconnect_since = None
+                    self.terminal = None
+                    self.turn_id = None
+                    self.last_message = None
+                    self.last_error = None
+                    self.last_error_classification = None
+                    self._active_item_ids.clear()
+                    self._anonymous_active_items = 0
+                    retry_input_id = "native_input_" + canonical_hash({
+                        "directory": str(self.directory),
+                        "prompt": self.prompt,
+                        "reconnect_attempt": self._reconnect_retries,
+                    })
+                    next_parameters = {
+                        **(self._turn_start_parameters or {"threadId": self.thread_id}),
+                        "threadId": self.thread_id,
+                        "clientUserMessageId": retry_input_id,
+                        "input": [{"type": "text", "text": _RECONNECT_CONTINUE_PROMPT}],
+                    }
+                    retry_result = self.request("turn/start", next_parameters)
+                    retry_turn = retry_result.get("turn", {}) if isinstance(retry_result, dict) else {}
+                    if self.turn_id is None:
+                        self.turn_id = retry_turn.get("id")
+                    if not isinstance(self.turn_id, str) or not self.turn_id:
+                        raise ValueError("native_turn_identity_missing")
+                    _replace_transport_envelope(
+                        self.directory / "native-active-turn-id.json",
+                        {
+                            "thread_id": self.thread_id,
+                            "turn_id": self.turn_id,
+                            "client_user_message_id": retry_input_id,
+                            "attempt": self._reconnect_retries,
+                        },
+                        self.key,
+                    )
+                    self._last_activity = time.monotonic()
+                    continue
                 effective_idle_timeout = (
                     self.turn_active_tool_idle_timeout_seconds
                     if has_active_tool and self.turn_active_tool_idle_timeout_seconds is not None
@@ -798,8 +1082,7 @@ class NativeCodexBridge:
 
     def read_original_turn(self):
         start = read_transport_envelope(self.directory / "native-turn-start.json", self.key)
-        known_path = self.directory / "native-turn-id.json"
-        known = read_transport_envelope(known_path, self.key) if known_path.exists() else None
+        known = _read_known_turn(self.directory, self.key)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=sys.stderr.buffer, bufsize=0)
         self._reader_stop.clear()
@@ -835,9 +1118,22 @@ class NativeCodexBridge:
             messages = [item.get("text") for item in turn.get("items", []) if item.get("type") == "agentMessage"]
             if turn["status"] == "completed" and (not messages or not isinstance(messages[-1], str)):
                 return False
-            self._save_state(self.directory / "native-reconciled.json", {
-                "start_hash": canonical_hash(start), "thread_id": thread["id"],
-                "turn": turn, "last_message": messages[-1] if messages else None})
+            prior_turns = [
+                candidate
+                for candidate in thread.get("turns", [])
+                if isinstance(candidate, dict)
+                and candidate.get("id") != turn.get("id")
+                and candidate.get("status") in {"completed", "failed", "interrupted"}
+            ]
+            reconciled_payload: dict[str, object] = {
+                "start_hash": canonical_hash(start),
+                "thread_id": thread["id"],
+                "turn": turn,
+                "last_message": messages[-1] if messages else None,
+            }
+            if prior_turns:
+                reconciled_payload["prior_turns"] = prior_turns
+            self._save_state(self.directory / "native-reconciled.json", reconciled_payload)
             return True
         except BaseException:
             aborted = True
@@ -924,9 +1220,8 @@ def reconcile_native_operation(directory):
     status = turn["status"]
     if status == "completed" and not isinstance(recovered.get("last_message"), str):
         raise ValueError("native_reconciliation_message_invalid")
-    known_path = directory / "native-turn-id.json"
-    if known_path.exists():
-        known = read_transport_envelope(known_path, key)
+    known = _read_known_turn(directory, key)
+    if known is not None:
         if known.get("thread_id") != recovered["thread_id"] or known.get("turn_id") != turn["id"]:
             raise ValueError("native_reconciliation_identity_invalid")
     events = [{"type": "thread.started", "thread_id": recovered["thread_id"]}]
@@ -997,14 +1292,24 @@ def _valid_supervised_result_destination(
     return False
 
 
-def _strict_exec(argv, args, key):
+def _strict_exec(
+    argv,
+    args,
+    key,
+    *,
+    reconnect_retry_seconds: float | None = None,
+    max_reconnect_retries: int | None = None,
+):
     """Preserve exec policy; attest only its exact, output-free resume rejection."""
     if (len(argv) < 3 or argv[1] != "exec" or argv.count("--output-last-message") != 1
         or argv.count("--output-schema") != 1):
         raise ValueError("native_codex_exec_arguments_invalid")
     directory = args.operation_directory
     original_result = argv[argv.index("--output-last-message") + 1]
-    if (original_result != str(directory / "last-message.json")
+    if (original_result not in {
+            str(directory / "last-message.json"),
+            str((directory / "last-message.json").resolve()),
+        }
         or args.output_schema is None
         or str(args.output_schema) != argv[argv.index("--output-schema") + 1]
         or args.output_last_message is None):
@@ -1015,6 +1320,16 @@ def _strict_exec(argv, args, key):
         raise ValueError("native_result_path_conflict")
     command = list(argv)
     command[command.index("--output-last-message") + 1] = str(destination)
+    effective_reconnect_seconds = (
+        float(DEFAULT_RECONNECT_RETRY_SECONDS)
+        if reconnect_retry_seconds is None
+        else float(reconnect_retry_seconds)
+    )
+    effective_max_retries = (
+        MAX_RECONNECT_RETRY_ATTEMPTS
+        if max_reconnect_retries is None
+        else int(max_reconnect_retries)
+    )
     # Inherit stdin/cwd/environment and the supervisor's provider process group.
     # Do not consume/rewrite the prompt or translate any exec permission option.
     process = None
@@ -1026,83 +1341,370 @@ def _strict_exec(argv, args, key):
         # The supervisor signals our whole group. Stay alive long enough to
         # reap the exec child, instead of leaving it orphaned during shutdown.
         if process is not None and process.poll() is None:
-            process.terminate()
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except OSError:
+                    process.terminate()
+            else:
+                process.terminate()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    prompt_bytes = sys.stdin.buffer.read()
     if stopped:
         return 70
-    process = subprocess.Popen(command, stdin=sys.stdin.buffer, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, bufsize=0)
-    if stopped and process.poll() is None:
-        process.terminate()
-    stderr = bytearray()
-    stdout_bytes = 0
     max_stdout_bytes = _env_positive_int("META_RESEARCH_NATIVE_MAX_STDOUT_BYTES", MAX_STDOUT_BYTES)
-    complete = [False, False]
-    errors = []
-    stderr_overflow = False
-    stdout_overflow = False
+    committed_stdout_bytes = 0
+    had_progress_ever = False
+    committed_thread_id: str | None = None
+    attempt_command = list(command)
+    attempt_stdin_bytes = prompt_bytes
+    attempt = 0
 
-    def drain(stream, index):
-        nonlocal stdout_bytes, stderr_overflow, stdout_overflow
-        try:
-            while chunk := stream.read(65536):
-                if index == 0:
-                    if stdout_overflow:
-                        continue
-                    remaining = max_stdout_bytes - stdout_bytes
-                    if len(chunk) > remaining:
-                        if remaining > 0:
-                            sys.stdout.buffer.write(chunk[:remaining])
-                            sys.stdout.buffer.flush()
-                            stdout_bytes += remaining
-                        stdout_overflow = True
-                        errors.append(ValueError("native_provider_stream_limit"))
-                        if process is not None and process.poll() is None:
-                            process.terminate()
-                        continue
-                    stdout_bytes += len(chunk)
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                elif len(stderr) + len(chunk) <= 4096 and not stderr_overflow:
-                    stderr.extend(chunk)
-                else:
-                    # Drain the rest without retaining it; overflow is never
-                    # proof and must not deadlock the provider on its stderr.
-                    stderr_overflow = True
-            complete[index] = True
-        except (OSError, ValueError) as error:
-            errors.append(error)
-
-    drainers = [threading.Thread(target=drain, args=(stream, index), daemon=True)
-                for index, stream in enumerate((process.stdout, process.stderr))]
-    for drainer in drainers:
-        drainer.start()
     while True:
-        try:
-            returncode = process.wait(timeout=0.2)
-            break
-        except subprocess.TimeoutExpired:
-            if stopped or stdout_overflow:
-                if process.poll() is None:
-                    process.terminate()
+        process = subprocess.Popen(
+            attempt_command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            start_new_session=(os.name == "posix"),
+        )
+        attempt_process = process
+        if stopped and attempt_process.poll() is None:
+            if os.name == "posix":
                 try:
-                    returncode = process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    returncode = process.wait(timeout=5)
+                    os.killpg(attempt_process.pid, signal.SIGTERM)
+                except OSError:
+                    attempt_process.terminate()
+            else:
+                attempt_process.terminate()
+        state_lock = threading.Lock()
+        pending_lines: list[bytes] = []
+        pending_bytes = 0
+        attempt_thread_id: str | None = None
+        had_progress_in_attempt = False
+        turn_completed_in_attempt = False
+        active_item_ids: set[str] = set()
+        anonymous_active_items = 0
+        reconnect_since: float | None = None
+        stderr = bytearray()
+        complete = [False, False]
+        errors: list[BaseException] = []
+        stderr_overflow = False
+        stdout_overflow = False
+
+        def feed_stdin(stream, data: bytes) -> None:
+            try:
+                if stream is not None:
+                    if data:
+                        stream.write(data)
+                    stream.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+        def _process_stdout_piece(piece: bytes) -> None:
+            nonlocal committed_stdout_bytes, pending_bytes, attempt_thread_id
+            nonlocal had_progress_in_attempt, had_progress_ever, committed_thread_id
+            nonlocal turn_completed_in_attempt
+            nonlocal anonymous_active_items, reconnect_since, stdout_overflow
+            if not piece:
+                return
+            try:
+                event = json.loads(piece.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                event = None
+            with state_lock:
+                if stdout_overflow:
+                    return
+                remaining = max_stdout_bytes - (committed_stdout_bytes + pending_bytes)
+                if len(piece) > remaining:
+                    if had_progress_ever and remaining > 0:
+                        if pending_lines:
+                            for pending in pending_lines:
+                                sys.stdout.buffer.write(pending)
+                                committed_stdout_bytes += len(pending)
+                            pending_lines.clear()
+                            pending_bytes = 0
+                            remaining = max_stdout_bytes - committed_stdout_bytes
+                        if remaining > 0:
+                            sys.stdout.buffer.write(piece[:remaining])
+                            sys.stdout.buffer.flush()
+                            committed_stdout_bytes += remaining
+                    stdout_overflow = True
+                    errors.append(ValueError("native_provider_stream_limit"))
+                    if attempt_process.poll() is None:
+                        attempt_process.terminate()
+                    return
+                if isinstance(event, dict):
+                    event_type = event.get("type")
+                    if (
+                        event_type == "thread.started"
+                        and isinstance(event.get("thread_id"), str)
+                        and event["thread_id"]
+                    ):
+                        attempt_thread_id = event["thread_id"]
+                        if had_progress_ever and committed_thread_id is None:
+                            committed_thread_id = attempt_thread_id
+                    elif event_type in {"item.started", "item.updated", "item.completed"}:
+                        item = event.get("item")
+                        if (
+                            event_type in {"item.started", "item.completed"}
+                            and isinstance(item, dict)
+                            and item.get("type") in _EXEC_ACTIVE_TOOL_ITEM_TYPES
+                        ):
+                            item_id = item.get("id")
+                            if event_type == "item.started":
+                                if isinstance(item_id, str) and item_id:
+                                    active_item_ids.add(item_id)
+                                else:
+                                    anonymous_active_items += 1
+                            else:
+                                if isinstance(item_id, str) and item_id:
+                                    active_item_ids.discard(item_id)
+                                elif anonymous_active_items > 0:
+                                    anonymous_active_items -= 1
+                        had_progress_in_attempt = True
+                        reconnect_since = None
+                        if not had_progress_ever:
+                            had_progress_ever = True
+                            if attempt_thread_id is not None:
+                                committed_thread_id = attempt_thread_id
+                    elif event_type == "turn.completed":
+                        had_progress_in_attempt = True
+                        turn_completed_in_attempt = True
+                        reconnect_since = None
+                        if not had_progress_ever:
+                            had_progress_ever = True
+                            if attempt_thread_id is not None:
+                                committed_thread_id = attempt_thread_id
+                    elif event_type == "error":
+                        error_obj = event.get("error")
+                        msg = (
+                            event.get("message")
+                            if isinstance(event.get("message"), str)
+                            else (
+                                error_obj.get("message")
+                                if isinstance(error_obj, dict) and isinstance(error_obj.get("message"), str)
+                                else None
+                            )
+                        )
+                        will_retry = (
+                            event.get("will_retry")
+                            if isinstance(event.get("will_retry"), bool)
+                            else None
+                        )
+                        classification = classify_native_error(event, will_retry=will_retry)
+                        if (
+                            bool(will_retry)
+                            or classification == "upstream_transient"
+                            or _is_reconnect_error_text(msg)
+                        ) and reconnect_since is None:
+                            reconnect_since = time.monotonic()
+                if had_progress_ever:
+                    if pending_lines:
+                        for pending in pending_lines:
+                            sys.stdout.buffer.write(pending)
+                            committed_stdout_bytes += len(pending)
+                        pending_lines.clear()
+                        pending_bytes = 0
+                    sys.stdout.buffer.write(piece)
+                    sys.stdout.buffer.flush()
+                    committed_stdout_bytes += len(piece)
+                else:
+                    pending_lines.append(piece)
+                    pending_bytes += len(piece)
+
+        def drain(stream, index):
+            nonlocal committed_stdout_bytes, stderr_overflow, stdout_overflow, reconnect_since
+            try:
+                if index == 0:
+                    line_buffer = bytearray()
+                    while chunk := stream.read(65536):
+                        with state_lock:
+                            if stdout_overflow:
+                                continue
+                            remaining_total = max_stdout_bytes - (committed_stdout_bytes + pending_bytes)
+                            if b"\n" not in chunk and len(line_buffer) + len(chunk) > remaining_total:
+                                if had_progress_ever and remaining_total > 0:
+                                    combined = bytes(line_buffer) + chunk
+                                    sys.stdout.buffer.write(combined[:remaining_total])
+                                    sys.stdout.buffer.flush()
+                                    committed_stdout_bytes += remaining_total
+                                stdout_overflow = True
+                                errors.append(ValueError("native_provider_stream_limit"))
+                                if attempt_process.poll() is None:
+                                    attempt_process.terminate()
+                                line_buffer.clear()
+                                continue
+                        line_buffer.extend(chunk)
+                        while (newline_pos := line_buffer.find(b"\n")) != -1:
+                            piece = bytes(line_buffer[: newline_pos + 1])
+                            del line_buffer[: newline_pos + 1]
+                            _process_stdout_piece(piece)
+                    if line_buffer:
+                        _process_stdout_piece(bytes(line_buffer))
+                        line_buffer.clear()
+                else:
+                    while chunk := stream.read(65536):
+                        try:
+                            chunk_text = chunk.decode("utf-8", errors="replace")
+                        except Exception:
+                            chunk_text = ""
+                        with state_lock:
+                            if _is_reconnect_error_text(chunk_text) and reconnect_since is None:
+                                reconnect_since = time.monotonic()
+                            if len(stderr) + len(chunk) <= 4096 and not stderr_overflow:
+                                stderr.extend(chunk)
+                            else:
+                                # Drain the rest without retaining it; overflow is never
+                                # proof and must not deadlock the provider on its stderr.
+                                stderr_overflow = True
+                complete[index] = True
+            except (OSError, ValueError) as error:
+                errors.append(error)
+
+        feeder = threading.Thread(
+            target=feed_stdin,
+            args=(process.stdin, attempt_stdin_bytes),
+            daemon=True,
+        )
+        drainers = [
+            threading.Thread(target=drain, args=(stream, index), daemon=True)
+            for index, stream in enumerate((process.stdout, process.stderr))
+        ]
+        feeder.start()
+        for drainer in drainers:
+            drainer.start()
+
+        retry_triggered = False
+        while True:
+            try:
+                returncode = process.wait(timeout=0.05)
                 break
-    for drainer in drainers:
-        drainer.join(timeout=1)
+            except subprocess.TimeoutExpired:
+                with state_lock:
+                    has_active_tool = bool(active_item_ids) or anonymous_active_items > 0
+                    should_retry = (
+                        not stopped
+                        and not stdout_overflow
+                        and not has_active_tool
+                        and reconnect_since is not None
+                        and effective_reconnect_seconds > 0
+                        and attempt < effective_max_retries
+                        and (not had_progress_ever or committed_thread_id is not None)
+                        and (time.monotonic() - reconnect_since) >= effective_reconnect_seconds
+                    )
+                    snapshot_progress_ever = had_progress_ever
+                    snapshot_thread_id = committed_thread_id if had_progress_ever else None
+                    snapshot_elapsed = (
+                        time.monotonic() - reconnect_since if reconnect_since is not None else 0.0
+                    )
+                    if stopped and not stdout_overflow and pending_lines:
+                        # Controlled supervisor stop escalates SIGTERM->SIGKILL after 0.5s.
+                        # Persist any already-emitted session header before reaping a
+                        # child that may trap SIGTERM.
+                        for pending in pending_lines:
+                            sys.stdout.buffer.write(pending)
+                            committed_stdout_bytes += len(pending)
+                        sys.stdout.buffer.flush()
+                        pending_lines.clear()
+                        pending_bytes = 0
+                if stopped or stdout_overflow or should_retry:
+                    if should_retry and not stopped and not stdout_overflow:
+                        if attempt_process.poll() is None:
+                            returncode = _terminate_exec_process(attempt_process)
+                            retry_triggered = True
+                        else:
+                            returncode = attempt_process.returncode
+                            retry_triggered = (
+                                returncode != 0 and not turn_completed_in_attempt
+                            )
+                    else:
+                        if attempt_process.poll() is None:
+                            attempt_process.terminate()
+                        try:
+                            returncode = attempt_process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            attempt_process.kill()
+                            returncode = attempt_process.wait(timeout=5)
+                    break
+
+        feeder.join(timeout=1)
+        for drainer in drainers:
+            drainer.join(timeout=2)
+
+        with state_lock:
+            finished_cleanly = not turn_completed_in_attempt and returncode != 0
+            pipes_clean = (
+                not any(drainer.is_alive() for drainer in drainers)
+                and not errors
+                and all(complete)
+            )
+            snapshot_progress_ever = had_progress_ever
+            snapshot_thread_id = committed_thread_id if had_progress_ever else None
+
+        if (
+            retry_triggered
+            and not stopped
+            and not stdout_overflow
+            and finished_cleanly
+            and pipes_clean
+            and (not snapshot_progress_ever or snapshot_thread_id is not None)
+        ):
+            attempt += 1
+            if snapshot_progress_ever and snapshot_thread_id:
+                attempt_command = _build_exec_resume_argv(command, snapshot_thread_id)
+                attempt_stdin_bytes = _RECONNECT_CONTINUE_PROMPT.encode("utf-8")
+                retry_event: dict[str, object] = {
+                    "type": "meta_research.exec_reconnect_retry",
+                    "attempt": attempt,
+                    "mode": "resume",
+                    "thread_id": snapshot_thread_id,
+                    "elapsed_seconds": round(snapshot_elapsed, 3),
+                }
+            else:
+                pending_lines.clear()
+                pending_bytes = 0
+                attempt_command = list(command)
+                attempt_stdin_bytes = prompt_bytes
+                retry_event = {
+                    "type": "meta_research.exec_reconnect_retry",
+                    "attempt": attempt,
+                    "mode": "fresh",
+                    "elapsed_seconds": round(snapshot_elapsed, 3),
+                }
+            encoded_retry = (json.dumps(retry_event, ensure_ascii=False) + "\n").encode("utf-8")
+            if committed_stdout_bytes + len(encoded_retry) <= max_stdout_bytes:
+                sys.stdout.buffer.write(encoded_retry)
+                sys.stdout.buffer.flush()
+                committed_stdout_bytes += len(encoded_retry)
+            continue
+
+        if pending_lines and not stdout_overflow:
+            for pending in pending_lines:
+                sys.stdout.buffer.write(pending)
+                committed_stdout_bytes += len(pending)
+            sys.stdout.buffer.flush()
+            pending_lines.clear()
+            pending_bytes = 0
+        break
+
     if stopped or errors or not all(complete):
         # The outer supervisor owns descendant cleanup and the signed terminal
         # reason. Incomplete pipes cannot authorize a replacement.
         return 70
-    native = argv[-2] if argv[-3] == "resume" and argv[-1] == "-" else None
+    native = argv[-2] if len(argv) >= 3 and argv[-3] == "resume" and argv[-1] == "-" else None
     expected = ("Error: thread/resume: thread/resume failed: no rollout found for thread id "
                 + str(native) + " (code -32600)\n").encode("utf-8")
-    if returncode != 1 or native is None or stdout_bytes or stderr_overflow or bytes(stderr) != expected:
+    if attempt != 0 or returncode != 1 or native is None or committed_stdout_bytes or stderr_overflow or bytes(stderr) != expected:
         return returncode
     version = subprocess.run([command[0], "--version"], capture_output=True, text=True, timeout=10)
     from meta_research.native_guidance import sealed_native_cli_version
@@ -1111,7 +1713,7 @@ def _strict_exec(argv, args, key):
         return returncode
     proof = {"source": "exec", "method": "thread/resume", "thread_id": native,
         "error": {"code": -32600, "message": "no rollout found for thread id " + native},
-        "exec_returncode": returncode, "exec_stdout_bytes": stdout_bytes,
+        "exec_returncode": returncode, "exec_stdout_bytes": committed_stdout_bytes,
         "exec_stderr": stderr.decode("utf-8"), "provider_version_output": version.stdout.strip(),
         "provider_argv_hash": canonical_hash(argv),
         "supervisor_invocation_hash": request["invocation_hash"]}

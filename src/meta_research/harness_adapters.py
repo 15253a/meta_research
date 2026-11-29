@@ -28,6 +28,7 @@ from meta_research.codex_runtime import (
     CODEX_LOCKED_VERSION, DEFAULT_CODEX_CLI_VERSION, SUPPORTED_CODEX_CLI_VERSIONS,
     CODEX_REASONING_SUMMARY_CONFIG,
     codex_root_reasoning_preset_config,
+    codex_service_tier_arguments,
 )
 from meta_research.codex_ledger import CodexHomeLedgerReader
 from meta_research.owners.common import canonical_hash, canonical_json
@@ -1159,6 +1160,7 @@ class CodexHarnessAdapter(_NativeCliHarnessAdapter):
             codex_root_reasoning_preset_config(invocation.model_ref),
             "--config",
             CODEX_REASONING_SUMMARY_CONFIG,
+            *codex_service_tier_arguments(self._workspace),
             "--config",
             "mcp_servers={}",
             "--sandbox",

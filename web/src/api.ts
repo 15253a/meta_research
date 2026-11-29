@@ -5902,10 +5902,16 @@ async function readResearchJson<T>(path: string, signal?: AbortSignal): Promise<
     window.clearTimeout(timer); signal?.removeEventListener("abort", abort);
   }
 }
-export const fetchOutputLanguage = (signal?: AbortSignal) =>
-  readResearchJson<{ output_language: OutputLanguage }>("/api/v1/preferences", signal);
-export const saveOutputLanguage = (output_language: OutputLanguage) =>
-  writeJson<{ output_language: OutputLanguage }>("/api/v1/preferences", "PUT", { output_language });
+export type UserPreferences = {
+  output_language: OutputLanguage;
+  codex_fast_mode?: boolean;
+};
+export const fetchPreferences = (signal?: AbortSignal) =>
+  readResearchJson<UserPreferences>("/api/v1/preferences", signal);
+export const savePreferences = (preferences: { output_language?: OutputLanguage; codex_fast_mode?: boolean }) =>
+  writeJson<UserPreferences>("/api/v1/preferences", "PUT", preferences);
+export const fetchOutputLanguage = fetchPreferences;
+export const saveOutputLanguage = (output_language: OutputLanguage) => savePreferences({ output_language });
 export function fetchResearchLibrary(entry: ResearchLibraryEntry, questRef: string, query: string, offset: number, signal?: AbortSignal, scope: Record<string, string> = {}) {
   if (scope.formal_ref) {
     const parameters = new URLSearchParams({ quest_ref: questRef, ref: scope.formal_ref });

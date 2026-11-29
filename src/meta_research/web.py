@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlsplit, quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer
 from sqlalchemy.exc import SQLAlchemyError
 
 from meta_research.auth import AuthSession
@@ -95,13 +95,7 @@ PROVIDER_WORKER_WATCHDOG_SECONDS: None = None
 WRITING_DELIVERY_STALL_SECONDS = 910.0
 REASONING_FOLLOWUP_WORKER_WATCHDOG_SECONDS = 30.0
 BACKGROUND_WORKER_STARTUP_GRACE_SECONDS = 0.1
-UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS: tuple[float, ...] = (
-    30.0,
-    60.0,
-    120.0,
-    240.0,
-    480.0,
-)
+UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS: tuple[float, ...] = (30.0,) * 12
 UPSTREAM_FAILURE_PARK_THRESHOLD = len(UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS)
 GENERIC_FAILURE_BACKOFF_BASE_SECONDS = 0.2
 GENERIC_FAILURE_BACKOFF_MAX_SECONDS = 60.0
@@ -857,9 +851,19 @@ class ResearchInputRequest(BaseModel):
     work_materials: WorkMaterialSubmissionRequest | None = None
 
 
-class OutputLanguagePreference(BaseModel):
+class UserPreferencesRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    output_language: Literal["zh","en"]
+    output_language: Literal["zh", "en"] | None = None
+    codex_fast_mode: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def _require_non_empty(self) -> "UserPreferencesRequest":
+        if self.output_language is None and self.codex_fast_mode is None:
+            raise ValueError("preference_update_empty")
+        return self
+
+
+OutputLanguagePreference = UserPreferencesRequest
 
 
 class BundleProviderTransitionRequest(BaseModel):
@@ -1116,6 +1120,7 @@ def create_app(
 
     status_reader = RuntimeStatusReader(runtime._database)
     latest_status_revision: int | None = None
+    preferences_lock = threading.Lock()
     snapshot_queries = SnapshotQueryCoordinator(
         lambda **options: public_snapshot(**options),
         # Worker failures/recovery do not necessarily record an Owner event.
@@ -2717,8 +2722,14 @@ def create_app(
 
     @app.get("/api/v1/preferences")
     def get_preferences() -> dict[str, object]:
+        from meta_research.codex_runtime import read_codex_fast_mode
         from meta_research.system_prompt import read_output_language
-        return {"output_language":read_output_language(runtime.data_root.root)}
+
+        with preferences_lock:
+            return {
+                "output_language": read_output_language(runtime.data_root.root),
+                "codex_fast_mode": read_codex_fast_mode(runtime.data_root.root),
+            }
 
     @app.get("/api/v1/quests/{quest_ref}/runtime-conditions")
     def get_runtime_conditions(quest_ref: str) -> dict[str, object]:
@@ -2768,21 +2779,37 @@ def create_app(
         return saved
 
     @app.put("/api/v1/preferences")
-    def set_preferences(preference: OutputLanguagePreference) -> dict[str, object]:
-        payload = preference.model_dump()
-        import os
+    def set_preferences(preference: UserPreferencesRequest) -> dict[str, object]:
         import tempfile
-        if set(payload)!={"output_language"} or payload["output_language"] not in {"zh","en"}:
-            raise OwnerConflict("output_language_invalid")
-        path=runtime.data_root.root / "user-preferences.json"
-        fd,name=tempfile.mkstemp(prefix=".user-preferences-",dir=path.parent)
-        try:
-            with os.fdopen(fd,"w",encoding="utf-8") as f:
-                json.dump(payload,f);f.flush();os.fsync(f.fileno())
-            os.replace(name,path)
-        finally:
-            if os.path.exists(name):os.unlink(name)
-        return payload
+        from meta_research.codex_runtime import read_codex_fast_mode
+        from meta_research.system_prompt import read_output_language
+
+        updates = preference.model_dump(exclude_none=True)
+        if not updates:
+            raise OwnerConflict("preference_update_empty")
+        with preferences_lock:
+            current_language = read_output_language(runtime.data_root.root)
+            current_fast_mode = read_codex_fast_mode(runtime.data_root.root)
+            payload: dict[str, object] = {
+                "output_language": updates.get("output_language", current_language),
+                "codex_fast_mode": updates.get("codex_fast_mode", current_fast_mode),
+            }
+            if payload["output_language"] not in {"zh", "en"}:
+                raise OwnerConflict("output_language_invalid")
+            if not isinstance(payload["codex_fast_mode"], bool):
+                raise OwnerConflict("codex_fast_mode_invalid")
+            path = runtime.data_root.root / "user-preferences.json"
+            fd, name = tempfile.mkstemp(prefix=".user-preferences-", dir=path.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(name, path)
+            finally:
+                if os.path.exists(name):
+                    os.unlink(name)
+            return payload
 
     @app.post("/api/v1/research-inputs",status_code=201)
     def submit_research_input(request: Request, research_input: ResearchInputRequest) -> dict[str, object]:
