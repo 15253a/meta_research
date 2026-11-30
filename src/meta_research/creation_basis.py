@@ -5,7 +5,7 @@ import copy
 import hashlib
 import json
 import mimetypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -21,6 +21,11 @@ UNDERSTANDING_FIELDS = (
     "material_composition", "work_already_done", "claims_and_conditions",
     "conflicts", "gaps", "unfinished_questions",
 )
+
+SEALED_RETRYABLE_UNDERSTANDING_CODES = frozenset({
+    "creation_understanding_invalid",
+    "creation_reassessment_invalid",
+})
 
 
 @dataclass(frozen=True)
@@ -38,6 +43,7 @@ class InitializationUnderstandingRequest:
     context_generation: int | None = None
     inputs: object | None = None
     reassessment: dict[str, object] | None = None
+    repair_feedback: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -148,7 +154,11 @@ def understanding_schema(*, references=False) -> dict[str, object]:
         statements[key] = {"type": "array", "items": item}
     return {"type": "object", "additionalProperties": False, "properties": {
         **statements,
-        "coverage": {"type": "array", "items": coverage},
+        "coverage": {
+            "type": "array",
+            "items": coverage,
+            "description": "Exactly one coverage entry per registered material reference (unique material_key); merge multiple inspected files from one directory into read_ranges.",
+        },
         "selection": {"type": "array", "items": selection}},
         "required": [*UNDERSTANDING_FIELDS, "coverage", "selection"]}
 
@@ -197,14 +207,79 @@ def revision_schema(*, references=False) -> dict[str, object]:
         "required": ["understanding", "corrections", "search_assessment"]}
 
 
+def _understanding_conflict(code: str, error: Exception) -> OwnerConflict:
+    """Wrap a creation validation failure while preserving its concrete reason."""
+    return OwnerConflict(
+        code,
+        details={"reason": str(error), "error_type": type(error).__name__},
+    )
+
+
+def _validate_coverage_keys(
+    entries: list[dict[str, object]], expected_keys: set[str]
+) -> dict[str, dict[str, object]]:
+    """Verify that coverage lists each registered material_key exactly once."""
+    coverage: dict[str, dict[str, object]] = {}
+    duplicates: list[str] = []
+    for entry in entries:
+        key = str(entry["material_key"])
+        if key in coverage and key not in duplicates:
+            duplicates.append(key)
+        coverage[key] = entry
+    if duplicates:
+        raise ValueError(f"duplicate coverage material_key: {', '.join(duplicates)}")
+    if set(coverage) != expected_keys:
+        missing = sorted(expected_keys - set(coverage))
+        extra = sorted(set(coverage) - expected_keys)
+        raise ValueError(f"coverage material_keys mismatch: missing={missing}, unexpected={extra}")
+    return coverage
+
+
+def accept_understanding_with_single_repair(
+    request: InitializationUnderstandingRequest,
+    *,
+    understand,
+    accept,
+    checkpoint_native=None,
+):
+    """Run understanding and allow at most one same-session repair on schema/reference rejection."""
+    result = understand(request)
+    if checkpoint_native is not None and result.companion_native_session_ref is not None:
+        checkpoint_native(result.companion_native_session_ref)
+    try:
+        return accept(request, result, prior_consumed=(), prior_works=())
+    except OwnerConflict as error:
+        if (
+            error.code not in SEALED_RETRYABLE_UNDERSTANDING_CODES
+            or request.repair_feedback is not None
+            or result.companion_native_session_ref is None
+        ):
+            raise
+        repair_request = replace(
+            request,
+            job_ref=request.job_ref + ":repair",
+            companion_native_session_ref=result.companion_native_session_ref,
+            repair_feedback={"failure_code": error.code, **(error.details or {})},
+        )
+        repair_result = understand(repair_request)
+        if checkpoint_native is not None and repair_result.companion_native_session_ref is not None:
+            checkpoint_native(repair_result.companion_native_session_ref)
+        prior_consumed = () if result.input_identity is None else result.input_identity.consumed
+        prior_works = () if result.work is None else (result.work,)
+        return accept(
+            repair_request,
+            repair_result,
+            prior_consumed=prior_consumed,
+            prior_works=prior_works,
+        )
+
+
 def validate_understanding(value, manifest, read_witness) -> dict[str, object]:
     from jsonschema import Draft202012Validator
     try:
         Draft202012Validator(understanding_schema()).validate(value)
         entries = {entry["material_key"]: entry for entry in manifest["entries"]}
-        coverage = {entry["material_key"]: entry for entry in value["coverage"]}
-        if len(coverage) != len(value["coverage"]) or set(coverage) != set(entries):
-            raise ValueError("coverage")
+        coverage = _validate_coverage_keys(value["coverage"], set(entries))
         checked = set()
 
         def witness(citation):
@@ -222,30 +297,30 @@ def validate_understanding(value, manifest, read_witness) -> dict[str, object]:
         for key, item in coverage.items():
             ranges = item["read_ranges"]
             if item["kind"] == "unread" and ranges or item["kind"] != "unread" and not ranges:
-                raise ValueError("coverage")
+                raise ValueError(f"coverage kind/read_ranges mismatch for {key}")
             if item["kind"] != "read" and not item["unread_description"].strip():
-                raise ValueError("unread")
+                raise ValueError(f"unread_description required for {key}")
             for citation in ranges:
                 if citation["material_key"] != key:
-                    raise ValueError("coverage source")
+                    raise ValueError(f"coverage source mismatch for {key}")
                 witness(citation)
             ordered = sorted((c["offset"], c["offset"] + c["length"]) for c in ranges)
             if any(end > following for (_, end), (following, _) in zip(ordered, ordered[1:])):
-                raise ValueError("overlap")
+                raise ValueError(f"overlapping coverage ranges for {key}")
             if item["kind"] == "read" and (ordered[0][0] != 0 or ordered[-1][1] != entries[key]["bytes"]
                     or any(end != following for (_, end), (following, _) in zip(ordered, ordered[1:]))):
-                raise ValueError("incomplete read")
+                raise ValueError(f"incomplete read coverage for {key}")
         refs = set()
         for field in UNDERSTANDING_FIELDS:
-            for statement in value[field]:
+            for idx, statement in enumerate(value[field]):
                 if statement["ref"] in refs:
-                    raise ValueError("duplicate statement")
+                    raise ValueError(f"duplicate statement ref: {statement['ref']}")
                 refs.add(statement["ref"])
                 if field not in {"material_composition", "gaps", "unfinished_questions"} and not statement["sources"]:
-                    raise ValueError("unsupported content")
+                    raise ValueError(f"unsupported content at {field}[{idx}] ({statement['ref']})")
                 for citation in statement["sources"]:
                     if coverage[citation["material_key"]]["kind"] == "unread":
-                        raise ValueError("unread claim")
+                        raise ValueError(f"unread claim at {field}[{idx}] ({statement['ref']})")
                     witness(citation)
         selection = [item["material_key"] for item in value["selection"]]
         if len(set(selection)) != len(selection) or not set(selection).issubset(entries):
@@ -253,7 +328,7 @@ def validate_understanding(value, manifest, read_witness) -> dict[str, object]:
     except Exception as error:
         if isinstance(error, (OwnerConflict, SemanticMcpError)):
             raise
-        raise OwnerConflict("creation_understanding_invalid") from error
+        raise _understanding_conflict("creation_understanding_invalid", error) from error
     return value
 
 
@@ -337,75 +412,76 @@ def validate_reference_understanding(value, inputs, identity, server_files, hist
         references = {item["reference_ref"]: item for item in inputs.references}
         witnesses = {item.witness_ref: item for item in identity.consumed}
         historical = {item.witness_ref: item for item in historical}
-        coverage = {item["material_key"]: item for item in value["coverage"]}
-        if len(coverage) != len(value["coverage"]) or set(coverage) != set(references):
-            raise ValueError("coverage")
+        coverage = _validate_coverage_keys(value["coverage"], set(references))
 
-        def resolve_citation(citation):
+        def resolve_citation(citation, *, field_path: str):
             token = citation["witness_ref"]
             if token in witnesses:
                 item = witnesses[token]
                 if item.reference_ref not in references:
-                    raise ValueError("witness source")
+                    raise ValueError(f"{field_path} witness source not in current references: {token!r}")
                 return item, False
             host_ref = _resolve_host_reference_ref(token, references)
             if host_ref is not None:
                 return host_ref, True
-            raise ValueError("witness source")
+            raise ValueError(f"{field_path} witness source unresolved: {token!r}")
 
-        for key, item in coverage.items():
-            resolved = [resolve_citation(citation) for citation in item["read_ranges"]]
+        for cov_idx, (key, item) in enumerate(coverage.items()):
+            resolved = [
+                resolve_citation(citation, field_path=f"coverage[{cov_idx}].read_ranges[{r_idx}]")
+                for r_idx, citation in enumerate(item["read_ranges"])
+            ]
             if any((part if is_host else part.reference_ref) != key for part, is_host in resolved):
-                raise ValueError("coverage source")
+                raise ValueError(f"coverage[{cov_idx}] ({key}) read_ranges reference mismatch")
             if item["kind"] == "unread" and resolved or item["kind"] != "unread" and not resolved:
-                raise ValueError("coverage")
+                raise ValueError(f"coverage[{cov_idx}] ({key}) kind/read_ranges mismatch")
             if item["kind"] != "read" and not item["unread_description"].strip():
-                raise ValueError("unread")
+                raise ValueError(f"coverage[{cov_idx}] ({key}) requires non-empty unread_description")
             if item["kind"] == "read":
                 if references[key]["source"]["kind"] != "file":
-                    raise ValueError("directory incomplete")
+                    raise ValueError(f"coverage[{cov_idx}] ({key}) directory incomplete: must use partial or unread")
                 if not any(is_host for _, is_host in resolved):
                     ranges = [part for part, _ in resolved]
                     if any(part.path for part in ranges):
-                        raise ValueError("directory incomplete")
+                        raise ValueError(f"coverage[{cov_idx}] ({key}) directory incomplete")
                     with server_files._open_reference(references[key]["source"], "") as (_, details):
                         size = int(details["size"])
                     ordered = sorted(set((part.offset, part.offset + part.length) for part in ranges))
                     cursor = 0
                     for start, end in ordered:
                         if start > cursor:
-                            raise ValueError("incomplete read")
+                            raise ValueError(f"coverage[{cov_idx}] ({key}) incomplete read")
                         cursor = max(cursor, end)
                     if cursor != size:
-                        raise ValueError("incomplete read")
+                        raise ValueError(f"coverage[{cov_idx}] ({key}) incomplete read")
         statement_refs = set()
         for field in UNDERSTANDING_FIELDS:
-            for statement in value[field]:
+            for st_idx, statement in enumerate(value[field]):
                 if statement["ref"] in statement_refs:
-                    raise ValueError("duplicate statement")
+                    raise ValueError(f"duplicate statement ref: {statement['ref']}")
                 statement_refs.add(statement["ref"])
                 if field not in {"material_composition", "gaps", "unfinished_questions"} and not statement["sources"]:
-                    raise ValueError("unsupported content")
-                for citation in statement["sources"]:
+                    raise ValueError(f"unsupported content at {field}[{st_idx}] ({statement['ref']})")
+                for src_idx, citation in enumerate(statement["sources"]):
                     if citation["witness_ref"] in historical:
                         continue
-                    target, is_host = resolve_citation(citation)
+                    target, is_host = resolve_citation(citation, field_path=f"{field}[{st_idx}].sources[{src_idx}]")
                     target_ref = target if is_host else target.reference_ref
                     if coverage[target_ref]["kind"] == "unread":
-                        raise ValueError("unread claim")
+                        raise ValueError(f"unread claim at {field}[{st_idx}] ({statement['ref']}) for {target_ref}")
         selected = set()
-        for item in value["selection"]:
+        for sel_idx, item in enumerate(value["selection"]):
             source = item["source"]
             key = canonical_hash(source)
             if key in selected:
-                raise ValueError("duplicate selection")
+                raise ValueError(f"duplicate selection at selection[{sel_idx}]")
             selected.add(key)
             if source["kind"] == "original_file" and source["reference_ref"] not in references and source not in inherited_selection:
-                raise ValueError("selection source")
+                raise ValueError(f"selection source unresolved at selection[{sel_idx}]")
     except (OwnerConflict, SemanticMcpError):
         raise
     except Exception as error:
-        raise OwnerConflict("creation_understanding_invalid") from error
+        raise _understanding_conflict("creation_understanding_invalid", error) from error
     return value
 
 
@@ -619,7 +695,7 @@ class CreationBasisMemory:
         except OwnerConflict:
             raise
         except Exception as error:
-            raise OwnerConflict("creation_reassessment_invalid") from error
+            raise _understanding_conflict("creation_reassessment_invalid", error) from error
 
     def require_current(self, basis):
         from meta_research.creation_inputs import CreationInputIdentity, require_identity
@@ -708,14 +784,25 @@ class CreationBasisMemory:
             body["sources"].append(source)
         return self._accept(body)
 
-    def accept_reference_prepared(self, request, result):
+    def accept_reference_prepared(self, request, result, *, prior_consumed=(), prior_works=()):
         from meta_research.owners.research_memory import AssetIntakeRequest
-        from meta_research.creation_inputs import CreationInputIdentity, ReadWitness
+        from meta_research.creation_inputs import CreationInputIdentity, ReadWitness, require_identity
         inputs, identity, work = request.inputs, result.input_identity, result.work
         if (inputs is None or identity is None or work is None or work.sealed_identity != identity
             or work.operation.inputs != inputs or work.operation.operation_ref != request.job_ref
             or identity.anchor != inputs.anchor or identity.material_set_hash != inputs.set_hash):
             raise OwnerConflict("creation_input_identity_invalid")
+        if prior_consumed:
+            require_identity(
+                self.workspaces._hc,
+                CreationInputIdentity(inputs.anchor, inputs.set_hash, tuple(prior_consumed)),
+            )
+            merged_consumed = {item.witness_ref: item for item in prior_consumed}
+            for item in identity.consumed:
+                merged_consumed[item.witness_ref] = item
+            identity = CreationInputIdentity(
+                identity.anchor, identity.material_set_hash, tuple(merged_consumed.values())
+            )
         understanding = result.understanding
         inherited, inherited_sources, literature, applicability = [], [], [], None
         if result.reassessment is not None:
@@ -751,15 +838,22 @@ class CreationBasisMemory:
                 "reference": entry, "source": {"kind": "material_reference", "reference_ref": entry["reference_ref"]},
                 "coverage": coverage[entry["reference_ref"]], "selection_reason": None, "binding": None,
                 "custody": None, "intake_state": None})
+        available_works = {w.work_ref: w for w in (work, *prior_works) if w is not None}
         for selected in new_selection:
             source = selected["source"]
-            retained = work.retain_source(source)
+            if source["kind"] == "work_file":
+                owner_work = available_works.get(source["work_ref"])
+                if owner_work is None:
+                    raise OwnerConflict("creation_work_unbound")
+            else:
+                owner_work = work
+            retained = owner_work.retain_source(source)
             locator = (retained["original_locator"] if selected["custody"] == "linked_local"
                        and source["kind"] == "original_file" else retained["locator"])
             source_key = "selected_file_" + canonical_hash(selected)
             relative_path = source["path"] or Path(locator).name
             provenance = {"kind": "external_existing_work" if source["kind"] == "original_file" else "creation_work_result",
-                "creation_anchor": inputs.anchor.as_dict(), "operation_ref": work.operation.operation_ref,
+                "creation_anchor": inputs.anchor.as_dict(), "operation_ref": owner_work.operation.operation_ref,
                 "source": source, "input_identity_hash": identity.digest, "custody_ref": retained["custody_ref"]}
             accepted = self._owner.submit_asset_intake(AssetIntakeRequest(source_kind="local_path", custody_mode=selected["custody"],
                 display_name=Path(relative_path).name, media_type=mimetypes.guess_type(relative_path)[0] or "application/octet-stream",
@@ -780,7 +874,8 @@ class CreationBasisMemory:
                 "coverage": (coverage[source["reference_ref"]] if source["kind"] == "original_file" else {
                     "kind": "partial", "read_ranges": [], "unread_description": "Result of the sealed native operation; input witnesses describe the original entrance."})})
         accepted = self._accept(body)
-        work.cleanup_after_acceptance(accepted)
+        for item in available_works.values():
+            item.cleanup_after_acceptance(accepted)
         return accepted
 
     def accept_revision(self, predecessor, snapshot, revision, result=None):

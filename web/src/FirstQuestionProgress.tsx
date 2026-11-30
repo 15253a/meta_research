@@ -20,6 +20,12 @@ export function preparationRetryBlocked(deepfetch: QuestCreationView["deepfetch"
 }
 
 export function preparationReconciliationCopy(deepfetch: QuestCreationView["deepfetch"]) {
+  if (
+    deepfetch?.failure?.code === "creation_understanding_invalid" ||
+    deepfetch?.failure?.code === "creation_reassessment_invalid"
+  ) {
+    return generationFailureCopy(deepfetch.failure.code);
+  }
   return deepfetch?.preparation?.operation_state === "sealed"
     ? "资料理解已完成，研究依据仍需核对后再继续。"
     : "运行是否结束尚未确认，请等待核对后再重试。";
@@ -28,6 +34,8 @@ export function preparationReconciliationCopy(deepfetch: QuestCreationView["deep
 function generationFailureCopy(code: string) {
   const messages: Record<string, string> = {
     proposal_output_invalid: "系统未能完成本次准备结果的接纳，尚未形成可确认的问题草稿。",
+    creation_understanding_invalid: "材料理解结果未通过结构或引用核验，系统未能接纳本轮准备，请重试生成第一问。",
+    creation_reassessment_invalid: "重估变更后的材料理解结果未通过核验，请重试或检查材料后继续。",
     protected_creation_input_linked: "资料读取保护检查未通过，请先检查运行环境后再重试。",
     protected_creation_launch_failed: "资料准备环境未能启动，请检查运行环境后再重试。",
     codex_cli_unavailable: "起草服务暂时不可用，请在服务恢复后重试。",
@@ -83,6 +91,7 @@ export function FirstQuestionProgress({ creation, pending, enabled, children }: 
   const ready = Boolean(creation.proposal?.status === "current" && generation?.status === "succeeded");
   const failed = generation?.status === "failed" || generation?.status === "capability_unavailable" || deepfetch?.status === "failed";
   const generationFailure = generation?.status === "failed" || generation?.status === "capability_unavailable" ? generation.failure : null;
+  const deepfetchFailure = !generation && deepfetch?.status === "failed" ? deepfetch.failure : null;
   const preparationBlocked = preparationRetryBlocked(deepfetch);
   const cancelled = deepfetch?.status === "cancelled" || creation.status === "cancelled";
   const currentAttempt = ["queued", "running"].includes(generation?.status ?? "")
@@ -138,6 +147,10 @@ export function FirstQuestionProgress({ creation, pending, enabled, children }: 
     {generationFailure ? <div className="first-question-failure" role="alert">
       <p>{generationFailureCopy(generationFailure.code)}</p>
       <details key={`${generation?.ref}:${generationFailure.code}`}><summary>查看原因代码</summary><code>{generationFailure.code}</code></details>
+    </div> : null}
+    {!generationFailure && deepfetchFailure ? <div className="first-question-failure" role="alert">
+      {!preparationBlocked ? <p>{generationFailureCopy(deepfetchFailure.code)}</p> : null}
+      <details key={`${deepfetch?.preparation?.ref ?? deepfetch?.request_ref}:${deepfetchFailure.code}`}><summary>查看原因代码</summary><code>{deepfetchFailure.code}</code></details>
     </div> : null}
     {children}
     {generation ? <ProposalOutput key={generation.ref} initializationId={creation.initialization_id} generationRef={generation.ref}

@@ -454,39 +454,83 @@ class CodexCompanionAdapter(
 
     def understand_initialization(self, request: InitializationUnderstandingRequest) -> InitializationUnderstandingResult:
         instructions = first_creation_instructions()
-        prompt = (
-            "You are the persistent creation Companion. Read the captured existing project using native filesystem tools in your bound cwd. "
-            "Return only the understanding schema. You have no resident Owner MCP in this creation call. Never pretend to call one. "
-            "Prove observed source bytes through exact range witnesses and preserve unread entrances.\n"
-            + _canonical_json({"instruction_bundle": instructions, "draft_binding": {"initialization_id": request.initialization_id,
-                "revision": request.draft_revision, "hash": request.draft_hash}, "draft": request.draft, "material_manifest": request.manifest})
-        )
+        if request.repair_feedback is not None:
+            prompt = (
+                "Your previous initialization-understanding output failed schema/evidence validation. "
+                "Fix ONLY the reported validation error using your existing session context and registered material manifest — "
+                "do NOT re-scan files from scratch unless a needed citation is missing.\n"
+                + _canonical_json({
+                    "instruction_bundle": instructions,
+                    "repair_feedback": request.repair_feedback,
+                    "draft_binding": {
+                        "initialization_id": request.initialization_id,
+                        "revision": request.draft_revision,
+                        "hash": request.draft_hash,
+                    },
+                    "draft": request.draft,
+                    "material_manifest": request.manifest,
+                })
+            )
+        else:
+            prompt = (
+                "You are the persistent creation Companion. Read the captured existing project using native filesystem tools in your bound cwd. "
+                "Return only the understanding schema. You have no resident Owner MCP in this creation call. Never pretend to call one. "
+                "Prove observed source bytes through exact range witnesses and preserve unread entrances.\n"
+                + _canonical_json({"instruction_bundle": instructions, "draft_binding": {"initialization_id": request.initialization_id,
+                    "revision": request.draft_revision, "hash": request.draft_hash}, "draft": request.draft, "material_manifest": request.manifest})
+            )
         try:
             if request.inputs is not None:
-                prompt = (
-                    "You are performing lightweight initialization-understanding directly on the host. "
-                    "Your sole purpose is to understand what the user has already done and how it relates to the research topic and direction to assist drafting the first Question — do NOT exhaustively read every file. "
-                    "Leave selection empty ([]) by default: do NOT copy or ingest files into RM/RG just for understanding, because all mounted server paths stay persistently accessible throughout the Quest; only populate selection if the user explicitly asks to formally retain or ingest a specific file or artifact. "
-                    "You have full host shell and Python tools plus granted MCP material tools; decide autonomously based on the actual files whether to inspect directly on the host, browse directories, or temporarily copy files into work_directory to run inspection scripts (use-and-discard). "
-                    + (
-                        "Return the reference understanding schema using either an MCP witness_ref or the registered reference_ref (or host:<reference_ref>) with a concrete location such as relative_path:lines. "
-                        if request.reassessment is None
-                        else "Return the reassessment delta using either an MCP witness_ref or the registered reference_ref (or host:<reference_ref>) for new reads. "
+                references_summary = [
+                    {
+                        "reference_ref": item["reference_ref"],
+                        "absolute_path": item["source"]["absolute_path"],
+                        "kind": item["source"]["kind"],
+                    }
+                    for item in request.inputs.references
+                ]
+                if request.repair_feedback is not None:
+                    prompt = (
+                        "Your previous initialization-understanding output failed schema/evidence validation. "
+                        "Fix ONLY the reported validation error using your existing session context and the exact "
+                        "registered references below — do NOT re-scan the directory from scratch unless a needed citation is missing. "
+                        "Rules: (1) emit exactly one coverage entry per registered material_key (merge all inspected files under one "
+                        "directory into its read_ranges); (2) for host-direct citations, prefer exact registered host absolute paths "
+                        "(or exact registered reference_ref / host:<reference_ref>, or an existing MCP read_witness.witness_ref — "
+                        "never alter or truncate 64-character hex hashes).\n"
+                        + _canonical_json({
+                            "instruction_bundle": instructions,
+                            "repair_feedback": request.repair_feedback,
+                            "registered_references": references_summary,
+                            "draft": request.draft,
+                            "reassessment": request.reassessment,
+                        })
                     )
-                    + "Preserve unread and partial entrances. A directory is never marked read merely because some children were inspected.\n"
-                    + _canonical_json({"instruction_bundle": instructions, "draft": request.draft,
-                        "reassessment": request.reassessment}))
-                if request.reassessment is not None:
-                    prompt += ("\nJudge each prior statement's applicability and conditions. "
-                        "Read only affected content. Explicitly inherit eligible MCP witnesses from evidence_facts with their original operation identity. "
-                        "Host-direct citations (listed in host_cited_references) do not require inherited_evidence entries; "
-                        "for retained statements on unchanged mounted references, preserve their host-direct citation in additions.coverage[ref].read_ranges (partial or read) rather than marking the reference unread. "
-                        "Emit each inherited witness once, using eligible live_source for current reuse. Never emit the same witness "
-                        "as both live_source and managed_history. Retain its selected exact version separately in inherited_selection_keys; "
-                        "managed custody does not require a managed_history entry for a live witness. "
-                        "Managed history supports historical statements, never current read coverage. Mark necessary first-Question "
-                        "checks versus future research without a global waiting gate. Decide separately for every old literature snapshot. "
-                        "Reuse selected exact versions instead of selecting them for intake again.")
+                else:
+                    prompt = (
+                        "You are performing lightweight initialization-understanding directly on the host. "
+                        "Your sole purpose is to understand what the user has already done and how it relates to the research topic and direction to assist drafting the first Question — do NOT exhaustively read every file. "
+                        "Leave selection empty ([]) by default: do NOT copy or ingest files into RM/RG just for understanding, because all mounted server paths stay persistently accessible throughout the Quest; only populate selection if the user explicitly asks to formally retain or ingest a specific file or artifact. "
+                        "You have full host shell and Python tools plus granted MCP material tools; decide autonomously based on the actual files whether to inspect directly on the host, browse directories, or temporarily copy files into work_directory to run inspection scripts (use-and-discard). "
+                        + (
+                            "Return the reference understanding schema. For host-direct citations of directly inspected files, prefer readable mounted host absolute paths (exact registered absolute_path or a file path inside that mounted directory); exact registered reference_ref, host:<reference_ref>, and MCP read_witness.witness_ref are also valid, but never alter or truncate 64-character hex reference_ref strings. Emit exactly one coverage entry per registered material_key (merge multiple inspected files under one directory into its read_ranges) with a concrete location such as relative_path:lines. "
+                            if request.reassessment is None
+                            else "Return the reassessment delta using exact mounted host paths (preferred), registered reference_ref / host:<reference_ref>, or an MCP witness_ref for new reads, emitting exactly one additions.coverage entry per registered material_key. "
+                        )
+                        + "Preserve unread and partial entrances. A directory is never marked read merely because some children were inspected.\n"
+                        + _canonical_json({"instruction_bundle": instructions, "draft": request.draft,
+                            "reassessment": request.reassessment}))
+                    if request.reassessment is not None:
+                        prompt += ("\nJudge each prior statement's applicability and conditions. "
+                            "Read only affected content. Explicitly inherit eligible MCP witnesses from evidence_facts with their original operation identity. "
+                            "Host-direct citations (listed in host_cited_references) do not require inherited_evidence entries; "
+                            "for retained statements on unchanged mounted references, preserve their host-direct citation in additions.coverage[ref].read_ranges (partial or read) rather than marking the reference unread. "
+                            "Emit each inherited witness once, using eligible live_source for current reuse. Never emit the same witness "
+                            "as both live_source and managed_history. Retain its selected exact version separately in inherited_selection_keys; "
+                            "managed custody does not require a managed_history entry for a live witness. "
+                            "Managed history supports historical statements, never current read coverage. Mark necessary first-Question "
+                            "checks versus future research without a global waiting gate. Decide separately for every old literature snapshot. "
+                            "Reuse selected exact versions instead of selecting them for intake again.")
                 raw, native_ref, _stdout, identity, work = self._protected_creation_invoke(request,
                     operation_name="initialization-understanding", prompt=prompt,
                     schema=reassessment_schema() if request.reassessment is not None else understanding_schema(references=True),

@@ -147,3 +147,90 @@ def test_pending_selected_intake_retains_sealed_work_for_recovery(tmp_path, monk
             assert source.read_bytes() == b"original 16\n"
     finally:
         runtime.close()
+
+
+def test_validation_error_details_distinguish_duplicate_coverage_and_unresolved_witness(tmp_path):
+    source = tmp_path / "original"
+    source.mkdir()
+    (source / "note.txt").write_bytes(b"original 16\n")
+    runtime = _make(tmp_path / "runtime")
+    try:
+        with TestClient(create_app(runtime, base_url="http://testserver", control_key="control")) as client:
+            request, value, identity, work, ref, _, _ = _understood(runtime, client, source, "err-details")
+            memory = runtime.owners.research_memory.creation_bases
+
+            dup_cov = copy.deepcopy(value)
+            dup_cov["coverage"].append(copy.deepcopy(dup_cov["coverage"][0]))
+            with pytest.raises(OwnerConflict, match="creation_understanding_invalid") as cov_err:
+                memory.accept_reference_prepared(
+                    request, InitializationUnderstandingResult(dup_cov, input_identity=identity, work=work)
+                )
+            assert isinstance(cov_err.value.details, dict)
+            assert cov_err.value.details.get("error_type") == "ValueError"
+            assert "duplicate" in str(cov_err.value.details.get("reason", "")).lower()
+            assert ref["reference_ref"] in str(cov_err.value.details.get("reason", ""))
+
+            bad_witness = copy.deepcopy(value)
+            bad_witness["work_already_done"] = [{
+                "ref": "work-bad-ref",
+                "text": "Checked calibration note.",
+                "kind": "reported_work",
+                "conditions": ["Host inspection"],
+                "sources": [{"witness_ref": "host:" + ref["reference_ref"][:-5], "location": "note.txt:1"}],
+            }]
+            with pytest.raises(OwnerConflict, match="creation_understanding_invalid") as wit_err:
+                memory.accept_reference_prepared(
+                    request, InitializationUnderstandingResult(bad_witness, input_identity=identity, work=work)
+                )
+            assert isinstance(wit_err.value.details, dict)
+            assert "work_already_done" in str(wit_err.value.details.get("reason", ""))
+            assert "witness source" in str(wit_err.value.details.get("reason", ""))
+    finally:
+        runtime.close()
+
+
+def test_accept_reference_prepared_merges_prior_consumed_witnesses(tmp_path):
+    source = tmp_path / "original"
+    source.mkdir()
+    (source / "note.txt").write_bytes(b"original 16\n")
+    runtime = _make(tmp_path / "runtime")
+    try:
+        with TestClient(create_app(runtime, base_url="http://testserver", control_key="control")) as client:
+            request1, value, identity1, work1, _, _, binding = _understood(runtime, client, source, "merge-prior")
+            assert len(identity1.consumed) == 1
+            assert work1.work_directory.exists()
+
+            work2 = runtime.root_workspaces.protected_creation(
+                binding, request1.inputs, operation_ref=request1.job_ref + ":repair"
+            )
+            work2.completed_handoff()
+            identity2 = work2.seal()
+            assert identity2.consumed == ()
+            assert work2.work_directory.exists()
+
+            request2 = InitializationUnderstandingRequest(
+                request1.initialization_id,
+                request1.draft_revision,
+                request1.draft_hash,
+                request1.draft,
+                request1.manifest,
+                work2.operation.operation_ref,
+                request1.root_session_ref,
+                "native-parent",
+                inputs=request1.inputs,
+            )
+            memory = runtime.owners.research_memory.creation_bases
+            basis = memory.accept_reference_prepared(
+                request2,
+                InitializationUnderstandingResult(value, input_identity=identity2, work=work2),
+                prior_consumed=identity1.consumed,
+                prior_works=(work1,),
+            )
+            assert basis["input_identity"]["consumed"] == [item.as_dict() for item in identity1.consumed]
+            assert not work1.work_directory.exists()
+            assert not work2.work_directory.exists()
+            memory.require_current(basis)
+            projected = memory.project(basis, None, binding)
+            assert projected["manifest"]
+    finally:
+        runtime.close()

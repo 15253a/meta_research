@@ -3124,6 +3124,8 @@ function messageFor(code: string): string {
     quest_draft_stale: "Quest basis 已变化；已停止当前写入，请重新检查字段。",
     question_proposal_stale: "首问题依据已变化；旧 Proposal 保留，请重新生成或编辑后复核。",
     creation_input_stale: "材料集合或已读内容已经变化，请重新生成理解与问题预览。",
+    creation_understanding_invalid: "材料理解结果未通过结构或引用核验，系统未能接纳本轮准备。",
+    creation_reassessment_invalid: "重估变更后的材料理解结果未通过结构或引用核验。",
     creation_understanding_required: "请先读取当前材料并形成创建理解。",
     creation_source_not_accepted: "选中材料尚未完成正式接纳，请刷新状态后重试。",
     quest_reload_stale: "载入期间 durable 版本再次推进；本地未保存修改仍保留，请重新载入。",
