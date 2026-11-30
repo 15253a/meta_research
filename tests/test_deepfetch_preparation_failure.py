@@ -277,3 +277,243 @@ def test_sealed_preparation_retry_is_available_with_a_retained_stale_proposal(pr
     assert runtime.deepfetch.process_once() is True
     succeeded = client.get(f"/api/v1/quest-initializations/{initialization}").json()
     assert succeeded["deepfetch"]["status"] == "succeeded"
+
+
+def test_sealed_understanding_validation_error_runs_single_repair_turn_and_succeeds(preparation, monkeypatch):
+    import copy
+
+    runtime, client, headers, initialization, queued, drafter, provider = preparation
+    request_ref = queued["deepfetch"]["request_ref"]
+    seen_requests = []
+    orig_understand = drafter.understand_initialization
+    orig_invoke = super(RejectFirstUnderstanding, drafter)._invoke
+    saved = {}
+
+    def track_understand(request):
+        seen_requests.append(request)
+        return orig_understand(request)
+
+    def faulty_then_repair_invoke(**arguments):
+        assert arguments["operation_name"] == "initialization-understanding"
+        if not arguments["job_ref"].endswith(":repair"):
+            valid, _native, out = orig_invoke(**arguments)
+            saved["valid"] = copy.deepcopy(valid)
+            bad = copy.deepcopy(valid)
+            bad["coverage"].append(copy.deepcopy(bad["coverage"][0]))
+            bad["work_already_done"] = [{
+                "ref": "bad-work-1",
+                "text": "Checked calibration file.",
+                "kind": "reported_work",
+                "conditions": ["Host check"],
+                "sources": [{"witness_ref": "host:badshort", "location": "note.txt:1"}],
+            }]
+            return bad, "native-attempt-1", out
+        assert arguments["native_session_ref"] == "native-attempt-1"
+        assert "creation_understanding_invalid" in arguments["prompt"]
+        drafter.calls.append((arguments, drafter._creation_calls[arguments["job_ref"]]))
+        return copy.deepcopy(saved["valid"]), "native-attempt-1", ""
+
+    monkeypatch.setattr(drafter, "understand_initialization", track_understand)
+    monkeypatch.setattr(drafter, "_invoke", faulty_then_repair_invoke)
+
+    assert runtime.deepfetch.process_once() is True
+    succeeded = client.get(f"/api/v1/quest-initializations/{initialization}").json()
+    assert succeeded["deepfetch"]["status"] == "succeeded"
+    assert len(provider.requests) == 1
+    assert len(seen_requests) == 2
+    assert seen_requests[0].job_ref == request_ref + ":understanding"
+    assert seen_requests[1].job_ref == request_ref + ":understanding:repair"
+    assert seen_requests[1].companion_native_session_ref == "native-attempt-1"
+    assert seen_requests[1].repair_feedback["failure_code"] == "creation_understanding_invalid"
+    with runtime._database.read() as connection:
+        ops = connection.execute(
+            text("SELECT operation_ref, state FROM hc_creation_material_operations ORDER BY created_at")
+        ).all()
+    assert [(row.operation_ref, row.state) for row in ops] == [
+        (request_ref + ":understanding", "sealed"),
+        (request_ref + ":understanding:repair", "sealed"),
+    ]
+
+
+def test_sealed_understanding_invalid_after_repair_is_retryable_and_uses_new_preparation_ref(preparation, monkeypatch):
+    import copy
+
+    runtime, client, headers, initialization, queued, drafter, provider = preparation
+    request_ref = queued["deepfetch"]["request_ref"]
+    orig_invoke = super(RejectFirstUnderstanding, drafter)._invoke
+    saved = {}
+
+    def always_bad_understanding(**arguments):
+        if "valid" not in saved:
+            valid, _native, out = orig_invoke(**arguments)
+            saved["valid"] = copy.deepcopy(valid)
+        else:
+            drafter.calls.append((arguments, drafter._creation_calls[arguments["job_ref"]]))
+        bad = copy.deepcopy(saved["valid"])
+        bad["coverage"].append(copy.deepcopy(bad["coverage"][0]))
+        return bad, "native-parent", ""
+
+    monkeypatch.setattr(drafter, "_invoke", always_bad_understanding)
+    assert runtime.deepfetch.process_once() is True
+    assert len(drafter.calls) == 2  # initial attempt + max 1 repair attempt
+
+    failed = client.get(f"/api/v1/quest-initializations/{initialization}").json()
+    assert failed["deepfetch"]["status"] == "failed"
+    assert failed["deepfetch"]["failure"] == {"code": "creation_understanding_invalid"}
+    assert failed["deepfetch"]["run"] is None
+    assert failed["deepfetch"]["preparation"]["operation_state"] == "sealed"
+    assert failed["deepfetch"]["preparation"]["retry_permitted"] is True
+
+    retried_resp = retry(client, headers, initialization, failed, key="retry-invalid-sealed")
+    assert retried_resp.status_code == 202, retried_resp.text
+    retried = retried_resp.json()
+    assert retried["deepfetch"]["status"] == "queued"
+    assert retried["deepfetch"]["failure"] is None
+    assert retried["deepfetch"]["preparation"]["ref"] != request_ref
+    assert retried["deepfetch"]["preparation"]["ref"].startswith(request_ref + ":")
+
+    monkeypatch.setattr(drafter, "_invoke", orig_invoke)
+    assert runtime.deepfetch.process_once() is True
+    succeeded = client.get(f"/api/v1/quest-initializations/{initialization}").json()
+    assert succeeded["deepfetch"]["status"] == "succeeded"
+    assert len(provider.requests) == 1
+    with runtime._database.read() as connection:
+        ops = connection.execute(
+            text("SELECT operation_ref, state FROM hc_creation_material_operations ORDER BY created_at")
+        ).all()
+    assert [row.operation_ref for row in ops] == [
+        request_ref + ":understanding",
+        request_ref + ":understanding:repair",
+        retried["deepfetch"]["preparation"]["ref"] + ":understanding",
+    ]
+    assert [row.state for row in ops] == ["sealed", "sealed", "sealed"]
+
+
+@pytest.mark.parametrize("broken_state", ["unknown_outcome", "active"])
+def test_repair_crash_leaving_unknown_outcome_or_active_blocks_retry(preparation, monkeypatch, broken_state):
+    import copy
+
+    runtime, client, headers, initialization, queued, drafter, provider = preparation
+    request_ref = queued["deepfetch"]["request_ref"]
+    orig_invoke = super(RejectFirstUnderstanding, drafter)._invoke
+
+    def broken_on_repair(**arguments):
+        if arguments["job_ref"].endswith(":repair"):
+            if broken_state == "unknown_outcome":
+                raise IdeaSkillUnavailable("protected_creation_unknown_outcome")
+            monkeypatch.setattr(
+                drafter._creation_calls[arguments["job_ref"]], "fail", lambda **kw: None
+            )
+            raise IdeaSkillUnavailable("protected_creation_active")
+        valid, _native, out = orig_invoke(**arguments)
+        bad = copy.deepcopy(valid)
+        bad["coverage"].append(copy.deepcopy(bad["coverage"][0]))
+        return bad, "native-parent", ""
+
+    monkeypatch.setattr(drafter, "_invoke", broken_on_repair)
+    assert runtime.deepfetch.process_once() is True
+
+    failed = client.get(f"/api/v1/quest-initializations/{initialization}").json()
+    assert failed["deepfetch"]["status"] == "failed"
+    assert failed["deepfetch"]["preparation"]["operation_state"] == broken_state
+    assert failed["deepfetch"]["preparation"]["retry_permitted"] is False
+    response = retry(client, headers, initialization, failed, key="retry-blocked-" + broken_state)
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "protected_creation_unknown_outcome"
+    assert provider.requests == []
+
+
+def test_direct_route_and_manual_creation_repair_single_validation_failure(tmp_path, monkeypatch):
+    import copy
+    from test_public_first_question_deepfetch import _deepfetch_draft
+    from test_public_manual_reference_creation import manual_reference_runtime, manual_register
+    from test_public_reference_creation import register, reference_runtime
+
+    # 1. Direct route quest initialization
+    direct_src = tmp_path / "direct_src"
+    direct_src.mkdir()
+    (direct_src / "note.txt").write_text("Original16 applies cleanly.", encoding="utf-8")
+    runtime_d, adapter_d = reference_runtime(tmp_path / "direct_rt", selection="both")
+    client_d, headers_d = _authenticate(runtime_d)
+    try:
+        created = client_d.post("/api/v1/quest-initializations", headers=_write_headers(headers_d, "d-open"), json={}).json()
+        init_id = created["initialization_id"]
+        register(client_d, headers_d, runtime_d, created, direct_src, "d-mat")
+        compute = client_d.post(f"/api/v1/quest-initializations/{init_id}/compute-probe",
+            headers=_write_headers(headers_d, "d-compute"),
+            json={"selected_device_uuids": ["GPU-deepfetch-1"]}).json()
+        draft_payload = _deepfetch_draft(compute)
+        draft_payload["route"] = "direct"
+        revised_resp = client_d.put(f"/api/v1/quest-initializations/{init_id}/draft",
+            headers=_write_headers(headers_d, "d-draft"),
+            json={"expected_draft_revision": compute["quest_draft"]["revision"],
+                  "expected_draft_hash": compute["quest_draft"]["hash"], "draft": draft_payload})
+        assert revised_resp.status_code == 200, revised_resp.text
+        revised = revised_resp.json()
+        orig_d_invoke = adapter_d._invoke
+        saved_d = {}
+
+        def direct_faulty_then_repair(**arguments):
+            if arguments["operation_name"] == "initialization-understanding":
+                if not arguments["job_ref"].endswith(":repair"):
+                    valid, _nat, out = orig_d_invoke(**arguments)
+                    saved_d["valid"] = copy.deepcopy(valid)
+                    bad = copy.deepcopy(valid)
+                    bad["coverage"].append(copy.deepcopy(bad["coverage"][0]))
+                    return bad, "native-parent", out
+                assert arguments["native_session_ref"] == "native-parent"
+                adapter_d.calls.append((arguments, adapter_d._creation_calls[arguments["job_ref"]]))
+                return copy.deepcopy(saved_d["valid"]), "native-parent", ""
+            return orig_d_invoke(**arguments)
+
+        monkeypatch.setattr(adapter_d, "_invoke", direct_faulty_then_repair)
+        queued = client_d.post(f"/api/v1/quest-initializations/{init_id}/proposal-generations",
+            headers=_write_headers(headers_d, "d-gen"),
+            json={"expected_draft_revision": revised["quest_draft"]["revision"],
+                  "expected_draft_hash": revised["quest_draft"]["hash"]})
+        assert queued.status_code == 202, queued.text
+        assert runtime_d.owners.human_collaboration.process_drafting_once() is True
+        ready = client_d.get(f"/api/v1/quest-initializations/{init_id}").json()
+        assert ready["proposal"]["status"] == "current"
+        assert ready["creation_basis"]["freshness"] == "current"
+    finally:
+        client_d.close()
+        runtime_d.close()
+
+    # 2. Manual question creation
+    manual_src = tmp_path / "manual_src"
+    manual_src.mkdir()
+    (manual_src / "note.txt").write_text("Original16 manual note.", encoding="utf-8")
+    runtime_m, adapter_m, anchor = manual_reference_runtime(tmp_path / "manual_rt", selection="both")
+    client_m, headers_m = _authenticate(runtime_m)
+    try:
+        _, quest, parent = anchor
+        opened = client_m.post("/api/v1/manual-question-creations",
+            headers=_write_headers(headers_m, "m-open"),
+            json={"quest_ref": quest, "parent_question_ref": parent}).json()
+        ctx_ref = opened["context_ref"]
+        manual_register(runtime_m, client_m, headers_m, opened, manual_src, "m-mat")
+        orig_m_invoke = adapter_m._invoke
+        saved_m = {}
+
+        def manual_faulty_then_repair(**arguments):
+            if arguments["operation_name"] == "initialization-understanding":
+                if not arguments["job_ref"].endswith(":repair"):
+                    valid, _nat, out = orig_m_invoke(**arguments)
+                    saved_m["valid"] = copy.deepcopy(valid)
+                    bad = copy.deepcopy(valid)
+                    bad["coverage"].append(copy.deepcopy(bad["coverage"][0]))
+                    return bad, "native-parent", out
+                assert arguments["native_session_ref"] == "native-parent"
+                adapter_m.calls.append((arguments, adapter_m._creation_calls[arguments["job_ref"]]))
+                return copy.deepcopy(saved_m["valid"]), "native-parent", ""
+            return orig_m_invoke(**arguments)
+
+        monkeypatch.setattr(adapter_m, "_invoke", manual_faulty_then_repair)
+        understood = client_m.post(f"/api/v1/manual-question-creations/{ctx_ref}/understanding",
+            headers=_write_headers(headers_m, "m-understand"), json={})
+        assert understood.status_code == 200, understood.text
+        assert understood.json()["creation_basis"]["freshness"] == "current"
+    finally:
+        client_m.close()
+        runtime_m.close()

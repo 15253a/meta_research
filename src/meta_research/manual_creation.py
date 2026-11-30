@@ -758,6 +758,8 @@ class ManualQuestionCreation:
         if basis is not None and basis.get("draft_context") != draft_context:
             basis = None
         if basis is None:
+            from meta_research.creation_basis import accept_understanding_with_single_repair
+
             understand = getattr(self._intent_drafting_provider, "understand_initialization", None)
             if not callable(understand):
                 raise OwnerConflict("creation_understanding_provider_unavailable")
@@ -766,15 +768,29 @@ class ManualQuestionCreation:
                 empty_manifest(), "manual_understanding_" + canonical_hash({"context": context_ref, "inputs": inputs.as_dict(), "key": idempotency_key}),
                 str(session.session_ref), session.native_session_ref, "manual_question_creation", context_ref, int(row.generation), inputs,
                 memory.reassessment_context(inputs))
-            try:
-                result = understand(request)
-            except DraftingUnavailable as error:
-                raise OwnerConflict(error.code) from error
-            basis = memory.accept_reference_prepared(request, result)
-            if result.companion_native_session_ref is not None:
+
+            def _understand(req):
+                try:
+                    return understand(req)
+                except DraftingUnavailable as error:
+                    raise OwnerConflict(error.code) from error
+
+            def _checkpoint(next_native_ref):
                 with self._database.write() as connection:
                     connection.execute(text("UPDATE hc_manual_drafting_sessions SET native_session_ref=:native WHERE session_ref=:session AND status='open'"),
-                        {"native": result.companion_native_session_ref, "session": session.session_ref})
+                        {"native": next_native_ref, "session": session.session_ref})
+
+            def _accept(req, res, *, prior_consumed=(), prior_works=()):
+                return memory.accept_reference_prepared(
+                    req, res, prior_consumed=prior_consumed, prior_works=prior_works
+                )
+
+            basis = accept_understanding_with_single_repair(
+                request,
+                understand=_understand,
+                accept=_accept,
+                checkpoint_native=_checkpoint,
+            )
         with self._database.write() as connection:
             current = self._require_context(connection, context_ref)
             memory.require_current(basis)

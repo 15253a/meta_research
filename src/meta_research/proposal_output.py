@@ -71,12 +71,14 @@ def read_proposal_output(data_root: Path, generation: dict, after: int, limit: i
     root = data_root / "companion-provider" / "provider-operations"
     understanding = _operation_output(root, job_ref + ":understanding",
                                       "initialization-understanding", "understanding")
+    repair = _operation_output(root, job_ref + ":understanding:repair",
+                               "initialization-understanding", "understanding")
     synthesis = _operation_output(root, job_ref, "first-question-synthesis", "drafting")
     legacy = _operation_output(root, job_ref, "proposal-fork", "drafting")
     if synthesis is not None and legacy is not None:
         # Two distinct producer operations cannot share an ambiguous cursor.
         raise ValueError("proposal_output_unavailable")
-    sources = [source for source in (understanding, synthesis or legacy) if source is not None]
+    sources = [source for source in (understanding, repair, synthesis or legacy) if source is not None]
     return _output_page(generation, sources, after, limit)
 
 
@@ -89,6 +91,8 @@ def read_preparation_output(data_root: Path, deepfetch: dict, after: int, limit:
     root = data_root / "companion-provider" / "provider-operations"
     source = _operation_output(root, preparation_ref + ":understanding",
                                "initialization-understanding", "understanding")
+    repair = _operation_output(root, preparation_ref + ":understanding:repair",
+                               "initialization-understanding", "understanding")
     status = {"accepting": "running"}.get(deepfetch["status"], deepfetch["status"])
     identity = {
         "ref": preparation_ref,
@@ -96,7 +100,8 @@ def read_preparation_output(data_root: Path, deepfetch: dict, after: int, limit:
         "failure": deepfetch.get("failure"),
         "started_at": preparation.get("started_at") or deepfetch.get("started_at"),
     }
-    return _output_page(identity, [] if source is None else [source], after, limit)
+    sources = [item for item in (source, repair) if item is not None]
+    return _output_page(identity, sources, after, limit)
 
 
 def _output_page(generation: dict, sources: list[_OutputSource], after: int, limit: int) -> dict:

@@ -11,6 +11,7 @@ from pathlib import Path
 import math
 import threading
 import time
+from types import SimpleNamespace
 from typing import Callable, Protocol, cast
 from urllib.parse import parse_qsl, urlsplit
 
@@ -5448,7 +5449,10 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
 
     def prepare_creation_basis(self, initialization_id, revision, draft_hash, draft, job_ref, *, expected_native_generation=None):
         from meta_research.creation_basis import (
-            InitializationUnderstandingRequest, empty_manifest, empty_understanding,
+            InitializationUnderstandingRequest,
+            accept_understanding_with_single_repair,
+            empty_manifest,
+            empty_understanding,
         )
         memory = self._research_memory.creation_bases
         from meta_research.creation_inputs import CreationAnchor
@@ -5476,15 +5480,29 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             understand = getattr(self._proposal_drafter, "understand_initialization", None)
             if not callable(understand):
                 raise OwnerConflict("creation_understanding_provider_unavailable")
-            result = understand(request)
-            understanding = result.understanding
-            if result.companion_native_session_ref is not None:
+
+            def _checkpoint(next_native_ref):
                 with self._database.fenced_write() as connection:
-                    self._checkpoint_intent_native(connection, initialization_id, native_generation, result.companion_native_session_ref)
-        else:
-            understanding = empty_understanding()
+                    self._checkpoint_intent_native(
+                        connection, initialization_id, native_generation, next_native_ref
+                    )
+
+            def _accept(req, res, *, prior_consumed=(), prior_works=()):
+                if inputs.references:
+                    return memory.accept_reference_prepared(
+                        req, res, prior_consumed=prior_consumed, prior_works=prior_works
+                    )
+                return memory.accept_prepared(req, res.understanding)
+
+            return accept_understanding_with_single_repair(
+                request,
+                understand=understand,
+                accept=_accept,
+                checkpoint_native=_checkpoint,
+            )
+        understanding = empty_understanding()
         if inputs.references:
-            return memory.accept_reference_prepared(request, result)
+            return memory.accept_reference_prepared(request, understanding)
         return memory.accept_prepared(request, understanding)
 
     def prepare_deepfetch_creation_basis(self, request):
@@ -5839,16 +5857,17 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     raise OwnerConflict("deepfetch_successor_required")
                 if failed_run is None:
                     preparation_ref = scope.get("preparation", {}).get("ref", existing.request_ref)
-                    operation = connection.execute(text(
-                        "SELECT state FROM hc_creation_material_operations WHERE operation_ref=:ref"
-                    ), {"ref": preparation_ref + ":understanding"}).first()
+                    operation = _preparation_operation_summary(connection, preparation_ref)
                     basis_current = (operation is not None and operation.state == "sealed"
                                      and self._deepfetch_preparation_basis_current(existing))
                     if not _preparation_retry_permitted(operation, existing.failure_code, basis_current):
                         raise OwnerConflict("protected_creation_unknown_outcome")
-                    if operation is not None and operation.state == "failed":
+                    if operation is not None and (
+                        operation.state == "failed"
+                        or operation.state == "sealed" and not basis_current
+                    ):
                         preparation_ref = existing.request_ref + ":preparation:" + new_ref("retry")
-                    if operation is None or operation.state == "failed":
+                    if operation is None or operation.state == "failed" or (operation.state == "sealed" and not basis_current):
                         scope["preparation"] = {"ref": preparation_ref}
                 scope_hash = canonical_hash(scope)
                 from types import SimpleNamespace
@@ -8981,9 +9000,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             if deepfetch_request is not None:
                 scope = decoded_object(deepfetch_request.scope_json)
                 preparation_ref = scope.get("preparation", {}).get("ref", deepfetch_request.request_ref)
-                preparation_operation = connection.execute(text(
-                    "SELECT state,created_at FROM hc_creation_material_operations WHERE operation_ref=:ref"
-                ), {"ref": preparation_ref + ":understanding"}).first()
+                preparation_operation = _preparation_operation_summary(connection, preparation_ref)
             envelope = connection.execute(
                 text(
                     "SELECT * FROM hc_resource_envelopes WHERE initialization_id = "
@@ -12288,11 +12305,48 @@ def _deepfetch_request_from_row(row: Row) -> DeepFetchRunRequest:
     )
 
 
+def _preparation_operation_summary(
+    connection: Connection, preparation_ref: str
+) -> SimpleNamespace | None:
+    """Aggregate understanding and repair operation states under one preparation_ref."""
+    base_ref = preparation_ref + ":understanding"
+    rows = connection.execute(
+        text(
+            "SELECT operation_ref, state, created_at "
+            "FROM hc_creation_material_operations "
+            "WHERE operation_ref IN (:base, :repair) "
+            "ORDER BY created_at ASC, rowid ASC"
+        ),
+        {"base": base_ref, "repair": base_ref + ":repair"},
+    ).all()
+    if not rows:
+        return None
+    states = [str(row.state) for row in rows]
+    if "unknown_outcome" in states:
+        state = "unknown_outcome"
+    elif "active" in states:
+        state = "active"
+    else:
+        state = states[-1]
+    return SimpleNamespace(
+        state=state,
+        created_at=min(float(row.created_at) for row in rows),
+    )
+
+
 def _preparation_retry_permitted(
-    operation: Row | None, failure_code: str | None, basis_current: bool = False,
+    operation: Row | SimpleNamespace | None,
+    failure_code: str | None,
+    basis_current: bool = False,
 ) -> bool:
+    from meta_research.creation_basis import SEALED_RETRYABLE_UNDERSTANDING_CODES
+
     if operation is not None:
-        return operation.state == "failed" or operation.state == "sealed" and basis_current
+        return (
+            operation.state == "failed"
+            or operation.state == "sealed"
+            and (basis_current or failure_code in SEALED_RETRYABLE_UNDERSTANDING_CODES)
+        )
     return (failure_code != "protected_creation_active"
             and failure_code not in _DRAFTING_RECONCILIATION_CODES)
 
