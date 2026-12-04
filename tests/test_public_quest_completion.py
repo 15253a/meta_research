@@ -148,8 +148,8 @@ class _NoViableIdeaSkill:
 
 
             primary_session_ref=draft.primary_session_ref,
-            review_mode="harness_child_agent",
-            reviewer_agent_ref="completion-idea-reviewer",
+            review_mode="advisory_unobserved",
+            reviewer_agent_ref=None,
             adapter_kind=draft.adapter_kind,
         )
 
@@ -206,11 +206,8 @@ class _CandidateCompletionReasoningSkill(ReasoningPrimaryGuidance):
             "support_scope": ["The accepted Question within the frozen context."],
             "limitations": ["No substantive evidence closes the comparison."],
             "causal_interpretation": {
-                "target_commit_refs": [], "changed_axis_fact_refs": [],
-                "held_fixed_fact_refs": [], "provenance_refs": [],
-                "attribution_basis_refs": [], "claim_scope": "No causal claim.",
                 "statement": "No causal interpretation is made.",
-                "sufficiency_rationale": "Substantive evidence is missing.",
+                "attribution_basis_refs": [],
                 "confounders": [],
             },
             "research_synthesis": {
@@ -290,8 +287,8 @@ class _CandidateCompletionReasoningSkill(ReasoningPrimaryGuidance):
 
 
             primary_session_ref=draft.primary_session_ref,
-            review_mode="harness_child_agent",
-            reviewer_agent_ref="completion-reasoning-reviewer",
+            review_mode="advisory_unobserved",
+            reviewer_agent_ref=None,
             adapter_kind=draft.adapter_kind,
         )
 
@@ -533,7 +530,7 @@ def test_exact_human_confirmation_and_rg_acceptance_are_required_before_ending(
         )
         assert started["status"] == "prepared"
         assert started["candidate_completion"] == candidate
-        assert started["source"] == {
+        expected_source = {
             "quest_ref": candidate["source_quest_ref"],
             "cycle_ref": candidate["source_cycle_ref"],
             "reasoning_stage_run_request_ref": candidate[
@@ -545,7 +542,11 @@ def test_exact_human_confirmation_and_rg_acceptance_are_required_before_ending(
                 "reasoning_acceptance"
             ]["content"]["receipt"]["receipt_ref"],
             "reasoning_domain_acceptance_receipt_ref": decision.receipt.receipt_ref,
+            "runtime_conditions_revision": runtime.owners.research_graph.query_runtime_conditions_revision(quest_ref),
         }
+        assert {k: started["source"][k] for k in expected_source} == expected_source
+        assert isinstance(started["source"]["conditions_snapshot_ref"], str) and started["source"]["conditions_snapshot_ref"]
+        assert isinstance(started["source"]["conditions_snapshot_hash"], str) and len(started["source"]["conditions_snapshot_hash"]) == 64
         assert started["goal_revision"] == goal_revision
         assert started["human_confirmation"] == {
             "status": "not_attempted",
@@ -764,7 +765,8 @@ def test_model_or_nonconfirmation_never_ends_the_quest(
                 )
                 assert rejected["decision"] == "rejected"
                 assert rejected["receipt"]["issuer"] == "human_collaboration"
-                assert not runtime.quest_completion.process_once()
+                assert runtime.quest_completion.process_once() is True
+                assert runtime.quest_completion.process_once() is False
                 refused = runtime.quest_completion.query_current()
                 assert refused is not None
                 assert refused["status"] == "rejected"

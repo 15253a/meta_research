@@ -119,8 +119,11 @@ class GoalWorkReconciler:
                         ).first()
                         activation = connection.execute(
                             text(
-                                "SELECT 1 FROM ar_target_run_activations WHERE "
-                                "target_ref=:target_ref"
+                                "SELECT 1 WHERE "
+                                "EXISTS (SELECT 1 FROM ar_target_run_activations WHERE "
+                                "target_ref=:target_ref) OR "
+                                "EXISTS (SELECT 1 FROM ar_target_root_lifecycles WHERE "
+                                "target_ref=:target_ref)"
                             ),
                             {"target_ref": target_ref},
                         ).first()

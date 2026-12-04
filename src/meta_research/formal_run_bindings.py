@@ -74,8 +74,10 @@ def implementation_binding(entries, paths=None, asserted_revision=None, *, decla
     revision = 'target_impl_' + tree_hash
     if asserted_revision is not None and asserted_revision != revision:
         error = TargetContentIssue('target_formal_implementation_revision_mismatch')
-        for index, run in enumerate(declared_runs):
-            if isinstance(run, dict) and run.get('run_key') == run_key:
+        for index, run in enumerate(declared_runs or ()):
+            if (isinstance(run, dict)
+                    and run.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
+                    and run.get('run_key') == run_key):
                 field = f'$.formal_runs[{index}].implementation_revision_ref'
                 supplied = json.dumps(asserted_revision, ensure_ascii=False)
                 if len(supplied) > 256:
@@ -84,8 +86,9 @@ def implementation_binding(entries, paths=None, asserted_revision=None, *, decla
                     f'{field} asserts {supplied}. '
                     f'The accepted implementation selection for this Run resolves to {revision}. '
                     'Check implementation_paths against the code actually used by this Run. '
-                    'This revision assertion is optional: omit it to let the Owner bind the frozen '
-                    'selection, or provide its verified revision. Preserve the recorded work.')
+                    'Do not supply implementation_revision_ref on a new Run (this revision assertion is optional: '
+                    'omit it to let the Owner bind the frozen selection, or provide its verified revision). '
+                    'Preserve the recorded work.')
                 break
         if not getattr(error, 'feedback', None):
             error.feedback = (
@@ -117,9 +120,12 @@ def resolve_local_inputs(document, entries, run):
             f'local_inputs for Run {run_key!r} must be a list of at most 100 objects with '
             'producer_run_key and artifact_path. Correct local_inputs and finish another normal turn.',
         )
-    declared = document.get('formal_runs', [])
+    raw_declared = document.get('formal_runs')
+    declared = raw_declared if isinstance(raw_declared, list) else []
     indexes = {item['run_key']: index for index, item in enumerate(declared)
-               if isinstance(item, dict) and isinstance(item.get('run_key'), str)}
+               if isinstance(item, dict)
+               and item.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
+               and isinstance(item.get('run_key'), str)}
     current = indexes.get(run_key)
     refs, scopes = [], []
     for choice in selections:

@@ -66,6 +66,50 @@ class WorkDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkSubmission:
+    kind: Literal["continue", "stop", "do_not_start", "finish_stage_boundary"]
+    work_ref: str
+    reason: str
+    retention: dict[str, object] | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        value: dict[str, object] = {
+            "kind": self.kind,
+            "work_ref": self.work_ref,
+            "reason": self.reason,
+        }
+        if self.retention is not None:
+            value["retention"] = self.retention
+        return value
+
+
+@dataclass(frozen=True, slots=True)
+class EvolutionSubmission:
+    expected_revision: str
+    cause: dict[str, object]
+    replacement: dict[str, str]
+    criteria_review: str
+    judgment: str
+    conditions: dict[str, object]
+    arrangements: tuple[WorkSubmission, ...]
+    following_direction: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "expected_revision": self.expected_revision,
+            "cause": self.cause,
+            "replacement": self.replacement,
+            "criteria_review": self.criteria_review,
+            "judgment": self.judgment,
+            "conditions": self.conditions,
+            "arrangements": {
+                "decisions": [item.as_dict() for item in self.arrangements]
+            },
+            "following_direction": self.following_direction,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class EvolutionDecision:
     expected_revision: str
     conditions_basis: str
@@ -141,14 +185,7 @@ def parse_evolution_decision(value: object) -> EvolutionDecision:
         "following_direction",
     ):
         _bounded_text(value.get(name), name, maximum=16_000)
-    replacement = value.get("replacement")
-    if not isinstance(replacement, dict) or set(replacement) != {
-        "goal",
-        "completion_criteria",
-    }:
-        raise OwnerConflict("goal_evolution_semantics_invalid")
-    for name in ("goal", "completion_criteria"):
-        _bounded_text(replacement.get(name), name, maximum=24_000)
+    replacement = _parse_replacement(value.get("replacement"))
     cause = _parse_cause(value.get("cause"))
     conditions = _parse_conditions(value.get("conditions"))
     arrangements_value = value.get("arrangements")
@@ -171,10 +208,61 @@ def parse_evolution_decision(value: object) -> EvolutionDecision:
         conditions_basis=str(value["conditions_basis"]),
         work_basis=str(value["work_basis"]),
         cause=cause,
-        replacement={
-            "goal": str(replacement["goal"]),
-            "completion_criteria": str(replacement["completion_criteria"]),
-        },
+        replacement=replacement,
+        criteria_review=str(value["criteria_review"]),
+        judgment=str(value["judgment"]),
+        conditions=conditions,
+        arrangements=arrangements,
+        following_direction=str(value["following_direction"]),
+    )
+
+
+def parse_evolution_submission(value: object) -> EvolutionSubmission:
+    required = {
+        "expected_revision",
+        "cause",
+        "replacement",
+        "criteria_review",
+        "judgment",
+        "conditions",
+        "following_direction",
+    }
+    if (
+        not isinstance(value, dict)
+        or not required <= set(value)
+        or not set(value) <= (required | {"arrangements"})
+    ):
+        raise OwnerConflict("goal_evolution_decision_invalid")
+    for name in (
+        "expected_revision",
+        "criteria_review",
+        "judgment",
+        "following_direction",
+    ):
+        _bounded_text(value.get(name), name, maximum=16_000)
+    replacement = _parse_replacement(value.get("replacement"))
+    cause = _parse_submission_cause(value.get("cause"))
+    conditions = _parse_submission_conditions(value.get("conditions"))
+    arrangements_value = value.get("arrangements")
+    if arrangements_value is None:
+        arrangements: tuple[WorkSubmission, ...] = ()
+    else:
+        if (
+            not isinstance(arrangements_value, dict)
+            or not set(arrangements_value) <= {"decisions"}
+        ):
+            raise OwnerConflict("goal_work_arrangements_invalid")
+        decisions_raw = arrangements_value.get("decisions", [])
+        if not isinstance(decisions_raw, list) or len(decisions_raw) > 512:
+            raise OwnerConflict("goal_work_arrangements_invalid")
+        arrangements = tuple(_parse_work_submission(item) for item in decisions_raw)
+        refs = [item.work_ref for item in arrangements]
+        if len(refs) != len(set(refs)):
+            raise OwnerConflict("goal_work_arrangements_invalid")
+    return EvolutionSubmission(
+        expected_revision=str(value["expected_revision"]),
+        cause=cause,
+        replacement=replacement,
         criteria_review=str(value["criteria_review"]),
         judgment=str(value["judgment"]),
         conditions=conditions,
@@ -194,79 +282,13 @@ def work_basis(items: tuple[WorkHandle, ...]) -> dict[str, object]:
 def evolution_input_schema() -> dict[str, object]:
     text = {"type": "string", "minLength": 1, "maxLength": 16000}
     reference = {"type": "string", "minLength": 1, "maxLength": 256}
-    receipt = {
-        "type": "object",
-        "properties": {
-            **{
-                name: reference
-                for name in (
-                    "issuer",
-                    "kind",
-                    "receipt_ref",
-                    "subject_ref",
-                    "payload_hash",
-                )
-            },
-            "status": {"type": "string", "enum": ["accepted"]},
-        },
-        "required": [
-            "status",
-            "issuer",
-            "kind",
-            "receipt_ref",
-            "subject_ref",
-            "payload_hash",
-        ],
-        "additionalProperties": False,
-    }
-    work = {
-        "type": "object",
-        "properties": {
-            "work_ref": reference,
-            "kind": {"type": "string", "enum": ["stage", "target"]},
-            "cycle_ref": reference,
-            "run_ref": {"type": ["string", "null"], "maxLength": 256},
-            "attempt_ref": {"type": ["string", "null"], "maxLength": 256},
-            "lifecycle_generation": {"type": ["integer", "null"], "minimum": 1},
-            "state_revision": {"type": "integer", "minimum": 0},
-            "frozen_contract_ref": reference,
-            "state": reference,
-            "target_ref": {"type": ["string", "null"], "maxLength": 256},
-            "workspace_ref": {"type": ["string", "null"], "maxLength": 256},
-        },
-        "required": [
-            "work_ref",
-            "kind",
-            "cycle_ref",
-            "run_ref",
-            "attempt_ref",
-            "lifecycle_generation",
-            "state_revision",
-            "frozen_contract_ref",
-            "state",
-            "target_ref",
-            "workspace_ref",
-        ],
-        "additionalProperties": False,
-    }
     asset = {
         "type": "object",
         "properties": {
-            "asset_ref": reference,
             "version_ref": reference,
-            "content_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "manifest_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "receipt": receipt,
             "meaning": text,
         },
-        "required": [
-            "asset_ref",
-            "version_ref",
-            "content_hash",
-            "manifest_hash",
-            "receipt",
-            "meaning",
-        ],
+        "required": ["version_ref", "meaning"],
         "additionalProperties": False,
     }
     retention = {
@@ -309,7 +331,7 @@ def evolution_input_schema() -> dict[str, object]:
                     "workspace_ref": reference,
                     "remaining_review": text,
                 },
-                "required": ["kind", "workspace_ref", "remaining_review"],
+                "required": ["kind", "remaining_review"],
                 "additionalProperties": False,
             },
             {
@@ -319,10 +341,10 @@ def evolution_input_schema() -> dict[str, object]:
                     "workspace_ref": reference,
                     "explanation": text,
                 },
-                "required": ["kind", "workspace_ref", "explanation"],
+                "required": ["kind", "explanation"],
                 "additionalProperties": False,
             },
-        ]
+        ],
     }
     decision = {
         "type": "object",
@@ -336,11 +358,11 @@ def evolution_input_schema() -> dict[str, object]:
                     "finish_stage_boundary",
                 ],
             },
-            "work": work,
+            "work_ref": reference,
             "reason": text,
             "retention": retention,
         },
-        "required": ["kind", "work", "reason"],
+        "required": ["kind", "work_ref", "reason"],
         "additionalProperties": False,
         "allOf": [
             {
@@ -350,41 +372,19 @@ def evolution_input_schema() -> dict[str, object]:
             }
         ],
     }
-    guide_ref = {
-        "type": "object",
-        "properties": {
-            "constraint_ref": reference,
-            "revision": {"type": "integer", "minimum": 1},
-            "guidance_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "receipt_ref": reference,
-            "receipt_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        },
-        "required": [
-            "constraint_ref",
-            "revision",
-            "guidance_hash",
-            "receipt_ref",
-            "receipt_hash",
-        ],
-        "additionalProperties": False,
-    }
     cause = {
         "type": "object",
         "properties": {
             "kind": {"type": "string", "enum": ["human_guidance", "evidence"]},
             "delivery_ref": reference,
-            "guide_ref": guide_ref,
             "evidence": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 64,
                 "items": {
                     "type": "object",
-                    "properties": {
-                        "source_ref": reference,
-                        "version_ref": reference,
-                    },
-                    "required": ["source_ref", "version_ref"],
+                    "properties": {"version_ref": reference},
+                    "required": ["version_ref"],
                     "additionalProperties": False,
                 },
             },
@@ -396,9 +396,8 @@ def evolution_input_schema() -> dict[str, object]:
                 "properties": {
                     "kind": {"const": "human_guidance"},
                     "delivery_ref": reference,
-                    "guide_ref": guide_ref,
                 },
-                "required": ["kind", "delivery_ref", "guide_ref"],
+                "required": ["kind", "delivery_ref"],
                 "additionalProperties": False,
             },
             {
@@ -411,11 +410,8 @@ def evolution_input_schema() -> dict[str, object]:
                         "maxItems": 64,
                         "items": {
                             "type": "object",
-                            "properties": {
-                                "source_ref": reference,
-                                "version_ref": reference,
-                            },
-                            "required": ["source_ref", "version_ref"],
+                            "properties": {"version_ref": reference},
+                            "required": ["version_ref"],
                             "additionalProperties": False,
                         },
                     },
@@ -423,12 +419,11 @@ def evolution_input_schema() -> dict[str, object]:
                 "required": ["kind", "evidence"],
                 "additionalProperties": False,
             },
-        ]
+        ],
     }
     conditions = {
         "type": "object",
         "properties": {
-            "runtime_conditions_ref": reference,
             "assessments": {
                 "type": "array",
                 "maxItems": 128,
@@ -468,15 +463,12 @@ def evolution_input_schema() -> dict[str, object]:
                 },
             },
         },
-        "required": ["runtime_conditions_ref", "assessments", "newly_identified"],
         "additionalProperties": False,
     }
     decision_schema = {
         "type": "object",
         "properties": {
             "expected_revision": reference,
-            "conditions_basis": reference,
-            "work_basis": reference,
             "cause": cause,
             "replacement": {
                 "type": "object",
@@ -492,12 +484,11 @@ def evolution_input_schema() -> dict[str, object]:
                 "properties": {
                     "decisions": {
                         "type": "array",
-                        "minItems": 1,
+                        "minItems": 0,
                         "maxItems": 512,
                         "items": decision,
                     }
                 },
-                "required": ["decisions"],
                 "additionalProperties": False,
             },
             "following_direction": text,
@@ -505,14 +496,11 @@ def evolution_input_schema() -> dict[str, object]:
         "required": sorted(
             {
                 "expected_revision",
-                "conditions_basis",
-                "work_basis",
                 "cause",
                 "replacement",
                 "criteria_review",
                 "judgment",
                 "conditions",
-                "arrangements",
                 "following_direction",
             }
         ),
@@ -527,6 +515,47 @@ def evolution_input_schema() -> dict[str, object]:
         "required": ["effect_id", "decision"],
         "additionalProperties": False,
     }
+
+
+def _parse_replacement(value: object) -> dict[str, str]:
+    if not isinstance(value, dict) or set(value) != {
+        "goal",
+        "completion_criteria",
+    }:
+        raise OwnerConflict("goal_evolution_semantics_invalid")
+    for name in ("goal", "completion_criteria"):
+        _bounded_text(value.get(name), name, maximum=24_000)
+    return {
+        "goal": str(value["goal"]),
+        "completion_criteria": str(value["completion_criteria"]),
+    }
+
+
+def _parse_submission_cause(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise OwnerConflict("goal_evolution_cause_invalid")
+    kind = value.get("kind")
+    if kind == "human_guidance":
+        if set(value) != {"kind", "delivery_ref"}:
+            raise OwnerConflict("goal_evolution_cause_invalid")
+        _bounded_text(value.get("delivery_ref"), "delivery_ref", maximum=256)
+        return {"kind": kind, "delivery_ref": value["delivery_ref"]}
+    if kind == "evidence":
+        if set(value) != {"kind", "evidence"} or not isinstance(value.get("evidence"), list):
+            raise OwnerConflict("goal_evolution_cause_invalid")
+        evidence = value["evidence"]
+        if not evidence or len(evidence) > 64:
+            raise OwnerConflict("goal_evolution_cause_invalid")
+        normalized = []
+        for item in evidence:
+            if not isinstance(item, dict) or set(item) != {"version_ref"}:
+                raise OwnerConflict("goal_evolution_cause_invalid")
+            _bounded_text(item.get("version_ref"), "version_ref", maximum=1024)
+            normalized.append({"version_ref": item["version_ref"]})
+        if len({item["version_ref"] for item in normalized}) != len(normalized):
+            raise OwnerConflict("goal_evolution_cause_invalid")
+        return {"kind": kind, "evidence": normalized}
+    raise OwnerConflict("goal_evolution_cause_invalid")
 
 
 def _parse_cause(value: object) -> dict[str, object]:
@@ -574,14 +603,15 @@ def _parse_cause(value: object) -> dict[str, object]:
     raise OwnerConflict("goal_evolution_cause_invalid")
 
 
-def _parse_conditions(value: object) -> dict[str, object]:
-    required = {"runtime_conditions_ref", "assessments", "newly_identified"}
-    if not isinstance(value, dict) or set(value) != required:
-        raise OwnerConflict("goal_conditions_review_invalid")
-    _bounded_text(value.get("runtime_conditions_ref"), "runtime_conditions_ref", maximum=256)
-    assessments = value.get("assessments")
-    clauses = value.get("newly_identified")
-    if not isinstance(assessments, list) or not isinstance(clauses, list) or len(assessments) > 128 or len(clauses) > 128:
+def _parse_assessments_and_clauses(
+    assessments: object, clauses: object
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    if (
+        not isinstance(assessments, list)
+        or not isinstance(clauses, list)
+        or len(assessments) > 128
+        or len(clauses) > 128
+    ):
         raise OwnerConflict("goal_conditions_review_invalid")
     normalized_assessments = []
     for item in assessments:
@@ -600,23 +630,125 @@ def _parse_conditions(value: object) -> dict[str, object]:
         if supplied is not None:
             _bounded_text(supplied, "superseding_delivery_ref", maximum=256)
         normalized_assessments.append(dict(item))
-    if len({item["condition_ref"] for item in normalized_assessments}) != len(normalized_assessments):
+    if len({item["condition_ref"] for item in normalized_assessments}) != len(
+        normalized_assessments
+    ):
         raise OwnerConflict("goal_conditions_review_invalid")
     normalized_clauses = []
     for item in clauses:
         required_clause = {"delivery_ref", "start", "end", "text", "meaning"}
         if not isinstance(item, dict) or set(item) != required_clause:
             raise OwnerConflict("goal_conditions_review_invalid")
-        if type(item.get("start")) is not int or type(item.get("end")) is not int or item["start"] < 0 or item["end"] <= item["start"]:
+        if (
+            type(item.get("start")) is not int
+            or type(item.get("end")) is not int
+            or item["start"] < 0
+            or item["end"] <= item["start"]
+        ):
             raise OwnerConflict("goal_conditions_review_invalid")
         for name in ("delivery_ref", "text", "meaning"):
             _bounded_text(item.get(name), name, maximum=16_000)
         normalized_clauses.append(dict(item))
+    return normalized_assessments, normalized_clauses
+
+
+def _parse_submission_conditions(value: object) -> dict[str, object]:
+    if not isinstance(value, dict) or not set(value) <= {
+        "assessments",
+        "newly_identified",
+    }:
+        raise OwnerConflict("goal_conditions_review_invalid")
+    normalized_assessments, normalized_clauses = _parse_assessments_and_clauses(
+        value.get("assessments", []), value.get("newly_identified", [])
+    )
+    return {
+        "assessments": normalized_assessments,
+        "newly_identified": normalized_clauses,
+    }
+
+
+def _parse_conditions(value: object) -> dict[str, object]:
+    required = {"runtime_conditions_ref", "assessments", "newly_identified"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise OwnerConflict("goal_conditions_review_invalid")
+    _bounded_text(
+        value.get("runtime_conditions_ref"), "runtime_conditions_ref", maximum=256
+    )
+    normalized_assessments, normalized_clauses = _parse_assessments_and_clauses(
+        value.get("assessments"), value.get("newly_identified")
+    )
     return {
         "runtime_conditions_ref": value["runtime_conditions_ref"],
         "assessments": normalized_assessments,
         "newly_identified": normalized_clauses,
     }
+
+
+def _parse_work_submission(value: object) -> WorkSubmission:
+    if not isinstance(value, dict) or set(value) not in (
+        {"kind", "work_ref", "reason"},
+        {"kind", "work_ref", "reason", "retention"},
+    ):
+        raise OwnerConflict("goal_work_decision_invalid")
+    kind = value.get("kind")
+    if kind not in {"continue", "stop", "do_not_start", "finish_stage_boundary"}:
+        raise OwnerConflict("goal_work_decision_invalid")
+    _bounded_text(value.get("work_ref"), "work_ref", maximum=256)
+    _bounded_text(value.get("reason"), "reason", maximum=16_000)
+    retention = value.get("retention")
+    if kind == "stop":
+        retention = _parse_submission_retention(retention)
+    elif retention is not None:
+        raise OwnerConflict("goal_work_decision_invalid")
+    return WorkSubmission(
+        kind=kind,
+        work_ref=str(value["work_ref"]),
+        reason=str(value["reason"]),
+        retention=retention,
+    )
+
+
+def _parse_submission_retention(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise OwnerConflict("goal_retention_invalid")
+    kind = value.get("kind")
+    if kind == "selected":
+        if set(value) != {"kind", "assets"} or not isinstance(value.get("assets"), list):
+            raise OwnerConflict("goal_retention_invalid")
+        assets = value["assets"]
+        if not assets or len(assets) > 128:
+            raise OwnerConflict("goal_retention_invalid")
+        normalized = []
+        for asset in assets:
+            if not isinstance(asset, dict) or set(asset) != {"version_ref", "meaning"}:
+                raise OwnerConflict("goal_retention_invalid")
+            _bounded_text(asset.get("version_ref"), "version_ref", maximum=256)
+            _bounded_text(asset.get("meaning"), "meaning", maximum=16_000)
+            normalized.append(dict(asset))
+        if len({item["version_ref"] for item in normalized}) != len(normalized):
+            raise OwnerConflict("goal_retention_invalid")
+        return {"kind": kind, "assets": normalized}
+    if kind == "pending":
+        if set(value) not in (
+            {"kind", "remaining_review"},
+            {"kind", "workspace_ref", "remaining_review"},
+        ):
+            raise OwnerConflict("goal_retention_invalid")
+        if "workspace_ref" in value:
+            _bounded_text(value.get("workspace_ref"), "workspace_ref", maximum=256)
+        _bounded_text(value.get("remaining_review"), "remaining_review", maximum=16_000)
+        return dict(value)
+    if kind == "inspected_none":
+        if set(value) not in (
+            {"kind", "explanation"},
+            {"kind", "workspace_ref", "explanation"},
+        ):
+            raise OwnerConflict("goal_retention_invalid")
+        if "workspace_ref" in value:
+            _bounded_text(value.get("workspace_ref"), "workspace_ref", maximum=256)
+        _bounded_text(value.get("explanation"), "explanation", maximum=16_000)
+        return dict(value)
+    raise OwnerConflict("goal_retention_invalid")
 
 
 def _parse_work_decision(value: object) -> WorkDecision:

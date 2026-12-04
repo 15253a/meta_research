@@ -554,6 +554,11 @@ class SemanticBarrier:
     experiment_keys: Tuple[str, ...]
     reason: str
     route_dispositions: Tuple[RouteDisposition, ...]
+    attempted_work: Optional[str] = None
+    evidence_refs: Tuple[str, ...] = ()
+    required_changes: Tuple[str, ...] = ()
+    asset_manifest_ref: Optional[str] = None
+    asset_manifest_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1103,7 +1108,25 @@ def validate_target_run_handoff(handoff: TargetRunHandoff) -> str:
         type(terminal) is AcceptedMeasurementClosure
         and terminal.root_completion_receipt is not None
     )
-    if is_root_completion:
+    is_root_semantic_barrier = (
+        type(terminal) is SemanticBarrier
+        and terminal.asset_manifest_ref is not None
+    )
+    if is_root_semantic_barrier:
+        handle = handoff.handle_history[-1] if handoff.handle_history else None
+        if (
+            handle is None
+            or handoff.code_review_preflights
+            or handoff.stop_decisions
+            or len(handoff.recovered_blockers) != len(handoff.handle_history) - 1
+            or handoff.recovery_evidence_refs != tuple(sorted(set(handoff.recovery_evidence_refs)))
+            or handle.target_ref != terminal.target_ref
+            or handle.target_run_ref != terminal.target_run_ref
+            or handle.execution_attempt_ref != terminal.execution_attempt_ref
+            or handle.execution_fence_ref != terminal.execution_fence_ref
+        ):
+            raise BundleProtocolError("TargetRun root semantic barrier handoff is incomplete")
+    elif is_root_completion:
         handle = handoff.handle_history[-1] if handoff.handle_history else None
         if (
             handle is None

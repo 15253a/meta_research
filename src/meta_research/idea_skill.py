@@ -1208,11 +1208,40 @@ class CodexIdeaSkillAdapter:
                         break
                     req_material = view.get("required_material") if isinstance(view, dict) else None
                     delivered_goal = req_material.get("quest_goal_revision") if isinstance(req_material, dict) else None
-                    if (
+                    if delivered_goal is None and isinstance(view, dict):
+                        sections = view.get("sections")
+                        rc = sections.get("research_context") if isinstance(sections, dict) else None
+                        if isinstance(rc, dict):
+                            delivered_goal = rc.get("quest_goal_revision")
+                    direction_goal = cut.direction_cut.get("goal")
+                    goal_matches = (
                         isinstance(delivered_goal, dict)
-                        and delivered_goal.get("goal") == cut.direction_cut.get("goal")
-                        and delivered_goal.get("conditions") == cut.direction_cut.get("conditions")
-                    ):
+                        and isinstance(direction_goal, dict)
+                        and (
+                            delivered_goal == direction_goal
+                            or (
+                                bool(delivered_goal.get("goal_revision_ref"))
+                                and delivered_goal.get("goal_revision_ref")
+                                == direction_goal.get("goal_revision_ref")
+                            )
+                        )
+                    )
+                    cut_conditions = cut.direction_cut.get("conditions")
+                    delivered_conditions = (
+                        req_material.get("conditions")
+                        if isinstance(req_material, dict) and "conditions" in req_material
+                        else (
+                            delivered_goal.get("conditions")
+                            if isinstance(delivered_goal, dict)
+                            else None
+                        )
+                    )
+                    conditions_match = (
+                        cut_conditions is None
+                        or cut_conditions == {}
+                        or cut_conditions == delivered_conditions
+                    )
+                    if goal_matches and conditions_match:
                         effective_include_direction = False
                     break
         return prompt + guidance_prompt(cut, resident=resident, include_body=include_body,

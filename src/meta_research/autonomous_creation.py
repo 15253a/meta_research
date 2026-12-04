@@ -166,6 +166,8 @@ class _AutonomousFacts:
     accepted_question: object | None
     literature_revision: dict[str, object] | None
     human_request: dict[str, object] | None
+    request_state: dict[str, object] | None = None
+    continuation: dict[str, object] | None = None
 
 
 class AutonomousCreationService:
@@ -310,13 +312,21 @@ class AutonomousCreationService:
             "waiver_allowed": False,
             "human_authorization_required": False,
             "authorization_receipt_ref": authorization_receipt_ref,
-            "status": _deepfetch_status(facts.request, facts.run, facts.snapshot),
+            "status": _deepfetch_status(
+                facts.request, facts.run, facts.snapshot, facts.request_state
+            ),
             "request_ref": _field(facts.request, "request_ref"),
             "run_ref": _field(facts.run, "run_ref"),
             "literature_snapshot_ref": _field(facts.snapshot, "snapshot_ref"),
             "attempt_ref": _field(facts.run, "attempt_ref"),
             "attempt_generation": _field(facts.run, "attempt_generation"),
-            "failure_code": _field(facts.run, "failure_code"),
+            "failure_code": (
+                _field(facts.run, "failure_code")
+                or (facts.request_state or {}).get("failure_code")
+            ),
+            "retry_decision_ref": (facts.request_state or {}).get(
+                "retry_decision_ref"
+            ),
         }
         if request_receipt is not None:
             deepfetch["request_receipt"] = request_receipt
@@ -345,6 +355,17 @@ class AutonomousCreationService:
             facts.accepted_question, "question_research_state_fact"
         )
         status = _autonomous_status(facts)
+        reasoning_decision = (
+            None
+            if facts.continuation is None
+            else {
+                "action": (facts.continuation.get("decision") or {}).get("action"),
+                "receipt_ref": (facts.continuation.get("receipt") or {}).get(
+                    "receipt_ref"
+                ),
+                "fact_hash": facts.continuation.get("fact_hash"),
+            }
+        )
         return {
             "context_ref": facts.context["context_ref"],
             "generation": facts.context["generation"],
@@ -355,6 +376,11 @@ class AutonomousCreationService:
             "scope": dict(facts.scope),
             "proposal": None if facts.proposal is None else dict(facts.proposal),
             "deepfetch": deepfetch,
+            **(
+                {}
+                if reasoning_decision is None
+                else {"reasoning_decision": reasoning_decision}
+            ),
             "waiver": None,
             "human_confirmation": None,
             "human_request": facts.human_request,
@@ -424,12 +450,18 @@ class AutonomousCreationService:
         if not self._source_is_current(facts.source):
             return False
 
-        continuation = self._agent_runtime.query_reasoning_autonomous_decision(facts.checkpoint_ref)
+        continuation = facts.continuation
         if continuation is not None and continuation["decision"]["action"] == "decline":
             return False
         if continuation is not None and continuation["decision"]["action"] == "retry":
             decision_ref = continuation["receipt"]["receipt_ref"]
-            if self._agent_runtime.permit_reasoning_deepfetch_retry(facts.checkpoint_ref, decision_ref):
+            if (
+                facts.run is not None
+                and continuation["facts"].get("run_ref") is not None
+                and self._agent_runtime.permit_reasoning_deepfetch_retry(
+                    facts.checkpoint_ref, decision_ref
+                )
+            ):
                 return True
             if self._advancement_engine.retry_autonomous_deepfetch(context=facts.context, decision=continuation):
                 return True
@@ -734,6 +766,26 @@ class AutonomousCreationService:
         request = self._advancement_engine.query_autonomous_deepfetch_request(
             cast(str, context["context_ref"])
         )
+        query_request_state = getattr(
+            self._advancement_engine,
+            "query_autonomous_deepfetch_request_state",
+            None,
+        )
+        request_state = (
+            None
+            if request is None or not callable(query_request_state)
+            else query_request_state(cast(str, _field(request, "request_ref")))
+        )
+        query_continuation = getattr(
+            self._agent_runtime,
+            "query_reasoning_autonomous_decision",
+            None,
+        )
+        continuation = (
+            query_continuation(checkpoint_ref)
+            if callable(query_continuation)
+            else None
+        )
         run = (
             None
             if request is None
@@ -784,6 +836,8 @@ class AutonomousCreationService:
             accepted_question=accepted,
             literature_revision=literature_revision,
             human_request=human_request,
+            request_state=request_state if isinstance(request_state, dict) else None,
+            continuation=continuation if isinstance(continuation, dict) else None,
         )
 
     def _query_scientific_decision(self, outcome_ref: str) -> object | None:
@@ -957,16 +1011,25 @@ def _snapshot_binding(snapshot: object) -> object:
     return as_context_binding()
 
 
-def _deepfetch_status(request: object, run: object, snapshot: object) -> str:
+def _deepfetch_status(
+    request: object,
+    run: object,
+    snapshot: object,
+    request_state: dict[str, object] | None = None,
+) -> str:
     if snapshot is not None:
         return "succeeded"
     if run is not None:
         status = _field(run, "status")
-        if status == "executed":
-            return "accepting_snapshot"
         if status in {"failed", "cancelled"}:
             return cast(str, status)
+        if status == "executed":
+            if (request_state or {}).get("status") == "failed":
+                return "failed"
+            return "accepting_snapshot"
         return "running"
+    if (request_state or {}).get("status") == "failed":
+        return "failed"
     return "not_started" if request is None else "queued"
 
 
@@ -983,9 +1046,32 @@ def _autonomous_status(facts: _AutonomousFacts) -> str:
         return "content_accepted"
     if facts.proposal is not None:
         return "proposal_formed"
+    if facts.continuation is not None:
+        action = (facts.continuation.get("decision") or {}).get("action")
+        if action == "decline":
+            return "declined"
+        if action == "retry":
+            retry_facts = facts.continuation.get("facts") or {}
+            decision_ref = (facts.continuation.get("receipt") or {}).get(
+                "receipt_ref"
+            )
+            retry_applied = (
+                facts.request_state is not None
+                and facts.request_state.get("retry_decision_ref") == decision_ref
+            )
+            if not retry_applied or (
+                retry_facts.get("attempt_ref") is not None
+                and retry_facts.get("attempt_ref") == _field(facts.run, "attempt_ref")
+            ):
+                return "deepfetch_running"
     if facts.snapshot is not None:
         return "awaiting_reasoning_decision"
-    if _deepfetch_status(facts.request, facts.run, facts.snapshot) in {"failed", "cancelled"}:
+    if (
+        _deepfetch_status(
+            facts.request, facts.run, facts.snapshot, facts.request_state
+        )
+        in {"failed", "cancelled"}
+    ):
         return "awaiting_reasoning_decision"
     if facts.request is not None:
         return "deepfetch_running"

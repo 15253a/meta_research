@@ -142,6 +142,7 @@ from meta_research.reasoning_contract import (
     REASONING_STAGE_OUTPUT_SCHEMA_REF,
     SCIENTIFIC_OUTCOME_SCHEMA_REF,
     SCIENTIFIC_OUTCOMES,
+    material_reasoning_outcome_hash,
     validate_autonomous_question_scope,
     validate_new_reasoning_successor_entry,
 )
@@ -1650,6 +1651,10 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         self, reader: TargetRootCompletionReader
     ) -> None: ...
 
+    def bind_target_completion_manifest_verifier(
+        self, verifier: object
+    ) -> None: ...
+
     def verify_bundle_target_proposal_receipt(
         self, **values
     ) -> dict[str, str]: ...
@@ -1764,6 +1769,14 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         target_ref: str,
         completion_ref: str,
         target_commit_ref: str,
+    ) -> TargetRunHandoff: ...
+
+    def publish_target_root_semantic_barrier(
+        self,
+        *,
+        target_ref: str,
+        completion_ref: str,
+        manifest_ref: str,
     ) -> TargetRunHandoff: ...
 
     def query_target_root_completion_handoff(
@@ -4559,6 +4572,115 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             )
         return persisted
 
+    def publish_target_root_semantic_barrier(
+        self,
+        *,
+        target_ref: str,
+        completion_ref: str,
+        manifest_ref: str,
+    ) -> TargetRunHandoff:
+        """Publish an AR/RM-verified root-native SemanticBarrier handoff."""
+
+        if any(
+            type(value) is not str
+            or not value
+            or value != value.strip()
+            or len(value.encode("utf-8")) > 128
+            for value in (target_ref, completion_ref, manifest_ref)
+        ):
+            raise OwnerConflict("target_root_semantic_barrier_publication_invalid")
+        verified = _query_verified_root_semantic_barrier_material(
+            completion_reader=self._target_root_completion_reader,
+            manifest_verifier=self._target_completion_manifest_verifier,
+            target_ref=target_ref,
+            manifest_ref=manifest_ref,
+            completion_ref=completion_ref,
+            unavailable_code="target_root_semantic_barrier_authority_unavailable",
+            invalid_code="target_root_semantic_barrier_publication_authority_invalid",
+        )
+        with self._database.read() as connection:
+            _initial_handle, candidate, _formal_plan, lifecycle_row = (
+                _load_target_root_lifecycle_records(
+                    connection,
+                    target_ref,
+                    error_code="target_root_semantic_barrier_publication_authority_invalid",
+                )
+            )
+            if (
+                lifecycle_row.completion_ref != completion_ref
+                or lifecycle_row.cancel_ref is not None
+                or lifecycle_row.status not in {"finalizing", "completed"}
+            ):
+                raise OwnerConflict(
+                    "target_root_semantic_barrier_publication_authority_invalid"
+                )
+            pending_human = connection.execute(
+                text(
+                    "SELECT 1 FROM owner_human_request_open_effects AS effects "
+                    "JOIN owner_human_request_waiters AS waiters ON "
+                    "waiters.request_ref = effects.request_ref AND "
+                    "waiters.waiter_ref = effects.waiter_ref AND "
+                    "waiters.generation = effects.generation "
+                    "JOIN owner_human_requests AS requests ON "
+                    "requests.request_ref = effects.request_ref "
+                    "WHERE effects.issuer = :issuer AND requests.issuer = :issuer "
+                    "AND requests.is_current = 1 AND waiters.status != 'consumed' "
+                    "AND (effects.waiter_ref = :root_waiter "
+                    "OR effects.waiter_ref = :target_ref) LIMIT 1"
+                ),
+                {
+                    "issuer": AR_OWNER,
+                    "root_waiter": f"root_run:{verified.handle.target_run_ref}",
+                    "target_ref": target_ref,
+                },
+            ).first()
+            if pending_human is not None:
+                raise OwnerConflict("target_root_human_request_pending")
+        barrier = SemanticBarrier(
+            target_ref=target_ref,
+            target_run_ref=verified.handle.target_run_ref,
+            execution_attempt_ref=verified.handle.execution_attempt_ref,
+            execution_fence_ref=verified.handle.execution_fence_ref,
+            experiment_keys=candidate.experiment_keys,
+            reason=verified.reason,
+            route_dispositions=(),
+            attempted_work=verified.attempted_work,
+            evidence_refs=verified.evidence_refs,
+            required_changes=verified.required_changes,
+            asset_manifest_ref=verified.manifest.manifest_ref,
+            asset_manifest_sha256=verified.manifest_sha256,
+        )
+        handoff = TargetRunHandoff(
+            handle_history=verified.handle_history,
+            code_review_preflights=(),
+            stop_decisions=(),
+            recovered_blockers=verified.recovered_blockers,
+            recovery_evidence_refs=verified.recovery_evidence_refs,
+            terminal=barrier,
+        )
+        idempotency_key = "target-root-semantic-barrier:" + canonical_hash(
+            {
+                "target_ref": target_ref,
+                "completion_ref": completion_ref,
+                "manifest_ref": manifest_ref,
+            }
+        )
+        notice = self.publish_target_run_handoff(
+            handoff,
+            idempotency_key=idempotency_key,
+        )
+        mark_completed = getattr(
+            self._target_root_completion_reader, "mark_completed", None
+        )
+        if callable(mark_completed):
+            mark_completed(target_ref=target_ref, completion_ref=completion_ref)
+        persisted = self.read_target_run_handoff(notice.handoff_manifest_ref)
+        if persisted != handoff:
+            raise OwnerConflict(
+                "target_root_semantic_barrier_publication_integrity_invalid"
+            )
+        return persisted
+
     def query_target_root_completion_handoff(
         self,
         *,
@@ -4714,6 +4836,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         except (BundleProtocolError, IndexError, TypeError, ValueError) as error:
             raise OwnerConflict("target_run_handoff_invalid") from error
         root_completion = _is_target_root_completion_terminal(handoff.terminal)
+        root_semantic_barrier = _is_root_semantic_barrier_terminal(handoff.terminal)
         root_interruption = is_target_root_interruption(handoff.terminal)
         goal_disposition = type(handoff.terminal) is GoalWorkDisposition
         verified_goal_history = None
@@ -4936,6 +5059,75 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 elif root_interruption:
                     context = _target_root_interruption_context(
                         connection, handoff, self._target_root_completion_reader)
+                elif root_semantic_barrier:
+                    barrier_terminal = cast(SemanticBarrier, handoff.terminal)
+                    verified_barrier = _query_verified_root_semantic_barrier_material(
+                        completion_reader=self._target_root_completion_reader,
+                        manifest_verifier=self._target_completion_manifest_verifier,
+                        target_ref=target_ref,
+                        manifest_ref=cast(str, barrier_terminal.asset_manifest_ref),
+                        expected_barrier=barrier_terminal,
+                        unavailable_code="target_root_semantic_barrier_authority_unavailable",
+                        invalid_code="target_root_semantic_barrier_publication_authority_invalid",
+                    )
+                    _initial_handle, candidate, formal_plan, lifecycle_row = (
+                        _load_target_root_lifecycle_records(
+                            connection,
+                            target_ref,
+                            error_code="target_root_semantic_barrier_publication_authority_invalid",
+                        )
+                    )
+                    if (
+                        lifecycle_row.completion_ref
+                        != verified_barrier.completion.completion_ref
+                        or lifecycle_row.status != "finalizing"
+                    ):
+                        raise OwnerConflict(
+                            "target_root_semantic_barrier_publication_authority_invalid"
+                        )
+                    try:
+                        validate_semantic_barrier(
+                            barrier_terminal,
+                            candidate=candidate,
+                            handle=verified_barrier.handle,
+                        )
+                    except (BundleProtocolError, TargetRunContractError) as error:
+                        raise OwnerConflict(
+                            "target_root_semantic_barrier_publication_authority_invalid"
+                        ) from error
+                    frontier, request = (
+                        _target_frontier_and_request_for_local_write(
+                            connection,
+                            target_ref,
+                        )
+                    )
+                    context = SimpleNamespace(
+                        request=request,
+                        frontier=frontier,
+                        monitor=SimpleNamespace(snapshot_required=0),
+                        candidate=candidate,
+                        formal_plan=formal_plan,
+                        handles=verified_barrier.handle_history,
+                        preflights=(),
+                        review_scopes=(),
+                        stop_decisions=(),
+                        recovered_blockers=verified_barrier.recovered_blockers,
+                        recovery_evidence_refs=(
+                            verified_barrier.recovery_evidence_refs
+                        ),
+                    )
+                    if (
+                        handoff.handle_history != verified_barrier.handle_history
+                        or handoff.code_review_preflights
+                        or handoff.stop_decisions
+                        or handoff.recovered_blockers
+                        != verified_barrier.recovered_blockers
+                        or handoff.recovery_evidence_refs
+                        != verified_barrier.recovery_evidence_refs
+                    ):
+                        raise OwnerConflict(
+                            "target_root_semantic_barrier_publication_authority_invalid"
+                        )
                 elif root_completion:
                     final_handle = handoff.handle_history[-1]
                     graph_verifier = self._target_graph_verifier
@@ -5004,7 +5196,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     )
                 if context.frontier is not None and context.frontier.state != "running":
                     raise OwnerConflict("target_run_terminal")
-                if (not root_completion) and (not goal_disposition) and bool(
+                if (not root_completion) and (not root_semantic_barrier) and (not goal_disposition) and bool(
                     context.monitor.snapshot_required
                 ) and not (
                     terminal_blocker_verified
@@ -5076,7 +5268,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                             "target_run_handoff_target_commit_invalid"
                         )
                     measurement_transition_verified = True
-                if not root_completion and not goal_disposition and not root_interruption:
+                if not root_completion and not root_semantic_barrier and not goal_disposition and not root_interruption:
                     _validate_persisted_target_terminal(
                         handoff,
                         candidate=context.candidate,
@@ -5215,13 +5407,15 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                             expected_initial_implementation_revision_ref=(
                                 handoff.terminal.implementation_revision_ref
                                 if root_completion
+                                else "root-semantic-barrier"
+                                if root_semantic_barrier
                                 else "goal-work-disposition"
                                 if goal_disposition or root_interruption
                                 else context.candidate.implementation_revision_ref
                             ),
                             expected_initial_code_changed=(
                                 False
-                                if root_completion or goal_disposition or root_interruption
+                                if root_completion or root_semantic_barrier or goal_disposition or root_interruption
                                 else context.candidate.code_changed
                             ),
                             semantic_barrier_fact_ref=semantic_fact_ref,
@@ -5351,6 +5545,35 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                             "target_ref": target_ref,
                             "completion_ref": completion_ref,
                             "target_commit_ref": terminal_fact_ref,
+                        },
+                    )
+                elif root_semantic_barrier:
+                    completion_ref = verified_barrier.completion.completion_ref
+                    lifecycle_update = connection.execute(
+                        text(
+                            "UPDATE ar_target_root_lifecycles SET status = "
+                            "'completed', updated_at = :updated_at WHERE "
+                            "target_ref = :target_ref AND completion_ref = "
+                            ":completion_ref AND status = 'finalizing'"
+                        ),
+                        {
+                            "updated_at": now,
+                            "target_ref": target_ref,
+                            "completion_ref": completion_ref,
+                        },
+                    )
+                    if lifecycle_update.rowcount != 1:
+                        raise OwnerConflict(
+                            "target_root_semantic_barrier_publication_stale"
+                        )
+                    self._feed.record(
+                        connection,
+                        "agent_runtime.target_root_semantic_barrier_published",
+                        {
+                            "target_ref": target_ref,
+                            "completion_ref": completion_ref,
+                            "manifest_ref": handoff.terminal.asset_manifest_ref,
+                            "semantic_barrier_fact_ref": semantic_fact_ref,
                         },
                     )
                 elif root_interruption:
@@ -5592,6 +5815,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     target_refs,
                     target_run_verifier=self._target_run_harness_verifier,
                     target_root_completion_reader=self._target_root_completion_reader,
+                    target_completion_manifest_verifier=(
+                        self._target_completion_manifest_verifier
+                    ),
                     target_graph_verifier=self._target_graph_verifier,
                 )
             except OwnerConflict as error:
@@ -5915,6 +6141,13 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             return
         if _is_target_root_completion_terminal(handoff.terminal):
             self._verify_target_root_completion_handoff_readback(
+                connection,
+                row=row,
+                handoff=handoff,
+            )
+            return
+        if _is_root_semantic_barrier_terminal(handoff.terminal):
+            self._verify_target_root_semantic_barrier_handoff_readback(
                 connection,
                 row=row,
                 handoff=handoff,
@@ -6351,6 +6584,129 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "target_root_completion_publication_integrity_invalid"
             ) from error
 
+    def _verify_target_root_semantic_barrier_handoff_readback(
+        self,
+        connection,
+        *,
+        row,
+        handoff: TargetRunHandoff,
+    ) -> None:
+        """Re-read root completion, RM manifest, terminal frontier, and inbox."""
+
+        try:
+            if not handoff.handle_history:
+                raise OwnerConflict(
+                    "target_root_semantic_barrier_publication_integrity_invalid"
+                )
+            handle = handoff.handle_history[-1]
+            target_ref = handle.target_ref
+            terminal = cast(SemanticBarrier, handoff.terminal)
+            verified = _query_verified_root_semantic_barrier_material(
+                completion_reader=self._target_root_completion_reader,
+                manifest_verifier=self._target_completion_manifest_verifier,
+                target_ref=target_ref,
+                manifest_ref=cast(str, terminal.asset_manifest_ref),
+                expected_barrier=terminal,
+                unavailable_code="target_root_semantic_barrier_authority_unavailable",
+                invalid_code="target_root_semantic_barrier_publication_integrity_invalid",
+            )
+            initial_handle, candidate, _formal_plan, lifecycle_row = (
+                _load_target_root_lifecycle_records(
+                    connection,
+                    target_ref,
+                    error_code="target_root_semantic_barrier_publication_integrity_invalid",
+                )
+            )
+            validate_semantic_barrier(
+                terminal,
+                candidate=candidate,
+                handle=verified.handle,
+            )
+            frontier, request = _target_frontier_and_request_for_local_write(
+                connection,
+                target_ref,
+            )
+            notice_row = connection.execute(
+                text(
+                    "SELECT * FROM ar_target_work_notices WHERE manifest_ref = "
+                    ":manifest_ref"
+                ),
+                {"manifest_ref": row.manifest_ref},
+            ).first()
+            notice = (
+                None
+                if notice_row is None
+                else _target_notice_from_row(notice_row)
+            )
+            inbox_row = connection.execute(
+                text(
+                    "SELECT entries.run_ref, entries.sequence FROM "
+                    "ar_bundle_inbox_entries entries JOIN "
+                    "ar_target_launches launches ON launches.target_ref = "
+                    ":target_ref JOIN ar_bundle_dispatch_decisions decisions ON "
+                    "decisions.decision_ref = launches.dispatch_decision_ref AND "
+                    "decisions.run_ref = entries.run_ref WHERE "
+                    "entries.notice_ref = :notice_ref"
+                ),
+                {
+                    "target_ref": target_ref,
+                    "notice_ref": None if notice is None else notice.notice_ref,
+                },
+            ).first()
+            if (
+                verified.handle != handle
+                or initial_handle != verified.handle_history[0]
+                or verified.handle_history != handoff.handle_history
+                or handoff.code_review_preflights
+                or handoff.stop_decisions
+                or verified.recovered_blockers != handoff.recovered_blockers
+                or verified.recovery_evidence_refs
+                != handoff.recovery_evidence_refs
+                or lifecycle_row.status != "completed"
+                or lifecycle_row.completion_ref
+                != verified.completion.completion_ref
+                or row.target_ref != target_ref
+                or row.semantic_barrier_fact_ref is None
+                or frontier.state != "terminal"
+                or frontier.current_handle != handle
+                or frontier.terminal_fact_ref != row.semantic_barrier_fact_ref
+                or notice is None
+                or notice.target_ref != target_ref
+                or notice.target_run_ref != handle.target_run_ref
+                or notice.execution_attempt_ref != handle.execution_attempt_ref
+                or notice.execution_fence_ref != handle.execution_fence_ref
+                or notice.terminal_fact_ref != row.semantic_barrier_fact_ref
+                or notice.handoff_manifest_ref != row.manifest_ref
+                or notice.handoff_manifest_sha256 != row.handoff_hash
+                or inbox_row is None
+                or type(inbox_row.sequence) is not int
+                or inbox_row.sequence < 1
+            ):
+                raise OwnerConflict(
+                    "target_root_semantic_barrier_publication_integrity_invalid"
+                )
+            validate_target_run_handoff_notice(
+                handoff,
+                notice,
+                frontier,
+                frontier,
+                initial_handle=verified.handle_history[0],
+                target_spec_binding=request.target_spec_binding,
+                target_spec_acceptance_receipt=(
+                    request.target_spec_acceptance_receipt
+                ),
+                expected_review_scopes=(),
+                expected_initial_implementation_revision_ref="root-semantic-barrier",
+                expected_initial_code_changed=False,
+                semantic_barrier_fact_ref=row.semantic_barrier_fact_ref,
+            )
+        except OwnerConflict:
+            raise
+        except Exception as error:
+            raise OwnerConflict(
+                "target_root_semantic_barrier_publication_integrity_invalid"
+            ) from error
+
     def query_target_frontier_entry(
         self, target_ref: str
     ) -> TargetFrontierEntry | None:
@@ -6526,10 +6882,12 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         self._bundle_report_evidence_verifier = bundle_report_evidence_verifier
         self._target_run_harness_verifier = target_run_harness_verifier
         self._target_root_completion_reader: TargetRootCompletionReader | None = None
+        self._target_completion_manifest_verifier: object | None = None
         self._bundle_report_disposition_verifier = (
             bundle_report_disposition_verifier
         )
         self._deepfetch_request_verifier = deepfetch_request_verifier
+        self._advancement_engine: object | None = None
         self._authorization_verifier = human_response_verifier
         self._research_material_resolver: ResearchMaterialResolver | None = None
         self._acquisition_private_root = (
@@ -6693,6 +7051,18 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             reader,
             self._target_graph_verifier,
         )
+
+    def bind_target_completion_manifest_verifier(
+        self, verifier: object
+    ) -> None:
+        current = self._target_completion_manifest_verifier
+        if current is not None and current is not verifier:
+            raise OwnerConflict("target_completion_manifest_verifier_already_bound")
+        self._target_completion_manifest_verifier = verifier
+        self._receipt_verifier.bind_target_completion_manifest_verifier(verifier)
+
+    def bind_advancement_engine(self, advancement_engine: object) -> None:
+        self._advancement_engine = advancement_engine
 
     def bind_bundle_report_disposition_verifier(
         self, verifier: BundleReportDispositionReceiptVerifier
@@ -16211,7 +16581,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     ).first()
                     if (
                         terminal_attempt is None
-                        or terminal_attempt.status != "failed"
+                        or terminal_attempt.status not in {"failed", "executed"}
                         or terminal_attempt.completed_at is None
                         or terminal_attempt.runtime_binding_json
                         != run.runtime_binding_json
@@ -17096,6 +17466,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             verifier,
             target_run_verifier=self._target_run_harness_verifier,
             target_root_completion_reader=self._target_root_completion_reader,
+            target_completion_manifest_verifier=(
+                self._target_completion_manifest_verifier
+            ),
             target_graph_verifier=self._target_graph_verifier,
             request_ref=run.request_ref,
             run_ref=run_ref,
@@ -17185,6 +17558,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             verifier,
             target_run_verifier=self._target_run_harness_verifier,
             target_root_completion_reader=self._target_root_completion_reader,
+            target_completion_manifest_verifier=(
+                self._target_completion_manifest_verifier
+            ),
             target_graph_verifier=self._target_graph_verifier,
             request_ref=run.request_ref,
             run_ref=run_ref,
@@ -17222,6 +17598,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         material,
                         target_run_verifier=self._target_run_harness_verifier,
                         target_root_completion_reader=self._target_root_completion_reader,
+                        target_completion_manifest_verifier=(
+                            self._target_completion_manifest_verifier
+                        ),
                         target_graph_verifier=self._target_graph_verifier,
                     )
                     ordinal_row = connection.execute(
@@ -18765,6 +19144,23 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 return decision
         return None
 
+    def _query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None:
+        query_state = getattr(
+            self._advancement_engine,
+            "query_autonomous_deepfetch_request_state",
+            None,
+        ) or getattr(
+            self._deepfetch_request_verifier,
+            "query_autonomous_deepfetch_request_state",
+            None,
+        )
+        if not callable(query_state):
+            return None
+        state = query_state(request_ref)
+        return state if isinstance(state, dict) else None
+
     def record_reasoning_autonomous_decision(self, *, run_ref: str, attempt_ref: str, fence_ref: str, native_session_ref: str, checkpoint_ref: str, facts: dict, decision: dict):
         deepfetch = self.query_deepfetch_run(facts.get("request_ref"))
         request = self._deepfetch_request_verifier.query_autonomous_deepfetch_request_by_ref(facts.get("request_ref"))
@@ -18772,20 +19168,87 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         if checkpoint is None or checkpoint.native_session_ref != native_session_ref:
             raise OwnerConflict("reasoning_continuation_source_invalid")
         has_summary = facts.get("snapshot_ref") is not None
-        if (deepfetch is None or request is None
+        if (
+            request is None
+            or request.request_ref != facts.get("request_ref")
             or request.scope.get("reasoning_checkpoint_ref") != checkpoint_ref
             or request.scope.get("reasoning_checkpoint_hash") != checkpoint.checkpoint_hash
-            or deepfetch.run_ref != facts.get("run_ref")
-            or deepfetch.attempt_ref != facts.get("attempt_ref")
-            or deepfetch.attempt_generation != facts.get("attempt_generation")
             or decision.get("action") not in {"create", "decline", "retry"}
-            or (has_summary and (deepfetch.status != "executed" or facts.get("status") != "succeeded"
-                or request.context_basis_hash != facts.get("context_basis_hash")))
-            or (not has_summary and (deepfetch.status not in {"failed", "cancelled"}
-                or deepfetch.status != facts.get("status") or deepfetch.failure_code != facts.get("failure_code")))
             or (decision.get("action") == "retry" and has_summary)
-            or (decision.get("action") == "create" and not has_summary)):
+            or (decision.get("action") == "create" and not has_summary)
+        ):
             raise OwnerConflict("reasoning_deepfetch_fact_invalid")
+        if has_summary:
+            if (
+                deepfetch is None
+                or deepfetch.run_ref != facts.get("run_ref")
+                or deepfetch.attempt_ref != facts.get("attempt_ref")
+                or deepfetch.attempt_generation != facts.get("attempt_generation")
+                or deepfetch.status != "executed"
+                or facts.get("status") != "succeeded"
+                or request.context_basis_hash != facts.get("context_basis_hash")
+            ):
+                raise OwnerConflict("reasoning_deepfetch_fact_invalid")
+        else:
+            request_state = self._query_autonomous_deepfetch_request_state(
+                request.request_ref
+            )
+            shape_a = (
+                deepfetch is not None
+                and deepfetch.status in {"failed", "cancelled"}
+                and deepfetch.run_ref == facts.get("run_ref")
+                and deepfetch.attempt_ref == facts.get("attempt_ref")
+                and deepfetch.attempt_generation == facts.get("attempt_generation")
+                and facts.get("status") == deepfetch.status
+                and facts.get("failure_code") == deepfetch.failure_code
+                and (
+                    "retry_decision_ref" not in facts
+                    or not isinstance(request_state, dict)
+                    or facts.get("retry_decision_ref")
+                    == request_state.get("retry_decision_ref")
+                )
+            )
+            shape_b = (
+                deepfetch is None
+                and isinstance(request_state, dict)
+                and request_state.get("status") == "failed"
+                and facts.get("run_ref") is None
+                and facts.get("attempt_ref") is None
+                and facts.get("attempt_generation") is None
+                and facts.get("status") == "failed"
+                and facts.get("failure_code") == request_state.get("failure_code")
+                and facts.get("retry_decision_ref")
+                == request_state.get("retry_decision_ref")
+            )
+            query_req_snapshot = getattr(
+                self._research_material_resolver,
+                "query_literature_snapshot_for_request",
+                None,
+            )
+            no_rm_snapshot = (
+                query_req_snapshot(request.request_ref) is None
+                if callable(query_req_snapshot)
+                else False
+            )
+            shape_c = (
+                deepfetch is not None
+                and deepfetch.status == "executed"
+                and isinstance(request_state, dict)
+                and request_state.get("status") == "failed"
+                and no_rm_snapshot
+                and deepfetch.run_ref == facts.get("run_ref")
+                and deepfetch.attempt_ref == facts.get("attempt_ref")
+                and deepfetch.attempt_generation == facts.get("attempt_generation")
+                and facts.get("status") == "failed"
+                and facts.get("failure_code") == request_state.get("failure_code")
+                and (
+                    "retry_decision_ref" not in facts
+                    or facts.get("retry_decision_ref")
+                    == request_state.get("retry_decision_ref")
+                )
+            )
+            if not (shape_a or shape_b or shape_c):
+                raise OwnerConflict("reasoning_deepfetch_fact_invalid")
         if has_summary:
             # Success is an RM-accepted snapshot from this exact terminal
             # DeepFetch attempt, not a caller-supplied ref with a matching shape.
@@ -18900,10 +19363,62 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             run, attempt, session, fence = _load_stage_fence(connection, record["run_ref"], record["attempt_ref"], record["fence_ref"])
             _require_current_fence(run, attempt, fence, "running", "current")
             _assert_runtime_control_allows(connection, record["run_ref"], record["fence_ref"])
-            old = connection.execute(text("SELECT * FROM ar_deepfetch_runs WHERE request_ref = :ref"), {"ref": facts["request_ref"]}).one()
-            if old.status not in {"failed", "cancelled"} or old.current_attempt_ref != facts["attempt_ref"]:
+            old = connection.execute(text("SELECT * FROM ar_deepfetch_runs WHERE request_ref = :ref"), {"ref": facts["request_ref"]}).first()
+            if old is None:
+                if facts.get("run_ref") is not None:
+                    raise OwnerConflict("reasoning_retry_source_invalid")
+                return False
+            if old.current_attempt_ref != facts.get("attempt_ref"):
                 raise OwnerConflict("reasoning_retry_source_invalid")
-            connection.execute(text("UPDATE ar_deepfetch_runs SET status = 'failed', provider_operation_retry_permitted = 1, next_reconcile_at = NULL WHERE run_ref = :ref"), {"ref": old.run_ref})
+            if old.status == "executed":
+                request_state = self._query_autonomous_deepfetch_request_state(
+                    facts["request_ref"]
+                )
+                query_req_snapshot = getattr(
+                    self._research_material_resolver,
+                    "query_literature_snapshot_for_request",
+                    None,
+                )
+                has_snapshot = (
+                    query_req_snapshot(facts["request_ref"]) is not None
+                    if callable(query_req_snapshot)
+                    else False
+                )
+                if (
+                    not isinstance(request_state, dict)
+                    or request_state.get("status") != "failed"
+                    or has_snapshot
+                ):
+                    raise OwnerConflict("reasoning_retry_source_invalid")
+                connection.execute(
+                    text(
+                        "UPDATE ar_deepfetch_runs SET status = 'failed', "
+                        "result_json = NULL, result_hash = NULL, "
+                        "execution_receipt_ref = NULL, execution_receipt_hash = NULL, "
+                        "failure_code = COALESCE(failure_code, :failure_code), "
+                        "provider_operation_retry_permitted = 1, "
+                        "next_reconcile_at = NULL WHERE run_ref = :ref"
+                    ),
+                    {
+                        "ref": old.run_ref,
+                        "failure_code": (
+                            facts.get("failure_code")
+                            or request_state.get("failure_code")
+                            or "deepfetch_snapshot_failed"
+                        ),
+                    },
+                )
+            elif old.status in {"failed", "cancelled"}:
+                connection.execute(
+                    text(
+                        "UPDATE ar_deepfetch_runs SET status = 'failed', "
+                        "provider_operation_retry_permitted = 1, "
+                        "next_reconcile_at = NULL WHERE run_ref = :ref"
+                    ),
+                    {"ref": old.run_ref},
+                )
+            else:
+                raise OwnerConflict("reasoning_retry_source_invalid")
             connection.execute(text("UPDATE ar_deepfetch_sessions SET status = 'open' WHERE run_ref = :ref"), {"ref": old.run_ref})
             connection.execute(text("UPDATE ar_run_controls SET status = 'running', fence_ref = NULL, terminal_reason = NULL, cleanup_status = 'none', control_revision = control_revision + 1 WHERE run_ref = :ref"), {"ref": old.run_ref})
             _record_stage_command(connection, key, command_kind, command_hash, facts["request_ref"])
@@ -21079,6 +21594,7 @@ class SQLiteAgentRuntimeReceiptVerifier:
         )
         self._target_run_harness_verifier: TargetRunHarnessVerifier | None = None
         self._target_root_completion_reader: TargetRootCompletionReader | None = None
+        self._target_completion_manifest_verifier: object | None = None
         self._target_graph_verifier: TargetGraphReceiptVerifier | None = None
 
     def bind_bundle_report_evidence_verifier(
@@ -21113,6 +21629,14 @@ class SQLiteAgentRuntimeReceiptVerifier:
             raise OwnerConflict("target_root_completion_reader_already_bound")
         self._target_root_completion_reader = reader
         self._target_graph_verifier = graph_verifier
+
+    def bind_target_completion_manifest_verifier(
+        self, verifier: object
+    ) -> None:
+        current = self._target_completion_manifest_verifier
+        if current is not None and current is not verifier:
+            raise OwnerConflict("target_completion_manifest_verifier_already_bound")
+        self._target_completion_manifest_verifier = verifier
 
     def bind_bundle_report_disposition_verifier(
         self, verifier: BundleReportDispositionReceiptVerifier
@@ -21611,6 +22135,9 @@ class SQLiteAgentRuntimeReceiptVerifier:
                 verifier,
                 target_run_verifier=self._target_run_harness_verifier,
                 target_root_completion_reader=self._target_root_completion_reader,
+                target_completion_manifest_verifier=(
+                    self._target_completion_manifest_verifier
+                ),
                 target_graph_verifier=self._target_graph_verifier,
                 row=row,
                 run=run,
@@ -22389,7 +22916,7 @@ def _stage_material_hash(stage: str, outcome: dict[str, object]) -> str:
             "candidate_completion",
         } or outcome.get("schema_ref") != REASONING_STAGE_OUTPUT_SCHEMA_REF:
             raise OwnerConflict("reasoning_stage_output_invalid")
-        return canonical_hash(outcome)
+        return material_reasoning_outcome_hash(outcome)
     raise OwnerConflict("stage_run_integrity_invalid")
 
 
@@ -22563,6 +23090,27 @@ def _validate_reasoning_autonomous_checkpoint_material(
         raise OwnerConflict(
             "reasoning_autonomous_checkpoint_binding_invalid"
         ) from error
+    expected_outcome_fields = {
+        "schema_ref",
+        "kind",
+        "outcome_ref",
+        "stage_run_request_ref",
+        "cycle_ref",
+        "question_ref",
+        "quest_ref",
+        "goal_revision_ref",
+        "foreground_epoch",
+        "disposition",
+        "claim",
+        "evidence",
+        "missing_evidence",
+        "uncertainty_basis",
+        "support_scope",
+        "limitations",
+        "causal_interpretation",
+        "research_synthesis",
+        "is_authoritative",
+    }
     if (
         set(checkpoint)
         != {"schema_ref", "scientific_outcome", "autonomous_scope"}
@@ -22570,28 +23118,15 @@ def _validate_reasoning_autonomous_checkpoint_material(
         != REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF
         or not isinstance(scientific_outcome, dict)
         or not isinstance(autonomous_scope, dict)
-        or set(scientific_outcome)
-        != {
-            "schema_ref",
-            "kind",
-            "outcome_ref",
-            "stage_run_request_ref",
-            "cycle_ref",
-            "question_ref",
-            "quest_ref",
-            "goal_revision_ref",
-            "foreground_epoch",
-            "disposition",
-            "claim",
-            "evidence",
-                "missing_evidence",
-                "uncertainty_basis",
-                "support_scope",
-                "limitations",
-                "causal_interpretation",
-                "research_synthesis",
-                "is_authoritative",
-        }
+        or not (
+            expected_outcome_fields
+            <= set(scientific_outcome)
+            <= expected_outcome_fields | {"notes"}
+        )
+        or (
+            "notes" in scientific_outcome
+            and not isinstance(scientific_outcome.get("notes"), str)
+        )
         or scientific_outcome.get("schema_ref")
         != SCIENTIFIC_OUTCOME_SCHEMA_REF
         or scientific_outcome.get("kind") != "ScientificOutcomeCandidate"
@@ -22616,8 +23151,11 @@ def _validate_reasoning_autonomous_checkpoint_material(
         or not isinstance(scientific_outcome.get("uncertainty_basis"), list)
         or not isinstance(scientific_outcome.get("support_scope"), list)
         or not isinstance(scientific_outcome.get("limitations"), list)
-        or not isinstance(
-            scientific_outcome.get("causal_interpretation"), dict
+        or (
+            scientific_outcome.get("causal_interpretation") is not None
+            and not isinstance(
+                scientific_outcome.get("causal_interpretation"), dict
+            )
         )
         or not isinstance(scientific_outcome.get("research_synthesis"), dict)
     ):
@@ -25746,6 +26284,7 @@ def _bundle_report_target_evidence(
     *,
     target_run_verifier: TargetRunHarnessVerifier | None,
     target_root_completion_reader: TargetRootCompletionReader | None = None,
+    target_completion_manifest_verifier: object | None = None,
     target_graph_verifier: TargetGraphReceiptVerifier | None = None,
 ) -> tuple[tuple[_BundleReportTargetEvidence, ...], tuple[str, ...]]:
     evidence: list[_BundleReportTargetEvidence] = []
@@ -25862,6 +26401,7 @@ def _bundle_report_target_evidence(
             )
             continue
         root_completion = _is_target_root_completion_terminal(handoff.terminal)
+        root_semantic_barrier = _is_root_semantic_barrier_terminal(handoff.terminal)
         root_interruption = is_target_root_interruption(handoff.terminal)
         if root_interruption:
             context = _target_root_interruption_context(
@@ -25871,6 +26411,55 @@ def _bundle_report_target_evidence(
             ), {"target": target_ref}).scalar_one()
             if status != "failed":
                 raise OwnerConflict("bundle_report_handoff_invalid")
+        elif root_semantic_barrier:
+            barrier = cast(SemanticBarrier, handoff.terminal)
+            verified_barrier = _query_verified_root_semantic_barrier_material(
+                completion_reader=target_root_completion_reader,
+                manifest_verifier=target_completion_manifest_verifier,
+                target_ref=target_ref,
+                manifest_ref=cast(str, barrier.asset_manifest_ref),
+                expected_barrier=barrier,
+                unavailable_code="bundle_report_replan_evidence_verifier_unavailable",
+                invalid_code="bundle_report_handoff_invalid",
+            )
+            initial_handle, candidate, formal_plan, lifecycle_row = (
+                _load_target_root_lifecycle_records(
+                    connection,
+                    target_ref,
+                    error_code="bundle_report_handoff_invalid",
+                )
+            )
+            frontier, request = _target_frontier_and_request_for_local_write(
+                connection, target_ref
+            )
+            if (
+                initial_handle != verified_barrier.handle_history[0]
+                or handoff.handle_history != verified_barrier.handle_history
+                or handoff.code_review_preflights
+                or handoff.stop_decisions
+                or handoff.recovered_blockers
+                != verified_barrier.recovered_blockers
+                or handoff.recovery_evidence_refs
+                != verified_barrier.recovery_evidence_refs
+                or lifecycle_row.completion_ref
+                != verified_barrier.completion.completion_ref
+                or lifecycle_row.status not in {"finalizing", "completed"}
+                or manifest_row.semantic_barrier_fact_ref is None
+            ):
+                raise OwnerConflict("bundle_report_handoff_invalid")
+            context = SimpleNamespace(
+                request=request,
+                frontier=frontier,
+                monitor=SimpleNamespace(snapshot_required=0),
+                candidate=candidate,
+                formal_plan=formal_plan,
+                handles=verified_barrier.handle_history,
+                preflights=(),
+                review_scopes=(),
+                stop_decisions=(),
+                recovered_blockers=verified_barrier.recovered_blockers,
+                recovery_evidence_refs=verified_barrier.recovery_evidence_refs,
+            )
         elif root_completion:
             final_handle = handoff.handle_history[-1]
             transition = _query_verified_target_commit_transition(
@@ -26045,12 +26634,16 @@ def _bundle_report_target_evidence(
                 expected_initial_implementation_revision_ref=(
                     handoff.terminal.implementation_revision_ref
                     if root_completion
+                    else "root-semantic-barrier"
+                    if root_semantic_barrier
                     else "goal-work-disposition"
                     if goal_disposition or root_interruption
                     else context.candidate.implementation_revision_ref
                 ),
                 expected_initial_code_changed=(
-                    False if goal_disposition or root_interruption else context.candidate.code_changed
+                    False
+                    if root_semantic_barrier or goal_disposition or root_interruption
+                    else context.candidate.code_changed
                 ),
                 semantic_barrier_fact_ref=manifest_row.semantic_barrier_fact_ref,
             )
@@ -26170,6 +26763,7 @@ def _prepare_bundle_report_material(
     target_graph_ref: str,
     target_graph_receipt: AcceptanceReceipt,
     expected_report: BundleReport | None = None,
+    target_completion_manifest_verifier: object | None = None,
 ) -> _BundleReportMaterial:
     # Reuse upstream proofs within this pure preparation only. Acceptance's
     # subsequent write transaction keeps its existing currentness checks.
@@ -26179,6 +26773,9 @@ def _prepare_bundle_report_material(
             verifier,
             target_run_verifier=target_run_verifier,
             target_root_completion_reader=target_root_completion_reader,
+            target_completion_manifest_verifier=(
+                target_completion_manifest_verifier
+            ),
             target_graph_verifier=target_graph_verifier,
             request_ref=request_ref,
             run_ref=run_ref,
@@ -26206,6 +26803,7 @@ def _prepare_bundle_report_material_in_snapshot(
     target_graph_ref: str,
     target_graph_receipt: AcceptanceReceipt,
     expected_report: BundleReport | None = None,
+    target_completion_manifest_verifier: object | None = None,
 ) -> _BundleReportMaterial:
     try:
         contract = verifier.query_bundle_report_contract(
@@ -26276,6 +26874,9 @@ def _prepare_bundle_report_material_in_snapshot(
                 typed_target_refs,
                 target_run_verifier=target_run_verifier,
                 target_root_completion_reader=target_root_completion_reader,
+                target_completion_manifest_verifier=(
+                    target_completion_manifest_verifier
+                ),
                 target_graph_verifier=target_graph_verifier,
             )
             replan_decision = (
@@ -26366,6 +26967,54 @@ def _prepare_bundle_report_material_in_snapshot(
         def _verify_semantic_barriers() -> None:
             if not semantic_barriers:
                 return
+            barrier_items = [
+                item
+                for item in target_evidence
+                if type(item.handoff.terminal) is SemanticBarrier
+            ]
+            if len(barrier_items) != len(semantic_barriers) or any(
+                item.semantic_barrier_fact_ref is None for item in barrier_items
+            ):
+                raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            root_items = [
+                item
+                for item in barrier_items
+                if _is_root_semantic_barrier_terminal(item.handoff.terminal)
+            ]
+            legacy_barriers = tuple(
+                sorted(
+                    (
+                        item.semantic_barrier_fact_ref,
+                        item.handoff.terminal,
+                    )
+                    for item in barrier_items
+                    if not _is_root_semantic_barrier_terminal(item.handoff.terminal)
+                )
+            )
+            for item in root_items:
+                barrier = cast(SemanticBarrier, item.handoff.terminal)
+                verified_barrier = _query_verified_root_semantic_barrier_material(
+                    completion_reader=target_root_completion_reader,
+                    manifest_verifier=target_completion_manifest_verifier,
+                    target_ref=item.target_ref,
+                    manifest_ref=cast(str, barrier.asset_manifest_ref),
+                    expected_barrier=barrier,
+                    unavailable_code="bundle_report_replan_evidence_verifier_unavailable",
+                    invalid_code="bundle_report_replan_evidence_invalid",
+                )
+                if (
+                    verified_barrier.handle_history != item.handoff.handle_history
+                    or verified_barrier.handle != item.handoff.handle_history[-1]
+                ):
+                    raise OwnerConflict("bundle_report_replan_evidence_invalid")
+                additional_receipt_refs.update(
+                    (
+                        verified_barrier.completion.receipt.receipt_ref,
+                        verified_barrier.manifest.receipt.receipt_ref,
+                    )
+                )
+            if not legacy_barriers:
+                return
             verify_barriers = getattr(
                 verifier,
                 "verify_bundle_report_semantic_barriers",
@@ -26375,31 +27024,18 @@ def _prepare_bundle_report_material_in_snapshot(
                 raise OwnerConflict(
                     "bundle_report_replan_evidence_verifier_unavailable"
                 )
-            barrier_facts = tuple(
-                sorted(
-                    (
-                        item.semantic_barrier_fact_ref,
-                        item.handoff.terminal,
-                    )
-                    for item in target_evidence
-                    if type(item.handoff.terminal) is SemanticBarrier
-                    and item.semantic_barrier_fact_ref is not None
-                )
-            )
-            if len(barrier_facts) != len(semantic_barriers):
-                raise OwnerConflict("bundle_report_replan_evidence_invalid")
             barrier_receipts = verify_barriers(
                 graph_ref=target_graph_ref,
-                barriers=barrier_facts,
+                barriers=legacy_barriers,
             )
             if (
                 type(barrier_receipts) is not tuple
-                or len(barrier_receipts) != len(barrier_facts)
+                or len(barrier_receipts) != len(legacy_barriers)
                 or any(
                     type(receipt) is not AcceptanceReceipt
                     or receipt.subject_ref != fact_ref
                     for (fact_ref, _barrier), receipt in zip(
-                        barrier_facts,
+                        legacy_barriers,
                         barrier_receipts,
                         strict=True,
                     )
@@ -26470,12 +27106,18 @@ def _prepare_bundle_report_material_in_snapshot(
             if (
                 not typed_target_refs
                 or not strategy_complete
-                or missing_target_refs
                 or blockers
-                or semantic_barriers
-                or goal_dispositions
+                or any(
+                    not has_ancestor_in(
+                        label,
+                        frozenset(),
+                        semantic_barrier_labels | goal_disposition_labels,
+                    )
+                    for label in missing_labels
+                )
             ):
                 raise OwnerConflict("bundle_report_realized_incomplete")
+            _verify_semantic_barriers()
         elif disposition == "blocked":
             if not blockers or any(
                 not has_ancestor_in(label, frozenset(), blocker_labels)
@@ -26502,6 +27144,9 @@ def _prepare_bundle_report_material_in_snapshot(
                 for barrier in semantic_barriers.values():
                     for route_disp in barrier.route_dispositions:
                         evidence_refs.update(route_disp.evidence_refs)
+                    evidence_refs.update(barrier.evidence_refs)
+                    if barrier.asset_manifest_ref is not None:
+                        evidence_refs.add(barrier.asset_manifest_ref)
                 batch_source = replan_decision.state.get("batch_replan")
                 primary_source = replan_decision.state.get("primary_replan")
                 synthesis_source = batch_source if batch_source is not None else primary_source
@@ -26522,20 +27167,20 @@ def _prepare_bundle_report_material_in_snapshot(
                     "semantic_change_required": tuple(semantic_reasons),
                     "evidence_refs": tuple(sorted(evidence_refs)),
                 })
-            elif goal_dispositions:
-                if (
-                    blockers
-                    or semantic_barriers
-                    or any(
-                        not has_ancestor_in(label, frozenset(), goal_disposition_labels)
-                        for label in missing_labels
+            elif goal_dispositions or semantic_barriers:
+                if blockers or any(
+                    not has_ancestor_in(
+                        label,
+                        frozenset(),
+                        goal_disposition_labels | semantic_barrier_labels,
                     )
+                    for label in missing_labels
                 ):
                     raise OwnerConflict("bundle_report_replan_incomplete")
-                semantic_reasons = {
+                semantic_reasons_set: set[str] = {
                     terminal.reason for terminal in goal_dispositions.values()
                 }
-                evidence_refs = {
+                evidence_refs_set: set[str] = {
                     value
                     for terminal in goal_dispositions.values()
                     for value in (
@@ -26545,48 +27190,61 @@ def _prepare_bundle_report_material_in_snapshot(
                         *terminal.custody_refs,
                     )
                 }
+                if semantic_barriers:
+                    _verify_semantic_barriers()
+                    replan = closed_semantic_replan_payload(
+                        plan,
+                        typed_candidates,
+                        typed_target_by_label,
+                        accepted,
+                        frozenset(accepted_labels),
+                        semantic_barriers,
+                        strategy_complete=strategy_complete,
+                    )
+                    if replan is not None:
+                        (
+                            barrier_changes,
+                            barrier_evidence,
+                            route_disposition_refs,
+                            reconciliation_receipt_refs,
+                        ) = replan
+                        semantic_reasons_set.update(barrier_changes)
+                        evidence_refs_set.update(barrier_evidence)
+                        report_kwargs.update(
+                            {
+                                "route_disposition_refs": route_disposition_refs,
+                                "reconciliation_receipt_refs": (
+                                    reconciliation_receipt_refs
+                                ),
+                            }
+                        )
+                    elif not goal_dispositions:
+                        raise OwnerConflict("bundle_report_replan_not_closed")
+                    else:
+                        for barrier in semantic_barriers.values():
+                            if (
+                                barrier.route_dispositions
+                                or barrier.asset_manifest_ref is None
+                            ):
+                                raise OwnerConflict(
+                                    "bundle_report_replan_not_closed"
+                                )
+                            semantic_reasons_set.add(barrier.reason)
+                            semantic_reasons_set.update(barrier.required_changes)
+                            evidence_refs_set.update(barrier.evidence_refs)
+                            evidence_refs_set.add(barrier.asset_manifest_ref)
                 report_kwargs.update(
                     {
                         "semantic_change_required": tuple(
-                            sorted(semantic_reasons)
+                            sorted(semantic_reasons_set)
                         ),
-                        "evidence_refs": tuple(sorted(evidence_refs)),
+                        "evidence_refs": tuple(sorted(evidence_refs_set)),
                     }
                 )
             else:
-                if blockers or any(
-                    not has_ancestor_in(label, frozenset(), semantic_barrier_labels)
-                    for label in missing_labels
-                ):
+                if blockers or missing_labels:
                     raise OwnerConflict("bundle_report_replan_incomplete")
-                _verify_semantic_barriers()
-                replan = closed_semantic_replan_payload(
-                    plan,
-                    typed_candidates,
-                    typed_target_by_label,
-                    accepted,
-                    frozenset(accepted_labels),
-                    semantic_barriers,
-                    strategy_complete=strategy_complete,
-                )
-                if replan is None:
-                    raise OwnerConflict("bundle_report_replan_not_closed")
-                (
-                    semantic_change_required,
-                    evidence_refs,
-                    route_disposition_refs,
-                    reconciliation_receipt_refs,
-                ) = replan
-                report_kwargs.update(
-                    {
-                        "semantic_change_required": semantic_change_required,
-                        "evidence_refs": evidence_refs,
-                        "route_disposition_refs": route_disposition_refs,
-                        "reconciliation_receipt_refs": (
-                            reconciliation_receipt_refs
-                        ),
-                    }
-                )
+                raise OwnerConflict("bundle_report_replan_not_closed")
         else:
             raise OwnerConflict("bundle_report_disposition_invalid")
         # Freeze the receipt set only after the selected disposition has
@@ -26761,6 +27419,7 @@ def _assert_bundle_report_material_current(
     target_run_verifier: TargetRunHarnessVerifier | None,
     target_root_completion_reader: TargetRootCompletionReader | None = None,
     target_graph_verifier: TargetGraphReceiptVerifier | None = None,
+    target_completion_manifest_verifier: object | None = None,
 ) -> None:
     graph = connection.execute(
         text("SELECT * FROM rg_target_graphs WHERE graph_ref = :graph_ref"),
@@ -26830,6 +27489,9 @@ def _assert_bundle_report_material_current(
         material.target_refs,
         target_run_verifier=target_run_verifier,
         target_root_completion_reader=target_root_completion_reader,
+        target_completion_manifest_verifier=(
+            target_completion_manifest_verifier
+        ),
         target_graph_verifier=target_graph_verifier,
     )
     if (
@@ -26972,6 +27634,7 @@ def _verified_bundle_report_from_row(
     row,
     run,
     receipt: AcceptanceReceipt,
+    target_completion_manifest_verifier: object | None = None,
 ) -> VerifiedBundleReportReceipt:
     projection_columns = (
         row.formal_plan_projection_digest,
@@ -27065,6 +27728,9 @@ def _verified_bundle_report_from_row(
         verifier,
         target_run_verifier=target_run_verifier,
         target_root_completion_reader=target_root_completion_reader,
+        target_completion_manifest_verifier=(
+            target_completion_manifest_verifier
+        ),
         target_graph_verifier=target_graph_verifier,
         request_ref=row.request_ref,
         run_ref=row.run_ref,
@@ -27719,6 +28385,210 @@ class _VerifiedTargetRootPublication:
     terminal: AcceptedMeasurementClosure
     transition: AcceptedTargetCommitTransition
     completion_receipt: ReceiptProof
+
+
+def _is_root_semantic_barrier_terminal(terminal: object) -> bool:
+    return (
+        type(terminal) is SemanticBarrier
+        and terminal.asset_manifest_ref is not None
+    )
+
+
+def _load_target_root_lifecycle_records(
+    connection,
+    target_ref: str,
+    *,
+    error_code: str,
+):
+    lifecycle_row = connection.execute(
+        text(
+            "SELECT * FROM ar_target_root_lifecycles WHERE target_ref = "
+            ":target_ref"
+        ),
+        {"target_ref": target_ref},
+    ).first()
+    if lifecycle_row is None:
+        raise OwnerConflict(error_code)
+    initial_handle = _stored_bundle_record(
+        lifecycle_row.initial_handle_json,
+        lifecycle_row.initial_handle_hash,
+        TargetWorkHandle,
+        error_code,
+    )
+    candidate = _stored_bundle_record(
+        lifecycle_row.candidate_json,
+        lifecycle_row.candidate_hash,
+        TargetCandidate,
+        error_code,
+    )
+    formal_plan = _stored_bundle_record(
+        lifecycle_row.formal_plan_json,
+        lifecycle_row.formal_plan_hash,
+        FormalPlan,
+        error_code,
+    )
+    return initial_handle, candidate, formal_plan, lifecycle_row
+
+
+def _query_verified_root_semantic_barrier_material(
+    *,
+    completion_reader: TargetRootCompletionReader | None,
+    manifest_verifier: object | None,
+    target_ref: str,
+    manifest_ref: str,
+    completion_ref: str | None = None,
+    expected_barrier: SemanticBarrier | None = None,
+    unavailable_code: str,
+    invalid_code: str,
+):
+    if completion_reader is None or manifest_verifier is None:
+        raise OwnerConflict(unavailable_code)
+    if (
+        type(target_ref) is not str
+        or not target_ref
+        or type(manifest_ref) is not str
+        or not manifest_ref
+    ):
+        raise OwnerConflict(invalid_code)
+    try:
+        lifecycle = completion_reader.query(target_ref)
+        completion = completion_reader.query_completion(target_ref)
+        history = completion_reader.query_handle_history(target_ref)
+        verify_manifest = getattr(
+            manifest_verifier, "verify_target_completion_manifest", None
+        )
+        if callable(verify_manifest):
+            manifest = verify_manifest(manifest_ref)
+        else:
+            query_manifest = getattr(manifest_verifier, "query", None)
+            if not callable(query_manifest):
+                raise OwnerConflict(unavailable_code)
+            manifest = query_manifest(manifest_ref)
+    except OwnerConflict:
+        raise
+    except Exception as error:
+        raise OwnerConflict(invalid_code) from error
+    handle = getattr(completion, "handle", None)
+    receipt = getattr(completion, "receipt", None)
+    handle_history = getattr(history, "handle_history", None)
+    recovered_blockers = getattr(history, "recovered_blockers", None)
+    recovery_evidence_refs = getattr(history, "recovery_evidence_refs", None)
+    if (
+        lifecycle is None
+        or completion is None
+        or manifest is None
+        or type(handle) is not TargetWorkHandle
+        or type(receipt) is not AcceptanceReceipt
+        or type(handle_history) is not tuple
+        or not handle_history
+        or any(type(item) is not TargetWorkHandle for item in handle_history)
+        or type(recovered_blockers) is not tuple
+        or any(type(item) is not TechnicalBlocker for item in recovered_blockers)
+        or type(recovery_evidence_refs) is not tuple
+        or any(type(item) is not str for item in recovery_evidence_refs)
+        or getattr(lifecycle, "target_ref", None) != target_ref
+        or getattr(lifecycle, "target_run_ref", None) != handle.target_run_ref
+        or getattr(lifecycle, "root_session_ref", None) != handle.root_session_ref
+        or getattr(lifecycle, "target_attempt_ref", None)
+        != handle.execution_attempt_ref
+        or getattr(lifecycle, "target_fence_ref", None)
+        != handle.execution_fence_ref
+        or getattr(lifecycle, "status", None) not in {"finalizing", "completed"}
+        or (
+            completion_ref is not None
+            and (
+                getattr(lifecycle, "completion_ref", None) != completion_ref
+                or getattr(completion, "completion_ref", None) != completion_ref
+            )
+        )
+        or getattr(lifecycle, "completion_ref", None)
+        != getattr(completion, "completion_ref", None)
+        or handle.target_ref != target_ref
+        or handle_history[-1] != handle
+        or any(item.target_ref != target_ref for item in handle_history)
+        or len(recovered_blockers) != len(handle_history) - 1
+        or recovery_evidence_refs
+        != tuple(sorted(set(recovery_evidence_refs)))
+        or receipt.issuer != AR_OWNER
+        or receipt.kind != TARGET_ROOT_COMPLETION_RECEIPT_KIND
+        or receipt.subject_ref != handle.execution_attempt_ref
+        or type(receipt.payload_hash) is not str
+        or len(receipt.payload_hash) != 64
+        or getattr(manifest, "manifest_ref", None) != manifest_ref
+        or getattr(manifest, "completion_ref", None)
+        != getattr(completion, "completion_ref", None)
+        or getattr(manifest, "target_ref", None) != target_ref
+        or getattr(manifest, "target_run_ref", None) != handle.target_run_ref
+    ):
+        raise OwnerConflict(invalid_code)
+    manifest_sha256 = getattr(manifest, "manifest_sha256", None) or getattr(
+        manifest, "payload_hash", None
+    )
+    if (
+        type(manifest_sha256) is not str
+        or len(manifest_sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in manifest_sha256)
+    ):
+        raise OwnerConflict(invalid_code)
+    result_document = getattr(manifest, "result_document", None)
+    as_dict = getattr(result_document, "as_dict", None)
+    doc = as_dict() if callable(as_dict) else None
+    sb = doc.get("semantic_barrier") if isinstance(doc, dict) else None
+    if not isinstance(sb, dict):
+        raise OwnerConflict(invalid_code)
+    reason = sb.get("reason")
+    attempted_work = sb.get("attempted_work")
+    raw_evidence = sb.get("evidence_refs", ())
+    raw_required_changes = sb.get("required_changes", ())
+    if (
+        type(reason) is not str
+        or not reason.strip()
+        or type(attempted_work) is not str
+        or not attempted_work.strip()
+        or not isinstance(raw_evidence, (list, tuple))
+        or not isinstance(raw_required_changes, (list, tuple))
+        or any(type(item) is not str or not item.strip() for item in raw_evidence)
+        or any(
+            type(item) is not str or not item.strip()
+            for item in raw_required_changes
+        )
+        or len(raw_evidence) != len(set(raw_evidence))
+        or len(raw_required_changes) != len(set(raw_required_changes))
+    ):
+        raise OwnerConflict(invalid_code)
+    evidence_refs = tuple(raw_evidence)
+    required_changes = tuple(raw_required_changes)
+    if expected_barrier is not None:
+        if (
+            type(expected_barrier) is not SemanticBarrier
+            or expected_barrier.target_ref != target_ref
+            or expected_barrier.target_run_ref != handle.target_run_ref
+            or expected_barrier.execution_attempt_ref
+            != handle.execution_attempt_ref
+            or expected_barrier.execution_fence_ref != handle.execution_fence_ref
+            or expected_barrier.route_dispositions != ()
+            or expected_barrier.reason != reason
+            or expected_barrier.attempted_work != attempted_work
+            or expected_barrier.evidence_refs != evidence_refs
+            or expected_barrier.required_changes != required_changes
+            or expected_barrier.asset_manifest_ref != manifest_ref
+            or expected_barrier.asset_manifest_sha256 != manifest_sha256
+        ):
+            raise OwnerConflict(invalid_code)
+    return SimpleNamespace(
+        lifecycle=lifecycle,
+        completion=completion,
+        handle=handle,
+        handle_history=handle_history,
+        recovered_blockers=recovered_blockers,
+        recovery_evidence_refs=recovery_evidence_refs,
+        manifest=manifest,
+        manifest_sha256=manifest_sha256,
+        reason=reason,
+        attempted_work=attempted_work,
+        evidence_refs=evidence_refs,
+        required_changes=required_changes,
+    )
 
 
 def _query_verified_target_root_publication(

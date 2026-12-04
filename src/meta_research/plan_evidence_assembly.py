@@ -353,8 +353,26 @@ def _deduplicate_metric_result_bindings(
     tc_query = getattr(research_graph, "query_target_commits_for_quest", None)
     if not callable(tc_query):
         return bindings
+    selected_commit_refs = tuple(
+        dict.fromkeys(
+            cast(str, entry["source_ref"])
+            for entry in bindings
+            if entry.get("source_kind") == "TargetCommit"
+            and _nonempty_str(entry.get("source_ref"))
+        )
+    )
+    if not selected_commit_refs:
+        return bindings
+    commits: list[object] = []
+    for offset in range(0, len(selected_commit_refs), 256):
+        batch = selected_commit_refs[offset : offset + 256]
+        try:
+            commits.extend(tc_query(quest_ref, target_commit_refs=batch))
+        except TypeError:
+            commits.extend(tc_query(quest_ref))
+            break
     metric_by_commit: dict[str, str] = {}
-    for commit in tc_query(quest_ref):
+    for commit in commits:
         metric = target_commit_metric_result(commit)
         if isinstance(metric, dict) and _nonempty_str(metric.get("metric_result_ref")):
             metric_by_commit[commit.commit_ref] = cast(str, metric["metric_result_ref"])
@@ -498,6 +516,7 @@ def _align_evidence_accounting(
             if _nonempty_str(binding.get("source_ref")):
                 tc_by_ev[ev] = cast(str, binding["source_ref"])
 
+    selected_tc_by_ev = dict(selected_tcs)
     aligned: list[object] = []
     seen_ev: set[str] = set()
     for row in accounting:
@@ -507,7 +526,10 @@ def _align_evidence_accounting(
         new_row = dict(row)
         ev = new_row.get("evidence_ref")
         if isinstance(ev, str):
-            if not _nonempty_str(new_row.get("target_commit_ref")) and ev in tc_by_ev:
+            if ev in selected_tc_by_ev:
+                new_row["target_commit_ref"] = selected_tc_by_ev[ev]
+                new_row["status"] = "adopted"
+            elif not _nonempty_str(new_row.get("target_commit_ref")) and ev in tc_by_ev:
                 new_row["target_commit_ref"] = tc_by_ev[ev]
             seen_ev.add(ev)
         aligned.append(new_row)

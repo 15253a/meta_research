@@ -834,6 +834,14 @@ class QuestCompletionDecisionRequest(BaseModel):
     preview_ref: str = Field(min_length=1, max_length=128)
     preview_hash: str = Field(min_length=64, max_length=64)
     decision: Literal["confirmed", "rejected"]
+    reason: str | None = Field(default=None, max_length=4000)
+    acknowledge_pending_guidance: bool = False
+
+    @model_validator(mode="after")
+    def _validate_decision_options(self) -> "QuestCompletionDecisionRequest":
+        if self.acknowledge_pending_guidance and self.decision == "rejected":
+            raise ValueError("quest_completion_acknowledge_guidance_requires_confirmed")
+        return self
 
 
 
@@ -3631,6 +3639,8 @@ def create_app(
             preview_ref=command.preview_ref,
             preview_hash=command.preview_hash,
             decision=command.decision,
+            reason=command.reason,
+            acknowledge_pending_guidance=command.acknowledge_pending_guidance,
             idempotency_key=_idempotency_key(request),
         )
         refreshed = runtime.quest_completion.query(context_ref)

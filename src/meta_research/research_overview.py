@@ -52,9 +52,24 @@ class ResearchOverviewReader(AcceptedResearchReader):
                     artifact = self._artifact(quest_ref, cycle, requests.get(commit.request_ref), commit)
                     if artifact is not None:
                         artifacts.append(self._writing_artifact(artifact, commit))
+        query_goal = getattr(self._research_graph, "query_current_quest_goal_revision", None)
+        goal_binding = query_goal(quest_ref) if callable(query_goal) else None
+        goal_doc = (
+            goal_binding.get("goal")
+            if isinstance(goal_binding, dict) and isinstance(goal_binding.get("goal"), dict)
+            else quest.draft
+        )
+        goal_revision_ref = (
+            goal_binding.get("goal_revision_ref")
+            if isinstance(goal_binding, dict)
+            else None
+        )
         return {"quest_ref": quest_ref, "question_ref": question_ref,
             "basis_observed_at": basis_observed_at,
-            "goal": quest.draft.get("goal"), "scientific_artifacts": artifacts,
+            "goal": goal_doc.get("goal"),
+            "completion_criteria": goal_doc.get("completion_criteria"),
+            "goal_revision_ref": goal_revision_ref,
+            "scientific_artifacts": artifacts,
             "availability": ("accepted_scientific_content" if any(
                 artifact["status"] == "accepted" for artifact in artifacts) else "no_accepted_scientific_result"),
             "instruction": "scientific_fields 是原文的完整字段，非全文或生成摘要；deferred_fields 尚未展开，成稿前沿 reader 读取所需内容，不能把未展开解释为没有反证或限制。保持实际结论、结果与适用范围；未完成日志不当作已完成结果。"}
@@ -73,9 +88,9 @@ class ResearchOverviewReader(AcceptedResearchReader):
             "version_ref": commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"],
         }}
         fields = {
-            "plan": ("bundle_disposition", "evidence_reuse_set", "coverage"),
-            "bundle": ("disposition", "remaining_experiment_keys", "blocker_refs",
-                "semantic_change_required", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
+            "plan": ("bundle_disposition", "source_bindings", "evidence_reuse_set", "coverage"),
+            "bundle": ("disposition", "target_outcomes", "blocker_refs",
+                "replan_synthesis", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
             "reasoning": ("disposition", "claim", "support_scope", "limitations", "missing_evidence",
                 "uncertainty_basis", "causal_interpretation", "research_synthesis", "evidence"),
         }[artifact["stage"]]

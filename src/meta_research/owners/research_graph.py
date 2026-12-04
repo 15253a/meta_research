@@ -33,12 +33,14 @@ from meta_research.bundle_protocol import (
     ProtocolPart,
     ReceiptProof,
     ResultReviewRecord,
+    SemanticBarrier,
     TargetCandidate,
     TargetExecutionPreflight,
     TargetLaunchRequest,
     TargetWorkHandle,
     BundleProtocolError,
     projection_plain_value,
+    validate_closed_bundle_projection,
     validate_target_launch_request,
 )
 from meta_research.bundle_completion import verify_accepted_closure
@@ -111,9 +113,13 @@ from meta_research.bundle_contract import (
     validate_target_plan,
 )
 from meta_research.reasoning_contract import (
+    CANDIDATE_COMPLETION_BASE_FIELDS,
+    CANDIDATE_COMPLETION_FIELDS,
+    REASONING_SUCCESSOR_ENTRY_STAGES,
     ReasoningContractError,
     VerifiedReasoningCompletionLineage,
     completion_milestone_basis_refs,
+    validate_candidate_completion_fields,
     validate_reasoning_autonomous_checkpoint,
     validate_reasoning_stage_output,
 )
@@ -1894,6 +1900,13 @@ class ResearchGraphInterface(ResearchLiteratureOwnerInterface, ResearchEnvironme
 
     def verify_bundle_report_target_commits(
         self, **values
+    ) -> tuple[AcceptanceReceipt, ...]: ...
+
+    def verify_bundle_report_semantic_barriers(
+        self,
+        *,
+        graph_ref: str,
+        barriers: tuple[tuple[str, SemanticBarrier], ...],
     ) -> tuple[AcceptanceReceipt, ...]: ...
 
     def accept_target_graph(
@@ -3985,8 +3998,10 @@ class SQLiteResearchGraphReceiptVerifier:
             or not outcome_ref
             or not isinstance(question_ref, str)
             or not question_ref
-            or not isinstance(anchor_ref, str)
-            or not anchor_ref
+            or (
+                anchor_ref is not None
+                and (not isinstance(anchor_ref, str) or not anchor_ref)
+            )
         ):
             raise OwnerConflict("reasoning_next_cycle_target_invalid")
         with self._database.read() as connection:
@@ -4034,11 +4049,14 @@ class SQLiteResearchGraphReceiptVerifier:
             if autonomous_acceptance is None
             else autonomous_acceptance.question_anchor["ref"]
         )
+        anchor_ref = transition.get("target_question_anchor_ref")
         if (
             not isinstance(source_question_ref, str)
             or transition.get("target_question_ref") != question_ref
-            or transition.get("target_question_anchor_ref")
-            != expected_anchor_ref
+            or (
+                anchor_ref is not None
+                and anchor_ref != expected_anchor_ref
+            )
         ):
             raise OwnerConflict("reasoning_next_cycle_target_invalid")
         with self._database.read() as connection:
@@ -4183,7 +4201,11 @@ class SQLiteResearchGraphReceiptVerifier:
         entry_stage = transition.get("entry_stage")
         raw_skip = transition.get("typed_skip_basis_refs_by_stage")
         stage_order = ("idea", "plan", "bundle", "reasoning")
-        if entry_stage not in stage_order or not isinstance(raw_skip, dict):
+        if (
+            entry_stage not in REASONING_SUCCESSOR_ENTRY_STAGES
+            or entry_stage not in stage_order
+            or not isinstance(raw_skip, dict)
+        ):
             raise OwnerConflict("reasoning_next_cycle_route_invalid")
         expected_stages = set(stage_order[: stage_order.index(str(entry_stage))])
         if set(raw_skip) != expected_stages:
@@ -4217,7 +4239,7 @@ class SQLiteResearchGraphReceiptVerifier:
         entry_stage: str,
         normalized_skip: dict[str, list[str]],
     ) -> tuple[AcceptedIdeaSetBinding | None, AcceptedFormalPlanBinding | None]:
-        if entry_stage not in {"plan", "bundle"}:
+        if entry_stage != "plan":
             return None, None
         if self._stage_request_verifier is None:
             raise OwnerConflict("stage_request_verifier_unavailable")
@@ -4241,13 +4263,9 @@ class SQLiteResearchGraphReceiptVerifier:
         if accepted_idea_set is None:
             raise OwnerConflict("reasoning_next_cycle_plan_basis_unavailable")
         self.verify_accepted_idea_set_binding(accepted_idea_set)
-        if entry_stage == "bundle":
-            if accepted_formal_plan is None:
-                raise OwnerConflict("reasoning_next_cycle_bundle_basis_unavailable")
-            self.verify_accepted_formal_plan_binding(accepted_formal_plan)
-        elif accepted_formal_plan is not None:
+        if accepted_formal_plan is not None:
             raise OwnerConflict("reasoning_next_cycle_route_invalid")
-        return accepted_idea_set, accepted_formal_plan
+        return accepted_idea_set, None
 
     def query_candidate_completion(
         self, *, source_outcome_ref: str, candidate_completion_ref: str
@@ -5503,6 +5521,183 @@ class SQLiteResearchGraphReceiptVerifier:
             ):
                 raise OwnerConflict("bundle_report_target_commit_invalid")
         return tuple(receipt for _closure, receipt in paired)
+
+    def verify_bundle_report_semantic_barriers(
+        self,
+        *,
+        graph_ref: str,
+        barriers: tuple[tuple[str, SemanticBarrier], ...],
+    ) -> tuple[AcceptanceReceipt, ...]:
+        from meta_research.target_run_contract import (
+            FROZEN_SEMANTIC_FIELDS,
+            TERMINAL_EXTERNAL_OUTCOMES,
+        )
+
+        if not isinstance(graph_ref, str) or not graph_ref or type(barriers) is not tuple:
+            raise OwnerConflict("bundle_report_replan_evidence_invalid")
+        with self._database.read() as connection:
+            graph_row = connection.execute(
+                text("SELECT 1 FROM rg_target_graphs WHERE graph_ref = :graph_ref"),
+                {"graph_ref": graph_ref},
+            ).first()
+            target_rows = connection.execute(
+                text("SELECT * FROM rg_targets WHERE graph_ref = :graph_ref"),
+                {"graph_ref": graph_ref},
+            ).all()
+            committed_targets = set(
+                connection.execute(
+                    text(
+                        "SELECT c.target_ref FROM rg_target_commits c "
+                        "JOIN rg_targets t ON t.target_ref = c.target_ref "
+                        "WHERE t.graph_ref = :graph_ref"
+                    ),
+                    {"graph_ref": graph_ref},
+                ).scalars().all()
+            )
+        if graph_row is None:
+            raise OwnerConflict("bundle_report_replan_evidence_invalid")
+        targets = {row.target_ref: _accepted_target(row) for row in target_rows}
+        seen_facts: set[str] = set()
+        seen_targets: set[str] = set()
+        receipts: list[AcceptanceReceipt] = []
+        for item in barriers:
+            if type(item) is not tuple or len(item) != 2:
+                raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            fact_ref, barrier = item
+            if (
+                not isinstance(fact_ref, str)
+                or not fact_ref
+                or fact_ref in seen_facts
+                or type(barrier) is not SemanticBarrier
+                or barrier.target_ref not in targets
+                or barrier.target_ref in seen_targets
+                or barrier.target_ref in committed_targets
+            ):
+                raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            seen_facts.add(fact_ref)
+            seen_targets.add(barrier.target_ref)
+            try:
+                barrier_digest = validate_closed_bundle_projection(
+                    barrier, "SemanticBarrier"
+                )
+            except BundleProtocolError as error:
+                raise OwnerConflict("bundle_report_replan_evidence_invalid") from error
+            target = targets[barrier.target_ref]
+            spec_keys = target.spec.get("experiment_keys")
+            if (
+                not isinstance(spec_keys, list)
+                or tuple(spec_keys) != barrier.experiment_keys
+                or any(
+                    not isinstance(v, str) or not v.strip()
+                    for v in (
+                        barrier.target_run_ref,
+                        barrier.execution_attempt_ref,
+                        barrier.execution_fence_ref,
+                        barrier.reason,
+                    )
+                )
+            ):
+                raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            if barrier.asset_manifest_ref is not None:
+                if (
+                    not isinstance(barrier.asset_manifest_ref, str)
+                    or not barrier.asset_manifest_ref.strip()
+                    or type(barrier.asset_manifest_sha256) is not str
+                    or len(barrier.asset_manifest_sha256) != 64
+                    or any(
+                        ch not in "0123456789abcdef"
+                        for ch in barrier.asset_manifest_sha256
+                    )
+                    or type(barrier.attempted_work) is not str
+                    or not barrier.attempted_work.strip()
+                    or "\x00" in barrier.attempted_work
+                    or barrier.route_dispositions != ()
+                    or any(
+                        len(values) != len(set(values))
+                        or any(
+                            type(v) is not str or not v.strip() or "\x00" in v
+                            for v in values
+                        )
+                        for values in (barrier.evidence_refs, barrier.required_changes)
+                    )
+                ):
+                    raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            else:
+                if not barrier.route_dispositions:
+                    raise OwnerConflict("bundle_report_replan_evidence_invalid")
+                spec_routes = target.spec.get("routes")
+                expected_route_refs = (
+                    {
+                        route["route_ref"]
+                        for route in spec_routes
+                        if isinstance(route, dict) and isinstance(route.get("route_ref"), str)
+                    }
+                    if isinstance(spec_routes, list)
+                    else None
+                )
+                seen_routes: set[str] = set()
+                seen_dispositions: set[str] = set()
+                for disp in barrier.route_dispositions:
+                    if (
+                        not isinstance(disp.route_ref, str)
+                        or not disp.route_ref
+                        or disp.route_ref in seen_routes
+                        or not isinstance(disp.disposition_ref, str)
+                        or not disp.disposition_ref
+                        or disp.disposition_ref in seen_dispositions
+                        or disp.experiment_keys != barrier.experiment_keys
+                        or disp.outcome != "requires_frozen_change"
+                        or not disp.required_changes
+                        or len(disp.required_changes) != len(set(disp.required_changes))
+                        or not set(disp.required_changes) <= FROZEN_SEMANTIC_FIELDS
+                        or not disp.evidence_refs
+                        or len(disp.evidence_refs) != len(set(disp.evidence_refs))
+                        or any(not isinstance(r, str) or not r for r in disp.evidence_refs)
+                    ):
+                        raise OwnerConflict("bundle_report_replan_evidence_invalid")
+                    seen_routes.add(disp.route_ref)
+                    seen_dispositions.add(disp.disposition_ref)
+                    seen_ops: set[str] = set()
+                    for recon in disp.external_reconciliations:
+                        if (
+                            not isinstance(recon.operation_ref, str)
+                            or not recon.operation_ref
+                            or recon.operation_ref in seen_ops
+                            or recon.outcome not in TERMINAL_EXTERNAL_OUTCOMES
+                            or type(recon.receipt) is not AcceptanceReceipt
+                            or recon.receipt.subject_ref != recon.operation_ref
+                            or not recon.receipt.payload_hash
+                        ):
+                            raise OwnerConflict("bundle_report_replan_evidence_invalid")
+                        seen_ops.add(recon.operation_ref)
+                if expected_route_refs is not None and seen_routes != expected_route_refs:
+                    raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            bindings = {
+                "graph_ref": graph_ref,
+                "target_ref": barrier.target_ref,
+                "target_run_ref": barrier.target_run_ref,
+                "execution_attempt_ref": barrier.execution_attempt_ref,
+                "execution_fence_ref": barrier.execution_fence_ref,
+                "barrier_hash": barrier_digest,
+            }
+            payload_hash = _receipt_hash(
+                "bundle_report_semantic_barrier_verified",
+                fact_ref,
+                bindings,
+            )
+            receipt_ref = "rg_semantic_barrier_receipt_" + canonical_hash(
+                {"fact_ref": fact_ref, "payload_hash": payload_hash}
+            )[:32]
+            receipts.append(
+                AcceptanceReceipt(
+                    issuer=RG_OWNER,
+                    kind="bundle_report_semantic_barrier_verified",
+                    receipt_ref=receipt_ref,
+                    subject_ref=fact_ref,
+                    payload_hash=payload_hash,
+                )
+            )
+        return tuple(receipts)
 
     def verify_accepted_formal_plan_binding(
         self, binding: AcceptedFormalPlanBinding
@@ -7279,18 +7474,36 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             receipt=candidate_projection.receipt,
         )
         candidate = candidate_projection.candidate
-        protocol = authority.measurement_contract.protocol_version
         from meta_research.formal_entities import (
             _declared_work, check_primary_metric_keys, primary_work_metrics,
         )
         result_content = result_document.as_dict()
         work = _declared_work(result_content)
         actual_metrics = primary_work_metrics(result_content, work=work)
-        metric_check = check_primary_metric_keys(
-            result_content,
-            required_metric_keys=protocol.required_metric_keys,
-            optional_metric_keys=protocol.optional_metric_keys,
-            work=work,
+        _primary_run, primary_attempt = work[0]
+        actual_protocol_ref, required_metric_keys, optional_metric_keys = (
+            self._resolve_primary_protocol_spec(
+                authority=authority,
+                primary_attempt=primary_attempt,
+            )
+        )
+        skip_primary_metric_check = (
+            primary_attempt is None
+            or primary_attempt.get("status") == "failed"
+            or (
+                primary_attempt.get("evaluation_attempt_ref") is not None
+                and primary_attempt.get("metrics") is None
+            )
+        )
+        metric_check = (
+            None
+            if skip_primary_metric_check
+            else check_primary_metric_keys(
+                result_content,
+                required_metric_keys=required_metric_keys,
+                optional_metric_keys=optional_metric_keys,
+                work=work,
+            )
         )
         policy = authority.measurement_contract.checkpoint_policy
         authoritative_fields = {
@@ -7319,14 +7532,14 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 ), {"ref": authority.stage_request_ref}).scalar_one()
         for field, expected in authoritative_fields.items():
             check_copied_target_identity(result_content, field, expected, target_ref=target.target_ref)
-        if not metric_check.conforms:
+        if metric_check is not None and not metric_check.conforms:
             missing = list(metric_check.missing_keys)
             unexpected = list(metric_check.unexpected_keys)
             conflict = TargetContentIssue("target_root_commit_domain_invalid")
             conflict.feedback = (
                 f"Run {metric_check.run_key!r}, Evaluation {metric_check.attempt_key!r} has "
                 f"missing required metric keys {missing!r} and unexpected metric keys "
-                f"{unexpected!r} under ProtocolVersion {authority.identities.protocol_version_ref!r}. "
+                f"{unexpected!r} under ProtocolVersion {actual_protocol_ref!r}. "
                 "Correct that evaluation's metric declaration or add its genuinely missing "
                 "research evidence; preserve the valid metrics, artifacts and actual work. "
                 "If the assessment did not produce measurements, record its actual pending, blocked or "
@@ -7341,8 +7554,10 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or authority.target_spec_hash != target.spec_hash
             or candidate_projection.source_spec_hash != target.spec_hash
             or candidate.experiment_keys != authority.experiment_keys
-            or candidate.measurement_unit_keys
-            != (authority.measurement_unit_key,)
+            or (
+                candidate.measurement_unit_keys
+                and candidate.measurement_unit_keys != (authority.measurement_unit_key,)
+            )
             or policy not in {"required", "optional", "forbidden"}
         ):
             raise OwnerConflict("target_root_commit_domain_invalid")
@@ -7358,9 +7573,9 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             raise target_content_issue(
                 "target_root_commit_domain_invalid",
                 "outputs/result.json failed domain validation: ensure optional schema_ref matches "
-                f"{authority.measurement_contract.result_schema_ref!r}, all metric values are finite numbers or booleans, "
-                "and optional result_disposition is one of the permitted dispositions (positive, negative, inconclusive, "
-                "partial, not_reached, unexecuted).",
+                f"{authority.measurement_contract.result_schema_ref!r}, all metric values are valid bounded JSON "
+                "values (null, boolean, finite number, trimmed string, or bounded nested array/object), "
+                "and optional result_disposition is omitted/null or a nonempty trimmed UTF-8 string of at most 256 bytes.",
             )
         _validate_target_result_schema(
             schema=authority.measurement_contract.result_schema.as_dict(),
@@ -7376,16 +7591,86 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 raise
             correction = TargetContentIssue('target_root_commit_domain_invalid')
             correction.feedback = (
-                'The executed report-only assessment needs its nonempty assessment report in '
-                'the completion artifacts, explicitly assigned to that evaluation through artifact_paths. '
-                'Preserve the actual research and '
-                'supply or assign the missing report in another root turn. If no assessment '
-                'was performed, record its actual pending, blocked or failed status instead.'
+                'The executed report-only assessment needs either a nonempty summary on that evaluation '
+                'or its nonempty assessment artifact (analysis, data, or log) in the completion artifacts, '
+                'explicitly assigned to that evaluation through artifact_paths. '
+                'Preserve the actual research and supply summary or assign the assessment artifact in another root turn. '
+                'If no assessment was performed, record its actual pending, blocked or failed status instead.'
             )
             raise correction from error
         from meta_research.formal_entities import verify_retained_products
         verify_retained_products(result_content, selected_entries, work=work)
         return target, authority, projection, candidate_projection
+
+    def _resolve_primary_protocol_spec(
+        self,
+        *,
+        authority: AcceptedTargetMeasurementDomainAuthority,
+        primary_attempt: dict[str, object] | None,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+        protocol = authority.measurement_contract.protocol_version
+        default_spec = (
+            authority.identities.protocol_version_ref,
+            protocol.required_metric_keys,
+            protocol.optional_metric_keys,
+        )
+        if primary_attempt is None:
+            return default_spec
+        reused_attempt_ref = primary_attempt.get("evaluation_attempt_ref")
+        explicit_eval_ref = primary_attempt.get("evaluation_ref")
+        if reused_attempt_ref is None and explicit_eval_ref is None:
+            return default_spec
+        with self._database.read() as connection:
+            if reused_attempt_ref is not None:
+                row = connection.execute(
+                    text(
+                        "SELECT e.protocol_version_ref, p.required_metrics_json, "
+                        "p.required_metrics_hash, p.protocol_json, p.protocol_hash "
+                        "FROM rg_evaluation_attempts a "
+                        "JOIN rg_evaluations e USING (evaluation_ref) "
+                        "JOIN rg_protocol_versions p USING (protocol_version_ref) "
+                        "WHERE a.evaluation_attempt_ref = :ref AND a.status = 'measurement_accepted'"
+                    ),
+                    {"ref": reused_attempt_ref},
+                ).mappings().first()
+                if row is None:
+                    raise target_content_issue(
+                        "target_formal_reused_evaluation_invalid",
+                        f"Primary evaluation reused evaluation_attempt_ref={reused_attempt_ref!r}, "
+                        "which does not resolve to an accepted measurement.",
+                    )
+            else:
+                row = connection.execute(
+                    text(
+                        "SELECT e.protocol_version_ref, p.required_metrics_json, "
+                        "p.required_metrics_hash, p.protocol_json, p.protocol_hash "
+                        "FROM rg_evaluations e "
+                        "JOIN rg_protocol_versions p USING (protocol_version_ref) "
+                        "WHERE e.evaluation_ref = :ref"
+                    ),
+                    {"ref": explicit_eval_ref},
+                ).mappings().first()
+                if row is None:
+                    raise target_content_issue(
+                        "target_formal_evaluation_definition_invalid",
+                        f"Primary evaluation declared evaluation_ref={explicit_eval_ref!r}, "
+                        "which does not resolve to an accepted Evaluation in Research Graph.",
+                    )
+        required = json.loads(row["required_metrics_json"])
+        proto_doc = json.loads(row["protocol_json"])
+        if (
+            canonical_hash(required) != row["required_metrics_hash"]
+            or canonical_hash(proto_doc) != row["protocol_hash"]
+        ):
+            raise OwnerConflict("target_formal_definition_integrity_invalid")
+        required_keys = tuple(required) if isinstance(required, (list, dict)) else ()
+        optional_entries = proto_doc.get("optional_metrics", [])
+        optional_keys = tuple(
+            entry["metric_key"]
+            for entry in optional_entries
+            if isinstance(entry, dict) and isinstance(entry.get("metric_key"), str)
+        )
+        return str(row["protocol_version_ref"]), required_keys, optional_keys
 
     def verify_target_execution_closure(
         self, *, closure_ref: str, receipt: AcceptanceReceipt
@@ -7533,7 +7818,12 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         declarations = manifest.result_document.as_dict().get('formal_runs')
         if declarations is None:
             declarations = [{'run_key': 'primary'}]
-        selected = [item for item in declarations if item.get('run_key') == source.get('run_key')]
+        selected = [
+            item for item in declarations
+            if isinstance(item, dict)
+            and item.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
+            and item.get('run_key') == source.get('run_key')
+        ]
         if len(selected) != 1 or selected[0].get('variant_run_ref'):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
         paths = selected[0].get('implementation_paths')
@@ -7660,8 +7950,13 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                                                             for item in adjustments]})
                         if entry["role"] == "implementation":
                             from meta_research.formal_run_bindings import implementation_binding
-                            declarations = {run["run_key"]: run for run in document.get("formal_runs", [])
-                                            if run.get("run_key")}
+                            declarations = {
+                                run["run_key"]: run
+                                for run in (document.get("formal_runs") or [])
+                                if isinstance(run, dict)
+                                and run.get("status", "executed") not in {"blocked", "cancelled", "not_executed"}
+                                and run.get("run_key")
+                            }
                             selected_runs = set()
                             for fact in facts:
                                 run = fact["variant_run"]
@@ -7712,9 +8007,27 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 raise OwnerConflict("formal_result_quest_scope_invalid")
             facts = self.query_target_formal_results(target_ref)
             candidates = self._target_resource_candidates(target_ref, facts=facts)
+            execution_registration = self.query_target_execution_registration(target_ref)
+            target_commit_ref = candidates.get("target_commit_ref")
+            if target_commit_ref is None and isinstance(execution_registration, dict):
+                target_commit_ref = execution_registration.get("target_commit_ref")
+            research_notes_summary = None
+            manifest_ref = candidates.get("manifest_ref")
+            if isinstance(manifest_ref, str) and self._target_root_manifest_reader is not None:
+                manifest = self._target_root_manifest_reader.query(manifest_ref)
+                if manifest is not None:
+                    from meta_research.research_notes import manifest_research_notes
+                    notes = manifest_research_notes(manifest)
+                    if notes:
+                        research_notes_summary = {
+                            "count": len(notes),
+                            "notes": notes,
+                        }
             return {"items": list(facts),
-                    "execution_registration": self.query_target_execution_registration(target_ref),
-                    "resource_candidates": candidates}
+                    "execution_registration": execution_registration,
+                    "resource_candidates": candidates,
+                    "target_commit_ref": target_commit_ref,
+                    "research_notes_summary": research_notes_summary}
 
     def query_formal_result_by_ref(
         self, ref: str, *, quest_ref: str
@@ -7732,7 +8045,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         if not isinstance(ref, str) or not ref or not isinstance(quest_ref, str) or not quest_ref:
             return None
         with self._database.read() as connection:
-            owner = connection.execute(
+            owner_rows = connection.execute(
                 text(
                     "SELECT m.target_ref AS target_ref FROM "
                     "rg_target_root_formal_entities l JOIN "
@@ -7742,28 +8055,53 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                     "WHERE g.quest_ref = :quest AND ("
                     "l.variant_run_ref = :ref OR "
                     "l.evaluation_attempt_ref = :ref OR l.metric_result_ref = "
-                    ":ref) ORDER BY m.accepted_at, m.target_ref LIMIT 1"
+                    ":ref) ORDER BY m.accepted_at, m.target_ref, l.ordinal"
                 ),
                 {"ref": ref, "quest": quest_ref},
-            ).first()
-        if owner is not None:
-            for value in self.query_target_formal_results(str(owner.target_ref)):
-                if ref in (
-                    value.get("variant_run_ref"),
-                    value.get("evaluation_attempt_ref"),
-                    value.get("metric_result_ref"),
-                ):
-                    return {
-                        "schema_ref": "meta-research/formal-result-lineage/v1",
-                        "target_ref": str(owner.target_ref),
-                        "target_commit_ref": value.get("target_commit_ref"),
-                        "variant_run": value.get("variant_run"),
-                        "evaluation_attempt": value.get("evaluation_attempt"),
-                        "metric_result": value.get("metric_result"),
-                        "implementation_artifacts": value.get("implementation_artifacts", []),
-                        "run_artifacts": value.get("run_artifacts", []),
-                        "evaluation_artifacts": value.get("evaluation_artifacts", []),
-                    }
+            ).all()
+        if owner_rows:
+            seen_targets: list[str] = list(
+                dict.fromkeys(str(row.target_ref) for row in owner_rows)
+            )
+            matching_items: list[dict[str, object]] = []
+            commit_refs: list[str] = []
+            for target_ref in seen_targets:
+                for value in self.query_target_formal_results(target_ref):
+                    if ref in (
+                        value.get("variant_run_ref"),
+                        value.get("evaluation_attempt_ref"),
+                        value.get("metric_result_ref"),
+                    ):
+                        commit_ref = value.get("target_commit_ref")
+                        if isinstance(commit_ref, str) and commit_ref and commit_ref not in commit_refs:
+                            commit_refs.append(commit_ref)
+                        matching_items.append(
+                            {
+                                "target_ref": target_ref,
+                                "target_commit_ref": commit_ref,
+                                "variant_run": value.get("variant_run"),
+                                "evaluation_attempt": value.get("evaluation_attempt"),
+                                "metric_result": value.get("metric_result"),
+                                "implementation_artifacts": value.get("implementation_artifacts", []),
+                                "run_artifacts": value.get("run_artifacts", []),
+                                "evaluation_artifacts": value.get("evaluation_artifacts", []),
+                            }
+                        )
+            if matching_items:
+                primary = matching_items[0]
+                return {
+                    "schema_ref": "meta-research/formal-result-lineage/v1",
+                    "target_ref": primary["target_ref"],
+                    "target_commit_ref": commit_refs[0] if commit_refs else None,
+                    "target_commit_refs": commit_refs,
+                    "variant_run": primary["variant_run"],
+                    "evaluation_attempt": primary["evaluation_attempt"],
+                    "metric_result": primary["metric_result"],
+                    "implementation_artifacts": primary["implementation_artifacts"],
+                    "run_artifacts": primary["run_artifacts"],
+                    "evaluation_artifacts": primary["evaluation_artifacts"],
+                    "items": matching_items,
+                }
         with self._database.read() as connection:
             native = connection.execute(
                 text(
@@ -7796,6 +8134,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             "schema_ref": "meta-research/formal-result-lineage/v1",
             "target_ref": attempt.target_ref,
             "target_commit_ref": None,
+            "target_commit_refs": [],
             "variant_run": {
                 "variant_run_ref": attempt.variant_run_ref,
                 "variant_run_disposition": attempt.variant_run_disposition,
@@ -8021,18 +8360,35 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
 
         return resolve
 
-    def _root_reused_primary_binding(self, result_document, kind="variant_run", *, work=None):
+    def _root_reused_primary_binding(
+        self,
+        result_document,
+        kind="variant_run",
+        *,
+        work=None,
+        ref_override: str | None = None,
+        connection=None,
+    ):
         from meta_research.formal_entities import primary_reused_references
-        run_ref = primary_reused_references(result_document.as_dict(), work=work).get(kind + "_ref")
+        run_ref = (
+            ref_override
+            if ref_override is not None
+            else primary_reused_references(result_document.as_dict(), work=work).get(kind + "_ref")
+        )
         if run_ref is None:
             return None
-        with self._database.read() as connection:
-            table = "rg_variant_runs" if kind == "variant_run" else "rg_evaluation_attempts"
-            statuses = ("executed", "failed") if kind == "variant_run" else ("measurement_accepted", "measurement_accepted")
-            row = connection.execute(text(
-                f"SELECT b.* FROM {table} r JOIN rg_experiment_input_bindings b "
-                f"ON b.binding_ref=r.input_binding_ref WHERE r.{kind}_ref=:ref AND r.status IN (:status1,:status2)"),
-                {"ref": run_ref, "status1": statuses[0], "status2": statuses[1]}).first()
+        table = "rg_variant_runs" if kind == "variant_run" else "rg_evaluation_attempts"
+        statuses = ("executed", "failed") if kind == "variant_run" else ("measurement_accepted", "measurement_accepted")
+        query = text(
+            f"SELECT b.* FROM {table} r JOIN rg_experiment_input_bindings b "
+            f"ON b.binding_ref=r.input_binding_ref WHERE r.{kind}_ref=:ref AND r.status IN (:status1,:status2)"
+        )
+        params = {"ref": run_ref, "status1": statuses[0], "status2": statuses[1]}
+        if connection is not None:
+            row = connection.execute(query, params).first()
+        else:
+            with self._database.read() as read_connection:
+                row = read_connection.execute(query, params).first()
         if row is None:
             field_name = "variant_run_ref" if kind == "variant_run" else "evaluation_attempt_ref"
             raise target_content_issue(
@@ -8083,12 +8439,33 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                      "WHERE target_ref = :target_ref"),
                 {"target_ref": target_ref},
             ).first()
+            eval_identity_row = (
+                None
+                if root_row is None or root_row.evaluation_attempt_ref is None
+                else connection.execute(
+                    text(
+                        "SELECT a.evaluation_ref, e.protocol_version_ref "
+                        "FROM rg_evaluation_attempts a "
+                        "JOIN rg_evaluations e USING (evaluation_ref) "
+                        "WHERE a.evaluation_attempt_ref = :ref"
+                    ),
+                    {"ref": root_row.evaluation_attempt_ref},
+                ).first()
+            )
         if root_row is None:
             if commit_row is not None:
                 raise OwnerConflict("target_root_commit_transition_invalid")
             return None
         if commit_row is None or target_row is None or authority_row is None:
             raise OwnerConflict("target_root_commit_transition_invalid")
+        if root_row.evaluation_attempt_ref is None:
+            expected_evaluation_ref = None
+            expected_protocol_version_ref = authority_row.protocol_version_ref
+        else:
+            if eval_identity_row is None:
+                raise OwnerConflict("target_root_commit_transition_invalid")
+            expected_evaluation_ref = str(eval_identity_row.evaluation_ref)
+            expected_protocol_version_ref = str(eval_identity_row.protocol_version_ref)
         commit = _target_commit(commit_row)
         target = _accepted_target(target_row)
         completion_reader = self._target_root_completion_reader
@@ -8133,8 +8510,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         terminal_value = projection_plain_value(terminal)
         variant_value = projection_plain_value(terminal.variant_run_input_binding)
         evaluation_value = projection_plain_value(terminal.evaluation_attempt_input_binding)
-        checkpoint_value = [entry.binding.version_ref for entry in manifest.entries
-                            if entry.role == "checkpoint"]
+        checkpoint_value = list(_manifest_checkpoint_version_refs(manifest))
         completion_proof = receipt_proof(completion.receipt,
                                         subject_ref=completion.handle.execution_attempt_ref)
         if (
@@ -8157,8 +8533,8 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or authority_row.experiment_keys_hash != canonical_hash(experiment_keys)
             or terminal.experiment_keys != tuple(experiment_keys)
             or terminal.measurement_unit_key != authority_row.measurement_unit_key
-            or terminal.protocol_version_ref != authority_row.protocol_version_ref
-            or terminal.evaluation_ref != authority_row.evaluation_ref
+            or terminal.protocol_version_ref != expected_protocol_version_ref
+            or terminal.evaluation_ref != expected_evaluation_ref
             or root_row.metrics_json != canonical_json(metrics)
             or root_row.metrics_hash != canonical_hash(metrics)
             or root_row.checkpoint_refs_json != canonical_json(checkpoint_value)
@@ -9859,7 +10235,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         typed_skip = scope.get("typed_skip_basis_refs_by_stage")
         if (
             mode not in {"new", "decompose"}
-            or entry_stage not in {"idea", "plan", "bundle", "reasoning"}
+            or entry_stage not in REASONING_SUCCESSOR_ENTRY_STAGES
             or not isinstance(typed_skip, dict)
             or any(
                 not isinstance(stage, str)
@@ -11109,11 +11485,15 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
     ) -> str | None:
         source_question_ref = scientific_outcome.get("question_ref")
         target_question_ref = transition.get("target_question_ref")
+        anchor_ref = transition.get("target_question_anchor_ref")
         if (
             not isinstance(source_question_ref, str)
             or not isinstance(target_question_ref, str)
             or transition.get("source_question_ref") != source_question_ref
-            or transition.get("target_question_anchor_ref") != target_question_ref
+            or (
+                anchor_ref is not None
+                and (not isinstance(anchor_ref, str) or not anchor_ref)
+            )
         ):
             return None
         with self._database.read() as connection:
@@ -11219,14 +11599,18 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 else _accepted_autonomous_question_record(source_row)
             )
         )
+        expected_anchor_ref = (
+            question_ref
+            if autonomous_acceptance is None
+            else autonomous_acceptance.question_anchor["ref"]
+        )
+        anchor_ref = transition.get("target_question_anchor_ref")
         if (
             source_accepted.as_binding().as_dict() != context_binding
             or accepted.quest_ref != scientific_outcome.get("quest_ref")
-            or transition.get("target_question_anchor_ref")
-            != (
-                question_ref
-                if autonomous_acceptance is None
-                else autonomous_acceptance.question_anchor["ref"]
+            or (
+                anchor_ref is not None
+                and (not isinstance(anchor_ref, str) or anchor_ref != expected_anchor_ref)
             )
             or (
                 question_kind == "root"
@@ -11632,11 +12016,47 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                     decision = "rejected"
                     reason_code = "reasoning_transition_route_invalid"
                     feedback = (
-                        "修正下一 Cycle 的入口和 typed skip basis 引用后重新提交。"
+                        "请检查下一 Cycle 的 entry_stage（idea / plan / reasoning）以及对应的前置复用引用"
+                        "（例如 entry_stage='plan' 时需提供有效 reuse_idea_set_ref）或目标问题后重新提交。"
                         f" Owner route check: {route_code}",
                     )
                     selection_facts_inserted = False
                     target_aggregate = None
+            elif content.transition_kind == "candidate_completion":
+                deliverables = content.transition.get("deliverables")
+                if deliverables:
+                    quest_ref = scientific_outcome.get("quest_ref")
+                    try:
+                        if not isinstance(quest_ref, str) or not quest_ref:
+                            raise OwnerConflict("candidate_completion_deliverable_invalid")
+                        describe = getattr(
+                            getattr(self, "_literature_source_reader", None),
+                            "describe_asset_export",
+                            None,
+                        ) or getattr(self._asset_verifier, "describe_asset_export", None)
+                        for item in deliverables:
+                            version_ref = cast(str, item["version_ref"])
+                            self.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
+                            path = item.get("path")
+                            if path is not None and callable(describe):
+                                description = describe(version_ref)
+                                kind = getattr(description, "kind", None)
+                                if kind == "file":
+                                    raise OwnerConflict("candidate_completion_deliverable_path_invalid")
+                                if kind == "directory":
+                                    valid_paths = set(getattr(description, "directories", ())) | {
+                                        entry.path for entry in getattr(description, "entries", ())
+                                    }
+                                    if path not in valid_paths:
+                                        raise OwnerConflict("candidate_completion_deliverable_path_invalid")
+                    except OwnerConflict as error:
+                        decision = "rejected"
+                        reason_code = "candidate_completion_deliverables_invalid"
+                        feedback = (
+                            "请检查 CandidateCompletion deliverables 中的 version_ref 与可选 path，"
+                            "确认所有交付物属于当前 Quest 且子路径存在于对应目录资产内后重新提交。"
+                            f" Owner check: {error.code}",
+                        )
             feedback_json = canonical_json(list(feedback))
             feedback_hash = canonical_hash(list(feedback))
             bindings = {
@@ -11898,10 +12318,27 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             raise OwnerConflict("quest_completion_goal_invalid")
         if (
             not isinstance(human_confirmation, dict)
-            or set(human_confirmation) != {"decision", "receipt"}
+            or not {"decision", "receipt"} <= set(human_confirmation)
+            or set(human_confirmation)
+            - {"decision", "receipt", "reason", "acknowledge_pending_guidance"}
             or human_confirmation.get("decision") != "confirmed"
+            or (
+                "reason" in human_confirmation
+                and human_confirmation["reason"] is not None
+                and not isinstance(human_confirmation["reason"], str)
+            )
+            or (
+                "acknowledge_pending_guidance" in human_confirmation
+                and not isinstance(
+                    human_confirmation["acknowledge_pending_guidance"], bool
+                )
+            )
         ):
             raise OwnerConflict("quest_completion_confirmation_invalid")
+        cycle_ref = _required_completion_ref(source, "cycle_ref")
+        foreground_epoch = source.get("foreground_epoch")
+        if type(foreground_epoch) is not int or foreground_epoch < 1:
+            raise OwnerConflict("quest_completion_foreground_stale")
         human_receipt = _acceptance_receipt_from_public_document(
             human_confirmation.get("receipt"),
             error_code="quest_completion_confirmation_invalid",
@@ -12008,6 +12445,20 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             self.assert_current_quest_goal_revision(
                 goal_revision, connection=connection
             )
+            head = connection.execute(
+                text(
+                    "SELECT * FROM ae_foreground_heads WHERE quest_ref = :quest_ref"
+                ),
+                {"quest_ref": quest_ref},
+            ).first()
+            if (
+                head is None
+                or head.cycle_ref != cycle_ref
+                or head.stage != "reasoning"
+                or int(head.epoch) != foreground_epoch
+                or head.status not in {"active", "awaiting_quest_completion"}
+            ):
+                raise OwnerConflict("quest_completion_foreground_stale")
             condition_revision = source.get("runtime_conditions_revision")
             if not isinstance(condition_revision, str):
                 raise OwnerConflict("quest_completion_conditions_unbound")
@@ -12016,13 +12467,14 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             )
             if current_conditions["runtime_conditions"]["revision"] != condition_revision:
                 raise OwnerConflict("quest_completion_conditions_stale")
-            alignment = self._quest_goal_alignment_in_transaction(
-                connection,
-                quest_ref=quest_ref,
-                current_ref=goal_revision_ref,
-            )
-            if any(item["status"] == "pending" for item in alignment):
-                raise OwnerConflict("quest_completion_goal_alignment_pending")
+            if human_confirmation.get("acknowledge_pending_guidance") is not True:
+                alignment = self._quest_goal_alignment_in_transaction(
+                    connection,
+                    quest_ref=quest_ref,
+                    current_ref=goal_revision_ref,
+                )
+                if any(item["status"] == "pending" for item in alignment):
+                    raise OwnerConflict("quest_completion_goal_alignment_pending")
             completion_ref = new_ref("quest_completion")
             receipt_ref = new_ref("rg_quest_completion_receipt")
             receipt_hash = _receipt_hash(
@@ -13133,6 +13585,17 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         self, **values
     ) -> tuple[AcceptanceReceipt, ...]:
         return self._receipt_verifier.verify_bundle_report_target_commits(**values)
+
+    def verify_bundle_report_semantic_barriers(
+        self,
+        *,
+        graph_ref: str,
+        barriers: tuple[tuple[str, SemanticBarrier], ...],
+    ) -> tuple[AcceptanceReceipt, ...]:
+        return self._receipt_verifier.verify_bundle_report_semantic_barriers(
+            graph_ref=graph_ref,
+            barriers=barriers,
+        )
 
     def decide_target_graph_submission(
         self,
@@ -16581,73 +17044,15 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             )
 
         measurement_ref = new_ref("target_root_measurement")
-        from meta_research.formal_entities import _declared_work, primary_reused_references, primary_evaluation_status
-        # This local build starts after issuer and persisted-state verification.
-        # The pre-write issuer/domain recheck below establishes its own work view.
-        result_content = result_document.as_dict()
-        try:
-            work = _declared_work(result_content)
-            reused_variant_binding = self._root_reused_primary_binding(result_document, work=work)
-            reused_evaluation_binding = self._root_reused_primary_binding(result_document, "evaluation_attempt", work=work)
-            reused_refs = primary_reused_references(result_content, work=work)
-            evaluation_status = primary_evaluation_status(result_content, work=work)
-        except TargetContentIssue as error:
-            return reject_candidate(error)
-        variant_run_ref = reused_variant_binding.subject_ref if reused_variant_binding else new_ref("target_root_variant_run")
-        evaluation_attempt_ref = None if evaluation_status == "pending" else (reused_evaluation_binding.subject_ref if reused_evaluation_binding else new_ref("target_root_evaluation_attempt"))
-        metric_result_ref = (reused_refs.get("metric_result_ref") or new_ref("target_root_metric_result")) if evaluation_status == "completed" else None
         variant_binding_ref = new_ref("target_root_variant_input")
         variant_binding_receipt_ref = new_ref(
             "rg_target_root_variant_input_receipt"
         )
-        evaluation_binding_ref = new_ref("target_root_evaluation_input") if evaluation_attempt_ref is not None else None
-        evaluation_binding_receipt_ref = new_ref(
-            "rg_target_root_evaluation_input_receipt"
-        ) if evaluation_attempt_ref is not None else None
         measurement_receipt_ref = new_ref(
             "rg_target_root_measurement_receipt"
         )
         commit_ref = new_ref("target_commit")
         commit_receipt_ref = new_ref("rg_target_commit_receipt")
-        try:
-            material = _target_root_commit_material(
-                target=target,
-                authority=authority,
-                projection=projection,
-                candidate_projection=candidate_projection,
-                completion=completion,
-                manifest=manifest,
-                result_document=result_document,
-                measurement_ref=measurement_ref,
-                variant_run_ref=variant_run_ref,
-                evaluation_attempt_ref=evaluation_attempt_ref,
-                metric_result_ref=metric_result_ref,
-                variant_binding_ref=variant_binding_ref,
-                variant_binding_receipt_ref=variant_binding_receipt_ref,
-                evaluation_binding_ref=evaluation_binding_ref,
-                evaluation_binding_receipt_ref=evaluation_binding_receipt_ref,
-                measurement_receipt_ref=measurement_receipt_ref,
-                commit_ref=commit_ref,
-                commit_receipt_ref=commit_receipt_ref,
-                reused_variant_binding=reused_variant_binding,
-                reused_evaluation_binding=reused_evaluation_binding,
-                work=work,
-            )
-        except TargetContentIssue as error:
-            return reject_candidate(error)
-        receipt_bindings = {
-            "target_ref": target.target_ref,
-            "target_run_ref": completion.handle.target_run_ref,
-            "evaluation_attempt_ref": evaluation_attempt_ref,
-            "target_spec_hash": target.spec_hash,
-            "closure_hash": material.closure_hash,
-            "result_disposition": material.result_disposition,
-        }
-        commit_receipt_hash = _receipt_hash(
-            TARGET_COMMIT_RECEIPT_KIND,
-            commit_ref,
-            receipt_bindings,
-        )
 
         # Repeat every external Owner read immediately before the fenced RG
         # write.  A changed issuer view fails without creating either fact.
@@ -16710,6 +17115,235 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                     or target_row.spec_hash != target.spec_hash
                 ):
                     raise OwnerConflict("target_root_commit_issuer_stale")
+                from meta_research.formal_entities import (
+                    _declared_work,
+                    _derive_variant_evaluations,
+                    _resolve_declared_variants,
+                    _root_work_items_from_declared,
+                    primary_evaluation_status,
+                    primary_reused_references,
+                    verify_formal_variant_scope,
+                )
+                result_content = result_document.as_dict()
+                work = _declared_work(result_content)
+                reused_refs = primary_reused_references(result_content, work=work)
+                evaluation_status = primary_evaluation_status(result_content, work=work)
+                primary_run, primary_attempt = work[0]
+                reused_attempt_ref = reused_refs.get("evaluation_attempt_ref")
+                hydrated_variant_run_ref = reused_refs.get("variant_run_ref")
+                hydrated_metric_result_ref = reused_refs.get("metric_result_ref")
+                hydrated_metrics = None
+                hydrated_variant_ref = None
+                hydrated_evaluation_ref = None
+                hydrated_checkpoints = None
+                if reused_attempt_ref is not None:
+                    previous = connection.execute(
+                        text(
+                            "SELECT a.evaluation_attempt_ref, a.evaluation_ref, a.variant_run_ref, "
+                            "a.status, a.checkpoint_role_refs_json, a.checkpoint_role_refs_hash, "
+                            "e.variant_ref, e.protocol_version_ref, m.metric_result_ref, m.metrics_json "
+                            "FROM rg_evaluation_attempts a "
+                            "JOIN rg_evaluations e USING (evaluation_ref) "
+                            "JOIN rg_metric_results m USING (evaluation_attempt_ref) "
+                            "WHERE a.evaluation_attempt_ref = :ref"
+                        ),
+                        {"ref": reused_attempt_ref},
+                    ).mappings().first()
+                    if previous is None or previous["status"] != "measurement_accepted":
+                        raise target_content_issue(
+                            "target_formal_reused_evaluation_invalid",
+                            f"Run {primary_run['run_key']!r}, Evaluation {primary_attempt['attempt_key']!r} "
+                            f"reused evaluation_attempt_ref={reused_attempt_ref!r}, which does not resolve "
+                            "to an accepted measurement.",
+                        )
+                    if (
+                        hydrated_variant_run_ref is not None
+                        and previous["variant_run_ref"] != hydrated_variant_run_ref
+                    ) or (
+                        hydrated_metric_result_ref is not None
+                        and previous["metric_result_ref"] != hydrated_metric_result_ref
+                    ) or (
+                        "variant_ref" in primary_run
+                        and primary_run["variant_ref"] != previous["variant_ref"]
+                    ) or (
+                        primary_attempt is not None
+                        and "evaluation_ref" in primary_attempt
+                        and primary_attempt["evaluation_ref"] != previous["evaluation_ref"]
+                    ):
+                        raise target_content_issue(
+                            "target_formal_reused_evaluation_invalid",
+                            f"Run {primary_run['run_key']!r}, Evaluation {primary_attempt['attempt_key']!r} "
+                            f"reused evaluation_attempt_ref={reused_attempt_ref!r} with mismatched "
+                            "variant_run_ref, metric_result_ref, variant_ref, or evaluation_ref.",
+                        )
+                    hydrated_checkpoints = json.loads(previous["checkpoint_role_refs_json"])
+                    if canonical_hash(hydrated_checkpoints) != previous["checkpoint_role_refs_hash"]:
+                        raise OwnerConflict("target_formal_reused_evaluation_invalid")
+                    hydrated_variant_run_ref = str(previous["variant_run_ref"])
+                    hydrated_metric_result_ref = hydrated_metric_result_ref or str(previous["metric_result_ref"])
+                    hydrated_metrics = (
+                        json.loads(previous["metrics_json"])
+                        if primary_attempt is not None and primary_attempt.get("metrics") is None
+                        else (primary_attempt.get("metrics") if primary_attempt is not None else None)
+                    )
+                    hydrated_variant_ref = str(previous["variant_ref"])
+                    hydrated_evaluation_ref = str(previous["evaluation_ref"])
+                reused_variant_binding = (
+                    None
+                    if hydrated_variant_run_ref is None
+                    else self._root_reused_primary_binding(
+                        result_document,
+                        "variant_run",
+                        work=work,
+                        ref_override=hydrated_variant_run_ref,
+                        connection=connection,
+                    )
+                )
+                reused_evaluation_binding = (
+                    None
+                    if reused_attempt_ref is None
+                    else self._root_reused_primary_binding(
+                        result_document,
+                        "evaluation_attempt",
+                        work=work,
+                        ref_override=reused_attempt_ref,
+                        connection=connection,
+                    )
+                )
+                variant_run_ref = (
+                    reused_variant_binding.subject_ref
+                    if reused_variant_binding is not None
+                    else new_ref("target_root_variant_run")
+                )
+                evaluation_attempt_ref = (
+                    None
+                    if evaluation_status == "pending"
+                    else (
+                        reused_evaluation_binding.subject_ref
+                        if reused_evaluation_binding is not None
+                        else new_ref("target_root_evaluation_attempt")
+                    )
+                )
+                metric_result_ref = (
+                    (hydrated_metric_result_ref or new_ref("target_root_metric_result"))
+                    if evaluation_status == "completed"
+                    else None
+                )
+                evaluation_binding_ref = (
+                    new_ref("target_root_evaluation_input")
+                    if evaluation_attempt_ref is not None
+                    else None
+                )
+                evaluation_binding_receipt_ref = (
+                    new_ref("rg_target_root_evaluation_input_receipt")
+                    if evaluation_attempt_ref is not None
+                    else None
+                )
+                identities = authority.identities.as_public_dict()
+                items = _root_work_items_from_declared(
+                    payload={
+                        "measurement_ref": measurement_ref,
+                        "variant_run_ref": variant_run_ref,
+                        "evaluation_attempt_ref": evaluation_attempt_ref,
+                        "metric_result_ref": metric_result_ref,
+                    },
+                    identities=identities,
+                    work=work,
+                    declared_runs=result_content.get("formal_runs"),
+                )
+                if reused_attempt_ref is not None:
+                    items[0]["variant_run_ref"] = hydrated_variant_run_ref
+                    items[0]["reuse_variant_run"] = True
+                    items[0]["variant_ref"] = hydrated_variant_ref
+                    items[0]["evaluation_ref"] = hydrated_evaluation_ref
+                    items[0]["metric_result_ref"] = hydrated_metric_result_ref
+                    items[0]["metrics"] = hydrated_metrics
+                    if items[0].get("evaluation_checkpoint_role_refs") is None:
+                        items[0]["frozen_checkpoint_role_refs"] = hydrated_checkpoints
+                _resolve_declared_variants(
+                    connection,
+                    items=items,
+                    result_document=result_content,
+                    root={"target_ref": target.target_ref},
+                    accepted_at=accepted_at,
+                    verify_only=False,
+                )
+                verify_formal_variant_scope(
+                    connection,
+                    target_ref=target.target_ref,
+                    variant_refs=[item["variant_ref"] for item in items],
+                    verify_only=False,
+                )
+                _derive_variant_evaluations(
+                    connection,
+                    items=items,
+                    identities=identities,
+                    root={"target_ref": target.target_ref},
+                    accepted_at=accepted_at,
+                    verify_only=False,
+                )
+                if evaluation_attempt_ref is None:
+                    actual_primary_evaluation_ref = None
+                    actual_primary_protocol_version_ref = (
+                        authority.identities.protocol_version_ref
+                    )
+                else:
+                    actual_primary_evaluation_ref = str(items[0]["evaluation_ref"])
+                    eval_row = connection.execute(
+                        text(
+                            "SELECT variant_ref, protocol_version_ref FROM rg_evaluations "
+                            "WHERE evaluation_ref = :ref"
+                        ),
+                        {"ref": actual_primary_evaluation_ref},
+                    ).first()
+                    if eval_row is None or eval_row.variant_ref != items[0]["variant_ref"]:
+                        raise target_content_issue(
+                            "target_formal_evaluation_definition_invalid",
+                            f"Run {items[0]['run_key']!r}: variant_ref={items[0]['variant_ref']!r} or "
+                            f"evaluation_ref={actual_primary_evaluation_ref!r} does not resolve to a "
+                            "matching accepted RG definition. Use a registered Variant/Evaluation ref for "
+                            "this Quest or omit overrides to inherit the authority binding.",
+                        )
+                    actual_primary_protocol_version_ref = str(eval_row.protocol_version_ref)
+                material = _target_root_commit_material(
+                    target=target,
+                    authority=authority,
+                    projection=projection,
+                    candidate_projection=candidate_projection,
+                    completion=completion,
+                    manifest=manifest,
+                    result_document=result_document,
+                    measurement_ref=measurement_ref,
+                    variant_run_ref=variant_run_ref,
+                    evaluation_attempt_ref=evaluation_attempt_ref,
+                    metric_result_ref=metric_result_ref,
+                    variant_binding_ref=variant_binding_ref,
+                    variant_binding_receipt_ref=variant_binding_receipt_ref,
+                    evaluation_binding_ref=evaluation_binding_ref,
+                    evaluation_binding_receipt_ref=evaluation_binding_receipt_ref,
+                    measurement_receipt_ref=measurement_receipt_ref,
+                    commit_ref=commit_ref,
+                    commit_receipt_ref=commit_receipt_ref,
+                    reused_variant_binding=reused_variant_binding,
+                    reused_evaluation_binding=reused_evaluation_binding,
+                    work=work,
+                    resolved_items=items,
+                    primary_evaluation_ref=actual_primary_evaluation_ref,
+                    primary_protocol_version_ref=actual_primary_protocol_version_ref,
+                )
+                receipt_bindings = {
+                    "target_ref": target.target_ref,
+                    "target_run_ref": completion.handle.target_run_ref,
+                    "evaluation_attempt_ref": evaluation_attempt_ref,
+                    "target_spec_hash": target.spec_hash,
+                    "closure_hash": material.closure_hash,
+                    "result_disposition": material.result_disposition,
+                }
+                commit_receipt_hash = _receipt_hash(
+                    TARGET_COMMIT_RECEIPT_KIND,
+                    commit_ref,
+                    receipt_bindings,
+                )
                 connection.execute(
                     text(
                         "INSERT INTO rg_target_root_measurements "
@@ -17282,14 +17916,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         if row is None:
             return None
         commit = _target_commit(row)
-        measured = commit.closure.get("accepted_measurement")
-        if isinstance(measured, dict) and measured.get(
-            "formal_measurement_accepted"
-        ) is not False:
-            # A measured commit is cited by its MetricResult ref, not by the
-            # commit ref; keep measurement semantics exact.
-            return None
-        # Unmeasured work has the same verified native Run identity as measured work.
+        # Unmeasured and measured work share the same verified native Run identity.
         run_ref = None
         formal = self.query_target_formal_results(cast(str, row["target_ref"]))
         for item in formal:
@@ -19679,21 +20306,7 @@ def _reasoning_decision(row) -> ReasoningOutcomeDecision:
     )
 
 
-_CANDIDATE_COMPLETION_FIELDS = {
-    "schema_ref",
-    "kind",
-    "source_quest_ref",
-    "source_cycle_ref",
-    "source_reasoning_stage_run_request_ref",
-    "source_scientific_outcome_ref",
-    "source_question_ref",
-    "source_foreground_epoch",
-    "current_quest_ref",
-    "current_goal_revision_ref",
-    "completion_milestone_basis_refs",
-    "rationale",
-    "is_authoritative",
-}
+_CANDIDATE_COMPLETION_FIELDS = set(CANDIDATE_COMPLETION_FIELDS)
 
 
 def _required_completion_ref(value: dict[str, object], field: str) -> str:
@@ -19718,9 +20331,20 @@ def _candidate_completion_public_binding(
     condition_source: dict[str, str],
 ) -> dict[str, object]:
     basis_refs = candidate.get("completion_milestone_basis_refs")
+    try:
+        validate_candidate_completion_fields(
+            candidate,
+            quest_ref=(
+                cast(str, candidate.get("source_quest_ref"))
+                if isinstance(candidate.get("source_quest_ref"), str)
+                else None
+            ),
+            code="candidate_completion_binding_invalid",
+        )
+    except ReasoningContractError as error:
+        raise OwnerConflict("candidate_completion_binding_invalid") from error
     if (
-        set(candidate) != _CANDIDATE_COMPLETION_FIELDS
-        or candidate.get("schema_ref")
+        candidate.get("schema_ref")
         != "meta-research/candidate-completion/v1"
         or candidate.get("kind") != "CandidateCompletion"
         or candidate.get("is_authoritative") is not False
@@ -21193,6 +21817,20 @@ def _target_root_commit_request_hash(
     )
 
 
+def _manifest_checkpoint_version_refs(
+    manifest: AcceptedTargetRootCompletionManifest,
+) -> tuple[str, ...]:
+    from meta_research.formal_run_bindings import manifest_selection_entries
+
+    return tuple(
+        dict.fromkeys(
+            entry["binding"]["version_ref"]
+            for entry in manifest_selection_entries(manifest)
+            if entry["role"] == "checkpoint"
+        )
+    )
+
+
 def _target_root_commit_material(
     *,
     target: AcceptedTarget,
@@ -21217,10 +21855,21 @@ def _target_root_commit_material(
     reused_variant_binding: ExecutionInputBindingProof | None = None,
     reused_evaluation_binding: ExecutionInputBindingProof | None = None,
     work: list[tuple[dict[str, object], dict[str, object] | None]] | None = None,
+    resolved_items: list[dict[str, object]] | None = None,
+    primary_evaluation_ref: str | None = None,
+    primary_protocol_version_ref: str | None = None,
 ) -> _TargetRootCommitMaterial:
     """Build the root TargetCommit solely from freshly verified issuer facts."""
 
     candidate = candidate_projection.candidate
+    actual_protocol_version_ref = (
+        primary_protocol_version_ref or authority.identities.protocol_version_ref
+    )
+    actual_evaluation_ref = (
+        None
+        if evaluation_attempt_ref is None
+        else (primary_evaluation_ref or authority.identities.evaluation_ref)
+    )
     provenance = [
         *(
             (candidate.implementation_revision_ref,)
@@ -21235,11 +21884,7 @@ def _target_root_commit_material(
         manifest.receipt.payload_hash,
     ]
     implementation_provenance_refs = tuple(dict.fromkeys(provenance))
-    checkpoint_refs = tuple(
-        entry.binding.version_ref
-        for entry in manifest.entries
-        if entry.role == "checkpoint"
-    )
+    checkpoint_refs = _manifest_checkpoint_version_refs(manifest)
     from meta_research.formal_entities import _declared_work
     result_content = result_document.as_dict()
     work = _declared_work(result_content) if work is None else work
@@ -21290,7 +21935,7 @@ def _target_root_commit_material(
         dict.fromkeys(
             (
                 variant_run_ref,
-                authority.identities.protocol_version_ref,
+                actual_protocol_version_ref,
                 *checkpoint_refs,
             )
         )
@@ -21356,28 +22001,18 @@ def _target_root_commit_material(
     }
     if compact:
         from meta_research.formal_entities import (
-            has_variant_declaration, _root_work_items_from_declared, formal_inventory,
+            _root_work_items_from_declared, formal_inventory,
         )
-        items = _root_work_items_from_declared(payload=measurement_payload,
-                                identities=authority.identities.as_public_dict(),
-                                work=work,
-                                declared_runs=result_content.get("formal_runs"))
-        # A declared primary carries its own real method identity (registered
-        # during entity persistence); the draft identity only constrains items
-        # that did not declare one.  The payload inventory keeps the draft
-        # ref for such items; rg_variant_runs holds the authoritative one.
-        primary_declared = has_variant_declaration(
-            result_content, items[0]["run_key"])
-        if (not primary_declared and (
-                items[0]["variant_ref"] != authority.identities.variant_ref or
-                items[0]["evaluation_ref"] not in (None, authority.identities.evaluation_ref))):
-            raise target_content_issue(
-                "target_formal_primary_definition_invalid",
-                f"Primary formal run {items[0]['run_key']!r} resolved variant_ref={items[0]['variant_ref']!r} / "
-                f"evaluation_ref={items[0]['evaluation_ref']!r}, which differs from Target authority "
-                f"({authority.identities.variant_ref!r} / {authority.identities.evaluation_ref!r}). "
-                "Omit overrides on the primary run to inherit Target identities or add an inline variant declaration.",
+        items = (
+            resolved_items
+            if resolved_items is not None
+            else _root_work_items_from_declared(
+                payload=measurement_payload,
+                identities=authority.identities.as_public_dict(),
+                work=work,
+                declared_runs=result_content.get("formal_runs"),
             )
+        )
         metrics = items[0]["metrics"] or {}
         measurement_payload["execution_status"] = items[0]["run_status"]
         measurement_payload["evaluation_status"] = items[0]["evaluation_status"]
@@ -21413,8 +22048,8 @@ def _target_root_commit_material(
         experiment_keys=authority.experiment_keys,
         measurement_unit_key=authority.measurement_unit_key,
         variant_run_ref=variant_run_ref,
-        evaluation_ref=authority.identities.evaluation_ref,
-        protocol_version_ref=authority.identities.protocol_version_ref,
+        evaluation_ref=actual_evaluation_ref,
+        protocol_version_ref=actual_protocol_version_ref,
         evaluation_attempt_ref=evaluation_attempt_ref,
         metric_result_ref=metric_result_ref,
         metric_values=tuple(metrics[key] for key in sorted(metrics)),

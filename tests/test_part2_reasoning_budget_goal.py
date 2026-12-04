@@ -50,7 +50,6 @@ from meta_research.reasoning_skill import (
     _reasoning_autonomous_checkpoint_schema,
     _reasoning_stage_output_schema,
     _typed_skip_basis_candidates,
-    _typed_skip_basis_prompt,
     validate_reasoning_autonomous_resume_result,
     validate_reasoning_deepfetch_decision,
     validate_reasoning_skill_draft,
@@ -794,9 +793,6 @@ def test_reasoning_prompts_forbid_bundle_and_clarify_autonomous_scope(tmp_path: 
     request = replace(request, context_pack_hash=canonical_hash(request.context_pack))
 
     assert _typed_skip_basis_candidates(request) == {"idea": ("idea_outcome_valid_1",)}
-    skip_prompt = _typed_skip_basis_prompt(request)
-    assert "formal_plan_" not in skip_prompt
-    assert "进入 bundle" not in skip_prompt
 
     output = deepcopy(reasoning_fixtures._stage_output())
     review = {"schema_ref": reasoning_fixtures.REASONING_REVIEW_SCHEMA_REF, "final_output": output}

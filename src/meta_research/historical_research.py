@@ -45,6 +45,11 @@ def discover_question_cycles(graph, *, quest_ref, question_ref, offset=0, limit=
             "WHERE c.quest_ref=:quest AND c.question_ref=:question "
             "UNION ALL SELECT r.request_ref,r.receipt_hash FROM ae_stage_run_requests r "
             "JOIN ae_cycles c ON c.cycle_ref=r.cycle_ref "
+            "WHERE c.quest_ref=:quest AND c.question_ref=:question "
+            "UNION ALL SELECT tc.commit_ref,tc.receipt_hash FROM rg_target_commits tc "
+            "JOIN rg_targets t ON t.target_ref=tc.target_ref "
+            "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+            "JOIN ae_cycles c ON c.cycle_ref=g.cycle_ref "
             "WHERE c.quest_ref=:quest AND c.question_ref=:question ORDER BY ref"
         ), params).all()
         token = bind_page({"operation": "question_cycles", "quest_ref": quest_ref,
@@ -65,8 +70,28 @@ def discover_question_cycles(graph, *, quest_ref, question_ref, offset=0, limit=
             ), {"cycle": cycle.cycle_ref}).all()
             stages.extend({"request_ref": row.request_ref, "stage": row.stage, "epoch": row.epoch,
                            "disposition": "requested", "content_state": "not_committed"} for row in requests)
+            tc_rows = connection.execute(text(
+                "SELECT tc.commit_ref,tc.target_ref,tc.target_run_ref,tc.result_disposition "
+                "FROM rg_target_commits tc JOIN rg_targets t ON t.target_ref=tc.target_ref "
+                "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+                "WHERE g.cycle_ref=:cycle ORDER BY tc.committed_at,tc.commit_ref"
+            ), {"cycle": cycle.cycle_ref}).all()
+            target_commits = [
+                {
+                    "commit_ref": row.commit_ref,
+                    "target_ref": row.target_ref,
+                    "target_run_ref": row.target_run_ref,
+                    "result_disposition": row.result_disposition,
+                    "reader": {
+                        "operation": "research_graph.target_formal_results.read",
+                        "args": {"target_ref": row.target_ref},
+                    },
+                }
+                for row in tc_rows
+            ]
             items.append({"cycle_ref": cycle.cycle_ref, "question_ref": question_ref,
-                          "status": cycle.status, "stages": stages})
+                          "status": cycle.status, "stages": stages,
+                          "target_commits": target_commits})
     next_offset = offset + len(items) if offset + len(items) < len(cycles) else None
     return {"items": items, "offset": offset, "next_offset": next_offset,
             "query_revision": token, "summary_only": True,

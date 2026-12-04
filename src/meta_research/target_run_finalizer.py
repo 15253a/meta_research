@@ -29,7 +29,10 @@ from meta_research.bundle_protocol import (
     projection_plain_value,
 )
 from meta_research.target_execution_contract import (
-    TargetMetricValue, validate_target_result_tree,
+    TargetMetricValue,
+    validate_retained_artifacts_declaration,
+    validate_target_result_draft_core,
+    validate_target_result_tree,
 )
 from meta_research.database import Database
 from meta_research.owners.asset_lifecycle import assert_asset_payload_usable
@@ -128,6 +131,10 @@ class TargetRootResultDocument:
     content_hash: str
     domain_fields: dict[str, object] = field(default_factory=dict)
 
+    @property
+    def is_semantic_barrier(self) -> bool:
+        return isinstance(self.domain_fields.get("semantic_barrier"), dict)
+
     def as_dict(self) -> dict[str, object]:
         return {
             **({"schema_ref": self.schema_ref} if self.schema_ref is not None else {}),
@@ -221,7 +228,7 @@ class TargetRootOwnerRejection:
 
 @dataclass(frozen=True, slots=True)
 class TargetRootFinalizationResult:
-    status: Literal["rm_accepted", "revision_required", "completed"]
+    status: Literal["rm_accepted", "revision_required", "completed", "semantic_barrier"]
     target_ref: str
     target_run_ref: str
     completion_ref: str
@@ -1214,6 +1221,7 @@ class TargetRunFinalizer:
                     handoff,
                     expected_target_ref=handle.target_ref,
                     expected_target_run_ref=handle.target_run_ref,
+                    require_implementation=not capture_plan.result.is_semantic_barrier,
                 )
                 canonical_json(projection_plain_value(handoff))
             except OwnerConflict:
@@ -1238,6 +1246,11 @@ class TargetRunFinalizer:
                         "target_root_completion_evidence_invalid"
                     )
             workspace_ref = pinned_workspace.workspace_ref
+            is_semantic_barrier = (
+                capture_plan.result.is_semantic_barrier
+                if capture_plan is not None
+                else not any(item.role == "implementation" for item in handoff.artifacts)
+            )
             with _completion_staging_directory(pinned_workspace) as staging_directory:
                 try:
                     frozen = self._freeze(
@@ -1266,6 +1279,7 @@ class TargetRunFinalizer:
                         artifact_snapshot_hash=None,
                         candidate_rejection_code=error.code,
                         candidate_rejection_feedback=feedback,
+                        is_semantic_barrier=is_semantic_barrier,
                         idempotency_key="target-root-completion:"
                         + canonical_hash(
                             {
@@ -1302,6 +1316,7 @@ class TargetRunFinalizer:
                         implementation_tree_hash=frozen.implementation_tree_hash,
                         result_document_hash=frozen.result_document_hash,
                         artifact_snapshot_hash=frozen.artifact_snapshot_hash,
+                        is_semantic_barrier=is_semantic_barrier,
                         idempotency_key="target-root-completion:"
                         + canonical_hash(
                             {
@@ -1344,6 +1359,7 @@ class TargetRunFinalizer:
                         artifact_snapshot_hash=None,
                         candidate_rejection_code="target_root_completion_successor_unchanged",
                         candidate_rejection_feedback=unchanged_feedback,
+                        is_semantic_barrier=is_semantic_barrier,
                         idempotency_key="target-root-completion:"
                         + canonical_hash(
                             {
@@ -1379,6 +1395,17 @@ class TargetRunFinalizer:
 
         if completion is None:
             raise OwnerConflict("target_root_completion_integrity_invalid")
+        if manifest.result_document.is_semantic_barrier:
+            return TargetRootFinalizationResult(
+                status="semantic_barrier",
+                target_ref=handle.target_ref,
+                target_run_ref=handle.target_run_ref,
+                completion_ref=completion.completion_ref,
+                manifest_ref=manifest.manifest_ref,
+                target_commit_ref=None,
+                pending_code=None,
+                completion_generation=completion.generation,
+            )
         graph = self._graph_authority
         if graph is None:
             return TargetRootFinalizationResult(
@@ -1627,10 +1654,14 @@ class TargetRunFinalizer:
             for artifact in handoff.artifacts
             if artifact.role == "implementation"
         )
-        if not declared_implementation or any(
+        if any(
             artifact.relative_path != "implementation"
             and not artifact.relative_path.startswith("implementation/")
             for artifact in declared_implementation
+        ):
+            raise OwnerConflict("target_implementation_workspace_invalid")
+        if not declared_implementation and not (
+            capture_plan is not None and capture_plan.result.is_semantic_barrier
         ):
             raise OwnerConflict("target_implementation_workspace_invalid")
         frozen_artifacts: list[_FrozenArtifact] = []
@@ -1682,19 +1713,36 @@ class TargetRunFinalizer:
             media_type="text/markdown; charset=utf-8", content=content,
             content_hash=digest, tree_hash=digest))
         artifacts = tuple(frozen_artifacts)
+        result_matches = tuple(
+            item
+            for item in artifacts
+            if item.role == "result"
+            and item.declared_relative_path == handoff.result_document_path
+        )
+        if len(result_matches) != 1 or result_matches[0].artifact_kind != "file":
+            raise OwnerConflict("target_root_result_document_invalid")
+        result = capture_plan.result if capture_plan is not None else _decode_result_document_bytes(result_matches[0].content)
         implementation = tuple(
             item for item in artifacts if item.role == "implementation"
         )
-        if not implementation:
+        if not implementation and not result.is_semantic_barrier:
             raise OwnerConflict("target_root_implementation_missing")
         from meta_research.formal_run_bindings import implementation_set_hash
         selections = tuple(_frozen_logical_selection(artifact, artifacts) for artifact in declarations)
         # Harness text is a separate physical/logical artifact, outside workspace declarations.
         selections += (_frozen_logical_selection(TargetCompletionArtifact(
             role="analysis", relative_path=FINAL_STATEMENT_PATH), artifacts),)
-        implementation_tree_hash = implementation_set_hash([
+        impl_selections = [
             {**item, 'selection_protocol': SELECTION_MANIFEST_SCHEMA}
-            for item in selections if item['role'] == 'implementation'])
+            for item in selections if item['role'] == 'implementation'
+        ]
+        if impl_selections:
+            implementation_tree_hash = implementation_set_hash(impl_selections)
+        else:
+            implementation_tree_hash = canonical_hash({
+                "schema_ref": "meta-research/target-root-barrier-no-implementation/v1",
+                "result_document_hash": result.content_hash,
+            })
         snapshot_hash = canonical_hash({
             'schema_ref': 'meta-research/target-root-artifact-snapshot/v2',
             'target_ref': handle.target_ref, 'target_run_ref': handle.target_run_ref,
@@ -1705,15 +1753,6 @@ class TargetRunFinalizer:
         implementation_revision_ref = (
             "target_impl_" + implementation_tree_hash
         )
-        result_matches = tuple(
-            item
-            for item in artifacts
-            if item.role == "result"
-            and item.declared_relative_path == handoff.result_document_path
-        )
-        if len(result_matches) != 1 or result_matches[0].artifact_kind != "file":
-            raise OwnerConflict("target_root_result_document_invalid")
-        result = capture_plan.result if capture_plan is not None else _decode_result_document_bytes(result_matches[0].content)
         retained = result.domain_fields.get("retained_artifacts", ())
         frozen_roles = {item['declared_relative_path']: item['role'] for item in selections}
         if any(frozen_roles.get(item["relative_path"]) != item["role"] for item in retained):
@@ -1846,10 +1885,6 @@ def _system_target_completion_handoff(
 
     if evidence.final_text is None or evidence.final_text_sha256 is None:
         raise OwnerConflict("target_root_completion_evidence_invalid")
-    artifacts = [
-        TargetCompletionArtifact(role=role, relative_path=relative_path)
-        for role, relative_path in _SYSTEM_TARGET_COMPLETION_REQUIRED_ARTIFACTS
-    ]
     if document is None:
         descriptor, info = _open_workspace_artifact(root_descriptor, "outputs/result.json")
         try:
@@ -1857,41 +1892,48 @@ def _system_target_completion_handoff(
                 result_document=True, relative_path='outputs/result.json'))
         finally:
             os.close(descriptor)
+    is_barrier = document.is_semantic_barrier
     retained = document.domain_fields.get("retained_artifacts", ())
     document = document.as_dict()
-    selected_paths = []
-    runs = document.get('formal_runs', [])
-    for run in runs if isinstance(runs, list) else ():
-        if not isinstance(run, dict) or run.get('variant_run_ref') or run.get('status', 'executed') not in ('executed', 'failed'):
-            continue
-        paths = run.get('implementation_paths')
-        if paths is None:
-            continue
-        if (not isinstance(paths, list) or not paths or any(not isinstance(path, str)
-                or (path != 'implementation' and not path.startswith('implementation/'))
-                or any(part in {'', '.', '..'} for part in path.split('/')) for path in paths)
-                or len(set(paths)) != len(paths)):
-            raise DeclaredCandidateIssue('target_formal_implementation_paths_invalid',
-                '$.formal_runs[].implementation_paths', paths, 'expected canonical implementation file or directory paths')
-        selected_paths.extend(paths)
-    if selected_paths:
-        selected_paths = sorted(set(selected_paths))
-        artifacts = [artifact for artifact in artifacts if artifact.role != 'implementation']
-        artifacts[0:0] = [TargetCompletionArtifact(role='implementation', relative_path=path) for path in selected_paths]
-    for role, relative_path in _SYSTEM_TARGET_COMPLETION_OPTIONAL_ARTIFACTS:
-        if _workspace_artifact_exists(root_descriptor, relative_path):
-            boundaries = _declared_artifact_boundaries(document, retained, relative_path, role)
-            paths = (
-                _declared_boundary_artifact_paths(root_descriptor, relative_path, boundaries)
-                if boundaries else _subject_artifact_paths(root_descriptor, relative_path, role)
-            )
-            artifacts.extend(
-                TargetCompletionArtifact(
-                    role=role,
-                    relative_path=path,
+    artifacts = [
+        TargetCompletionArtifact(role=role, relative_path=relative_path)
+        for role, relative_path in _SYSTEM_TARGET_COMPLETION_REQUIRED_ARTIFACTS
+        if not (is_barrier and role == "implementation" and not _workspace_artifact_exists(root_descriptor, relative_path))
+    ]
+    if not is_barrier:
+        selected_paths = []
+        runs = document.get('formal_runs', [])
+        for run in runs if isinstance(runs, list) else ():
+            if not isinstance(run, dict) or run.get('variant_run_ref') or run.get('status', 'executed') not in ('executed', 'failed'):
+                continue
+            paths = run.get('implementation_paths')
+            if paths is None:
+                continue
+            if (not isinstance(paths, list) or not paths or any(not isinstance(path, str)
+                    or (path != 'implementation' and not path.startswith('implementation/'))
+                    or any(part in {'', '.', '..'} for part in path.split('/')) for path in paths)
+                    or len(set(paths)) != len(paths)):
+                raise DeclaredCandidateIssue('target_formal_implementation_paths_invalid',
+                    '$.formal_runs[].implementation_paths', paths, 'expected canonical implementation file or directory paths')
+            selected_paths.extend(paths)
+        if selected_paths:
+            selected_paths = sorted(set(selected_paths))
+            artifacts = [artifact for artifact in artifacts if artifact.role != 'implementation']
+            artifacts[0:0] = [TargetCompletionArtifact(role='implementation', relative_path=path) for path in selected_paths]
+        for role, relative_path in _SYSTEM_TARGET_COMPLETION_OPTIONAL_ARTIFACTS:
+            if _workspace_artifact_exists(root_descriptor, relative_path):
+                boundaries = _declared_artifact_boundaries(document, retained, relative_path, role)
+                paths = (
+                    _declared_boundary_artifact_paths(root_descriptor, relative_path, boundaries)
+                    if boundaries else _subject_artifact_paths(root_descriptor, relative_path, role)
                 )
-                for path in paths
-            )
+                artifacts.extend(
+                    TargetCompletionArtifact(
+                        role=role,
+                        relative_path=path,
+                    )
+                    for path in paths
+                )
     # Retention purpose is declared independently of the directory convention.
     # One exact path is frozen once; its producing work is resolved by RG from
     # formal_runs, never by these storage-role selections.
@@ -1968,29 +2010,10 @@ def _declared_artifact_boundaries(document, retained, relative_path, role):
 
 def _validate_retained_artifacts(document):
     """Validate retention once when decoding this result document's bytes."""
-    selected = document.get("retained_artifacts", [])
-    if not isinstance(selected, list):
-        raise DeclaredCandidateIssue("target_root_retained_artifacts_invalid", '$.retained_artifacts', selected,
-            'expected a list of exact retained artifact paths and roles')
-    paths = set()
-    for index, item in enumerate(selected):
-        field_path = f'$.retained_artifacts[{index}]'
-        if (not isinstance(item, dict) or set(item) != {"relative_path", "role"}
-                or not isinstance(item["role"], str)
-                or item["role"] not in {"log", "analysis", "data", "checkpoint"}):
-            raise DeclaredCandidateIssue("target_root_retained_artifacts_invalid", field_path, item,
-                'expected relative_path and role (log, analysis, data or checkpoint)')
-        try:
-            path = validate_bundle_relative_path(item["relative_path"])
-        except TargetImplementationBundleError as error:
-            raise DeclaredCandidateIssue("target_root_retained_artifacts_invalid", field_path + '.relative_path', item['relative_path'],
-                'expected a canonical relative workspace path') from error
-        if (path in paths or path.split("/")[0] in {"inputs", "implementation", "handoff"}
-                or path == "outputs" or path == "outputs/result.json"
-                or path.startswith("outputs/result.json/")):
-            raise DeclaredCandidateIssue("target_root_retained_artifacts_invalid", field_path + '.relative_path', path,
-                'expected a unique retained path outside protected inputs, implementation, handoff and result paths')
-        paths.add(path)
+    issues = validate_retained_artifacts_declaration(document)
+    if issues:
+        issue = issues[0]
+        raise DeclaredCandidateIssue(issue.code, issue.path, issue.value, issue.detail)
 
 
 def _declared_boundary_artifact_paths(root_descriptor, relative_path, boundaries):
@@ -2731,24 +2754,30 @@ def _read_result_draft_bytes(root_descriptor: int) -> bytes:
         os.close(descriptor)
 
 
-def read_reserved_target_result_draft(workspace_root: Path) -> TargetResultDraft:
-    """Read one draft with the same bounded no-follow path as formal completion."""
+def read_reserved_target_result_draft_bytes(workspace_root: Path) -> tuple[bytes, str]:
+    """Read raw draft bytes and sha256 with the same bounded no-follow path as completion."""
     pinned = _pin_workspace_root("target-result-draft-check", workspace_root)
     try:
         raw = _read_result_draft_bytes(pinned.descriptor)
     finally:
         os.close(pinned.descriptor)
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def read_reserved_target_result_draft(workspace_root: Path) -> TargetResultDraft:
+    """Read one draft with the same bounded no-follow path as formal completion."""
+    raw, raw_sha256 = read_reserved_target_result_draft_bytes(workspace_root)
     return TargetResultDraft(
-        raw_sha256=hashlib.sha256(raw).hexdigest(),
+        raw_sha256=raw_sha256,
         document=_decode_result_document_bytes(raw),
     )
 
 
-def _parse_result_document_bytes(content: bytes) -> tuple[TargetRootResultDocument, bytes]:
+def decode_result_json_bytes(content: bytes) -> object:
     if len(content) > TARGET_ROOT_MAX_RESULT_DOCUMENT_BYTES:
         raise _result_capacity_issue('$.result_document', len(content), 'raw UTF-8 bytes')
     try:
-        value = json.loads(
+        return json.loads(
             content.decode("utf-8"),
             object_pairs_hook=_exact_json_object,
             parse_constant=_reject_json_constant,
@@ -2764,9 +2793,12 @@ def _parse_result_document_bytes(content: bytes) -> tuple[TargetRootResultDocume
                 'technical parser capacity exceeded; retain the original result and report the capacity limitation; do not rerun the experiment') from error
         raise DeclaredCandidateIssue("target_root_result_document_invalid", '$', 'result bytes',
             'expected legal UTF-8 JSON without duplicate keys or non-finite numbers: ' + str(error)[:512]) from error
+
+
+def _parse_result_document_bytes(content: bytes) -> tuple[TargetRootResultDocument, bytes]:
     # The source artifact and its byte hash stay immutable. Only the decoded
     # result document has a derived canonical hash; formatting is not research.
-    return _parse_result_document_value(value)
+    return _parse_result_document_value(decode_result_json_bytes(content))
 
 
 def _result_capacity_issue(path, actual, unit):
@@ -2788,118 +2820,34 @@ def _decode_result_document_value(value: object) -> TargetRootResultDocument:
 
 
 def _parse_result_document_value(value: object) -> tuple[TargetRootResultDocument, bytes]:
-    if type(value) is not dict:
-        raise DeclaredCandidateIssue("target_root_result_document_invalid", '$', value, 'expected a JSON object')
-    # Validate the scientific tree before declaration traversal or encoding.
-    # This also rejects cycles/depth and bounds canonical expansion in memory.
-    try:
-        validate_target_result_tree(value)
-    except OwnerConflict as error:
-        details = error.details or {}
-        path = details.get('path', '$')
-        code = error.code
-        if code == 'target_root_result_document_invalid' and path.startswith('$["metrics"]'):
-            code = 'target_root_result_metrics_invalid'
-        category = details.get('category', 'declaration_error')
-        raise DeclaredCandidateIssue(code, path, details.get('actual_type', 'result document'),
-            category + ': ' + str(details) + '; preserve the original evidence; '
-            + ('report the host capacity limitation without truncating results or rerunning experiments'
-               if category == 'technical_capacity' else 'correct this field to a finite, UTF-8 JSON value')) from error
-    issues = []
-    try:
-        _validate_retained_artifacts(value)
-    except DeclaredCandidateIssue as error:
-        issues.append(error)
-    schema_ref = value.get("schema_ref")
-    if isinstance(schema_ref, str):
-        schema_ref = schema_ref.strip()
-    metrics = value.get("metrics")
-    disposition = value.get("result_disposition")
-    if isinstance(disposition, str):
-        disposition = disposition.strip()
-    from meta_research.formal_entities import _declared_work
-    explicit_work = False
-    formal_runs_had_error = False
-    if value.get('formal_runs') is not None or isinstance(metrics, dict):
-        try:
-            _declared_work(value)
-            explicit_work = isinstance(value.get('formal_runs'), list) and bool(value['formal_runs'])
-        except OwnerConflict as error:
-            formal_runs_had_error = True
-            issues.append(DeclaredCandidateIssue(error.code, '$.formal_runs', 'formal work declaration',
-                getattr(error, 'feedback', error.code)))
-    for name, item in (('schema_ref', schema_ref), ('result_disposition', disposition)):
-        if item is not None and (type(item) is not str or not item
-                or _target_root_utf8_size(item, invalid_code='target_root_result_document_invalid') > 256):
-            issues.append(DeclaredCandidateIssue('target_root_result_document_invalid', '$.' + name, item,
-                'expected a nonempty string of at most 256 UTF-8 bytes, or omission'))
-    if (('metrics' in value and type(metrics) is not dict)
-            or (not metrics and not explicit_work and not formal_runs_had_error)):
-        issues.append(DeclaredCandidateIssue('target_root_result_document_invalid', '$.metrics', metrics,
-            'expected a nonempty summary metric object unless valid explicit formal_runs provide the actual work; '
-            'executed evaluations retain their ProtocolVersion metric requirements'))
-    normalized: dict[str, TargetMetricValue] = {}
-    for name, metric in (metrics.items() if type(metrics) is dict else ()):
-        if (
-            type(name) is not str
-            or not name
-            or name != name.strip()
-            or (
-                _target_root_utf8_size(
-                    name,
-                    invalid_code="target_root_result_metrics_invalid",
-                )
-                > 256
-            )
-        ):
-            issues.append(DeclaredCandidateIssue("target_root_result_metrics_invalid", '$.metrics.' + str(name), metric,
-                'expected a trimmed metric key of at most 256 UTF-8 bytes and a finite JSON metric value'))
-        normalized[name] = cast(TargetMetricValue, metric)
-    for name in ('dataset_candidates', 'environment_candidates'):
-        candidates = value.get(name, [])
-        if not isinstance(candidates, list):
-            issues.append(DeclaredCandidateIssue('target_root_declaration_invalid', '$.' + name, candidates,
-                'expected a list of declarations'))
-            continue
-        for index, candidate in enumerate(candidates):
-            path = f'$.{name}[{index}]'
-            if not isinstance(candidate, dict):
-                issues.append(DeclaredCandidateIssue('target_root_declaration_invalid', path, candidate,
-                    'expected an object with artifact_path, name and purpose'))
-                continue
-            for key in ('artifact_path', 'name', 'purpose'):
-                item = candidate.get(key)
-                if not isinstance(item, str) or not item.strip():
-                    issues.append(DeclaredCandidateIssue('target_root_declaration_invalid', path + '.' + key, item,
-                        'expected a nonempty string describing the actual research source'))
-                elif key == 'artifact_path':
-                    try:
-                        validate_bundle_relative_path(item)
-                    except TargetImplementationBundleError:
-                        issues.append(DeclaredCandidateIssue('target_root_declaration_invalid', path + '.' + key, item,
-                            'expected a canonical relative workspace path'))
-    if issues:
+    validation = validate_target_result_draft_core(
+        value,
+        max_document_bytes=TARGET_ROOT_MAX_RESULT_DOCUMENT_BYTES,
+    )
+    if validation.issues:
+        issues = [
+            DeclaredCandidateIssue(item.code, item.path, item.value, item.detail)
+            for item in validation.issues
+        ]
         issue = issues[0]
         feedback = '\n'.join(error.feedback for error in issues)
-        issue.feedback = feedback if len(feedback) <= 4096 else feedback[:3990] + '\nAdditional declaration errors omitted by the feedback size limit.'
+        issue.feedback = (
+            feedback if len(feedback) <= 4096
+            else feedback[:3990] + '\nAdditional declaration errors omitted by the feedback size limit.'
+        )
         raise issue
+    assert isinstance(value, dict) and validation.encoded is not None
     document = dict(value)
-    try:
-        encoded = canonical_json(document).encode("utf-8")
-    except (TypeError, ValueError, UnicodeError, RecursionError) as error:
-        raise DeclaredCandidateIssue("target_root_result_document_invalid") from error
-    if len(encoded) > TARGET_ROOT_MAX_RESULT_DOCUMENT_BYTES:
-        raise _result_capacity_issue('$.result_document', len(encoded), 'canonical UTF-8 bytes')
     result = TargetRootResultDocument(
-        schema_ref=schema_ref,
-        metrics=normalized if 'metrics' in value else None,
-        result_disposition=cast(str | None, disposition),
-        content_hash=hashlib.sha256(encoded).hexdigest(),
+        schema_ref=validation.schema_ref,
+        metrics=validation.normalized_metrics if 'metrics' in value else None,
+        result_disposition=validation.result_disposition,
+        content_hash=hashlib.sha256(validation.encoded).hexdigest(),
         domain_fields={key: item for key, item in document.items()
                        if key not in TARGET_ROOT_RESULT_DOCUMENT_FIELDS
                        or (key in {"schema_ref", "result_disposition"} and item is None)},
     )
-    return result, encoded
+    return result, validation.encoded
 
 
 def _exact_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

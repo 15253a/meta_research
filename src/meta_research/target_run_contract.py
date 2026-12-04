@@ -418,6 +418,32 @@ def validate_semantic_barrier(
     if barrier.experiment_keys != candidate.experiment_keys:
         _fail("SemanticBarrier has wrong ExperimentKey coverage")
     _require_ref(barrier.reason, "SemanticBarrier reason")
+    if barrier.asset_manifest_ref is not None:
+        _require_ref(barrier.asset_manifest_ref, "SemanticBarrier asset manifest")
+        if (
+            type(barrier.asset_manifest_sha256) is not str
+            or len(barrier.asset_manifest_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in barrier.asset_manifest_sha256)
+        ):
+            _fail("SemanticBarrier has an invalid asset_manifest_sha256")
+        if (
+            type(barrier.attempted_work) is not str
+            or not barrier.attempted_work.strip()
+            or "\x00" in barrier.attempted_work
+        ):
+            _fail("SemanticBarrier lacks attempted_work")
+        if barrier.route_dispositions != ():
+            _fail("root-native SemanticBarrier must not carry legacy route_dispositions")
+        for items, label in (
+            (barrier.evidence_refs, "SemanticBarrier evidence_refs"),
+            (barrier.required_changes, "SemanticBarrier required_changes"),
+        ):
+            if (
+                len(items) != len(set(items))
+                or any(type(item) is not str or not item.strip() or "\x00" in item for item in items)
+            ):
+                _fail(f"{label} must contain unique nonempty strings")
+        return digest
 
     expected_routes: dict[str, RouteSpec] = {}
     for route in candidate.routes:
@@ -1115,11 +1141,19 @@ def _validate_target_root_non_scientific_handoff_notice(
     target_spec_binding: ContentBindingProof,
     target_spec_acceptance_receipt: ReceiptProof,
     expected_review_scopes: tuple[CodeReviewScope, ...],
+    semantic_barrier_fact_ref: str | None = None,
 ) -> str:
     terminal = handoff.terminal
+    is_root_semantic_barrier = (
+        type(terminal) is SemanticBarrier and terminal.asset_manifest_ref is not None
+    )
     if (
-        not (type(terminal) is GoalWorkDisposition and terminal.disposition == "cancelled"
-             or is_target_root_interruption(terminal))
+        not (
+            type(terminal) is GoalWorkDisposition
+            and terminal.disposition == "cancelled"
+            or is_target_root_interruption(terminal)
+            or is_root_semantic_barrier
+        )
         or expected_review_scopes
         or not handoff.handle_history
         or handoff.handle_history[0] != initial_handle
@@ -1182,7 +1216,12 @@ def _validate_target_root_non_scientific_handoff_notice(
     ):
         _fail("Target cancellation frontier changed during handoff validation")
     expected_kind, terminal_fact_ref, reason, obligations = (
-        _terminal_notice_projection(terminal, semantic_barrier_fact_ref=None)
+        _terminal_notice_projection(
+            terminal,
+            semantic_barrier_fact_ref=(
+                semantic_barrier_fact_ref if is_root_semantic_barrier else None
+            ),
+        )
     )
     if (
         notice.kind != expected_kind
@@ -1377,7 +1416,14 @@ def validate_target_run_handoff_notice(
             target_spec_acceptance_receipt=target_spec_acceptance_receipt,
             expected_review_scopes=expected_review_scopes,
         )
-    if type(handoff.terminal) is GoalWorkDisposition or is_target_root_interruption(handoff.terminal):
+    if (
+        type(handoff.terminal) is GoalWorkDisposition
+        or is_target_root_interruption(handoff.terminal)
+        or (
+            type(handoff.terminal) is SemanticBarrier
+            and handoff.terminal.asset_manifest_ref is not None
+        )
+    ):
         if type(handoff.terminal) is GoalWorkDisposition and handoff.terminal.disposition != "cancelled":
             _fail("Target non-start disposition requires the non-start validator")
         return _validate_target_root_non_scientific_handoff_notice(
@@ -1390,6 +1436,7 @@ def validate_target_run_handoff_notice(
             target_spec_binding=target_spec_binding,
             target_spec_acceptance_receipt=target_spec_acceptance_receipt,
             expected_review_scopes=expected_review_scopes,
+            semantic_barrier_fact_ref=semantic_barrier_fact_ref,
         )
     if len(expected_review_scopes) != len(handoff.code_review_preflights):
         _fail("TargetRun handoff lacks exact authoritative review scopes")

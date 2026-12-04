@@ -213,6 +213,21 @@ def question_creation_basis_descriptor(research_graph, research_memory, *, quest
     }
 
 
+def _with_source_quest_ref(reader: dict, quest_ref: str) -> dict:
+    updated = dict(reader)
+    if "arguments" in updated and isinstance(updated["arguments"], dict):
+        args = dict(updated["arguments"])
+        args.setdefault("source_quest_ref", quest_ref)
+        updated["arguments"] = args
+    elif "args" in updated and isinstance(updated["args"], dict):
+        args = dict(updated["args"])
+        args.setdefault("source_quest_ref", quest_ref)
+        updated["args"] = args
+    else:
+        updated.setdefault("source_quest_ref", quest_ref)
+    return updated
+
+
 def question_history_operations(*, research_graph, agent_runtime, human_collaboration=None, research_memory=None):
     def read(context, arguments):
         try:
@@ -234,18 +249,10 @@ def question_history_operations(*, research_graph, agent_runtime, human_collabor
                     for stage in cycle["stages"]:
                         for key in ("reader", "basis_reader"):
                             if key in stage:
-                                updated = dict(stage[key])
-                                if "arguments" in updated and isinstance(updated["arguments"], dict):
-                                    args = dict(updated["arguments"])
-                                    args.setdefault("source_quest_ref", quest_ref)
-                                    updated["arguments"] = args
-                                elif "args" in updated and isinstance(updated["args"], dict):
-                                    args = dict(updated["args"])
-                                    args.setdefault("source_quest_ref", quest_ref)
-                                    updated["args"] = args
-                                else:
-                                    updated.setdefault("source_quest_ref", quest_ref)
-                                stage[key] = updated
+                                stage[key] = _with_source_quest_ref(stage[key], quest_ref)
+                    for target_commit in cycle.get("target_commits", ()):
+                        if "reader" in target_commit and isinstance(target_commit["reader"], dict):
+                            target_commit["reader"] = _with_source_quest_ref(target_commit["reader"], quest_ref)
             creation_basis = question_creation_basis_descriptor(
                 research_graph,
                 research_memory,

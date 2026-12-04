@@ -444,12 +444,8 @@ def _stage_output(
         "support_scope": ["The accepted Question within the frozen context."],
         "limitations": ["No inference outside the frozen applicability scope."],
         "causal_interpretation": {
-            "target_commit_refs": [], "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [], "provenance_refs": [],
-            "attribution_basis_refs": [evidence_ref],
-            "claim_scope": "The bounded accepted literature association.",
             "statement": "The record supports association, not intervention.",
-            "sufficiency_rationale": "No causal TargetCommit was frozen.",
+            "attribution_basis_refs": [evidence_ref],
             "confounders": ["No controlled intervention was frozen."],
         },
         "research_synthesis": {
@@ -720,11 +716,8 @@ def _accept_real_root_next_cycle_content(
         "support_scope": ["The accepted Question within the frozen context."],
         "limitations": ["No substantive evidence was frozen."],
         "causal_interpretation": {
-            "target_commit_refs": [], "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [], "provenance_refs": [],
-            "attribution_basis_refs": [], "claim_scope": "No causal claim.",
             "statement": "No causal interpretation is made.",
-            "sufficiency_rationale": "Substantive evidence is missing.",
+            "attribution_basis_refs": [],
             "confounders": [],
         },
         "research_synthesis": {

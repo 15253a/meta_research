@@ -13,6 +13,7 @@ from meta_research.formal_entities import (
     verified_target_input_asset_refs,
 )
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
+from meta_research.target_content_issue import target_content_issue
 
 SCHEMA = "meta-research/unassessed-execution-inputs/v1"
 
@@ -41,6 +42,11 @@ def _unassessed_inventory(document):
                 not isinstance(revision_ref, str)
                 or not revision_ref or len(revision_ref) > 1024):
             raise OwnerConflict("target_formal_work_inventory_invalid")
+        if 'evaluation' in run:
+            raise target_content_issue(
+                'target_formal_work_inventory_invalid',
+                f"Run {key!r} declares singular key 'evaluation'; use plural 'evaluations' (a list).",
+            )
         evaluations = run.get("evaluations", [])
         if not isinstance(evaluations, list) or len(evaluations) > 100:
             raise OwnerConflict("target_formal_work_inventory_invalid")
@@ -138,8 +144,14 @@ def _verify_original_binding_source(owner, proof, run_ref):
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
     from meta_research.formal_run_bindings import manifest_selection_entries, implementation_binding
     document = manifest.result_document.as_dict()
-    selected_run = [run for run in document.get('formal_runs', [{'run_key': 'primary'}])
-                    if run.get('run_key') == proof.inputs.get('run_key')]
+    raw_runs = document.get('formal_runs')
+    declared_runs = raw_runs if isinstance(raw_runs, list) else [{'run_key': 'primary'}]
+    selected_run = [
+        run for run in declared_runs
+        if isinstance(run, dict)
+        and run.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
+        and run.get('run_key') == proof.inputs.get('run_key')
+    ]
     if len(selected_run) != 1:
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
     revision, tree_hash = implementation_binding(manifest_selection_entries(manifest),

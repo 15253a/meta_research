@@ -6,7 +6,13 @@ from typing import Protocol, cast
 
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.quest_goals import COMPLETION_CONDITION_SOURCE_FIELDS
-from meta_research.reasoning_contract import CANDIDATE_COMPLETION_SCHEMA_REF
+from meta_research.reasoning_contract import (
+    CANDIDATE_COMPLETION_BASE_FIELDS,
+    CANDIDATE_COMPLETION_FIELDS,
+    CANDIDATE_COMPLETION_SCHEMA_REF,
+    ReasoningContractError,
+    validate_candidate_completion_fields,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -322,7 +328,28 @@ class QuestCompletionService:
             return False
         decision = facts.decision.get("decision")
         if decision == "rejected":
-            return False
+            reassess = getattr(
+                self._advancement_engine,
+                "ensure_completion_rejection_reassessment",
+                None,
+            )
+            if not callable(reassess):
+                return False
+            receipt_ref = _receipt_ref(facts.decision["receipt"])
+            reassessed = reassess(
+                context_ref=facts.context_ref,
+                source=dict(facts.source),
+                candidate_completion_ref=facts.candidate_ref,
+                candidate_completion_hash=facts.candidate_hash,
+                human_confirmation=dict(facts.decision),
+                idempotency_key=_operation_key(
+                    "quest-completion-reassess",
+                    facts.context_ref,
+                    facts.candidate_ref,
+                    receipt_ref,
+                ),
+            )
+            return True if reassessed is None else bool(reassessed)
         if decision != "confirmed":
             raise OwnerConflict("quest_completion_decision_invalid")
 
@@ -540,21 +567,6 @@ _SOURCE_FIELDS = {
     "reasoning_content_acceptance_receipt_ref",
     "reasoning_domain_acceptance_receipt_ref",
 }
-_CANDIDATE_FIELDS = {
-    "schema_ref",
-    "kind",
-    "source_quest_ref",
-    "source_cycle_ref",
-    "source_reasoning_stage_run_request_ref",
-    "source_scientific_outcome_ref",
-    "source_question_ref",
-    "source_foreground_epoch",
-    "current_quest_ref",
-    "current_goal_revision_ref",
-    "completion_milestone_basis_refs",
-    "rationale",
-    "is_authoritative",
-}
 
 
 def _validated_candidate_binding(
@@ -586,7 +598,7 @@ def _validated_candidate_binding(
     if (
         candidate_ref != expected_candidate_ref
         or candidate_hash != canonical_hash(candidate)
-        or set(candidate) != _CANDIDATE_FIELDS
+        or not (CANDIDATE_COMPLETION_BASE_FIELDS <= set(candidate) <= CANDIDATE_COMPLETION_FIELDS)
         or candidate.get("schema_ref") != CANDIDATE_COMPLETION_SCHEMA_REF
         or candidate.get("kind") != "CandidateCompletion"
         or candidate.get("is_authoritative") is not False
@@ -597,6 +609,12 @@ def _validated_candidate_binding(
         _mapping_ref(source, field, "candidate_completion_binding_invalid")
     for field in COMPLETION_CONDITION_SOURCE_FIELDS & set(source):
         _mapping_ref(source, field, "candidate_completion_binding_invalid")
+    try:
+        validate_candidate_completion_fields(
+            candidate, quest_ref=cast(str, source["quest_ref"])
+        )
+    except ReasoningContractError as error:
+        raise OwnerConflict("candidate_completion_binding_invalid") from error
     epoch = source.get("foreground_epoch")
     basis_refs = candidate.get("completion_milestone_basis_refs")
     if (
@@ -671,6 +689,23 @@ def _validate_human_facts(
     if decision is None:
         return
     if decision.get("decision") not in {"confirmed", "rejected"}:
+        raise OwnerConflict("quest_completion_decision_invalid")
+    if set(decision) - {
+        "decision",
+        "receipt",
+        "reason",
+        "acknowledge_pending_guidance",
+    }:
+        raise OwnerConflict("quest_completion_decision_invalid")
+    if (
+        "reason" in decision
+        and decision["reason"] is not None
+        and not isinstance(decision["reason"], str)
+    ):
+        raise OwnerConflict("quest_completion_decision_invalid")
+    if "acknowledge_pending_guidance" in decision and not isinstance(
+        decision["acknowledge_pending_guidance"], bool
+    ):
         raise OwnerConflict("quest_completion_decision_invalid")
     receipt = decision.get("receipt")
     _validate_receipt(
@@ -760,6 +795,8 @@ def _completion_status(
 ) -> str:
     if ending is not None:
         return "ended"
+    if human_status == "rejected":
+        return "rejected"
     if not source_is_current:
         return "stale"
     if domain_acceptance is not None:
@@ -770,8 +807,6 @@ def _completion_status(
         )
     if human_status == "confirmed":
         return "human_confirmed"
-    if human_status == "rejected":
-        return "rejected"
     if human_status == "awaiting_response":
         return "awaiting_human_confirmation"
     if human_status == "stale":

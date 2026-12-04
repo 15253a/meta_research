@@ -704,10 +704,7 @@ class BundleStageWorker:
                         result = provider.propose_target_batch(batch_request)
                         validate_bundle_target_batch_result(batch_request, result)
                         self._validate_replan_remaining_work(graph, result.action)
-                        if result.action == "propose_targets" and (
-                            synthesis_pending or (batch_request.provider_feedback or {}).get("detail_code")
-                            == "bundle_replan_work_already_complete"
-                        ):
+                        if result.action == "propose_targets" and synthesis_pending:
                             notes = result.strategy_update.get("notes")
                             if not isinstance(notes, str) or not notes.strip():
                                 raise BundleSkillContractError("bundle_completion_synthesis_missing")
@@ -1405,6 +1402,21 @@ class BundleStageWorker:
                         return False
                 if disposition != "blocked":
                     disposition = "replan_required"
+        elif (
+            disposition == "replan_required"
+            and getattr(graph, "strategy_complete", True) is True
+            and replan is not None
+            and replan.graph_ref == graph.graph_ref
+            and replan.action != "replan_required"
+            and any(
+                (frontier := self._agent_runtime.query_target_frontier_entry(target.target_ref)) is not None
+                and frontier.state == "terminal"
+                and frontier.currentness_known is True
+                and frontier.current is True
+                for target in graph.targets
+            )
+        ):
+            disposition = "realized"
         if disposition is None:
             return None
         try:
@@ -3088,12 +3100,13 @@ class BundleStageWorker:
                         "target_plan": {
                             "initial_strategy_update": {
                                 "candidates": [],
+                                "requires_accepted_labels": [],
                                 "strategy_complete": True,
                                 "notes": cast(str, result.final_target_plan["rationale"]),
                             }
                         }
                     },
-                    request.plan_document,
+                    accepted_formal_plan.plan_document,
                     formal_plan_ref=accepted_formal_plan.formal_plan_ref,
                     context_pack_ref=request.context_pack_ref,
                     context_pack_hash=request.context_pack_hash,
@@ -3106,7 +3119,7 @@ class BundleStageWorker:
                     formal_plan_ref=accepted_formal_plan.formal_plan_ref,
                     context_pack_ref=request.context_pack_ref,
                     context_pack_hash=request.context_pack_hash,
-                    plan_document=request.plan_document,
+                    plan_document=accepted_formal_plan.plan_document,
                 )
             except (BundleContractError, BundleTargetContractError) as error:
                 self._observation = BundleObservation("failure", str(error))

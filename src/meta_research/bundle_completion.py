@@ -266,7 +266,9 @@ def _verify_accepted_closure(
         ("ImplementationRevisionRef", closure.implementation_revision_ref),
     ):
         _require_ref(value, name)
-    if closure.evaluation_attempt_ref is not None or closure.evaluation_ref is not None:
+    if (closure.evaluation_attempt_ref is None) != (closure.evaluation_ref is None):
+        raise BundleProtocolError("EvaluationAttempt and EvaluationRef must exist together")
+    if closure.evaluation_ref is not None:
         _require_ref(closure.evaluation_ref, "EvaluationRef")
     if (
         (closure.formal_measurement_accepted is not True and not (
@@ -598,6 +600,14 @@ def _closed_semantic_replan_payload(
             raise BundleProtocolError(
                 "semantic barrier has wrong Target ExperimentKey coverage"
             )
+        if not barrier.route_dispositions and barrier.asset_manifest_ref is not None:
+            if not barrier.reason.strip():
+                raise BundleProtocolError("root-native semantic barrier lacks reason")
+            required_changes.add(barrier.reason)
+            required_changes.update(barrier.required_changes)
+            evidence_refs.update(barrier.evidence_refs)
+            evidence_refs.add(barrier.asset_manifest_ref)
+            continue
         for route in candidate.routes:
             if route.route_ref in expected_route_refs:
                 raise BundleProtocolError(

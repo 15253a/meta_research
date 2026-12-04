@@ -60,21 +60,6 @@ _PROVIDER_CEILING_FAILURE_CODES = frozenset(
 )
 
 
-_TARGET_RESEARCH_READ_GUIDANCE = (
-    "上游材料是当前起点，不是证据边界。你拥有本 Session 当前授权的 Semantic MCP 目录，"
-    "并可按当前授权主动读取 research_graph/research_memory reader。开始实施、恢复或判断缺口前，"
-    "先用 tools.catalog.page(view=overview) 查看当前 purpose，再按 research_graph 或 research_memory 的 purpose、topic 或 query 定向发现所需 reader。"
-    "只有确需核对完整授权目录时，才用 tools.catalog.page(view=operations) 从 offset=0 开始按 catalog_hash 续页到 next_offset=null。"
-    "目录发现不会授予额外权限。再用 tools.contracts.read 取得所需 reader 的当前合同，"
-    "按合同声明的精确 source_ref、version_ref、entry_path、offset 等参数读取原始观测、"
-    "历史证据、反证、已有结果和未完成项。research_memory.content.read 只接受其合同中的读取参数，"
-    "返回记录里的 receipt 是证据元数据，应随结果保存，不能作为该读取调用的额外参数。"
-    "不要用路径、标题或猜测代替 Owner reader。若目录续页返回 tool_catalog_changed，回到 offset=0。"
-    "若证据冲突、缺失或当前操作不可用，记录 operation_id、reader/ref、版本、错误 code/details 与缺口，"
-    "保留未知并继续可独立推进的授权工作。"
-)
-
-
 class TargetRunFinalizerInterface(Protocol):
     """Single deep post-root boundary; its internal saga is crash-replayable."""
 
@@ -523,8 +508,8 @@ class TargetRunRuntime:
             self._set_status(target_ref, "workspace_reserved")
             return True
 
-        frozen_input_paths = self._finalizer.materialize_inputs(handle=handle)
         if lifecycle is None:
+            self._finalizer.materialize_inputs(handle=handle)
             self._target_root_lifecycle.activate(
                 launch_ref=launch.launch_ref,
                 handle=handle,
@@ -543,8 +528,9 @@ class TargetRunRuntime:
                     harness_request_ref=harness.harness_request_ref,
                     revision=revision,
                 )
-            return getattr(revision, "status", None) == "completed"
+            return getattr(revision, "status", None) in {"completed", "semantic_barrier"}
 
+        frozen_input_paths = self._finalizer.materialize_inputs(handle=handle)
         if self._mcp_base_url is None:
             self._set_status(
                 target_ref,
@@ -558,22 +544,46 @@ class TargetRunRuntime:
                 cycle_position=self._target_cycle_position(handle.target_ref),
             )
         else:
+            successor_note: dict[str, object] | None = None
+            query_history = getattr(self._target_root_lifecycle, "query_handle_history", None)
+            if callable(query_history):
+                history = query_history(handle.target_ref)
+                handles = getattr(history, "handle_history", None) or ()
+                if len(handles) > 1:
+                    recovered = getattr(history, "recovered_blockers", None) or ()
+                    successor_note = {
+                        "attempt_generation": len(handles),
+                        "previous_attempt_ref": getattr(handles[-2], "execution_attempt_ref", None),
+                        "interruption_reason": getattr(recovered[-1], "reason", None) if recovered else None,
+                        "workspace_continuity": (
+                            "This is a rotated successor Session in the same Target workspace; "
+                            "inspect existing files in implementation/, outputs/, and logs/ before repeating completed work."
+                        ),
+                    }
+            workspace_directory: Path | None = None
+            path_reader = getattr(self._target_agent, "target_workspace_path", None)
+            if callable(path_reader):
+                try:
+                    workspace_directory = path_reader(workspace.workspace_ref)
+                except OwnerConflict:
+                    workspace_directory = None
+            frozen_manifest_path = frozen_input_paths[0] if frozen_input_paths else None
             prompt = self._root_prompt(
-                research_context=self._reading_research_context(handle.target_ref,
-                    frozen_input_paths[0] if frozen_input_paths else None),
+                research_context=self._reading_research_context(handle.target_ref, frozen_manifest_path),
                 execution_contract=target_execution_context(
                     authority=self._research_graph.query_target_measurement_domain_authority(handle.target_ref),
                     target_ref=handle.target_ref,
                     graph_ref=launch.graph_ref,
                     target_spec_hash=candidate_projection.source_spec_hash,
+                    workspace_directory=workspace_directory,
+                    frozen_input_manifest_path=frozen_manifest_path,
                 ),
                 handle=handle,
                 candidate=candidate,
                 formal_plan=formal_plan,
                 launch=launch,
-                frozen_input_manifest_path=(
-                    frozen_input_paths[0] if frozen_input_paths else None
-                ),
+                frozen_input_manifest_path=frozen_manifest_path,
+                successor_note=successor_note,
             )
         try:
             self._harnesses.run_or_resume_target_root(
@@ -600,7 +610,7 @@ class TargetRunRuntime:
                     harness_request_ref=harness.harness_request_ref,
                     revision=revision,
                 )
-            return getattr(revision, "status", None) == "completed"
+            return getattr(revision, "status", None) in {"completed", "semantic_barrier"}
         self._set_status(target_ref, "root_turn_completed")
         return True
 
@@ -612,7 +622,7 @@ class TargetRunRuntime:
     ) -> object | None:
         result = self._finalizer.finalize(handle=handle, evidence=evidence)
         status = getattr(result, "status", None)
-        if status not in {"rm_accepted", "revision_required", "completed"}:
+        if status not in {"rm_accepted", "revision_required", "completed", "semantic_barrier"}:
             raise OwnerConflict("target_root_finalization_invalid")
         pending_code = getattr(result, "pending_code", None)
         if pending_code is not None and type(pending_code) is not str:
@@ -649,6 +659,20 @@ class TargetRunRuntime:
                 raise OwnerConflict("target_root_finalization_invalid")
             self._set_status(handle.target_ref, "revision_required", pending_code)
             return result
+        elif status == "semantic_barrier":
+            manifest_ref = getattr(result, "manifest_ref", None)
+            if (
+                target_commit_ref is not None
+                or pending_code is not None
+                or type(manifest_ref) is not str
+                or not manifest_ref
+            ):
+                raise OwnerConflict("target_root_finalization_invalid")
+            self._agent_runtime.publish_target_root_semantic_barrier(
+                target_ref=handle.target_ref,
+                completion_ref=completion_ref,
+                manifest_ref=manifest_ref,
+            )
         else:
             if (
                 type(target_commit_ref) is not str
@@ -663,7 +687,7 @@ class TargetRunRuntime:
             )
         self._set_status(
             handle.target_ref,
-            "finalizing" if status == "rm_accepted" else "completed",
+            "finalizing" if status == "rm_accepted" else status,
             pending_code,
         )
         return result
@@ -829,6 +853,7 @@ class TargetRunRuntime:
         launch: object,
         frozen_input_manifest_path: str | None,
         research_context: dict[str, object] | None = None,
+        successor_note: dict[str, object] | None = None,
     ) -> str:
         research = dict(research_context or {})
         from meta_research.cycle_position import validate_cycle_position
@@ -844,7 +869,7 @@ class TargetRunRuntime:
         # These are this Target's selected scientific obligations and handoff,
         # not a discovery catalog. Keep their complete text in the first input;
         # a Bundle workspace path is neither a delivery nor a Target grant.
-        material = {
+        material: dict[str, object] = {
             "research_context": research,
             "execution_contract": execution_contract,
             "handle": {name: getattr(handle, name) for name in (
@@ -877,17 +902,57 @@ class TargetRunRuntime:
                     "log": "logs",
                 },
                 "result_document_fields": [
+                    "formal_runs",
                     "metrics",
+                    "retained_artifacts",
+                    "dataset_candidates",
+                    "environment_candidates",
                 ],
+                "formal_runs_evaluation_fields": [
+                    "attempt_key",
+                    "status",
+                    "metrics",
+                    "summary",
+                    "verdict",
+                    "artifact_paths",
+                    "checkpoint_paths",
+                    "evaluation_ref",
+                    "evaluation_attempt_ref",
+                ],
+                "retained_artifact_roles": ["data", "checkpoint", "analysis", "log"],
+                "semantic_barrier_branch": {
+                    "mutually_exclusive_with": [
+                        "formal_runs",
+                        "metrics",
+                        "dataset_candidates",
+                        "environment_candidates",
+                    ],
+                    "fields": {
+                        "semantic_barrier": {
+                            "reason": "1..4000 chars",
+                            "attempted_work": "1..4000 chars",
+                            "evidence_refs": "optional unique nonempty strings",
+                            "required_changes": "optional unique nonempty strings",
+                        },
+                        "retained_artifacts": "optional",
+                        "notes": "optional",
+                    },
+                },
                 "system_carried_fields": [
                     "target_ref", "target_run_ref", "root_session_ref",
                     "execution_attempt_ref", "execution_fence_ref",
                     "execution_input_binding_ref", "target_spec_binding",
                     "frozen_input_manifest_path", "result_schema_ref",
+                    "implementation_revision_ref",
                 ],
+                "system_carried_fields_policy": (
+                    "Automatically attached by the system; do NOT copy these fields into outputs/result.json."
+                ),
                 "root_final_text": "exact text and UTF-8 sha256",
             },
         }
+        if successor_note is not None:
+            material["successor_note"] = successor_note
         goal_guidance = (
             "其中 Quest Goal 版本是本 Target 继承的冻结有效版本，可被证据质疑；"
             "不得静默改写，正式变化只能通过 research_graph.quest_goal.evolve。"
@@ -901,11 +966,10 @@ class TargetRunRuntime:
             )
             + STAGE_CONTEXT_DELIVERY_GUIDANCE +
             target_execution_skill_text() + "\n\n"
-            + _TARGET_RESEARCH_READ_GUIDANCE + "\n\n"
             "下列 research_context 与 execution_contract 携带本 Target 适用的 Owner 冻结科学正文与合同。"
             + goal_guidance
             + "按角色方法在本次范围内实施或恢复，保留已成立的研究、来源和产物。"
-            "最终交接前完成独立子智能体审阅，按 completion_binding 交付真实文件、结果及未完成事项。"
+            "按 completion_binding 交付真实文件、结果及未完成事项。"
             "frozen_input_manifest_path 是实际冻结原件的只读绝对路径；inputs/manifest.json 只是指针。"
             "缺少必需依据时保留准确来源和阻塞，继续可独立推进的已授权工作。\n\n"
             "Exact Owner context:\n" + canonical_json(material)

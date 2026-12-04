@@ -120,6 +120,7 @@ AUTONOMOUS_CONTEXT_RECEIPT_KIND = "autonomous_creation_context"
 AUTONOMOUS_PROPOSAL_RECEIPT_KIND = "autonomous_question_proposal"
 AUTONOMOUS_SELECTION_RECEIPT_KIND = "autonomous_question_selection"
 QUEST_COMPLETION_CONFIRMATION_RECEIPT_KIND = "quest_completion_confirmation"
+_QUEST_DECISION_UNSET = object()
 _DRAFTING_CLAIM_LEASE_SECONDS = 5 * 60
 _DRAFTING_RECONCILIATION_CODES = frozenset(
     {
@@ -488,6 +489,8 @@ class HumanCollaborationInterface(Protocol):
         preview_hash: str,
         decision: str,
         idempotency_key: str,
+        reason: str | None = None,
+        acknowledge_pending_guidance: bool = False,
     ) -> dict[str, object]: ...
 
     def create_quest(
@@ -1351,6 +1354,8 @@ class SQLiteHumanCollaborationFactVerifier(HumanResponseVerifier):
         goal_revision_ref: str,
         decision: str,
         receipt: AcceptanceReceipt,
+        reason: str | None | object = _QUEST_DECISION_UNSET,
+        acknowledge_pending_guidance: bool | object = _QUEST_DECISION_UNSET,
     ) -> None:
         """Verify the exact current HC completion decision for RG."""
 
@@ -1362,9 +1367,31 @@ class SQLiteHumanCollaborationFactVerifier(HumanResponseVerifier):
                 ),
                 {"context_ref": context_ref},
             ).first()
+            feed_reason, feed_ack = (
+                (None, False)
+                if row is None
+                else _quest_completion_decision_extras(connection, context_ref)
+            )
         if row is None:
             raise OwnerConflict("quest_completion_confirmation_invalid")
-        bindings = {
+        if reason is _QUEST_DECISION_UNSET:
+            effective_reason = feed_reason
+        else:
+            effective_reason = _normalize_quest_completion_reason(
+                reason, error_code="quest_completion_confirmation_invalid"
+            )
+            if effective_reason != feed_reason:
+                raise OwnerConflict("quest_completion_confirmation_invalid")
+        if acknowledge_pending_guidance is _QUEST_DECISION_UNSET:
+            effective_ack = feed_ack
+        else:
+            if (
+                not isinstance(acknowledge_pending_guidance, bool)
+                or acknowledge_pending_guidance != feed_ack
+            ):
+                raise OwnerConflict("quest_completion_confirmation_invalid")
+            effective_ack = acknowledge_pending_guidance
+        bindings: dict[str, object] = {
             "context_ref": context_ref,
             "preview_ref": preview_ref,
             "preview_hash": preview_hash,
@@ -1372,6 +1399,8 @@ class SQLiteHumanCollaborationFactVerifier(HumanResponseVerifier):
             "candidate_completion_hash": candidate_completion_hash,
             "goal_revision_ref": goal_revision_ref,
             "decision": decision,
+            **({"reason": effective_reason} if effective_reason is not None else {}),
+            **({"acknowledge_pending_guidance": True} if effective_ack else {}),
         }
         expected_hash = _owner_receipt_hash(
             QUEST_COMPLETION_CONFIRMATION_RECEIPT_KIND,
@@ -2478,6 +2507,24 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     }
                     for target in graph.targets[:20]
                 ]
+        query_goal_revision = getattr(
+            self._research_graph, "query_current_quest_goal_revision", None
+        )
+        current_goal_revision = (
+            query_goal_revision(quest_ref) if callable(query_goal_revision) else None
+        )
+        current_goal_body = (
+            current_goal_revision.get("goal")
+            if isinstance(current_goal_revision, dict)
+            and isinstance(current_goal_revision.get("goal"), dict)
+            else None
+        )
+        goal_source = current_goal_body if current_goal_body is not None else quest.draft
+        goal_revision_ref = (
+            current_goal_revision.get("goal_revision_ref")
+            if current_goal_body is not None and isinstance(current_goal_revision, dict)
+            else None
+        )
         return {
             "schema_ref": "meta-research/companion-context/v1",
             "scope_ref": scope_ref,
@@ -2488,8 +2535,9 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "quest_ref": quest.quest_ref,
                 "draft_revision": quest.draft_revision,
                 "draft_hash": quest.draft_hash,
-                "goal": quest.draft.get("goal"),
-                "completion_criteria": quest.draft.get("completion_criteria"),
+                "goal_revision_ref": goal_revision_ref,
+                "goal": goal_source.get("goal"),
+                "completion_criteria": goal_source.get("completion_criteria"),
                 "background_and_initial_direction": quest.draft.get(
                     "background_and_initial_direction"
                 ),
@@ -4015,7 +4063,16 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 ),
                 {"context_ref": context_ref},
             ).first()
-        return None if row is None else _public_quest_completion_context(row)
+            if row is None:
+                return None
+            reason, ack = (
+                _quest_completion_decision_extras(connection, str(row.context_ref))
+                if row.decision is not None
+                else (None, False)
+            )
+        return _public_quest_completion_context(
+            row, reason=reason, acknowledge_pending_guidance=ack
+        )
 
     def query_quest_completion_contexts(
         self,
@@ -4029,7 +4086,21 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     "created_at, context_ref"
                 )
             ).all()
-        return tuple(_public_quest_completion_context(row) for row in rows)
+            extras = (
+                _quest_completion_decision_extras_map(connection)
+                if any(row.decision is not None for row in rows)
+                else {}
+            )
+        return tuple(
+            _public_quest_completion_context(
+                row,
+                reason=extras.get(str(row.context_ref), (None, False))[0],
+                acknowledge_pending_guidance=extras.get(
+                    str(row.context_ref), (None, False)
+                )[1],
+            )
+            for row in rows
+        )
 
     def query_current_quest_completion(self) -> dict[str, object] | None:
         with self._database.read() as connection:
@@ -4039,7 +4110,16 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     "created_at DESC, context_ref DESC LIMIT 1"
                 )
             ).first()
-        return None if row is None else _public_quest_completion_context(row)
+            if row is None:
+                return None
+            reason, ack = (
+                _quest_completion_decision_extras(connection, str(row.context_ref))
+                if row.decision is not None
+                else (None, False)
+            )
+        return _public_quest_completion_context(
+            row, reason=reason, acknowledge_pending_guidance=ack
+        )
 
     def preview_quest_completion(
         self, context_ref: str, *, idempotency_key: str
@@ -4132,10 +4212,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         preview_hash: str,
         decision: str,
         idempotency_key: str,
+        reason: str | None = None,
+        acknowledge_pending_guidance: bool = False,
     ) -> dict[str, object]:
         _require_idempotency_key(idempotency_key)
         if decision not in {"confirmed", "rejected"}:
             raise OwnerConflict("quest_completion_decision_invalid")
+        if not isinstance(acknowledge_pending_guidance, bool) or (
+            acknowledge_pending_guidance and decision == "rejected"
+        ):
+            raise OwnerConflict("quest_completion_decision_invalid")
+        normalized_reason = _normalize_quest_completion_reason(
+            reason, error_code="quest_completion_decision_invalid"
+        )
         with self._database.write() as connection:
             row = connection.execute(
                 text(
@@ -4155,7 +4244,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 or canonical_hash(current_goal) != row.goal_revision_hash
             ):
                 raise OwnerConflict("quest_completion_preview_stale")
-            bindings = {
+            bindings: dict[str, object] = {
                 "context_ref": row.context_ref,
                 "preview_ref": preview_ref,
                 "preview_hash": preview_hash,
@@ -4163,6 +4252,16 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "candidate_completion_hash": row.candidate_completion_hash,
                 "goal_revision_ref": row.goal_revision_ref,
                 "decision": decision,
+                **(
+                    {"reason": normalized_reason}
+                    if normalized_reason is not None
+                    else {}
+                ),
+                **(
+                    {"acknowledge_pending_guidance": True}
+                    if acknowledge_pending_guidance
+                    else {}
+                ),
             }
             request_hash = canonical_hash(bindings)
             if row.decision is not None:
@@ -4205,14 +4304,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                         "revision + 1 WHERE singleton = 'owner'"
                     )
                 )
+                feed_payload: dict[str, object] = {
+                    "context_ref": row.context_ref,
+                    "preview_ref": preview_ref,
+                    "decision": decision,
+                }
+                if normalized_reason is not None:
+                    feed_payload["reason"] = normalized_reason
+                if acknowledge_pending_guidance:
+                    feed_payload["acknowledge_pending_guidance"] = True
                 self._feed.record(
                     connection,
                     "human_collaboration.quest_completion_decided",
-                    {
-                        "context_ref": row.context_ref,
-                        "preview_ref": preview_ref,
-                        "decision": decision,
-                    },
+                    feed_payload,
                 )
         current = self.query_quest_completion(str(row.context_ref))
         if current is None:
@@ -13065,7 +13169,69 @@ def _public_autonomous_context(row: Row) -> dict[str, object]:
     }
 
 
-def _public_quest_completion_context(row: Row) -> dict[str, object]:
+def _normalize_quest_completion_reason(
+    reason: object, *, error_code: str
+) -> str | None:
+    if reason is None:
+        return None
+    if not isinstance(reason, str) or len(reason) > 4000:
+        raise OwnerConflict(error_code)
+    trimmed = reason.strip()
+    return trimmed or None
+
+
+def _decode_quest_completion_feed_extras(
+    payload_json: object,
+) -> tuple[str | None, bool]:
+    payload = _decoded_mapping(payload_json, "quest_completion_decision_feed")
+    raw_reason = payload.get("reason")
+    reason = raw_reason.strip() or None if isinstance(raw_reason, str) else None
+    ack = payload.get("acknowledge_pending_guidance") is True
+    return reason, ack
+
+
+def _quest_completion_decision_extras(
+    connection: Connection, context_ref: str
+) -> tuple[str | None, bool]:
+    row = connection.execute(
+        text(
+            "SELECT payload_json FROM durable_feed WHERE "
+            "event_type = 'human_collaboration.quest_completion_decided' AND "
+            "json_extract(payload_json, '$.context_ref') = :context_ref "
+            "ORDER BY revision DESC LIMIT 1"
+        ),
+        {"context_ref": context_ref},
+    ).first()
+    if row is None:
+        return None, False
+    return _decode_quest_completion_feed_extras(row.payload_json)
+
+
+def _quest_completion_decision_extras_map(
+    connection: Connection,
+) -> dict[str, tuple[str | None, bool]]:
+    rows = connection.execute(
+        text(
+            "SELECT payload_json FROM durable_feed WHERE "
+            "event_type = 'human_collaboration.quest_completion_decided' "
+            "ORDER BY revision"
+        )
+    ).all()
+    extras: dict[str, tuple[str | None, bool]] = {}
+    for row in rows:
+        payload = _decoded_mapping(row.payload_json, "quest_completion_decision_feed")
+        context_ref = payload.get("context_ref")
+        if isinstance(context_ref, str) and context_ref:
+            extras[context_ref] = _decode_quest_completion_feed_extras(row.payload_json)
+    return extras
+
+
+def _public_quest_completion_context(
+    row: Row,
+    *,
+    reason: str | None = None,
+    acknowledge_pending_guidance: bool = False,
+) -> dict[str, object]:
     preview: dict[str, object] | None = None
     if row.preview_ref is not None:
         preview = _decoded_mapping(row.preview_json, "quest_completion_preview")
@@ -13088,6 +13254,10 @@ def _public_quest_completion_context(row: Row) -> dict[str, object]:
                 payload_hash=str(row.decision_receipt_hash),
             ),
         }
+        if reason is not None:
+            decision["reason"] = reason
+        if acknowledge_pending_guidance:
+            decision["acknowledge_pending_guidance"] = True
     return {
         "context_ref": row.context_ref,
         "source": _decoded_mapping(row.source_json, "quest_completion_source"),

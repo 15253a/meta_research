@@ -194,6 +194,15 @@ class _DeepFetchRequestVerifierRouter:
             raise RuntimeError("autonomous deepfetch verifier is not bound")
         return self._advancement_engine.query_autonomous_deepfetch_request_by_ref(request_ref)
 
+    def query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None:
+        if self._advancement_engine is None:
+            raise RuntimeError("autonomous deepfetch verifier is not bound")
+        return self._advancement_engine.query_autonomous_deepfetch_request_state(
+            request_ref
+        )
+
     def verify_deepfetch_run_request(self, **values: object) -> None:
         if values.get("creation_context_kind") == "autonomous_question_creation":
             if self._advancement_engine is None:
@@ -217,6 +226,13 @@ class _DeepFetchRequestAuthorityRouter:
 
     def prepare_deepfetch_creation_basis(self, request):
         return self._human_collaboration.prepare_deepfetch_creation_basis(request)
+
+    def query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None:
+        return self._advancement_engine.query_autonomous_deepfetch_request_state(
+            request_ref
+        )
 
     def query_next_deepfetch_request(
         self, excluded_request_refs: tuple[str, ...] = ()
@@ -927,6 +943,9 @@ def build_production_runtime(
     research_memory.bind_asset_intake_recovery_reader(target_root_memory)
     owners.agent_runtime.bind_target_root_completion_reader(
         target_root_lifecycle
+    )
+    owners.agent_runtime.bind_target_completion_manifest_verifier(
+        target_root_memory
     )
     owners.research_graph.bind_target_root_completion_readers(
         completion_reader=target_root_lifecycle,

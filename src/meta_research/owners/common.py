@@ -552,6 +552,10 @@ class DeepFetchRunRequestVerifier(Protocol):
         self, request_ref: str
     ) -> dict[str, str] | None: ...
 
+    def query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None: ...
+
     def verify_deepfetch_run_request(
         self,
         *,

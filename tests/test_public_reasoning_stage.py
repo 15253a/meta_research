@@ -196,11 +196,8 @@ class _DeterministicReasoningSkill(ReasoningPrimaryGuidance):
             "support_scope": ["The accepted Question within the frozen context."],
             "limitations": ["No claim is made outside the frozen evidence."],
             "causal_interpretation": {
-                **request.context_pack["research_context"]["causal_context"],
                 "attribution_basis_refs": [literature_ref],
-                "claim_scope": "The bounded accepted literature association.",
                 "statement": "The record supports association, not intervention.",
-                "sufficiency_rationale": "No causal target commit was frozen.",
                 "confounders": ["No controlled intervention was frozen."],
             },
             "research_synthesis": _research_synthesis(request),
@@ -512,7 +509,10 @@ def _finish_plan_and_bundle(runtime) -> tuple[dict[str, object], dict[str, objec
         bundle = runtime.bundle_stage.query_current()
         if bundle["stage_commit"] is not None:
             return plan, bundle
-        assert runtime.bundle_stage.process_once()
+        assert runtime.bundle_stage.process_once(), (
+            runtime.bundle_stage.observation,
+            runtime.bundle_stage.query_current(),
+        )
     raise AssertionError("Bundle Stage did not reach StageCommit")
 
 
@@ -688,7 +688,7 @@ class _SystemMetadataReasoningSkill(_DeterministicReasoningSkill):
             "target_commit_refs", "changed_axis_fact_refs",
             "held_fixed_fact_refs", "provenance_refs",
         ):
-            outcome["causal_interpretation"].pop(field)
+            outcome["causal_interpretation"].pop(field, None)
         outcome["research_synthesis"]["current_question"].pop(
             "prior_accepted_outcome_refs"
         )
@@ -1017,7 +1017,8 @@ def test_source_current_direct_plan_reuses_exact_accepted_idea_set(
         assert accepted_idea_set is not None
         assert accepted_idea_set.outcome_ref == idea["stage_commit"]["outcome_ref"]
         assert source_plan["stage_commit"]["outcome_kind"] == "FormalPlan"
-        assert source_bundle["stage_commit"]["disposition"] == "replan_required"
+        assert source_bundle["stage_commit"]["disposition"] == "completed"
+        assert source_bundle["bundle_report"]["disposition"] == "replan_required"
 
         for _step in range(8):
             reasoning = _tick_reasoning(runtime)
@@ -1079,121 +1080,57 @@ def test_source_current_direct_plan_reuses_exact_accepted_idea_set(
         runtime.close()
 
 
-def test_historical_direct_bundle_keeps_exact_accepted_formal_plan_readable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Construct accepted history under the previous policy, then restore the
-    # current policy before restarting and verifying the old receipts/context.
-    from meta_research import reasoning_contract
-    monkeypatch.setattr(reasoning_contract, "REASONING_SUCCESSOR_ENTRY_STAGES",
-                        ("idea", "plan", "bundle", "reasoning"))
-    data_path = tmp_path / "reasoning-source-current-bundle"
-    source_bundle_skill = _MultiRunExhaustionBundleSkill()
+def test_direct_bundle_entry_stage_is_rejected(tmp_path: Path) -> None:
+    from meta_research.reasoning_contract import (
+        ReasoningContractError,
+        validate_reasoning_stage_output,
+    )
+
+    data_path = tmp_path / "reasoning-bundle-entry-rejected"
     reasoning_skill = _AcceptedAssetRouteReasoningSkill(entry_stage="bundle")
     runtime = _reasoning_runtime(
         data_path,
         reasoning_skill=reasoning_skill,
         idea_skill=_DeterministicIdeaSkill(),
         plan_skill=_MultiRunPlanSkill(no_gap=False),
-        bundle_skill=source_bundle_skill,
+        bundle_skill=_MultiRunExhaustionBundleSkill(),
     )
     try:
         quest = _confirm_deepfetch_quest(runtime)
         _finish_idea_stage(runtime)
         _finish_plan_and_bundle(runtime)
-        source_plan_request = (
-            runtime.owners.advancement_engine.query_plan_stage_request(
-                str(quest["cycle_ref"])
-            )
-        )
-        source_bundle_request = (
-            runtime.owners.advancement_engine.query_bundle_stage_request(
-                str(quest["cycle_ref"])
-            )
-        )
-        assert source_plan_request is not None
-        assert source_bundle_request is not None
-        accepted_idea_set = source_plan_request.accepted_idea_set
-        accepted_formal_plan = source_bundle_request.accepted_formal_plan
-        assert accepted_idea_set is not None
-        assert accepted_formal_plan is not None
 
-        for _step in range(8):
-            reasoning = _tick_reasoning(runtime)
-            if reasoning["stage_commit"] is not None:
-                break
-        assert reasoning["stage_commit"] is not None
-        successor = runtime.owners.advancement_engine.query_foreground(
-            str(quest["quest_ref"])
+        _tick_reasoning(runtime)  # request
+        _tick_reasoning(runtime)  # admit
+        runtime.reasoning_stage.process_once()
+        req = runtime.owners.advancement_engine.query_reasoning_stage_request(
+            str(quest["cycle_ref"])
         )
-        assert successor is not None
-        assert successor["stage"] == "bundle"
-        context = runtime.owners.advancement_engine.query_reasoning_successor_context(
-            str(successor["cycle_ref"])
-        )
-        assert context is not None
-        assert context["accepted_idea_set_binding"] == accepted_idea_set.as_dict()
-        assert context["accepted_formal_plan_binding"] == (
-            accepted_formal_plan.as_dict()
-        )
-        display = runtime.owners.advancement_engine.query_cycle_stage_display(
-            str(quest["quest_ref"]), str(successor["cycle_ref"])
-        )
-        assert display is not None
-        assert display["typed_skip_basis_refs_by_stage"] == {
-            "idea": [accepted_idea_set.outcome_ref],
-            "plan": [accepted_formal_plan.formal_plan_ref],
+        assert req is not None
+        assert runtime.owners.advancement_engine.query_reasoning_stage_commit(
+            req.request_ref
+        ) is None
+        outcome, next_cycle = reasoning_skill._result_parts(reasoning_skill.requests[-1])
+        bad_draft = {
+            "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
+            "scientific_outcome": outcome,
+            "next_cycle_proposal": next_cycle,
+            "candidate_completion": None,
         }
-
-        monkeypatch.setattr(reasoning_contract, "REASONING_SUCCESSOR_ENTRY_STAGES",
-                            ("idea", "plan", "reasoning"))
-        runtime.close()
-        replay_bundle_skill = _MultiRunExhaustionBundleSkill()
-        runtime = _reasoning_runtime(
-            data_path,
-            reasoning_skill=_AcceptedAssetRouteReasoningSkill(
-                entry_stage="bundle"
-            ),
-            idea_skill=_DeterministicIdeaSkill(),
-            plan_skill=_MultiRunPlanSkill(no_gap=False),
-            bundle_skill=replay_bundle_skill,
-        )
-        assert runtime.owners.advancement_engine.query_foreground(
-            str(quest["quest_ref"])
-        ) == successor
-        assert runtime.owners.advancement_engine.query_reasoning_successor_context(
-            str(successor["cycle_ref"])
-        ) == context
-
-        direct_request = None
-        direct_commit = None
-        for _step in range(30):
-            if direct_request is None:
-                direct_request = (
-                    runtime.owners.advancement_engine.query_bundle_stage_request(
-                        str(successor["cycle_ref"])
-                    )
-                )
-            if direct_request is not None:
-                direct_commit = (
-                    runtime.owners.advancement_engine.query_bundle_stage_commit(
-                        direct_request.request_ref
-                    )
-                )
-            if direct_commit is not None:
-                break
-            assert runtime.bundle_stage.process_once(), {
-                "transient_error": runtime.bundle_stage.observation.code,
-                "current": runtime.bundle_stage.query_current(),
-                "successor_context": context,
-            }
-        assert direct_request is not None
-        assert direct_commit is not None
-        assert direct_request.accepted_idea_set == accepted_idea_set
-        assert direct_request.accepted_formal_plan == accepted_formal_plan
-        assert len(source_bundle_skill.requests) == 1
-        assert len(replay_bundle_skill.requests) == 1
+        with pytest.raises(
+            ReasoningContractError,
+            match="next_cycle_proposal_invalid|reasoning_next_cycle_entry_stage_forbidden",
+        ):
+            validate_reasoning_stage_output(
+                bad_draft,
+                frozen_evidence_closure=list(
+                    reasoning_skill.requests[-1].frozen_evidence_closure
+                ),
+                frozen_research_context=reasoning_skill.requests[-1].context_pack[
+                    "research_context"
+                ],
+                historical_resolver=reasoning_skill.requests[-1].historical_evidence_resolver,
+            )
     finally:
         runtime.close()
 

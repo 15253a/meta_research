@@ -135,6 +135,7 @@ def validate_target_completion_handoff(
     *,
     expected_target_ref: str | None = None,
     expected_target_run_ref: str | None = None,
+    require_implementation: bool = True,
 ) -> TargetCompletionHandoff:
     """Validate and optionally bind a final handoff to its admitted Target run."""
 
@@ -186,7 +187,7 @@ def validate_target_completion_handoff(
             result_paths.add(artifact.relative_path)
     _validate_target_completion_relative_path(handoff.result_document_path)
     if (
-        not implementation_paths
+        (require_implementation and not implementation_paths)
         or handoff.result_document_path not in result_paths
     ):
         raise TargetCompletionHandoffError()

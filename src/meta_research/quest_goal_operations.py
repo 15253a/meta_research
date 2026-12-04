@@ -6,7 +6,7 @@ from meta_research.quest_goal import (
     GOAL_OPERATION_IDS,
     ResearchRoot,
     evolution_input_schema,
-    parse_evolution_decision,
+    parse_evolution_submission,
 )
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
@@ -92,7 +92,7 @@ def quest_goal_operations(*, research_graph, human_collaboration):
     def evolve(context, arguments, *, reconcile: bool):
         cut, author = authorized(context, reconcile=reconcile)
         try:
-            decision = parse_evolution_decision(arguments.get("decision"))
+            decision = parse_evolution_submission(arguments.get("decision"))
             return research_graph.evolve_quest_goal(
                 author=author,
                 quest_ref=cut.binding.quest_ref,
@@ -128,9 +128,11 @@ def quest_goal_operations(*, research_graph, human_collaboration):
             owning_module="research_graph",
             description=(
                 "Append one authenticated Quest goal revision. Replace the goal and "
-                "whole-Quest completion criteria together, preserve or exactly "
-                "supersede sourced enduring conditions, and cover every work handle "
-                "from this operation's frozen cut. Stop decisions record custody "
+                "whole-Quest completion criteria together, optionally assess or "
+                "supersede active enduring conditions (unmentioned ones are preserved "
+                "automatically), and optionally declare delta work arrangements by "
+                "work_ref (unmentioned active work keeps any prior stop/do_not_start "
+                "intent or defaults to continue). Stop decisions record custody "
                 "judgment; mechanical cancellation follows independently. Use "
                 "effects.reconcile with this operation_id and effect_id to inspect an unknown outcome."
             ),

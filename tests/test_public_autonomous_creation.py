@@ -126,14 +126,8 @@ def _outcome_analysis(
         "support_scope": ["The accepted Question within the frozen context."],
         "limitations": ["No inference outside the frozen applicability scope."],
         "causal_interpretation": {
-            "target_commit_refs": [],
-            "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [],
-            "provenance_refs": [],
-            "attribution_basis_refs": evidence_refs,
-            "claim_scope": "The bounded accepted literature association.",
             "statement": "The record supports association, not intervention.",
-            "sufficiency_rationale": "No causal TargetCommit was frozen.",
+            "attribution_basis_refs": evidence_refs,
             "confounders": ["No controlled intervention was frozen."],
         },
         "research_synthesis": _research_synthesis(request),
@@ -1120,7 +1114,7 @@ def test_autonomous_creation_resumes_one_reasoning_run_before_final_acceptance(
             "request_ref": None,
             "run_ref": None,
             "literature_snapshot_ref": None,
-            "attempt_ref": None, "attempt_generation": None, "failure_code": None,
+            "attempt_ref": None, "attempt_generation": None, "failure_code": None, "retry_decision_ref": None,
         }
         assert started["content_acceptance"] == {"status": "not_attempted"}
         assert started["question_anchor"] is None

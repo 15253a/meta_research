@@ -45,14 +45,8 @@ def _scientific_outcome(disposition: str = "affirmed") -> dict[str, object]:
         "support_scope": ["The accepted Question within the frozen applicability scope."],
         "limitations": ["No inference is made outside the frozen Quest context."],
         "causal_interpretation": {
-            "target_commit_refs": [],
-            "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [],
-            "provenance_refs": [],
             "attribution_basis_refs": ["literature-record:1"],
-            "claim_scope": "The bounded association in the accepted literature.",
             "statement": "The literature supports an association, not an intervention.",
-            "sufficiency_rationale": "No causal TargetCommit was frozen.",
             "confounders": ["No controlled intervention was frozen."],
         },
         "research_synthesis": {
@@ -414,10 +408,6 @@ def test_reasoning_assembles_frozen_sources_without_adopting_available_evidence(
     }
     outcome = output["scientific_outcome"]
     assert isinstance(outcome, dict)
-    causal = outcome["causal_interpretation"]
-    assert isinstance(causal, dict)
-    for field in context["causal_context"]:
-        del causal[field]
     current = outcome["research_synthesis"]["current_question"]
     del current["prior_accepted_outcome_refs"]
     original = deepcopy(output)
@@ -429,14 +419,8 @@ def test_reasoning_assembles_frozen_sources_without_adopting_available_evidence(
     bound = assembled["scientific_outcome"]
     assert isinstance(bound, dict)
     assert bound["causal_interpretation"] == {
-        "target_commit_refs": ["target-commit:1", "target-commit:2"],
-        "changed_axis_fact_refs": ["changed-axis-fact:1"],
-        "held_fixed_fact_refs": ["held-fixed-fact:1"],
-        "provenance_refs": ["provenance:1"],
         "attribution_basis_refs": ["literature-record:1"],
-        "claim_scope": "The bounded association in the accepted literature.",
         "statement": "The literature supports an association, not an intervention.",
-        "sufficiency_rationale": "No causal TargetCommit was frozen.",
         "confounders": ["No controlled intervention was frozen."],
     }
     assert bound["research_synthesis"]["current_question"] == {
@@ -463,12 +447,6 @@ def test_reasoning_normalizes_known_source_subsets_and_order() -> None:
     output = _stage_output()
     context = _research_context()
     context["schema_ref"] = "meta-research/reasoning-research-context/v3"
-    context["causal_context"] = {
-        "target_commit_refs": ["target-commit:1", "target-commit:2"],
-        "changed_axis_fact_refs": ["changed-axis-fact:1", "changed-axis-fact:2"],
-        "held_fixed_fact_refs": ["held-fixed-fact:1"],
-        "provenance_refs": ["provenance:1"],
-    }
     context["graph_binding"]["prior_current_question_outcomes"].append({
         "cycle_ref": "cycle:prior-2",
         "request_ref": "stage-request:prior-2",
@@ -477,9 +455,6 @@ def test_reasoning_normalizes_known_source_subsets_and_order() -> None:
         "outcome_receipt_ref": "rg-reasoning-receipt:prior-2",
     })
     outcome = output["scientific_outcome"]
-    causal = outcome["causal_interpretation"]
-    causal["target_commit_refs"] = ["target-commit:2", "target-commit:1"]
-    causal["changed_axis_fact_refs"] = ["changed-axis-fact:2"]
     outcome["research_synthesis"]["current_question"]["prior_accepted_outcome_refs"] = [
         "scientific-outcome:prior-2", "scientific-outcome:prior",
     ]
@@ -489,14 +464,6 @@ def test_reasoning_normalizes_known_source_subsets_and_order() -> None:
     )
 
     bound = assembled["scientific_outcome"]
-    assert bound["causal_interpretation"]["target_commit_refs"] == [
-        "target-commit:1", "target-commit:2",
-    ]
-    assert bound["causal_interpretation"]["changed_axis_fact_refs"] == [
-        "changed-axis-fact:1", "changed-axis-fact:2",
-    ]
-    assert bound["causal_interpretation"]["held_fixed_fact_refs"] == ["held-fixed-fact:1"]
-    assert bound["causal_interpretation"]["provenance_refs"] == ["provenance:1"]
     assert bound["research_synthesis"]["current_question"]["prior_accepted_outcome_refs"] == [
         "scientific-outcome:prior", "scientific-outcome:prior-2",
     ]
@@ -507,15 +474,15 @@ def test_reasoning_normalizes_known_source_subsets_and_order() -> None:
     )[0] == canonical_hash(assembled)
 
 
-@pytest.mark.parametrize("field,wrong_ref", [
-    ("target_commit_refs", "target-commit:wrong-version"),
-    ("changed_axis_fact_refs", "changed-axis-fact:other-execution"),
-    ("held_fixed_fact_refs", "held-fixed-fact:forged"),
-    ("provenance_refs", "provenance:outside-scope"),
-    ("prior_accepted_outcome_refs", "scientific-outcome:other-question"),
+@pytest.mark.parametrize("section,field,wrong_ref", [
+    ("cycle", "cycle_ref", "cycle:other"),
+    ("current_question", "question_ref", "question:other"),
+    ("quest", "quest_ref", "quest:other"),
+    ("quest", "goal_revision_ref", "goal-revision:other"),
+    ("quest", "graph_revision_ref", "graph-revision:other"),
 ])
 def test_reasoning_reports_the_conflicting_authoritative_source(
-    field: str, wrong_ref: str,
+    section: str, field: str, wrong_ref: str,
 ) -> None:
     from meta_research.reasoning_contract import (
         assemble_reasoning_authoritative_metadata,
@@ -525,19 +492,50 @@ def test_reasoning_reports_the_conflicting_authoritative_source(
     context = _research_context()
     context["schema_ref"] = "meta-research/reasoning-research-context/v3"
     outcome = output["scientific_outcome"]
-    target = (outcome["research_synthesis"]["current_question"]
-              if field == "prior_accepted_outcome_refs"
-              else outcome["causal_interpretation"])
-    target[field] = [wrong_ref]
+    outcome["research_synthesis"][section][field] = wrong_ref
     original = deepcopy(output)
 
     with pytest.raises(
         ReasoningContractError,
-        match=rf"scientific_outcome_authoritative_metadata_conflict:.*{field}.*{wrong_ref}",
+        match=rf"scientific_outcome_authoritative_metadata_conflict:research_synthesis\.{section}\.{field}:supplied={wrong_ref}",
     ):
         assemble_reasoning_authoritative_metadata(output, frozen_research_context=context)
 
     assert output == original
+
+
+def test_prior_accepted_outcome_refs_is_autofilled_on_assembly_and_validated_after() -> None:
+    from meta_research.reasoning_contract import (
+        assemble_reasoning_authoritative_metadata,
+    )
+
+    output = _stage_output()
+    context = _research_context()
+    context["schema_ref"] = "meta-research/reasoning-research-context/v3"
+    output["scientific_outcome"]["research_synthesis"]["current_question"][
+        "prior_accepted_outcome_refs"
+    ] = ["scientific-outcome:other-question"]
+
+    assembled = assemble_reasoning_authoritative_metadata(
+        output, frozen_research_context=context,
+    )
+    assert assembled["scientific_outcome"]["research_synthesis"]["current_question"][
+        "prior_accepted_outcome_refs"
+    ] == ["scientific-outcome:prior"]
+
+    tampered = deepcopy(assembled)
+    tampered["scientific_outcome"]["research_synthesis"]["current_question"][
+        "prior_accepted_outcome_refs"
+    ] = ["scientific-outcome:tampered"]
+    with pytest.raises(
+        ReasoningContractError,
+        match="scientific_outcome_research_synthesis_invalid",
+    ):
+        validate_scientific_outcome(
+            tampered["scientific_outcome"],
+            frozen_evidence_closure=_literature_closure(),
+            frozen_research_context=context,
+        )
 
 
 @pytest.mark.parametrize("field,supplied,expected", [
@@ -618,24 +616,50 @@ def test_reasoning_orders_parent_identities_without_inventing_their_impact() -> 
     )[0] == canonical_hash(assembled)
 
 
-def test_reasoning_requires_agent_impact_for_each_known_parent() -> None:
+def test_reasoning_allows_sparse_and_empty_parent_questions() -> None:
     from meta_research.reasoning_contract import (
         assemble_reasoning_authoritative_metadata,
     )
 
-    output = _stage_output()
     context = _research_context()
     context["schema_ref"] = "meta-research/reasoning-research-context/v3"
-    output["scientific_outcome"]["research_synthesis"]["parent_questions"] = []
+    graph = context["graph_binding"]
+    graph["active_question_refs"] = ["question:1", "question:grandparent", "question:parent"]
+    graph["parent_question_bindings"][0]["parent_question_ref"] = "question:grandparent"
+    graph["parent_question_bindings"].append({
+        "question_ref": "question:grandparent",
+        "parent_question_ref": None,
+        "question_receipt_ref": "rg-question-receipt:grandparent",
+    })
 
-    with pytest.raises(
-        ReasoningContractError,
-        match="scientific_outcome_research_synthesis_invalid:.*missing_impact_for:question:parent",
-    ):
-        assemble_reasoning_authoritative_metadata(output, frozen_research_context=context)
+    empty_parents = _stage_output()
+    empty_parents["scientific_outcome"]["research_synthesis"]["parent_questions"] = []
+    assembled_empty = assemble_reasoning_authoritative_metadata(
+        empty_parents, frozen_research_context=context,
+    )
+    assert assembled_empty["scientific_outcome"]["research_synthesis"]["parent_questions"] == []
+    assert validate_reasoning_stage_output(
+        assembled_empty,
+        frozen_evidence_closure=_literature_closure(),
+        frozen_research_context=context,
+    )[0] == canonical_hash(assembled_empty)
+
+    subset_parents = _stage_output()
+    assembled_subset = assemble_reasoning_authoritative_metadata(
+        subset_parents, frozen_research_context=context,
+    )
+    assert [
+        item["question_ref"]
+        for item in assembled_subset["scientific_outcome"]["research_synthesis"]["parent_questions"]
+    ] == ["question:parent"]
+    assert validate_reasoning_stage_output(
+        assembled_subset,
+        frozen_evidence_closure=_literature_closure(),
+        frozen_research_context=context,
+    )[0] == canonical_hash(assembled_subset)
 
 
-@pytest.mark.parametrize("legacy_shape", ["omitted", "reversed"])
+@pytest.mark.parametrize("legacy_shape", ["extra_causal_field", "omitted_statement"])
 def test_historical_reasoning_keeps_its_frozen_output_contract(legacy_shape: str) -> None:
     from meta_research.reasoning_contract import (
         assemble_reasoning_authoritative_metadata,
@@ -643,12 +667,11 @@ def test_historical_reasoning_keeps_its_frozen_output_contract(legacy_shape: str
 
     output = _stage_output()
     context = _research_context()
-    context["causal_context"]["target_commit_refs"] = ["target-commit:1", "target-commit:2"]
     causal = output["scientific_outcome"]["causal_interpretation"]
-    if legacy_shape == "omitted":
-        del causal["target_commit_refs"]
+    if legacy_shape == "extra_causal_field":
+        causal["target_commit_refs"] = ["target-commit:1"]
     else:
-        causal["target_commit_refs"] = ["target-commit:2", "target-commit:1"]
+        del causal["statement"]
     original_hash = canonical_hash(output)
 
     historical = assemble_reasoning_authoritative_metadata(
@@ -693,7 +716,7 @@ def test_scientific_outcome_requires_complete_multiscale_synthesis() -> None:
     outcome = _scientific_outcome()
     synthesis = outcome["research_synthesis"]
     assert isinstance(synthesis, dict)
-    synthesis["parent_questions"] = []
+    del synthesis["quest"]
 
     with pytest.raises(
         ReasoningContractError,
@@ -704,6 +727,20 @@ def test_scientific_outcome_requires_complete_multiscale_synthesis() -> None:
             frozen_evidence_closure=_literature_closure(),
             frozen_research_context=_research_context(),
         )
+
+
+def test_causal_interpretation_can_be_null_and_anchor_ref_is_optional() -> None:
+    outcome = _scientific_outcome("insufficient_evidence")
+    outcome["causal_interpretation"] = None
+    assert len(validate_scientific_outcome(
+        outcome,
+        frozen_evidence_closure=_literature_closure(),
+        frozen_research_context=_research_context(),
+    )) == 64
+
+    proposal = _next_cycle_proposal()
+    del proposal["target_question_anchor_ref"]
+    assert len(validate_reasoning_transition(outcome, next_cycle=proposal)) == 64
 
 
 @pytest.mark.parametrize(

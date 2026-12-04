@@ -2736,25 +2736,40 @@ class SQLiteTargetRunGraphAuthority:
         }
         from meta_research.human_research_context import human_research_reader
         result["human_guidance_reader"] = human_research_reader()
+        result["formal_human_guidance_reader"] = {"operation": "human_guidance.read"}
         result["research_notes_reader"] = {
             "operation": "research_memory.research_notes.read", "source": "research_notes",
             "path": [], "offset": 0, "limit": 8192, "index_offset": 0,
         }
         if include_rg_overview:
-            from meta_research.rg_overview import build_rg_overview
+            from meta_research.rg_overview import RG_OVERVIEW_SCHEMA_REF, build_rg_overview
             overview_graph = (
                 self._domain_reader
                 if hasattr(self._domain_reader, "query_environment") and hasattr(self._domain_reader, "_database")
                 else self
             )
-            rg_overview = build_rg_overview(
-                overview_graph,
-                self._memory,
-                quest_ref=graph.quest_ref,
-                current_question_ref=question_binding["question_ref"],
-            )
-            if rg_overview is not None:
-                result["rg_overview"] = rg_overview
+            try:
+                rg_overview = build_rg_overview(
+                    overview_graph,
+                    self._memory,
+                    quest_ref=graph.quest_ref,
+                    current_question_ref=question_binding["question_ref"],
+                )
+            except Exception as error:
+                rg_overview = {
+                    "schema_ref": RG_OVERVIEW_SCHEMA_REF,
+                    "status": "unavailable",
+                    "reason": type(error).__name__,
+                    "quest_ref": graph.quest_ref,
+                }
+            if rg_overview is None:
+                rg_overview = {
+                    "schema_ref": RG_OVERVIEW_SCHEMA_REF,
+                    "status": "unavailable",
+                    "reason": "unavailable",
+                    "quest_ref": graph.quest_ref,
+                }
+            result["rg_overview"] = rg_overview
         if research_note_directory is not None:
             from meta_research.research_notes import materialize_note_body
             upstream_refs = [target_ref, *json.loads(row.dependency_refs_json)]

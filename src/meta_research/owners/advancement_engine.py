@@ -471,6 +471,17 @@ class AdvancementEngineInterface(HumanRequestOwnerInterface, Protocol):
         idempotency_key: str,
     ) -> dict[str, object]: ...
 
+    def ensure_completion_rejection_reassessment(
+        self,
+        *,
+        context_ref: str,
+        source: dict[str, object],
+        candidate_completion_ref: str,
+        candidate_completion_hash: str,
+        human_confirmation: dict[str, object],
+        idempotency_key: str,
+    ) -> dict[str, object]: ...
+
     def commit_stage_disposition(
         self,
         *,
@@ -589,6 +600,10 @@ class AdvancementEngineInterface(HumanRequestOwnerInterface, Protocol):
     def query_autonomous_deepfetch_request_by_ref(
         self, request_ref: str
     ) -> DeepFetchRunRequest | None: ...
+
+    def query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None: ...
 
     def query_next_autonomous_deepfetch_request(
         self, excluded_request_refs: tuple[str, ...] = ()
@@ -1055,6 +1070,29 @@ class _SQLiteAutonomousAdvancementLifecycle:
         self, request_ref: str
     ) -> DeepFetchRunRequest | None:
         return self._query_autonomous_deepfetch_request_by_ref(request_ref)
+
+    def query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None:
+        with self._database.read() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT * FROM ae_autonomous_deepfetch_requests WHERE "
+                    "request_ref = :request_ref"
+                ),
+                {"request_ref": request_ref},
+            ).first()
+        if row is None:
+            return None
+        self._validated_autonomous_deepfetch_request(row)
+        return {
+            "request_ref": str(row.request_ref),
+            "status": str(row.status),
+            "run_ref": row.run_ref,
+            "snapshot_ref": row.snapshot_ref,
+            "failure_code": row.failure_code,
+            "retry_decision_ref": row.retry_decision_ref,
+        }
 
     def query_next_autonomous_deepfetch_request(
         self, excluded_request_refs: tuple[str, ...] = ()
@@ -1822,7 +1860,7 @@ class _SQLiteAutonomousAdvancementLifecycle:
         }
         request_hash = canonical_hash(bindings)
         now = time.time()
-        with self._database.write() as connection:
+        with self._database.fenced_write() as connection:
             existing_key = connection.execute(
                 text(
                     "SELECT * FROM ae_quest_endings WHERE idempotency_key = :key"
@@ -5327,6 +5365,7 @@ class SQLiteAdvancementEngine(
                 result_ref = replay_ref
             else:
                 verifier.verify_current_quest_goal_revision(current)
+                self._assert_quest_completion_open(connection, quest_ref)
                 row = connection.execute(
                     text(
                         "SELECT h.*,g.grant_ref,r.request_ref,r.context_pack_json,"
@@ -5371,85 +5410,337 @@ class SQLiteAdvancementEngine(
                 if (research_context.get("goal_revision_ref") == goal_revision_ref
                         and not self._completion_conditions_stale(connection, closure, quest_ref)):
                     raise OwnerConflict("goal_reasoning_reassessment_invalid")
-                now = time.time()
-                next_epoch = int(row.epoch) + 1
-                grant_ref = new_ref("foreground_grant")
-                retired = connection.execute(
-                    text(
-                        "UPDATE ae_foreground_grants SET status='completed',"
-                        "revoked_at=COALESCE(revoked_at,:now) WHERE "
-                        "grant_ref=:grant_ref AND status='active'"
-                    ),
-                    {"grant_ref": row.grant_ref, "now": now},
-                )
-                if retired.rowcount != 1:
-                    raise OwnerConflict("goal_reasoning_reassessment_unavailable")
-                connection.execute(
-                    text(
-                        "INSERT INTO ae_foreground_grants (grant_ref,quest_ref,"
-                        "cycle_ref,question_ref,stage,epoch,status,"
-                        "predecessor_grant_ref,safe_point_ref,granted_at,revoked_at) "
-                        "VALUES (:grant_ref,:quest_ref,:cycle_ref,:question_ref,"
-                        "'reasoning',:epoch,'active',:predecessor,NULL,:now,NULL)"
-                    ),
-                    {
-                        "grant_ref": grant_ref,
-                        "quest_ref": quest_ref,
-                        "cycle_ref": row.cycle_ref,
-                        "question_ref": row.question_ref,
-                        "epoch": next_epoch,
-                        "predecessor": row.grant_ref,
-                        "now": now,
-                    },
-                )
-                advanced = connection.execute(
-                    text(
-                        "UPDATE ae_foreground_heads SET epoch=:epoch,updated_at=:now "
-                        "WHERE quest_ref=:quest_ref AND cycle_ref=:cycle_ref AND "
-                        "stage='reasoning' AND epoch=:source_epoch AND "
-                        "status='active' AND pending_operation_ref IS NULL"
-                    ),
-                    {
-                        "epoch": next_epoch,
-                        "now": now,
-                        "quest_ref": quest_ref,
-                        "cycle_ref": row.cycle_ref,
-                        "source_epoch": int(row.epoch),
-                    },
-                )
-                if advanced.rowcount != 1:
-                    raise OwnerConflict("goal_reasoning_reassessment_unavailable")
-                _record_ae_command(
+                result_ref = self._advance_reasoning_epoch_in_transaction(
                     connection,
-                    idempotency_key,
-                    command_kind,
-                    command_hash,
-                    grant_ref,
+                    quest_ref=quest_ref,
+                    cycle_ref=str(row.cycle_ref),
+                    question_ref=str(row.question_ref),
+                    source_epoch=int(row.epoch),
+                    source_grant_ref=str(row.grant_ref),
+                    idempotency_key=idempotency_key,
+                    command_kind=command_kind,
+                    command_hash=command_hash,
+                    feed_event="advancement_engine.goal_reasoning_reassessment_admitted",
+                    feed_payload={"goal_revision_ref": goal_revision_ref},
+                    unavailable_code="goal_reasoning_reassessment_unavailable",
                 )
-                connection.execute(
-                    text(
-                        "UPDATE advancement_engine_state SET revision=revision+1 "
-                        "WHERE singleton='owner'"
-                    )
-                )
-                self._feed.record(
-                    connection,
-                    "advancement_engine.goal_reasoning_reassessment_admitted",
-                    {
-                        "quest_ref": quest_ref,
-                        "cycle_ref": row.cycle_ref,
-                        "source_epoch": int(row.epoch),
-                        "epoch": next_epoch,
-                        "goal_revision_ref": goal_revision_ref,
-                        "grant_ref": grant_ref,
-                    },
-                )
-                result_ref = grant_ref
         return self._goal_reasoning_reassessment_result(
             result_ref,
             goal_revision_ref=goal_revision_ref,
             replayed=False,
         )
+
+    def ensure_completion_rejection_reassessment(
+        self,
+        *,
+        context_ref: str,
+        source: dict[str, object],
+        candidate_completion_ref: str,
+        candidate_completion_hash: str,
+        human_confirmation: dict[str, object],
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        _validate_idempotency_key(idempotency_key)
+        if (
+            any(
+                not isinstance(value, str) or not value
+                for value in (
+                    context_ref,
+                    candidate_completion_ref,
+                    candidate_completion_hash,
+                )
+            )
+            or len(candidate_completion_hash) != 64
+            or not isinstance(source, dict)
+            or not isinstance(human_confirmation, dict)
+        ):
+            raise OwnerConflict("quest_completion_decision_invalid")
+        quest_ref = source.get("quest_ref")
+        cycle_ref = source.get("cycle_ref")
+        source_outcome_ref = source.get("scientific_outcome_ref")
+        source_epoch = source.get("foreground_epoch")
+        if (
+            not isinstance(quest_ref, str)
+            or not quest_ref
+            or not isinstance(cycle_ref, str)
+            or not cycle_ref
+            or not isinstance(source_outcome_ref, str)
+            or not source_outcome_ref
+            or type(source_epoch) is not int
+            or source_epoch < 1
+        ):
+            raise OwnerConflict("quest_completion_context_invalid")
+        if (
+            not {"decision", "receipt"} <= set(human_confirmation)
+            or set(human_confirmation)
+            - {"decision", "receipt", "reason", "acknowledge_pending_guidance"}
+            or human_confirmation.get("decision") != "rejected"
+            or (
+                "reason" in human_confirmation
+                and human_confirmation["reason"] is not None
+                and not isinstance(human_confirmation["reason"], str)
+            )
+            or (
+                "acknowledge_pending_guidance" in human_confirmation
+                and not isinstance(
+                    human_confirmation["acknowledge_pending_guidance"], bool
+                )
+            )
+        ):
+            raise OwnerConflict("quest_completion_decision_invalid")
+        try:
+            human_receipt = _receipt_from_public(human_confirmation.get("receipt"))
+        except (KeyError, TypeError, ValueError) as error:
+            raise OwnerConflict("quest_completion_decision_invalid") from error
+        outcome_verifier = self._reasoning_outcome_verifier
+        if outcome_verifier is None:
+            raise OwnerConflict("reasoning_outcome_verifier_unavailable")
+        candidate_binding = outcome_verifier.query_candidate_completion(
+            source_outcome_ref=source_outcome_ref,
+            candidate_completion_ref=candidate_completion_ref,
+        )
+        if not isinstance(candidate_binding, dict):
+            raise OwnerConflict("candidate_completion_not_accepted")
+        candidate = candidate_binding.get("candidate_completion")
+        accepted_source = candidate_binding.get("source")
+        goal_revision = candidate_binding.get("goal_revision")
+        if (
+            not isinstance(candidate, dict)
+            or not isinstance(accepted_source, dict)
+            or not isinstance(goal_revision, dict)
+            or candidate_binding.get("candidate_completion_hash")
+            != candidate_completion_hash
+            or accepted_source != source
+        ):
+            raise OwnerConflict("quest_completion_candidate_stale")
+        goal_revision_ref = goal_revision.get("goal_revision_ref")
+        milestone_refs = candidate.get("completion_milestone_basis_refs")
+        if (
+            not isinstance(goal_revision_ref, str)
+            or not goal_revision_ref
+            or not isinstance(milestone_refs, list)
+            or not milestone_refs
+        ):
+            raise OwnerConflict("quest_completion_candidate_stale")
+        preview_document = {
+            "candidate_completion_ref": candidate_completion_ref,
+            "candidate_completion_hash": candidate_completion_hash,
+            "quest_ref": quest_ref,
+            "goal_revision_ref": goal_revision_ref,
+            "completion_milestone_basis_refs": milestone_refs,
+            **{
+                key: source[key]
+                for key in (
+                    "runtime_conditions_revision",
+                    "conditions_snapshot_ref",
+                    "conditions_snapshot_hash",
+                )
+                if key in source
+            },
+        }
+        verify_decision = getattr(
+            self._authorization_verifier,
+            "verify_quest_completion_decision",
+            None,
+        )
+        if not callable(verify_decision):
+            raise OwnerConflict("quest_completion_decision_verifier_unavailable")
+        verify_decision(
+            context_ref=context_ref,
+            preview_ref=human_receipt.subject_ref,
+            preview_hash=canonical_hash(preview_document),
+            candidate_completion_ref=candidate_completion_ref,
+            candidate_completion_hash=candidate_completion_hash,
+            goal_revision_ref=goal_revision_ref,
+            decision="rejected",
+            receipt=human_receipt,
+        )
+        command_kind = "ensure_completion_rejection_reassessment"
+        command = {
+            "command": command_kind,
+            "context_ref": context_ref,
+            "quest_ref": quest_ref,
+            "cycle_ref": cycle_ref,
+            "source_epoch": source_epoch,
+            "candidate_completion_ref": candidate_completion_ref,
+            "candidate_completion_hash": candidate_completion_hash,
+            "receipt_ref": human_receipt.receipt_ref,
+            "receipt_hash": human_receipt.payload_hash,
+        }
+        command_hash = canonical_hash(command)
+        replay_ref = _query_ae_command(
+            self._database, idempotency_key, command_kind, command_hash
+        )
+        if replay_ref is not None:
+            return self._goal_reasoning_reassessment_result(
+                replay_ref,
+                goal_revision_ref=goal_revision_ref,
+                replayed=True,
+            )
+        with self._database.fenced_write() as connection:
+            replay_ref = _ae_command_replay(
+                connection, idempotency_key, command_kind, command_hash
+            )
+            if replay_ref is not None:
+                result_ref = replay_ref
+            else:
+                self._assert_quest_completion_open(connection, quest_ref)
+                row = connection.execute(
+                    text(
+                        "SELECT h.question_ref, g.grant_ref "
+                        "FROM ae_foreground_heads h "
+                        "JOIN ae_foreground_grants g ON g.quest_ref = h.quest_ref "
+                        "AND g.epoch = h.epoch "
+                        "WHERE h.quest_ref = :quest_ref AND h.cycle_ref = :cycle_ref "
+                        "AND h.stage = 'reasoning' AND h.epoch = :epoch "
+                        "AND h.status = 'active' AND h.pending_operation_ref IS NULL "
+                        "AND g.status = 'active'"
+                    ),
+                    {
+                        "quest_ref": quest_ref,
+                        "cycle_ref": cycle_ref,
+                        "epoch": source_epoch,
+                    },
+                ).first()
+                if row is None:
+                    raise OwnerConflict("quest_completion_foreground_stale")
+                result_ref = self._advance_reasoning_epoch_in_transaction(
+                    connection,
+                    quest_ref=quest_ref,
+                    cycle_ref=cycle_ref,
+                    question_ref=str(row.question_ref),
+                    source_epoch=source_epoch,
+                    source_grant_ref=str(row.grant_ref),
+                    idempotency_key=idempotency_key,
+                    command_kind=command_kind,
+                    command_hash=command_hash,
+                    feed_event="advancement_engine.completion_rejection_reassessment_admitted",
+                    feed_payload={
+                        "context_ref": context_ref,
+                        "candidate_completion_ref": candidate_completion_ref,
+                        "reason": human_confirmation.get("reason"),
+                    },
+                    unavailable_code="quest_completion_foreground_stale",
+                )
+        return self._goal_reasoning_reassessment_result(
+            result_ref,
+            goal_revision_ref=goal_revision_ref,
+            replayed=False,
+        )
+
+    @staticmethod
+    def _assert_quest_completion_open(connection, quest_ref: str) -> None:
+        goal_head = connection.execute(
+            text(
+                "SELECT status FROM rg_quest_goal_heads WHERE quest_ref = :quest_ref"
+            ),
+            {"quest_ref": quest_ref},
+        ).first()
+        completion_committed = connection.execute(
+            text(
+                "SELECT 1 FROM rg_quest_completion_acceptances "
+                "WHERE quest_ref = :quest_ref LIMIT 1"
+            ),
+            {"quest_ref": quest_ref},
+        ).first()
+        if (
+            completion_committed is not None
+            or (goal_head is not None and goal_head.status != "open")
+        ):
+            raise OwnerConflict("quest_completion_already_committed")
+        if goal_head is None:
+            raise OwnerConflict("quest_goal_revision_stale")
+
+    def _advance_reasoning_epoch_in_transaction(
+        self,
+        connection,
+        *,
+        quest_ref: str,
+        cycle_ref: str,
+        question_ref: str,
+        source_epoch: int,
+        source_grant_ref: str,
+        idempotency_key: str,
+        command_kind: str,
+        command_hash: str,
+        feed_event: str,
+        feed_payload: dict[str, object],
+        unavailable_code: str,
+    ) -> str:
+        now = time.time()
+        next_epoch = source_epoch + 1
+        grant_ref = new_ref("foreground_grant")
+        retired = connection.execute(
+            text(
+                "UPDATE ae_foreground_grants SET status='completed',"
+                "revoked_at=COALESCE(revoked_at,:now) WHERE "
+                "grant_ref=:grant_ref AND status='active'"
+            ),
+            {"grant_ref": source_grant_ref, "now": now},
+        )
+        if retired.rowcount != 1:
+            raise OwnerConflict(unavailable_code)
+        connection.execute(
+            text(
+                "INSERT INTO ae_foreground_grants (grant_ref,quest_ref,"
+                "cycle_ref,question_ref,stage,epoch,status,"
+                "predecessor_grant_ref,safe_point_ref,granted_at,revoked_at) "
+                "VALUES (:grant_ref,:quest_ref,:cycle_ref,:question_ref,"
+                "'reasoning',:epoch,'active',:predecessor,NULL,:now,NULL)"
+            ),
+            {
+                "grant_ref": grant_ref,
+                "quest_ref": quest_ref,
+                "cycle_ref": cycle_ref,
+                "question_ref": question_ref,
+                "epoch": next_epoch,
+                "predecessor": source_grant_ref,
+                "now": now,
+            },
+        )
+        advanced = connection.execute(
+            text(
+                "UPDATE ae_foreground_heads SET epoch=:epoch,updated_at=:now "
+                "WHERE quest_ref=:quest_ref AND cycle_ref=:cycle_ref AND "
+                "stage='reasoning' AND epoch=:source_epoch AND "
+                "status='active' AND pending_operation_ref IS NULL"
+            ),
+            {
+                "epoch": next_epoch,
+                "now": now,
+                "quest_ref": quest_ref,
+                "cycle_ref": cycle_ref,
+                "source_epoch": source_epoch,
+            },
+        )
+        if advanced.rowcount != 1:
+            raise OwnerConflict(unavailable_code)
+        _record_ae_command(
+            connection,
+            idempotency_key,
+            command_kind,
+            command_hash,
+            grant_ref,
+        )
+        connection.execute(
+            text(
+                "UPDATE advancement_engine_state SET revision=revision+1 "
+                "WHERE singleton='owner'"
+            )
+        )
+        self._feed.record(
+            connection,
+            feed_event,
+            {
+                "quest_ref": quest_ref,
+                "cycle_ref": cycle_ref,
+                "source_epoch": source_epoch,
+                "epoch": next_epoch,
+                "grant_ref": grant_ref,
+                **feed_payload,
+            },
+        )
+        return grant_ref
 
     def _completion_conditions_stale(self, connection, closure, quest_ref):
         from meta_research.runtime_conditions import read_runtime_conditions_in_transaction
@@ -9557,24 +9848,14 @@ class SQLiteAdvancementEngineReceiptVerifier:
     ]:
         """Resolve exact prior accepted assets without a latest-row fallback."""
 
-        if entry_stage not in {PLAN_STAGE, BUNDLE_STAGE}:
+        if entry_stage != PLAN_STAGE:
             return None, None
         idea_refs = typed_skip_basis_refs_by_stage.get(IDEA_STAGE)
-        plan_refs = typed_skip_basis_refs_by_stage.get(PLAN_STAGE)
         if (
             not isinstance(idea_refs, list)
             or len(idea_refs) != 1
             or not isinstance(idea_refs[0], str)
             or not idea_refs[0]
-            or (
-                entry_stage == BUNDLE_STAGE
-                and (
-                    not isinstance(plan_refs, list)
-                    or len(plan_refs) != 1
-                    or not isinstance(plan_refs[0], str)
-                    or not plan_refs[0]
-                )
-            )
         ):
             raise OwnerConflict("reasoning_next_cycle_route_invalid")
         with self._database.read() as connection:
@@ -9592,17 +9873,6 @@ class SQLiteAdvancementEngineReceiptVerifier:
                 ),
                 {"question_ref": target_question_ref},
             ).all()
-            bundle_rows = (
-                []
-                if entry_stage != BUNDLE_STAGE
-                else connection.execute(
-                    text(
-                        "SELECT * FROM ae_stage_run_requests WHERE question_ref = "
-                        ":question_ref AND stage = 'bundle' ORDER BY request_ref"
-                    ),
-                    {"question_ref": target_question_ref},
-                ).all()
-            )
         if cycle is None:
             raise OwnerConflict("reasoning_next_cycle_source_invalid")
 
@@ -9712,11 +9982,7 @@ class SQLiteAdvancementEngineReceiptVerifier:
                         raise OwnerConflict("reasoning_next_cycle_asset_commit_invalid")
                     idea_candidates[canonical_hash(binding.as_dict())] = binding
         if len(idea_candidates) != 1:
-            raise OwnerConflict(
-                "reasoning_next_cycle_bundle_basis_unavailable"
-                if entry_stage == BUNDLE_STAGE
-                else "reasoning_next_cycle_plan_basis_unavailable"
-            )
+            raise OwnerConflict("reasoning_next_cycle_plan_basis_unavailable")
         accepted_idea_set = next(iter(idea_candidates.values()))
         self._verify_reusable_stage_asset(
             source_cycle_ref=source_cycle_ref,
@@ -9727,40 +9993,7 @@ class SQLiteAdvancementEngineReceiptVerifier:
             outcome_receipt=accepted_idea_set.outcome_receipt,
             stage_commit_receipt=accepted_idea_set.stage_commit_receipt,
         )
-        if entry_stage == PLAN_STAGE:
-            return accepted_idea_set, None
-
-        bundle_requests = [_stage_request(row) for row in bundle_rows]
-        formal_candidates = {
-            canonical_hash(request.accepted_formal_plan.as_dict()): (
-                request.accepted_formal_plan
-            )
-            for request in bundle_requests
-            if request.accepted_question.question_ref == target_question_ref
-            and request.accepted_formal_plan is not None
-            and request.accepted_formal_plan.formal_plan_ref == plan_refs[0]
-        }
-        if len(formal_candidates) != 1:
-            raise OwnerConflict("reasoning_next_cycle_bundle_basis_unavailable")
-        accepted_formal_plan = next(iter(formal_candidates.values()))
-        answer_contract = accepted_formal_plan.plan_document.get("answer_contract")
-        if (
-            not isinstance(answer_contract, dict)
-            or answer_contract.get("source_question_ref") != target_question_ref
-            or answer_contract.get("source_idea_set_ref")
-            != accepted_idea_set.outcome_ref
-        ):
-            raise OwnerConflict("reasoning_next_cycle_bundle_basis_invalid")
-        self._verify_reusable_stage_asset(
-            source_cycle_ref=source_cycle_ref,
-            target_question_ref=target_question_ref,
-            stage=PLAN_STAGE,
-            outcome_ref=accepted_formal_plan.formal_plan_ref,
-            stage_commit_ref=accepted_formal_plan.stage_commit_ref,
-            outcome_receipt=accepted_formal_plan.formal_plan_receipt,
-            stage_commit_receipt=accepted_formal_plan.stage_commit_receipt,
-        )
-        return accepted_idea_set, accepted_formal_plan
+        return accepted_idea_set, None
 
     def _verify_reusable_stage_asset(
         self,
@@ -10328,28 +10561,6 @@ def _validate_reasoning_route_rows(by_stage: dict[str, object]) -> None:
                 ),
             )
             for row in ordered[1:]
-        ):
-            raise OwnerConflict("reasoning_upstream_closure_invalid")
-        return
-
-    if exhausted:
-        source = exhausted[0]
-        source_index = ordered.index(source)
-        source_receipt = AcceptanceReceipt(
-            issuer=AE_OWNER,
-            kind=STAGE_COMMIT_RECEIPT_KIND,
-            receipt_ref=str(source.receipt_ref),
-            subject_ref=str(source.commit_ref),
-            payload_hash=str(source.receipt_hash),
-        )
-        if any(
-            not _is_exact_derived_skip(
-                row,
-                source_commit_ref=str(source.commit_ref),
-                basis_kind="upstream_stage_exhausted_commit",
-                source_receipt=source_receipt,
-            )
-            for row in ordered[source_index + 1 :]
         ):
             raise OwnerConflict("reasoning_upstream_closure_invalid")
         return
