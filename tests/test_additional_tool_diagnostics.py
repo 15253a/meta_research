@@ -72,15 +72,16 @@ def test_recorder_offset_diagnostic_corrects_in_same_frozen_job(tmp_path):
         source_ref = node["sources"][0]["ref"]
         expected = channels.reader.read_source(quest["quest_ref"], node, source_ref)
         serialized = canonical_json(expected)
+        serialized_bytes = serialized.encode("utf-8")
         basis = {"quest_ref": quest["quest_ref"], "nodes": [node]}
         before = _owner_revisions(runtime)
         with channels.grant("retained-recorder-job", basis, "retained-native-session") as connection:
             arguments = {"node_key": node["node_key"], "source_ref": source_ref}
-            rejected = gateway_call(channels.gateway, connection, READ_SOURCE, **arguments, offset=len(serialized))
+            rejected = gateway_call(channels.gateway, connection, READ_SOURCE, **arguments, offset=len(serialized_bytes))
             failure = rejected["structuredContent"]
             assert rejected["isError"] and failure["code"] == "content_offset_invalid"
             assert failure["details"]["path"] == ["offset"]
-            assert failure["details"]["maximum"] == len(serialized) - 1
+            assert failure["details"]["maximum"] == len(serialized_bytes) - 1
             assert "next_offset" in failure["details"]["correction"]
             assert json.loads(rejected["content"][0]["text"]) == failure
             parts, offset = [], 0
@@ -89,6 +90,7 @@ def test_recorder_offset_diagnostic_corrects_in_same_frozen_job(tmp_path):
                 assert not continued["isError"], continued
                 page = continued["structuredContent"]
                 assert page["source_hash"] == node["source_hash"]
+                assert page["offset_unit"] == "utf8_bytes"
                 parts.append(page["text"])
                 offset = page["next_offset"]
             assert "".join(parts) == serialized

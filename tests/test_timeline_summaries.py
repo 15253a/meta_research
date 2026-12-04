@@ -41,7 +41,6 @@ class Provider:
         self.failure = None
         self.after_generate = lambda: None
         self.finished = []
-        self.next_scan_seconds = 300
 
     def reconcile_job(self, job_ref):
         return 'pending' if self.pending else 'terminal' if job_ref in self.results else 'absent'
@@ -59,7 +58,7 @@ class Provider:
             raise self.failure
         result = ([{'node_key': n['node_key'], 'source_hash': n['source_hash'],
                     'summary': n['content']['finding'], 'source_refs': [n['sources'][0]['ref']]}
-                   for n in request['nodes']], request['native_session_ref'] or 'native-recorder-1', self.next_scan_seconds)
+                   for n in request['nodes']], request['native_session_ref'] or 'native-recorder-1')
         self.results[request['job_ref']] = result
         self.after_generate()
         return result
@@ -213,12 +212,22 @@ def test_repeated_bad_correction_backs_off_without_starving_its_sibling(tmp_path
     store.publish(job, [], 'native-recorder', 101,
                   failures={n['node_key']: feedback for n in (first, second)})
     correction = store.claim(102, 'zh')
-    assert [n['node_key'] for n in correction['nodes']] == [first['node_key']]
-    store.publish(correction, [], 'native-recorder', 103, failures={first['node_key']: feedback})
+    assert [n['node_key'] for n in correction['nodes']] == [first['node_key'], second['node_key']]
+    store.publish(
+        correction,
+        [{'node_key': second['node_key'], 'source_hash': second['source_hash'],
+          'summary': '第二项已核验。', 'source_refs': ['accepted-plan-1']}],
+        'native-recorder',
+        103,
+        failures={first['node_key']: feedback},
+    )
+    assert store.claim(402, 'zh') is None
+    third = {**node('第三项新节点。'), 'node_key': 'stage:c3:plan', 'cycle_ref': 'c3'}
+    store.sync('quest-1', [first, second, third], 104)
     sibling = store.claim(104, 'zh')
-    assert [n['node_key'] for n in sibling['nodes']] == [second['node_key']]
-    store.publish(sibling, [{'node_key': second['node_key'], 'source_hash': second['source_hash'],
-                            'summary': '第二项已核验。', 'source_refs': ['accepted-plan-1']}], 'native-recorder', 105)
+    assert [n['node_key'] for n in sibling['nodes']] == [third['node_key']]
+    store.publish(sibling, [{'node_key': third['node_key'], 'source_hash': third['source_hash'],
+                            'summary': '第三项已核验。', 'source_refs': ['accepted-plan-1']}], 'native-recorder', 105)
     assert store.claim(402, 'zh') is None
     retry = store.claim(403, 'zh')
     assert [n['node_key'] for n in retry['nodes']] == [first['node_key']]
@@ -510,34 +519,86 @@ def test_default_scan_waits_five_minutes_and_survives_restart(recorder):
     assert reader.calls == 2 and len(provider.calls) == 2
 
 
-def test_agent_can_extend_to_two_hours_then_shorten_with_new_progress(recorder):
+def test_milestone_wakeup_shortens_scan_to_ten_seconds_and_survives_publish(recorder):
     service, store, reader, provider, now = recorder
-    provider.next_scan_seconds = 7200
+    reader.active = {'quest-1': True}
+    feed_events = [(1, set())]
+    reader.is_quest_active = lambda q: reader.active.get(q, True)
+    reader.milestone_quests_since = lambda rev: feed_events[-1]
     assert service.process_once()
-    assert store.query('quest-1')['next_scan_at'] == 7300
-    reader.nodes['quest-1'] = [node('等待已结束，正在快速推进。')]
-    now[0] = 7299
-    restarted = TimelineSummaryService(TimelineSummaryStore(store.path), reader, lambda: provider, clock=lambda: now[0])
-    assert not restarted.process_once()
-    assert len(provider.calls) == 1 and reader.calls == 1
-    provider.next_scan_seconds = 300
-    now[0] = 7300
-    assert restarted.process_once()
-    assert store.query('quest-1')['next_scan_at'] == 7600
-    assert store.query('quest-1')['scan_interval_seconds'] == 300
-    now[0] = 7600
-    assert not restarted.process_once()
-    assert reader.calls == 3 and len(provider.calls) == 2
+    assert store.query('quest-1')['next_scan_at'] == 400
+    assert service.notify_milestone('quest-1') == 110.0
+    reader.nodes['quest-1'] = [node('Target 提交触发 10s 唤醒。')]
+    now[0] = 109
+    assert not service.process_once()
+    now[0] = 110
+    assert service.process_once()
+    assert len(provider.calls) == 2
+
+    reader.active['quest-1'] = False
+    reader.nodes['quest-1'] = [node('已停机 Quest 在普通周期被跳过，直至里程碑唤醒。')]
+    now[0] += 305
+    assert not service.process_once()
+    assert len(provider.calls) == 2
+    reader.active['quest-1'] = True
+    assert service.process_once()  # active scan runs now (415) and reserves next scan at 715
+    assert len(provider.calls) == 3
+    now[0] = 500
+    reader.nodes['quest-1'] = [node('Milestone feed triggers 10s wakeup from idle deadline.')]
+    feed_events.append((2, {'quest-1'}))
+    assert not service.process_once()  # schedules 10s wake without immediate run before +10s
+    assert store.query('quest-1')['next_scan_at'] == 510.0
+    now[0] = 510
+    assert service.process_once()
+    assert len(provider.calls) == 4
 
 
-@pytest.mark.parametrize('interval', [1, 299, 7201, None, True, '900'])
-def test_invalid_agent_schedule_retains_summary_and_uses_five_minutes(recorder, interval):
-    service, store, _, provider, _ = recorder
-    provider.next_scan_seconds = interval
-    assert service.process_once()
-    result = store.query('quest-1')
-    assert result['nodes'][0]['summary']
-    assert result['scan_interval_seconds'] == 300
+def test_truly_empty_stage_is_settled_by_system_without_provider_call(tmp_path):
+    store = TimelineSummaryStore(tmp_path / 'empty-stage.sqlite3')
+    empty_stage = {
+        'node_key': 'stage:c1:plan',
+        'kind': 'stage',
+        'quest_ref': 'quest-1',
+        'question_ref': 'q1',
+        'cycle_ref': 'c1',
+        'stage': 'plan',
+        'source_hash': 'e' * 64,
+        'sources': [
+            {'ref': 'c1', 'label': 'cycle', 'binding': {'kind': 'cycle', 'version': 1}},
+            {'ref': 'stage:c1:plan', 'label': '阶段运行状态', 'binding': {
+                'kind': 'stage', 'stage': 'plan', 'artifacts': [], 'target_count': 0, 'current': None}},
+        ],
+    }
+    reader = Reader()
+    reader.nodes['quest-1'] = [empty_stage]
+    provider = Provider()
+    service = TimelineSummaryService(store, reader, lambda: provider, clock=lambda: 100.0)
+    assert not service.process_once()
+    assert provider.calls == []
+    row = store.query('quest-1')['nodes'][0]
+    assert row['status'] == 'ready'
+    assert row['summary_kind'] == 'insufficient_evidence'
+    assert row['summary'] == '暂时没有这个阶段的工作记录。'
+
+
+def test_node_retries_stop_after_three_failures_and_corrections_merge_into_one_batch(tmp_path):
+    store = TimelineSummaryStore(tmp_path / 'retry.sqlite3')
+    n1 = node('节点1')
+    n2 = {**node('节点2'), 'node_key': 'stage:c2:plan', 'cycle_ref': 'c2'}
+    store.sync('quest-1', [n1, n2], 0)
+    first = store.claim(0, 'zh')
+    fb = {k: {'code': 'unallowed_source_refs', 'source_refs': ['bad'], 'message': 'fix'}
+          for k in (n1['node_key'], n2['node_key'])}
+    store.publish(first, [], 'native-1', 1, failures=fb)
+    second = store.claim(2, 'zh')
+    assert {n['node_key'] for n in second['nodes']} == {n1['node_key'], n2['node_key']}
+    assert all(n.get('retry_feedback') for n in second['nodes'])
+    store.publish(second, [], 'native-1', 3, failures=fb)
+    third = store.claim(304, 'zh')
+    assert {n['node_key'] for n in third['nodes']} == {n1['node_key'], n2['node_key']}
+    store.publish(third, [], 'native-1', 305, failures=fb)
+    assert store.claim(10000, 'zh') is None
+    assert all(row['status'] == 'failed' for row in store.query('quest-1')['nodes'])
 
 
 def test_source_read_failure_is_not_retried_before_five_minutes_even_after_restart(recorder):
@@ -568,15 +629,13 @@ def test_failed_publication_read_cannot_bypass_scan_cadence(recorder):
     assert reader.calls == 2 and len(provider.calls) == 1
 
 
-def test_later_historical_batch_cannot_postpone_urgent_scan_after_restart(recorder):
+def test_later_historical_batch_keeps_default_scan_cadence(recorder):
     service, store, reader, provider, now = recorder
     reader.nodes['quest-1'] = [dict(node(), node_key=f'stage:c{i}:plan') for i in range(21)]
-    provider.next_scan_seconds = 300
     assert service.process_once()
     assert len(provider.calls[0]['nodes']) == 20
     deadline = store.query('quest-1')['next_scan_at']
     now[0] += 50
-    provider.next_scan_seconds = 7200
     restarted = TimelineSummaryService(TimelineSummaryStore(store.path), reader, lambda: provider, clock=lambda: now[0])
     assert restarted.process_once()
     result = store.query('quest-1')

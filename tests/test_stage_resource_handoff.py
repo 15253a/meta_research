@@ -287,7 +287,7 @@ def test_frozen_candidates_are_unavailable_until_target_commit_acceptance(tmp_pa
         assert facts["resource_candidates"] == {
             "status": "not_found", "target_ref": handle.target_ref, "target_run_ref": None,
             "target_commit_ref": None, "manifest_ref": None, "manifest_receipt": None,
-            "dataset_candidates": [], "environment_candidates": []}
+            "dataset_candidates": [], "environment_candidates": [], "literature_candidates": []}
     finally:
         runtime.close()
 

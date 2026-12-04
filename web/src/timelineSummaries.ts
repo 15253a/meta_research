@@ -1,6 +1,4 @@
 import { useEffect, useState } from "react";
-import type { OverviewCycle, OverviewStageArtifact } from "./ResearchOverview";
-import type { RootSession } from "./rootSessionsApi";
 
 export type TimelineSummaryNode = {
   node_key: string;
@@ -12,6 +10,7 @@ export type TimelineSummaryNode = {
   summary: string | null;
   summary_kind?: "process" | "tentative_finding" | "accepted_conclusion" | "insufficient_evidence";
   milestone?: boolean;
+  reassessment_pending?: boolean;
   status: "pending" | "updating" | "ready" | "failed";
   source_hash: string | null;
   summarized_source_hash: string | null;
@@ -27,21 +26,29 @@ export type TimelineSummaries = {
   nodes: TimelineSummaryNode[];
 };
 
-export function summaryNeedsAcceptedResultReview(node: TimelineSummaryNode | undefined, cycle: OverviewCycle,
-  artifacts: OverviewStageArtifact[], sessions: RootSession[], sourcesObservedAt: number): boolean {
-  if (!node?.summary?.trim() || !Number.isFinite(sourcesObservedAt) || sourcesObservedAt <= 0
-    || node.cycle_ref !== cycle.cycle_ref || node.question_ref !== cycle.question_ref
-    || (node.kind !== "cycle" && node.kind !== "stage")) return false;
-  // observed_at marks the start of this Quest's source scan, not its WAL cut.
-  // A later completed run warrants checking the saved prose against the
-  // accepted result; it does not prove that the scan omitted that result.
-  return artifacts.some(artifact => artifact.status === "accepted" && artifact.source.commit_ref
-    && artifact.source.run_ref && (node.kind !== "stage" || node.stage === artifact.stage)
-    && sessions.some(session => session.kind === "stage" && session.status === "completed" && !session.is_executing
-      && session.run_ref === artifact.source.run_ref && session.stage === artifact.stage
-      && session.cycle_ref === cycle.cycle_ref && session.question_ref === cycle.question_ref
-      && typeof session.updated_at === "number" && Number.isFinite(session.updated_at)
-      && session.updated_at > sourcesObservedAt));
+export function mergeTimelineSummaryNodes(
+  previousNodes: Record<string, TimelineSummaryNode>,
+  incomingNodes: TimelineSummaryNode[],
+  sameQuest: boolean,
+): Record<string, TimelineSummaryNode> {
+  const nodes: Record<string, TimelineSummaryNode> = {};
+  for (const node of incomingNodes) {
+    const saved = sameQuest ? previousNodes[node.node_key] : undefined;
+    // A new generation or a transient failure never erases the last saved sentence,
+    // while disappeared nodes absent from incomingNodes are cleanly dropped.
+    nodes[node.node_key] = !node.summary?.trim() && saved?.summary?.trim()
+      ? {
+          ...node,
+          summary: saved.summary,
+          summarized_source_hash: saved.summarized_source_hash,
+          summary_kind: saved.summary_kind,
+          milestone: saved.milestone,
+          updated_at: saved.updated_at,
+          sources: saved.sources,
+        }
+      : node;
+  }
+  return nodes;
 }
 
 const nullableText = (value: unknown) => value === null || typeof value === "string";
@@ -70,6 +77,7 @@ function validNode(node: TimelineSummaryNode): boolean {
     || !["pending", "updating", "ready", "failed"].includes(node.status)
     || ![node.cycle_ref, node.stage, node.target_ref, node.summary, node.source_hash, node.summarized_source_hash].every(nullableText)
     || node.milestone !== undefined && typeof node.milestone !== "boolean"
+    || node.reassessment_pending !== undefined && typeof node.reassessment_pending !== "boolean"
     || !(node.updated_at === null || typeof node.updated_at === "number" && Number.isFinite(node.updated_at))
     || !Array.isArray(node.sources) || node.sources.some(source => !source || typeof source.ref !== "string"
       || source.label !== undefined && typeof source.label !== "string")
@@ -111,15 +119,7 @@ export function useTimelineSummaries(questRef: string | null, active = true) {
         setResult(previous => {
           const sameQuest = previous.questRef === questRef;
           if (sameQuest && previous.revision > data.revision) return previous;
-          const nodes = sameQuest ? { ...previous.nodes } : {};
-          for (const node of data.nodes) {
-            const saved = nodes[node.node_key];
-            // A new generation or a transient failure never erases the last saved sentence.
-            nodes[node.node_key] = !node.summary?.trim() && saved?.summary?.trim()
-              ? { ...node, summary: saved.summary, summarized_source_hash: saved.summarized_source_hash,
-                summary_kind: saved.summary_kind, milestone: saved.milestone, updated_at: saved.updated_at, sources: saved.sources }
-              : node;
-          }
+          const nodes = mergeTimelineSummaryNodes(previous.nodes, data.nodes, sameQuest);
           return { questRef, revision: data.revision, observedAt: data.observed_at, nodes, error: false };
         });
       } catch {

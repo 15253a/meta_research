@@ -158,12 +158,12 @@ def resolve_local_inputs(document, entries, run):
                 f'producer {choice["producer_run_key"]!r} artifact_paths or checkpoint_paths.',
             )
         matches = [entry for entry in entries if entry['declared_relative_path'] == choice['artifact_path']
-                   and entry['role'] in {'checkpoint', 'analysis', 'data', 'log'}]
+                   and entry['role'] in {'checkpoint', 'analysis', 'data', 'environment', 'literature', 'log'}]
         if len(matches) != 1:
             raise target_content_issue(
                 'target_formal_local_input_path_not_bound',
                 f'Run {run_key!r} local_inputs path {choice["artifact_path"]!r} is not uniquely bound '
-                'to a retained checkpoint, analysis, data, or log asset in this completion.',
+                'to a retained checkpoint, analysis, data, environment, literature, or log asset in this completion.',
             )
         match = matches[0]
         selection = {'asset_binding': match['binding'], 'path': match['path']}

@@ -34,7 +34,7 @@ from meta_research.owners.common import AcceptanceReceipt, AcceptedAssetBinding
 TARGET_COMPLETION_HANDOFF_SCHEMA = "meta-research/target-completion-handoff/v1"
 TARGET_COMPLETION_BINDING_SCHEMA = "meta-research/target-completion-binding/v1"
 TARGET_COMPLETION_ARTIFACT_ROLES = frozenset(
-    {"implementation", "checkpoint", "result", "log", "analysis", "data"}
+    {"implementation", "checkpoint", "result", "log", "analysis", "data", "environment", "literature"}
 )
 _TARGET_COMPLETION_MAX_REF_BYTES = 512
 _TARGET_COMPLETION_MAX_SUMMARY_BYTES = 16_384

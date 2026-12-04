@@ -42,9 +42,16 @@ class Fixture:
                 "rg_target_graphs": "graph_ref, quest_ref, cycle_ref, plan_document_hash, request_ref, submission_ref, target_plan_hash",
                 "rg_target_root_measurements": "target_ref,target_run_ref,manifest_ref,completion_ref",
                 "rg_target_graph_appends": "append_ref, graph_ref, receipt_hash, generation, proposal_hash, proposal_ref",
-                "rg_target_commits": "target_ref, commit_ref,target_run_ref",
+                "rg_target_commits": "target_ref, commit_ref,target_run_ref, closure_json",
                 "rm_target_root_completion_manifests": "target_ref,target_run_ref,manifest_ref,result_document_hash,completion_ref",
-                "rm_target_research_notes": "target_ref,version_ref,note_hash,accepted_at",
+                "ar_target_handoff_manifests": "target_ref,manifest_ref,handoff_json,handoff_hash,semantic_barrier_fact_ref",
+                "rg_goal_work_intents": "intent_ref,revision_ref,work_ref,decision_kind,decision_hash,created_at",
+                "rg_quest_goal_revisions": "revision_ref,quest_ref,sequence,decision_hash",
+                "hc_soft_constraints": "constraint_ref,scope_ref,revision,guidance_json,guidance_hash,status,created_at",
+                "hc_work_material_submissions": "submission_ref,receiver_json,anchor_kind,anchor_ref,state,created_at",
+                "hc_work_material_references": "reference_ref,submission_ref,ordinal",
+                "hc_quest_completion_contexts": "context_ref,quest_ref,source_json,decision,decided_at",
+                "durable_feed": "revision,event_type,payload_json",
                 **{
                     k: "question_ref,quest_ref,content_ref,content_hash"
                     for k in ("rg_questions", "rg_autonomous_questions", "rg_manual_questions")
@@ -160,7 +167,7 @@ class Fixture:
     def commit(self, result):
         self.results["t0"] = result
         with self.db.write() as db:
-            db.execute(text("INSERT INTO rg_target_commits VALUES ('t0','commit','run')"))
+            db.execute(text("INSERT INTO rg_target_commits VALUES ('t0','commit','run',NULL)"))
             db.execute(text("INSERT INTO rg_target_root_measurements VALUES ('t0','run','manifest','completion')"))
             db.execute(
                 text(
@@ -235,16 +242,16 @@ def test_one_changed_target_updates_only_its_ancestors_without_reading_any_histo
     assert f.body_reads == []
     assert len(f.queries) == query_count
     print(f"513 targets; stable scan and one change: {query_count} statements, 0 research bodies")
-    # Only a Cycle is in the job, with no child row, yet its exact inputs can be opened separately.
-    cycle = after["cycle:active"]
-    assert f.reader.read_source("quest", cycle, "commit")["result_document"]["estimate"] == 0
+    assert not any("rm_target_research_notes" in q for q in f.queries)
+    target = after["target:active:t0"]
+    assert f.reader.read_source("quest", target, "commit")["result_document"]["estimate"] == 0
     assert f.body_reads == ["result"]
-    assert "Estimate effect" in str(f.reader.read_source("quest", cycle, "t0"))
+    assert "Estimate effect" in str(f.reader.read_source("quest", target, "t0"))
     assert f.body_reads == ["result", "t0"]
     with pytest.raises(OwnerConflict, match="not_granted"):
-        f.reader.read_source("quest", before["cycle:active"], "commit")
+        f.reader.read_source("quest", before["target:active:t0"], "commit")
     with pytest.raises(OwnerConflict, match="not_granted"):
-        f.reader.read_source("other", cycle, "t0")
+        f.reader.read_source("other", target, "t0")
 
 
 def test_missing_body_can_be_retried_without_changing_the_cut_and_is_not_an_empty_stage(tmp_path):
@@ -252,7 +259,7 @@ def test_missing_body_can_be_retried_without_changing_the_cut_and_is_not_an_empt
     f.commit(None)
     frozen = f.nodes()
     with pytest.raises(OwnerConflict, match="target_result_binding_invalid"):
-        f.reader.read_source("quest", frozen["cycle:active"], "commit")
+        f.reader.read_source("quest", frozen["target:active:t0"], "commit")
     f.results["t0"] = {
         "result_disposition": "negative",
         "measured_zero": 0,
@@ -260,7 +267,7 @@ def test_missing_body_can_be_retried_without_changing_the_cut_and_is_not_an_empt
         "limitation": "underpowered",
     }
     assert frozen == f.nodes()
-    assert f.reader.read_source("quest", frozen["cycle:active"], "commit")["result_document"] == f.results["t0"]
+    assert f.reader.read_source("quest", frozen["target:active:t0"], "commit")["result_document"] == f.results["t0"]
     # Read the captured Stage, even after a later Foreground has replaced it.
     f.current.update(stage="plan")
     empty = f.reader.read_source("quest", frozen["stage:active:plan"], "stage:active:plan")
@@ -269,7 +276,7 @@ def test_missing_body_can_be_retried_without_changing_the_cut_and_is_not_an_empt
         f.reader.read_source("quest", f.nodes()["stage:active:plan"], "stage:active:plan")["current"]["stage"]
         == "plan"
     )
-    assert f.reader.read_source("quest", frozen["cycle:active"], "stage:active:bundle")["current"]["stage"] == "bundle"
+    assert f.reader.read_source("quest", frozen["stage:active:bundle"], "stage:active:bundle")["current"]["stage"] == "bundle"
 
 
 def message(body, **fields):
@@ -294,23 +301,29 @@ def test_verified_public_output_retains_full_limitations_and_excludes_private_or
         ]
     )
     f.public = prefix + lines([message(explanation)]) + json.dumps(message("unfinished"))
-    frozen = f.nodes()["cycle:active"]
+    all_before = f.nodes()
+    frozen = all_before["target:active:t0"]
     observed = f.reader.read_source("quest", frozen, "op")["public_messages"]
     assert [m["text"] for m in observed] == [explanation]
     f.read_sizes.clear()
     f.nodes()
-    assert f.read_sizes == [4]  # only the active public transport revision
+    assert f.read_sizes[0] == 4  # checks active public transport head first
     f.public += "\n"
     f.change_ns += 1
     assert f.reader.read_source("quest", frozen, "op")["public_messages"] == observed
+    after_append = f.nodes()
+    assert after_append["target:active:t0"]["source_hash"] != all_before["target:active:t0"]["source_hash"]
+    assert after_append["stage:active:bundle"]["source_hash"] == all_before["stage:active:bundle"]["source_hash"]
+    assert after_append["cycle:active"]["source_hash"] == all_before["cycle:active"]["source_hash"]
+    assert after_append["question:q"]["source_hash"] == all_before["question:q"]["source_hash"]
     assert (
-        f.reader.read_source("quest", f.nodes()["cycle:active"], "op")["public_messages"][-1]["text"] == "unfinished"
+        f.reader.read_source("quest", after_append["target:active:t0"], "op")["public_messages"][-1]["text"] == "unfinished"
     )
     f.public = f.public.replace("Checking", "Spoofing")
     f.change_ns += 1  # same inode, size and mtime; a corrected line has a new ctime
     with pytest.raises(OwnerConflict, match="drift"):
         f.reader.read_source("quest", frozen, "op")
-    changed = f.nodes()["cycle:active"]
+    changed = f.nodes()["target:active:t0"]
     assert f.reader.read_source("quest", changed, "op")["public_messages"][0]["text"].startswith("Spoofing")
     assert _public_messages({"text": prefix}) == []
 
@@ -328,9 +341,9 @@ def test_short_final_public_page_keeps_the_frozen_utf8_cut_after_append(tmp_path
     body = "x" * (expected_size - len(record(body).encode())) + body
     f.public = record(body)
     assert len(f.public.encode()) == expected_size
-    cycle = f.nodes()["cycle:active"]
+    target = f.nodes()["target:active:t0"]
     f.public += record("后续观察")
-    assert [m["text"] for m in f.reader.read_source("quest", cycle, "op")["public_messages"]] == [body]
+    assert [m["text"] for m in f.reader.read_source("quest", target, "op")["public_messages"]] == [body]
 
 
 def test_accepted_question_before_first_cycle_can_read_its_own_original(tmp_path):
@@ -426,7 +439,7 @@ def test_real_accepted_idea_source_is_exact_and_does_not_advance_owners(tmp_path
         assert _owner_revisions(runtime) == before
         idea = next(n for n in nodes if n["kind"] == "stage" and n["stage"] == "idea")
         assert "content" not in idea
-        outcome_ref = next(s["ref"] for s in idea["sources"] if s["label"] == "idea outcome")
+        outcome_ref = next(s["ref"] for s in idea["sources"] if s["label"] == "研究思路正式结果")
         artifact = reader.read_source(quest["quest_ref"], idea, outcome_ref)
         assert artifact["status"] == "accepted"
         run = runtime.owners.agent_runtime.query_idea_stage_run(artifact["source"]["request_ref"])

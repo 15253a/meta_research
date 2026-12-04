@@ -9,15 +9,15 @@ from threading import Lock
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.semantic_mcp import McpConnection, SemanticMcpError, SemanticOperation
 
-READ_SOURCE = "timeline.sources.read"
-PAGE_CHARS = 3500
+READ_SOURCE = "recorder_sources.read"
+PAGE_BYTES = 4096
 
 
 @dataclass
 class _ReadGrant:
     connection: McpConnection
     basis: dict
-    documents: dict[tuple[str, str], str] = field(default_factory=dict)
+    documents: dict[tuple[str, str], bytes] = field(default_factory=dict)
     lock: Lock = field(default_factory=Lock)
 
 
@@ -31,7 +31,7 @@ class RecorderChannels:
         return SemanticOperation(
             READ_SOURCE,
             "research_recorder",
-            "Read a page of the requested node's original JSON source at its observed version. "
+            "Read a UTF-8 byte page of the requested node's original JSON source at its observed version. "
             "Continue with next_offset until null. A missing or changed source is not an empty stage.",
             self._read,
             {
@@ -41,6 +41,7 @@ class RecorderChannels:
                     "node_key": {"type": "string", "minLength": 1},
                     "source_ref": {"type": "string", "minLength": 1},
                     "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 4, "maximum": PAGE_BYTES},
                 },
                 "required": ["node_key", "source_ref"],
             },
@@ -53,9 +54,18 @@ class RecorderChannels:
                     "source_hash": {"type": "string"},
                     "text": {"type": "string"},
                     "offset": {"type": "integer"},
+                    "offset_unit": {"type": "string", "const": "utf8_bytes"},
                     "next_offset": {"type": ["integer", "null"]},
                 },
-                "required": ["node_key", "source_ref", "source_hash", "text", "offset", "next_offset"],
+                "required": [
+                    "node_key",
+                    "source_ref",
+                    "source_hash",
+                    "text",
+                    "offset",
+                    "offset_unit",
+                    "next_offset",
+                ],
             },
             unavailable_reason=self._unavailable,
         )
@@ -111,20 +121,34 @@ class RecorderChannels:
                     body = self.reader.read_source(basis["quest_ref"], node, ref)
                 except OwnerConflict as error:
                     raise SemanticMcpError(error.code, error.details) from error
-                serialized = active.documents[key] = canonical_json(body)
+                serialized = active.documents[key] = canonical_json(body).encode("utf-8")
+        total = len(serialized)
         offset = arguments.get("offset", 0)
-        if offset >= len(serialized):
+        if offset >= total:
             raise SemanticMcpError("content_offset_invalid", {
-                "path": ["offset"], "maximum": len(serialized) - 1,
+                "path": ["offset"], "maximum": total - 1,
+                "offset_unit": "utf8_bytes",
                 "message": "offset is beyond this source.",
                 "correction": "Use 0 or the previous page's next_offset.",
             })
-        end = min(offset + PAGE_CHARS, len(serialized))
+        if offset > 0 and (serialized[offset] & 0xC0) == 0x80:
+            raise SemanticMcpError("content_offset_invalid", {
+                "path": ["offset"],
+                "offset_unit": "utf8_bytes",
+                "message": "offset splits a UTF-8 character.",
+                "correction": "Use 0 or the previous page's next_offset.",
+            })
+        page_limit = arguments.get("limit", PAGE_BYTES)
+        end = min(offset + page_limit, total)
+        while end > offset and end < total and (serialized[end] & 0xC0) == 0x80:
+            end -= 1
+        chunk = serialized[offset:end].decode("utf-8")
         return {
             "node_key": node["node_key"],
             "source_hash": node["source_hash"],
             "source_ref": ref,
-            "text": serialized[offset:end],
+            "text": chunk,
             "offset": offset,
-            "next_offset": None if end == len(serialized) else end,
+            "offset_unit": "utf8_bytes",
+            "next_offset": None if end == total else end,
         }

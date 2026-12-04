@@ -7600,7 +7600,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             correction = TargetContentIssue('target_root_commit_domain_invalid')
             correction.feedback = (
                 'The executed report-only assessment needs either a nonempty summary on that evaluation '
-                'or its nonempty assessment artifact (analysis, data, or log) in the completion artifacts, '
+                'or its nonempty assessment artifact (analysis, data, environment, literature, or log) in the completion artifacts, '
                 'explicitly assigned to that evaluation through artifact_paths. '
                 'Preserve the actual research and supply summary or assign the assessment artifact in another root turn. '
                 'If no assessment was performed, record its actual pending, blocked or failed status instead.'
@@ -7866,7 +7866,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 "status": "not_found", "target_ref": target_ref,
                 "target_run_ref": None, "target_commit_ref": None,
                 "manifest_ref": None, "manifest_receipt": None,
-                "dataset_candidates": [], "environment_candidates": [],
+                "dataset_candidates": [], "environment_candidates": [], "literature_candidates": [],
             }
             transition = self._query_target_root_commit_transition(target_ref)
             if transition is None:
@@ -7894,14 +7894,17 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 manifest_ref=manifest.manifest_ref,
                 manifest_receipt=manifest.receipt.as_public_dict())
             with self._database.read() as connection:
-                for field in ("dataset_candidates", "environment_candidates"):
+                for field in ("dataset_candidates", "environment_candidates", "literature_candidates"):
                     candidates = []
                     for declaration in document.get(field, []):
-                        entry = resolve_artifact_selection(entries, declaration["artifact_path"])
+                        path = declaration.get("artifact_path")
+                        if field == "literature_candidates" and path is None:
+                            candidates.append({**declaration, "asset_binding": None, "producers": []})
+                            continue
+                        entry = resolve_artifact_selection(entries, path)
                         if entry is None:
                             raise OwnerConflict("target_formal_entity_integrity_invalid")
                         binding = dataset_asset_binding(entry["binding"])
-                        path = declaration["artifact_path"]
                         declared_subjects = {}
                         for fact in facts:
                             for declared_run, declared_attempt in declared_work:
@@ -14865,6 +14868,8 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                     "log_asset",
                     "analysis_asset",
                     "data_asset",
+                    "environment_asset",
+                    "literature_asset",
                     "result_content",
                 }
                 for entry in manifest.entries
@@ -15084,6 +15089,8 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             "log_asset",
             "analysis_asset",
             "data_asset",
+            "environment_asset",
+            "literature_asset",
             "result_content",
         ):
             for ordinal, entry in enumerate(
@@ -15760,7 +15767,9 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                     "(r.subject_kind = 'evaluation_attempt' AND r.subject_ref = "
                     ":evaluation_attempt_ref) ORDER BY CASE r.role WHEN "
                     "'checkpoint_artifact' THEN 0 WHEN 'log_asset' THEN 1 WHEN "
-                    "'analysis_asset' THEN 2 ELSE 3 END, ordinal"
+                    "'analysis_asset' THEN 2 WHEN 'data_asset' THEN 3 WHEN "
+                    "'environment_asset' THEN 4 WHEN 'literature_asset' THEN 5 "
+                    "ELSE 6 END, ordinal"
                 ),
                 {
                     "variant_run_ref": attempt.variant_run_ref,
@@ -18752,6 +18761,8 @@ def _accepted_experiment_asset_role(row) -> AcceptedExperimentAssetRole:
             "log_asset",
             "analysis_asset",
             "data_asset",
+            "environment_asset",
+            "literature_asset",
             "result_content",
         }
         or row.subject_kind not in {"variant_run", "evaluation_attempt"}

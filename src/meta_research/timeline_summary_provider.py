@@ -7,6 +7,7 @@ import re
 import tomllib
 from urllib.parse import urlsplit
 
+from meta_research.codex_runtime import codex_service_tier_arguments
 from meta_research.owners.common import canonical_hash
 from meta_research.quest_drafting import (
     CodexDraftingAdapter,
@@ -30,12 +31,11 @@ _EMPTY_SENTENCE = {
 class TimelineSummaryBatchError(DraftingUnavailable):
     """Verified rows and actionable failures from one recorder observation."""
 
-    def __init__(self, *, summaries, failures, native_session_ref, next_scan_seconds=300,
+    def __init__(self, *, summaries, failures, native_session_ref,
                  code="timeline_summary_output_invalid"):
         super().__init__(code, native_session_ref=native_session_ref)
         self.summaries = summaries
         self.failures = failures
-        self.next_scan_seconds = next_scan_seconds
 
 
 class _NodeValidationError(Exception):
@@ -95,7 +95,7 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             "developer_instructions=" + json.dumps(
                 RESEARCH_SYSTEM_PROMPT + "\n\n当前角色是独立的只读研究记录员，按已加载的 research-recorder 合同总结。"
                 "公共研究原则用于理解研究对象、阶段职责与证据含义；其中的执行、委派和交接由相应研究根承担。"
-                "本角色只通过获授的 timeline.sources.read 阅读本次观察资料，按 output_language 输出摘要。",
+                f"本角色只通过获授的 {READ_SOURCE} 阅读本次观察资料，按 output_language 输出摘要。",
                 ensure_ascii=False,
             ),
             "mcp_servers.meta_research.url=" + json.dumps(self.channels.url),
@@ -104,7 +104,8 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             'mcp_servers.meta_research.default_tools_approval_mode="approve"',
         )
         position = argv.index("--sandbox")
-        argv[position:position] = [part for config in configs for part in ("--config", config)]
+        tier_args = list(codex_service_tier_arguments(self._workspace))
+        argv[position:position] = [*tier_args, *(part for config in configs for part in ("--config", config))]
         return argv
 
     def summarize(self, *, quest_ref, nodes, native_session_ref, job_ref, observed_at, output_language="zh"):
@@ -115,19 +116,44 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             return self.recover_summaries(dict(basis, native_session_ref=native_session_ref, job_ref=job_ref))
         if not _SKILL_PATH.is_file():
             raise DraftingUnavailable("timeline_summary_skill_unavailable")
-        visible = [
-            {
+        visible = []
+        for n in nodes:
+            entry = {
                 **{k: v for k, v in n.items() if k != "sources"},
-                "sources": [{"ref": s["ref"], "label": s.get("label", s["ref"])} for s in n["sources"]],
+                "sources": [
+                    {"ref": s["ref"], "label": s.get("label", s["ref"])}
+                    for s in n["sources"]
+                    if s.get("binding", {}).get("kind") != "gap"
+                ],
             }
-            for n in nodes
-        ]
+            if "cycle_focus" not in entry:
+                for s in n["sources"]:
+                    b = s.get("binding", {})
+                    if b.get("kind") == "cycle" and isinstance(b.get("cycle_position"), dict):
+                        focus = b["cycle_position"].get("cycle_focus")
+                        if isinstance(focus, str) and focus.strip():
+                            entry["cycle_focus"] = focus
+                            break
+            if n["kind"] == "stage" and "stage_status" not in entry:
+                for s in n["sources"]:
+                    if s["ref"] == n["node_key"] and s.get("binding", {}).get("kind") == "stage":
+                        b = s["binding"]
+                        entry["stage_status"] = {
+                            "stage": b.get("stage"),
+                            "artifact_count": len(b.get("artifacts") or []),
+                            "target_count": b.get("target_count", 0),
+                            "current": b.get("current"),
+                        }
+                        break
+            visible.append(entry)
         intro = "你是本 Quest 的研究记录员，为本批每个节点说明它做了什么。" if native_session_ref is None else "按当前记录员说明，更新本批节点的工作介绍。"
         prompt = (
-            intro + f" 可按需要调用 {READ_SOURCE}，用 node_key、source_ref 阅读资料正文；"
+            intro + f" 可按需要调用 {READ_SOURCE}（按 utf8_bytes 分页），用 node_key、source_ref 阅读资料正文；"
+            "节点已内联 cycle_focus 与 stage_status 摘要，可直接使用。"
             "若节点有 retry_feedback，按其中的原因修正结构或引用；只返回本次请求的节点。"
             "非空 next_offset 表示仍有后文，可继续读取。按已加载 Skill 的“每轮先讲本轮重点”要求，"
             "每个 Cycle 的第一句先说明当前 cycle_focus，再讲工作和结果。"
+            "允许将重要否定/证伪发现或关键过程转折标为 milestone=true。"
             "按 output_language 用自然连贯的人话讲清楚，让非专业读者一遍读懂；"
             "篇幅随内容需要调整，不固定句数，保留必要解释，避免重复和无关展开。\n"
             + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
@@ -166,8 +192,7 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
         ):
             raise DraftingUnavailable("timeline_summary_session_invalid")
         rows = _validate(raw, basis, native)
-        interval = raw["next_scan_seconds"]
-        return rows, native, interval if type(interval) is int and 300 <= interval <= 7200 else 300
+        return rows, native
 
 
 def _basis(quest_ref, nodes, observed_at, output_language):
@@ -214,9 +239,8 @@ def _output_schema(count, maximum_length):
     return {
         "type": "object",
         "additionalProperties": False,
-        "required": ["summaries", "next_scan_seconds"],
+        "required": ["summaries"],
         "properties": {
-            "next_scan_seconds": {"type": "integer", "minimum": 300, "maximum": 7200},
             "summaries": {
                 "type": "array",
                 "minItems": count,
@@ -234,14 +258,12 @@ def _output_schema(count, maximum_length):
 
 def _validate(raw, basis, native):
     nodes = {node["node_key"]: node for node in basis["nodes"]}
-    interval = raw.get("next_scan_seconds") if isinstance(raw, dict) else None
-    interval = interval if type(interval) is int and 300 <= interval <= 7200 else 300
-    if (not isinstance(raw, dict) or set(raw) != {"summaries", "next_scan_seconds"}
+    if (not isinstance(raw, dict) or set(raw) != {"summaries"}
             or not isinstance(raw["summaries"], list)):
         raise TimelineSummaryBatchError(
             summaries=[], failures={key: {"code": "invalid_output", "source_refs": [],
-                "message": "Return one summaries array and next_scan_seconds, with one row for each requested node."}
-                for key in nodes}, native_session_ref=native, next_scan_seconds=interval)
+                "message": "Return one summaries object with one row for each requested node."}
+                for key in nodes}, native_session_ref=native)
 
     grouped = {key: [] for key in nodes}
     for row in raw["summaries"]:
@@ -263,7 +285,7 @@ def _validate(raw, basis, native):
             failures[key] = error.feedback
     if failures:
         raise TimelineSummaryBatchError(summaries=summaries, failures=failures,
-            native_session_ref=native, next_scan_seconds=interval)
+            native_session_ref=native)
     return summaries
 
 
@@ -287,7 +309,7 @@ def _validate_node(row, node, language):
         or len(refs) != len(set(refs))
         or bool(allowed) and not refs
         or type(row["milestone"]) is not bool
-        or row["milestone"] and kind not in {"tentative_finding", "accepted_conclusion"}
+        or row["milestone"] and kind not in {"process", "tentative_finding", "accepted_conclusion"}
         or not isinstance(sentence, str)
         or not sentence.strip()
         or len(sentence.strip()) > _SUMMARY_LIMITS[language]
@@ -297,19 +319,29 @@ def _validate_node(row, node, language):
             "Match the requested source_hash, allowed source_refs, summary_kind and output schema.")
     # The source reader freezes these identities independently of model tool use.
     stage = allowed.get(key)
+    has_work_sources = any(
+        b.get("kind") in {"target", "result", "barrier", "goal_disposition", "public", "session"}
+        for b in allowed.values()
+    )
     if (node["kind"] == "stage" and stage and stage.get("kind") == "stage"
             and stage.get("stage") == node["stage"] and stage.get("artifacts") == []
+            and stage.get("target_count", 0) == 0 and not has_work_sources
             and "current" in stage and stage["current"] is None):
         return dict(row, summary=_EMPTY_SENTENCE[language], summary_kind="insufficient_evidence",
                     milestone=False, source_refs=[node["cycle_ref"]] if node["cycle_ref"] in allowed else [key])
     if sentence.strip() in _EMPTY_SENTENCE.values():
         raise _NodeValidationError("invalid_node", "The frozen stage metadata does not identify an empty stage.")
     if kind == "accepted_conclusion":
-        eligible = node["kind"] == "cycle" or node["kind"] == "stage" and node["stage"] == "reasoning"
+        eligible = (
+            (node["kind"] == "cycle" or node["kind"] == "stage" and node["stage"] == "reasoning")
+            and not node.get("reassessment_pending")
+        )
         if not eligible or not any(
             allowed[ref].get("kind") == "artifact" and allowed[ref].get("stage") == "reasoning"
             and allowed[ref].get("cycle_ref") == node["cycle_ref"]
             and allowed[ref].get("disposition") == "completed"
+            and allowed[ref].get("is_latest_epoch", True) is True
+            and not allowed[ref].get("reassessment_pending", False)
             and isinstance(allowed[ref].get("commit_ref"), str) and allowed[ref]["commit_ref"].strip()
             and isinstance(allowed[ref].get("outcome_ref"), str) and allowed[ref]["outcome_ref"] in refs
             for ref in refs

@@ -98,6 +98,8 @@ _SYSTEM_TARGET_COMPLETION_OPTIONAL_ARTIFACTS = (
     ("data", "outputs/data"),
     ("checkpoint", "outputs/checkpoints"),
     ("analysis", "outputs/analysis"),
+    ("environment", "outputs/environments"),
+    ("literature", "outputs/literature"),
     ("log", "logs"),
 )
 
@@ -1945,7 +1947,7 @@ def _system_target_completion_handoff(
     artifacts = [retained_by_path.pop(item.relative_path, item) for item in artifacts]
     artifacts.extend(retained_by_path.values())
     by_path = {item.relative_path: item for item in artifacts}
-    for field in ('dataset_candidates', 'environment_candidates'):
+    for field in ('dataset_candidates', 'environment_candidates', 'literature_candidates'):
         for candidate in document.get(field, []) if isinstance(document.get(field, []), list) else ():
             path = candidate.get('artifact_path') if isinstance(candidate, dict) else None
             if not isinstance(path, str) or path in by_path:
@@ -1974,7 +1976,7 @@ def _system_target_completion_handoff(
 
 def _declared_artifact_boundaries(document, retained, relative_path, role):
     """Honor exact retention and production selections; RG owns attribution."""
-    if role not in {'data', 'analysis', 'log', 'checkpoint'}:
+    if role not in {'data', 'analysis', 'environment', 'literature', 'log', 'checkpoint'}:
         return ()
     selected = []
     selected.extend(item["relative_path"] for item in retained)
@@ -1992,11 +1994,15 @@ def _declared_artifact_boundaries(document, retained, relative_path, role):
             declared = producer.get('checkpoint_paths' if role == 'checkpoint' else 'artifact_paths')
             if isinstance(declared, list):
                 selected.extend(declared)
-    for field in ('dataset_candidates', 'environment_candidates'):
+    for field, field_roles in (
+        ('dataset_candidates', {'data', 'analysis'}),
+        ('environment_candidates', {'environment', 'data', 'analysis'}),
+        ('literature_candidates', {'literature', 'analysis'}),
+    ):
         candidates = document.get(field, [])
-        if role in {'data', 'analysis'} and isinstance(candidates, list):
+        if role in field_roles and isinstance(candidates, list):
             selected.extend(candidate.get('artifact_path') for candidate in candidates
-                            if isinstance(candidate, dict))
+                            if isinstance(candidate, dict) and isinstance(candidate.get('artifact_path'), str))
     paths = set()
     for path in selected:
         try:
@@ -2072,7 +2078,7 @@ def _subject_artifact_paths(root_descriptor: int, relative_path: str, role: str)
     Larger collections stay one exact directory asset rather than exploding
     the completion graph. Descriptor-based freezing retains path protections.
     """
-    if role not in {'checkpoint', 'log', 'analysis', 'data'}:
+    if role not in {'checkpoint', 'log', 'analysis', 'data', 'environment', 'literature'}:
         return (relative_path,)
     try:
         descriptor, info = _open_workspace_artifact(root_descriptor, relative_path)

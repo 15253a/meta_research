@@ -263,17 +263,6 @@ class AcceptedResearchReader:
                 or run_completion.decision_receipt != report.receipt
             ):
                 raise OwnerConflict("research_bundle_result_invalid")
-        elif commit is not None and commit.disposition == "exhausted":
-            if (
-                stage_run is None
-                or stage_run.completion is None
-                or commit.run_ref != stage_run.run_ref
-                or commit.run_completion_receipt != stage_run.completion.receipt
-                or commit.basis_ref is None
-                or stage_run.completion.outcome_ref != commit.basis_ref
-            ):
-                raise OwnerConflict("research_bundle_result_invalid")
-            run_completion = stage_run.completion
         elif commit is not None and (
             commit.disposition != "skipped"
             or commit.outcome_kind != "bundle_skip"

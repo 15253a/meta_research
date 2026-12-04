@@ -58,7 +58,6 @@ def job():
 
 def output():
     return {
-        "next_scan_seconds": 900,
         "summaries": [
             {
                 "node_key": Q,
@@ -192,7 +191,7 @@ def test_native_recorder_uses_only_selected_stage_provider_route_on_start_and_re
     runner = RecorderRunner()
     provider = CodexTimelineSummaryAdapter(tmp_path / "provider", process_runner=runner,
                                            channels=runner.channels, stage_provider_config=config)
-    _, native, _ = provider.summarize(**job())
+    _, native = provider.summarize(**job())
     provider.summarize(**dict(job(), job_ref="next-observation", native_session_ref=native))
     for argv, prompt in runner.calls:
         assert "--ignore-user-config" in argv and "--ignore-rules" in argv
@@ -243,7 +242,7 @@ class CorrectingRunner(RecorderRunner):
     def __call__(self, argv, prompt, timeout, environment):
         request = json.loads(prompt.rsplit("\n", 1)[1])
         templates = {row["node_key"]: row for row in output()["summaries"]}
-        self.value = {"next_scan_seconds": 900, "summaries": [
+        self.value = {"summaries": [
             dict(templates[n["node_key"]], source_hash=n["source_hash"]) for n in request["nodes"]]}
         if not self.calls:
             self.value["summaries"][0]["source_refs"] = ["judgment"]
@@ -256,8 +255,8 @@ def test_grant_has_only_frozen_sources_and_long_native_reads_all_pages(tmp_path)
     runner.reads += [(STAGE, "question-1"), (Q, "unknown"), ("another-quest", "question-1")]
     provider = adapter(tmp_path, runner)
     # A denied lookup cannot defeat valid source use by the same job.
-    actual, native, interval = provider.summarize(**job())
-    assert (actual, native, interval) == (output()["summaries"], "native-recorder", 900)
+    actual, native = provider.summarize(**job())
+    assert (actual, native) == (output()["summaries"], "native-recorder")
     argv, prompt = runner.calls[0]
     assert READ_SOURCE in prompt and "question-1" in prompt and "长材料" not in prompt
     assert "binding" not in prompt and runner.token not in repr((argv, prompt))
@@ -308,7 +307,7 @@ def test_new_and_existing_recorder_receive_shared_principles_with_read_only_role
     runner = RecorderRunner()
     provider = adapter(tmp_path, runner)
     request = job()
-    _, native, _ = provider.summarize(**request)
+    _, native = provider.summarize(**request)
     provider.summarize(**dict(request, job_ref="next-observation", native_session_ref=native))
 
     for argv, prompt in runner.calls:
@@ -354,7 +353,7 @@ def test_readable_multi_sentence_explanation_can_exceed_old_length_limit(tmp_pat
     runner.sources.data["question-1"] = {"work_record": explanation}
     request = dict(job(), output_language=language)
     assert len(explanation) > {"zh": 180, "en": 360}[language]
-    rows, _, _ = adapter(tmp_path, runner).summarize(**request)
+    rows, _ = adapter(tmp_path, runner).summarize(**request)
     assert rows[0]["summary"] == explanation
     argv, _ = runner.calls[0]
     schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
@@ -371,7 +370,7 @@ def test_empty_stage_sentence_uses_frozen_stage_metadata_without_tool_reads(tmp_
     request["nodes"][1]["sources"][0]["binding"]["artifacts"] = []
     runner.value["summaries"][1].update(summary_kind="process", summary="可能正在执行。", source_refs=[STAGE])
     runner.reads = []
-    rows, _, _ = adapter(tmp_path, runner).summarize(**request)
+    rows, _ = adapter(tmp_path, runner).summarize(**request)
     assert rows[1]["summary"] == "暂时没有这个阶段的工作记录。"
     assert rows[1]["summary_kind"] == "insufficient_evidence" and rows[1]["source_refs"] == ["cycle-1"]
 
@@ -383,7 +382,8 @@ def test_empty_stage_sentence_uses_frozen_stage_metadata_without_tool_reads(tmp_
         lambda v: v["summaries"][0].update(source_hash="wrong"),
         lambda v: v["summaries"][0].update(source_refs=["judgment"]),
         lambda v: v["summaries"][0].update(summary_kind="accepted_conclusion"),
-        lambda v: v["summaries"][0].update(milestone=True),
+        lambda v: v["summaries"][0].update(summary_kind="insufficient_evidence", milestone=True, source_refs=[]),
+        lambda v: v.update(next_scan_seconds=300),
         lambda v: v["summaries"][0].pop("summary_kind"),
         lambda v: v["summaries"][0].update(summary="first\nsecond"),
         lambda v: v["summaries"][0].update(milestone="true"),
@@ -397,17 +397,17 @@ def test_output_must_match_requested_nodes_allowed_references_and_schema(tmp_pat
         adapter(tmp_path, RecorderRunner(value)).summarize(**job())
 
 
-@pytest.mark.parametrize("interval", [300, 600, 3600, 7200, True, 7201])
-def test_interval_travels_with_valid_summary_and_negative_results_are_preserved(tmp_path, interval):
+def test_negative_results_are_preserved_without_agent_schedule(tmp_path):
     value = output()
-    value["next_scan_seconds"] = interval
     sentence = "复核得到零增益，两次负结果未支持假设，另一次采集失败没有测量值。"
     value["summaries"][0]["summary"] = sentence
     runner = RecorderRunner(value)
     runner.sources.data["question-1"] = {"public_record": sentence}
-    result, _, seconds = adapter(tmp_path, runner).summarize(**job())
+    result, _ = adapter(tmp_path, runner).summarize(**job())
     assert result[0]["summary"] == sentence
-    assert seconds == (interval if type(interval) is int and interval <= 7200 else 300)
+    argv, _ = runner.calls[0]
+    schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+    assert "next_scan_seconds" not in schema["properties"]
     assert len(runner.calls) == 1
 
 
@@ -451,7 +451,7 @@ def test_research_text_with_claim_shaped_fields_cannot_impersonate_owner_artifac
 def test_summary_can_use_allowed_sources_without_current_tool_reads(tmp_path):
     runner = RecorderRunner()
     runner.reads = []
-    assert adapter(tmp_path, runner).summarize(**job()) == (output()["summaries"], "native-recorder", 900)
+    assert adapter(tmp_path, runner).summarize(**job()) == (output()["summaries"], "native-recorder")
 
 
 def test_optional_source_read_failure_does_not_gate_valid_summary_output(tmp_path):
@@ -495,7 +495,6 @@ def test_restart_recovers_partial_results_without_another_model_call(tmp_path):
     assert recovered.value.summaries == original.value.summaries == [output()["summaries"][1]]
     assert recovered.value.failures == original.value.failures
     assert recovered.value.native_session_ref == "native-recorder"
-    assert recovered.value.next_scan_seconds == 900
     assert not restarted_runner.calls
 
 
@@ -658,3 +657,47 @@ def test_recorder_releases_its_job_scope_even_if_gateway_cleanup_raises(monkeypa
     assert not runner.channels.is_current(old.token)
     with runner.channels.grant("job-2", job(), None) as new:
         assert runner.channels.is_current(new.token)
+
+
+def test_process_milestone_and_stale_or_reassessment_conclusion_guards(tmp_path):
+    value = output()
+    value["summaries"][0]["milestone"] = True
+    rows, _ = adapter(tmp_path, RecorderRunner(value)).summarize(**job())
+    assert rows[0]["milestone"] is True
+
+    stale_request = job()
+    stale_request["nodes"][1]["sources"][-1]["binding"]["is_latest_epoch"] = False
+    with pytest.raises(DraftingUnavailable, match="output_invalid"):
+        adapter(tmp_path / "stale", RecorderRunner(output())).summarize(**stale_request)
+
+    reassess_request = job()
+    reassess_request["nodes"][1]["reassessment_pending"] = True
+    with pytest.raises(DraftingUnavailable, match="output_invalid"):
+        adapter(tmp_path / "reassess", RecorderRunner(output())).summarize(**reassess_request)
+
+
+def test_recorder_sources_read_chinese_utf8_bytes_cross_page_never_splits_multibyte():
+    assert READ_SOURCE == "recorder_sources.read"
+    runner = RecorderRunner()
+    chinese_text = "实验记录与负面结果说明：未观察到跨被试稳定泛化。" * 1500
+    runner.sources.data["question-1"] = {"report": chinese_text}
+    with runner.channels.grant("job-utf8", job(), None) as access:
+        runner.token = access.token
+        offset = 0
+        chunks = []
+        pages = 0
+        while offset is not None:
+            status, response = runner.call(
+                READ_SOURCE,
+                {"node_key": Q, "source_ref": "question-1", "offset": offset, "limit": 257},
+            )
+            assert status == 200
+            page = response["result"]["structuredContent"]
+            assert page["offset_unit"] == "utf8_bytes"
+            assert page["offset"] == offset
+            assert len(page["text"].encode("utf-8")) <= 257
+            chunks.append(page["text"])
+            offset = page["next_offset"]
+            pages += 1
+        assert pages > 1
+        assert json.loads("".join(chunks)) == {"report": chinese_text}

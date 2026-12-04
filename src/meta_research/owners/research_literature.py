@@ -10,6 +10,7 @@ from typing import Protocol
 from sqlalchemy import text
 from meta_research.dataset_contract import dataset_asset_binding, dataset_metadata, dataset_text
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
+from meta_research.target_run_runtime_contract import receipt_proof
 from meta_research.owners.asset_lifecycle import assert_asset_usable
 
 
@@ -85,12 +86,26 @@ class ResearchLiteratureOwnerMixin:
         # not merely an unrelated note in the same Quest.
         target = self.literature_reading_target(payload.get("research_ref")) if kind == "reference" else None
         if target is not None:
-            if self.query_target_root_commit_transition(target) is None:
+            transition = self.query_target_root_commit_transition(target)
+            if transition is None:
                 raise OwnerConflict("literature_target_not_accepted")
             from meta_research.research_notes import query_target_research_notes
             memory = self._literature_source_reader
+            manifest_reader = getattr(self, "_target_root_manifest_reader", None)
+            manifest = (
+                None
+                if manifest_reader is None
+                else manifest_reader.query(transition.canonical_terminal.asset_manifest_ref)
+            )
+            allowed_versions = {entry["version_ref"] for entry in query_target_research_notes(self._database, memory, target)}
+            if (manifest is not None and manifest.target_ref == target
+                    and manifest.target_run_ref == transition.target_run_ref
+                    and receipt_proof(manifest.receipt, subject_ref=manifest.manifest_ref)
+                    == transition.canonical_terminal.rm_asset_receipt):
+                allowed_versions.update(entry.binding.version_ref for entry in manifest.entries
+                                        if entry.role in {"analysis", "literature"})
             for value in values:
-                if not query_target_research_notes(self._database, memory, target, version_ref=value["version_ref"]):
+                if value["version_ref"] not in allowed_versions:
                     raise OwnerConflict("literature_reading_source_invalid")
 
     def literature_reading_target(self, research_ref):

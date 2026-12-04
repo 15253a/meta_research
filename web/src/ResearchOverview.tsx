@@ -6,7 +6,7 @@ import { StageRootSessions, focusResearchOutput, rootSessionStatus, type RootCon
 import { BoundedDetails, PageWindow } from "./BoundedDetails";
 import type { RootSession } from "./rootSessionsApi";
 import { rootSessionStatusUncertain } from "./rootSessionObservation";
-import { summaryNeedsAcceptedResultReview, useTimelineSummaries, type TimelineSummaryNode } from "./timelineSummaries";
+import { useTimelineSummaries, type TimelineSummaryNode } from "./timelineSummaries";
 import { MetaTrace } from "./MetaTrace";
 import { useResearchMotion } from "./ResearchMotion";
 import { useTimelineHistory } from "./timelineHistoryApi";
@@ -35,10 +35,11 @@ export type OverviewFinding = {
 };
 export type OverviewStageArtifact = {
   stage: OverviewStage;
-  status: "accepted" | "report_accepted" | "skipped" | "exhausted" | "unavailable";
+  status: "accepted" | "report_accepted" | "skipped" | "unavailable";
   epoch: number;
   source: OverviewSource;
   content: Record<string, unknown> | null;
+  transition?: Record<string, unknown> | null;
   reason: { code: string } | null;
 };
 export type OverviewCycle = {
@@ -161,9 +162,53 @@ export function useResearchOverview(snapshot: PublicSnapshot | null, active = tr
 
 const stages: OverviewStage[] = ["idea", "plan", "bundle", "reasoning"];
 const stageNames: Record<OverviewStage, string> = { idea: "研究思路", plan: "验证计划", bundle: "实验与证据", reasoning: "研究判断" };
-const stageTechnicalNames: Record<OverviewStage, string> = { idea: "Idea", plan: "Plan", bundle: "Bundle", reasoning: "Reasoning" };
-const dispositionNames: Record<string, string> = { affirmed: "已有证据支持", denied: "已有反证", uncertain: "尚无确定结论", insufficient_evidence: "证据不足", supported: "已有证据支持", refuted: "已有反证", inconclusive: "尚无确定结论", answered: "已形成回答", unresolved: "尚待解决", proceed: "可继续", complete: "已完成", completed: "已完成", blocked: "受阻", exhausted: "未形成可用方案", insufficient: "证据不足", partial: "部分完成" };
-const acceptedStatusNames: Record<OverviewStageArtifact["status"], string> = { accepted: "结果已接纳", report_accepted: "报告已接纳", skipped: "本轮已跳过", exhausted: "未形成可用方案", unavailable: "结果暂不可用" };
+const dispositionNames: Record<string, string> = {
+  affirmed: "已有证据支持",
+  denied: "已有反证",
+  uncertain: "尚无确定结论",
+  insufficient_evidence: "证据不足",
+  supported: "已有证据支持",
+  refuted: "已有反证",
+  inconclusive: "尚无确定结论",
+  answered: "已形成回答",
+  unresolved: "尚待解决",
+  proceed: "可继续",
+  complete: "已完成",
+  completed: "已完成",
+  realized: "已按计划实现",
+  blocked: "受阻",
+  replan_required: "需要调整方案",
+  semantic_barrier: "遇到科学障碍",
+  SemanticBarrier: "遇到科学障碍",
+  goal_work_disposition: "按目标调整停机",
+  superseded: "已被新方案替代",
+  cancel_pending: "正在中止",
+  cancelled: "已取消",
+  no_new_experiment_required: "本轮无需新增实验",
+  experiments_required: "需要开展实验",
+  candidate_completion: "达到收口候选条件",
+  next_cycle_proposal: "建议进入下一轮",
+  autonomous_scope: "建议衍生子问题",
+  confirmed: "已确认",
+  rejected: "已驳回，继续重新评估",
+  ended: "已收口结束",
+  insufficient: "证据不足",
+  partial: "部分完成",
+};
+const acceptedStatusNames: Record<OverviewStageArtifact["status"], string> = { accepted: "结果已接纳", report_accepted: "报告已接纳", skipped: "本轮已跳过", unavailable: "结果暂不可用" };
+
+function isCycleReassessmentActive(
+  foreground: PublicSnapshot["research_control"]["foreground"],
+  cycle: OverviewCycle | null | undefined,
+  node?: TimelineSummaryNode,
+): boolean {
+  if (node?.reassessment_pending) return true;
+  if (!foreground || !cycle || foreground.cycle_ref !== cycle.cycle_ref) return false;
+  if (foreground.stage.toLowerCase() !== "reasoning") return false;
+  const reasoningEpochs = (cycle.stages.reasoning ?? []).map(item => item.epoch);
+  const latestEpoch = reasoningEpochs.length ? Math.max(...reasoningEpochs) : 0;
+  return foreground.epoch > latestEpoch;
+}
 
 export function cycleOrdinalLabel(ordinal: number | null | undefined): string {
   return typeof ordinal === "number" && Number.isInteger(ordinal) && ordinal > 0 ? `第 ${ordinal} 轮` : "轮次待确认";
@@ -309,20 +354,20 @@ export function ResearchBrief({ snapshot, overview, error, rootConversations, on
   const scope = JSON.stringify([foreground?.quest_ref, foreground?.question_ref, foreground?.cycle_ref]);
   useEffect(() => setFindingOpen(false), [scope]);
   const currentCycle = data?.cycles.find(cycle => cycle.cycle_ref === data.cycle_ref);
-  const acceptedResultNeedsReview = currentCycle ? summaryNeedsAcceptedResultReview(node, currentCycle,
-    stages.flatMap(item => currentCycle.stages[item] ?? []), rootConversations?.sessions ?? [], summaries.observedAt) : false;
+  const reassessmentActive = isCycleReassessmentActive(foreground, currentCycle, node);
+  const findingLabel = !confirmed ? "待确认发现" : reassessmentActive ? "上次结论（重新评估中）" : "已确认科研结论";
   const openCurrent = () => {
     if (stage) rootConversations?.selectStage(stage);
     (onOpenOutput ?? focusResearchOutput)();
   };
   return <section className="research-brief" aria-label="研究近况" ref={motion.ref} data-motion-active={motion.active}>
     <header><h2><MetaTrace variant="brief" active={motion.active} />研究近况</h2><span>{cycleOrdinalLabel(data?.cycle_ordinal)}</span></header>
-    <div className="research-brief-process"><TimelineSummary nodeKey={nodeKey} node={node} className="research-brief-summary" unavailable={summaries.error} acceptedResultNeedsReview={acceptedResultNeedsReview} /></div>
-    {finding ? <div className="research-brief-finding"><h3>{confirmed ? "已确认科研结论" : "待确认发现"}</h3><p>{finding.text}</p></div> : null}
+    <div className="research-brief-process"><TimelineSummary nodeKey={nodeKey} node={node} className="research-brief-summary" unavailable={summaries.error} reassessmentActive={reassessmentActive} /></div>
+    {finding ? <div className="research-brief-finding"><h3>{findingLabel}</h3><p>{finding.text}</p></div> : null}
     <footer><span className="research-brief-state" data-running={running}>{stageState.label}{!paused && wait ? ` · ${wait}` : ""}</span>{rootConversations && stage ? <button type="button" onClick={openCurrent}>查看当前工作 <MetaTrace variant="entry" working={running} /></button> : null}{finding ? <button type="button" onClick={() => setFindingOpen(true)}>查看发现依据 <MetaTrace variant="entry" /></button> : null}</footer>
     {summaries.error ? <p className="research-brief-availability" role="status">近况摘要读取暂不可用，保留已读取内容；稍后自动重试。</p> : null}
     {error && finding ? <p className="research-brief-availability" role="status">发现更新暂不可用，保留上次读取的发现与依据。</p> : null}
-    {findingOpen && finding ? <OverviewDialog title="发现依据" subtitle={`${confirmed ? "已确认科研结论" : "待确认发现"} · ${cycleOrdinalLabel(finding.cycle_ordinal)}`} onClose={() => setFindingOpen(false)}><div className="overview-result-meta">{dispositionNames[finding.disposition] ?? "尚待核对"}</div><p className="overview-readable-text">{finding.text}</p><SourceDetails source={{ ...finding.source, quest_ref: finding.quest_ref, question_ref: finding.question_ref, cycle_ref: finding.cycle_ref, epoch: finding.epoch, disposition: finding.disposition }} /></OverviewDialog> : null}
+    {findingOpen && finding ? <OverviewDialog title="发现依据" subtitle={`${findingLabel} · ${cycleOrdinalLabel(finding.cycle_ordinal)}`} onClose={() => setFindingOpen(false)}><div className="overview-result-meta">{dispositionNames[finding.disposition] ?? "尚待核对"}</div><p className="overview-readable-text">{finding.text}</p><SourceDetails source={{ ...finding.source, quest_ref: finding.quest_ref, question_ref: finding.question_ref, cycle_ref: finding.cycle_ref, epoch: finding.epoch, disposition: finding.disposition }} /></OverviewDialog> : null}
   </section>;
 }
 
@@ -400,7 +445,7 @@ function StageResultDialog({ data, selection, onSelect, onClose, error, loading,
   const cycle = selection.cycleRef ? data?.cycles.find(item => item.cycle_ref === selection.cycleRef) ?? current : current;
   const artifacts = [...(cycle?.stages[selection.stage] ?? [])].sort((a, b) => a.epoch - b.epoch);
   const artifact = artifacts.find(item => item.epoch === selection.epoch) ?? artifacts.at(-1) ?? null;
-  return <OverviewDialog title={stageNames[selection.stage]} subtitle={`${cycleOrdinalLabel(cycle?.ordinal)} · ${stageTechnicalNames[selection.stage]}${artifact ? ` · 记录版本 ${artifact.epoch}` : ""}`} onClose={onClose}>
+  return <OverviewDialog title={stageNames[selection.stage]} subtitle={`${cycleOrdinalLabel(cycle?.ordinal)} · ${stageNames[selection.stage]}${artifact ? ` · 记录版本 ${artifact.epoch}` : ""}`} onClose={onClose}>
     {loading && data ? <p className="overview-empty" role="status">历史成果正在更新，以下保留已读取记录。</p> : null}
     <div className="overview-history-controls"><label>研究轮次<select value={cycle?.cycle_ref ?? ""} onChange={event => onSelect({ ...selection, cycleRef: event.target.value, epoch: null })}>{data?.cycles.length ? data.cycles.map(item => <option key={item.cycle_ref} value={item.cycle_ref}>{cycleOrdinalLabel(item.ordinal)}{item.cycle_ref === data.cycle_ref ? " · 当前" : ""}</option>) : <option value="">轮次记录暂不可用</option>}</select></label>{artifacts.length > 1 && <label>阶段记录<select value={artifact?.epoch ?? ""} onChange={event => onSelect({ ...selection, epoch: Number(event.target.value) })}>{artifacts.map(item => <option key={item.epoch} value={item.epoch}>版本 {item.epoch} · {acceptedStatusNames[item.status]}</option>)}</select></label>}</div>
     {artifact ? <><p className="overview-result-status">{acceptedStatusNames[artifact.status]}</p><StageCoreResult artifact={artifact} cycle={cycle} cycles={data?.cycles} /><SourceDetails source={{ ...artifact.source, cycle_ref: cycle?.cycle_ref, question_ref: cycle?.question_ref, epoch: artifact.epoch, reason: artifact.reason?.code }} />{artifact.content && <details className="overview-source-details"><summary>查看完整原始结果</summary><pre>{JSON.stringify(artifact.content, null, 2)}</pre></details>}</> : loading || (!data && !error) ? <p className="overview-empty" role="status">正在读取阶段结果与历史记录…</p> : <p className="overview-empty">{error || data?.status === "limited" ? "阶段结果暂不可用。" : "该轮次尚无此阶段的已接纳结果。"} 仍可查看当前阶段的对话。</p>}
@@ -408,7 +453,26 @@ function StageResultDialog({ data, selection, onSelect, onClose, error, loading,
   </OverviewDialog>;
 }
 
-const fieldLabels: Record<string, string> = { candidate_key: "候选编号", direction: "研究方向", rationale: "依据", assumptions: "假设", risks: "风险", evidence_boundary: "证据边界", falsification_hint: "如何证伪", test: "检验方式", would_refute: "可推翻该解释的结果", note: "说明", binding: "是否约束后续选择", obligations: "回答要求", obligation_key: "要求编号", statement: "需要确认的内容", minimum_support: "最低证据要求", experiment_key: "实验编号", goal: "目标", characteristics: "设计要点", boundary_constraints: "边界条件", semantic_delta: "相较已有工作的变化", quest: "整个研究", current_question: "当前问题", cycle: "本轮", impact: "进展与影响", progress: "进展", summary: "总结", text: "内容", description: "说明", evidence_refs: "证据引用", reason: "原因", status: "状态", conclusion: "结论", claim: "判断", exploration_scope: "已探索范围", overturn_conditions: "重新考虑的条件", coverage: "覆盖范围", gap_set: "证据缺口", bundle_disposition: "执行安排", semantic_change_required: "需要调整的内容", blocker_refs: "阻碍依据", evidence: "判断依据", missing_evidence: "缺少的证据", uncertainty_basis: "不确定性", limitations: "适用限制", research_synthesis: "研究总结" };
+const fieldLabels: Record<string, string> = {
+  candidate_key: "候选编号", direction: "研究方向", rationale: "依据", assumptions: "假设", risks: "风险",
+  evidence_boundary: "证据边界", falsification_hint: "如何证伪", test: "检验方式", would_refute: "可推翻该解释的结果",
+  note: "说明", binding: "是否约束后续选择", obligations: "回答要求", obligation_key: "要求编号",
+  statement: "需要确认的内容", minimum_support: "最低证据要求", experiment_key: "实验编号", goal: "目标",
+  characteristics: "设计要点", boundary_constraints: "边界条件", semantic_delta: "相较已有工作的变化",
+  quest: "整个研究", current_question: "当前问题", cycle: "本轮", impact: "进展与影响", progress: "进展",
+  summary: "总结", text: "内容", description: "说明", evidence_refs: "证据引用", reason: "原因",
+  status: "状态", conclusion: "结论", claim: "判断", exploration_scope: "已探索范围",
+  overturn_conditions: "重新考虑的条件", coverage: "覆盖范围", gap_set: "证据缺口",
+  bundle_disposition: "执行安排", blocker_refs: "阻碍依据", evidence: "判断依据",
+  missing_evidence: "缺少的证据", uncertainty_basis: "不确定性", limitations: "适用限制",
+  research_synthesis: "研究总结", source_bindings: "已选依据绑定", selected_evidence_bindings: "已选证据",
+  target_outcomes: "各实验子任务结果", replan_synthesis: "调整建议综合", semantic_barrier: "科学障碍",
+  verdict: "定性判定", deliverables: "拟交付成果", research_time_basis: "研究时长依据",
+  causal_interpretation: "因果归因", parent_questions: "父问题关联", decision: "审批决定",
+  decided_at: "审批时间", work_summary: "工作摘要", unfinished_work: "未完成事项", next_focus: "下一步重点",
+  human_decision: "人类审批意见", transition_kind: "收口/推进方式", kind: "类型", title: "名称",
+  path: "路径", version_ref: "版本标识",
+};
 
 type CoreItem = { title?: string; text?: string; details?: Record<string, unknown> };
 type CoreSection = { label: string; items: CoreItem[] };
@@ -441,24 +505,52 @@ export function mapStageCoreResult(artifact: OverviewStageArtifact, cycle: Overv
     if (obligations.length) sections.push({ label: "需要回答什么", items: obligations });
     const experiments = rows(content.experiment_briefs).flatMap(item => text(item.goal) ? [{ text: text(item.goal), details: pick(item, ["characteristics", "boundary_constraints", "semantic_delta", "experiment_key"]) }] : []);
     if (experiments.length) sections.push({ label: "验证安排", items: experiments });
-    supplementary = pick(content, ["coverage", "gap_set", "bundle_disposition"]);
+    supplementary = pick(content, ["coverage", "gap_set", "bundle_disposition", "source_bindings"]);
   } else if (artifact.stage === "bundle") {
     const disposition = text(content.disposition);
     if (disposition) add("实验状态", dispositionNames[disposition] ?? disposition);
     const formalPlanRef = text(content.formal_plan_ref);
     const matchingPlan = formalPlanRef ? cycle?.stages.plan?.find(item => item.source.outcome_ref === formalPlanRef || item.source.formal_plan_ref === formalPlanRef) : undefined;
     const labels = new Map(rows(matchingPlan?.content?.experiment_briefs).flatMap(item => text(item.experiment_key) && text(item.goal) ? [[String(item.experiment_key), String(item.goal)]] : []));
-    for (const [field, label] of [["realized_experiment_keys", "已执行的实验"], ["remaining_experiment_keys", "仍待执行的实验"]]) {
-      const keys = content[field];
-      if (Array.isArray(keys) && keys.length) sections.push({ label, items: keys.flatMap(key => typeof key === "string" ? [{ text: labels.get(key) ?? `实验编号：${key}`, details: labels.has(key) ? { experiment_key: key } : undefined }] : []) });
+    const realized = content.realized_experiment_keys;
+    if (Array.isArray(realized) && realized.length) {
+      sections.push({ label: "已执行的实验", items: realized.flatMap(key => typeof key === "string" ? [{ text: labels.get(key) ?? `实验编号：${key}`, details: labels.has(key) ? { experiment_key: key } : undefined }] : []) });
     }
-    supplementary = pick(content, ["semantic_change_required", "blocker_refs"]);
+    const targetOutcomes = rows(content.target_outcomes).map(item => {
+      const outcomeLabel = text(item.label) ?? text(item.target_ref) ?? "实验任务";
+      const outcomeStatus = text(item.disposition) ?? text(item.status);
+      const statusText = outcomeStatus ? (dispositionNames[outcomeStatus] ?? outcomeStatus) : "";
+      const summaryText = text(item.summary) ?? text(item.reason) ?? statusText;
+      return { title: statusText ? `${outcomeLabel} · ${statusText}` : outcomeLabel, text: summaryText, details: item };
+    });
+    if (targetOutcomes.length) sections.push({ label: "各实验子任务结果", items: targetOutcomes });
+    supplementary = pick(content, ["replan_synthesis", "blocker_refs"]);
   } else {
     add("研究判断", content.claim);
     const disposition = text(content.disposition);
     if (disposition) add("证据支持情况", dispositionNames[disposition] ?? disposition);
     add("本轮研究总结", record(record(content.research_synthesis).cycle).impact);
-    supplementary = pick(content, ["evidence", "missing_evidence", "uncertainty_basis", "limitations", "research_synthesis"]);
+    add("因果归因", content.causal_interpretation === null ? "本轮未作因果归因" : content.causal_interpretation);
+    if (!Array.isArray(content.parent_questions) || !content.parent_questions.length) {
+      add("父问题关联", "本轮未评价");
+    }
+    if (artifact.transition) {
+      const decision = record(artifact.transition.human_decision);
+      const decisionCode = text(decision.decision);
+      if (decisionCode) {
+        add("收口审批结果", `${dispositionNames[decisionCode] ?? decisionCode}${text(decision.reason) ? `：${text(decision.reason)}` : ""}`);
+      }
+      const deliverables = rows(artifact.transition.deliverables).map(item => ({
+        title: text(item.title) ?? text(item.path) ?? "交付文件",
+        text: text(item.path) ?? text(item.version_ref),
+        details: item,
+      }));
+      if (deliverables.length) sections.push({ label: "拟交付成果", items: deliverables });
+    }
+    supplementary = {
+      ...pick(content, ["evidence", "missing_evidence", "uncertainty_basis", "limitations", "research_synthesis"]),
+      ...(artifact.transition ? { transition: artifact.transition } : {}),
+    };
   }
   return { sections, supplementary };
 }
@@ -523,28 +615,57 @@ function OverviewDialog({ title, subtitle, children, onClose }: { title: string;
 
 const stageAccents: Record<OverviewStage, string> = { idea: "#257c70", plan: "#3b67ab", bundle: "#6656a6", reasoning: "#995a32" };
 const summaryKindNames = { process: "过程摘要", tentative_finding: "待确认发现", accepted_conclusion: "已确认科研结论", insufficient_evidence: "证据不足" };
+const sourceLabelTranslations: Record<string, string> = {
+  "Cycle identity and focus": "本轮研究重点",
+  "Accepted Question": "已立项研究问题",
+  "Public research Session": "研究根会话状态",
+  "Public root explanation": "研究公开进展",
+  "Public root output unavailable": "研究公开进展暂不可用",
+  "Target research context": "工作目标与背景",
+  "Accepted Target result and research notes": "已接纳工作结果与研究笔记",
+  "Accepted Bundle report": "实验汇总报告",
+  "idea stage observation": "研究思路阶段状态",
+  "plan stage observation": "验证计划阶段状态",
+  "bundle stage observation": "实验与证据阶段状态",
+  "reasoning stage observation": "研究判断阶段状态",
+  "idea outcome": "研究思路正式结果",
+  "plan outcome": "验证计划正式结果",
+  "bundle outcome": "实验与证据正式结果",
+  "reasoning outcome": "研究判断正式结果",
+};
 
-function TimelineSummary({ nodeKey, node, className, unavailable, acceptedResultNeedsReview = false }: {
-  nodeKey: string; node?: TimelineSummaryNode; className: string; unavailable: boolean; acceptedResultNeedsReview?: boolean;
+function chineseSourceLabel(label?: string): string {
+  if (!label) return "研究来源";
+  return sourceLabelTranslations[label] ?? label;
+}
+
+function TimelineSummary({ nodeKey, node, className, unavailable, reassessmentActive = false }: {
+  nodeKey: string; node?: TimelineSummaryNode; className: string; unavailable: boolean; reassessmentActive?: boolean;
 }) {
   const sentence = node?.summary?.trim() ? node.summary : null;
   const stale = Boolean(node?.source_hash && node.source_hash !== node.summarized_source_hash);
   const status = node?.status ?? "pending";
+  const rawKind = node?.summary_kind ?? "process";
+  const isReassessingConclusion = rawKind === "accepted_conclusion" && (reassessmentActive || Boolean(node?.reassessment_pending));
+  const kindLabel = isReassessingConclusion
+    ? "历史结论（重新评估中）"
+    : rawKind === "accepted_conclusion" && stale
+      ? "历史结论（待更新）"
+      : summaryKindNames[rawKind];
   const note = unavailable && sentence ? "连接暂不可用"
-    : !sentence ? null : status === "failed" ? "更新暂不可用"
-      : status === "updating" ? "正在更新总结"
+    : !sentence ? null : status === "failed" ? "暂时不可用"
+      : status === "updating" ? "整理中"
         : status === "pending" || stale ? "总结待更新" : null;
-  const sourceTitle = node?.sources.map(source => source.label ? `${source.label} · ${source.ref}` : source.ref).join("\n");
-  const savedAt = node?.updated_at != null ? `总结保存于 ${new Date(node.updated_at * 1_000).toLocaleString("zh-CN", {
+  const sourceTitle = node?.sources.map(source => chineseSourceLabel(source.label)).join("、");
+  const savedAt = node?.updated_at != null ? `上次更新于 ${new Date(node.updated_at * 1_000).toLocaleString("zh-CN", {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
-  })}` : "既有总结（保存时间未知）";
+  })}` : "既有总结";
   const title = [sentence, sentence ? `记录员独立摘要 · ${savedAt}` : null,
-    sourceTitle ? `依据：\n${sourceTitle}` : null].filter(Boolean).join("\n");
-  return <span className={`${className} timeline-summary`} data-summary-key={nodeKey} data-summary-kind={node?.summary_kind ?? "process"} data-summary-status={status} data-summary-stale={stale}>
-    {sentence ? <small className="timeline-summary-kind">{summaryKindNames[node?.summary_kind ?? "process"]}</small> : null}
+    sourceTitle ? `依据来源：${sourceTitle}` : null].filter(Boolean).join("\n");
+  return <span className={`${className} timeline-summary`} data-summary-key={nodeKey} data-summary-kind={rawKind} data-summary-status={status} data-summary-stale={stale}>
+    {sentence ? <small className="timeline-summary-kind">{kindLabel}</small> : null}
     {sentence && node?.milestone ? <small className="timeline-summary-kind">重要发现</small> : null}
-    <span className="timeline-summary-text" title={title || undefined}>{sentence ?? (status === "failed" ? "总结暂未生成" : "记录员正在整理…")}</span>
-    {sentence && acceptedResultNeedsReview ? <small className="timeline-summary-status timeline-summary-result-review">已有正式阶段成果，记录员摘要待核对；请查看正式成果。</small> : null}
+    <span className="timeline-summary-text" title={title || undefined}>{sentence ?? (status === "failed" ? "暂时不可用" : "记录员正在整理…")}</span>
     {sentence ? <small className="timeline-summary-saved-at">{savedAt}</small> : null}
     {note ? <small className="timeline-summary-status">{note}</small> : null}
   </span>;
@@ -594,16 +715,18 @@ function timelineTargets(snapshot: PublicSnapshot, cycle: OverviewCycle, roots: 
     const currentSession = session && (!target?.target_run_ref || target.target_run_ref === session.run_ref) ? session : undefined;
     const unavailable = Boolean(roots?.error || roots?.context.stale || (currentSession
       ? rootSessionStatusUncertain(roots?.data, currentSession) : roots?.data?.limited));
-    const label = session?.short_title || `Target ${index + 1}`;
+    const label = target?.target_key || (session?.title && session.title !== session.short_title ? session.title : session?.short_title) || `工作项 ${index + 1}`;
     const commit = target && bundle?.target_commits.find(item => item.target_ref === ref && item.target_spec_hash === target.spec_hash
       && (!target.target_run_ref || item.target_run_ref === target.target_run_ref));
+    const hasSettledSummary = recordedNodes.some(node => node.kind === "target" && node.target_ref === ref && node.cycle_ref === cycle.cycle_ref && Boolean(node.summary?.trim()));
     const status = commit && target ? "结果已接纳"
+      : target?.blocker ? "遇到阻碍"
       : unavailable ? "状态待确认"
       : paused && currentSession?.is_executing ? "已暂停"
       : currentSession ? rootSessionStatus(currentSession)
-      : !target ? "状态待确认"
+      : !target ? (hasSettledSummary ? "已形成记录" : "状态待确认")
       : target?.status === "running" ? "等待执行记录"
-      : target?.status === "failed" || target?.blocker ? "执行受阻"
+      : target?.status === "failed" ? "执行受阻"
       : "等待启动";
     return { ref, label, status, session: currentSession, runRef: target?.target_run_ref ?? session?.run_ref ?? null,
       executing: !unavailable && !paused && !commit && Boolean(currentSession?.is_executing) };
@@ -639,6 +762,7 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
   // positive matched rows, and do not infer from a stale/failed Quest read.
   const summarySessions = !roots?.error && !roots?.context.stale
     && roots?.data?.quest_ref === questRef ? sessions : [];
+  void summarySessions;
   const groups: { key: string; questionRef: string; ordinal: number; revisit: boolean; cycles: OverviewCycle[] }[] = [];
   const questionOrdinals = new Map<string, number>();
   for (const cycle of cycles) {
@@ -706,7 +830,7 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
         const active = isLiveQuest && group.cycles.some(cycle => cycle.cycle_ref === foreground?.cycle_ref);
         const questionItem = questionItems.get(group.questionRef);
         const lifecycle = typeof questionItem?.status === "string" ? questionItem.status : null;
-        const lifecycleLabel = lifecycle ? ({ retired: "已退役", superseded: "已由新问题接续", completed: "已完成", closed: "已关闭" } as Record<string, string>)[lifecycle] ?? lifecycle : null;
+        const lifecycleLabel = lifecycle ? ({ retired: "已退役", superseded: "已由新问题接续", completed: "已完成", closed: "已关闭", active: "进行中" } as Record<string, string>)[lifecycle] ?? lifecycle : null;
         const questionKey = `question:${group.questionRef}`;
         return <li key={group.key} className="research-timeline-question" data-question-ref={group.questionRef} data-current={active}>
           <BoundedDetails className="research-timeline-question-details" defaultOpen={active || groups.length === 1 || !isLiveQuest} summary={<>
@@ -720,22 +844,23 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
           return { stage, artifacts, latest: artifacts.at(-1) ?? null };
         });
         const targets = timelineTargets(snapshot, cycle, roots, Object.values(summaries.nodes), isCurrent && paused);
+        const cycleSummaryNode = summaries.nodes[`cycle:${cycle.cycle_ref}`];
+        const cycleReassessing = isCycleReassessmentActive(isLiveQuest ? foreground : null, cycle, cycleSummaryNode);
         return <li key={cycle.cycle_ref} className="research-timeline-cycle" data-cycle-ref={cycle.cycle_ref} data-current={isCurrent}>
           <BoundedDetails className="research-timeline-cycle-details" defaultOpen={isCurrent} summary={<>
             <span className="research-timeline-cycle-name">{isCurrent ? <MetaTrace variant="timeline" active={isLiveQuest && motion.active} /> : null}{cycle.ordinal ? `第 ${cycle.ordinal} 轮研究` : "研究轮次待确认"}<i className="research-timeline-chevron" aria-hidden="true">▸</i></span>
-            <TimelineSummary className="research-timeline-cycle-meta" nodeKey={`cycle:${cycle.cycle_ref}`} node={summaries.nodes[`cycle:${cycle.cycle_ref}`]} unavailable={summaries.error}
-              acceptedResultNeedsReview={summaryNeedsAcceptedResultReview(summaries.nodes[`cycle:${cycle.cycle_ref}`], cycle, entries.flatMap(entry => entry.artifacts), summarySessions, summaries.observedAt)} />
+            <TimelineSummary className="research-timeline-cycle-meta" nodeKey={`cycle:${cycle.cycle_ref}`} node={cycleSummaryNode} unavailable={summaries.error} reassessmentActive={cycleReassessing} />
             {isCurrent ? <i className="research-timeline-badge">当前轮</i> : null}
-          </>}>{() => <ol className="research-timeline-stages">{entries.map(({ stage, artifacts, latest }) => {
+          </>}>{() => <ol className="research-timeline-stages">{entries.map(({ stage, latest }) => {
               const stageRunning = isLiveQuest && isCurrent && foreground?.stage.toLowerCase() === stage
                 && currentStageStatus(stage, snapshot, rootConversations).state === "running";
+              const stageNode = summaries.nodes[`stage:${cycle.cycle_ref}:${stage}`];
               return <li key={stage} className="research-timeline-stage" data-stage={stage} style={{ "--stage-accent": stageAccents[stage] } as CSSProperties}>
-              <button type="button" className="research-timeline-stage-open" aria-label={`查看 ${stageTechnicalNames[stage]} 输出`}
+              <button type="button" className="research-timeline-stage-open" aria-label={`查看${stageNames[stage]}输出`}
                 aria-pressed={roots?.selectedTimelineKind === "stage" && roots.selectedCycleRef === cycle.cycle_ref && roots.selectedStage === stage}
                 onClick={() => { roots?.selectTimelineStage(stage, cycle.cycle_ref, cycle.question_ref); onOpenOutput(!isLiveQuest); }}>
-                <span className="research-timeline-stage-head"><b>{stageRunning ? <i className="root-running-spinner" aria-hidden="true" /> : null}{stageTechnicalNames[stage]}</b></span>
-                <TimelineSummary className="research-timeline-stage-summary" nodeKey={`stage:${cycle.cycle_ref}:${stage}`} node={summaries.nodes[`stage:${cycle.cycle_ref}:${stage}`]} unavailable={summaries.error}
-                  acceptedResultNeedsReview={summaryNeedsAcceptedResultReview(summaries.nodes[`stage:${cycle.cycle_ref}:${stage}`], cycle, artifacts, summarySessions, summaries.observedAt)} />
+                <span className="research-timeline-stage-head"><b>{stageRunning ? <i className="root-running-spinner" aria-hidden="true" /> : null}{stageNames[stage]}</b></span>
+                <TimelineSummary className="research-timeline-stage-summary" nodeKey={`stage:${cycle.cycle_ref}:${stage}`} node={stageNode} unavailable={summaries.error} reassessmentActive={stage === "reasoning" && cycleReassessing} />
                 <small className="research-timeline-stage-state">{isCurrent && foreground?.stage.toLowerCase() === stage ? <><span>当前阶段</span><span>{currentStageStatus(stage, snapshot, rootConversations).label}</span></> : latest ? acceptedStatusNames[latest.status] : "尚无记录"}</small>
               </button>
               <button type="button" className="overview-text-button research-timeline-stage-result" aria-label={`查看${stageNames[stage]}结果与历史`} title="结果与历史" onClick={() => setSelection({ cycleRef: cycle.cycle_ref, stage, epoch: latest?.epoch ?? null })}><MetaTrace variant="entry" working={stageRunning} /></button>
@@ -748,7 +873,7 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
                     onOpenOutput(!isLiveQuest);
                   }}><b>{target.executing ? <i className="root-running-spinner" aria-hidden="true" /> : null}{target.label}</b><TimelineSummary className="research-timeline-target-summary" nodeKey={`target:${cycle.cycle_ref}:${target.ref}`} node={summaries.nodes[`target:${cycle.cycle_ref}:${target.ref}`]} unavailable={summaries.error} /><small className="research-timeline-target-state">{target.status}</small></button>
                 </li>)}
-                {!targets.length ? <li className="research-timeline-target"><span className="research-timeline-target-summary">{sessionsUnavailable ? "Target 工作记录暂不可确认" : "尚无可展示的 Target 工作记录"}</span></li> : null}
+                {!targets.length ? <li className="research-timeline-target"><span className="research-timeline-target-summary">{sessionsUnavailable ? "实验工作记录暂不可确认" : "尚无可展示的实验工作记录"}</span></li> : null}
               </ul> : null}
             </li>;
             })}</ol>}</BoundedDetails>

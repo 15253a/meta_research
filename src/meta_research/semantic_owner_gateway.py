@@ -666,10 +666,11 @@ def _target_content_readers(result, source_quest_ref):
     candidates = result["resource_candidates"]
     return {**result, "items": [_target_fact_readers(fact, source_quest_ref) for fact in result["items"]],
         "resource_candidates": {**candidates, **{key: [{**item,
-            "reader": _asset_reader({**item["asset_binding"],
+            **({"reader": _asset_reader({**item["asset_binding"],
                 **({"selection": item["selection"]} if "selection" in item else {})},
-                source_quest_ref=source_quest_ref)} for item in candidates[key]]
-            for key in ("dataset_candidates", "environment_candidates")}}}
+                source_quest_ref=source_quest_ref)}
+               if isinstance(item.get("asset_binding"), dict) else {})} for item in candidates.get(key, ())]
+            for key in ("dataset_candidates", "environment_candidates", "literature_candidates")}}}
 
 
 def _dataset_content_readers(result, source_quest_ref):

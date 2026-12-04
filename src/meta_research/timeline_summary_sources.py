@@ -85,25 +85,40 @@ def _source(ref, label, kind, **facts):
     return {"ref": ref, "label": label, "binding": {"kind": kind, **facts}}
 
 
-def _node(key, kind, quest, question, sources, children=(), **position):
-    # Each ancestor can open the same exact child sources even in a later batch.
-    by_ref = {source["ref"]: source for source in sources}
-    for child in children:
-        for source in child["sources"]:
-            by_ref.setdefault(source["ref"], source)
+def _node(key, kind, quest, question, sources, children=(), *, gaps=(), **position):
     node = {
         "node_key": key,
         "kind": kind,
         "quest_ref": quest,
         "question_ref": question,
         **position,
-        "sources": list(by_ref.values()),
+        "sources": list(sources),
     }
-    # Changing the byte cursor with a private/tool event does not change
-    # the public work observed. Ancestors inherit only their children's revisions.
-    revisions = [(s["ref"], {k: v for k, v in s["binding"].items() if k not in {"start", "end"}}) for s in sources]
-    node["source_hash"] = canonical_hash([key, position, revisions, [child["source_hash"] for child in children]])
+    if gaps:
+        node["source_gaps"] = list(gaps)
+    formal_revisions = [
+        (s["ref"], {k: v for k, v in s["binding"].items() if k not in {"start", "end"}})
+        for s in sources
+        if s["binding"].get("kind") not in {"public", "session", "gap"}
+    ]
+    all_revisions = [
+        (s["ref"], {k: v for k, v in s["binding"].items() if k not in {"start", "end"}})
+        for s in sources
+    ]
+    child_formal_hashes = [child["_formal_hash"] for child in children]
+    formal_hash = canonical_hash([key, position, formal_revisions, child_formal_hashes])
+    node["_formal_hash"] = formal_hash
+    if kind in {"cycle", "question"}:
+        node["source_hash"] = formal_hash
+    else:
+        node["source_hash"] = canonical_hash([key, position, all_revisions, child_formal_hashes])
     return node
+
+
+def _strip_internal(nodes: list[dict]) -> list[dict]:
+    for node in nodes:
+        node.pop("_formal_hash", None)
+    return nodes
 
 
 class TimelineSummarySourceReader:
@@ -118,13 +133,108 @@ class TimelineSummarySourceReader:
             self.owners.agent_runtime,
         )
         self.observations = RootSessionObservations(runtime)
-        self._public_cuts = {}  # Identities and cursors, never public bodies.
 
     def quest_refs(self) -> list[str]:
         with self.database.read_snapshot() as connection:
             return list(
                 connection.execute(text("SELECT quest_ref FROM rg_quests ORDER BY accepted_at, quest_ref")).scalars()
             )
+
+    def is_quest_active(self, quest_ref: str) -> bool:
+        foreground = self.owners.advancement_engine.query_foreground(quest_ref)
+        if foreground is None or foreground.get("quest_ref") != quest_ref:
+            return False
+        if foreground.get("status") in {"paused", "suspended", "completed", "closed"}:
+            return False
+        if foreground.get("grant_status") == "suspended":
+            return False
+        return True
+
+    def milestone_quests_since(self, last_revision: int | None) -> tuple[int, set[str]]:
+        milestone_events = {
+            "advancement_engine.stage_committed",
+            "advancement_engine.bundle_report_disposition_recorded",
+            "advancement_engine.reasoning_successor_activated",
+            "research_graph.target_root_committed",
+            "agent_runtime.target_root_lifecycle_completed",
+            "agent_runtime.target_root_semantic_barrier_published",
+            "agent_runtime.target_root_failed",
+            "agent_runtime.target_root_cancelled",
+            "research_graph.quest_goal_evolved",
+            "human_collaboration.guidance_submitted",
+            "human_collaboration.work_materials_submitted",
+            "human_collaboration.quest_completion_decided",
+            "research_graph.quest_completion_accepted",
+            "advancement_engine.quest_ended",
+            "advancement_engine.foreground_control_completed",
+            "agent_runtime.human_request_task_resumed",
+            "agent_runtime.paused_bundle_checkpoint_resumed",
+        }
+        with self.database.read_snapshot() as db:
+            max_rev = int(db.execute(text("SELECT COALESCE(MAX(revision), 0) FROM durable_feed")).scalar_one())
+            if last_revision is None:
+                return max_rev, set()
+            rows = db.execute(
+                text(
+                    "SELECT revision, event_type, payload_json FROM durable_feed "
+                    "WHERE revision > :rev ORDER BY revision"
+                ),
+                {"rev": last_revision},
+            ).all()
+            quests: set[str] = set()
+            for row in rows:
+                if row.event_type not in milestone_events:
+                    continue
+                try:
+                    payload = json.loads(row.payload_json)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if isinstance(payload.get("quest_ref"), str) and payload["quest_ref"]:
+                    quests.add(payload["quest_ref"])
+                elif isinstance(payload.get("cycle_ref"), str) and payload["cycle_ref"]:
+                    q = db.execute(
+                        text("SELECT quest_ref FROM ae_cycles WHERE cycle_ref=:ref"),
+                        {"ref": payload["cycle_ref"]},
+                    ).scalar_one_or_none()
+                    if isinstance(q, str) and q:
+                        quests.add(q)
+                elif isinstance(payload.get("target_ref"), str) and payload["target_ref"]:
+                    q = db.execute(
+                        text(
+                            "SELECT g.quest_ref FROM rg_targets t JOIN rg_target_graphs g "
+                            "ON g.graph_ref=t.graph_ref WHERE t.target_ref=:ref"
+                        ),
+                        {"ref": payload["target_ref"]},
+                    ).scalar_one_or_none()
+                    if isinstance(q, str) and q:
+                        quests.add(q)
+                elif isinstance(payload.get("context_ref"), str) and payload["context_ref"]:
+                    q = db.execute(
+                        text("SELECT quest_ref FROM hc_quest_completion_contexts WHERE context_ref=:ref"),
+                        {"ref": payload["context_ref"]},
+                    ).scalar_one_or_none()
+                    if isinstance(q, str) and q:
+                        quests.add(q)
+                elif isinstance(payload.get("anchor_ref"), str) and payload["anchor_ref"]:
+                    anchor = payload["anchor_ref"]
+                    if anchor.startswith("quest:"):
+                        quests.add(anchor)
+                elif isinstance(payload.get("submission_ref"), str) and payload["submission_ref"]:
+                    rec = db.execute(
+                        text("SELECT receiver_json, anchor_ref FROM hc_work_material_submissions WHERE submission_ref=:ref"),
+                        {"ref": payload["submission_ref"]},
+                    ).first()
+                    if rec is not None:
+                        try:
+                            recv = json.loads(rec.receiver_json)
+                        except (TypeError, ValueError):
+                            recv = {}
+                        q = recv.get("quest_ref") if isinstance(recv, dict) else None
+                        if isinstance(q, str) and q:
+                            quests.add(q)
+            return max_rev, quests
 
     def read(self, quest_ref: str) -> list[dict]:
         """Locate the cut from immutable Owner identities and revisions. No RM body reads."""
@@ -151,10 +261,13 @@ class TimelineSummarySourceReader:
                 )
             ):
                 raise OwnerConflict("timeline_summary_foreground_binding_invalid")
-            artifacts = _artifact_bindings(db, quest_ref)
+            artifacts, reassessment_cycles = _artifact_bindings(db, quest_ref, foreground)
             targets = _target_bindings(db, quest_ref)
-            progress = self._progress(quest_ref, foreground) if foreground else {}
+            progress, gaps = self._progress(quest_ref, foreground) if foreground else ({}, {})
             question_sources = _question_bindings(db, quest_ref)
+            goal_revisions = _goal_revision_bindings(db, quest_ref)
+            human_guidances = _human_guidance_bindings(db, quest_ref)
+            completion_decisions = _completion_decision_bindings(db, quest_ref)
             grouped = defaultdict(list)
             for ordinal, cycle in enumerate(cycles, 1):
                 c, q = cycle["cycle_ref"], cycle["question_ref"]
@@ -165,7 +278,7 @@ class TimelineSummarySourceReader:
                         validate_cycle_position(position, cycle_ref=c)
                     except (ValueError, TypeError) as error:
                         raise OwnerConflict("timeline_summary_cycle_position_invalid") from error
-                identity = _source(c, "Cycle identity and focus", "cycle", cycle_ref=c,
+                identity = _source(c, "本轮研究重点", "cycle", cycle_ref=c,
                                    question_ref=q, ordinal=ordinal, cycle_position=position)
                 target_nodes = []
                 for target, sources in targets[c]:
@@ -176,12 +289,14 @@ class TimelineSummarySourceReader:
                             quest_ref,
                             q,
                             [*sources, *progress.get(("target", target), [])],
+                            gaps=gaps.get(("target", target), ()),
                             cycle_ref=c,
                             stage="bundle",
                             target_ref=target,
                         )
                     )
                 stage_nodes = []
+                reassessment_pending = c in reassessment_cycles
                 for stage in STAGES:
                     current = None
                     if foreground and (foreground["cycle_ref"], foreground["stage"]) == (c, stage):
@@ -190,29 +305,52 @@ class TimelineSummarySourceReader:
                     refs = artifacts[c, stage]
                     stage_cut = _source(
                         key,
-                        f"{stage} stage observation",
+                        "阶段运行状态",
                         "stage",
                         cycle_ref=c,
                         question_ref=q,
                         stage=stage,
                         artifacts=[s["ref"] for s in refs],
+                        target_count=len(target_nodes) if stage == "bundle" else 0,
                         current=current,
                     )
+                    extra_sources = []
+                    if stage == "reasoning":
+                        extra_sources.extend(completion_decisions.get(c, ()))
+                    if current is not None or stage == "idea":
+                        extra_sources.extend(goal_revisions)
+                        extra_sources.extend(human_guidances)
+                    stage_sources = (
+                        [identity, stage_cut, *refs, *extra_sources, *progress.get(("stage", stage), [])]
+                        if current is not None
+                        else [identity, stage_cut, *refs, *extra_sources]
+                    )
+                    stage_kwargs = {"cycle_ref": c, "stage": stage}
+                    if stage == "reasoning" and reassessment_pending:
+                        stage_kwargs["reassessment_pending"] = True
                     stage_nodes.append(
                         _node(
                             key,
                             "stage",
                             quest_ref,
                             q,
-                            [identity, stage_cut, *refs, *progress.get(("stage", stage), [])]
-                            if current is not None
-                            else [identity, stage_cut, *refs],
+                            stage_sources,
                             target_nodes if stage == "bundle" else (),
-                            cycle_ref=c,
-                            stage=stage,
+                            gaps=gaps.get(("stage", stage), ()) if current is not None else (),
+                            **stage_kwargs,
                         )
                     )
-                cycle_node = _node("cycle:" + c, "cycle", quest_ref, q, [identity], stage_nodes, cycle_ref=c)
+                cycle_sources = [
+                    identity,
+                    *artifacts[c, "reasoning"],
+                    *goal_revisions,
+                    *human_guidances,
+                    *completion_decisions.get(c, ()),
+                ]
+                cycle_kwargs = {"cycle_ref": c}
+                if reassessment_pending:
+                    cycle_kwargs["reassessment_pending"] = True
+                cycle_node = _node("cycle:" + c, "cycle", quest_ref, q, cycle_sources, stage_nodes, **cycle_kwargs)
                 grouped[q].append([cycle_node, *stage_nodes[:3], *target_nodes, stage_nodes[3]])
             if grouped.keys() - question_sources.keys():
                 raise OwnerConflict("timeline_summary_question_binding_invalid")
@@ -228,36 +366,33 @@ class TimelineSummarySourceReader:
                     nodes.append(question)
                 nodes.extend(by_cycle[cycle["cycle_ref"]])
             nodes.extend(questions.values())  # Accepted Questions that have no Cycle yet.
-            return nodes
+            return _strip_internal(nodes)
 
     def _progress(self, quest, foreground):
         result = {}
+        gaps = {}
         for key, session, status, operations in self.observations.research_sessions(quest, foreground):
             sources = [
                 _source(
                     session,
-                    "Public research Session",
+                    "研究根会话状态",
                     "session",
                     session_ref=session,
                     status=status if status in {"completed", "failed", "paused"} else None,
                 )
             ]
+            node_gaps = []
             for op_ref in operations:
                 try:
                     binding = self._public_binding(quest, session, op_ref)
                     if binding is not None:
-                        sources.append(_source(op_ref, "Public root explanation", "public", **binding))
+                        sources.append(_source(op_ref, "研究公开进展", "public", **binding))
                 except (KeyError, ValueError, OwnerConflict, OSError):
-                    sources.append(
-                        _source(
-                            op_ref,
-                            "Public root output unavailable",
-                            "gap",
-                            reason="timeline_public_messages_unavailable",
-                        )
-                    )
+                    node_gaps.append({"ref": op_ref, "reason": "timeline_public_messages_unavailable"})
             result[key] = sources
-        return result
+            if node_gaps:
+                gaps[key] = node_gaps
+        return result, gaps
 
     def _page(self, quest, session, operation, start, limit):
         p = self.observations.query_output(quest, session, operation_ref=operation, after=start, limit=limit)
@@ -273,14 +408,6 @@ class TimelineSummarySourceReader:
     def _public_binding(self, quest, session, operation):
         first = self._page(quest, session, operation, 0, 4)
         end = int(first["source_bytes"])
-        revision = (first.get("stream_ref"), first["root_native_session_ref"], end, first.get("source_change_ns"))
-        # On Linux ctime changes even if a same-size edit restores mtime. If
-        # that witness is unavailable, verify the active root's public tail.
-        reusable = sys.platform.startswith("linux") and bool(revision[0]) and revision[-1] is not None
-        identity = (quest, session, operation)
-        previous = self._public_cuts.get(identity)
-        if reusable and previous and previous[0] == revision:
-            return previous[1]
         start = max(0, end - _PUBLIC_BYTES)
         args = dict(
             session_ref=session,
@@ -300,12 +427,7 @@ class TimelineSummarySourceReader:
             args["start"] = start
             raw = self._public_text(quest, args)
         messages = _public_messages({"root_native_session_ref": args["native"], "offset": start, "text": raw})
-        bound = {**args, "hashes": [m["content_hash"] for m in messages]} if messages else None
-        if reusable:
-            if len(self._public_cuts) >= 256:
-                self._public_cuts.pop(next(iter(self._public_cuts)))
-            self._public_cuts[identity] = revision, bound
-        return bound
+        return {**args, "hashes": [m["content_hash"] for m in messages]} if messages else None
 
     def _read_public(self, quest, b):
         raw = self._public_text(quest, b)
@@ -370,8 +492,66 @@ class TimelineSummarySourceReader:
                 return self.owners.research_memory.read_question_content(source_ref, b["hash"])
             if kind == "artifact":
                 return self._read_artifact(quest_ref, b, db)
-            if kind in {"target", "result", "note"}:
+            if kind in {"target", "result", "barrier", "goal_disposition"}:
                 return self._read_target(quest_ref, source_ref, b)
+            if kind == "goal_revision":
+                row = db.execute(
+                    text("SELECT sequence, decision_json, cause_json, decision_hash FROM rg_quest_goal_revisions "
+                         "WHERE revision_ref=:ref AND quest_ref=:q"),
+                    {"ref": b["revision_ref"], "q": quest_ref},
+                ).first()
+                if row is None or row.decision_hash != b["decision_hash"]:
+                    raise OwnerConflict("timeline_summary_goal_revision_invalid")
+                return {
+                    "revision_ref": b["revision_ref"],
+                    "sequence": row.sequence,
+                    "decision": json.loads(row.decision_json),
+                    "cause": json.loads(row.cause_json),
+                }
+            if kind == "human_guidance":
+                row = db.execute(
+                    text("SELECT guidance_json, guidance_hash, revision, status FROM hc_soft_constraints "
+                         "WHERE constraint_ref=:ref"),
+                    {"ref": b["constraint_ref"]},
+                ).first()
+                if row is None or row.guidance_hash != b["guidance_hash"]:
+                    raise OwnerConflict("timeline_summary_human_guidance_invalid")
+                guidance = json.loads(row.guidance_json)
+                mat_rows = db.execute(
+                    text("SELECT r.reference_ref, r.selection_json FROM hc_work_material_references r "
+                         "JOIN hc_work_material_submissions s USING (submission_ref) "
+                         "WHERE s.anchor_kind='guidance' AND s.anchor_ref=:ref AND s.state='ready' "
+                         "ORDER BY s.created_at, r.ordinal"),
+                    {"ref": b["constraint_ref"]},
+                ).all()
+                materials = []
+                for mr in mat_rows:
+                    sel = json.loads(mr.selection_json)
+                    materials.append({"reference_ref": mr.reference_ref, "kind": sel.get("kind"), "path": sel.get("absolute_path")})
+                return {
+                    "constraint_ref": b["constraint_ref"],
+                    "revision": row.revision,
+                    "status": row.status,
+                    "text": guidance.get("text"),
+                    "semantic_scope": guidance.get("semantic_scope"),
+                    "strength": guidance.get("strength"),
+                    "materials": materials,
+                }
+            if kind == "completion_decision":
+                row = db.execute(
+                    text("SELECT decision, decided_at, candidate_completion_json FROM hc_quest_completion_contexts "
+                         "WHERE context_ref=:ref AND quest_ref=:q"),
+                    {"ref": b["context_ref"], "q": quest_ref},
+                ).first()
+                if row is None:
+                    raise OwnerConflict("timeline_summary_completion_decision_invalid")
+                return {
+                    "context_ref": b["context_ref"],
+                    "decision": row.decision,
+                    "decided_at": row.decided_at,
+                    "reason": b.get("reason"),
+                    "candidate_completion": json.loads(row.candidate_completion_json),
+                }
             if kind == "public":
                 messages = self._read_public(quest_ref, b)
                 if [m["content_hash"] for m in messages] != b["hashes"]:
@@ -430,20 +610,6 @@ class TimelineSummarySourceReader:
             ).first()
         if row is None or row.spec_hash != b["spec_hash"]:
             raise OwnerConflict("timeline_summary_target_binding_invalid")
-        if b["kind"] == "note":
-            with self.database.read() as db:
-                stored = db.execute(
-                    text(
-                        "SELECT note_hash FROM rm_target_research_notes "
-                        "WHERE target_ref=:target AND version_ref=:version"
-                    ),
-                    {"target": target, "version": source_ref},
-                ).scalar_one_or_none()
-            if stored != b["note_hash"]:
-                raise OwnerConflict("timeline_summary_target_note_drift")
-            return self.owners.research_memory.read_question_research_note(
-                quest_ref=quest, question_ref=b["question_ref"], version_ref=source_ref
-            )
         if b["kind"] == "target":
             context = self.runtime.target_run_authorities.research_graph.query_target_research_context(
                 target_ref=target
@@ -456,23 +622,6 @@ class TimelineSummarySourceReader:
                 context["stage_request_ref"],
             ) != (target, b["question_ref"], b["plan_hash"], b["graph_ref"], b["request_ref"]):
                 raise OwnerConflict("timeline_summary_target_context_binding_invalid")
-            # Bundle notes are fixed at Target admission. The Owner selects from
-            # the original graph or one of the admitted append's predecessors.
-            notes = (context["bundle_notes_source_ref"], context["bundle_notes_source_hash"])
-            if notes != (b["initial_ref"], b["initial_hash"]):
-                with self.database.read() as db:
-                    match = db.execute(
-                        text(
-                            """SELECT 1 FROM rg_target_graph_appends a
-                        JOIN rg_target_graph_appends admitted ON admitted.graph_ref=a.graph_ref
-                        WHERE admitted.graph_ref=:graph_ref AND admitted.append_ref=:append_ref
-                        AND admitted.receipt_hash=:append_hash AND a.generation<=admitted.generation
-                        AND a.proposal_ref=:ref AND a.proposal_hash=:hash"""
-                        ),
-                        {**b, "ref": notes[0], "hash": notes[1]},
-                    ).first()
-                if match is None:
-                    raise OwnerConflict("timeline_summary_target_notes_drift")
             return {
                 k: context[k]
                 for k in (
@@ -485,6 +634,51 @@ class TimelineSummarySourceReader:
                     "bundle_notes",
                     "selection_boundary",
                 )
+            }
+        if b["kind"] == "barrier":
+            with self.database.read() as db:
+                hm = db.execute(
+                    text("SELECT handoff_json, handoff_hash FROM ar_target_handoff_manifests "
+                         "WHERE manifest_ref=:ref AND target_ref=:target"),
+                    {"ref": b["handoff_manifest_ref"], "target": target},
+                ).first()
+            if hm is None or hm.handoff_hash != b["handoff_hash"]:
+                raise OwnerConflict("timeline_summary_target_barrier_binding_invalid")
+            handoff = json.loads(hm.handoff_json)
+            return {
+                "target_ref": target,
+                "handoff_manifest_ref": b["handoff_manifest_ref"],
+                "semantic_barrier": handoff.get("terminal"),
+            }
+        if b["kind"] == "goal_disposition":
+            if b.get("handoff_manifest_ref"):
+                with self.database.read() as db:
+                    hm = db.execute(
+                        text("SELECT handoff_json, handoff_hash FROM ar_target_handoff_manifests "
+                             "WHERE manifest_ref=:ref AND target_ref=:target"),
+                        {"ref": b["handoff_manifest_ref"], "target": target},
+                    ).first()
+                if hm is None or hm.handoff_hash != b["handoff_hash"]:
+                    raise OwnerConflict("timeline_summary_target_disposition_binding_invalid")
+                handoff = json.loads(hm.handoff_json)
+                return {
+                    "target_ref": target,
+                    "handoff_manifest_ref": b["handoff_manifest_ref"],
+                    "goal_work_disposition": handoff.get("terminal"),
+                }
+            with self.database.read() as db:
+                intent = db.execute(
+                    text("SELECT decision_kind, decision_json, decision_hash FROM rg_goal_work_intents "
+                         "WHERE intent_ref=:ref AND work_ref=:target"),
+                    {"ref": b["intent_ref"], "target": target},
+                ).first()
+            if intent is None or intent.decision_hash != b["decision_hash"]:
+                raise OwnerConflict("timeline_summary_target_disposition_binding_invalid")
+            return {
+                "target_ref": target,
+                "intent_ref": b["intent_ref"],
+                "decision_kind": intent.decision_kind,
+                "decision": json.loads(intent.decision_json),
             }
         transition = self.owners.research_graph.query_target_root_commit_transition(target)
         if transition is None or (
@@ -502,10 +696,21 @@ class TimelineSummarySourceReader:
             or manifest.result_document_hash != b["result_hash"]
         ):
             raise OwnerConflict("timeline_summary_target_result_binding_invalid")
+        retained = [
+            {
+                "role": entry.role,
+                "relative_path": entry.declared_relative_path,
+                "artifact_kind": entry.artifact_kind,
+                "byte_count": entry.byte_count,
+                "version_ref": entry.binding.version_ref,
+            }
+            for entry in manifest.entries
+        ]
         result = {
             "commit_ref": source_ref,
             "manifest_ref": b["manifest_ref"],
             "result_document": manifest.result_document.as_dict(),
+            "retained_artifacts": retained,
             "research_notes": [],
         }
         for note in manifest_research_notes(manifest):
@@ -527,13 +732,13 @@ def _question_bindings(db, quest):
     )
     return {
         r["question_ref"]: _source(
-            r["content_ref"], "Accepted Question", "question", question_ref=r["question_ref"], hash=r["content_hash"]
+            r["content_ref"], "已立项研究问题", "question", question_ref=r["question_ref"], hash=r["content_hash"]
         )
         for r in _rows(db, union, quest)
     }
 
 
-def _artifact_bindings(db, quest):
+def _artifact_bindings(db, quest, foreground=None):
     result = defaultdict(list)
     rows = _rows(
         db,
@@ -542,10 +747,43 @@ def _artifact_bindings(db, quest):
         WHERE c.quest_ref=:quest ORDER BY c.created_at,s.epoch,s.stage,s.commit_ref""",
         quest,
     )
+    max_reasoning_epoch: dict[str, int] = defaultdict(int)
+    for row in rows:
+        if row["stage"] == "reasoning":
+            max_reasoning_epoch[row["cycle_ref"]] = max(max_reasoning_epoch[row["cycle_ref"]], int(row["epoch"]))
+    reassessment_cycles: set[str] = set()
+    if foreground and foreground.get("stage") == "reasoning":
+        fg_cycle = foreground.get("cycle_ref")
+        fg_epoch = int(foreground.get("epoch") or 0)
+        if fg_cycle in max_reasoning_epoch and fg_epoch > max_reasoning_epoch[fg_cycle]:
+            max_reasoning_epoch[fg_cycle] = fg_epoch
+            reassessment_cycles.add(fg_cycle)
+    rejected_contexts = _rows(
+        db,
+        "SELECT source_json, decided_at FROM hc_quest_completion_contexts "
+        "WHERE quest_ref=:quest AND decision='rejected' ORDER BY decided_at DESC",
+        quest,
+    )
+    for ctx in rejected_contexts:
+        try:
+            src = json.loads(ctx["source_json"])
+        except (TypeError, ValueError):
+            src = {}
+        c_ref = src.get("cycle_ref")
+        r_epoch = src.get("epoch")
+        if isinstance(c_ref, str) and c_ref in max_reasoning_epoch:
+            if not isinstance(r_epoch, int) or max_reasoning_epoch[c_ref] <= r_epoch:
+                reassessment_cycles.add(c_ref)
     for row in rows:
         ref = row["outcome_ref"] if row["disposition"] == "completed" else row["commit_ref"]
-        result[row["cycle_ref"], row["stage"]].append(_source(ref, row["stage"] + " outcome", "artifact", **row))
-    rows = _rows(
+        extra = {}
+        if row["stage"] == "reasoning":
+            is_latest = int(row["epoch"]) == max_reasoning_epoch[row["cycle_ref"]]
+            extra["is_latest_epoch"] = is_latest
+            extra["reassessment_pending"] = row["cycle_ref"] in reassessment_cycles
+        stage_cn = {"idea": "研究思路", "plan": "验证计划", "bundle": "实验与证据", "reasoning": "研究判断"}.get(row["stage"], row["stage"])
+        result[row["cycle_ref"], row["stage"]].append(_source(ref, f"{stage_cn}正式结果", "artifact", **row, **extra))
+    report_rows = _rows(
         db,
         """SELECT r.cycle_ref,r.question_ref,r.stage,r.request_ref,p.report_ref AS outcome_ref,p.report_hash
         FROM ar_bundle_reports p JOIN ae_stage_run_requests r ON r.request_ref=p.request_ref
@@ -554,11 +792,121 @@ def _artifact_bindings(db, quest):
         ORDER BY r.epoch""",
         quest,
     )
-    for row in rows:
+    for row in report_rows:
         result[row["cycle_ref"], "bundle"].append(
-            _source(row["outcome_ref"], "Accepted Bundle report", "artifact", commit_ref=None, **row)
+            _source(row["outcome_ref"], "实验汇总报告", "artifact", commit_ref=None, **row)
         )
-    return result
+    return result, reassessment_cycles
+
+
+def _goal_revision_bindings(db, quest):
+    rows = _rows(
+        db,
+        "SELECT revision_ref, sequence, decision_hash FROM rg_quest_goal_revisions "
+        "WHERE quest_ref=:quest AND sequence >= 2 ORDER BY sequence DESC LIMIT 1",
+        quest,
+    )
+    return [
+        _source(
+            r["revision_ref"],
+            "研究目标演进记录",
+            "goal_revision",
+            revision_ref=r["revision_ref"],
+            sequence=r["sequence"],
+            decision_hash=r["decision_hash"],
+        )
+        for r in rows
+    ]
+
+
+def _human_guidance_bindings(db, quest):
+    rows = db.execute(
+        text(
+            "SELECT constraint_ref, scope_ref, revision, guidance_json, guidance_hash "
+            "FROM hc_soft_constraints WHERE status='active' ORDER BY created_at, constraint_ref"
+        )
+    ).mappings().all()
+    matched = []
+    for r in rows:
+        try:
+            guidance = json.loads(r["guidance_json"])
+        except (TypeError, ValueError):
+            continue
+        scope = guidance.get("semantic_scope") if isinstance(guidance, dict) else None
+        in_quest = r["scope_ref"] == quest or (
+            isinstance(scope, dict) and scope.get("quest_ref") == quest
+        )
+        if in_quest:
+            matched.append(r)
+    if not matched:
+        return []
+    mat_rows = db.execute(
+        text(
+            "SELECT s.anchor_ref, r.reference_ref FROM hc_work_material_submissions s "
+            "JOIN hc_work_material_references r USING (submission_ref) "
+            "WHERE s.anchor_kind='guidance' AND s.state='ready' ORDER BY s.created_at, r.ordinal"
+        )
+    ).mappings().all()
+    materials_by_constraint: dict[str, list[str]] = defaultdict(list)
+    for mr in mat_rows:
+        materials_by_constraint[mr["anchor_ref"]].append(mr["reference_ref"])
+    return [
+        _source(
+            r["constraint_ref"],
+            "人类确认指导与材料",
+            "human_guidance",
+            constraint_ref=r["constraint_ref"],
+            revision=r["revision"],
+            guidance_hash=r["guidance_hash"],
+            material_refs=materials_by_constraint.get(r["constraint_ref"], []),
+        )
+        for r in matched
+    ]
+
+
+def _completion_decision_bindings(db, quest):
+    rows = _rows(
+        db,
+        "SELECT context_ref, source_json, decision, decided_at FROM hc_quest_completion_contexts "
+        "WHERE quest_ref=:quest AND decision IS NOT NULL ORDER BY decided_at, context_ref",
+        quest,
+    )
+    if not rows:
+        return {}
+    reasons: dict[str, str | None] = {}
+    feed_rows = db.execute(
+        text(
+            "SELECT payload_json FROM durable_feed "
+            "WHERE event_type='human_collaboration.quest_completion_decided' ORDER BY revision"
+        )
+    ).all()
+    for fr in feed_rows:
+        try:
+            payload = json.loads(fr.payload_json)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("context_ref"), str):
+            reasons[payload["context_ref"]] = payload.get("reason") if isinstance(payload.get("reason"), str) else None
+    by_cycle = defaultdict(list)
+    for r in rows:
+        try:
+            src = json.loads(r["source_json"])
+        except (TypeError, ValueError):
+            src = {}
+        c_ref = src.get("cycle_ref")
+        if isinstance(c_ref, str) and c_ref:
+            by_cycle[c_ref].append(
+                _source(
+                    r["context_ref"],
+                    "人类收口审批决定",
+                    "completion_decision",
+                    context_ref=r["context_ref"],
+                    decision=r["decision"],
+                    decided_at=r["decided_at"],
+                    reason=reasons.get(r["context_ref"]),
+                )
+            )
+    return by_cycle
 
 
 def _target_bindings(db, quest):
@@ -566,25 +914,39 @@ def _target_bindings(db, quest):
         db,
         """SELECT t.target_ref,t.spec_hash,t.append_ref,a.receipt_hash AS append_hash,g.plan_document_hash,g.graph_ref,g.request_ref,
         g.submission_ref AS initial_ref,g.target_plan_hash AS initial_hash,c.cycle_ref,c.question_ref,
-        tc.commit_ref,m.manifest_ref,m.result_document_hash
+        tc.commit_ref,COALESCE(x.manifest_ref, json_extract(tc.closure_json, '$.accepted_measurement.asset_manifest_ref')) AS manifest_ref,
+        m.result_document_hash
         FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref
         JOIN ae_cycles c ON c.cycle_ref=g.cycle_ref
         LEFT JOIN rg_target_graph_appends a ON a.append_ref=t.append_ref AND a.graph_ref=g.graph_ref
         LEFT JOIN rg_target_commits tc ON tc.target_ref=t.target_ref
         LEFT JOIN rg_target_root_measurements x ON x.target_ref=t.target_ref AND x.target_run_ref=tc.target_run_ref
-        LEFT JOIN rm_target_root_completion_manifests m ON m.manifest_ref=x.manifest_ref AND m.completion_ref=x.completion_ref
+        LEFT JOIN rm_target_root_completion_manifests m ON m.manifest_ref=COALESCE(x.manifest_ref, json_extract(tc.closure_json, '$.accepted_measurement.asset_manifest_ref'))
         WHERE c.quest_ref=:quest AND g.quest_ref=:quest ORDER BY c.created_at,t.ordinal,t.target_ref""",
         quest,
     )
-    notes = defaultdict(list)
-    for r in _rows(
+    handoffs = {}
+    for hr in _rows(
         db,
-        """SELECT n.target_ref,n.version_ref,n.note_hash FROM rm_target_research_notes n
-        JOIN rg_targets t ON n.target_ref=t.target_ref JOIN rg_target_graphs g ON t.graph_ref=g.graph_ref
-        WHERE g.quest_ref=:quest ORDER BY n.accepted_at,n.version_ref""",
+        """SELECT hm.target_ref,hm.manifest_ref,hm.handoff_json,hm.handoff_hash,hm.semantic_barrier_fact_ref
+        FROM ar_target_handoff_manifests hm
+        JOIN rg_targets t ON t.target_ref=hm.target_ref
+        JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref
+        WHERE g.quest_ref=:quest""",
         quest,
     ):
-        notes[r["target_ref"]].append(r)
+        handoffs[hr["target_ref"]] = hr
+    intents = {}
+    for ir in _rows(
+        db,
+        """SELECT i.work_ref,i.intent_ref,i.decision_kind,i.decision_hash
+        FROM rg_goal_work_intents i
+        JOIN rg_quest_goal_revisions r ON r.revision_ref=i.revision_ref
+        WHERE r.quest_ref=:quest AND i.decision_kind IN ('stop', 'do_not_start')
+        ORDER BY i.created_at, i.intent_ref""",
+        quest,
+    ):
+        intents[ir["work_ref"]] = ir
     result = defaultdict(list)
     for r in rows:
         t = r["target_ref"]
@@ -593,22 +955,61 @@ def _target_bindings(db, quest):
             k: r[k] for k in ("graph_ref", "request_ref", "initial_ref", "initial_hash", "append_ref", "append_hash")
         }
         sources = [
-            _source(t, "Target research context", "target", plan_hash=r["plan_document_hash"], **admission, **scope)
+            _source(t, "工作目标与背景", "target", plan_hash=r["plan_document_hash"], **admission, **scope)
         ]
         if r["commit_ref"]:
             sources.append(
                 _source(
                     r["commit_ref"],
-                    "Accepted Target result and research notes",
+                    "已接纳工作结果与研究笔记",
                     "result",
                     manifest_ref=r["manifest_ref"],
                     result_hash=r["result_document_hash"],
                     **scope,
                 )
             )
-        for note in notes[t]:
-            sources.append(
-                _source(note["version_ref"], "Target research note", "note", note_hash=note["note_hash"], **scope)
-            )
+        else:
+            hm = handoffs.get(t)
+            if hm is not None:
+                try:
+                    term_kind = json.loads(hm["handoff_json"]).get("terminal", {}).get("kind")
+                except (TypeError, ValueError):
+                    term_kind = None
+                if hm["semantic_barrier_fact_ref"] is not None or term_kind == "semantic_barrier":
+                    sources.append(
+                        _source(
+                            hm["manifest_ref"],
+                            "科学障碍说明",
+                            "barrier",
+                            handoff_manifest_ref=hm["manifest_ref"],
+                            handoff_hash=hm["handoff_hash"],
+                            semantic_barrier_fact_ref=hm["semantic_barrier_fact_ref"],
+                            **scope,
+                        )
+                    )
+                elif term_kind == "goal_work_disposition":
+                    sources.append(
+                        _source(
+                            hm["manifest_ref"],
+                            "目标调整停机记录",
+                            "goal_disposition",
+                            handoff_manifest_ref=hm["manifest_ref"],
+                            handoff_hash=hm["handoff_hash"],
+                            **scope,
+                        )
+                    )
+            elif t in intents:
+                ir = intents[t]
+                sources.append(
+                    _source(
+                        ir["intent_ref"],
+                        "目标调整停机记录",
+                        "goal_disposition",
+                        intent_ref=ir["intent_ref"],
+                        decision_kind=ir["decision_kind"],
+                        decision_hash=ir["decision_hash"],
+                        **scope,
+                    )
+                )
         result[r["cycle_ref"]].append((t, sources))
     return result

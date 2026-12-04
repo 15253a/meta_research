@@ -58,7 +58,7 @@ def _primary_paths(name: str, owner: str) -> tuple[tuple[str, str], ...]:
         return (("RM", topic),)
     if name.startswith("research_workspace.materials."):
         return (("RM", "Material delivery"),)
-    if name.startswith(("assistant.", "deepfetch_", "timeline.")):
+    if name.startswith(("assistant.", "deepfetch_", "recorder_sources.")):
         return (("WF", "Supporting work"),)
     if owner in {"agent_runtime", "advancement_engine"} or name.startswith(("agent_runtime.", "advancement_engine.")):
         return (("WF", "Operations and handoffs"),)

@@ -17,6 +17,7 @@ from meta_research.dataset_contract import (
     dataset_text, dataset_metadata, dataset_asset_binding,
 )
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
+from meta_research.target_run_runtime_contract import receipt_proof
 from meta_research.read_snapshot_cache import snapshot_cached
 from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, safe_json_dict, score_semantic_fields
 
@@ -217,9 +218,15 @@ class ResearchDatasetOwnerMixin:
                 "WHERE g.quest_ref=:quest AND json_extract(e.value,'$.binding.version_ref')=:version"),
                 {"quest": quest_ref, "version": version_ref}).all()
             for row in rows:
+                transition = self.query_target_root_commit_transition(row.target_ref)
+                if transition is None or row.manifest_ref != transition.canonical_terminal.asset_manifest_ref:
+                    continue
                 manifest = self._target_root_manifest_reader.query(row.manifest_ref)
-                if (manifest is not None and any(entry.binding.version_ref == version_ref for entry in manifest.entries)
-                        and self.query_target_root_commit_transition(row.target_ref) is not None):
+                if (manifest is not None and manifest.target_ref == row.target_ref
+                        and manifest.target_run_ref == transition.target_run_ref
+                        and receipt_proof(manifest.receipt, subject_ref=manifest.manifest_ref)
+                        == transition.canonical_terminal.rm_asset_receipt
+                        and any(entry.binding.version_ref == version_ref for entry in manifest.entries)):
                     return next(entry.binding for entry in manifest.entries if entry.binding.version_ref==version_ref)
         raise OwnerConflict("asset_quest_scope_invalid")
 

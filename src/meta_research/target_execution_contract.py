@@ -25,11 +25,11 @@ TARGET_NOTE_ARTIFACT_PATHS = frozenset({
     "outputs/analysis/research-note.md",
     "handoff/final-message.md",
 })
-RETAINED_ARTIFACT_ROLES = frozenset({"log", "analysis", "data", "checkpoint"})
-ASSESSMENT_QUALIFYING_ROLES = frozenset({"analysis", "data", "log"})
+RETAINED_ARTIFACT_ROLES = frozenset({"log", "analysis", "data", "checkpoint", "environment", "literature"})
+ASSESSMENT_QUALIFYING_ROLES = frozenset({"analysis", "data", "environment", "literature", "log"})
 _SEMANTIC_BARRIER_TOP_KEYS = frozenset({
     "semantic_barrier", "retained_artifacts", "notes", "schema_ref",
-    "formal_runs", "metrics", "dataset_candidates", "environment_candidates",
+    "formal_runs", "metrics", "dataset_candidates", "environment_candidates", "literature_candidates",
 })
 _SEMANTIC_BARRIER_INNER_KEYS = frozenset({
     "reason", "attempted_work", "evidence_refs", "required_changes",
@@ -104,6 +104,8 @@ def _workspace_artifact_role(relative_path: str, role_overrides: dict[str, str])
     for prefix, role in (
         ("outputs/analysis", "analysis"),
         ("outputs/data", "data"),
+        ("outputs/environments", "environment"),
+        ("outputs/literature", "literature"),
         ("logs", "log"),
         ("outputs/checkpoints", "checkpoint"),
     ):
@@ -170,7 +172,7 @@ def validate_retained_artifacts_declaration(document: dict[str, object]) -> list
                 "target_root_retained_artifacts_invalid",
                 field_path,
                 item,
-                "expected relative_path and role (log, analysis, data or checkpoint)",
+                "expected relative_path and role (log, analysis, data, environment, literature or checkpoint)",
             ))
             continue
         try:
@@ -210,7 +212,7 @@ def _utf8_byte_length(value: str) -> int | None:
 
 def _validate_semantic_barrier_section(value: dict[str, object]) -> list[DraftDeclarationIssue]:
     issues: list[DraftDeclarationIssue] = []
-    for field in ("formal_runs", "dataset_candidates", "environment_candidates"):
+    for field in ("formal_runs", "dataset_candidates", "environment_candidates", "literature_candidates"):
         if field in value and value[field] != []:
             issues.append(DraftDeclarationIssue(
                 "target_root_result_document_invalid",
@@ -466,6 +468,77 @@ def validate_target_result_draft_core(
                                 item,
                                 "expected a canonical relative workspace path",
                             ))
+        lit_candidates = value.get("literature_candidates", [])
+        if not isinstance(lit_candidates, list):
+            issues.append(DraftDeclarationIssue(
+                "target_root_declaration_invalid",
+                "$.literature_candidates",
+                lit_candidates,
+                "expected a list of declarations",
+            ))
+        else:
+            for index, candidate in enumerate(lit_candidates):
+                path = f"$.literature_candidates[{index}]"
+                if not isinstance(candidate, dict):
+                    issues.append(DraftDeclarationIssue(
+                        "target_root_declaration_invalid",
+                        path,
+                        candidate,
+                        "expected an object with title, source, fulltext_status, reading_summary and optional artifact_path",
+                    ))
+                    continue
+                for key in ("title", "source", "reading_summary"):
+                    item = candidate.get(key)
+                    if not isinstance(item, str) or not item.strip():
+                        issues.append(DraftDeclarationIssue(
+                            "target_root_declaration_invalid",
+                            path + "." + key,
+                            item,
+                            "expected a nonempty string describing the literature candidate",
+                        ))
+                if "record_ref" in candidate and candidate["record_ref"] is not None:
+                    rec = candidate["record_ref"]
+                    if not isinstance(rec, str) or not rec.strip():
+                        issues.append(DraftDeclarationIssue(
+                            "target_root_declaration_invalid",
+                            path + ".record_ref",
+                            rec,
+                            "expected a nonempty string record_ref when provided",
+                        ))
+                fulltext_status = candidate.get("fulltext_status")
+                if fulltext_status not in {"obtained", "missing", "waiting_user"}:
+                    issues.append(DraftDeclarationIssue(
+                        "target_root_declaration_invalid",
+                        path + ".fulltext_status",
+                        fulltext_status,
+                        "expected fulltext_status to be 'obtained', 'missing', or 'waiting_user'",
+                    ))
+                artifact_path = candidate.get("artifact_path")
+                if fulltext_status == "obtained":
+                    if not isinstance(artifact_path, str) or not artifact_path.strip():
+                        issues.append(DraftDeclarationIssue(
+                            "target_root_declaration_invalid",
+                            path + ".artifact_path",
+                            artifact_path,
+                            "expected a nonempty relative workspace path when fulltext_status is 'obtained'",
+                        ))
+                    else:
+                        try:
+                            validate_bundle_relative_path(artifact_path)
+                        except TargetImplementationBundleError:
+                            issues.append(DraftDeclarationIssue(
+                                "target_root_declaration_invalid",
+                                path + ".artifact_path",
+                                artifact_path,
+                                "expected a canonical relative workspace path",
+                            ))
+                elif artifact_path is not None:
+                    issues.append(DraftDeclarationIssue(
+                        "target_root_declaration_invalid",
+                        path + ".artifact_path",
+                        artifact_path,
+                        "expected artifact_path to be omitted or null unless fulltext_status is 'obtained'",
+                    ))
 
         if work and check_metrics_against_protocol:
             check = check_primary_metric_keys(
@@ -584,7 +657,7 @@ def validate_target_result_draft_core(
                             f"$.formal_runs[run_key={run['run_key']!r}].evaluations[attempt_key={attempt['attempt_key']!r}]",
                             attempt_metrics,
                             "executed assessment with empty metrics {} requires a nonempty summary (1..4000 chars) "
-                            "or at least one non-empty non-Target-note artifact in artifact_paths with role analysis, data, or log",
+                            "or at least one non-empty non-Target-note artifact in artifact_paths with role analysis, data, environment, literature, or log",
                         ))
 
     encoded: bytes | None = None

@@ -23,15 +23,49 @@ MAX_BATCH_BYTES = 240_000
 GENERATION_TIMEOUT_SECONDS = 900
 DEFAULT_SCAN_SECONDS = 300
 MAX_SCAN_SECONDS = 7200
+MILESTONE_WAKE_DELAY_SECONDS = 10.0
+MAX_NODE_RETRIES = 3
 SESSION_CALL_LIMIT = 3
 # Version the prose policy independently from scheduling instructions. Preserve
 # the original policy hash so a cadence-only update does not regenerate history.
 # Change this value when the factual summarization policy itself changes.
 SUMMARY_CONTENT_VERSION = 'research-recorder-cycle-focus-plain-language-20261114'
+_EMPTY_SENTENCE = {
+    "zh": "暂时没有这个阶段的工作记录。",
+    "en": "No work has been recorded for this stage yet.",
+}
 
 
-def _scan_interval(value):
-    return value if type(value) is int and DEFAULT_SCAN_SECONDS <= value <= MAX_SCAN_SECONDS else DEFAULT_SCAN_SECONDS
+def _is_truly_empty_stage(node: dict) -> bool:
+    if node.get("kind") != "stage":
+        return False
+    sources = node.get("sources") or []
+    stage_source = next((s for s in sources if s.get("ref") == node.get("node_key")), None)
+    if stage_source is None:
+        return False
+    stage_binding = stage_source.get("binding") or {}
+    if (
+        stage_binding.get("kind") != "stage"
+        or stage_binding.get("stage") != node.get("stage")
+        or stage_binding.get("artifacts") != []
+        or stage_binding.get("target_count", 0) != 0
+        or "current" not in stage_binding
+        or stage_binding["current"] is not None
+    ):
+        return False
+    return not any(
+        (s.get("binding") or {}).get("kind")
+        in {"artifact", "target", "result", "barrier", "goal_disposition", "public", "session"}
+        for s in sources
+    )
+
+
+def _empty_stage_sources(node: dict) -> list[dict]:
+    sources = node.get("sources") or []
+    cycle_ref = node.get("cycle_ref")
+    preferred = [s for s in sources if s.get("ref") == cycle_ref]
+    chosen = preferred or [s for s in sources if s.get("ref") == node.get("node_key")]
+    return [{k: s[k] for k in ("ref", "label") if k in s} for s in chosen[:1]]
 
 
 def _json(value: Any) -> str:
@@ -81,15 +115,6 @@ class TimelineSummaryStore:
                         CREATE UNIQUE INDEX IF NOT EXISTS one_active_job_per_quest
                             ON jobs(quest_ref) WHERE status='active';
                     """)
-                    db.execute('BEGIN IMMEDIATE')
-                    columns = {row['name'] for row in db.execute('PRAGMA table_info(quests)')}
-                    if 'session_call_count' not in columns:
-                        db.execute('ALTER TABLE quests ADD COLUMN session_call_count INTEGER NOT NULL DEFAULT 0')
-                        # The old root's usage is unknown. Recover any active
-                        # operation unchanged, then start a fresh root next time.
-                        db.execute('UPDATE quests SET session_call_count=? WHERE native_session_ref IS NOT NULL',
-                                   (SESSION_CALL_LIMIT,))
-                    db.commit()
                     self._initialized = True
                 db.execute('BEGIN IMMEDIATE')
                 yield db
@@ -98,8 +123,9 @@ class TimelineSummaryStore:
     def _bump(db, quest_ref: str):
         db.execute("UPDATE quests SET revision=revision+1 WHERE quest_ref=?", (quest_ref,))
 
-    def sync(self, quest_ref: str, nodes: list[dict], now: float) -> bool:
+    def sync(self, quest_ref: str, nodes: list[dict], now: float, language: str = "zh") -> bool:
         """Replace the observed source cut, preserving prior generated sentences."""
+        empty_text = _EMPTY_SENTENCE.get(language, _EMPTY_SENTENCE["zh"])
         with self._write() as db:
             db.execute("INSERT OR IGNORE INTO quests(quest_ref) VALUES (?)", (quest_ref,))
             previous = {row['node_key']: row for row in db.execute(
@@ -120,17 +146,38 @@ class TimelineSummaryStore:
                         'changed_source_refs': [ref for ref, source in incoming.items() if prior.get(ref) != source],
                         'removed_source_refs': [ref for ref in prior if ref not in incoming],
                     }}
+                is_empty_stage = _is_truly_empty_stage(node)
                 if old is None:
-                    db.execute("""INSERT INTO nodes
-                        (quest_ref,node_key,source_hash,source_revision,node_json,status)
-                        VALUES (?,?,?,1,?,'pending')""",
-                        (quest_ref, key, node['source_hash'], _json(node)))
+                    if is_empty_stage:
+                        db.execute("""INSERT INTO nodes
+                            (quest_ref,node_key,source_hash,source_revision,node_json,
+                             summary,summary_kind,milestone,summary_source_hash,summary_source_revision,
+                             summary_sources_json,updated_at,status)
+                            VALUES (?,?,?,1,?,?, 'insufficient_evidence',0,?,1,?,?,'ready')""",
+                            (quest_ref, key, node['source_hash'], _json(node),
+                             empty_text, node['source_hash'], _json(_empty_stage_sources(node)), now))
+                    else:
+                        db.execute("""INSERT INTO nodes
+                            (quest_ref,node_key,source_hash,source_revision,node_json,status)
+                            VALUES (?,?,?,1,?,'pending')""",
+                            (quest_ref, key, node['source_hash'], _json(node)))
                     changed = True
                 elif old['source_hash'] != node['source_hash'] or not old['active']:
-                    db.execute("""UPDATE nodes SET source_hash=?,source_revision=source_revision+1,
-                        node_json=?,status='pending',retry_at=0,failures=0,active=1
-                        WHERE quest_ref=? AND node_key=?""",
-                        (node['source_hash'], _json(node), quest_ref, key))
+                    next_rev = old['source_revision'] + 1
+                    if is_empty_stage:
+                        db.execute("""UPDATE nodes SET source_hash=?,source_revision=?,
+                            node_json=?,summary=?,summary_kind='insufficient_evidence',milestone=0,
+                            summary_source_hash=?,summary_source_revision=?,summary_sources_json=?,
+                            updated_at=?,status='ready',retry_at=0,failures=0,active=1
+                            WHERE quest_ref=? AND node_key=?""",
+                            (node['source_hash'], next_rev, _json(node), empty_text,
+                             node['source_hash'], next_rev, _json(_empty_stage_sources(node)),
+                             now, quest_ref, key))
+                    else:
+                        db.execute("""UPDATE nodes SET source_hash=?,source_revision=?,
+                            node_json=?,status='pending',retry_at=0,failures=0,active=1
+                            WHERE quest_ref=? AND node_key=?""",
+                            (node['source_hash'], next_rev, _json(node), quest_ref, key))
                     changed = True
             for key, old in previous.items():
                 if key not in seen and old['active']:
@@ -240,19 +287,29 @@ class TimelineSummaryStore:
     def scan_schedule(self, quest_ref: str) -> tuple[float, int]:
         with self._write() as db:
             row = db.execute('SELECT next_scan_at,scan_interval_seconds FROM quests WHERE quest_ref=?', (quest_ref,)).fetchone()
-            return (row['next_scan_at'], _scan_interval(row['scan_interval_seconds'])) if row else (0, DEFAULT_SCAN_SECONDS)
+            return (row['next_scan_at'], row['scan_interval_seconds'] or DEFAULT_SCAN_SECONDS) if row else (0, DEFAULT_SCAN_SECONDS)
 
-    def schedule_scan(self, quest_ref: str, now: float, seconds: int | None = None) -> float:
+    def schedule_scan(self, quest_ref: str, now: float, seconds: float | None = None) -> float:
         with self._write() as db:
             db.execute('INSERT OR IGNORE INTO quests(quest_ref) VALUES (?)', (quest_ref,))
-            if seconds is None:
-                seconds = db.execute('SELECT scan_interval_seconds FROM quests WHERE quest_ref=?', (quest_ref,)).fetchone()[0]
-            seconds = _scan_interval(seconds)
-            db.execute('UPDATE quests SET next_scan_at=?,scan_interval_seconds=? WHERE quest_ref=?', (now + seconds, seconds, quest_ref))
-            return now + seconds
+            delay = float(DEFAULT_SCAN_SECONDS) if seconds is None else max(0.0, float(seconds))
+            deadline = now + delay
+            db.execute('UPDATE quests SET next_scan_at=?,scan_interval_seconds=? WHERE quest_ref=?',
+                       (deadline, int(delay), quest_ref))
+            return deadline
+
+    def wake_scan(self, quest_ref: str, now: float, delay_seconds: float = MILESTONE_WAKE_DELAY_SECONDS) -> float:
+        with self._write() as db:
+            db.execute('INSERT OR IGNORE INTO quests(quest_ref) VALUES (?)', (quest_ref,))
+            row = db.execute('SELECT next_scan_at FROM quests WHERE quest_ref=?', (quest_ref,)).fetchone()
+            target = now + max(0.0, float(delay_seconds))
+            existing = row['next_scan_at'] if row is not None else 0.0
+            deadline = target if existing <= 0 else min(existing, target)
+            db.execute('UPDATE quests SET next_scan_at=? WHERE quest_ref=?', (deadline, quest_ref))
+            return deadline
 
     def publish(self, job: dict, summaries: list[dict], native_session_ref: str, now: float,
-                next_scan_seconds: int = DEFAULT_SCAN_SECONDS, *, failures: dict | None = None):
+                *, failures: dict | None = None):
         with self._write() as db:
             state = db.execute("SELECT status FROM jobs WHERE job_ref=?", (job['job_ref'],)).fetchone()
             if state is None or state['status'] != 'active':
@@ -281,29 +338,26 @@ class TimelineSummaryStore:
                     WHERE quest_ref=? AND node_key=?""",
                     (result['summary'], result.get('summary_kind', 'process'), bool(result.get('milestone', False)), result['source_hash'], node['source_revision'], _json(sources), now,
                      'ready' if latest else 'pending', job['quest_ref'], node['node_key']))
-            seconds = _scan_interval(next_scan_seconds)
             quest = db.execute('SELECT * FROM quests WHERE quest_ref=?', (job['quest_ref'],)).fetchone()
             observation = job['observed_at']
             same_cut = observation == quest['observed_at']
-            first_decision = same_cut and quest['scan_decision_observed_at'] != observation
-            if first_decision:
-                deadline = now + seconds
-            else:
-                # Several batches may summarize the same scan. A later batch
-                # about old work cannot postpone an earlier urgent decision.
-                seconds = min(seconds, _scan_interval(quest['scan_interval_seconds']))
-                deadline = min(quest['next_scan_at'], now + seconds)
+            fallback = now + DEFAULT_SCAN_SECONDS
+            existing_deadline = quest['next_scan_at'] if quest['next_scan_at'] > 0 else fallback
+            deadline = min(existing_deadline, fallback) if existing_deadline > now else fallback
             decision_cut = observation if same_cut else quest['scan_decision_observed_at']
             self._record_call(db, job['quest_ref'], native_session_ref)
             db.execute('''UPDATE quests SET scan_interval_seconds=?,next_scan_at=?,
                 scan_decision_observed_at=? WHERE quest_ref=?''',
-                (seconds, deadline, decision_cut, job['quest_ref']))
+                (DEFAULT_SCAN_SECONDS, deadline, decision_cut, job['quest_ref']))
             # Settle the original provider operation before scheduling corrections.
             # Distinct operation IDs keep its durable spool recoverable until this
             # transaction commits, even if the process stops before spool cleanup.
             db.execute("UPDATE jobs SET status=?,error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
                        ('failed' if failures else 'completed',
                         'timeline_summary_output_invalid' if failures else None, native_session_ref, job['job_ref']))
+            retry_nodes = []
+            retry_codes = []
+            min_retry_at = None
             for key, feedback in (failures or {}).items():
                 node = requested[key]
                 current = db.execute('SELECT * FROM nodes WHERE quest_ref=? AND node_key=?',
@@ -313,20 +367,27 @@ class TimelineSummaryStore:
                         or current['source_hash'] != node['source_hash']):
                     continue
                 count = current['failures'] + 1
+                if count >= MAX_NODE_RETRIES:
+                    db.execute("UPDATE nodes SET status='failed',failures=?,retry_at=0 WHERE quest_ref=? AND node_key=?",
+                               (count, job['quest_ref'], key))
+                    continue
                 # Give newly actionable feedback one immediate correction. A
                 # repeated bad response retains the existing bounded backoff.
                 delay = 0 if not node.get('retry_feedback') else min(
                     MAX_SCAN_SECONDS, DEFAULT_SCAN_SECONDS * 2 ** min(max(count - 2, 0), 5))
                 retry_at = now + delay
-                retry_node = {**node, 'retry_feedback': feedback}
-                request = {'nodes': [retry_node], 'native_session_ref': native_session_ref,
-                           'observed_at': job['observed_at'], 'output_language': job['output_language']}
+                min_retry_at = retry_at if min_retry_at is None else min(min_retry_at, retry_at)
+                retry_codes.append(feedback['code'])
                 db.execute("UPDATE nodes SET status='failed',failures=?,retry_at=? WHERE quest_ref=? AND node_key=?",
                            (count, retry_at, job['quest_ref'], key))
+                retry_nodes.append({**node, 'retry_feedback': feedback})
+            if retry_nodes:
+                request = {'nodes': retry_nodes, 'native_session_ref': native_session_ref,
+                           'observed_at': job['observed_at'], 'output_language': job['output_language']}
                 db.execute("""INSERT INTO jobs(job_ref,quest_ref,request_json,status,created_at,error_code,retry_at,native_session_ref)
                     VALUES (?,?,?,'queued',?,?,?,?)""",
                     ('timeline-summary-' + uuid.uuid4().hex, job['quest_ref'], _json(request), now,
-                     feedback['code'], retry_at, native_session_ref))
+                     retry_codes[0], min_retry_at, native_session_ref))
             self._bump(db, job['quest_ref'])
 
     def fail(self, job: dict, code: str, now: float, native_session_ref: str | None = None, *, terminal: bool = False):
@@ -335,25 +396,38 @@ class TimelineSummaryStore:
             if state is None or state['status'] != 'active':
                 return
             retry_at = now + DEFAULT_SCAN_SECONDS
+            retryable_nodes = []
             for node in job['nodes']:
                 current = db.execute("SELECT source_hash,failures FROM nodes WHERE quest_ref=? AND node_key=?",
                                      (job['quest_ref'], node['node_key'])).fetchone()
                 if current is None or current['source_hash'] != node['source_hash']:
                     continue
                 failures = current['failures'] + 1
+                if failures >= MAX_NODE_RETRIES:
+                    db.execute("""UPDATE nodes SET status='failed',failures=?,retry_at=0
+                        WHERE quest_ref=? AND node_key=?""",
+                        (failures, job['quest_ref'], node['node_key']))
+                    continue
                 retry_at = max(retry_at, now + min(MAX_SCAN_SECONDS, DEFAULT_SCAN_SECONDS * 2 ** min(failures - 1, 5)))
                 db.execute("""UPDATE nodes SET status='failed',failures=?,retry_at=?
                     WHERE quest_ref=? AND node_key=?""",
                     (failures, retry_at, job['quest_ref'], node['node_key']))
+                retryable_nodes.append(node)
             if terminal:
                 native_session_ref = native_session_ref or job['native_session_ref']
                 self._record_call(db, job['quest_ref'], native_session_ref)
             elif native_session_ref:
                 db.execute("UPDATE quests SET native_session_ref=? WHERE quest_ref=?", (native_session_ref, job['quest_ref']))
-            request = {key: job[key] for key in ('nodes', 'native_session_ref', 'observed_at', 'output_language')}
-            if native_session_ref:
-                request['native_session_ref'] = native_session_ref
-            if terminal:
+            request = {
+                'nodes': retryable_nodes,
+                'native_session_ref': native_session_ref if native_session_ref else job['native_session_ref'],
+                'observed_at': job['observed_at'],
+                'output_language': job['output_language'],
+            }
+            if not retryable_nodes:
+                db.execute("UPDATE jobs SET status='failed',error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
+                           (code, native_session_ref, job['job_ref']))
+            elif terminal:
                 # Keep an immutable terminal operation if spool cleanup fails.
                 # The next call retains this basis under a fresh operation ID.
                 db.execute("UPDATE jobs SET status='failed',error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
@@ -385,6 +459,7 @@ class TimelineSummaryStore:
                 node = json.loads(row['node_json'])
                 result['nodes'].append({
                     **{key: node.get(key) for key in ('node_key','kind','question_ref','cycle_ref','stage','target_ref')},
+                    **({'reassessment_pending': bool(node['reassessment_pending'])} if 'reassessment_pending' in node else {}),
                     'summary': row['summary'], 'status': row['status'], 'source_hash': row['source_hash'],
                     'summary_kind': row['summary_kind'], 'milestone': bool(row['milestone']),
                     'summarized_source_hash': row['summary_source_hash'], 'updated_at': row['updated_at'],
@@ -402,6 +477,9 @@ class TimelineSummaryService:
         self._provider = None
         self._clock, self._language, self._prompt_version = clock, language, prompt_version
         self._next_scan: dict[str, float] = {}
+        self._woken_quests: set[str] = set()
+        self._last_feed_revision: int | None = None
+        self._scan_lock = threading.Lock()
         self._operation_lock = threading.Lock()
         self._stopped = False
         self.last_error: str | None = None
@@ -409,15 +487,28 @@ class TimelineSummaryService:
     def query(self, quest_ref: str) -> dict:
         return self.store.query(quest_ref)
 
+    def notify_milestone(self, quest_ref: str, *, delay_seconds: float = MILESTONE_WAKE_DELAY_SECONDS) -> float:
+        now = self._clock()
+        deadline = self.store.wake_scan(quest_ref, now, delay_seconds=delay_seconds)
+        with self._scan_lock:
+            existing = self._next_scan.get(quest_ref)
+            self._next_scan[quest_ref] = deadline if existing is None or existing <= 0 else min(existing, deadline)
+            self._woken_quests.add(quest_ref)
+            return self._next_scan[quest_ref]
+
     def _observe(self, quest_ref: str, now: float):
         # Reserve the next scan before I/O, so a failed post-generation read
         # cannot turn a publication retry into repeated source scans.
-        self._next_scan[quest_ref] = self.store.schedule_scan(quest_ref, now)
+        reserved = self.store.schedule_scan(quest_ref, now)
+        with self._scan_lock:
+            self._next_scan[quest_ref] = reserved
+            self._woken_quests.discard(quest_ref)
         nodes = self.reader.read(quest_ref)
-        version = {'language': self._language(), 'prompt': self._prompt_version()}
+        language = self._language()
+        version = {'language': language, 'prompt': self._prompt_version()}
         for node in nodes:
             node['source_hash'] = canonical_hash({'source': node['source_hash'], **version})
-        changed = self.store.sync(quest_ref, nodes, now)
+        changed = self.store.sync(quest_ref, nodes, now, language=language)
         return changed
 
     def _finish(self, job: dict):
@@ -430,24 +521,45 @@ class TimelineSummaryService:
             except Exception:
                 pass  # Cleanup must never undo a published summary.
 
+    def _poll_milestone_feed(self):
+        watcher = getattr(self.reader, 'milestone_quests_since', None)
+        if not callable(watcher):
+            return
+        try:
+            latest_rev, quests = watcher(self._last_feed_revision)
+        except Exception:
+            return
+        self._last_feed_revision = latest_rev
+        for quest_ref in quests:
+            self.notify_milestone(quest_ref)
+
     def process_once(self) -> bool:
         from meta_research.timeline_summary_provider import TimelineSummaryBatchError
 
         if self._stopped or not self._operation_lock.acquire(blocking=False):
             return False
         try:
+            self._poll_milestone_feed()
             now = self._clock()
+            active_check = getattr(self.reader, 'is_quest_active', None)
             for quest_ref in self.reader.quest_refs():
-                if quest_ref not in self._next_scan:
-                    self._next_scan[quest_ref] = self.store.scan_schedule(quest_ref)[0]
-                if self._next_scan[quest_ref] <= now:
+                with self._scan_lock:
+                    if quest_ref not in self._next_scan:
+                        self._next_scan[quest_ref] = self.store.scan_schedule(quest_ref)[0]
+                    due_at = self._next_scan[quest_ref]
+                    woken = quest_ref in self._woken_quests
+                if due_at <= now:
+                    if due_at > 0 and not woken and callable(active_check) and not active_check(quest_ref):
+                        continue
                     try:
                         self._observe(quest_ref, now)
                     except Exception as error:
                         # One temporarily unreadable project must not starve
                         # the recorder's other projects or its durable jobs.
                         self.last_error = getattr(error, 'code', 'timeline_summary_source_unavailable')
-                        self._next_scan[quest_ref] = self.store.schedule_scan(quest_ref, now, DEFAULT_SCAN_SECONDS)
+                        reserved = self.store.schedule_scan(quest_ref, now, DEFAULT_SCAN_SECONDS)
+                        with self._scan_lock:
+                            self._next_scan[quest_ref] = reserved
             job = self.store.claim(now, self._language())
             if job is None or self._stopped:
                 return False
@@ -469,10 +581,10 @@ class TimelineSummaryService:
                         self.store.defer(job, now + 30)
                     return False
                 if state == 'terminal':
-                    summaries, native, next_scan_seconds = self._provider.recover_summaries(job)
+                    summaries, native = self._provider.recover_summaries(job)
                 else:
                     job = self.store.prepare_invocation(job)
-                    summaries, native, next_scan_seconds = self._provider.summarize(
+                    summaries, native = self._provider.summarize(
                         quest_ref=job['quest_ref'], nodes=job['nodes'], native_session_ref=job['native_session_ref'],
                         job_ref=job['job_ref'], output_language=job['output_language'], observed_at=job['observed_at'])
                 if self._stopped:
@@ -481,7 +593,7 @@ class TimelineSummaryService:
                 if self._stopped:
                     return False
                 summaries, native = error.summaries, error.native_session_ref
-                next_scan_seconds, failures = error.next_scan_seconds, error.failures
+                failures = error.failures
             except Exception as error:
                 code = getattr(error, 'code', 'timeline_summary_generation_unavailable')
                 self.last_error = code
@@ -507,10 +619,15 @@ class TimelineSummaryService:
                 # Every sentence retains the exact snapshot it summarizes.
                 # Keep the durable job active if collection/storage is down:
                 # the provider replays the finished result without a new call.
-                if self._next_scan.get(job['quest_ref'], 0) <= self._clock():
+                with self._scan_lock:
+                    due_at = self._next_scan.get(job['quest_ref'], 0)
+                if due_at <= self._clock():
                     self._observe(job['quest_ref'], self._clock())
-                self.store.publish(job, summaries, native, self._clock(), next_scan_seconds, failures=failures)
-                self._next_scan[job['quest_ref']] = self.store.scan_schedule(job['quest_ref'])[0]
+                self.store.publish(job, summaries, native, self._clock(), failures=failures)
+                scheduled = self.store.scan_schedule(job['quest_ref'])[0]
+                with self._scan_lock:
+                    existing = self._next_scan.get(job['quest_ref'])
+                    self._next_scan[job['quest_ref']] = scheduled if existing is None or existing <= 0 else min(existing, scheduled)
             except Exception as error:
                 self.last_error = getattr(error, 'code', 'timeline_summary_publication_unavailable')
                 self.store.defer(job, self._clock() + 30)

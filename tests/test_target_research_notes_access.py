@@ -100,7 +100,7 @@ def test_current_target_reads_own_saved_note_through_real_mcp_without_stage_cont
         })
         assert not catalog_page.get("isError"), catalog_page
         operation_names = {item["operation_id"] for item in catalog_page["structuredContent"]["items"]}
-        assert {"research_graph.questions.page", "research_graph.formal_results.read",
+        assert {"research_graph.questions.page", "research_graph.baselines.page",
                 "research_memory.content.read", "research_memory.research_notes.read"} <= operation_names
         for operation_id in ("research_graph.formal_results.read", "research_memory.content.read"):
             contract = full_call("tools.contracts.read", {"operation_id": operation_id})
@@ -180,8 +180,6 @@ def note_catalog():
             "CREATE TABLE rg_target_graphs(graph_ref TEXT,quest_ref TEXT)",
             "CREATE TABLE rg_targets(target_ref TEXT,graph_ref TEXT)",
             "CREATE TABLE rg_target_commits(commit_ref TEXT,target_ref TEXT)",
-            "CREATE TABLE rm_target_research_notes(target_ref TEXT,version_ref TEXT,accepted_at REAL,completion_ref TEXT,source_evidence_ref TEXT,source_evidence_hash TEXT,note_json TEXT,note_hash TEXT)",
-            "CREATE TABLE ar_target_root_completions(completion_ref TEXT,evidence_ref TEXT,evidence_content_hash TEXT)",
             "CREATE TABLE rm_target_root_completion_manifests(manifest_ref TEXT,target_ref TEXT,entries_json TEXT,entries_hash TEXT,accepted_at REAL)",
         ):
             connection.execute(text(statement))
@@ -199,11 +197,12 @@ def note_catalog():
                     "summary": {"text": body.decode()}}
                 assets[version] = (NS(asset_ref=note["asset_ref"], content_hash=content_hash,
                     manifest_hash=content_hash), body)
-                connection.execute(text("INSERT INTO ar_target_root_completions VALUES (:ref,:ref,:hash)"),
-                    {"ref": version, "hash": content_hash})
-                connection.execute(text("INSERT INTO rm_target_research_notes VALUES (:target,:ref,:at,:ref,:ref,:hash,:note,:note_hash)"),
-                    {"target": target, "ref": version, "at": i, "hash": content_hash,
-                     "note": canonical_json(note), "note_hash": canonical_hash(note)})
+                entry = {"declared_relative_path": "outputs/analysis/research-note.md", "research_note": note,
+                    "binding": {"asset_ref": note["asset_ref"], "version_ref": version,
+                        "content_hash": content_hash, "manifest_hash": content_hash}}
+                connection.execute(text("INSERT INTO rm_target_root_completion_manifests VALUES (:mref,:target,:entries,:hash,:at)"),
+                    {"mref": "manifest-" + version, "target": target,
+                     "entries": canonical_json([entry]), "hash": canonical_hash([entry]), "at": float(i)})
     class Database:
         @contextmanager
         def read(self):

@@ -126,7 +126,7 @@ def _artifact_paths(value):
         error.feedback = (
             'Run and Evaluation artifact_paths must be a list of distinct canonical '
             'relative workspace paths, without traversal, absolute prefixes or unsupported characters. '
-            'Use the exact existing log, analysis or data files or directories produced by that work. '
+            'Use the exact existing log, analysis, data, environment or literature files or directories produced by that work. '
             'Correct the declaration, preserve all files and finish another normal root turn.'
         )
         raise error from cause
@@ -1530,7 +1530,7 @@ def _recorded_subject_artifacts(connection, items, entries):
     """Read accepted production selections when replaying historical work."""
     by_version = {}
     for entry in entries:
-        if entry['role'] in {'log', 'analysis', 'data'}:
+        if entry['role'] in {'log', 'analysis', 'data', 'environment', 'literature'}:
             by_version.setdefault(entry['binding']['version_ref'], []).append(entry['declared_relative_path'])
     if not by_version:
         return {}
@@ -1546,7 +1546,7 @@ def _recorded_subject_artifacts(connection, items, entries):
         '(SELECT a.from_subject_ref FROM rg_experiment_asset_role_adjustments a '
         'WHERE a.role_ref=r.role_ref ORDER BY a.accepted_at,a.rowid LIMIT 1) AS _adjusted_from_ref '
         'FROM rg_experiment_asset_roles r WHERE r.version_ref IN (' + placeholders + ') '
-        "AND r.role IN ('log_asset','analysis_asset','data_asset') "
+        "AND r.role IN ('log_asset','analysis_asset','data_asset','environment_asset','literature_asset') "
         'ORDER BY r.role,r.ordinal,r.accepted_at,r.role_ref'), parameters).all()
     defaults = {}
     for row in rows:
@@ -1594,7 +1594,7 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
             "(SELECT a.from_subject_ref FROM rg_experiment_asset_role_adjustments a "
             "WHERE a.role_ref=r.role_ref ORDER BY a.accepted_at, a.rowid LIMIT 1) "
             "AS _adjusted_from_ref FROM rg_experiment_asset_roles r WHERE r.subject_kind=:kind "
-            "AND r.subject_ref=:ref AND r.role IN ('log_asset','analysis_asset','data_asset') ORDER BY r.role,r.ordinal,r.accepted_at,r.role_ref"),
+            "AND r.subject_ref=:ref AND r.role IN ('log_asset','analysis_asset','data_asset','environment_asset','literature_asset') ORDER BY r.role,r.ordinal,r.accepted_at,r.role_ref"),
             {'kind': subject_kind, 'ref': subject_ref}).mappings().all()
         for row in rows:
             _accepted_asset_role_for_replay(connection, SimpleNamespace(**row))
@@ -1642,7 +1642,13 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
         if dependency in retained:
             continue
         retained.add(dependency)
-        role = {'log': 'log_asset', 'analysis': 'analysis_asset', 'data': 'data_asset'}[entry['role']]
+        role = {
+            'log': 'log_asset',
+            'analysis': 'analysis_asset',
+            'data': 'data_asset',
+            'environment': 'environment_asset',
+            'literature': 'literature_asset',
+        }[entry['role']]
         ordinal = ordinals.get(role, 0)
         ordinals[role] = ordinal + 1
         role_ref = _artifact_role_ref(subject_kind, subject_ref, entry)
@@ -1659,7 +1665,7 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
     adjusted = {row[0] for row in connection.execute(text(
         'SELECT role_ref FROM rg_experiment_asset_role_adjustments'))}
     actual = connection.execute(text("SELECT role_ref,version_ref FROM rg_experiment_asset_roles WHERE subject_kind=:kind "
-        "AND subject_ref=:ref AND role IN ('log_asset','analysis_asset','data_asset')"),
+        "AND subject_ref=:ref AND role IN ('log_asset','analysis_asset','data_asset','environment_asset','literature_asset')"),
         {'kind': subject_kind, 'ref': subject_ref}).all()
     # Roles whose current attribution was legitimately corrected by a later
     # Owner adjustment no longer participate in this subject's set comparison
@@ -1672,7 +1678,7 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
 
 
 def _selected_subject_artifacts(entries, paths, *, verify_only=False):
-    eligible = [entry for entry in entries if entry['role'] in {'log', 'analysis', 'data'}
+    eligible = [entry for entry in entries if entry['role'] in {'log', 'analysis', 'data', 'environment', 'literature'}
                 and entry['declared_relative_path'] != 'handoff/final-message.md']
     if paths is None:
         return []
@@ -1681,7 +1687,7 @@ def _selected_subject_artifacts(entries, paths, *, verify_only=False):
         missing = [path for path in paths if path not in available]
         raise target_content_issue(
             'target_formal_artifact_path_not_bound',
-            f'Declared artifact_paths {missing!r} are not bound to retained log/analysis/data artifacts '
+            f'Declared artifact_paths {missing!r} are not bound to retained log/analysis/data/environment/literature artifacts '
             'in the completion manifest. Ensure those paths are retained or fix artifact_paths.',
             verify_only=verify_only,
         )
@@ -1888,7 +1894,7 @@ def query_target_formal_results(connection, target_ref):
 def _verify_declared_subject_artifact_bindings(work, entries):
     """Reject revisable new-work selections before the formal write transaction."""
     available = {entry['declared_relative_path'] for entry in entries
-                 if entry['role'] in {'log', 'analysis', 'data'}
+                 if entry['role'] in {'log', 'analysis', 'data', 'environment', 'literature'}
                  and entry['declared_relative_path'] != 'handoff/final-message.md'}
     for run, attempt in work:
         for kind, producer, reuse_key in (
@@ -1905,7 +1911,7 @@ def _verify_declared_subject_artifact_bindings(work, entries):
                 for selected in missing))
             error = TargetContentIssue('target_root_commit_domain_invalid')
             error.feedback = (
-                kind + ' artifact_paths are not bound to exact retained log, analysis or data assets: '
+                kind + ' artifact_paths are not bound to exact retained log, analysis, data, environment or literature assets: '
                 + canonical_json(missing[:8]) + '. '
                 + ('The immutable completion selected a different directory boundary at '
                    + canonical_json(related[:8]) + '. First confirm that each declared workspace path '
@@ -1913,7 +1919,7 @@ def _verify_declared_subject_artifact_bindings(work, entries):
                    'unchanged and finish another normal root turn; the host will freeze the new '
                    'completion at those exact file or directory boundaries. '
                    if related else
-                   'Check that each path exists as a retained log, analysis or data asset '
+                   'Check that each path exists as a retained log, analysis, data, environment or literature asset '
                    'and belongs to this actual producer. Correct missing, mistyped or wrong-role '
                    'declarations, then finish another normal root turn. ')
                 + 'Preserve existing results; do not rerun the research or broaden a selected '
@@ -1984,7 +1990,7 @@ def verify_retained_products(document, entries, *, work=None):
         if item['evaluation_attempt_ref'] is not None and not item['reuse_evaluation_attempt']:
             assigned.update(item.get('evaluation_artifact_paths') or [])
     missing = [entry['declared_relative_path'] for entry in entries
-               if entry['role'] in {'analysis', 'data', 'checkpoint'} and not _is_target_note(entry)
+               if entry['role'] in {'analysis', 'data', 'environment', 'literature', 'checkpoint'} and not _is_target_note(entry)
                and entry['declared_relative_path'] not in assigned
                and not any(entry['declared_relative_path'].startswith(path + '/') for path in assigned)]
     if missing:
@@ -2019,7 +2025,7 @@ def _verify_reusable_candidates(document, entries, assigned):
     declarations = []
     for field, label, roles in (
         ('dataset_candidates', 'Dataset', {'data', 'analysis'}),
-        ('environment_candidates', 'Environment', {'data', 'analysis', 'implementation', 'checkpoint', 'log'}),
+        ('environment_candidates', 'Environment', {'environment', 'data', 'analysis', 'implementation', 'checkpoint', 'log'}),
     ):
         candidates = document.get(field, [])
         if not isinstance(candidates, list):
@@ -2048,6 +2054,53 @@ def _verify_reusable_candidates(document, entries, assigned):
                     'retained path, preserve all files and finish another normal root turn.')
                 raise error from cause
             declarations.append((field, label, roles, candidate))
+    lit_candidates = document.get('literature_candidates', [])
+    if not isinstance(lit_candidates, list):
+        error = TargetContentIssue('target_root_commit_domain_invalid')
+        error.feedback = ('$.literature_candidates received ' + _declaration_value_summary(lit_candidates)
+            + '; must be a list of declarations, each with nonempty title, source, reading_summary, '
+            'fulltext_status (obtained/missing/waiting_user) and optional artifact_path when obtained. '
+            'Preserve the retained research products, correct this declaration in the result document '
+            'and finish another normal root turn.')
+        raise error
+    for ordinal, candidate in enumerate(lit_candidates):
+        if (not isinstance(candidate, dict)
+                or any(not isinstance(candidate.get(key), str) or not candidate[key].strip()
+                       for key in ('title', 'source', 'reading_summary'))
+                or candidate.get('fulltext_status') not in {'obtained', 'missing', 'waiting_user'}
+                or ('record_ref' in candidate and candidate['record_ref'] is not None
+                    and (not isinstance(candidate['record_ref'], str) or not candidate['record_ref'].strip()))):
+            error = TargetContentIssue('target_root_commit_domain_invalid')
+            error.feedback = ('$.literature_candidates[' + str(ordinal) + '] received '
+                + _declaration_value_summary(candidate) + '; each entry needs nonempty title, source, '
+                'reading_summary and fulltext_status (obtained/missing/waiting_user). Preserve the retained '
+                'research products, correct the incomplete declaration and finish another normal root turn.')
+            raise error
+        status = candidate['fulltext_status']
+        artifact_path = candidate.get('artifact_path')
+        if status == 'obtained':
+            if not isinstance(artifact_path, str) or not artifact_path.strip():
+                error = TargetContentIssue('target_root_commit_domain_invalid')
+                error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path is required when '
+                    'fulltext_status is obtained. Preserve the retained research products, correct the incomplete '
+                    'declaration and finish another normal root turn.')
+                raise error
+            try:
+                validate_bundle_relative_path(artifact_path)
+            except TargetImplementationBundleError as cause:
+                error = TargetContentIssue('target_root_commit_domain_invalid')
+                error.feedback = ('Literature candidate artifact_path must be a canonical relative workspace '
+                    'path without traversal, absolute prefixes or unsupported characters: '
+                    + repr(artifact_path) + '. Correct the declaration to an existing exact '
+                    'retained path, preserve all files and finish another normal root turn.')
+                raise error from cause
+            declarations.append(('literature_candidates', 'Literature', {'literature', 'analysis'}, candidate))
+        elif artifact_path is not None:
+            error = TargetContentIssue('target_root_commit_domain_invalid')
+            error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path must be omitted or null '
+                'when fulltext_status is ' + status + '. Preserve the retained research products, correct the '
+                'declaration and finish another normal root turn.')
+            raise error
     for field, label, roles, candidate in declarations:
         path = candidate['artifact_path']
         resolved = resolve_artifact_selection(entries, path)
@@ -2056,7 +2109,7 @@ def _verify_reusable_candidates(document, entries, assigned):
             and any(path.startswith(parent + '/') for parent in owner_paths))
         if (not owned or resolved is None or resolved['role'] not in roles):
             parents = [entry['declared_relative_path'] for entry in entries
-                       if entry['role'] in {'data', 'analysis'}
+                       if entry['role'] in {'data', 'analysis', 'environment', 'literature'}
                        and path.startswith(entry['declared_relative_path'] + '/')]
             error = TargetContentIssue('target_root_commit_domain_invalid')
             error.feedback = (

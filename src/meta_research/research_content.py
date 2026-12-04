@@ -719,9 +719,9 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                         if j_readers and target is not None:
                             from meta_research.research_notes import query_target_research_notes
                             for reader in j_readers:
-                                note = query_target_research_notes(memory._database, memory, target, version_ref=reader["arguments"]["version_ref"])[0]
-                                if note["entry_path"] is not None:
-                                    reader["arguments"]["entry_path"] = note["entry_path"]
+                                notes = query_target_research_notes(memory._database, memory, target, version_ref=reader["arguments"]["version_ref"])
+                                if notes and notes[0]["entry_path"] is not None:
+                                    reader["arguments"]["entry_path"] = notes[0]["entry_path"]
                         judgments.append({
                             "reference_ref": ref_row.ref,
                             "payload_hash": usage["payload_hash"],

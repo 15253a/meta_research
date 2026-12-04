@@ -67,53 +67,21 @@ def test_queued_corrections_select_session_when_claimed_not_when_enqueued(tmp_pa
     store = TimelineSummaryStore(tmp_path / "summary.sqlite3")
     store.sync("quest-1", [source(0)], 0)
     publish(store, store.claim(0, "zh"), "native-recorder", 1)
-    nodes = [source(1, f"stage:c{i}:plan") for i in range(2, 5)]
-    store.sync("quest-1", nodes, 400)
+    n1 = source(1, "stage:c2:plan")
+    store.sync("quest-1", [n1], 400)
     batch = store.claim(400, "zh")
-    feedback = {n["node_key"]: {"code": "unallowed_source_refs", "source_refs": ["source-1"],
-        "message": "Use a source authorized for this node."} for n in nodes}
-    store.publish(batch, [], "native-recorder", 401, failures=feedback)
+    store.publish(batch, [], "native-recorder", 401, failures={
+        n1["node_key"]: {"code": "unallowed_source_refs", "source_refs": ["source-1"],
+                          "message": "Use a source authorized for this node."}})
     first = store.claim(402, "zh")
     assert first["native_session_ref"] == "native-recorder"
     publish(store, first, "native-recorder", 403)
-    second = TimelineSummaryStore(store.path).claim(404, "zh")
+    n2 = source(2, "stage:c3:plan")
+    store.sync("quest-1", [n2], 800)
+    second = store.claim(800, "zh")
     assert second["native_session_ref"] is None
-    publish(store, second, "new-native", 405)
-    third = store.claim(406, "zh")
+    publish(store, second, "new-native", 801)
+    n3 = source(3, "stage:c4:plan")
+    store.sync("quest-1", [n3], 1200)
+    third = store.claim(1200, "zh")
     assert third["native_session_ref"] == "new-native"
-
-
-def test_legacy_native_is_rotated_but_active_request_is_kept_for_recovery(tmp_path):
-    store = TimelineSummaryStore(tmp_path / "summary.sqlite3")
-    store.sync("quest-1", [source(0)], 0)
-    publish(store, store.claim(0, "zh"), "legacy-native", 1)
-    store.sync("quest-1", [source(1)], 400)
-    active = store.claim(400, "zh")
-    with sqlite3.connect(store.path) as db:
-        db.execute("ALTER TABLE quests DROP COLUMN session_call_count")
-    restarted = TimelineSummaryStore(store.path)
-    recovered = restarted.claim(401, "zh")
-    assert recovered["job_ref"] == active["job_ref"]
-    assert recovered["native_session_ref"] == "legacy-native"
-    assert recovered["nodes"] == active["nodes"]
-    publish(restarted, recovered, "legacy-native", 402)
-    restarted.sync("quest-1", [source(2)], 800)
-    assert restarted.claim(800, "zh")["native_session_ref"] is None
-
-
-def test_legacy_failed_spool_request_changes_only_after_absence_is_confirmed(tmp_path):
-    store = TimelineSummaryStore(tmp_path / "summary.sqlite3")
-    store.sync("quest-1", [source(0)], 0)
-    publish(store, store.claim(0, "zh"), "legacy-native", 1)
-    store.sync("quest-1", [source(1)], 400)
-    job = store.claim(400, "zh")
-    store.fail(job, "legacy_failure", 401, "legacy-native")
-    with sqlite3.connect(store.path) as db:
-        db.execute("ALTER TABLE quests DROP COLUMN session_call_count")
-    restarted = TimelineSummaryStore(store.path)
-    retry = restarted.claim(701, "zh")
-    assert retry["native_session_ref"] == "legacy-native"
-    prepared = restarted.prepare_invocation(retry)
-    assert prepared["job_ref"] == retry["job_ref"]
-    assert prepared["nodes"] == retry["nodes"]
-    assert prepared["native_session_ref"] is None

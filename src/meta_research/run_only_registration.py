@@ -318,13 +318,26 @@ def _verify_runs(connection, *, completion, manifest, target, authority, runs, s
             "input_binding_hash": canonical_hash(bound_inputs),
             "checkpoint_roles_json": canonical_json(checkpoints), "checkpoint_roles_hash": canonical_hash(checkpoints),
         })
+        run_artifacts = [
+            dict(asset_row)
+            for asset_row in connection.execute(
+                text(
+                    "SELECT role_ref,role,ordinal,accepted_at,asset_ref,version_ref,content_hash,manifest_hash "
+                    "FROM rg_experiment_asset_roles WHERE subject_kind='variant_run' AND subject_ref=:ref "
+                    "ORDER BY role,ordinal,accepted_at,role_ref"
+                ),
+                {"ref": run_ref},
+            ).mappings()
+        ]
         records.append({"run_key": run["run_key"], "variant_run_ref": run_ref,
             "attempt_key": None, "measurement_ref": None,
             "evaluation_attempt_ref": None, "metric_result_ref": None, "target_commit_ref": None,
             "variant_run": {**dict(row), "inputs": bound_inputs}, "evaluation_attempt": None, "metric_result": None,
             "completion_ref": completion.completion_ref, "manifest_ref": manifest.manifest_ref,
             "association_ref": association_ref,
-            "checkpoint_roles": checkpoints})
+            "checkpoint_roles": checkpoints,
+            "run_artifacts": run_artifacts,
+            "evaluation_artifacts": []})
     return records
 
 

@@ -4493,10 +4493,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 "SELECT DISTINCT t.target_ref FROM rg_targets t "
                 "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
                 "JOIN ae_stage_run_requests r ON r.request_ref=g.request_ref "
-                "WHERE g.quest_ref=:quest AND r.question_ref=:question AND (EXISTS ("
-                "SELECT 1 FROM rm_target_research_notes n WHERE n.target_ref=t.target_ref AND n.version_ref=:version) "
-                "OR EXISTS (SELECT 1 FROM rm_target_root_completion_manifests m, json_each(m.entries_json) e "
-                "WHERE m.target_ref=t.target_ref AND json_extract(e.value,'$.binding.version_ref')=:version))"),
+                "WHERE g.quest_ref=:quest AND r.question_ref=:question AND "
+                "EXISTS (SELECT 1 FROM rm_target_root_completion_manifests m, json_each(m.entries_json) e "
+                "WHERE m.target_ref=t.target_ref AND json_extract(e.value,'$.binding.version_ref')=:version)"),
                 {"quest": quest_ref, "question": question_ref, "version": version_ref}).all()
         if len(rows) != 1:
             raise OwnerConflict("research_note_source_unbound")

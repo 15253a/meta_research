@@ -899,6 +899,8 @@ class TargetRunRuntime:
                     "data": "outputs/data",
                     "checkpoint": "outputs/checkpoints",
                     "analysis": "outputs/analysis",
+                    "environment": "outputs/environments",
+                    "literature": "outputs/literature",
                     "log": "logs",
                 },
                 "result_document_fields": [
@@ -907,6 +909,7 @@ class TargetRunRuntime:
                     "retained_artifacts",
                     "dataset_candidates",
                     "environment_candidates",
+                    "literature_candidates",
                 ],
                 "formal_runs_evaluation_fields": [
                     "attempt_key",
@@ -919,13 +922,21 @@ class TargetRunRuntime:
                     "evaluation_ref",
                     "evaluation_attempt_ref",
                 ],
-                "retained_artifact_roles": ["data", "checkpoint", "analysis", "log"],
+                "retained_artifact_roles": [
+                    "data",
+                    "checkpoint",
+                    "analysis",
+                    "environment",
+                    "literature",
+                    "log",
+                ],
                 "semantic_barrier_branch": {
                     "mutually_exclusive_with": [
                         "formal_runs",
                         "metrics",
                         "dataset_candidates",
                         "environment_candidates",
+                        "literature_candidates",
                     ],
                     "fields": {
                         "semantic_barrier": {

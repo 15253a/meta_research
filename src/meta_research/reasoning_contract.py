@@ -684,9 +684,11 @@ def plan_evidence_reuse_leaves(
                     "kind": role,
                     "ref": item_ref,
                     "source_subject_ref": source_subject_ref,
-                    "owner_acceptance_receipt_ref": role_receipt[
-                        "receipt_ref"
-                    ],
+                    "owner_acceptance_receipt_ref": (
+                        target_receipt["receipt_ref"]
+                        if role == "WorkProduct"
+                        else role_receipt["receipt_ref"]
+                    ),
                 }
             )
         # Both receipt layers are deliberately consumed above.  The normalized

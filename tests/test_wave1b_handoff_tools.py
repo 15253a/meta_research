@@ -810,7 +810,7 @@ def test_ws1_workspace_kind_purpose_and_mounted_materials_limit_8(tmp_path):
         conn.execute(
             text(
                 "CREATE TABLE hc_work_material_references ("
-                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT)"
+                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT, visible_to_agents INTEGER DEFAULT 1)"
             )
         )
         for i in range(10):
@@ -828,7 +828,7 @@ def test_ws1_workspace_kind_purpose_and_mounted_materials_limit_8(tmp_path):
             )
             conn.execute(
                 text(
-                    "INSERT INTO hc_work_material_references VALUES (:ref, :sub, 0, :sel)"
+                    "INSERT INTO hc_work_material_references VALUES (:ref, :sub, 0, :sel, 1)"
                 ),
                 {
                     "ref": f"material:{i:02d}",
@@ -1064,7 +1064,6 @@ def test_d8b_deepfetch_reconciles_empty_external_mcp_and_rejects_missing_nonempt
             runtime_binding_hash=binding_hash,
             expected_native_session_ref=None,
             enforce_native_session_ref=False,
-            expected_web_gate=False,
             resident_phase="turn-0",
         )
 
@@ -1183,7 +1182,7 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
         conn.execute(
             text(
                 "CREATE TABLE hc_work_material_references ("
-                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT)"
+                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT, visible_to_agents INTEGER DEFAULT 1)"
             )
         )
         conn.execute(
@@ -1204,7 +1203,7 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
             text("INSERT INTO hc_work_material_roots VALUES ('sub:ws', 'ws:stage')")
         )
         conn.execute(
-            text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:ws', 0, :sel)"),
+            text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:ws', 0, :sel, 1)"),
             {"ref": ws_scoped_ref, "sel": canonical_json({"absolute_path": "/data/ws.csv", "kind": "file"})},
         )
         # Single submission with 10 files sharing identical created_at=10.0 and ordinals 0..9.
@@ -1220,7 +1219,7 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
         )
         for ordinal, ref in enumerate(ordered_refs):
             conn.execute(
-                text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:batch10', :ord, :sel)"),
+                text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:batch10', :ord, :sel, 1)"),
                 {
                     "ref": ref,
                     "ord": ordinal,
