@@ -685,6 +685,193 @@ def test_single_key_evaluation_attempt_ref_reuse_hydrates_from_db(tmp_path: Path
         runtime.close()
 
 
+def test_reused_qualitative_evaluation_attempt_reads_original_summary_and_verdict(
+    tmp_path: Path,
+) -> None:
+    from meta_research.owners.agent_runtime_harness import TargetRootCompletionEvidence
+
+    class _QualTwoTargetBundleSkill(_CurrentBindingBundleSkill):
+        def _target_plan(self, request):
+            briefs = request.plan_document["experiment_briefs"]
+            first_key = briefs[0]["experiment_key"]
+            cells = {
+                brief["experiment_key"]: (f"cell-a:{brief['experiment_key']}", f"cell-b:{brief['experiment_key']}")
+                for brief in briefs
+            }
+            plan = _formal_target_plan(
+                request,
+                cells_by_experiment=cells,
+                candidates=(
+                    ("target-alpha", first_key, cells[first_key][0], (), "normal"),
+                    ("target-beta", first_key, cells[first_key][1], (), "normal"),
+                ),
+            )
+            for spec in plan["initial_strategy_update"]["candidates"]:
+                protocol = spec["measurement_contract"]["protocol_version"]
+                protocol["required_metrics"] = []
+                protocol["internal_part_keys"] = []
+                protocol["aggregation"] = None
+            return plan
+
+    runtime = _current_bundle_runtime(tmp_path / "qual-reuse", bundle_skill=_QualTwoTargetBundleSkill())
+    try:
+        graph, target_a, run_b, dispatch_a, _launch_req_a = _ready_launch(runtime)
+        target_b = next(t for t in graph.targets if t.target_ref != target_a.target_ref)
+
+        lc_a, mem_a, auth_a, handle_a, ws_ref_a, ws_a = _admit_target_in_graph(
+            runtime, graph=graph, target=target_a, dispatch=dispatch_a, key_prefix="qual-a"
+        )
+        (ws_a / "implementation" / "train.py").write_text("print('qual-a')\n", encoding="utf-8")
+        (ws_a / "outputs").mkdir()
+        (ws_a / "logs").mkdir()
+        (ws_a / "logs" / "train.log").write_text("qual run a\n", encoding="utf-8")
+        (ws_a / "outputs" / "final.ckpt").write_bytes(b"ckpt-qual-a")
+        doc_a = {
+            "metrics": {},
+            "schema_ref": auth_a.measurement_contract.result_schema_ref,
+            "formal_runs": [
+                {
+                    "run_key": "qual-run-a",
+                    "artifact_paths": ["logs/train.log"],
+                    "checkpoint_paths": ["outputs/final.ckpt"],
+                    "evaluations": [
+                        {
+                            "attempt_key": "qual-eval-a",
+                            "metrics": {},
+                            "summary": "Original qualitative evaluation confirms convergence.",
+                            "verdict": "supported",
+                            "artifact_paths": [],
+                        }
+                    ],
+                }
+            ],
+            "retained_artifacts": [
+                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
+                {"role": "log", "relative_path": "logs/train.log"},
+            ],
+        }
+        (ws_a / "outputs/result.json").write_text(canonical_json(doc_a), encoding="utf-8")
+        text_a = "Target A qualitative completed."
+        ev_a = TargetRootCompletionEvidence(
+            target_ref=handle_a.target_ref,
+            target_run_ref=handle_a.target_run_ref,
+            attempt_ref=handle_a.execution_attempt_ref,
+            attempt_generation=1,
+            root_session_ref=handle_a.root_session_ref,
+            native_session_ref="native-qual-a",
+            fence_ref=handle_a.execution_fence_ref,
+            operation_ref="op-qual-a",
+            operation_generation=1,
+            evidence_ref="ev-qual-a",
+            evidence_sequence=10,
+            workspace_ref=ws_ref_a,
+            final_text=text_a,
+            final_text_sha256=hashlib.sha256(text_a.encode()).hexdigest(),
+            observed_at=1.0,
+        )
+        done_a = _make_finalizer(runtime, lc_a, mem_a, ev_a).finalize(handle=handle_a, evidence=ev_a)
+        assert done_a.status == "completed", done_a
+        runtime.owners.agent_runtime.publish_target_root_completion(
+            target_ref=handle_a.target_ref,
+            completion_ref=done_a.completion_ref,
+            target_commit_ref=done_a.target_commit_ref,
+        )
+        rg = runtime.owners.research_graph
+        facts_a = rg.query_target_formal_results(handle_a.target_ref)
+        attempt_a = facts_a[0]["evaluation_attempt_ref"]
+        assert facts_a[0]["summary"] == "Original qualitative evaluation confirms convergence."
+        assert facts_a[0]["verdict"] == "supported"
+
+        rg.accept_target_candidate_projection(
+            target_ref=target_b.target_ref, idempotency_key="qual-b-cand-proj"
+        )
+        decisions_so_far = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run_b.run_ref)
+        inbox_b = runtime.bundle_stage._drain_bundle_inbox(run_b)
+        dispatch_b = runtime.owners.agent_runtime.record_bundle_dispatch_decision(
+            run_ref=run_b.run_ref,
+            attempt_ref=run_b.attempt_ref,
+            fence_ref=run_b.fence_ref,
+            native_session_ref=run_b.native_session_ref or "bundle-primary-1",
+            graph_ref=graph.graph_ref,
+            generation=len(decisions_so_far) + 1,
+            frontier=(_bundle_dispatch_target_projection(target_b),),
+            action="dispatch",
+            selected_target_refs=(target_b.target_ref,),
+            rationale="Dispatch Target B to reuse Target A's qualitative evaluation.",
+            state={
+                "schema_ref": "meta-research/bundle-dispatch-state/v1",
+                "target_commit_refs": [done_a.target_commit_ref],
+                "running_targets": [],
+                "blocked_targets": [],
+            },
+            inbox_checkpoint=inbox_b,
+            idempotency_key="dispatch-qual-b",
+        )
+        lc_b, mem_b, auth_b, handle_b, ws_ref_b, ws_b = _admit_target_in_graph(
+            runtime, graph=graph, target=target_b, dispatch=dispatch_b, key_prefix="qual-b"
+        )
+        (ws_b / "implementation" / "train.py").write_text("print('qual-b')\n", encoding="utf-8")
+        (ws_b / "outputs").mkdir()
+        doc_b = {
+            "metrics": {},
+            "schema_ref": auth_b.measurement_contract.result_schema_ref,
+            "formal_runs": [
+                {
+                    "run_key": "reused-qual-run",
+                    "evaluations": [
+                        {
+                            "attempt_key": "reused-qual-eval",
+                            "evaluation_attempt_ref": attempt_a,
+                            "summary": "Conflicting summary from reusing target",
+                            "verdict": "refuted",
+                        }
+                    ],
+                }
+            ],
+            "retained_artifacts": [],
+        }
+        (ws_b / "outputs/result.json").write_text(canonical_json(doc_b), encoding="utf-8")
+        text_b = "Target B reused qualitative evaluation."
+        ev_b = TargetRootCompletionEvidence(
+            target_ref=handle_b.target_ref,
+            target_run_ref=handle_b.target_run_ref,
+            attempt_ref=handle_b.execution_attempt_ref,
+            attempt_generation=1,
+            root_session_ref=handle_b.root_session_ref,
+            native_session_ref="native-qual-b",
+            fence_ref=handle_b.execution_fence_ref,
+            operation_ref="op-qual-b",
+            operation_generation=1,
+            evidence_ref="ev-qual-b",
+            evidence_sequence=10,
+            workspace_ref=ws_ref_b,
+            final_text=text_b,
+            final_text_sha256=hashlib.sha256(text_b.encode()).hexdigest(),
+            observed_at=2.0,
+        )
+        done_b = _make_finalizer(runtime, lc_b, mem_b, ev_b).finalize(handle=handle_b, evidence=ev_b)
+        assert done_b.status == "completed", done_b
+        runtime.owners.agent_runtime.publish_target_root_completion(
+            target_ref=handle_b.target_ref,
+            completion_ref=done_b.completion_ref,
+            target_commit_ref=done_b.target_commit_ref,
+        )
+
+        facts_b = rg.query_target_formal_results(handle_b.target_ref)
+        assert len(facts_b) == 1
+        assert facts_b[0]["evaluation_attempt_ref"] == attempt_a
+        assert facts_b[0]["summary"] == facts_a[0]["summary"]
+        assert facts_b[0]["verdict"] == "supported"
+        assert facts_b[0]["evaluation_attempt"]["summary"] == facts_a[0]["summary"]
+        assert facts_b[0]["evaluation_attempt"]["verdict"] == "supported"
+
+        handoff_b = rg.query_target_result_handoff(handle_b.target_ref, quest_ref=graph.quest_ref)
+        assert handoff_b["items"][0]["summary"] == facts_a[0]["summary"]
+        assert handoff_b["items"][0]["verdict"] == "supported"
+    finally:
+        runtime.close()
+
+
 # ---------------------------------------------------------------------------
 # 3. Logical checkpoint_refs Dedup, B3 Multi-Commit, Plan Metric Dedup
 # ---------------------------------------------------------------------------
@@ -851,6 +1038,186 @@ def test_b3_formal_results_read_multi_commit_and_plan_assembly_metric_dedup(
         assert len(assembled["evidence_accounting"]) == 1
         assert assembled["evidence_accounting"][0]["evidence_ref"] == ev_a
         assert assembled["evidence_accounting"][0]["target_commit_ref"] == done_a.target_commit_ref
+    finally:
+        runtime.close()
+
+
+def test_gateway_formal_results_read_attaches_readers_to_all_shared_run_items(
+    tmp_path: Path,
+) -> None:
+    from meta_research.owners.agent_runtime_harness import TargetRootCompletionEvidence
+    from test_root_workspace import _accepted as ws_accepted, _bundle_context, _call as ws_call, _channel
+
+    runtime = _two_independent_target_runtime(tmp_path / "shared-run-gateway-readers")
+    try:
+        graph, target_a, run_b, dispatch_a, _launch_req_a = _ready_launch(runtime)
+        target_b = next(t for t in graph.targets if t.target_ref != target_a.target_ref)
+
+        lc_a, mem_a, auth_a, handle_a, ws_ref_a, ws_a = _admit_target_in_graph(
+            runtime, graph=graph, target=target_a, dispatch=dispatch_a, key_prefix="sr-a"
+        )
+        (ws_a / "implementation" / "train.py").write_text("print('sr-a')\n", encoding="utf-8")
+        (ws_a / "outputs").mkdir()
+        (ws_a / "logs").mkdir()
+        (ws_a / "logs" / "train.log").write_text("shared run log\n", encoding="utf-8")
+        (ws_a / "outputs" / "final.ckpt").write_bytes(b"ckpt-sr-a")
+        (ws_a / "outputs" / "eval_a.md").write_text("Evaluation A analysis report.", encoding="utf-8")
+        metrics_a = {k: 1.25 for k in auth_a.measurement_contract.protocol_version.required_metric_keys}
+        doc_a = {
+            "metrics": metrics_a,
+            "schema_ref": auth_a.measurement_contract.result_schema_ref,
+            "formal_runs": [
+                {
+                    "run_key": "shared-run",
+                    "artifact_paths": ["logs/train.log"],
+                    "checkpoint_paths": ["outputs/final.ckpt"],
+                    "evaluations": [
+                        {
+                            "attempt_key": "eval-a",
+                            "metrics": metrics_a,
+                            "artifact_paths": ["outputs/eval_a.md"],
+                        }
+                    ],
+                }
+            ],
+            "retained_artifacts": [
+                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
+                {"role": "log", "relative_path": "logs/train.log"},
+                {"role": "analysis", "relative_path": "outputs/eval_a.md"},
+            ],
+        }
+        (ws_a / "outputs/result.json").write_text(canonical_json(doc_a), encoding="utf-8")
+        text_a = "Shared run Target A completed."
+        ev_a = TargetRootCompletionEvidence(
+            target_ref=handle_a.target_ref,
+            target_run_ref=handle_a.target_run_ref,
+            attempt_ref=handle_a.execution_attempt_ref,
+            attempt_generation=1,
+            root_session_ref=handle_a.root_session_ref,
+            native_session_ref="native-sr-a",
+            fence_ref=handle_a.execution_fence_ref,
+            operation_ref="op-sr-a",
+            operation_generation=1,
+            evidence_ref="ev-sr-a",
+            evidence_sequence=10,
+            workspace_ref=ws_ref_a,
+            final_text=text_a,
+            final_text_sha256=hashlib.sha256(text_a.encode()).hexdigest(),
+            observed_at=1.0,
+        )
+        done_a = _make_finalizer(runtime, lc_a, mem_a, ev_a).finalize(handle=handle_a, evidence=ev_a)
+        assert done_a.status == "completed", done_a
+        runtime.owners.agent_runtime.publish_target_root_completion(
+            target_ref=handle_a.target_ref,
+            completion_ref=done_a.completion_ref,
+            target_commit_ref=done_a.target_commit_ref,
+        )
+        shared_run_ref = runtime.owners.research_graph.query_target_formal_results(
+            handle_a.target_ref
+        )[0]["variant_run_ref"]
+
+        runtime.owners.research_graph.accept_target_candidate_projection(
+            target_ref=target_b.target_ref, idempotency_key="sr-b-cand-proj"
+        )
+        decisions_so_far = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run_b.run_ref)
+        inbox_b = runtime.bundle_stage._drain_bundle_inbox(run_b)
+        dispatch_b = runtime.owners.agent_runtime.record_bundle_dispatch_decision(
+            run_ref=run_b.run_ref,
+            attempt_ref=run_b.attempt_ref,
+            fence_ref=run_b.fence_ref,
+            native_session_ref=run_b.native_session_ref or "bundle-primary-1",
+            graph_ref=graph.graph_ref,
+            generation=len(decisions_so_far) + 1,
+            frontier=(_bundle_dispatch_target_projection(target_b),),
+            action="dispatch",
+            selected_target_refs=(target_b.target_ref,),
+            rationale="Dispatch Target B sharing Run R with a second evaluation and unique analysis file.",
+            state={
+                "schema_ref": "meta-research/bundle-dispatch-state/v1",
+                "target_commit_refs": [done_a.target_commit_ref],
+                "running_targets": [],
+                "blocked_targets": [],
+            },
+            inbox_checkpoint=inbox_b,
+            idempotency_key="dispatch-sr-b",
+        )
+        lc_b, mem_b, auth_b, handle_b, ws_ref_b, ws_b = _admit_target_in_graph(
+            runtime, graph=graph, target=target_b, dispatch=dispatch_b, key_prefix="sr-b"
+        )
+        (ws_b / "implementation" / "train.py").write_text("print('sr-b')\n", encoding="utf-8")
+        (ws_b / "outputs").mkdir()
+        (ws_b / "outputs" / "eval_b.md").write_text("Unique Evaluation B analysis report.", encoding="utf-8")
+        metrics_b = {k: 3.75 for k in auth_b.measurement_contract.protocol_version.required_metric_keys}
+        doc_b = {
+            "metrics": metrics_b,
+            "schema_ref": auth_b.measurement_contract.result_schema_ref,
+            "formal_runs": [
+                {
+                    "run_key": "shared-run-b",
+                    "variant_run_ref": shared_run_ref,
+                    "evaluations": [
+                        {
+                            "attempt_key": "eval-b",
+                            "metrics": metrics_b,
+                            "artifact_paths": ["outputs/eval_b.md"],
+                        }
+                    ],
+                }
+            ],
+            "retained_artifacts": [
+                {"role": "analysis", "relative_path": "outputs/eval_b.md"},
+            ],
+        }
+        (ws_b / "outputs/result.json").write_text(canonical_json(doc_b), encoding="utf-8")
+        text_b = "Shared run Target B second evaluation completed."
+        ev_b = TargetRootCompletionEvidence(
+            target_ref=handle_b.target_ref,
+            target_run_ref=handle_b.target_run_ref,
+            attempt_ref=handle_b.execution_attempt_ref,
+            attempt_generation=1,
+            root_session_ref=handle_b.root_session_ref,
+            native_session_ref="native-sr-b",
+            fence_ref=handle_b.execution_fence_ref,
+            operation_ref="op-sr-b",
+            operation_generation=1,
+            evidence_ref="ev-sr-b",
+            evidence_sequence=10,
+            workspace_ref=ws_ref_b,
+            final_text=text_b,
+            final_text_sha256=hashlib.sha256(text_b.encode()).hexdigest(),
+            observed_at=2.0,
+        )
+        done_b = _make_finalizer(runtime, lc_b, mem_b, ev_b).finalize(handle=handle_b, evidence=ev_b)
+        assert done_b.status == "completed", done_b
+        runtime.owners.agent_runtime.publish_target_root_completion(
+            target_ref=handle_b.target_ref,
+            completion_ref=done_b.completion_ref,
+            target_commit_ref=done_b.target_commit_ref,
+        )
+
+        bundle_ctx = _bundle_context(runtime)
+        channel = _channel(runtime, bundle_ctx)
+        exact = ws_accepted(
+            ws_call(
+                runtime,
+                channel,
+                "research_graph.formal_results.read",
+                ref=shared_run_ref,
+            )
+        )
+        assert exact["status"] == "accepted"
+        items = exact["result"]["items"]
+        assert len(items) == 2
+        assert all(
+            entry["reader"]["operation"] == "research_memory.content.read"
+            for row in items
+            for entry in row["evaluation_artifacts"]
+        )
+        second_reader = items[1]["evaluation_artifacts"][0]["reader"]
+        second_content = ws_accepted(
+            ws_call(runtime, channel, second_reader["operation"], **second_reader["args"])
+        )
+        assert second_content["text"] == "Unique Evaluation B analysis report."
     finally:
         runtime.close()
 
@@ -1108,6 +1475,62 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     ext_out = json.loads(capsys.readouterr().out)
     assert ext_out["status"] == "requires_owner_verification"
     assert ext_out["reason"] == "unverified_external_protocol"
+
+    # Exit 2: external evaluation_ref WITH historical evaluation_attempt_ref must still require Owner verification
+    draft.write_text(
+        canonical_json(
+            {
+                "formal_runs": [
+                    {
+                        "run_key": "r1",
+                        "evaluations": [
+                            {
+                                "attempt_key": "a1",
+                                "evaluation_ref": "external-eval-other",
+                                "evaluation_attempt_ref": "attempt:hist-1",
+                                "metrics": {"other_metric": 1.0},
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_result_main(argv) == 2
+    ext_reused_out = json.loads(capsys.readouterr().out)
+    assert ext_reused_out["status"] == "requires_owner_verification"
+    assert ext_reused_out["reason"] == "unverified_external_protocol"
+
+    # Exit 1: reused historical attempt with invalid metric value (exceeding depth limit) fails locally
+    deep_value: object = 1
+    for _ in range(70):
+        deep_value = [deep_value]
+    draft.write_text(
+        canonical_json(
+            {
+                "formal_runs": [
+                    {
+                        "run_key": "r1",
+                        "evaluations": [
+                            {
+                                "attempt_key": "a1",
+                                "evaluation_ref": "external-eval-other",
+                                "evaluation_attempt_ref": "attempt:hist-1",
+                                "metrics": {"other_metric": deep_value},
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_result_main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["status"] in {
+        "declaration_invalid",
+        "metric_value_invalid",
+    }
 
 
 # ---------------------------------------------------------------------------

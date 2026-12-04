@@ -507,6 +507,15 @@ def validate_target_result_draft_core(
                                 "unexpected_metric_keys": [],
                                 "invalid_metric_values": invalid_values,
                             })
+                    explicit_eval_ref = attempt.get("evaluation_ref")
+                    if explicit_eval_ref is not None and (
+                        expected_evaluation_ref is None or explicit_eval_ref != expected_evaluation_ref
+                    ):
+                        external_protocol_evaluations.append({
+                            "run_key": run["run_key"],
+                            "attempt_key": attempt["attempt_key"],
+                            "evaluation_ref": explicit_eval_ref,
+                        })
                     continue
                 explicit_eval_ref = attempt.get("evaluation_ref")
                 if explicit_eval_ref is not None and (

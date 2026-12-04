@@ -5418,6 +5418,14 @@ class SQLiteResearchGraphReceiptVerifier:
         result.pop("briefs", None)
         return result
 
+    def query_target_execution_registration(
+        self, target_ref: str
+    ) -> dict[str, object] | None:
+        reader = self._target_root_commit_transition_reader
+        if reader is None or not hasattr(reader, "query_target_execution_registration"):
+            return None
+        return reader.query_target_execution_registration(target_ref)
+
     def verify_bundle_report_target_commits(
         self,
         *,

@@ -3993,9 +3993,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     _stored_bundle_record(
                         stop_row.stop_json,
                         stop_row.stop_hash,
-                        BundleReplanBasis,
-    BundleReportTargetOutcome,
-    StopDecisionProof,
+                        StopDecisionProof,
                         "target_run_recovery_invalid",
                     )
                     != issued_failure.stop_decision
@@ -27071,6 +27069,23 @@ def _prepare_bundle_report_material_in_snapshot(
                 receipt.receipt_ref for receipt in barrier_receipts
             )
 
+        query_execution_registration = getattr(
+            target_graph_verifier, "query_target_execution_registration", None
+        ) or getattr(verifier, "query_target_execution_registration", None)
+
+        def _committed_execution_status(target_ref: str) -> str:
+            if callable(query_execution_registration) and _is_target_root_completion_terminal(
+                accepted[target_ref]
+            ):
+                registration = query_execution_registration(target_ref)
+                if (
+                    isinstance(registration, dict)
+                    and isinstance(registration.get("execution_status"), str)
+                    and registration["execution_status"]
+                ):
+                    return str(registration["execution_status"])
+            return "executed"
+
         target_outcomes = tuple(
             BundleReportTargetOutcome(
                 target_ref=target_ref,
@@ -27107,6 +27122,38 @@ def _prepare_bundle_report_material_in_snapshot(
                     else goal_dispositions[target_ref].reason
                     if target_ref in goal_dispositions
                     else ""
+                ),
+                experiment_keys=typed_candidates[label_by_target[target_ref]].experiment_keys,
+                execution_status=(
+                    _committed_execution_status(target_ref)
+                    if target_ref in accepted
+                    else None
+                ),
+                evaluation_status=(
+                    (
+                        "not_evaluated"
+                        if accepted[target_ref].evaluation_attempt_ref is None
+                        else "measurement_accepted"
+                        if accepted[target_ref].metric_result_ref is not None
+                        else "failed"
+                    )
+                    if target_ref in accepted
+                    else None
+                ),
+                variant_run_ref=(
+                    accepted[target_ref].variant_run_ref
+                    if target_ref in accepted
+                    else None
+                ),
+                evaluation_attempt_ref=(
+                    accepted[target_ref].evaluation_attempt_ref
+                    if target_ref in accepted
+                    else None
+                ),
+                metric_result_ref=(
+                    accepted[target_ref].metric_result_ref
+                    if target_ref in accepted
+                    else None
                 ),
             )
             for target_ref in typed_target_refs
@@ -29039,9 +29086,7 @@ def _target_handoff_context(
         _stored_bundle_record(
             row.stop_json,
             row.stop_hash,
-            BundleReplanBasis,
-    BundleReportTargetOutcome,
-    StopDecisionProof,
+            StopDecisionProof,
             "target_run_handoff_integrity_invalid",
         )
         for row in stop_rows

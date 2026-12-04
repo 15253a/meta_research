@@ -333,10 +333,222 @@ def test_semantic_barrier_unlocks_on_strategy_complete_and_persists_withdrawn_ta
         assert outcomes[target_0.target_ref].status == "semantic_barrier"
         assert outcomes[target_0.target_ref].target_commit_ref is None
         assert outcomes[target_0.target_ref].handoff_manifest_ref is not None
+        assert outcomes[target_0.target_ref].experiment_keys
+        assert outcomes[target_0.target_ref].evaluation_status is None
         assert outcomes[target_1.target_ref].status == "withdrawn"
         assert outcomes[target_1.target_ref].target_commit_ref is None
         assert outcomes[target_1.target_ref].handoff_manifest_ref is None
+        assert outcomes[target_1.target_ref].experiment_keys
+        assert outcomes[target_1.target_ref].evaluation_status is None
         assert reopened.owners.agent_runtime.query_admitted_target_launch(target_1.target_ref) is None
+    finally:
+        reopened.close()
+
+
+def test_bundle_report_distinguishes_run_only_and_failed_evaluation_outcomes(
+    tmp_path: Path,
+) -> None:
+    from test_public_bundle_stage import _ParallelTwoTargetBundleSkill
+    from test_slice1_batch2c_regressions import _admit_target_in_graph, _make_finalizer
+    from test_target_root_finalizer import _completion_handoff, _replace_completion_evidence
+    from meta_research.owners.agent_runtime_harness import TargetRootCompletionEvidence
+    from meta_research.owners.research_graph import _bundle_dispatch_target_projection
+    import hashlib
+
+    class _ParallelSealingSkill(_CurrentBindingBundleSkill, _ParallelTwoTargetBundleSkill):
+        def propose_target_batch(self, request):
+            return BundleTargetBatchResult(
+                strategy_update={
+                    "schema_ref": FORMAL_STRATEGY_UPDATE_SCHEMA_REF,
+                    "revision": request.base_generation + 2,
+                    "candidates": [],
+                    "requires_accepted_labels": [],
+                    "strategy_complete": True,
+                    "notes": "Both parallel targets settled; seal strategy.",
+                },
+                rationale="Seal after both Run-only and Failed-eval targets commit.",
+                native_session_ref=request.native_session_ref,
+                adapter_kind="test_deterministic",
+            )
+
+    data_root = tmp_path / "bundle-run-only-vs-failed"
+    runtime = _current_bundle_runtime(data_root, bundle_skill=_ParallelSealingSkill())
+    try:
+        graph, target_a, bundle_run, dispatch_a, _launch_a = _ready_launch(runtime)
+        target_b = next(t for t in graph.targets if t.target_ref != target_a.target_ref)
+
+        lc_a, mem_a, auth_a, handle_a, ws_ref_a, ws_a = _admit_target_in_graph(
+            runtime, graph=graph, target=target_a, dispatch=dispatch_a, key_prefix="ro-a"
+        )
+        (ws_a / "implementation" / "train.py").write_text("print('run-only')\n", encoding="utf-8")
+        (ws_a / "outputs").mkdir()
+        (ws_a / "logs").mkdir()
+        (ws_a / "logs" / "train.log").write_text("run-only log\n", encoding="utf-8")
+        (ws_a / "outputs" / "final.ckpt").write_bytes(b"ckpt-ro")
+        doc_a = {
+            "metrics": {},
+            "schema_ref": auth_a.measurement_contract.result_schema_ref,
+            "formal_runs": [
+                {
+                    "run_key": "primary",
+                    "status": "failed",
+                    "artifact_paths": ["logs/train.log"],
+                    "checkpoint_paths": ["outputs/final.ckpt"],
+                    "evaluations": [],
+                }
+            ],
+            "retained_artifacts": [
+                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
+                {"role": "log", "relative_path": "logs/train.log"},
+            ],
+        }
+        (ws_a / "outputs/result.json").write_text(canonical_json(doc_a), encoding="utf-8")
+        ev_a = TargetRootCompletionEvidence(
+            target_ref=handle_a.target_ref,
+            target_run_ref=handle_a.target_run_ref,
+            attempt_ref=handle_a.execution_attempt_ref,
+            attempt_generation=1,
+            root_session_ref=handle_a.root_session_ref,
+            native_session_ref="native-ro-a",
+            fence_ref=handle_a.execution_fence_ref,
+            operation_ref="op-ro-a",
+            operation_generation=1,
+            evidence_ref="ev-ro-a",
+            evidence_sequence=10,
+            workspace_ref=ws_ref_a,
+            final_text="Target A run-only done.",
+            final_text_sha256=hashlib.sha256(b"Target A run-only done.").hexdigest(),
+            observed_at=1.0,
+        )
+        ev_a = _replace_completion_evidence(
+            ws_a, ev_a, handoff=_completion_handoff(ws_a, ev_a)
+        )
+        done_a = _make_finalizer(runtime, lc_a, mem_a, ev_a).finalize(handle=handle_a, evidence=ev_a)
+        assert done_a.status == "completed", done_a
+        runtime.owners.agent_runtime.publish_target_root_completion(
+            target_ref=handle_a.target_ref,
+            completion_ref=done_a.completion_ref,
+            target_commit_ref=done_a.target_commit_ref,
+        )
+
+        runtime.owners.research_graph.accept_target_candidate_projection(
+            target_ref=target_b.target_ref, idempotency_key="fe-b-cand-proj"
+        )
+        decisions_so_far = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(bundle_run.run_ref)
+        inbox_b = runtime.bundle_stage._drain_bundle_inbox(bundle_run)
+        dispatch_b = runtime.owners.agent_runtime.record_bundle_dispatch_decision(
+            run_ref=bundle_run.run_ref,
+            attempt_ref=bundle_run.attempt_ref,
+            fence_ref=bundle_run.fence_ref,
+            native_session_ref=bundle_run.native_session_ref or "bundle-primary-1",
+            graph_ref=graph.graph_ref,
+            generation=len(decisions_so_far) + 1,
+            frontier=(_bundle_dispatch_target_projection(target_b),),
+            action="dispatch",
+            selected_target_refs=(target_b.target_ref,),
+            rationale="Dispatch Target B for failed evaluation.",
+            state={
+                "schema_ref": "meta-research/bundle-dispatch-state/v1",
+                "target_commit_refs": [done_a.target_commit_ref],
+                "running_targets": [],
+                "blocked_targets": [],
+            },
+            inbox_checkpoint=inbox_b,
+            idempotency_key="dispatch-fe-b",
+        )
+        lc_b, mem_b, auth_b, handle_b, ws_ref_b, ws_b = _admit_target_in_graph(
+            runtime, graph=graph, target=target_b, dispatch=dispatch_b, key_prefix="fe-b"
+        )
+        (ws_b / "implementation" / "train.py").write_text("print('failed-eval')\n", encoding="utf-8")
+        (ws_b / "outputs").mkdir()
+        (ws_b / "logs").mkdir()
+        (ws_b / "logs" / "train.log").write_text("failed-eval log\n", encoding="utf-8")
+        (ws_b / "outputs" / "final.ckpt").write_bytes(b"ckpt-fe")
+        doc_b = {
+            "metrics": {},
+            "schema_ref": auth_b.measurement_contract.result_schema_ref,
+            "formal_runs": [
+                {
+                    "run_key": "primary",
+                    "status": "executed",
+                    "artifact_paths": ["logs/train.log"],
+                    "checkpoint_paths": ["outputs/final.ckpt"],
+                    "evaluations": [
+                        {
+                            "attempt_key": "eval-failed",
+                            "status": "failed",
+                            "metrics": {},
+                            "artifact_paths": [],
+                        }
+                    ],
+                }
+            ],
+            "retained_artifacts": [
+                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
+                {"role": "log", "relative_path": "logs/train.log"},
+            ],
+        }
+        (ws_b / "outputs/result.json").write_text(canonical_json(doc_b), encoding="utf-8")
+        ev_b = TargetRootCompletionEvidence(
+            target_ref=handle_b.target_ref,
+            target_run_ref=handle_b.target_run_ref,
+            attempt_ref=handle_b.execution_attempt_ref,
+            attempt_generation=1,
+            root_session_ref=handle_b.root_session_ref,
+            native_session_ref="native-fe-b",
+            fence_ref=handle_b.execution_fence_ref,
+            operation_ref="op-fe-b",
+            operation_generation=1,
+            evidence_ref="ev-fe-b",
+            evidence_sequence=10,
+            workspace_ref=ws_ref_b,
+            final_text="Target B failed evaluation done.",
+            final_text_sha256=hashlib.sha256(b"Target B failed evaluation done.").hexdigest(),
+            observed_at=2.0,
+        )
+        ev_b = _replace_completion_evidence(
+            ws_b, ev_b, handoff=_completion_handoff(ws_b, ev_b)
+        )
+        done_b = _make_finalizer(runtime, lc_b, mem_b, ev_b).finalize(handle=handle_b, evidence=ev_b)
+        assert done_b.status == "completed", done_b
+        runtime.owners.agent_runtime.publish_target_root_completion(
+            target_ref=handle_b.target_ref,
+            completion_ref=done_b.completion_ref,
+            target_commit_ref=done_b.target_commit_ref,
+        )
+
+        for _step in range(16):
+            runtime.bundle_stage.process_once()
+            if runtime.owners.advancement_engine.query_bundle_stage_commit(bundle_run.request_ref) is not None:
+                break
+        else:
+            raise AssertionError("Bundle did not commit after both targets completed")
+    finally:
+        runtime.close()
+
+    reopened = _current_bundle_runtime(data_root, bundle_skill=_ParallelSealingSkill())
+    try:
+        persisted = reopened.owners.agent_runtime.query_bundle_run_report(bundle_run.run_ref)
+        assert persisted is not None
+        outcomes = {outcome.target_ref: outcome for outcome in persisted.report.target_outcomes}
+        ro_outcome = outcomes[target_a.target_ref]
+        fe_outcome = outcomes[target_b.target_ref]
+
+        assert ro_outcome.status == "committed"
+        assert ro_outcome.experiment_keys
+        assert ro_outcome.execution_status == "failed"
+        assert ro_outcome.evaluation_status == "not_evaluated"
+        assert ro_outcome.variant_run_ref is not None
+        assert ro_outcome.evaluation_attempt_ref is None
+        assert ro_outcome.metric_result_ref is None
+
+        assert fe_outcome.status == "committed"
+        assert fe_outcome.experiment_keys
+        assert fe_outcome.execution_status == "executed"
+        assert fe_outcome.evaluation_status == "failed"
+        assert fe_outcome.variant_run_ref is not None
+        assert fe_outcome.evaluation_attempt_ref is not None
+        assert fe_outcome.metric_result_ref is None
     finally:
         reopened.close()
 

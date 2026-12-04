@@ -625,8 +625,18 @@ def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments
             arguments["ref"], quest_ref=quest_ref)
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
-    return {"status": "not_found" if result is None else "accepted",
-            "result": None if result is None else _target_fact_readers(result, arguments.get("source_quest_ref"))}
+    if result is None:
+        projected = None
+    else:
+        source_quest_ref = arguments.get("source_quest_ref")
+        projected = _target_fact_readers(result, source_quest_ref)
+        if isinstance(projected.get("items"), list):
+            projected["items"] = [
+                _target_fact_readers(item, source_quest_ref)
+                for item in projected["items"]
+            ]
+    return {"status": "not_found" if projected is None else "accepted",
+            "result": projected}
 
 
 def _asset_reader(binding, *, source_ref=None, source_quest_ref=None):

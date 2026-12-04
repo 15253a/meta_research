@@ -1826,14 +1826,54 @@ def query_target_formal_results(connection, target_ref):
         if item['evaluation_attempt'] is not None and (
                 (item['metric_result'] is None) != (item['evaluation_attempt']['status'] == 'failed')):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
-        manifest_ref = link['manifest_ref']
-        if manifest_ref not in qualitative_cache:
-            qualitative_cache[manifest_ref] = _qualitative_evaluations_by_key(result_doc_json)
-        if link['attempt_key'] is not None:
-            qualitative = qualitative_cache[manifest_ref].get((link['run_key'], link['attempt_key']))
-            if qualitative:
-                item.update(qualitative)
-                if item['evaluation_attempt'] is not None:
+        if item['evaluation_attempt'] is not None:
+            eval_inputs = item['evaluation_attempt'].get('inputs') or {}
+            source_manifest_ref = eval_inputs.get('manifest_ref')
+            source_attempt_key = eval_inputs.get('attempt_key')
+            qual_manifest_ref = None
+            qual_run_key = None
+            qual_attempt_key = None
+            if isinstance(source_manifest_ref, str) and source_manifest_ref:
+                if (
+                    source_manifest_ref == link['manifest_ref']
+                    and (not isinstance(source_attempt_key, str) or source_attempt_key == link['attempt_key'])
+                ):
+                    qual_manifest_ref = link['manifest_ref']
+                    qual_run_key = link['run_key']
+                    qual_attempt_key = link['attempt_key']
+                    if qual_manifest_ref not in qualitative_cache:
+                        qualitative_cache[qual_manifest_ref] = _qualitative_evaluations_by_key(result_doc_json)
+                else:
+                    orig = connection.execute(
+                        text(
+                            'SELECT l.run_key, l.attempt_key, rm.result_document_json '
+                            'FROM rg_target_root_formal_entities l '
+                            'JOIN rg_target_root_measurements m USING (measurement_ref) '
+                            'LEFT JOIN rm_target_root_completion_manifests rm '
+                            'ON rm.manifest_ref = m.manifest_ref '
+                            'WHERE m.manifest_ref = :manifest_ref '
+                            'AND l.evaluation_attempt_ref = :attempt_ref '
+                            'AND (:attempt_key IS NULL OR l.attempt_key = :attempt_key) '
+                            'ORDER BY l.ordinal LIMIT 1'
+                        ),
+                        {
+                            'manifest_ref': source_manifest_ref,
+                            'attempt_ref': link['evaluation_attempt_ref'],
+                            'attempt_key': source_attempt_key if isinstance(source_attempt_key, str) else None,
+                        },
+                    ).mappings().first()
+                    if orig is not None:
+                        qual_manifest_ref = source_manifest_ref
+                        qual_run_key = orig['run_key']
+                        qual_attempt_key = orig['attempt_key']
+                        if qual_manifest_ref not in qualitative_cache:
+                            qualitative_cache[qual_manifest_ref] = _qualitative_evaluations_by_key(
+                                orig['result_document_json']
+                            )
+            if qual_manifest_ref is not None and qual_run_key is not None and qual_attempt_key is not None:
+                qualitative = qualitative_cache[qual_manifest_ref].get((qual_run_key, qual_attempt_key))
+                if qualitative:
+                    item.update(qualitative)
                     item['evaluation_attempt'].update(qualitative)
         for label, kind, key in (('run_artifacts', 'variant_run', 'variant_run_ref'),
                                  ('evaluation_artifacts', 'evaluation_attempt', 'evaluation_attempt_ref')):

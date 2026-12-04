@@ -1351,3 +1351,62 @@ def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
         {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "understanding"},
     )
     assert und_res["offset_unit"] == "utf8_bytes"
+
+
+def test_rg6_materials_deep_multibyte_path_pagination(tmp_path):
+    from test_public_human_reply_delivery import _login, _open
+    from test_root_workspace import _make, _channel, _call as ws_call, _accepted as ws_accepted
+
+    root_dir = tmp_path / "materials_root"
+    # Build an 8-level Chinese directory (~1440 UTF-8 bytes, well within 4096-char path limit)
+    # whose raw path would exceed the 2048-char cursor limit if embedded unhashed.
+    segment = "实验原始数据与多字节目录名称_" + ("数据" * 20)
+    deep_parts = [f"{segment}_{idx}" for idx in range(8)]
+    deep_rel_path = "/".join(deep_parts)
+    assert len(deep_rel_path.encode("utf-8")) > 1300
+    deep_dir = root_dir.joinpath(*deep_parts)
+    deep_dir.mkdir(parents=True)
+    for i in range(5):
+        (deep_dir / f"sample_{i}.txt").write_text(f"payload-{i}\n", encoding="utf-8")
+
+    runtime = _make(tmp_path / "mat-deep-page")
+    try:
+        _, context, opened = _open(runtime)
+        channel = _channel(runtime, context)
+        with TestClient(create_app_for_test(runtime)) as client:
+            headers = _login(client, runtime)
+            selection = client.get("/api/v1/server-materials/inspect", params={"path": str(root_dir)}).json()
+            reply = client.post(
+                f"/api/v1/human-requests/{opened['request_ref']}/responses",
+                headers=headers,
+                json={"decision": "provided", "note": "Deep Chinese directory.", "facts": {},
+                      "materials": [{"kind": "server_reference", "selection": selection}]},
+            )
+            assert reply.status_code == 201, reply.text
+            ref = reply.json()["delivery"]["work_materials"][0]["reference_ref"]
+
+            page1 = ws_accepted(ws_call(
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path=deep_rel_path, limit=2,
+            ))
+            cursor1 = page1["next_cursor"]
+            assert isinstance(cursor1, str) and len(cursor1) <= 2048
+            assert len(page1["entries"]) == 2
+
+            page2 = ws_accepted(ws_call(
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path=deep_rel_path, cursor=cursor1, limit=2,
+            ))
+            assert len(page2["entries"]) == 2
+            names1 = {entry["name"] for entry in page1["entries"]}
+            names2 = {entry["name"] for entry in page2["entries"]}
+            assert names1.isdisjoint(names2)
+
+            mismatch = ws_call(
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path="", cursor=cursor1, limit=2,
+            )
+            assert mismatch["isError"] is True
+            assert mismatch["structuredContent"]["code"] == "research_help_cursor_invalid"
+    finally:
+        runtime.close()

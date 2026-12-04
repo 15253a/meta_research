@@ -650,6 +650,12 @@ class BundleReportTargetOutcome:
     target_commit_ref: Optional[str] = None
     handoff_manifest_ref: Optional[str] = None
     summary: str = ""
+    experiment_keys: Tuple[str, ...] = ()
+    execution_status: Optional[str] = None
+    evaluation_status: Optional[str] = None
+    variant_run_ref: Optional[str] = None
+    evaluation_attempt_ref: Optional[str] = None
+    metric_result_ref: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)

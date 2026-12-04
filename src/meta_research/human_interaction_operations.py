@@ -710,10 +710,11 @@ def read_human_interaction(
                     "next_cursor": next_cursor,
                 }
             mat_path = "" if material_path is None else str(material_path)
+            mat_path_hash = canonical_hash({"path": mat_path})
             if cursor is not None:
                 if (
                     decoded_cursor.get("reference_ref") != reference_ref
-                    or decoded_cursor.get("path", "") != mat_path
+                    or decoded_cursor.get("path_hash") != mat_path_hash
                     or not isinstance(decoded_cursor.get("material_cursor"), str)
                 ):
                     raise OwnerConflict("research_help_cursor_invalid")
@@ -783,7 +784,7 @@ def read_human_interaction(
                         extra={
                             "entry_kind": "materials",
                             "reference_ref": reference_ref,
-                            "path": mat_path,
+                            "path_hash": mat_path_hash,
                             "material_cursor": str(result["next_cursor"]),
                         },
                     )
