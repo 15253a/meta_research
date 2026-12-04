@@ -7,6 +7,7 @@ from typing import Protocol, cast
 
 from meta_research.acquisition import AcquisitionProvider, effective_acquisition_config
 from meta_research.database import Database
+from meta_research.deepfetch_literature_sync import sync_deepfetch_literature_to_rg
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash
 from meta_research.runtime_conditions import read_runtime_conditions
 
@@ -631,6 +632,20 @@ class AutonomousCreationService:
         if accepted_binding is None:
             raise OwnerConflict("autonomous_question_binding_invalid")
         snapshot_binding = _snapshot_binding(facts.snapshot)
+        quest_ref = cast(
+            str | None,
+            _field(accepted_binding, "quest_ref") or facts.source.get("quest_ref"),
+        )
+        question_ref = cast(str | None, _field(accepted_binding, "question_ref"))
+        snapshot_ref = cast(str | None, _field(snapshot_binding, "snapshot_ref"))
+        if quest_ref and question_ref and snapshot_ref:
+            sync_deepfetch_literature_to_rg(
+                quest_ref=quest_ref,
+                question_ref=question_ref,
+                snapshot_ref=snapshot_ref,
+                research_graph=self._research_graph,
+                research_memory=self._research_memory,
+            )
         self._research_memory.ensure_question_literature_revision(
             question_binding=accepted_binding,
             source_snapshot_binding=snapshot_binding,

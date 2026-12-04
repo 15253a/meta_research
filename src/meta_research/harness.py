@@ -65,6 +65,7 @@ from meta_research.root_capabilities import (
     ROOT_ROLE_OPERATION_DELTAS,
     RootAgentKind,
     root_capability_profile,
+    root_operation_catalog,
 )
 from meta_research.root_operation_diagnostics import (
     RootOperationDiagnosticRecorder,
@@ -862,14 +863,6 @@ class HarnessRuntime:
             or subject_policy not in {"operation_tree", "review_tree"}
             or len(operation_ids) != len(set(operation_ids))
             or (
-                subject_policy == "operation_tree"
-                and operation_ids != expected_operation_ids
-            )
-            or (
-                subject_policy == "review_tree"
-                and not set(operation_ids) <= set(expected_operation_ids)
-            )
-            or (
                 subject_policy == "review_tree"
                 and set(operation_ids).intersection(
                     (*ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS, *GUIDANCE_OPERATION_IDS)
@@ -878,8 +871,9 @@ class HarnessRuntime:
         ):
             raise HarnessAdmissionError("mcp_channel_scope_invalid")
         reconciling_scope = False
+        verified_scope: object = None
         try:
-            verifier.verify_root_agent_runtime_scope(
+            verified_scope = verifier.verify_root_agent_runtime_scope(
                 root_kind=root_kind,
                 run_ref=run_ref,
                 attempt_ref=attempt_ref,
@@ -900,7 +894,7 @@ class HarnessRuntime:
                 raise HarnessAdmissionError(str(code)) from error
             try:
                 reconciling_scope = True
-                reconcile_verifier(
+                verified_scope = reconcile_verifier(
                     root_kind=root_kind,
                     run_ref=run_ref,
                     attempt_ref=attempt_ref,
@@ -915,6 +909,22 @@ class HarnessRuntime:
                     "mcp_channel_scope_invalid",
                 )
                 raise HarnessAdmissionError(str(code)) from reconcile_error
+        if root_kind in {"deepfetch", "acquisition"}:
+            has_quest = (
+                True
+                if not isinstance(verified_scope, dict)
+                else (verified_scope.get("quest_ref") is not None)
+            )
+            expected_operation_ids = root_operation_catalog(
+                root_kind,
+                common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+                has_quest=has_quest,
+            )
+        if (
+            (subject_policy == "operation_tree" and operation_ids != expected_operation_ids)
+            or (subject_policy == "review_tree" and not set(operation_ids) <= set(expected_operation_ids))
+        ):
+            raise HarnessAdmissionError("mcp_channel_scope_invalid")
         if guidance_binding is not None:
             if self._human_guidance_authority is None:
                 raise HarnessAdmissionError("guidance_authority_unavailable")

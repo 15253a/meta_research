@@ -257,7 +257,7 @@ function RuntimeConditionsDialog({ questRef, questionRef, onClose }: { questRef:
         </div> : !loading && <p>暂时无法读取阶段模型，请重新打开配置。</p>}
       </section>
       <section className="runtime-deepfetch" aria-label="DeepFetch 配置"><h3>DeepFetch 配置</h3>
-        <SearchSourcesSettings scope={{ kind: "quest", questRef }} />
+        <SearchSourcesSettings scope={{ kind: "quest", questRef }} literatureMode={library?.mode} />
         <section className="runtime-fulltext" aria-label="图书馆与全文获取"><h4>图书馆与全文获取</h4>
         <p>图书馆用于获取已发现文献的全文，不参与搜索源勾选。没有图书馆时沿允许范围内的公开网页、PDF 与 OA 路线获取；仅摘要和获取失败会按实际结果报告。</p>
         <div className="runtime-conditions-fields">

@@ -19,6 +19,16 @@ export type RuntimeStatus = {
   waiting_reason: string | null;
   pending_requests: number;
   foreground: { quest_ref: string; stage: string; question_ref: string; cycle_ref: string; status?: string } | null;
+  autonomous_deepfetch?: {
+    request_ref: string;
+    context_ref: string;
+    quest_ref: string;
+    status: string;
+    run_ref: string | null;
+    acquisition_status: string | null;
+    started_at: string | null;
+    updated_at: string | null;
+  } | null;
   health: Health;
 };
 
@@ -186,6 +196,23 @@ export function StatusHome() {
           </span>
         </div>
         <h1 id="current-task-title">{status?.current_task?.title ?? (status ? "还没有运行中的研究任务" : error ? "暂时无法读取运行状态" : "正在读取当前任务")}</h1>
+        {status?.autonomous_deepfetch ? (
+          <p className="status-home-autonomous-deepfetch" role="status">
+            {status.autonomous_deepfetch.acquisition_status === "waiting_user"
+              ? "新子问题全文下载等待登录"
+              : "正在为新子问题做文献检索 / 下载全文"}
+            （已运行{" "}
+            {Math.max(
+              0,
+              Math.floor(
+                (Date.parse(status.observed_at) -
+                  Date.parse(status.autonomous_deepfetch.started_at ?? status.observed_at)) /
+                  60_000,
+              ),
+            )}{" "}
+            分）
+          </p>
+        ) : null}
         {error ? <p className="status-home-error" role="status">暂时无法更新状态，将自动重试。{status ? "下面保留上次成功读取的状态，不代表此刻的最新进度。" : "尚未取得有效状态。"}</p> : null}
         <div className="status-home-primary">
           <a className="status-home-primary-link" href={status?.state === "idle" ? "/?panel=create-quest" : "/?workspace=1"}>{status?.state === "idle" ? "开始研究" : "当前任务与实验日志"} <MetaTrace variant="entry" working={executing} /></a>

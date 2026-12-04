@@ -19,8 +19,9 @@ class CorpusProvider(DeterministicDeepFetchProvider):
         papers=[];fulltexts=[]
         for i in range(self.paper_count):
             url=f"https://example.org/large/{i}"
-            papers.append({"title":f"Large paper {i}","url":url,"doi":f"10.1000/large.{i}","source_kind":"publisher","fulltext_status":"accepted","retrieved_at":"2026-09-23T00:00:00Z"})
-            fulltexts.append({"paper_url":url,"media_type":"text/plain","content":f"Paper {i}\n"+"文献结果与限制。"*self.repeats})
+            record_ref=f"doi:10.1000/large.{i}"
+            papers.append({"record_ref":record_ref,"title":f"Large paper {i}","url":url,"doi":f"10.1000/large.{i}","source_kind":"publisher","fulltext_status":"accepted","retrieved_at":"2026-09-23T00:00:00Z"})
+            fulltexts.append({"record_ref":record_ref,"paper_url":url,"media_type":"text/plain","content":f"Paper {i}\n"+"文献结果与限制。"*self.repeats})
         return replace(result,papers=tuple(papers),fulltexts=tuple(fulltexts),papers_ledger=None)
 
 

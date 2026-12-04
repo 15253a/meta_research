@@ -1455,15 +1455,15 @@ def test_patch_literature_preserves_early_judgments_beyond_12_and_uses_exact_doi
         def execute(self, request):
             result = self.result()
             papers = (
-                {"title": "Early Paper", "url": "https://example.org/early/1", "doi": "10.1000/early.1",
+                {"record_ref": "doi:10.1000/early.1", "title": "Early Paper", "url": "https://example.org/early/1", "doi": "10.1000/early.1",
                  "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
-                {"title": "Short DOI Paper", "url": "https://example.org/short/1", "doi": "10.1000/1",
+                {"record_ref": "doi:10.1000/1", "title": "Short DOI Paper", "url": "https://example.org/short/1", "doi": "10.1000/1",
                  "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
-                {"title": "Long DOI Paper", "url": "https://example.org/long/10", "doi": "10.1000/10",
+                {"record_ref": "doi:10.1000/10", "title": "Long DOI Paper", "url": "https://example.org/long/10", "doi": "10.1000/10",
                  "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
             )
             fulltexts = tuple(
-                {"paper_url": p["url"], "media_type": "text/plain", "content": f"Full text for {p['doi']}"}
+                {"record_ref": p["record_ref"], "paper_url": p["url"], "media_type": "text/plain", "content": f"Full text for {p['doi']}"}
                 for p in papers
             )
             return replace(result, papers=papers, fulltexts=fulltexts, papers_ledger=None)

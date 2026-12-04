@@ -29,6 +29,7 @@ from meta_research.human_reply import LinkedLocal, OtherReply, ProvidedReply, Up
 from meta_research.owners.asset_lifecycle import assert_asset_payload_usable
 from meta_research.deepfetch import DeepFetchRunRequest
 from meta_research.search_sources import InitializationScope, SearchSourceError, SearchSourceRegistry, parse_basis
+from meta_research.deepfetch_literature_sync import sync_deepfetch_literature_to_rg
 from meta_research.feed import DurableFeed
 from meta_research.manual_creation import (
     ManualQuestionCreation,
@@ -5598,6 +5599,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         return memory.accept_prepared(request, understanding)
 
     def prepare_deepfetch_creation_basis(self, request):
+        if request.creation_context_kind == "manual_question_creation":
+            return self._manual_creation.prepare_deepfetch_creation_basis(request)
         if request.creation_context_kind != "quest_initialization":
             return request
         preparation = request.scope.get("preparation", {"ref": request.request_ref})
@@ -5737,6 +5740,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         expected_draft_hash: str,
         idempotency_key: str,
         expected_draft_revision: int | None = None,
+        *,
+        asynchronous: bool = False,
     ) -> dict[str, object]:
         request_hash = canonical_hash(
             {
@@ -5770,12 +5775,20 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "institution_required": literature.get("institution_required", False),
         }
         if replay is None:
-            self._agent_runtime.prepare_acquisition_session(
-                initialization_id=initialization_id,
-                draft_revision=int(row.draft_revision),
-                config=config,
-                provider=self._acquisition_provider,
-            )
+            if asynchronous and config["mode"] == "oa_then_institution":
+                self._agent_runtime.enqueue_acquisition_session_preflight(
+                    initialization_id=initialization_id,
+                    draft_revision=int(row.draft_revision),
+                    config=config,
+                    provider=self._acquisition_provider,
+                )
+            else:
+                self._agent_runtime.prepare_acquisition_session(
+                    initialization_id=initialization_id,
+                    draft_revision=int(row.draft_revision),
+                    config=config,
+                    provider=self._acquisition_provider,
+                )
             with self._database.write() as connection:
                 replay = self._query_command(
                     connection,
@@ -10327,6 +10340,13 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     )
                 )
                 if literature_revision is None:
+                    sync_deepfetch_literature_to_rg(
+                        quest_ref=question.quest_ref,
+                        question_ref=question.question_ref,
+                        snapshot_ref=literature_snapshot.snapshot_ref,
+                        research_graph=self._research_graph,
+                        research_memory=self._research_memory,
+                    )
                     self._research_memory.ensure_question_literature_revision(
                         question_binding=question.as_binding(),
                         source_snapshot_binding=(

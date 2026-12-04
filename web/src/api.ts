@@ -475,7 +475,14 @@ export type DeepFetchRun = {
 
 export type DeepFetchActivityEvent = {
   sequence: number;
-  category: "session" | "web_search" | "web_fetch" | "analysis";
+  category:
+    | "session"
+    | "web_search"
+    | "web_fetch"
+    | "analysis"
+    | "acquisition"
+    | "search_source"
+    | "mcp_tool";
   status: "running" | "completed" | "failed";
   label: string;
 };
@@ -914,8 +921,12 @@ export type ManualQuestionCreationRawView = {
     basis_hash?: string | null;
     deepfetch: null | {
       request_ref: string;
-      status: "pending" | "queued" | "running" | "succeeded" | "failed" | "cancelled";
+      status: "pending" | "queued" | "running" | "accepting" | "succeeded" | "failed" | "cancelled";
       run_ref: string | null;
+      attempt_ref?: string | null;
+      started_at?: number | null;
+      updated_at?: number | null;
+      recent_events?: DeepFetchActivityEvent[];
       snapshot_ref: string | null;
       literature_snapshot?: null | {
         snapshot_ref?: string;
@@ -2014,12 +2025,19 @@ export function adaptManualQuestionCreation(
     ? "completed"
     : rawDeepFetch?.status === "pending"
       ? "queued"
-      : rawDeepFetch?.status ?? "not_started";
+      : rawDeepFetch?.status === "accepting"
+        ? "running"
+        : rawDeepFetch?.status ?? "not_started";
   const deepfetch = rawDeepFetch === null
     ? null
     : {
         status: deepfetchStatus,
         run_ref: rawDeepFetch.run_ref,
+        attempt_ref: rawDeepFetch.attempt_ref ?? null,
+        started_at: rawDeepFetch.started_at ?? null,
+        updated_at: rawDeepFetch.updated_at ?? null,
+        phase: rawDeepFetch.status === "accepting" ? "整理并接纳检索结果" : undefined,
+        recent_events: rawDeepFetch.recent_events ?? [],
         receipt: adaptManualReceipt(
           rawDeepFetch.literature_snapshot?.receipt
             ?? labels.research_receipt

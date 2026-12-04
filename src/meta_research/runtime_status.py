@@ -91,6 +91,51 @@ class RuntimeStatusReader:
                         SELECT COUNT(*) FROM owner_human_requests
                         WHERE quest_ref=:quest_ref AND is_current=1 AND status='open'
                     '''), scope).scalar_one()
+            autonomous_deepfetch = None
+            with query_section('autonomous_deepfetch'):
+                has_autonomous_table = (
+                    c.execute(
+                        text(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='ae_autonomous_deepfetch_requests'"
+                        )
+                    ).first()
+                    is not None
+                )
+                auto_row = (
+                    None
+                    if not has_autonomous_table
+                    else c.execute(text('''
+                    SELECT q.request_ref, q.context_ref, q.quest_ref, q.status AS request_status,
+                           q.run_ref, q.created_at, q.updated_at,
+                           r.status AS run_status, r.updated_at AS run_updated_at,
+                           a.started_at AS attempt_started_at,
+                           (SELECT s.status FROM ar_acquisition_sessions s
+                            WHERE s.quest_ref = q.quest_ref
+                            ORDER BY s.updated_at DESC, s.session_ref DESC LIMIT 1) AS acquisition_status
+                    FROM ae_autonomous_deepfetch_requests q
+                    LEFT JOIN ar_deepfetch_runs r ON r.request_ref = q.request_ref
+                    LEFT JOIN ar_deepfetch_attempts a ON a.attempt_ref = r.current_attempt_ref
+                    WHERE q.status IN ('queued', 'running')
+                      AND (:quest_ref IS NULL OR q.quest_ref = :quest_ref)
+                    ORDER BY q.created_at DESC, q.request_ref DESC LIMIT 1
+                '''), {'quest_ref': None if foreground is None else foreground['quest_ref']}).mappings().first()
+                )
+                if auto_row is not None:
+                    started_at = auto_row['attempt_started_at'] or auto_row['created_at']
+                    run_status = auto_row['run_status'] or auto_row['request_status']
+                    autonomous_deepfetch = {
+                        'request_ref': auto_row['request_ref'],
+                        'context_ref': auto_row['context_ref'],
+                        'quest_ref': auto_row['quest_ref'],
+                        'status': ('running' if run_status in ('admitted', 'running')
+                                   else 'accepting' if run_status == 'executed'
+                                   else auto_row['request_status']),
+                        'run_ref': auto_row['run_ref'],
+                        'acquisition_status': auto_row['acquisition_status'],
+                        'started_at': timestamp(started_at),
+                        'updated_at': timestamp(auto_row['run_updated_at'] or auto_row['updated_at']),
+                    }
             task = None
             state = 'idle' if foreground is None else 'pending'
             reason = None
@@ -138,6 +183,7 @@ class RuntimeStatusReader:
                 'state': state, 'current_task': task, 'waiting_reason': reason,
                 'pending_requests': pending_requests,
                 'foreground': None if foreground is None else dict(foreground),
+                'autonomous_deepfetch': autonomous_deepfetch,
             }
             result['query_diagnostics'] = timing.public()
             return result

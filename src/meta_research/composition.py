@@ -1141,6 +1141,7 @@ def build_production_runtime(
         agent_runtime,
         research_memory,
         deepfetch_provider,
+        acquisition_provider=acquisition_provider,
     )
     from meta_research.native_session_cleanup import NativeSessionCleanup
     target_run_runtime = TargetRunRuntime(

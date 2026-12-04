@@ -293,6 +293,7 @@ def _accepted_snapshot(memory: SQLiteResearchMemory):
         "summary": "One accepted full-text record.",
         "papers": [
             {
+                "record_ref": "doi:10.1000/reasoning",
                 "title": "Bounded reasoning evidence",
                 "url": "https://example.test/reasoning",
                 "doi": "10.1000/reasoning",
@@ -303,6 +304,7 @@ def _accepted_snapshot(memory: SQLiteResearchMemory):
         ],
         "fulltexts": [
             {
+                "record_ref": "doi:10.1000/reasoning",
                 "paper_url": "https://example.test/reasoning",
                 **fulltext,
                 "content_hash": canonical_hash(fulltext),
@@ -948,6 +950,7 @@ def _accepted_autonomous_snapshot(
         "summary": "Autonomous follow-up literature.",
         "papers": [
             {
+                "record_ref": "doi:10.1000/autonomous",
                 "title": "Autonomous follow-up evidence",
                 "url": "https://example.test/autonomous",
                 "doi": "10.1000/autonomous",
@@ -958,6 +961,7 @@ def _accepted_autonomous_snapshot(
         ],
         "fulltexts": [
             {
+                "record_ref": "doi:10.1000/autonomous",
                 "paper_url": "https://example.test/autonomous",
                 **fulltext,
                 "content_hash": canonical_hash(fulltext),

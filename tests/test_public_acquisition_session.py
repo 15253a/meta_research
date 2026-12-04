@@ -859,6 +859,7 @@ def _authenticated_client(runtime) -> tuple[TestClient, dict[str, str]]:
         create_app(runtime, base_url=base_url, control_key="control-secret"),
         base_url=base_url,
     )
+    client._runtime = runtime  # type: ignore[attr-defined]
     bootstrap = runtime.authentication.issue_bootstrap_token()
     exchanged = client.post(
         "/auth/bootstrap",
@@ -914,6 +915,9 @@ def _open_ready_acquisition(
         },
     )
     prepared_response.raise_for_status()
+    runtime = getattr(client, "_runtime", None)
+    if runtime is not None and prepared_response.json()["acquisition_session"]["status"] == "probing":
+        assert runtime.deepfetch.process_once()
     return (
         initialization_id,
         saved,
@@ -2454,9 +2458,15 @@ def test_quest_acquisition_session_waits_without_automatic_human_request(
                 "expected_draft_hash": saved["quest_draft"]["hash"],
             },
         )
-        prepared_response.raise_for_status()
+        assert prepared_response.status_code == 202
         prepared = prepared_response.json()
-        session = prepared["acquisition_session"]
+        assert prepared["acquisition_session"]["status"] == "probing"
+        assert runtime.deepfetch.process_once()
+        reloaded = client.get(
+            f"/api/v1/quest-initializations/{initialization_id}"
+        )
+        reloaded.raise_for_status()
+        session = reloaded.json()["acquisition_session"]
         assert session["status"] == "ready"
         assert session["freshness"] == "current"
         assert session["browser_context"] == "verified"
@@ -3655,7 +3665,7 @@ def test_deepfetch_requires_a_current_ready_acquisition_session(
                 "expected_draft_hash": saved["quest_draft"]["hash"],
             },
         )
-        prepared_response.raise_for_status()
+        assert prepared_response.status_code == 200
         prepared = prepared_response.json()
         session = prepared["acquisition_session"]
         assert session["status"] == "ready"

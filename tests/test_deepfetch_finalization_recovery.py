@@ -119,7 +119,7 @@ def test_failed_finalization_reconciles_sealed_operation_without_new_effect(
                 "SELECT * FROM ar_deepfetch_attempts WHERE attempt_ref = :ref"
             ), {"ref": first_run.attempt_ref}).mappings().one())
         provider_invocations = executable.with_suffix(".count").read_text()
-        assert int(provider_invocations) >= 2
+        assert int(provider_invocations) == 1
         if tamper_spool:
             invocation_path = next(workspace.glob(
                 "provider-operations/*/*/invocation.json"

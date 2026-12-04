@@ -54,7 +54,7 @@ QUESTION = {
 
 PROTOTYPE_COMMIT = "cb369c938da835bcd07202e03ccc770551984070"
 PROTOTYPE_EMPTY_LEDGER = {
-    "schema_version": "deepfetch.papers.v4",
+    "schema_version": "deepfetch.papers.v4.1",
     "topic": {
         "input": "低照度显微图像中的稀有形态保真",
         "interpretation": "寻找可核查的代表性研究。",
@@ -91,7 +91,7 @@ PROTOTYPE_EMPTY_FINAL = {
     },
 }
 DETERMINISTIC_LEDGER = {
-    "schema_version": "deepfetch.papers.v4",
+    "schema_version": "deepfetch.papers.v4.1",
     "topic": {
         "input": "低照度显微图像中的稀有形态保真",
         "interpretation": "比较两篇代表性研究。",
@@ -115,6 +115,8 @@ DETERMINISTIC_LEDGER = {
                 "arxiv_id": None,
                 "openalex_id": "W1",
             },
+            "paper_version": "published",
+            "discovery_origins": [],
             "metadata": {"authors": ["A. Researcher"], "source_urls": ["https://example.org/papers/one"]},
             "pre_understanding": {"summary": "摘要支持纳入。", "evidence_level": "abstract_supported"},
             "fulltext_path": "fulltext/one.html",
@@ -139,6 +141,8 @@ DETERMINISTIC_LEDGER = {
                 "arxiv_id": None,
                 "openalex_id": None,
             },
+            "paper_version": "published",
+            "discovery_origins": [],
             "metadata": {"authors": [], "source_urls": ["https://example.org/papers/two"]},
             "pre_understanding": {"summary": "题名支持候选。", "evidence_level": "title_only"},
             "fulltext_path": None,
@@ -219,6 +223,7 @@ class DeterministicDeepFetchProvider:
             summary=("两篇可核查论文比较了低照度显微去噪；公开全文只覆盖其中一篇。"),
             papers=(
                 {
+                    "record_ref": "doi:10.1000/example.one",
                     "title": "Self-supervised denoising for fluorescence microscopy",
                     "url": "https://example.org/papers/one",
                     "doi": "10.1000/example.one",
@@ -227,6 +232,7 @@ class DeterministicDeepFetchProvider:
                     "retrieved_at": "2026-08-22T00:00:00Z",
                 },
                 {
+                    "record_ref": "title:rare-morphology",
                     "title": "Rare morphology preservation under low light",
                     "url": "https://example.org/papers/two",
                     "doi": None,
@@ -237,6 +243,7 @@ class DeterministicDeepFetchProvider:
             ),
             fulltexts=(
                 {
+                    "record_ref": "doi:10.1000/example.one",
                     "paper_url": "https://example.org/papers/one",
                     "media_type": "text/plain",
                     "content": "Verified open full text for paper one.",
@@ -389,7 +396,7 @@ class CommonAcquisitionEffectRunner:
                     "id": f"fetch-common-effect-{call_number}",
                     "type": "web_search",
                     "query": "https://example.org/papers/one",
-                    "action": {"type": "other"},
+                    "action": {"type": "open_page"},
                 },
             },
         ]
@@ -1106,6 +1113,7 @@ def test_deepfetch_prepares_one_exact_snapshot_then_returns_to_the_same_proposal
         ]
         assert proposal_evidence["fulltexts"] == [
             {
+                "record_ref": "doi:10.1000/example.one",
                 "paper_url": "https://example.org/papers/one",
                 "media_type": "text/plain",
                 "content_hash": snapshot_response.json()["fulltexts"][0][
@@ -1335,7 +1343,7 @@ def test_codex_deepfetch_uses_the_resident_common_acquisition_effect(
             f"/api/v1/quest-initializations/{initialization_id}"
         ).json()
         assert succeeded["deepfetch"]["status"] == "succeeded"
-        assert len(runner.calls) == 2
+        assert len(runner.calls) == 1
         assert all(
             call[3]["META_RESEARCH_MCP_TOKEN"] for call in runner.calls
         )

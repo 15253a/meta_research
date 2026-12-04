@@ -51,7 +51,7 @@ def _gateway(runtime, question, generation=1):
     from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
     from test_dataset_effect_scope_recovery import _scope
     scope = _scope(runtime, quest_ref=question.quest_ref, run_ref="literature-writer",
-                   root_ref="literature-root", generation=generation)
+                   root_ref="literature-root", generation=generation, root_kind="idea")
     gateway = create_semantic_owner_gateway(
         research_graph=runtime.owners.research_graph,
         agent_runtime=runtime.owners.agent_runtime,
@@ -61,7 +61,7 @@ def _gateway(runtime, question, generation=1):
     )
     channel, _ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
         root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
-        capability_binding_hash=scope["runtime_binding_hash"], root_kind="companion", phase="primary",
+        capability_binding_hash=scope["runtime_binding_hash"], root_kind="idea", phase="primary",
         operation_ids=(*ROOT_AGENT_LITERATURE_OPERATION_IDS, "effects.reconcile"))
     def call(op, **args):
         name = op if op == "effects.reconcile" else "research_graph.literature." + op
@@ -91,7 +91,8 @@ def test_gateway_unknown_effect_recovery_and_unauthorized_write(tmp_path):
         assert stale["isError"] and stale["structuredContent"]["code"] == "root_agent_human_request_scope_stale"
         stale_reconcile = call("effects.reconcile",operation_id="research_graph.literature.register",effect_id="one-paper")
         assert stale_reconcile["isError"] and stale_reconcile["structuredContent"]["code"] == "root_agent_human_request_scope_stale"
-        runtime.owners.agent_runtime.complete_external_root_task_scope(root_kind="companion",root_runtime_scope=scope)
+        from test_dataset_effect_scope_recovery import _retire_scope
+        _retire_scope(runtime.owners.agent_runtime, scope, root_kind="idea")
         retired = recovered("register",**{**args,"effect_id":"retired"})
         assert retired["isError"] and retired["structuredContent"]["code"] == "root_agent_human_request_scope_stale"
     finally:

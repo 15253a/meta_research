@@ -372,7 +372,14 @@ def create_semantic_owner_gateway(
         research_memory=research_memory, agent_runtime=agent_runtime,
         human_collaboration=human_collaboration, target_run_agent=target_run_agent))
     from meta_research.creation_basis import creation_basis_operations
-    operations.extend(creation_basis_operations(research_memory, agent_runtime, human_collaboration))
+    operations.extend(
+        creation_basis_operations(
+            research_memory,
+            agent_runtime,
+            human_collaboration,
+            advancement_engine=advancement_engine,
+        )
+    )
     from meta_research.writing_content import content_model_operation
     operations.append(content_model_operation(agent_runtime, human_collaboration, writing_credentials))
     if recorder_channels is not None:

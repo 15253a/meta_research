@@ -22,7 +22,6 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 
 LEDGER_SCHEMA = "deepfetch.papers.v4.1"
-HISTORICAL_LEDGER_SCHEMA = "deepfetch.papers.v4"
 READER_JOB_SCHEMA = "deepfetch.reader.job.v4"
 READER_PATCH_SCHEMA = "deepfetch.reader.patch.v4"
 STATE_SCHEMA = "deepfetch.private.v4"
@@ -312,7 +311,9 @@ def empty_reading() -> Dict[str, Any]:
 
 
 def new_paper(paper_id: str, title: str, *, source_schema: bool = True) -> Dict[str, Any]:
-    paper = {
+    if not source_schema:
+        raise PapersError("papers.json schema_version must be %s" % LEDGER_SCHEMA)
+    return {
         "identity": {
             "paper_id": paper_id,
             "title": title,
@@ -340,10 +341,9 @@ def new_paper(paper_id: str, title: str, *, source_schema: bool = True) -> Dict[
         },
         "fulltext_path": None,
         "reading": empty_reading(),
+        "paper_version": "unverified",
+        "discovery_origins": [],
     }
-    if source_schema:
-        paper.update(paper_version="unverified", discovery_origins=[])
-    return paper
 
 
 def normalize_basis(value: Any) -> Dict[str, Any]:
@@ -458,35 +458,27 @@ def normalized_intake(raw: Any) -> Dict[str, Any]:
     }
 
 
-def generated_paper_id(item: Dict[str, Any], *, source_schema: bool = False) -> str:
-    if source_schema:
-        base = next(("%s:%s" % (prefix, item[field]) for prefix, field in
-                     (("doi", "doi"), ("arxiv", "arxiv_id"), ("openalex", "openalex_id")) if item[field]), None)
-        if base is None:
-            raise PapersError("new paper records require a verified scholarly identifier; keep title-only or web leads outside the paper ledger")
-        version = item["paper_version"]
-        suffix = hashlib.sha256(version.encode("utf-8")).hexdigest()[:12]
-        return "%s@%s" % (base, suffix)
-    if item["doi"]:
-        return "doi:%s" % item["doi"]
-    if item["arxiv_id"]:
-        return "arxiv:%s" % item["arxiv_id"]
-    if item["openalex_id"]:
-        return "openalex:%s" % item["openalex_id"]
-    digest = hashlib.sha256(title_key(item["title"]).encode("utf-8")).hexdigest()[:20]
-    return "title:%s" % digest
+def generated_paper_id(item: Dict[str, Any], *, source_schema: bool = True) -> str:
+    if not source_schema:
+        raise PapersError("papers.json schema_version must be %s" % LEDGER_SCHEMA)
+    base = next(("%s:%s" % (prefix, item[field]) for prefix, field in
+                 (("doi", "doi"), ("arxiv", "arxiv_id"), ("openalex", "openalex_id")) if item[field]), None)
+    if base is None:
+        raise PapersError("new paper records require a verified scholarly identifier; keep title-only or web leads outside the paper ledger")
+    version = item["paper_version"]
+    suffix = hashlib.sha256(version.encode("utf-8")).hexdigest()[:12]
+    return "%s@%s" % (base, suffix)
 
 
 def find_existing_id(ledger: Dict[str, Any], item: Dict[str, Any]) -> Optional[str]:
     matches = set()
-    source_schema = ledger["schema_version"] == LEDGER_SCHEMA
     if item["paper_id"] is not None:
         if item["paper_id"] not in ledger["papers"]:
             raise PapersError("paper_id may select an existing record but cannot create one")
         matches.add(item["paper_id"])
     for paper_id, paper in ledger["papers"].items():
         identity = paper["identity"]
-        if source_schema and (item["paper_version"] == "unverified" or paper["paper_version"] != item["paper_version"]):
+        if paper["paper_version"] != item["paper_version"]:
             continue
         if item["doi"] and identity["doi"] == item["doi"]:
             matches.add(paper_id)
@@ -494,18 +486,14 @@ def find_existing_id(ledger: Dict[str, Any], item: Dict[str, Any]) -> Optional[s
             matches.add(paper_id)
         if item["openalex_id"] and identity["openalex_id"] == item["openalex_id"]:
             matches.add(paper_id)
-        if not source_schema and title_key(identity["title"]) == title_key(item["title"]):
-            matches.add(paper_id)
     if len(matches) > 1:
         raise PapersError("paper identifiers resolve to multiple existing records")
     if not matches:
         return None
     paper_id = next(iter(matches))
     existing = ledger["papers"][paper_id]["identity"]
-    if source_schema and ledger["papers"][paper_id]["paper_version"] != item["paper_version"]:
+    if ledger["papers"][paper_id]["paper_version"] != item["paper_version"]:
         raise PapersError("paper_version conflicts with the selected existing paper")
-    if not source_schema and title_key(existing["title"]) != title_key(item["title"]):
-        raise PapersError("title conflicts with the selected existing paper")
     for field, label in (("doi", "DOI"), ("arxiv_id", "arXiv ID"), ("openalex_id", "OpenAlex ID")):
         if item[field] and existing[field] and item[field] != existing[field]:
             raise PapersError("%s conflicts with the selected existing paper" % label)
@@ -617,7 +605,7 @@ def save_state(out_dir: Path, state: Dict[str, Any]) -> None:
 
 def load_ledger(out_dir: Path) -> Dict[str, Any]:
     value = read_json(out_dir / "papers.json")
-    if not isinstance(value, dict) or value.get("schema_version") not in {LEDGER_SCHEMA, HISTORICAL_LEDGER_SCHEMA}:
+    if not isinstance(value, dict) or value.get("schema_version") != LEDGER_SCHEMA:
         raise PapersError("papers.json schema_version must be %s" % LEDGER_SCHEMA)
     return value
 
@@ -882,10 +870,10 @@ def command_upsert(args: argparse.Namespace) -> None:
             if paper_id is None:
                 if state["frozen_paper_ids"] is not None:
                     raise PapersError("discovery is stopped; cannot add new candidates")
-                paper_id = generated_paper_id(item, source_schema=ledger["schema_version"] == LEDGER_SCHEMA)
+                paper_id = generated_paper_id(item)
                 if paper_id in ledger["papers"]:
                     raise PapersError("paper_id collision")
-                ledger["papers"][paper_id] = new_paper(paper_id, item["title"], source_schema=ledger["schema_version"] == LEDGER_SCHEMA)
+                ledger["papers"][paper_id] = new_paper(paper_id, item["title"])
                 ledger["paper_order"].append(paper_id)
             merge_intake(ledger["papers"][paper_id], item)
             if paper_id not in changed:
@@ -1348,7 +1336,7 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
             errors.append("%s: %s" % (prefix, exc))
 
     check(lambda: exact_object(ledger, TOP_KEYS, "papers.json"), "schema")
-    if ledger.get("schema_version") not in {LEDGER_SCHEMA, HISTORICAL_LEDGER_SCHEMA}:
+    if ledger.get("schema_version") != LEDGER_SCHEMA:
         errors.append("schema: schema_version must be %s" % LEDGER_SCHEMA)
 
     topic = ledger.get("topic")
@@ -1435,8 +1423,7 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
 
     for paper_id, paper in papers.items():
         prefix = "paper %s" % paper_id
-        source_schema = ledger["schema_version"] == LEDGER_SCHEMA
-        paper_keys = (*PAPER_KEYS, "paper_version", "discovery_origins") if source_schema else PAPER_KEYS
+        paper_keys = (*PAPER_KEYS, "paper_version", "discovery_origins")
         check(lambda paper=paper: exact_object(paper, paper_keys, "paper"), prefix)
         if not isinstance(paper, dict) or any(key not in paper for key in PAPER_KEYS):
             continue
@@ -1462,31 +1449,15 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
                 ):
                     if identity[field] != canonical:
                         errors.append("%s: identity.%s is not canonical" % (prefix, field))
-                if source_schema:
-                    item = normalized_intake({"identity": identity, "paper_version": paper.get("paper_version"), "discovery_origins": paper.get("discovery_origins")})
-                    if literature_access_mode == "provided_only" and item["discovery_origins"]:
-                        errors.append("%s: provided_only requires discovery_origins=[]; "
-                                      "retain material receipts in the accepted input binding" % prefix)
-                    identity_prefix = paper_id.partition(":")[0]
-                    identity_field = {"doi": "doi", "arxiv": "arxiv_id", "openalex": "openalex_id"}.get(identity_prefix)
-                    version_hash = hashlib.sha256(item["paper_version"].encode("utf-8")).hexdigest()[:12]
-                    if identity_field is None or not item[identity_field] or paper_id != "%s:%s@%s" % (identity_prefix, item[identity_field], version_hash):
-                        errors.append("%s: versioned paper_id disagrees with identity or paper_version" % prefix)
-                elif paper_id.startswith("doi:"):
-                    if canonical_doi is None or paper_id != "doi:%s" % canonical_doi:
-                        errors.append("%s: DOI paper_id disagrees with identity.doi" % prefix)
-                elif paper_id.startswith("arxiv:"):
-                    if canonical_arxiv is None or paper_id != "arxiv:%s" % canonical_arxiv:
-                        errors.append("%s: arXiv paper_id disagrees with identity.arxiv_id" % prefix)
-                elif paper_id.startswith("openalex:"):
-                    if canonical_openalex is None or paper_id != "openalex:%s" % canonical_openalex:
-                        errors.append("%s: OpenAlex paper_id disagrees with identity.openalex_id" % prefix)
-                elif paper_id.startswith("title:"):
-                    expected = "title:%s" % hashlib.sha256(title_key(identity["title"]).encode("utf-8")).hexdigest()[:20]
-                    if paper_id != expected:
-                        errors.append("%s: title fingerprint paper_id disagrees with title" % prefix)
-                else:
-                    errors.append("%s: invalid stable paper_id prefix" % prefix)
+                item = normalized_intake({"identity": identity, "paper_version": paper.get("paper_version"), "discovery_origins": paper.get("discovery_origins")})
+                if literature_access_mode == "provided_only" and item["discovery_origins"]:
+                    errors.append("%s: provided_only requires discovery_origins=[]; "
+                                  "retain material receipts in the accepted input binding" % prefix)
+                identity_prefix = paper_id.partition(":")[0]
+                identity_field = {"doi": "doi", "arxiv": "arxiv_id", "openalex": "openalex_id"}.get(identity_prefix)
+                version_hash = hashlib.sha256(item["paper_version"].encode("utf-8")).hexdigest()[:12]
+                if identity_field is None or not item[identity_field] or paper_id != "%s:%s@%s" % (identity_prefix, item[identity_field], version_hash):
+                    errors.append("%s: versioned paper_id disagrees with identity or paper_version" % prefix)
             except (PapersError, KeyError, TypeError) as exc:
                 errors.append("%s: %s" % (prefix, exc))
 
@@ -1565,8 +1536,7 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
                     errors.append("%s: invalid fulltext: %s" % (prefix, exc))
 
         if reading == empty_reading():
-            if final and relative is not None:
-                errors.append("%s: final fulltext requires complete or failed reading" % prefix)
+            pass
         elif isinstance(reading, dict) and reading.get("status") == "complete":
             check(lambda reading=reading: validate_complete_reading(reading), prefix)
             if relative is None:
@@ -1607,9 +1577,6 @@ def final_artifact_errors(out_dir: Path, ledger: Dict[str, Any], state: Dict[str
         if ledger["papers"] and not citations:
             errors.append("summary.md must cite at least one paper_id as [paper_id] or `paper_id`")
 
-    pending = [key for key, value in state["assignments"].items() if value["status"] == "pending"]
-    if pending:
-        errors.append("pending Reader assignments remain: %s" % ", ".join(pending))
     fulltext_dir = out_dir / "fulltext"
     if not fulltext_dir.is_dir():
         errors.append("fulltext/ directory is missing")

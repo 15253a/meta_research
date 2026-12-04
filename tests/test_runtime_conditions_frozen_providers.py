@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from meta_research.bundle_skill import CodexBundleSkillAdapter
-from meta_research.deepfetch import CodexDeepFetchAdapter
+from meta_research.deepfetch import CodexDeepFetchAdapter, _deepfetch_output_schema
 from meta_research.idea_skill import CodexIdeaSkillAdapter, stage_provider
 from meta_research.owners.common import canonical_hash
 from meta_research.plan_skill import CodexPlanSkillAdapter
@@ -14,7 +14,7 @@ from meta_research.reasoning_skill import CodexReasoningSkillAdapter
 from meta_research.runtime_conditions import read_runtime_conditions, save_runtime_conditions
 from test_runtime_conditions import root
 from test_runtime_conditions_provider_prompts import _SignedRunner
-from test_deepfetch_adapter import DurableSegmentSequenceRunner, _request, _deepfetch_web_evidence_gate_output_schema
+from test_deepfetch_adapter import DurableSegmentSequenceRunner, _request
 
 
 @pytest.mark.parametrize("adapter_type,stage", [
@@ -80,7 +80,7 @@ def test_deepfetch_replays_saved_condition_source_and_refreshes_next_segment(roo
             directory=workspace / "provider-operations" / "conditions" / f"deepfetch-{segment}",
             segment_name=segment, job_ref=request.job_ref, request=request,
             prompt="web_evidence_gate=v1\nRead the evidence.",
-            output_schema=_deepfetch_web_evidence_gate_output_schema(), timeout_seconds=None,
+            output_schema=_deepfetch_output_schema(), timeout_seconds=None,
             native_session_ref=None if segment == "initial" else "native-many-durable-segments",
             transport_key=key,
         )

@@ -8815,7 +8815,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         fulltexts_document = {
             "schema_ref": "meta-research/fulltext-index/v2",
             "request_ref": request.request_ref,
-            "fulltexts": [{"paper_url": item["paper_url"], "media_type": item["media_type"],
+            "fulltexts": [{"record_ref": item["record_ref"], "paper_url": item["paper_url"], "media_type": item["media_type"],
                            "content_hash": item["content_hash"], "body": store_body(self._object_store, item["content"])}
                           for item in result["fulltexts"]],
         }
@@ -9144,7 +9144,12 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         if fulltexts_document.get("schema_ref") != "meta-research/fulltext-index/v2" or set(fulltexts_document) != {"schema_ref", "request_ref", "fulltexts"}:
             raise OwnerConflict("literature_snapshot_invalid")
         for item in fulltexts_document["fulltexts"]:
-            if not isinstance(item, dict) or set(item) != {"paper_url", "media_type", "content_hash", "body"}:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"record_ref", "paper_url", "media_type", "content_hash", "body"}
+                or not isinstance(item.get("record_ref"), str)
+                or not item["record_ref"]
+            ):
                 raise OwnerConflict("literature_snapshot_invalid")
             validate_body(item["body"])
         paper_count = _validated_stored_papers_document(
@@ -9329,15 +9334,13 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         selected = None
         if record_ref is not None:
             paper = next(
-                (item for item in metadata["papers"]
-                 if record_ref == ("doi:" + item["doi"].strip().lower()
-                                   if item.get("doi") else "url:" + canonical_hash(item["url"].strip())[:32])),
+                (item for item in metadata["papers"] if item.get("record_ref") == record_ref),
                 None,
             )
             if paper is None:
                 raise OwnerConflict("content_source_unbound")
             selected = next(
-                (item for item in metadata["fulltexts"] if item["paper_url"] == paper["url"]),
+                (item for item in metadata["fulltexts"] if item.get("record_ref") == record_ref),
                 None,
             )
             expected_path = None if selected is None else "fulltexts/" + selected["content_hash"]
@@ -9362,7 +9365,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             if selected is None:
                 raise OwnerConflict("content_entry_invalid")
             paper = next(
-                (item for item in metadata["papers"] if item["url"] == selected["paper_url"]),
+                (item for item in metadata["papers"] if item.get("record_ref") == selected.get("record_ref")),
                 None,
             )
         body = metadata["summary_body"] if selected is None else selected["body"]
@@ -9378,8 +9381,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         metadata = self.read_literature_snapshot_metadata(snapshot_ref)
         summary_body = metadata.pop("summary_body")
         return {**metadata, "summary": self._literature_content_pages.read_all(summary_body),
-                "fulltexts": [{"paper_url": item["paper_url"], "media_type": item["media_type"],
-                               "content_hash": item["content_hash"], "content": self._literature_content_pages.read_all(item["body"])}
+                "fulltexts": [{"record_ref": item["record_ref"], "paper_url": item["paper_url"],
+                               "media_type": item["media_type"], "content_hash": item["content_hash"],
+                               "content": self._literature_content_pages.read_all(item["body"])}
                               for item in metadata["fulltexts"]]}
 
     def read_literature_proposal_evidence(
@@ -9868,6 +9872,7 @@ def _validated_literature_result(
     ):
         raise OwnerConflict("literature_snapshot_payload_invalid")
     paper_fields = {
+        "record_ref",
         "title",
         "url",
         "doi",
@@ -9875,7 +9880,7 @@ def _validated_literature_result(
         "fulltext_status",
         "retrieved_at",
     }
-    fulltext_fields = {"paper_url", "media_type", "content", "content_hash"}
+    fulltext_fields = {"record_ref", "paper_url", "media_type", "content", "content_hash"}
     papers = result["papers"]
     fulltexts = result["fulltexts"]
     if any(
@@ -10013,6 +10018,7 @@ def _proposal_literature_evidence(
     fulltexts: list[dict[str, object]] = []
     for raw_fulltext in raw_fulltexts:
         if not isinstance(raw_fulltext, dict) or set(raw_fulltext) != {
+            "record_ref",
             "paper_url",
             "media_type",
             "content",
@@ -10020,12 +10026,15 @@ def _proposal_literature_evidence(
         }:
             raise OwnerConflict("literature_snapshot_invalid")
         descriptor = {
+            "record_ref": raw_fulltext.get("record_ref"),
             "paper_url": raw_fulltext.get("paper_url"),
             "media_type": raw_fulltext.get("media_type"),
             "content_hash": raw_fulltext.get("content_hash"),
         }
         if (
-            not isinstance(descriptor["paper_url"], str)
+            not isinstance(descriptor["record_ref"], str)
+            or not descriptor["record_ref"]
+            or not isinstance(descriptor["paper_url"], str)
             or not descriptor["paper_url"]
             or not isinstance(descriptor["media_type"], str)
             or not descriptor["media_type"]
@@ -10288,7 +10297,7 @@ def _validated_v4_ledger(value: object, *, expected_count: int) -> int:
     papers = value.get("papers")
     if (
         set(value) != required
-        or value.get("schema_version") not in {"deepfetch.papers.v4", "deepfetch.papers.v4.1"}
+        or value.get("schema_version") != "deepfetch.papers.v4.1"
         or not isinstance(paper_order, list)
         or any(not isinstance(item, str) or not item for item in paper_order)
         or len(set(paper_order)) != len(paper_order)
@@ -10556,37 +10565,38 @@ def _question_literature_records(
     fulltexts = snapshot.get("fulltexts")
     if not isinstance(papers, list) or not isinstance(fulltexts, list):
         raise OwnerConflict("question_literature_source_snapshot_invalid")
-    fulltext_by_url: dict[str, dict[str, object]] = {}
+    fulltext_by_record_ref: dict[str, dict[str, object]] = {}
     for value in fulltexts:
         if not isinstance(value, dict):
             raise OwnerConflict("question_literature_source_snapshot_invalid")
-        paper_url = value.get("paper_url")
+        ft_record_ref = value.get("record_ref")
         content_hash = value.get("content_hash")
         if (
-            not isinstance(paper_url, str)
-            or not paper_url
+            not isinstance(ft_record_ref, str)
+            or not ft_record_ref
             or not isinstance(content_hash, str)
             or len(content_hash) != 64
         ):
             raise OwnerConflict("question_literature_source_snapshot_invalid")
-        fulltext_by_url[paper_url] = value
+        fulltext_by_record_ref[ft_record_ref] = value
+    raw_ledger = snapshot.get("papers_ledger")
+    ledger_papers = (
+        raw_ledger.get("papers")
+        if isinstance(raw_ledger, dict) and isinstance(raw_ledger.get("papers"), dict)
+        else {}
+    )
     records: list[dict[str, object]] = []
     seen: set[str] = set()
     for paper in papers:
         if not isinstance(paper, dict):
             raise OwnerConflict("question_literature_source_snapshot_invalid")
-        doi = paper.get("doi")
-        url = paper.get("url")
-        if isinstance(doi, str) and doi.strip():
-            record_ref = f"doi:{doi.strip().lower()}"
-        elif isinstance(url, str) and url.strip():
-            record_ref = f"url:{canonical_hash(url.strip())[:32]}"
-        else:
+        record_ref = paper.get("record_ref")
+        if not isinstance(record_ref, str) or not record_ref:
             raise OwnerConflict("question_literature_source_snapshot_invalid")
         if record_ref in seen:
             raise OwnerConflict("question_literature_record_duplicate")
         seen.add(record_ref)
-        fulltext = fulltext_by_url.get(url) if isinstance(url, str) else None
+        fulltext = fulltext_by_record_ref.get(record_ref)
         if fulltext is not None:
             record = {
                 "ref": record_ref,
@@ -10594,9 +10604,24 @@ def _question_literature_records(
                 "evidence_basis_ref": fulltext["content_hash"],
             }
         else:
+            evidence_basis = "title_lead"
+            ledger_paper = ledger_papers.get(record_ref)
+            if isinstance(ledger_paper, dict):
+                pre = ledger_paper.get("pre_understanding")
+                meta = ledger_paper.get("metadata")
+                raw_level = pre.get("evidence_level") if isinstance(pre, dict) else None
+                has_abstract = (
+                    isinstance(meta, dict)
+                    and isinstance(meta.get("abstract"), str)
+                    and bool(meta["abstract"].strip())
+                )
+                if raw_level == "abstract_supported" or has_abstract:
+                    evidence_basis = "abstract"
+                elif raw_level == "citation_context":
+                    evidence_basis = "citation_context"
             record = {
                 "ref": record_ref,
-                "evidence_basis": "title_lead",
+                "evidence_basis": evidence_basis,
                 "evidence_basis_ref": record_ref,
             }
         records.append(record)

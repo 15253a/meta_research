@@ -2172,6 +2172,7 @@ class CodexIdeaSkillAdapter:
         operation_input: dict[str, object] | None = None,
         execution_access_mode: str | None = None,
         execution_write_root: Path | None = None,
+        has_quest: bool = True,
     ) -> tuple[dict[str, object], str | None, str]:
         if operation_input is None and job_ref is not None:
             path = (self._workspace / "provider-operations"
@@ -2218,6 +2219,7 @@ class CodexIdeaSkillAdapter:
                 phase=operation_name,
                 job_ref=job_ref,
                 guidance_binding=guidance_binding,
+                has_quest=has_quest,
             )
         except RootResidentMcpError as error:
             raise IdeaSkillUnavailable(error.code) from error
@@ -2328,6 +2330,7 @@ class CodexIdeaSkillAdapter:
                 str, root_runtime_scope["runtime_binding_hash"]
             ),
             sandbox_read_root=sandbox_read_root,
+            has_quest=root_runtime_scope.get("quest_ref") is not None,
         )
 
     def _prior_native_inputs(self, native_session_ref, *, run_ref=None, root_session_ref=None,

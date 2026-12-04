@@ -1154,6 +1154,20 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         provider: AcquisitionProvider,
     ) -> AcquisitionSession: ...
 
+    def enqueue_acquisition_session_preflight(
+        self,
+        *,
+        initialization_id: str,
+        draft_revision: int,
+        config: dict[str, object],
+        provider: AcquisitionProvider,
+    ) -> AcquisitionSession: ...
+
+    def process_next_queued_acquisition_preflight(
+        self,
+        provider: AcquisitionProvider,
+    ) -> bool: ...
+
     def query_acquisition_session(
         self,
         *,
@@ -12698,7 +12712,8 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "UPDATE ar_acquisition_sessions SET status = 'waiting_user', "
                     "slot_held = 0, reason_code = "
                     "'acquisition_reconciliation_required', updated_at = :now "
-                    "WHERE status IN ('probing', 'acquiring')"
+                    "WHERE status = 'acquiring' OR (status = 'probing' AND "
+                    "(reason_code IS NULL OR reason_code != 'acquisition_preflight_queued'))"
                 ),
                 {"now": now},
             )
@@ -12752,7 +12767,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 connection.execute(
                     text(
                         "UPDATE agent_runtime_state SET revision = revision + 1, "
-                        "acquisition_active_slot_count = 0 WHERE singleton = 'owner'"
+                        "acquisition_active_slot_count = ("
+                        "SELECT COUNT(*) FROM ar_acquisition_sessions WHERE slot_held = 1"
+                        ") WHERE singleton = 'owner'"
                     )
                 )
                 self._feed.record(
@@ -12837,18 +12854,16 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 )
             )
 
-    def prepare_acquisition_session(
+    def _begin_acquisition_preflight(
         self,
         *,
         initialization_id: str,
         draft_revision: int,
         config: dict[str, object],
         provider: AcquisitionProvider,
-    ) -> AcquisitionSession:
-        if (
-            not initialization_id
-            or draft_revision < 1
-        ):
+        queued: bool,
+    ) -> tuple[AcquisitionSession, dict[str, object] | None]:
+        if not initialization_id or draft_revision < 1:
             raise OwnerConflict("acquisition_preflight_request_invalid")
         try:
             effective_config = effective_acquisition_config(config)
@@ -12882,6 +12897,16 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 )
             )
         now = time.time()
+        queued_evidence = (
+            {"queued_draft_revision": draft_revision} if queued else None
+        )
+        queued_evidence_json = (
+            None if queued_evidence is None else canonical_json(queued_evidence)
+        )
+        queued_evidence_hash = (
+            None if queued_evidence is None else canonical_hash(queued_evidence)
+        )
+        queued_reason = "acquisition_preflight_queued" if queued else None
         with self._database.write() as connection:
             row = connection.execute(
                 text(
@@ -12893,22 +12918,32 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             if row is not None and (
                 row.config_hash == config_hash
                 and row.runtime_binding_hash == runtime_binding_hash
-                and row.status == "ready"
+                and (
+                    row.status == "ready"
+                    or (
+                        queued
+                        and row.status == "probing"
+                        and row.reason_code == "acquisition_preflight_queued"
+                    )
+                )
             ):
-                return _acquisition_session_from_row(row)
+                return _acquisition_session_from_row(row), None
             if row is None:
                 session_ref = new_ref("acquisition_session")
                 generation = 1
                 previous_browser_context_ref = None
+                quest_ref = None
                 connection.execute(
                     text(
                         "INSERT INTO ar_acquisition_sessions (session_ref, "
                         "initialization_id, config_json, config_hash, mode, "
                         "runtime_binding_json, runtime_binding_hash, status, "
-                        "preflight_generation, slot_held, created_at, updated_at) "
+                        "preflight_generation, slot_held, reason_code, "
+                        "evidence_json, evidence_hash, created_at, updated_at) "
                         "VALUES (:session_ref, :initialization_id, :config_json, "
                         ":config_hash, :mode, :runtime_binding_json, "
-                        ":runtime_binding_hash, 'probing', :generation, 1, :now, :now)"
+                        ":runtime_binding_hash, 'probing', :generation, 1, "
+                        ":reason_code, :evidence_json, :evidence_hash, :now, :now)"
                     ),
                     {
                         "session_ref": session_ref,
@@ -12919,6 +12954,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         "runtime_binding_json": runtime_binding_json,
                         "runtime_binding_hash": runtime_binding_hash,
                         "generation": generation,
+                        "reason_code": queued_reason,
+                        "evidence_json": queued_evidence_json,
+                        "evidence_hash": queued_evidence_hash,
                         "now": now,
                     },
                 )
@@ -12954,12 +12992,25 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 ).first()
                 if unresolved_predecessor is not None:
                     raise OwnerConflict("acquisition_reconciliation_required")
+                clear_current_request = False
+                if row.current_request_id is not None:
+                    req_row = connection.execute(
+                        text(
+                            "SELECT status FROM ar_acquisition_requests WHERE request_id = :request_id"
+                        ),
+                        {"request_id": row.current_request_id},
+                    ).first()
+                    clear_current_request = (
+                        req_row is None
+                        or req_row.status in {"obtained", "partial", "missing"}
+                    )
                 generation = int(row.preflight_generation) + 1
                 previous_browser_context_ref = (
                     None
                     if row.browser_context_ref is None
                     else str(row.browser_context_ref)
                 )
+                quest_ref = None if row.quest_ref is None else str(row.quest_ref)
                 connection.execute(
                     text(
                         "UPDATE ar_acquisition_sessions SET config_json = "
@@ -12967,8 +13018,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         "runtime_binding_json = :runtime_binding_json, "
                         "runtime_binding_hash = :runtime_binding_hash, status = "
                         "'probing', preflight_generation = :generation, "
-                        "slot_held = 1, reason_code = NULL, "
-                        "evidence_json = NULL, evidence_hash = NULL, updated_at = :now "
+                        "current_request_id = CASE WHEN :clear_current = 1 THEN NULL ELSE current_request_id END, "
+                        "slot_held = 1, reason_code = :reason_code, "
+                        "evidence_json = :evidence_json, evidence_hash = :evidence_hash, updated_at = :now "
                         "WHERE session_ref = :session_ref"
                     ),
                     {
@@ -12979,6 +13031,10 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         "runtime_binding_json": runtime_binding_json,
                         "runtime_binding_hash": runtime_binding_hash,
                         "generation": generation,
+                        "clear_current": 1 if clear_current_request else 0,
+                        "reason_code": queued_reason,
+                        "evidence_json": queued_evidence_json,
+                        "evidence_hash": queued_evidence_hash,
                         "now": now,
                     },
                 )
@@ -12999,7 +13055,42 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "config_hash": config_hash,
                 },
             )
+            claimed_row = connection.execute(
+                text(
+                    "SELECT * FROM ar_acquisition_sessions WHERE session_ref = :session_ref"
+                ),
+                {"session_ref": session_ref},
+            ).one()
+            claimed_session = _acquisition_session_from_row(claimed_row)
+        context = {
+            "session_ref": session_ref,
+            "initialization_id": initialization_id,
+            "draft_revision": draft_revision,
+            "config_hash": config_hash,
+            "mode": mode,
+            "library_entry_url": library_entry_url,
+            "previous_browser_context_ref": previous_browser_context_ref,
+            "generation": generation,
+            "quest_ref": quest_ref,
+            "runtime_binding_hash": runtime_binding_hash,
+        }
+        return claimed_session, context
 
+    def _execute_acquisition_preflight(
+        self,
+        *,
+        session_ref: str,
+        initialization_id: str,
+        draft_revision: int,
+        config_hash: str,
+        mode: str,
+        library_entry_url: str,
+        previous_browser_context_ref: str | None,
+        generation: int,
+        quest_ref: str | None,
+        runtime_binding_hash: str,
+        provider: AcquisitionProvider,
+    ) -> AcquisitionSession:
         private_state = self._acquisition_private_root / session_ref
         private_state.mkdir(parents=True, exist_ok=True, mode=0o700)
         provider_request = AcquisitionPreflightRequest(
@@ -13018,9 +13109,12 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             generation=generation,
         )
         root_scope = _acquisition_root_runtime_scope(
-            quest_ref=None if existing_session is None else existing_session.quest_ref,
-            session_ref=session_ref, runtime_binding_hash=runtime_binding_hash,
-            generation=generation, effect=protection_effect)
+            quest_ref=quest_ref,
+            session_ref=session_ref,
+            runtime_binding_hash=runtime_binding_hash,
+            generation=generation,
+            effect=protection_effect,
+        )
         self.register_external_root_task_scope(root_kind="acquisition", root_runtime_scope=root_scope)
         provider_request = replace(provider_request, root_runtime_scope=root_scope)
         protection_ready = True
@@ -13188,6 +13282,114 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         if final_status == "ready":
             self.complete_external_root_task_scope(root_kind="acquisition", root_runtime_scope=root_scope)
         return session
+
+    def enqueue_acquisition_session_preflight(
+        self,
+        *,
+        initialization_id: str,
+        draft_revision: int,
+        config: dict[str, object],
+        provider: AcquisitionProvider,
+    ) -> AcquisitionSession:
+        session, _ = self._begin_acquisition_preflight(
+            initialization_id=initialization_id,
+            draft_revision=draft_revision,
+            config=config,
+            provider=provider,
+            queued=True,
+        )
+        return session
+
+    def process_next_queued_acquisition_preflight(
+        self,
+        provider: AcquisitionProvider,
+    ) -> bool:
+        with self._database.write() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT * FROM ar_acquisition_sessions WHERE status = 'probing' "
+                    "AND reason_code = 'acquisition_preflight_queued' "
+                    "ORDER BY updated_at, session_ref LIMIT 1"
+                )
+            ).first()
+            if row is None:
+                return False
+            claimed = connection.execute(
+                text(
+                    "UPDATE ar_acquisition_sessions SET reason_code = NULL, "
+                    "evidence_json = NULL, evidence_hash = NULL, updated_at = :now "
+                    "WHERE session_ref = :session_ref AND status = 'probing' "
+                    "AND reason_code = 'acquisition_preflight_queued'"
+                ),
+                {"session_ref": str(row.session_ref), "now": time.time()},
+            )
+            if claimed.rowcount != 1:
+                return False
+        config = decoded_object(str(row.config_json))
+        evidence = (
+            decoded_object(str(row.evidence_json))
+            if row.evidence_json
+            else {}
+        )
+        raw_draft_revision = evidence.get("queued_draft_revision", 1)
+        draft_revision = (
+            raw_draft_revision
+            if isinstance(raw_draft_revision, int)
+            and not isinstance(raw_draft_revision, bool)
+            and raw_draft_revision >= 1
+            else 1
+        )
+        self._execute_acquisition_preflight(
+            session_ref=str(row.session_ref),
+            initialization_id=str(row.initialization_id),
+            draft_revision=draft_revision,
+            config_hash=str(row.config_hash),
+            mode=str(config.get("mode", row.mode)),
+            library_entry_url=str(config.get("library_entry_url", "")),
+            previous_browser_context_ref=(
+                None
+                if row.browser_context_ref is None
+                else str(row.browser_context_ref)
+            ),
+            generation=int(row.preflight_generation),
+            quest_ref=None if row.quest_ref is None else str(row.quest_ref),
+            runtime_binding_hash=str(row.runtime_binding_hash),
+            provider=provider,
+        )
+        return True
+
+    def prepare_acquisition_session(
+        self,
+        *,
+        initialization_id: str,
+        draft_revision: int,
+        config: dict[str, object],
+        provider: AcquisitionProvider,
+    ) -> AcquisitionSession:
+        session, context = self._begin_acquisition_preflight(
+            initialization_id=initialization_id,
+            draft_revision=draft_revision,
+            config=config,
+            provider=provider,
+            queued=False,
+        )
+        if context is None:
+            return session
+        return self._execute_acquisition_preflight(
+            session_ref=cast(str, context["session_ref"]),
+            initialization_id=cast(str, context["initialization_id"]),
+            draft_revision=cast(int, context["draft_revision"]),
+            config_hash=cast(str, context["config_hash"]),
+            mode=cast(str, context["mode"]),
+            library_entry_url=cast(str, context["library_entry_url"]),
+            previous_browser_context_ref=cast(
+                str | None, context["previous_browser_context_ref"]
+            ),
+            generation=cast(int, context["generation"]),
+            quest_ref=cast(str | None, context["quest_ref"]),
+            runtime_binding_hash=cast(str, context["runtime_binding_hash"]),
+            provider=provider,
+        )
 
     def query_acquisition_session(
         self,
@@ -14463,6 +14665,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 raise OwnerConflict(error.code) from error
         outcome_resolved = False
         operation_terminal = False
+        provider_invoked = False
         try:
             # Cancellation can arrive after the atomic claim while the runtime
             # hold is being acquired. Reuse the exact scope fence before effects.
@@ -14491,9 +14694,11 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     # unresolved.
                     outcome_resolved = True
                 else:
+                    provider_invoked = True
                     attempted_results = tuple(reconcile(attempt_request))
                     outcome_resolved = True
             else:
+                provider_invoked = True
                 attempted_results = tuple(provider.acquire(attempt_request))
                 outcome_resolved = True
             attempted_results = validate_item_results(
@@ -14541,25 +14746,70 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         str, root_runtime_scope["runtime_binding_hash"]
                     ),
                 )
-        except Exception:
-            outcome_resolved = False
-            operation_terminal = False
-            attempted_by_id = {
-                paper.paper_id: _reconciliation_acquisition_item(paper.paper_id)
-                for paper in attempt_request.papers
-            }
-            previous_by_id = {
-                result.paper_id: result
-                for result in previous_results
-                if result.paper_id not in affected_ids
-            }
-            results = tuple(
-                attempted_by_id.get(paper.paper_id)
-                or previous_by_id.get(paper.paper_id)
-                or _reconciliation_acquisition_item(paper.paper_id)
-                for paper in provider_request.papers
+        except Exception as error:
+            confirmed_terminal = (
+                not provider_invoked
+                or (
+                    isinstance(error, AcquisitionUnavailable)
+                    and getattr(error, "durable_outcome", None) == "terminal"
+                )
             )
-            status = aggregate_batch_status(results)
+            if confirmed_terminal:
+                failure_code = str(getattr(error, "code", "acquisition_failed") or "acquisition_failed")[:256]
+                failure_detail = (
+                    f"文献获取终态失败：{failure_code}"
+                    if provider_invoked
+                    else f"文献获取前置校验失败（未启动下载）：{failure_code}"
+                )
+                outcome_resolved = True
+                operation_terminal = True
+                attempted_by_id = {
+                    paper.paper_id: AcquisitionItemResult(
+                        paper_id=paper.paper_id,
+                        status="missing",
+                        path=None,
+                        format=None,
+                        failure={"code": failure_code, "detail": failure_detail[:4000]},
+                    )
+                    for paper in attempt_request.papers
+                }
+                previous_by_id = {
+                    result.paper_id: result
+                    for result in previous_results
+                    if result.paper_id not in affected_ids
+                }
+                results = tuple(
+                    attempted_by_id.get(paper.paper_id)
+                    or previous_by_id.get(paper.paper_id)
+                    or AcquisitionItemResult(
+                        paper_id=paper.paper_id,
+                        status="missing",
+                        path=None,
+                        format=None,
+                        failure={"code": failure_code, "detail": failure_detail[:4000]},
+                    )
+                    for paper in provider_request.papers
+                )
+                status = aggregate_batch_status(results)
+            else:
+                outcome_resolved = False
+                operation_terminal = False
+                attempted_by_id = {
+                    paper.paper_id: _reconciliation_acquisition_item(paper.paper_id)
+                    for paper in attempt_request.papers
+                }
+                previous_by_id = {
+                    result.paper_id: result
+                    for result in previous_results
+                    if result.paper_id not in affected_ids
+                }
+                results = tuple(
+                    attempted_by_id.get(paper.paper_id)
+                    or previous_by_id.get(paper.paper_id)
+                    or _reconciliation_acquisition_item(paper.paper_id)
+                    for paper in provider_request.papers
+                )
+                status = aggregate_batch_status(results)
         results_payload = [result.as_dict() for result in results]
         results_json = canonical_json(results_payload)
         results_hash = canonical_hash(results_payload)

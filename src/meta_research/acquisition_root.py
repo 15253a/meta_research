@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import subprocess
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Protocol
 
 from meta_research.acquisition import (
     AcquisitionBatchRequest,
@@ -35,81 +34,14 @@ from meta_research.root_workspace import RootWorkspaces
 
 
 _ROOT_SESSION_RECEIPT_SCHEMA = "meta-research/acquisition-root-session/v1"
-_TARGETLESS_PREFLIGHT_REASONS = frozenset(
-    {
-        "missing_paper_targets",
-        "no_paper_targets",
-        "no_targets",
-        "empty_targets",
-        "targets_not_supplied",
-        "paper_targets_missing",
-        "targetless",
-    }
-)
-_UNHEALTHY_PREFLIGHT_STATES = frozenset(
-    {"unavailable", "waiting", "broken", "invalid", "failed", "fail", "failure", "error", "errors", "missing"}
-)
-_HEALTHY_EXPLICIT_STATES = frozenset({"ok", "ready", "healthy", "not_required", "no_error", "no_errors"})
-_BAD_BROWSER_EXACT = frozenset({"not_connected", "disconnected", "skipped", *_UNHEALTHY_PREFLIGHT_STATES})
-_BAD_RESOURCE_EXACT = frozenset({"unverified", "login_required", "denied", "no_targets", *_UNHEALTHY_PREFLIGHT_STATES})
 
 
-def _is_targetless_preflight_reason(reason_code: object) -> bool:
-    if not isinstance(reason_code, str) or not reason_code:
-        return False
-    normalized = reason_code.strip().lower()
-    if normalized in _TARGETLESS_PREFLIGHT_REASONS:
-        return True
-    if "institution" in normalized:
-        return False
-    return "paper_target" in normalized and any(
-        token in normalized for token in ("no_", "missing", "empty", "without")
-    )
+class _AcquisitionPreflightDelegate(Protocol):
+    def runtime_binding(self) -> AcquisitionRuntimeBinding: ...
 
-
-def _non_empty_lower(evidence: object, key: str) -> str | None:
-    if not isinstance(evidence, dict):
-        return None
-    val = evidence.get(key)
-    if not isinstance(val, str) or not val.strip():
-        return None
-    return val.strip().lower()
-
-
-def _tokens_for(normalized: str) -> set[str]:
-    return {tok for tok in re.split(r"[^a-z0-9]+", normalized) if tok}
-
-
-def _has_disallowed_state(normalized: str, bad_words: frozenset[str]) -> bool:
-    if normalized in _HEALTHY_EXPLICIT_STATES:
-        return False
-    if normalized in bad_words:
-        return True
-    tokens = _tokens_for(normalized)
-    if not tokens:
-        return True
-    if "no" in tokens:
-        tokens = tokens - {"no", "error", "errors"}
-    return bool(tokens & bad_words)
-
-
-def _configuration_health_ready(evidence: object) -> bool:
-    normalized = _non_empty_lower(evidence, "configuration_health")
-    if normalized is None:
-        return False
-    return not _has_disallowed_state(normalized, _UNHEALTHY_PREFLIGHT_STATES)
-
-
-def _institution_evidence_ready(evidence: object) -> bool:
-    if not _configuration_health_ready(evidence):
-        return False
-    browser = _non_empty_lower(evidence, "browser_control")
-    resource = _non_empty_lower(evidence, "authorized_resource")
-    if browser is None or resource is None:
-        return False
-    if _has_disallowed_state(browser, _BAD_BROWSER_EXACT):
-        return False
-    return not _has_disallowed_state(resource, _BAD_RESOURCE_EXACT)
+    def preflight(
+        self, request: AcquisitionPreflightRequest
+    ) -> AcquisitionPreflightResult: ...
 
 
 class CodexAcquisitionRootAdapter(AcquisitionProvider):
@@ -122,7 +54,7 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
     def __init__(
         self,
         workspace: Path,
-        delegate: AcquisitionProvider,
+        delegate: _AcquisitionPreflightDelegate,
         *,
         executable: str = "codex",
         model_ref: str = CODEX_MODEL_REF,
@@ -223,28 +155,11 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
             result = AcquisitionPreflightResult(**raw)
         except TypeError as error:
             raise AcquisitionUnavailable("acquisition_root_result_invalid") from error
-        # ``oa_only`` and ``provided_only`` already returned via deterministic
-        # delegate preflight above.  ``oa_then_institution`` retains native
-        # Codex preflight (browser and institutional login checks) and accepts
-        # targetless preflight when institutional evidence and browser context
-        # are verified; ``validate_batch_request`` enforces targets per batch.
-        if (
-            request.mode == "oa_then_institution"
-            and result.status == "unavailable"
-            and _is_targetless_preflight_reason(result.reason_code)
-            and isinstance(result.browser_context_ref, str)
-            and bool(result.browser_context_ref.strip())
-            and _institution_evidence_ready(result.evidence)
+        if result.status == "ready" and (
+            not isinstance(result.browser_context_ref, str)
+            or not result.browser_context_ref.strip()
         ):
-            result = AcquisitionPreflightResult(
-                status="ready",
-                browser_context_ref=result.browser_context_ref,
-                reason_code=None,
-                evidence={
-                    **result.evidence,
-                    "targetless_session_preflight": "accepted",
-                },
-            )
+            raise AcquisitionUnavailable("acquisition_root_result_invalid")
         return validate_preflight_result(request, result)
 
     def acquire(self, request: AcquisitionBatchRequest) -> tuple[AcquisitionItemResult, ...]:
@@ -258,7 +173,7 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
     def _acquire(self, request: AcquisitionBatchRequest) -> tuple[AcquisitionItemResult, ...]:
         if (request.session_mode not in {"oa_only", "provided_only", "oa_then_institution"}
             or not request.session_ref or not Path(request.target_dir).is_absolute()):
-            raise AcquisitionUnavailable("acquisition_provider_binding_invalid")
+            raise AcquisitionUnavailable("acquisition_provider_binding_invalid", durable_outcome="terminal")
         failure = {"type": "object", "additionalProperties": False,
                    "properties": {"code": {"type": "string"}, "detail": {"type": "string"}},
                    "required": ["code", "detail"]}
@@ -284,8 +199,11 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
         try:
             results = tuple(AcquisitionItemResult(**item) for item in raw["results"])
         except (KeyError, TypeError) as error:
-            raise AcquisitionUnavailable("acquisition_root_result_invalid") from error
-        return validate_item_results(request, results)
+            raise AcquisitionUnavailable("acquisition_root_result_invalid", durable_outcome="terminal") from error
+        try:
+            return validate_item_results(request, results)
+        except AcquisitionUnavailable as error:
+            raise AcquisitionUnavailable(error.code, durable_outcome="terminal") from error
 
     def request_stop(self) -> None:
         self._root.request_stop()
@@ -338,7 +256,14 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
                 or checkpoint.get("schema_ref") != "meta-research/provider-native-session-unavailable/v1"
                 or checkpoint.get("native_session_ref") != previous_native_session_ref
                 or checkpoint.get("error_code") != -32600):
-                raise AcquisitionUnavailable(error.code) from error
+                raise AcquisitionUnavailable(
+                    error.code,
+                    durable_outcome=(
+                        "pending"
+                        if error.code == "codex_operation_reconciliation_pending"
+                        else "terminal"
+                    ),
+                ) from error
             # Only the native bridge's signed, exact no-rollout rejection proves
             # this turn never started. Unknown effects stay on their old spool.
             replacement = {"job_ref": job_ref, "recovery_checkpoint": checkpoint}
@@ -356,11 +281,18 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
             except IdeaSkillUnavailable as replacement_error:
                 # One bounded replacement job; reconciliation reads this same
                 # invocation rather than recursively replacing a failed start.
-                raise AcquisitionUnavailable(replacement_error.code) from replacement_error
+                raise AcquisitionUnavailable(
+                    replacement_error.code,
+                    durable_outcome=(
+                        "pending"
+                        if replacement_error.code == "codex_operation_reconciliation_pending"
+                        else "terminal"
+                    ),
+                ) from replacement_error
         if native_session_ref is None or (
             replacement is not None and native_session_ref == previous_native_session_ref
         ):
-            raise AcquisitionUnavailable("acquisition_root_result_invalid")
+            raise AcquisitionUnavailable("acquisition_root_result_invalid", durable_outcome="terminal")
         self._append_session_receipt(session_ref=session_ref, native_session_ref=native_session_ref,
             previous_native_session_ref=previous_native_session_ref, job_ref=job_ref, phase=phase,
             replacement=replacement)
@@ -419,11 +351,7 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
         prompt = (
             "你是长期专用 Acquisition 下载 Session。按本请求明确模式自主使用真实工具，"
             + phase_instruction
-            + "\n普通笔记保留路径、适用条件与失败弯路，凭据留受控配置；笔记不建立跨账号授权。\n"
-            "若需要人处理访问，调用 human_request.open 并核对正式回执；waiting_user"
-            "或求助文本不代表已投递。收到回应先沿原 effect_id 调用 effects.reconcile(operation_id='human_request.open', effect_id=...)，"
-            "读取回应并复验连接，再接续未完成项。未知效果先检查既有 manifest／产物／操作。\n"
-            f"Nature Downloader installed source: {skill_path.resolve()}\n"
+            + f"\nNature Downloader installed source: {skill_path.resolve()}\n"
             "脚本与相对链接均相对此目录；原生 shell/file 工具可直接运行脚本。"
             "压缩后若缺少获取规则，从该source重读完整Skill及触发的参考，保留同一工作区及现有产物。"
             "调用所有下载和配置脚本时将 LIT_DL_CONFIG_DIR 设为本请求 provider_state_dir/nature-downloader-config，"

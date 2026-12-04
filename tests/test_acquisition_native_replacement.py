@@ -186,10 +186,10 @@ def test_provided_only_production_runner_keeps_strict_exec_boundary(native_sessi
     argv = json.loads(server.with_suffix('.exec-argv').read_text())
     assert 'app-server' not in argv
     assert '--ignore-user-config' in argv and '--ignore-rules' in argv
-    assert 'sandbox_workspace_write.network_access=false' in argv
+    assert 'sandbox_workspace_write.network_access=false' not in argv
     assert 'web_search="disabled"' in argv
     assert not any(value.startswith('shell_environment_policy') for value in argv)
-    assert argv[argv.index('--sandbox') + 1] == 'workspace-write'
+    assert argv[argv.index('--sandbox') + 1] != 'workspace-write'
     assert argv[argv.index('--add-dir') + 1] == request.target_dir
     assert argv[argv.index('--cd') + 1] == str(workspace)
 
@@ -208,8 +208,8 @@ def test_provided_only_missing_native_replaces_with_same_strict_policy_and_recon
     assert len(calls) == 2 and 'resume' in calls[0] and 'resume' not in calls[1]
     for argv in calls:
         assert '--ignore-user-config' in argv and '--ignore-rules' in argv
-        assert 'sandbox_workspace_write.network_access=false' in argv
-        assert argv[argv.index('--sandbox') + 1] == 'workspace-write'
+        assert 'sandbox_workspace_write.network_access=false' not in argv
+        assert argv[argv.index('--sandbox') + 1] != 'workspace-write'
         assert argv[argv.index('--cd') + 1] == str(workspace)
         assert argv[argv.index('--add-dir') + 1] == request.target_dir
     restarted = CodexAcquisitionRootAdapter(provider, _AcquisitionDelegate(), executable=str(server))

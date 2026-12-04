@@ -45,11 +45,28 @@ def _native_file(runtime, context, file):
 
 
 def _channel(runtime, context):
+    from meta_research.root_capabilities import root_operation_catalog
+    from meta_research.semantic_owner_gateway import ROOT_AGENT_COMMON_OPERATION_IDS
+
+    managed = (
+        runtime.owners.agent_runtime.query_managed_run(context.run_ref)
+        if context.root_kind in {"deepfetch", "acquisition"}
+        else None
+    )
+    operation_ids = (
+        root_operation_catalog(
+            context.root_kind,
+            common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+            has_quest=bool(managed and managed.get("quest_ref")),
+        )
+        if context.root_kind in {"deepfetch", "acquisition"}
+        else ROOT_AGENT_SEMANTIC_OPERATION_IDS[context.root_kind]
+    )
     return runtime.harnesses.issue_resident_mcp_channel(run_ref=context.run_ref,
         attempt_ref=context.attempt_ref, root_session_ref=context.root_session_ref,
         fence_ref=context.fence_ref, capability_binding_hash=context.capability_binding_hash,
         root_kind=context.root_kind, phase=context.phase, subject_policy="operation_tree",
-        operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS[context.root_kind])
+        operation_ids=operation_ids)
 
 
 def _call(runtime, channel, operation, **arguments):

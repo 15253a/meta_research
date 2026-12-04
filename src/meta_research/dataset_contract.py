@@ -16,7 +16,7 @@ DATASET_DERIVATION_SCHEMA = "meta-research/dataset-derivation/v1"
 def dataset_text(value: object, field: str, *, optional: bool = False) -> str:
     if not isinstance(value, str) or (not optional and not value.strip()) or "\x00" in value:
         raise OwnerConflict(f"dataset_{field}_invalid")
-    if len(value.encode("utf-8")) > (65536 if field in {"meaning", "notes", "purpose", "processing"} else 1024):
+    if len(value.encode("utf-8")) > (65536 if field in {"meaning", "notes", "purpose", "processing", "title", "reading_summary"} else 1024):
         raise OwnerConflict(f"dataset_{field}_invalid")
     return value
 

@@ -1,6 +1,6 @@
 import { useWorkMaterialDraft, WorkMaterialFields, WorkMaterialReferences } from "./WorkMaterialForm";
 import type { WorkMaterialReceipt } from "./workMaterialApi";
-import type { CreationResearchBasis } from "./api";
+import type { CreationResearchBasis, DeepFetchActivityEvent } from "./api";
 import { CreationUnderstanding } from "./CreationUnderstanding";
 import {
   useCallback,
@@ -74,11 +74,11 @@ export type ManualCreationDeepFetchView = {
     | "cancelled"
     | "unavailable";
   run_ref: string | null;
+  attempt_ref?: string | null;
   phase?: string | null;
-  processed?: number | null;
-  total?: number | null;
-  elapsed_seconds?: number | null;
-  last_progress_at?: string | null;
+  started_at?: number | null;
+  updated_at?: number | null;
+  recent_events?: DeepFetchActivityEvent[];
   receipt: ManualCreationReceiptState;
   reason?: { code: string } | null;
 };
@@ -394,14 +394,10 @@ function receiptCopy(receipt: ManualCreationReceiptState): string {
 
 function deepFetchCopy(deepfetch: ManualCreationDeepFetchView | null): string {
   if (!deepfetch || deepfetch.status === "not_started") return "尚未启动";
-  if (deepfetch.status === "queued") return "已排队；等待 durable Projection";
+  if (deepfetch.status === "queued") return "已排队，正在准备文献检索…";
   if (deepfetch.status === "running") {
-    const count = deepfetch.processed == null
-      ? ""
-      : deepfetch.total == null
-        ? ` · 已处理 ${deepfetch.processed}`
-        : ` · ${deepfetch.processed} / ${deepfetch.total}`;
-    return `${deepfetch.phase ?? "运行中"}${count}`;
+    const latest = deepfetch.recent_events?.[deepfetch.recent_events.length - 1]?.label;
+    return latest ? `${deepfetch.phase ?? "运行中"} · ${latest}` : (deepfetch.phase ?? "正在进行文献检索…");
   }
   if (deepfetch.status === "completed") {
     return receiptAccepted(deepfetch.receipt)
@@ -1494,12 +1490,14 @@ export function ManualCreation({
                   ) : (
                     <>
                       <p>{deepFetchCopy(view.research.deepfetch)}</p>
-                      {view.research.deepfetch?.status === "running" && view.research.deepfetch.total ? (
-                        <progress
-                          max={view.research.deepfetch.total}
-                          value={view.research.deepfetch.processed ?? 0}
-                          aria-label="DeepFetch 真实进度"
-                        />
+                      {view.research.deepfetch?.recent_events?.length ? (
+                        <ul className="manual-research-events" aria-label="DeepFetch 最近活动">
+                          {view.research.deepfetch.recent_events.map((event) => (
+                            <li key={event.sequence}>
+                              [{event.status}] {event.label}
+                            </li>
+                          ))}
+                        </ul>
                       ) : null}
                       <div className="manual-research-actions">
                         <button

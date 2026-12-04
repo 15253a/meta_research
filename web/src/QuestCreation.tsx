@@ -1694,6 +1694,7 @@ export function QuestCreationWorkbench({
                 </div>
                 <div ref={searchSourcesRef}>
                 <SearchSourcesSettings scope={creation ? { kind: "initialization", initializationId: creation.initialization_id } : { kind: "shared-only" }}
+                  literatureMode={draft.literature.mode}
                   onSelectionDirtyChange={setSearchSelectionDirty}
                   onEnsureInitialization={async () => {
                     const saved = await persistDraft();
@@ -2445,7 +2446,7 @@ function acquisitionStatusCopy(session: QuestCreationView["acquisition_session"]
   if (session.mode !== draft.literature.mode || session.freshness !== "current") {
     return { state: "stale", label: "设置已更改，需重新检测", detail: "点击检测，确认当前全文获取方式。" };
   }
-  if (session.status === "ready") return { state: "ready", label: draft.literature.mode === "oa_only" ? "公开全文可用" : "全文获取已就绪",
+  if (session.status === "ready") return { state: "ready", label: draft.literature.mode === "oa_only" ? "下载工具就绪" : "全文获取已就绪",
     detail: draft.literature.mode === "oa_only" ? "下载开放网页和 PDF，无需图书馆登录。" : "优先获取公开全文，需要时使用可选图书馆入口。" };
   if (session.status === "waiting_user") return { state: "waiting_user", label: "等待登录", detail: "请完成机构登录，再重新检测。" };
   if (session.status === "probing") return { state: "probing", label: "正在检测…", detail: "正在确认当前全文获取方式。" };

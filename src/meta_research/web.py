@@ -2427,14 +2427,20 @@ def create_app(
     def prepare_acquisition_session(
         initialization_id: str,
         request: Request,
+        response: Response,
         preparation: PrepareAcquisitionSessionRequest,
     ) -> dict[str, object]:
-        return runtime.owners.human_collaboration.prepare_acquisition_session(
+        result = runtime.owners.human_collaboration.prepare_acquisition_session(
             initialization_id,
             preparation.expected_draft_hash,
             _idempotency_key(request),
             preparation.expected_draft_revision,
+            asynchronous=True,
         )
+        session = result.get("acquisition_session")
+        if isinstance(session, dict) and session.get("status") == "probing":
+            response.status_code = 202
+        return result
 
     @app.post(
         "/api/v1/quest-initializations/{initialization_id}/intent-session/messages",

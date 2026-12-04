@@ -4634,11 +4634,18 @@ function DetailedApp() {
   }, [handleConnection, handleResearchActivity, scheduleEventReload, streamReady, recovery.domain]);
 
   const manualContextRef = manualPanel?.raw.context_ref ?? null;
+  const manualDeepFetchActive = ["queued", "running", "accepting"].includes(
+    manualPanel?.raw.research_path.deepfetch?.status ?? "",
+  );
   useEffect(() => {
     if (!manualContextRef || !snapshot) return;
-    const controller = new AbortController();
-    const capturedSequence = manualDetailSequence.current;
-    void (async () => {
+    let cancelled = false;
+    let inFlightController: AbortController | null = null;
+    const refreshDetail = async () => {
+      inFlightController?.abort();
+      const controller = new AbortController();
+      inFlightController = controller;
+      const capturedSequence = manualDetailSequence.current;
       try {
         const raw = await fetchManualQuestionCreation(
           manualContextRef,
@@ -4649,6 +4656,7 @@ function DetailedApp() {
           controller.signal,
         );
         if (
+          cancelled ||
           controller.signal.aborted ||
           capturedSequence !== manualDetailSequence.current
         ) {
@@ -4661,12 +4669,20 @@ function DetailedApp() {
         );
       } catch (caught) {
         if ((caught as Error).name === "AbortError") return;
-        // Keep the last verified detail. A later Snapshot revision retries the
-        // held context_ref; current-context queries are intentionally not used.
       }
-    })();
-    return () => controller.abort();
-  }, [manualContextRef, snapshot?.revision]);
+    };
+    void refreshDetail();
+    const timer = manualDeepFetchActive
+      ? window.setInterval(() => {
+          void refreshDetail();
+        }, 2000)
+      : null;
+    return () => {
+      cancelled = true;
+      inFlightController?.abort();
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [manualContextRef, manualDeepFetchActive, snapshot?.revision]);
 
   useEffect(() => {
     const humanRequests = snapshot?.human_collaboration?.human_requests;

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 from typing import Any, Iterator, Literal
 from urllib.error import HTTPError, URLError
@@ -415,7 +416,13 @@ def _read_http(url: str, headers: dict[str, str]) -> tuple[bytes, str]:
             "rate_limited" if error.code == 429 else "http_error")
         error.close()
         raise _ReadFailure(reason, connected=True) from None
-    except (URLError, TimeoutError, OSError, ValueError, HTTPException):
+    except (TimeoutError, socket.timeout):
+        raise _ReadFailure("request_timeout") from None
+    except URLError as error:
+        if isinstance(error.reason, (TimeoutError, socket.timeout)):
+            raise _ReadFailure("request_timeout") from None
+        raise _ReadFailure("connection_failed") from None
+    except (OSError, ValueError, HTTPException):
         raise _ReadFailure("connection_failed") from None
 
 

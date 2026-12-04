@@ -1055,7 +1055,7 @@ class CreationBasisMemory:
         return {"relative_root": basis_path.removesuffix("/basis.json"), "manifest": manifest, "context_hash": canonical_hash(manifest)}
 
 
-def read_creation_basis(memory, runtime, collaboration, context, arguments):
+def read_creation_basis(memory, runtime, collaboration, context, arguments, *, advancement_engine=None):
     try:
         basis = memory.creation_bases.query(arguments["basis_ref"], arguments["expected_basis_hash"])
         exact_request_basis = None
@@ -1094,6 +1094,16 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
                 if context.root_kind == "deepfetch":
                     run = runtime.query_deepfetch_run_by_ref(context.run_ref)
                     request = collaboration.query_deepfetch_request(run.request_ref)
+                    if request is None:
+                        ae = (
+                            advancement_engine
+                            if advancement_engine is not None
+                            else getattr(collaboration, "_advancement_engine", None)
+                        )
+                        if ae is not None:
+                            request = ae.query_autonomous_deepfetch_request_by_ref(run.request_ref)
+                    if request is None:
+                        raise OwnerConflict("creation_basis_unbound")
                     exact_request_basis = request.scope.get("creation_basis")
         if exact_request_basis is not None:
             if exact_request_basis != memory.creation_bases.reference(basis):
@@ -1147,9 +1157,16 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
         raise SemanticMcpError("creation_basis_unbound") from error
 
 
-def creation_basis_operations(memory, runtime, collaboration):
+def creation_basis_operations(memory, runtime, collaboration, *, advancement_engine=None):
     def read(context, arguments):
-        return read_creation_basis(memory, runtime, collaboration, context, arguments)
+        return read_creation_basis(
+            memory,
+            runtime,
+            collaboration,
+            context,
+            arguments,
+            advancement_engine=advancement_engine,
+        )
     return (SemanticOperation(semantic_operation_id="research_memory.creation_basis.read", owning_module="research_memory",
         description="Read the exact authorized existing-work basis, source or prior literature. Companion may pass source_quest_ref for another currently HC-authorized Quest. Applicability distinguishes retained claims, changed scope and unresolved creation limits. Protected reassessment can read only its exact historical predecessor. DeepFetch can read its bound basis and exact prior snapshots with view=literature and snapshot_ref; reuse never creates a new run or snapshot binding. Unselected or linked historical bytes may be unavailable. Imported work retains external provenance.",
         input_schema={"type": "object", "additionalProperties": False, "properties": {

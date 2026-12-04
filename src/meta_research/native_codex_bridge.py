@@ -1299,6 +1299,8 @@ def _strict_exec(
     *,
     reconnect_retry_seconds: float | None = None,
     max_reconnect_retries: int | None = None,
+    turn_idle_timeout_seconds: float | None = None,
+    turn_active_tool_idle_timeout_seconds: float | None = None,
 ):
     """Preserve exec policy; attest only its exact, output-free resume rejection."""
     if (len(argv) < 3 or argv[1] != "exec" or argv.count("--output-last-message") != 1
@@ -1329,6 +1331,22 @@ def _strict_exec(
         MAX_RECONNECT_RETRY_ATTEMPTS
         if max_reconnect_retries is None
         else int(max_reconnect_retries)
+    )
+    effective_idle_timeout = (
+        _env_positive_float(
+            "META_RESEARCH_NATIVE_TURN_IDLE_TIMEOUT_SECONDS",
+            DEFAULT_TURN_IDLE_TIMEOUT_SECONDS,
+        )
+        if turn_idle_timeout_seconds is None
+        else float(turn_idle_timeout_seconds)
+    )
+    effective_active_tool_idle_timeout = (
+        _env_positive_float(
+            "META_RESEARCH_NATIVE_ACTIVE_TOOL_IDLE_TIMEOUT_SECONDS",
+            DEFAULT_TURN_ACTIVE_TOOL_IDLE_TIMEOUT_SECONDS,
+        )
+        if turn_active_tool_idle_timeout_seconds is None
+        else float(turn_active_tool_idle_timeout_seconds)
     )
     # Inherit stdin/cwd/environment and the supervisor's provider process group.
     # Do not consume/rewrite the prompt or translate any exec permission option.
@@ -1389,6 +1407,7 @@ def _strict_exec(
         active_item_ids: set[str] = set()
         anonymous_active_items = 0
         reconnect_since: float | None = None
+        last_activity = time.monotonic()
         stderr = bytearray()
         complete = [False, False]
         errors: list[BaseException] = []
@@ -1523,12 +1542,13 @@ def _strict_exec(
                     pending_bytes += len(piece)
 
         def drain(stream, index):
-            nonlocal committed_stdout_bytes, stderr_overflow, stdout_overflow, reconnect_since
+            nonlocal committed_stdout_bytes, stderr_overflow, stdout_overflow, reconnect_since, last_activity
             try:
                 if index == 0:
                     line_buffer = bytearray()
                     while chunk := stream.read(65536):
                         with state_lock:
+                            last_activity = time.monotonic()
                             if stdout_overflow:
                                 continue
                             remaining_total = max_stdout_bytes - (committed_stdout_bytes + pending_bytes)
@@ -1559,6 +1579,7 @@ def _strict_exec(
                         except Exception:
                             chunk_text = ""
                         with state_lock:
+                            last_activity = time.monotonic()
                             if _is_reconnect_error_text(chunk_text) and reconnect_since is None:
                                 reconnect_since = time.monotonic()
                             if len(stderr) + len(chunk) <= 4096 and not stderr_overflow:
@@ -1585,6 +1606,7 @@ def _strict_exec(
             drainer.start()
 
         retry_triggered = False
+        idle_timed_out = False
         while True:
             try:
                 returncode = process.wait(timeout=0.05)
@@ -1592,9 +1614,21 @@ def _strict_exec(
             except subprocess.TimeoutExpired:
                 with state_lock:
                     has_active_tool = bool(active_item_ids) or anonymous_active_items > 0
+                    idle_limit = (
+                        effective_active_tool_idle_timeout
+                        if has_active_tool
+                        else effective_idle_timeout
+                    )
+                    idle_timed_out = (
+                        not stopped
+                        and not stdout_overflow
+                        and idle_limit > 0
+                        and (time.monotonic() - last_activity) >= idle_limit
+                    )
                     should_retry = (
                         not stopped
                         and not stdout_overflow
+                        and not idle_timed_out
                         and not has_active_tool
                         and reconnect_since is not None
                         and effective_reconnect_seconds > 0
@@ -1607,7 +1641,7 @@ def _strict_exec(
                     snapshot_elapsed = (
                         time.monotonic() - reconnect_since if reconnect_since is not None else 0.0
                     )
-                    if stopped and not stdout_overflow and pending_lines:
+                    if (stopped or idle_timed_out) and not stdout_overflow and pending_lines:
                         # Controlled supervisor stop escalates SIGTERM->SIGKILL after 0.5s.
                         # Persist any already-emitted session header before reaping a
                         # child that may trap SIGTERM.
@@ -1617,6 +1651,29 @@ def _strict_exec(
                         sys.stdout.buffer.flush()
                         pending_lines.clear()
                         pending_bytes = 0
+                if idle_timed_out:
+                    watchdog_event = {
+                        "type": "error",
+                        "message": "native turn idle timeout",
+                        "error": {
+                            "code": "native_turn_idle_timeout",
+                            "idle_timeout_seconds": idle_limit,
+                            "active_tool_in_flight": has_active_tool,
+                        },
+                        "will_retry": False,
+                        "classification": "upstream_transient",
+                    }
+                    encoded_watchdog = (json.dumps(watchdog_event, ensure_ascii=False) + "\n").encode("utf-8")
+                    if committed_stdout_bytes + len(encoded_watchdog) <= max_stdout_bytes:
+                        sys.stdout.buffer.write(encoded_watchdog)
+                        sys.stdout.buffer.flush()
+                        committed_stdout_bytes += len(encoded_watchdog)
+                    errors.append(TimeoutError("native_turn_idle_timeout"))
+                    if attempt_process.poll() is None:
+                        returncode = _terminate_exec_process(attempt_process)
+                    else:
+                        returncode = attempt_process.returncode
+                    break
                 if stopped or stdout_overflow or should_retry:
                     if should_retry and not stopped and not stdout_overflow:
                         if attempt_process.poll() is None:

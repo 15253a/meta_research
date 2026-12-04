@@ -13,6 +13,7 @@ from meta_research.database import Database
 from meta_research.owners.asset_lifecycle import assert_asset_payload_usable
 from meta_research.deepfetch import DeepFetchRunRequest
 from meta_research.search_sources import QuestScope, SearchSourceRegistry
+from meta_research.deepfetch_literature_sync import sync_deepfetch_literature_to_rg
 from meta_research.runtime_conditions import read_runtime_conditions
 from meta_research.feed import DurableFeed
 from meta_research.owners.agent_runtime import AgentRuntimeInterface
@@ -1032,7 +1033,12 @@ class ManualQuestionCreation:
         if replay is not None:
             return self.query(context_ref)
         self._require_seed_cas(initial, expected_seed_ref, expected_seed_hash)
-        prepared_basis = self.prepare_material_basis(context_ref, idempotency_key="deepfetch:" + idempotency_key)
+        prepared_basis = self._material_basis(initial, require_current=False)
+        if prepared_basis is not None:
+            try:
+                self._research_memory.creation_bases.require_current(prepared_basis)
+            except OwnerConflict:
+                prepared_basis = None
         self._require_row_target_current(initial)
         quest, _parent = self._require_current_target(
             str(initial.quest_ref), str(initial.parent_question_ref)
@@ -1066,15 +1072,30 @@ class ManualQuestionCreation:
                     ), {"quest": quest.quest_ref, "context": context_ref}).first()
                 if active is not None:
                     raise OwnerConflict("manual_deepfetch_acquisition_session_not_ready")
-            session = self._agent_runtime.prepare_acquisition_session(
-                initialization_id=quest.initialization_id,
-                draft_revision=quest.draft_revision,
-                config=config,
-                provider=self._acquisition_provider,
-            )
+            if config.get("mode") == "oa_then_institution":
+                session = self._agent_runtime.enqueue_acquisition_session_preflight(
+                    initialization_id=quest.initialization_id,
+                    draft_revision=quest.draft_revision,
+                    config=config,
+                    provider=self._acquisition_provider,
+                )
+            else:
+                session = self._agent_runtime.prepare_acquisition_session(
+                    initialization_id=quest.initialization_id,
+                    draft_revision=quest.draft_revision,
+                    config=config,
+                    provider=self._acquisition_provider,
+                )
             session = self._agent_runtime.bind_acquisition_session_to_quest(
                 quest.initialization_id, quest.quest_ref
             )
+        queued_preflight = (
+            session is not None
+            and config.get("mode") == "oa_then_institution"
+            and session.status == "probing"
+            and session.reason_code == "acquisition_preflight_queued"
+            and not session.slot_held
+        )
         if (
             session is None
             or session.quest_ref != quest.quest_ref
@@ -1085,8 +1106,8 @@ class ManualQuestionCreation:
                     **effective_acquisition_config(config),
                 }
             )
-            or session.status != "ready"
-            or session.slot_held
+            or (session.status != "ready" and not queued_preflight)
+            or (session.slot_held and not queued_preflight)
         ):
             raise OwnerConflict("manual_deepfetch_acquisition_session_not_ready")
         envelope_ref = draft.get("resource_envelope_ref")
@@ -1452,6 +1473,126 @@ class ManualQuestionCreation:
                     request_ref,
                 )
         return self.query(context_ref)
+
+    def prepare_deepfetch_creation_basis(
+        self, request: DeepFetchRunRequest
+    ) -> DeepFetchRunRequest:
+        if request.creation_context_kind != "manual_question_creation":
+            return request
+        if request.creation_context_ref is None:
+            raise OwnerConflict("manual_deepfetch_request_invalid")
+        if self._agent_runtime.query_deepfetch_run(request.request_ref) is not None:
+            return request
+        prepared_basis = self.prepare_material_basis(
+            request.creation_context_ref,
+            idempotency_key="deepfetch:" + request.request_ref,
+        )
+        if prepared_basis is None:
+            return request
+        memory = self._research_memory.creation_bases
+        reference = memory.reference(prepared_basis)
+        if request.scope.get("creation_basis") == reference:
+            return request
+        from types import SimpleNamespace
+
+        with self._database.write() as connection:
+            creation = self._require_context(connection, request.creation_context_ref)
+            self._require_row_target_current(creation)
+            row = connection.execute(
+                text(
+                    "SELECT * FROM hc_manual_deepfetch_requests WHERE request_ref = :ref"
+                ),
+                {"ref": request.request_ref},
+            ).first()
+            if row is None or row.status != "queued":
+                raise OwnerConflict("manual_deepfetch_request_stale")
+            seed = _decoded_dict(creation.seed_json, "manual_creation_seed_invalid")
+            materials: list[dict[str, object]] = [
+                binding.as_dict() for binding in _accepted_material_bindings(seed)
+            ]
+            mounted_refs = [
+                {
+                    "reference_ref": item["reference_ref"],
+                    "absolute_path": item["source"]["absolute_path"],
+                    "kind": item["source"]["kind"],
+                    **(
+                        {"description": item["description"]}
+                        if isinstance(item.get("description"), str)
+                        and item["description"].strip()
+                        else {}
+                    ),
+                }
+                for item in prepared_basis.get("material_references", {}).get(
+                    "references", []
+                )
+            ]
+            scope = {
+                **request.scope,
+                "creation_basis": reference,
+                "existing_work_applicability": prepared_basis.get("applicability"),
+                "inherited_literature": prepared_basis.get(
+                    "inherited_literature", []
+                ),
+                "existing_work_retrieval": {
+                    field: prepared_basis["understanding"][field]
+                    for field in (
+                        "claims_and_conditions",
+                        "conflicts",
+                        "gaps",
+                        "unfinished_questions",
+                    )
+                },
+            }
+            if mounted_refs:
+                scope["material_references"] = mounted_refs
+            materials.extend(
+                item["binding"]
+                for item in prepared_basis["sources"]
+                if item["binding"] is not None
+            )
+            materials = list(
+                {str(item["version_ref"]): item for item in materials}.values()
+            )
+            scope_hash = canonical_hash(scope)
+            material_hash = canonical_hash(materials)
+            values = dict(row._mapping)
+            values.update(
+                scope_hash=scope_hash,
+                material_bindings_hash=material_hash,
+            )
+            context_basis_hash = _manual_deepfetch_context_basis(
+                creation, SimpleNamespace(**values)
+            )
+            values["context_basis_hash"] = context_basis_hash
+            authorization_hash = manual_deepfetch_receipt_hash(
+                SimpleNamespace(**values)
+            )
+            now = time.time()
+            connection.execute(
+                text(
+                    "UPDATE hc_manual_deepfetch_requests SET "
+                    "context_basis_hash = :context_basis_hash, "
+                    "scope_json = :scope_json, scope_hash = :scope_hash, "
+                    "material_bindings_json = :materials_json, "
+                    "material_bindings_hash = :material_hash, "
+                    "authorization_hash = :authorization_hash, updated_at = :now "
+                    "WHERE request_ref = :ref AND status = 'queued'"
+                ),
+                {
+                    "ref": request.request_ref,
+                    "context_basis_hash": context_basis_hash,
+                    "scope_json": canonical_json(scope),
+                    "scope_hash": scope_hash,
+                    "materials_json": canonical_json(materials),
+                    "material_hash": material_hash,
+                    "authorization_hash": authorization_hash,
+                    "now": now,
+                },
+            )
+        refreshed = self.query_deepfetch_request(request.request_ref)
+        if refreshed is None:
+            raise OwnerConflict("manual_deepfetch_request_invalid")
+        return refreshed
 
     def query_next_deepfetch_request(
         self, excluded_request_refs: tuple[str, ...] = ()
@@ -2979,6 +3120,36 @@ class ManualQuestionCreation:
             content = observe(self._drafting_job_ref(
                 turn_ref, int(turn.assistant_attempt_count)
             ))
+        deepfetch_run = (
+            None
+            if deepfetch is None
+            else self._agent_runtime.query_deepfetch_run(str(deepfetch.request_ref))
+        )
+        deepfetch_live_status = (
+            None
+            if deepfetch is None
+            else (
+                "running"
+                if deepfetch.status == "queued"
+                and deepfetch_run is not None
+                and deepfetch_run.status == "running"
+                else "accepting"
+                if deepfetch.status == "queued"
+                and deepfetch_run is not None
+                and deepfetch_run.status == "executed"
+                else deepfetch.status
+            )
+        )
+        deepfetch_started_at = (
+            None
+            if deepfetch is None
+            else (
+                deepfetch_run.attempt_started_at
+                if deepfetch_run is not None
+                and deepfetch_run.attempt_started_at is not None
+                else float(deepfetch.created_at)
+            )
+        )
         return {"turn_ref": turn_ref, "status": status, "text": content or ""}
 
     def query_current(
@@ -3496,6 +3667,13 @@ class ManualQuestionCreation:
             ):
                 raise OwnerConflict("manual_literature_snapshot_binding_invalid")
             try:
+                sync_deepfetch_literature_to_rg(
+                    quest_ref=accepted_question.quest_ref,
+                    question_ref=accepted_question.question_ref,
+                    snapshot_ref=snapshot.snapshot_ref,
+                    research_graph=self._research_graph,
+                    research_memory=self._research_memory,
+                )
                 self._research_memory.ensure_question_literature_revision(
                     question_binding=accepted_question.as_binding(),
                     source_snapshot_binding=snapshot.as_context_binding(),
@@ -3995,6 +4173,36 @@ class ManualQuestionCreation:
                 else "pending"
             )
 
+        deepfetch_run = (
+            None
+            if deepfetch is None
+            else self._agent_runtime.query_deepfetch_run(str(deepfetch.request_ref))
+        )
+        deepfetch_live_status = (
+            None
+            if deepfetch is None
+            else (
+                "running"
+                if deepfetch.status == "queued"
+                and deepfetch_run is not None
+                and deepfetch_run.status == "running"
+                else "accepting"
+                if deepfetch.status == "queued"
+                and deepfetch_run is not None
+                and deepfetch_run.status == "executed"
+                else deepfetch.status
+            )
+        )
+        deepfetch_started_at = (
+            None
+            if deepfetch is None
+            else (
+                deepfetch_run.attempt_started_at
+                if deepfetch_run is not None
+                and deepfetch_run.attempt_started_at is not None
+                else float(deepfetch.created_at)
+            )
+        )
         return {
             "schema_ref": MANUAL_CREATION_SCHEMA,
             "context_ref": row.context_ref,
@@ -4022,8 +4230,26 @@ class ManualQuestionCreation:
                     if deepfetch is None
                     else {
                         "request_ref": deepfetch.request_ref,
-                        "status": deepfetch.status,
-                        "run_ref": deepfetch.run_ref,
+                        "status": deepfetch_live_status,
+                        "run_ref": (
+                            deepfetch.run_ref
+                            or (None if deepfetch_run is None else deepfetch_run.run_ref)
+                        ),
+                        "attempt_ref": (
+                            None if deepfetch_run is None else deepfetch_run.attempt_ref
+                        ),
+                        "started_at": deepfetch_started_at,
+                        "updated_at": float(deepfetch.updated_at),
+                        "recent_events": (
+                            []
+                            if deepfetch_run is None
+                            else list(deepfetch_run.recent_activity_events)
+                        ),
+                        "run": (
+                            None
+                            if deepfetch_run is None
+                            else deepfetch_run.as_public_dict()
+                        ),
                         "snapshot_ref": deepfetch.snapshot_ref,
                         "literature_snapshot": literature_snapshot,
                         "failure": (

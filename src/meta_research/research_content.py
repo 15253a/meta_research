@@ -525,13 +525,29 @@ def _normalize_literature_record_ref(record_ref: str) -> str:
 
 def _deepfetch_paper_for_record(snapshot: dict, record_ref: str) -> dict:
     canonical = _normalize_literature_record_ref(record_ref)
+    ledger_papers = (
+        (snapshot.get("papers_ledger") or {}).get("papers")
+        if isinstance(snapshot.get("papers_ledger"), dict)
+        else None
+    )
     for paper in snapshot.get("papers") or ():
+        paper_record_ref = str(paper.get("record_ref") or "").strip()
         doi = str(paper.get("doi") or "").strip().lower()
         url = str(paper.get("url") or "").strip()
-        if doi and f"doi:{doi}" == canonical:
-            return paper
-        if url and f"url:{canonical_hash(url)[:32]}" == record_ref:
-            return paper
+        matched = (
+            (paper_record_ref and _normalize_literature_record_ref(paper_record_ref) == canonical)
+            or (doi and f"doi:{doi}" == canonical)
+            or (url and f"url:{canonical_hash(url)[:32]}" == record_ref)
+        )
+        if matched:
+            enriched = dict(paper)
+            if not enriched.get("abstract") and isinstance(ledger_papers, dict):
+                entry = ledger_papers.get(paper_record_ref or record_ref) or ledger_papers.get(record_ref)
+                if isinstance(entry, dict) and isinstance(entry.get("metadata"), dict):
+                    abstract = entry["metadata"].get("abstract")
+                    if isinstance(abstract, str) and abstract.strip():
+                        enriched["abstract"] = abstract
+            return enriched
     return {}
 
 
@@ -750,7 +766,13 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                             "summary": summarize_structured_dict(value, max_chars=200),
                             "reader": _canonical_reader("research_memory.content.read", {"source_ref": content_ref, "version_ref": payload_hash}, source_quest_ref),
                         })
-                df_abstract = compact_one_line(primary_paper.get("abstract") or primary_paper.get("summary") or "", max_chars=200)
+                df_abstract = compact_one_line(
+                    primary_paper.get("abstract")
+                    or primary_paper.get("summary")
+                    or ((preferred.get("metadata") or {}).get("abstract") if item is not None else None)
+                    or "",
+                    max_chars=200,
+                )
                 df_reader = _canonical_reader("research_memory.content.read", {"source_ref": primary_df.record_ref, "version_ref": primary_df.revision_ref}, source_quest_ref)
                 if item is None:
                     item = {

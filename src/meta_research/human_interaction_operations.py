@@ -827,7 +827,8 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                 "Read Quest human interaction history across requests, responses, proactive inputs, "
                 "formal guidance, guidance treatments, and Quest work materials using one unified entry_kind and opaque cursor. "
                 "Pass exact selectors (request_ref, response_ref, constraint_ref, treatment_ref, version_ref, reference_ref) "
-                "to read full records or expand/read Quest-scoped work materials without creating a guidance read receipt."
+                "to read full records or expand/read Quest-scoped work materials without creating a guidance read receipt. "
+                "Before Quest creation (no quest_ref), only exact request_ref / response_ref reads for the caller's own HumanRequest are supported."
             ),
             return_description=(
                 "Listing mode returns structured items with canonical {operation_id, arguments} readers and "

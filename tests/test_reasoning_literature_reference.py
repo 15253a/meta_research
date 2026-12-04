@@ -17,10 +17,10 @@ def accepted_corpus(memory,count):
     def accept(request,run):
         result=deepcopy(run.result)
         paper=result['papers'][0];fulltext=result['fulltexts'][0]
-        result['papers']=[{**paper,'title':f'Paper {i:04} '+('bounded research ' * 40),
+        result['papers']=[{**paper,'record_ref':f'doi:10.1000/reasoning.{i:04}','title':f'Paper {i:04} '+('bounded research ' * 40),
             'url':f'https://example.test/reasoning/{i:04}',
             'doi':f'10.1000/reasoning.{i:04}'} for i in range(count)]
-        result['fulltexts']=[{**fulltext,'paper_url':p['url']} for p in result['papers']]
+        result['fulltexts']=[{**fulltext,'record_ref':p['record_ref'],'paper_url':p['url']} for p in result['papers']]
         return memory.accept_literature_snapshot(request,replace(run,result=result,result_hash=canonical_hash(result)))
     snapshot=fixtures._accepted_snapshot(SimpleNamespace(accept_literature_snapshot=accept))
     return memory.ensure_question_literature_revision(question_binding=fixtures._question(),

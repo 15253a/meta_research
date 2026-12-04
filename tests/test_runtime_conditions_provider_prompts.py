@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from meta_research.bundle_skill import CodexBundleSkillAdapter
-from meta_research.deepfetch import CodexDeepFetchAdapter, DeepFetchUnavailable
+from meta_research.deepfetch import CodexDeepFetchAdapter, _deepfetch_output_schema, DeepFetchUnavailable
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.common import canonical_hash
 from meta_research.plan_skill import CodexPlanSkillAdapter
@@ -23,7 +23,7 @@ from meta_research.reasoning_skill import CodexReasoningSkillAdapter
 from meta_research.runtime_conditions import read_runtime_conditions, save_runtime_conditions
 from test_runtime_conditions import root
 from test_deepfetch_adapter import (
-    DurableSegmentSequenceRunner, RecordingRunner, _deepfetch_web_evidence_gate_output_schema,
+    DurableSegmentSequenceRunner, RecordingRunner,
     _request,
 )
 
@@ -224,7 +224,7 @@ def _deepfetch_setup(tmp_path):
         return adapter._run_durable_segment(
             directory=tmp_path / "provider-operations" / "conditions" / f"deepfetch-{segment}",
             segment_name=segment, job_ref=request.job_ref, request=request, prompt=prompt,
-            output_schema=_deepfetch_web_evidence_gate_output_schema(), timeout_seconds=None,
+            output_schema=_deepfetch_output_schema(), timeout_seconds=None,
             native_session_ref=None if segment == "initial" else "native-many-durable-segments",
             transport_key=key,
         )
@@ -287,7 +287,7 @@ def test_nondurable_deepfetch_receives_current_conditions(tmp_path, conditions, 
     request = replace(_request(), native_session_ref=native)
     adapter._invoke_with_access(
         request, "web_evidence_gate=v1\nRead the evidence.",
-        output_schema=_deepfetch_web_evidence_gate_output_schema(),
+        output_schema=_deepfetch_output_schema(),
         timeout_seconds=None, access=None,
     )
     assert "GPU-A" in runner.calls[0][1]
@@ -304,7 +304,7 @@ def test_deepfetch_automatic_resume_reads_new_conditions_per_segment(tmp_path, c
     request = replace(_request(), job_ref="deepfetch:automatic", runtime_binding=adapter.runtime_binding())
     adapter._invoke_with_access(
         request, "web_evidence_gate=v1\nRead the evidence.",
-        output_schema=_deepfetch_web_evidence_gate_output_schema(),
+        output_schema=_deepfetch_output_schema(),
         timeout_seconds=None, access=None,
     )
     first = next(tmp_path.glob("provider-operations/*/deepfetch-initial/prompt.txt"))
