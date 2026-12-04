@@ -466,7 +466,6 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
             "agent_runtime.target_frontier.read",
             "agent_runtime.bundle_inbox.read",
             "agent_runtime.target_work.request",
-            "advancement_engine.bundle_exhaustion.submit",
             "research_memory.implementation_content.accept",
             "research_memory.implementation_content.read",
             "advancement_engine.snapshot.read",

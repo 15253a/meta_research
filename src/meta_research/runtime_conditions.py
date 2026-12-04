@@ -453,7 +453,7 @@ def compose_runtime_prompt(prompt: str, conditions: str) -> str:
 
 _MOUNTED_MATERIALS_MARKER = (
     "Mounted server materials (persistent read-only references, directly accessible on host "
-    "or via research_workspace.materials.*): "
+    "or via human_interaction.read with entry_kind=\"materials\"): "
 )
 
 

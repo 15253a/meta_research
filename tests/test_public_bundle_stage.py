@@ -429,6 +429,65 @@ class _DeterministicBundleSkill:
         )
 
 
+class _ReplanBundleSkill(_DeterministicBundleSkill):
+    def _replan_payload(self, request: BundleSkillRequest) -> dict[str, object]:
+        del request
+        return {
+            "rationale": "The frozen experiments require successor replanning before execution.",
+            "replan_basis": {
+                "work_summary": "Audited the frozen Plan experiments and determined a replan is needed.",
+                "limitations": ["No execution targets can satisfy the current frozen Plan directly."],
+                "unfinished_work": ["Re-scope the frozen experiments in the successor Plan."],
+                "next_focus": "Revise the Plan with adjusted experimental commitments.",
+            },
+        }
+
+    def generate_draft(self, request: BundleSkillRequest) -> BundleSkillDraft:
+        return BundleSkillDraft(
+            draft=self._replan_payload(request),
+            primary_session_ref=request.native_session_ref or "bundle-primary-1",
+            adapter_kind="test_deterministic",
+            output_kind="replan_required",
+        )
+
+    def finalize_draft(
+        self, request: BundleSkillRequest, draft: BundleSkillDraft
+    ) -> BundleSkillResult:
+        del request
+        return BundleSkillResult(
+            reviewed_draft=draft.draft,
+            final_target_plan=draft.draft,
+            findings=(),
+            dispositions=(),
+            primary_session_ref=draft.primary_session_ref,
+            review_mode="advisory_unobserved",
+            reviewer_agent_ref=None,
+            adapter_kind=draft.adapter_kind,
+            output_kind=draft.output_kind,
+        )
+
+
+def _advance_to_rg_rejection(runtime):
+    _confirm_direct_quest(runtime)
+    _finish_idea_stage(runtime)
+    _finish_plan_stage(runtime)
+    for _step in range(12):
+        runtime.bundle_stage.process_once()
+        current = runtime.bundle_stage.query_current()
+        req = current["stage_run_request"]
+        if req is None:
+            continue
+        run = runtime.owners.agent_runtime.query_bundle_stage_run(req["request_ref"])
+        if run is not None and run.predecessor_execution is not None:
+            request = runtime.owners.advancement_engine.query_bundle_stage_request(req["cycle_ref"])
+            rejection = runtime.owners.research_graph.query_target_graph_rejection(
+                run.predecessor_execution.submission_ref
+            )
+            if rejection is not None:
+                return request, run, rejection
+    raise AssertionError("Bundle Stage did not record a TargetGraph RG rejection")
+
+
 class _TwoTargetBundleSkill(_DeterministicBundleSkill):
     def _second_dependencies(self) -> tuple[str, ...]:
         return ("rare-morphology-comparison",)

@@ -16,16 +16,6 @@ from meta_research.bundle_protocol import (
     projection_plain_value,
     validate_bundle_report,
 )
-from meta_research.bundle_exhaustion import (
-    BUNDLE_EXHAUSTION_ACCEPTED_RECEIPT_KIND,
-    BUNDLE_EXHAUSTION_BASIS_KIND,
-    BUNDLE_EXHAUSTION_DECISION_RECEIPT_KIND,
-    BundleExhaustionEvaluation,
-    BundleExhaustionEvidenceVerifier,
-    BundleExhaustionOperationResult,
-    BundleExhaustionProposal,
-    bundle_exhaustion_proposal_from_dict,
-)
 from meta_research.bundle_contract import (
     BundleContractError,
     validate_bundle_context_pack,
@@ -70,11 +60,9 @@ from meta_research.owners.common import (
     AcceptedQuestionBinding,
     AcceptedQuestionBindingVerifier,
     AcceptanceReceipt,
-    BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
     BundleReportEvidenceVerifier,
     BundleReportReceiptVerifier,
     VerifiedBundleReportDispositionReceipt,
-    VerifiedBundleReplanRunRetirement,
     EvidenceRefVerifier,
     FormalPlanDecisionVerifier,
     IdeaOutcomeDecisionVerifier,
@@ -136,12 +124,10 @@ REASONING_SUCCESSOR_ROUTE_SKIP_BASIS_KINDS = (
     PRIOR_ACCEPTED_FORMAL_PLAN_SKIP_BASIS_KIND,
 )
 BUNDLE_REPORT_DISPOSITION_RECEIPT_KIND = "bundle_report_disposition_recorded"
-BUNDLE_REPLAN_ACTIVATED_RECEIPT_KIND = "bundle_replan_activated"
 BUNDLE_SKIP_OUTCOME_KIND = "bundle_skip"
 COMPLETED_DISPOSITION = "completed"
 SKIPPED_DISPOSITION = "skipped"
-EXHAUSTED_DISPOSITION = "exhausted"
-BASIS_DISPOSITIONS = {SKIPPED_DISPOSITION, EXHAUSTED_DISPOSITION}
+BASIS_DISPOSITIONS = {SKIPPED_DISPOSITION}
 STAGES = ("idea", "plan", "bundle", "reasoning")
 NEXT_STAGE = {
     "idea": "plan",
@@ -167,13 +153,6 @@ class RuntimeControlReceiptVerifier(Protocol):
         target: dict[str, object],
         receipt: dict[str, object],
     ) -> None: ...
-
-    def verify_bundle_replan_run_retirement(
-        self,
-        *,
-        retirement_ref: str,
-        receipt: AcceptanceReceipt,
-    ) -> VerifiedBundleReplanRunRetirement: ...
 
 
 class QuestionControlReceiptVerifier(Protocol):
@@ -279,22 +258,6 @@ class BundleReportDisposition:
     next_stage: str
     next_epoch: int
     report_receipt: AcceptanceReceipt
-    receipt: AcceptanceReceipt
-
-
-@dataclass(frozen=True)
-class BundleReplanActivation:
-    activation_ref: str
-    disposition_ref: str
-    retirement_ref: str
-    request_ref: str
-    cycle_ref: str
-    source_epoch: int
-    next_epoch: int
-    run_ref: str
-    report_ref: str
-    run_identity_hash: str
-    retirement_receipt: AcceptanceReceipt
     receipt: AcceptanceReceipt
 
 
@@ -584,19 +547,6 @@ class AdvancementEngineInterface(HumanRequestOwnerInterface, Protocol):
         expected_disposition: str | None = None,
     ) -> VerifiedBundleReportDispositionReceipt: ...
 
-    def activate_bundle_replan(
-        self,
-        *,
-        disposition_ref: str,
-        retirement_ref: str,
-        retirement_receipt: AcceptanceReceipt,
-        idempotency_key: str,
-    ) -> BundleReplanActivation: ...
-
-    def query_bundle_replan_activation(
-        self, disposition_ref: str
-    ) -> BundleReplanActivation | None: ...
-
     def skip_bundle_stage(
         self,
         *,
@@ -704,37 +654,6 @@ class AdvancementEngineInterface(HumanRequestOwnerInterface, Protocol):
     ) -> dict[str, object]: ...
 
     def query_quest_ending(self, quest_ref: str) -> dict[str, object] | None: ...
-
-    def submit_bundle_exhaustion_proposal(
-        self,
-        *,
-        proposal: BundleExhaustionProposal,
-        idempotency_key: str,
-    ) -> BundleExhaustionOperationResult: ...
-
-    def reconcile_bundle_exhaustion_proposal(
-        self,
-        *,
-        proposal_identity: str,
-        expected_proposal_hash: str,
-    ) -> BundleExhaustionOperationResult | None: ...
-
-    def verify_bundle_exhaustion_proposal_acceptance(
-        self,
-        *,
-        proposal_ref: str,
-        receipt: AcceptanceReceipt,
-        require_current: bool = False,
-        phase: str = "submission",
-    ) -> BundleExhaustionProposal: ...
-
-    def query_bundle_exhaustion_for_request(
-        self, request_ref: str
-    ) -> BundleExhaustionOperationResult | None: ...
-
-    def bind_bundle_exhaustion_evidence_verifier(
-        self, verifier: BundleExhaustionEvidenceVerifier
-    ) -> None: ...
 
     def verify_stage_run_request(
         self,
@@ -2227,9 +2146,6 @@ class SQLiteAdvancementEngine(
         self._question_literature_revision_verifier = (
             question_literature_revision_verifier
         )
-        self._bundle_exhaustion_verifier: (
-            BundleExhaustionEvidenceVerifier | None
-        ) = None
         self._configure_human_request_owner(
             database, feed, AE_OWNER, human_response_verifier
         )
@@ -2238,11 +2154,6 @@ class SQLiteAdvancementEngine(
 
     def bind_search_sources(self, registry: SearchSourceRegistry) -> None:
         self._search_sources = registry
-
-    def bind_bundle_exhaustion_evidence_verifier(
-        self, verifier: BundleExhaustionEvidenceVerifier
-    ) -> None:
-        self._bundle_exhaustion_verifier = verifier
 
     def query_snapshot(self) -> OwnerSnapshot:
         return self._snapshot.query_snapshot()
@@ -5615,13 +5526,6 @@ class SQLiteAdvancementEngine(
         ):
             source = idea
             basis_kind = "upstream_no_viable_candidate_stage_commit"
-        else:
-            for stage in (IDEA_STAGE, PLAN_STAGE, BUNDLE_STAGE):
-                candidate = by_stage.get(stage)
-                if candidate is not None and candidate.disposition == EXHAUSTED_DISPOSITION:
-                    source = candidate
-                    basis_kind = "upstream_stage_exhausted_commit"
-                    break
 
         inserted = 0
         if source is not None:
@@ -6778,25 +6682,14 @@ class SQLiteAdvancementEngine(
         run_ref: str | None = None,
         run_completion_receipt: AcceptanceReceipt | None = None,
     ) -> StageCommit:
-        """Commit a verifier-owned Skipped or execution-backed Exhausted fact.
-
-        Skipped has no fake execution. Exhausted proves a current completed Run
-        plus a reviewed domain basis, but never impersonates Completed.
-        """
+        """Commit a verifier-owned Skipped fact without fake execution."""
 
         _validate_idempotency_key(idempotency_key)
         if disposition not in BASIS_DISPOSITIONS:
             raise OwnerConflict("stage_commit_disposition_invalid")
         if not basis_kind or not basis_ref:
             raise OwnerConflict("stage_commit_basis_invalid")
-        if disposition == EXHAUSTED_DISPOSITION:
-            if (
-                request_ref is None
-                or run_ref is None
-                or run_completion_receipt is None
-            ):
-                raise OwnerConflict("stage_disposition_execution_required")
-        elif (
+        if (
             request_ref is not None
             or run_ref is not None
             or run_completion_receipt is not None
@@ -6889,65 +6782,19 @@ class SQLiteAdvancementEngine(
         )
         if existing_commit is None and request is not None:
             self._assert_stage_request_current(request)
-        if disposition == EXHAUSTED_DISPOSITION:
-            assert request is not None
-            assert run_ref is not None
-            assert run_completion_receipt is not None
-            if self._run_completion_verifier is None:
-                raise OwnerConflict("run_completion_verifier_unavailable")
-            self._run_completion_verifier.verify_run_completion_receipt(
-                request_ref=request.request_ref,
-                run_ref=run_ref,
-                attempt_ref=None,
-                outcome_ref=basis_ref,
-                receipt=run_completion_receipt,
-            )
-        is_bundle_exhaustion = (
-            stage == BUNDLE_STAGE
-            and disposition == EXHAUSTED_DISPOSITION
-            and basis_kind == BUNDLE_EXHAUSTION_BASIS_KIND
+        if self._stage_disposition_basis_verifier is None:
+            raise OwnerConflict("stage_disposition_basis_verifier_unavailable")
+        self._stage_disposition_basis_verifier.verify_stage_disposition_basis(
+            cycle_ref=cycle_ref,
+            quest_ref=quest_ref,
+            question_ref=question_ref,
+            stage=stage,
+            epoch=epoch,
+            disposition=disposition,
+            basis_kind=basis_kind,
+            basis_ref=basis_ref,
+            receipt=basis_receipt,
         )
-        if (
-            stage == BUNDLE_STAGE
-            and disposition == EXHAUSTED_DISPOSITION
-            and not is_bundle_exhaustion
-        ) or (basis_kind == BUNDLE_EXHAUSTION_BASIS_KIND and not is_bundle_exhaustion):
-            raise OwnerConflict("bundle_exhaustion_basis_required")
-        if is_bundle_exhaustion:
-            assert request is not None and run_ref is not None
-            proposal = self.verify_bundle_exhaustion_proposal_acceptance(
-                proposal_ref=basis_ref,
-                receipt=basis_receipt,
-            )
-            if (
-                proposal.stage_run_request_ref != request.request_ref
-                or proposal.cycle_ref != request.cycle_ref
-                or proposal.epoch != request.epoch
-                or proposal.run_ref != run_ref
-            ):
-                raise OwnerConflict("bundle_exhaustion_basis_binding_invalid")
-            current_request = self._verify_bundle_exhaustion_submission_scope(proposal)
-            evaluation = self._evaluate_bundle_exhaustion(
-                proposal,
-                quest_ref=current_request.accepted_question.quest_ref,
-                phase="commit",
-            )
-            if evaluation.status != "accepted":
-                raise OwnerConflict("bundle_exhaustion_acceptance_stale")
-        else:
-            if self._stage_disposition_basis_verifier is None:
-                raise OwnerConflict("stage_disposition_basis_verifier_unavailable")
-            self._stage_disposition_basis_verifier.verify_stage_disposition_basis(
-                cycle_ref=cycle_ref,
-                quest_ref=quest_ref,
-                question_ref=question_ref,
-                stage=stage,
-                epoch=epoch,
-                disposition=disposition,
-                basis_kind=basis_kind,
-                basis_ref=basis_ref,
-                receipt=basis_receipt,
-            )
         command_kind = "commit_stage_disposition"
         command_input = {
             "command": command_kind,
@@ -7836,21 +7683,9 @@ class SQLiteAdvancementEngine(
                 epoch=request.epoch,
             )
             disposition_ref = new_ref("bundle_report_disposition")
-            next_stage = (
-                PLAN_STAGE
-                if accepted.report.disposition == "replan_required"
-                else BUNDLE_STAGE
-            )
-            next_epoch = (
-                request.epoch + 1
-                if accepted.report.disposition == "replan_required"
-                else request.epoch
-            )
-            status = (
-                "pending_run_retirement"
-                if accepted.report.disposition == "replan_required"
-                else "blocked"
-            )
+            next_stage = BUNDLE_STAGE
+            next_epoch = request.epoch
+            status = "blocked"
             bindings = {
                 "request_ref": request.request_ref,
                 "cycle_ref": request.cycle_ref,
@@ -7982,29 +7817,6 @@ class SQLiteAdvancementEngine(
             next_epoch=recorded.next_epoch,
             receipt=recorded.receipt,
         )
-
-    def activate_bundle_replan(
-        self,
-        *,
-        disposition_ref: str,
-        retirement_ref: str,
-        retirement_receipt: AcceptanceReceipt,
-        idempotency_key: str,
-    ) -> BundleReplanActivation:
-        raise OwnerConflict("bundle_replan_requires_reasoning")
-
-    def query_bundle_replan_activation(
-        self, disposition_ref: str
-    ) -> BundleReplanActivation | None:
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT * FROM ae_bundle_replan_activations WHERE "
-                    "disposition_ref = :disposition_ref"
-                ),
-                {"disposition_ref": disposition_ref},
-            ).first()
-        return None if row is None else self._bundle_replan_activation_from_row(row)
 
     def skip_bundle_stage(
         self,
@@ -8244,593 +8056,6 @@ class SQLiteAdvancementEngine(
                 {"request_ref": request_ref},
             ).first()
         return None if row is None else self._stage_commit_from_row(row)
-
-    def submit_bundle_exhaustion_proposal(
-        self,
-        *,
-        proposal: BundleExhaustionProposal,
-        idempotency_key: str,
-    ) -> BundleExhaustionOperationResult:
-        """Mechanically decide a root-Agent proposal without forging StageCommit."""
-
-        _validate_idempotency_key(idempotency_key)
-        if type(proposal) is not BundleExhaustionProposal:
-            raise OwnerConflict("bundle_exhaustion_proposal_invalid")
-        request = self._verify_bundle_exhaustion_submission_scope(proposal)
-        proposal_hash = proposal.proposal_hash
-        request_hash = canonical_hash(
-            {
-                "command": "submit_bundle_exhaustion_proposal",
-                "proposal_identity": proposal.proposal_identity,
-                "proposal_hash": proposal_hash,
-            }
-        )
-        existing = self._query_bundle_exhaustion_operation(
-            proposal_identity=proposal.proposal_identity
-        )
-        if existing is not None:
-            if (
-                existing.proposal_hash != proposal_hash
-                or existing.proposal_identity != proposal.proposal_identity
-            ):
-                raise OwnerConflict("bundle_exhaustion_proposal_conflict")
-            return existing
-        with self._database.read() as connection:
-            idempotent = connection.execute(
-                text(
-                    "SELECT proposal_identity, proposal_hash, request_hash FROM "
-                    "ae_bundle_exhaustion_operations WHERE idempotency_key = "
-                    ":idempotency_key"
-                ),
-                {"idempotency_key": idempotency_key},
-            ).first()
-        if idempotent is not None:
-            if (
-                idempotent.proposal_identity != proposal.proposal_identity
-                or idempotent.proposal_hash != proposal_hash
-                or idempotent.request_hash != request_hash
-            ):
-                raise OwnerConflict("idempotency_conflict")
-            replay = self._query_bundle_exhaustion_operation(
-                proposal_identity=proposal.proposal_identity
-            )
-            if replay is None:
-                raise OwnerConflict("bundle_exhaustion_operation_missing")
-            return replay
-
-        evaluation = self._evaluate_bundle_exhaustion(
-            proposal,
-            quest_ref=request.accepted_question.quest_ref,
-        )
-        proposal_ref = new_ref("bundle_exhaustion_proposal")
-        operation_ref = new_ref("bundle_exhaustion_operation")
-        proposal_json = canonical_json(proposal.as_dict())
-        now = time.time()
-        with self._database.write() as connection:
-            duplicate = connection.execute(
-                text(
-                    "SELECT proposal_identity, proposal_hash, request_hash FROM "
-                    "ae_bundle_exhaustion_operations WHERE proposal_identity = "
-                    ":proposal_identity OR idempotency_key = :idempotency_key"
-                ),
-                {
-                    "proposal_identity": proposal.proposal_identity,
-                    "idempotency_key": idempotency_key,
-                },
-            ).first()
-            if duplicate is not None:
-                if (
-                    duplicate.proposal_identity != proposal.proposal_identity
-                    or duplicate.proposal_hash != proposal_hash
-                    or duplicate.request_hash != request_hash
-                ):
-                    raise OwnerConflict("bundle_exhaustion_proposal_conflict")
-            else:
-                self._assert_bundle_exhaustion_scope_in_transaction(
-                    connection, request, proposal
-                )
-                connection.execute(
-                    text(
-                        "INSERT INTO ae_bundle_exhaustion_proposals "
-                        "(proposal_ref, proposal_identity, request_ref, "
-                        "request_receipt_ref, request_receipt_hash, cycle_ref, "
-                        "epoch, run_ref, attempt_ref, root_session_ref, fence_ref, "
-                        "context_pack_ref, context_pack_hash, formal_plan_ref, "
-                        "formal_plan_content_hash, "
-                        "formal_plan_content_receipt_ref, "
-                        "formal_plan_content_receipt_hash, evidence_ref, "
-                        "evidence_hash, evidence_receipt_ref, "
-                        "evidence_receipt_hash, proposal_json, proposal_hash, "
-                        "authoritative, created_at) VALUES (:proposal_ref, "
-                        ":proposal_identity, :request_ref, :request_receipt_ref, "
-                        ":request_receipt_hash, :cycle_ref, :epoch, :run_ref, "
-                        ":attempt_ref, :root_session_ref, :fence_ref, "
-                        ":context_pack_ref, :context_pack_hash, :formal_plan_ref, "
-                        ":formal_plan_content_hash, "
-                        ":formal_plan_content_receipt_ref, "
-                        ":formal_plan_content_receipt_hash, :evidence_ref, "
-                        ":evidence_hash, :evidence_receipt_ref, "
-                        ":evidence_receipt_hash, :proposal_json, "
-                        ":proposal_hash, 0, "
-                        ":created_at)"
-                    ),
-                    {
-                        "proposal_ref": proposal_ref,
-                        "proposal_identity": proposal.proposal_identity,
-                        "request_ref": proposal.stage_run_request_ref,
-                        "request_receipt_ref": (
-                            proposal.stage_run_request_receipt_ref
-                        ),
-                        "request_receipt_hash": (
-                            proposal.stage_run_request_receipt_hash
-                        ),
-                        "cycle_ref": proposal.cycle_ref,
-                        "epoch": proposal.epoch,
-                        "run_ref": proposal.run_ref,
-                        "attempt_ref": proposal.attempt_ref,
-                        "root_session_ref": proposal.root_session_ref,
-                        "fence_ref": proposal.execution_fence_ref,
-                        "context_pack_ref": proposal.context_pack_ref,
-                        "context_pack_hash": proposal.context_pack_hash,
-                        "formal_plan_ref": proposal.formal_plan_ref,
-                        "formal_plan_content_hash": (
-                            proposal.formal_plan_content_hash
-                        ),
-                        "formal_plan_content_receipt_ref": (
-                            proposal.formal_plan_content_receipt.receipt_ref
-                        ),
-                        "formal_plan_content_receipt_hash": (
-                            proposal.formal_plan_content_receipt.payload_hash
-                        ),
-                        "evidence_ref": proposal.evidence_ref,
-                        "evidence_hash": proposal.evidence_hash,
-                        "evidence_receipt_ref": (
-                            proposal.evidence_receipt.receipt_ref
-                        ),
-                        "evidence_receipt_hash": (
-                            proposal.evidence_receipt.payload_hash
-                        ),
-                        "proposal_json": proposal_json,
-                        "proposal_hash": proposal_hash,
-                        "created_at": now,
-                    },
-                )
-                connection.execute(
-                    text(
-                        "INSERT INTO ae_bundle_exhaustion_operations "
-                        "(operation_ref, proposal_ref, proposal_identity, "
-                        "proposal_hash, status, current_decision_ref, "
-                        "idempotency_key, request_hash, created_at, updated_at) "
-                        "VALUES (:operation_ref, :proposal_ref, "
-                        ":proposal_identity, :proposal_hash, :status, NULL, "
-                        ":idempotency_key, :request_hash, :created_at, "
-                        ":updated_at)"
-                    ),
-                    {
-                        "operation_ref": operation_ref,
-                        "proposal_ref": proposal_ref,
-                        "proposal_identity": proposal.proposal_identity,
-                        "proposal_hash": proposal_hash,
-                        "status": evaluation.status,
-                        "idempotency_key": idempotency_key,
-                        "request_hash": request_hash,
-                        "created_at": now,
-                        "updated_at": now,
-                    },
-                )
-                self._append_bundle_exhaustion_decision(
-                    connection,
-                    operation_ref=operation_ref,
-                    proposal_ref=proposal_ref,
-                    proposal_identity=proposal.proposal_identity,
-                    proposal_hash=proposal_hash,
-                    request_ref=proposal.stage_run_request_ref,
-                    evidence_hash=proposal.evidence_hash,
-                    evaluation=evaluation,
-                    now=now,
-                )
-                connection.execute(
-                    text(
-                        "UPDATE advancement_engine_state SET revision = "
-                        "revision + 1, bundle_exhaustion_proposal_count = "
-                        "bundle_exhaustion_proposal_count + 1, "
-                        "bundle_exhaustion_decision_count = "
-                        "bundle_exhaustion_decision_count + 1 WHERE singleton = "
-                        "'owner'"
-                    )
-                )
-                self._feed.record(
-                    connection,
-                    "advancement_engine.bundle_exhaustion_proposal_decided",
-                    {
-                        "operation_ref": operation_ref,
-                        "proposal_ref": proposal_ref,
-                        "proposal_identity": proposal.proposal_identity,
-                        "proposal_hash": proposal_hash,
-                        "status": evaluation.status,
-                    },
-                )
-        result = self._query_bundle_exhaustion_operation(
-            proposal_identity=proposal.proposal_identity
-        )
-        if result is None:
-            raise OwnerConflict("bundle_exhaustion_operation_missing_after_submit")
-        return result
-
-    def reconcile_bundle_exhaustion_proposal(
-        self,
-        *,
-        proposal_identity: str,
-        expected_proposal_hash: str,
-    ) -> BundleExhaustionOperationResult | None:
-        if not proposal_identity or len(proposal_identity) > 128:
-            raise OwnerConflict("bundle_exhaustion_proposal_identity_invalid")
-        if len(expected_proposal_hash) != 64:
-            raise OwnerConflict("bundle_exhaustion_proposal_hash_invalid")
-        current = self._query_bundle_exhaustion_operation(
-            proposal_identity=proposal_identity
-        )
-        if current is None:
-            return None
-        if current.proposal_hash != expected_proposal_hash:
-            raise OwnerConflict("bundle_exhaustion_proposal_conflict")
-        if current.status not in {"outcome_unknown", "technical_blocker"}:
-            return current
-        proposal = self._query_bundle_exhaustion_proposal(proposal_identity)
-        if proposal.proposal_hash != expected_proposal_hash:
-            raise OwnerConflict("bundle_exhaustion_proposal_conflict")
-        request = self._verify_bundle_exhaustion_submission_scope(proposal)
-        evaluation = self._evaluate_bundle_exhaustion(
-            proposal,
-            quest_ref=request.accepted_question.quest_ref,
-        )
-        with self._database.write() as connection:
-            operation = connection.execute(
-                text(
-                    "SELECT * FROM ae_bundle_exhaustion_operations WHERE "
-                    "proposal_identity = :proposal_identity"
-                ),
-                {"proposal_identity": proposal_identity},
-            ).first()
-            if operation is None:
-                raise OwnerConflict("bundle_exhaustion_operation_missing")
-            if operation.proposal_hash != expected_proposal_hash:
-                raise OwnerConflict("bundle_exhaustion_proposal_conflict")
-            if operation.status not in {"outcome_unknown", "technical_blocker"}:
-                pass
-            elif operation.status != evaluation.status:
-                proposal_row = connection.execute(
-                    text(
-                        "SELECT evidence_hash, proposal_ref, request_ref FROM "
-                        "ae_bundle_exhaustion_proposals WHERE proposal_ref = "
-                        ":proposal_ref"
-                    ),
-                    {"proposal_ref": operation.proposal_ref},
-                ).first()
-                if proposal_row is None:
-                    raise OwnerConflict("bundle_exhaustion_proposal_missing")
-                self._assert_bundle_exhaustion_scope_in_transaction(
-                    connection, request, proposal
-                )
-                self._append_bundle_exhaustion_decision(
-                    connection,
-                    operation_ref=operation.operation_ref,
-                    proposal_ref=operation.proposal_ref,
-                    proposal_identity=proposal_identity,
-                    proposal_hash=expected_proposal_hash,
-                    request_ref=proposal_row.request_ref,
-                    evidence_hash=proposal_row.evidence_hash,
-                    evaluation=evaluation,
-                    now=time.time(),
-                )
-                connection.execute(
-                    text(
-                        "UPDATE advancement_engine_state SET revision = "
-                        "revision + 1, bundle_exhaustion_decision_count = "
-                        "bundle_exhaustion_decision_count + 1 WHERE singleton = "
-                        "'owner'"
-                    )
-                )
-                self._feed.record(
-                    connection,
-                    "advancement_engine.bundle_exhaustion_proposal_reconciled",
-                    {
-                        "operation_ref": operation.operation_ref,
-                        "proposal_ref": operation.proposal_ref,
-                        "proposal_identity": proposal_identity,
-                        "proposal_hash": expected_proposal_hash,
-                        "status": evaluation.status,
-                    },
-                )
-        resolved = self._query_bundle_exhaustion_operation(
-            proposal_identity=proposal_identity
-        )
-        if resolved is None:
-            raise OwnerConflict("bundle_exhaustion_operation_missing")
-        return resolved
-
-    def verify_bundle_exhaustion_proposal_acceptance(
-        self,
-        *,
-        proposal_ref: str,
-        receipt: AcceptanceReceipt,
-        require_current: bool = False,
-        phase: str = "submission",
-    ) -> BundleExhaustionProposal:
-        if (
-            receipt.issuer != AE_OWNER
-            or receipt.kind != BUNDLE_EXHAUSTION_ACCEPTED_RECEIPT_KIND
-            or receipt.subject_ref != proposal_ref
-        ):
-            raise OwnerConflict("bundle_exhaustion_receipt_issuer_invalid")
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    _BUNDLE_EXHAUSTION_OPERATION_QUERY
-                    + " WHERE p.proposal_ref = :proposal_ref"
-                ),
-                {"proposal_ref": proposal_ref},
-            ).first()
-        if row is None or row.operation_status != "accepted":
-            raise OwnerConflict("bundle_exhaustion_acceptance_invalid")
-        result = _bundle_exhaustion_result(row)
-        if result.decision_receipt != receipt:
-            raise OwnerConflict("bundle_exhaustion_acceptance_invalid")
-        proposal = bundle_exhaustion_proposal_from_dict(
-            decoded_object(row.proposal_json)
-        )
-        if proposal.proposal_hash != row.proposal_hash:
-            raise OwnerConflict("bundle_exhaustion_proposal_integrity_invalid")
-        if require_current:
-            request = self._verify_bundle_exhaustion_submission_scope(proposal)
-            evaluation = self._evaluate_bundle_exhaustion(
-                proposal,
-                quest_ref=request.accepted_question.quest_ref,
-                phase=phase,
-            )
-            if evaluation.status != "accepted":
-                raise OwnerConflict("bundle_exhaustion_acceptance_stale")
-        return proposal
-
-    def query_bundle_exhaustion_for_request(
-        self, request_ref: str
-    ) -> BundleExhaustionOperationResult | None:
-        if not request_ref or len(request_ref) > 96:
-            raise OwnerConflict("bundle_exhaustion_request_ref_invalid")
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    _BUNDLE_EXHAUSTION_OPERATION_QUERY
-                    + " WHERE p.request_ref = :request_ref ORDER BY "
-                    "p.created_at DESC, p.proposal_ref DESC LIMIT 1"
-                ),
-                {"request_ref": request_ref},
-            ).first()
-        return None if row is None else _bundle_exhaustion_result(row)
-
-    def _verify_bundle_exhaustion_submission_scope(
-        self, proposal: BundleExhaustionProposal
-    ) -> StageRunRequest:
-        request = self._query_stage_request_by_ref(
-            proposal.stage_run_request_ref
-        )
-        accepted = request.accepted_formal_plan
-        if request.stage != BUNDLE_STAGE or accepted is None:
-            raise OwnerConflict("bundle_exhaustion_request_invalid")
-        if (
-            request.receipt.receipt_ref
-            != proposal.stage_run_request_receipt_ref
-            or request.receipt.payload_hash
-            != proposal.stage_run_request_receipt_hash
-            or request.cycle_ref != proposal.cycle_ref
-            or request.epoch != proposal.epoch
-            or request.context_pack_ref != proposal.context_pack_ref
-            or request.context_pack_hash != proposal.context_pack_hash
-            or accepted.formal_plan_ref != proposal.formal_plan_ref
-            or accepted.plan_document_hash != proposal.formal_plan_content_hash
-        ):
-            raise OwnerConflict("bundle_exhaustion_invocation_binding_stale")
-        self._assert_stage_request_current(request)
-        with self._database.read() as connection:
-            commit = connection.execute(
-                text(
-                    "SELECT commit_ref FROM ae_stage_commits WHERE request_ref = "
-                    ":request_ref"
-                ),
-                {"request_ref": request.request_ref},
-            ).first()
-        if commit is not None:
-            raise OwnerConflict("bundle_exhaustion_stage_commit_exists")
-        return request
-
-    def _evaluate_bundle_exhaustion(
-        self,
-        proposal: BundleExhaustionProposal,
-        *,
-        quest_ref: str,
-        phase: str = "submission",
-    ) -> BundleExhaustionEvaluation:
-        open_human_requests = tuple(
-            item
-            for item in self.query_human_requests(quest_ref=quest_ref)
-            if item.get("status") == "open"
-        )
-        if open_human_requests:
-            request_ref = open_human_requests[0].get("request_ref")
-            if not isinstance(request_ref, str) or not request_ref:
-                raise OwnerConflict("bundle_exhaustion_human_request_invalid")
-            return BundleExhaustionEvaluation(
-                status="needs_input", human_request_ref=request_ref
-            )
-        verifier = self._bundle_exhaustion_verifier
-        if verifier is None:
-            return BundleExhaustionEvaluation(
-                status="technical_blocker",
-                blocker_ref="bundle-exhaustion-verifier:unavailable",
-            )
-        result = verifier.evaluate_bundle_exhaustion(
-            proposal, quest_ref=quest_ref, phase=phase
-        )
-        if type(result) is not BundleExhaustionEvaluation:
-            raise OwnerConflict("bundle_exhaustion_evaluation_invalid")
-        return result
-
-    def _assert_bundle_exhaustion_scope_in_transaction(
-        self, connection, request: StageRunRequest, proposal: BundleExhaustionProposal
-    ) -> None:
-        self._assert_stage_head_current(
-            connection,
-            cycle_ref=request.cycle_ref,
-            quest_ref=request.accepted_question.quest_ref,
-            stage=BUNDLE_STAGE,
-            epoch=request.epoch,
-        )
-        current = connection.execute(
-            text(
-                "SELECT request_ref, receipt_ref, receipt_hash, context_pack_ref, "
-                "context_pack_hash FROM ae_stage_run_requests WHERE cycle_ref = "
-                ":cycle_ref AND stage = 'bundle' ORDER BY epoch DESC, "
-                "created_at DESC, request_ref DESC LIMIT 1"
-            ),
-            {"cycle_ref": request.cycle_ref},
-        ).first()
-        commit = connection.execute(
-            text(
-                "SELECT commit_ref FROM ae_stage_commits WHERE request_ref = "
-                ":request_ref"
-            ),
-            {"request_ref": request.request_ref},
-        ).first()
-        if current is None or (
-            current.request_ref != proposal.stage_run_request_ref
-            or current.receipt_ref != proposal.stage_run_request_receipt_ref
-            or current.receipt_hash != proposal.stage_run_request_receipt_hash
-            or current.context_pack_ref != proposal.context_pack_ref
-            or current.context_pack_hash != proposal.context_pack_hash
-            or commit is not None
-        ):
-            raise OwnerConflict("bundle_exhaustion_invocation_binding_stale")
-
-    def _append_bundle_exhaustion_decision(
-        self,
-        connection,
-        *,
-        operation_ref: str,
-        proposal_ref: str,
-        proposal_identity: str,
-        proposal_hash: str,
-        request_ref: str,
-        evidence_hash: str,
-        evaluation: BundleExhaustionEvaluation,
-        now: float,
-    ) -> None:
-        ordinal = int(
-            connection.execute(
-                text(
-                    "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM "
-                    "ae_bundle_exhaustion_decisions WHERE operation_ref = "
-                    ":operation_ref"
-                ),
-                {"operation_ref": operation_ref},
-            ).scalar_one()
-        )
-        decision_ref = new_ref("bundle_exhaustion_decision")
-        feedback_json = canonical_json(list(evaluation.feedback))
-        feedback_hash = canonical_hash(list(evaluation.feedback))
-        receipt_kind = (
-            BUNDLE_EXHAUSTION_ACCEPTED_RECEIPT_KIND
-            if evaluation.status == "accepted"
-            else BUNDLE_EXHAUSTION_DECISION_RECEIPT_KIND
-        )
-        receipt_subject_ref = (
-            proposal_ref if evaluation.status == "accepted" else operation_ref
-        )
-        bindings = {
-            "operation_ref": operation_ref,
-            "proposal_ref": proposal_ref,
-            "proposal_identity": proposal_identity,
-            "proposal_hash": proposal_hash,
-            "request_ref": request_ref,
-            "evidence_hash": evidence_hash,
-            "ordinal": ordinal,
-            "status": evaluation.status,
-            "feedback_hash": feedback_hash,
-            "human_request_ref": evaluation.human_request_ref,
-            "blocker_ref": evaluation.blocker_ref,
-        }
-        receipt_ref = new_ref("ae_bundle_exhaustion_receipt")
-        receipt_hash = _receipt_hash(
-            receipt_kind, receipt_subject_ref, bindings
-        )
-        connection.execute(
-            text(
-                "INSERT INTO ae_bundle_exhaustion_decisions (decision_ref, "
-                "operation_ref, ordinal, status, feedback_json, feedback_hash, "
-                "human_request_ref, blocker_ref, receipt_ref, receipt_kind, "
-                "receipt_subject_ref, receipt_hash, decided_at) VALUES "
-                "(:decision_ref, :operation_ref, :ordinal, :status, "
-                ":feedback_json, :feedback_hash, :human_request_ref, "
-                ":blocker_ref, :receipt_ref, :receipt_kind, "
-                ":receipt_subject_ref, :receipt_hash, :decided_at)"
-            ),
-            {
-                **bindings,
-                "decision_ref": decision_ref,
-                "feedback_json": feedback_json,
-                "receipt_ref": receipt_ref,
-                "receipt_kind": receipt_kind,
-                "receipt_subject_ref": receipt_subject_ref,
-                "receipt_hash": receipt_hash,
-                "decided_at": now,
-            },
-        )
-        connection.execute(
-            text(
-                "UPDATE ae_bundle_exhaustion_operations SET status = :status, "
-                "current_decision_ref = :decision_ref, updated_at = :updated_at "
-                "WHERE operation_ref = :operation_ref"
-            ),
-            {
-                "status": evaluation.status,
-                "decision_ref": decision_ref,
-                "updated_at": now,
-                "operation_ref": operation_ref,
-            },
-        )
-
-    def _query_bundle_exhaustion_operation(
-        self, *, proposal_identity: str
-    ) -> BundleExhaustionOperationResult | None:
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    _BUNDLE_EXHAUSTION_OPERATION_QUERY
-                    + " WHERE o.proposal_identity = :proposal_identity"
-                ),
-                {"proposal_identity": proposal_identity},
-            ).first()
-        return None if row is None else _bundle_exhaustion_result(row)
-
-    def _query_bundle_exhaustion_proposal(
-        self, proposal_identity: str
-    ) -> BundleExhaustionProposal:
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT proposal_json, proposal_hash FROM "
-                    "ae_bundle_exhaustion_proposals WHERE proposal_identity = "
-                    ":proposal_identity"
-                ),
-                {"proposal_identity": proposal_identity},
-            ).first()
-        if row is None:
-            raise OwnerConflict("bundle_exhaustion_proposal_missing")
-        proposal = bundle_exhaustion_proposal_from_dict(
-            decoded_object(row.proposal_json)
-        )
-        if proposal.proposal_hash != row.proposal_hash:
-            raise OwnerConflict("bundle_exhaustion_proposal_integrity_invalid")
-        return proposal
 
     def _query_stage_commit_position(
         self, *, cycle_ref: str, stage: str, epoch: int
@@ -9349,8 +8574,7 @@ class SQLiteAdvancementEngine(
         now = time.time()
         next_stage = (
             "reasoning"
-            if disposition == EXHAUSTED_DISPOSITION
-            or (
+            if (
                 stage == IDEA_STAGE
                 and disposition == COMPLETED_DISPOSITION
                 and outcome_kind == NO_VIABLE_CANDIDATE_OUTCOME_KIND
@@ -9452,19 +8676,9 @@ class SQLiteAdvancementEngine(
             subject_ref=row.report_ref,
             payload_hash=row.report_receipt_hash,
         )
-        next_stage = (
-            PLAN_STAGE if row.disposition == "replan_required" else BUNDLE_STAGE
-        )
-        next_epoch = (
-            int(row.epoch) + 1
-            if row.disposition == "replan_required"
-            else int(row.epoch)
-        )
-        status = (
-            "pending_run_retirement"
-            if row.disposition == "replan_required"
-            else "blocked"
-        )
+        next_stage = BUNDLE_STAGE
+        next_epoch = int(row.epoch)
+        status = "blocked"
         bindings = {
             "request_ref": row.request_ref,
             "cycle_ref": row.cycle_ref,
@@ -9487,7 +8701,7 @@ class SQLiteAdvancementEngine(
             payload_hash=row.receipt_hash,
         )
         if (
-            row.disposition not in {"blocked", "replan_required"}
+            row.disposition != "blocked"
             or row.receipt_hash
             != _receipt_hash(
                 BUNDLE_REPORT_DISPOSITION_RECEIPT_KIND,
@@ -9526,98 +8740,6 @@ class SQLiteAdvancementEngine(
             receipt=receipt,
         )
 
-    def _bundle_replan_activation_from_row(self, row) -> BundleReplanActivation:
-        verifier = self._runtime_control_verifier
-        if verifier is None or not callable(
-            getattr(verifier, "verify_bundle_replan_run_retirement", None)
-        ):
-            raise OwnerConflict("bundle_replan_retirement_verifier_unavailable")
-        retirement_receipt = AcceptanceReceipt(
-            issuer="agent_runtime",
-            kind=BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
-            receipt_ref=row.retirement_receipt_ref,
-            subject_ref=row.run_identity_hash,
-            payload_hash=row.retirement_receipt_hash,
-        )
-        retirement = verifier.verify_bundle_replan_run_retirement(
-            retirement_ref=row.retirement_ref,
-            receipt=retirement_receipt,
-        )
-        bindings = {
-            "disposition_ref": row.disposition_ref,
-            "retirement_ref": row.retirement_ref,
-            "request_ref": row.request_ref,
-            "cycle_ref": row.cycle_ref,
-            "source_epoch": int(row.source_epoch),
-            "next_epoch": int(row.next_epoch),
-            "run_ref": row.run_ref,
-            "report_ref": row.report_ref,
-            "run_identity_hash": row.run_identity_hash,
-            "retirement_receipt_ref": row.retirement_receipt_ref,
-            "retirement_receipt_hash": row.retirement_receipt_hash,
-        }
-        receipt = AcceptanceReceipt(
-            issuer=AE_OWNER,
-            kind=BUNDLE_REPLAN_ACTIVATED_RECEIPT_KIND,
-            receipt_ref=row.receipt_ref,
-            subject_ref=row.activation_ref,
-            payload_hash=row.receipt_hash,
-        )
-        if (
-            int(row.next_epoch) != int(row.source_epoch) + 1
-            or retirement.disposition_ref != row.disposition_ref
-            or retirement.request_ref != row.request_ref
-            or retirement.run_ref != row.run_ref
-            or retirement.report_ref != row.report_ref
-            or retirement.run_identity_hash != row.run_identity_hash
-            or retirement.receipt != retirement_receipt
-            or row.receipt_hash
-            != _receipt_hash(
-                BUNDLE_REPLAN_ACTIVATED_RECEIPT_KIND,
-                row.activation_ref,
-                bindings,
-            )
-        ):
-            raise OwnerConflict("bundle_replan_activation_invalid")
-        disposition = self.verify_bundle_report_disposition_receipt(
-            disposition_ref=row.disposition_ref,
-            receipt=AcceptanceReceipt(
-                issuer=AE_OWNER,
-                kind=BUNDLE_REPORT_DISPOSITION_RECEIPT_KIND,
-                receipt_ref=(
-                    self._bundle_report_disposition_receipt_ref(row.disposition_ref)
-                ),
-                subject_ref=row.disposition_ref,
-                payload_hash=(
-                    self._bundle_report_disposition_receipt_hash(row.disposition_ref)
-                ),
-            ),
-            expected_disposition="replan_required",
-        )
-        if (
-            disposition.request_ref != row.request_ref
-            or disposition.cycle_ref != row.cycle_ref
-            or disposition.epoch != int(row.source_epoch)
-            or disposition.next_epoch != int(row.next_epoch)
-            or disposition.run_ref != row.run_ref
-            or disposition.report_ref != row.report_ref
-        ):
-            raise OwnerConflict("bundle_replan_activation_invalid")
-        return BundleReplanActivation(
-            activation_ref=row.activation_ref,
-            disposition_ref=row.disposition_ref,
-            retirement_ref=row.retirement_ref,
-            request_ref=row.request_ref,
-            cycle_ref=row.cycle_ref,
-            source_epoch=int(row.source_epoch),
-            next_epoch=int(row.next_epoch),
-            run_ref=row.run_ref,
-            report_ref=row.report_ref,
-            run_identity_hash=row.run_identity_hash,
-            retirement_receipt=retirement_receipt,
-            receipt=receipt,
-        )
-
     def _bundle_report_disposition_receipt_ref(self, disposition_ref: str) -> str:
         with self._database.read() as connection:
             value = connection.execute(
@@ -9649,7 +8771,7 @@ class SQLiteAdvancementEngine(
         if row.receipt_hash != _stage_commit_receipt_hash(row):
             raise OwnerConflict("stage_commit_receipt_invalid")
         if (
-            row.disposition in {COMPLETED_DISPOSITION, EXHAUSTED_DISPOSITION}
+            row.disposition == COMPLETED_DISPOSITION
             and self._run_completion_verifier is not None
             and committed.run_completion_receipt is not None
             and row.run_ref is not None
@@ -9658,11 +8780,7 @@ class SQLiteAdvancementEngine(
                 request_ref=row.request_ref,
                 run_ref=row.run_ref,
                 attempt_ref=None,
-                outcome_ref=(
-                    row.outcome_ref
-                    if row.disposition == COMPLETED_DISPOSITION
-                    else row.basis_ref
-                ),
+                outcome_ref=row.outcome_ref,
                 receipt=committed.run_completion_receipt,
             )
         if (
@@ -9798,33 +8916,7 @@ class SQLiteAdvancementEngine(
                 ).first()
             if cycle is None:
                 raise OwnerConflict("stage_commit_basis_invalid")
-            is_bundle_exhaustion = (
-                row.stage == BUNDLE_STAGE
-                and row.disposition == EXHAUSTED_DISPOSITION
-                and row.basis_kind == BUNDLE_EXHAUSTION_BASIS_KIND
-            )
-            if (
-                row.stage == BUNDLE_STAGE
-                and row.disposition == EXHAUSTED_DISPOSITION
-                and not is_bundle_exhaustion
-            ) or (
-                row.basis_kind == BUNDLE_EXHAUSTION_BASIS_KIND
-                and not is_bundle_exhaustion
-            ):
-                raise OwnerConflict("bundle_exhaustion_basis_required")
-            if is_bundle_exhaustion:
-                proposal = self.verify_bundle_exhaustion_proposal_acceptance(
-                    proposal_ref=row.basis_ref,
-                    receipt=committed.basis_receipt,
-                )
-                if (
-                    proposal.stage_run_request_ref != row.request_ref
-                    or proposal.cycle_ref != row.cycle_ref
-                    or proposal.epoch != int(row.epoch)
-                    or proposal.run_ref != row.run_ref
-                ):
-                    raise OwnerConflict("bundle_exhaustion_basis_binding_invalid")
-            elif row.basis_kind == AUTONOMOUS_REASONING_SKIP_BASIS_KIND:
+            if row.basis_kind == AUTONOMOUS_REASONING_SKIP_BASIS_KIND:
                 self._verify_autonomous_reasoning_skip_basis(
                     row, committed.basis_receipt
                 )
@@ -10109,14 +9201,13 @@ class SQLiteAdvancementEngine(
             or source.receipt_hash != _stage_commit_receipt_hash(source)
         ):
             raise OwnerConflict("stage_commit_basis_invalid")
-        if row.basis_kind == "upstream_no_viable_candidate_stage_commit":
-            valid_source = (
-                source.stage == IDEA_STAGE
-                and source.disposition == COMPLETED_DISPOSITION
-                and source.outcome_kind == NO_VIABLE_CANDIDATE_OUTCOME_KIND
-            )
-        else:
-            valid_source = source.disposition == EXHAUSTED_DISPOSITION
+        if row.basis_kind != "upstream_no_viable_candidate_stage_commit":
+            raise OwnerConflict("stage_commit_basis_invalid")
+        valid_source = (
+            source.stage == IDEA_STAGE
+            and source.disposition == COMPLETED_DISPOSITION
+            and source.outcome_kind == NO_VIABLE_CANDIDATE_OUTCOME_KIND
+        )
         if not valid_source:
             raise OwnerConflict("stage_commit_basis_invalid")
 
@@ -11101,102 +10192,6 @@ def _autonomous_deepfetch_verifier_values(
     }
 
 
-_BUNDLE_EXHAUSTION_OPERATION_QUERY = (
-    "SELECT o.operation_ref, o.proposal_ref AS operation_proposal_ref, "
-    "o.proposal_identity AS operation_proposal_identity, "
-    "o.proposal_hash AS operation_proposal_hash, "
-    "o.status AS operation_status, o.current_decision_ref, "
-    "p.proposal_ref, p.proposal_identity, p.proposal_hash, p.request_ref, "
-    "p.evidence_hash, p.proposal_json, d.decision_ref, d.ordinal, "
-    "d.status AS decision_status, d.feedback_json, d.feedback_hash, "
-    "d.human_request_ref, d.blocker_ref, d.receipt_ref, d.receipt_kind, "
-    "d.receipt_subject_ref, d.receipt_hash "
-    "FROM ae_bundle_exhaustion_operations o JOIN "
-    "ae_bundle_exhaustion_proposals p ON p.proposal_ref = o.proposal_ref "
-    "JOIN ae_bundle_exhaustion_decisions d ON "
-    "d.decision_ref = o.current_decision_ref"
-)
-
-
-def _bundle_exhaustion_result(row) -> BundleExhaustionOperationResult:
-    if (
-        row.operation_proposal_ref != row.proposal_ref
-        or row.operation_proposal_identity != row.proposal_identity
-        or row.operation_proposal_hash != row.proposal_hash
-        or row.operation_status != row.decision_status
-        or row.current_decision_ref != row.decision_ref
-    ):
-        raise OwnerConflict("bundle_exhaustion_operation_integrity_invalid")
-    try:
-        proposal_value = decoded_object(row.proposal_json)
-        proposal = bundle_exhaustion_proposal_from_dict(proposal_value)
-        feedback_value = json.loads(row.feedback_json)
-    except (OwnerConflict, TypeError, ValueError, json.JSONDecodeError) as error:
-        raise OwnerConflict("bundle_exhaustion_operation_integrity_invalid") from error
-    if type(feedback_value) is not list or any(
-        type(item) is not str for item in feedback_value
-    ):
-        raise OwnerConflict("bundle_exhaustion_operation_integrity_invalid")
-    feedback = tuple(feedback_value)
-    if (
-        canonical_json(proposal.as_dict()) != row.proposal_json
-        or proposal.proposal_hash != row.proposal_hash
-        or proposal.evidence_hash != row.evidence_hash
-        or canonical_json(list(feedback)) != row.feedback_json
-        or canonical_hash(list(feedback)) != row.feedback_hash
-    ):
-        raise OwnerConflict("bundle_exhaustion_operation_integrity_invalid")
-    receipt_kind = (
-        BUNDLE_EXHAUSTION_ACCEPTED_RECEIPT_KIND
-        if row.decision_status == "accepted"
-        else BUNDLE_EXHAUSTION_DECISION_RECEIPT_KIND
-    )
-    receipt_subject_ref = (
-        row.proposal_ref
-        if row.decision_status == "accepted"
-        else row.operation_ref
-    )
-    bindings = {
-        "operation_ref": row.operation_ref,
-        "proposal_ref": row.proposal_ref,
-        "proposal_identity": row.proposal_identity,
-        "proposal_hash": row.proposal_hash,
-        "request_ref": row.request_ref,
-        "evidence_hash": row.evidence_hash,
-        "ordinal": int(row.ordinal),
-        "status": row.decision_status,
-        "feedback_hash": row.feedback_hash,
-        "human_request_ref": row.human_request_ref,
-        "blocker_ref": row.blocker_ref,
-    }
-    if (
-        row.receipt_kind != receipt_kind
-        or row.receipt_subject_ref != receipt_subject_ref
-        or row.receipt_hash
-        != _receipt_hash(receipt_kind, receipt_subject_ref, bindings)
-    ):
-        raise OwnerConflict("bundle_exhaustion_decision_receipt_invalid")
-    return BundleExhaustionOperationResult(
-        operation_ref=row.operation_ref,
-        proposal_identity=row.proposal_identity,
-        proposal_hash=row.proposal_hash,
-        status=row.decision_status,
-        accepted_proposal_ref=(
-            row.proposal_ref if row.decision_status == "accepted" else None
-        ),
-        decision_receipt=AcceptanceReceipt(
-            issuer=AE_OWNER,
-            kind=row.receipt_kind,
-            receipt_ref=row.receipt_ref,
-            subject_ref=row.receipt_subject_ref,
-            payload_hash=row.receipt_hash,
-        ),
-        feedback=feedback,
-        human_request_ref=row.human_request_ref,
-        blocker_ref=row.blocker_ref,
-    )
-
-
 def _cycle_receipt_hash(row) -> str:
     return _receipt_hash(
         CYCLE_RECEIPT_KIND,
@@ -11314,9 +10309,6 @@ def _validate_reasoning_route_rows(by_stage: dict[str, object]) -> None:
                 raise OwnerConflict("reasoning_upstream_closure_invalid")
         return
 
-    exhausted = [row for row in ordered if row.disposition == EXHAUSTED_DISPOSITION]
-    if len(exhausted) > 1:
-        raise OwnerConflict("reasoning_upstream_closure_invalid")
     idea = ordered[0]
     if (
         idea.disposition == COMPLETED_DISPOSITION
@@ -12247,20 +11239,8 @@ def _stage_commit_bindings(row) -> dict[str, object]:
             "basis_receipt_ref": row.basis_receipt_ref,
             "basis_receipt_hash": row.basis_receipt_hash,
         }
-    if row.disposition == EXHAUSTED_DISPOSITION:
-        return {
-            **common,
-            "run_ref": row.run_ref,
-            "run_completion_receipt_ref": row.run_completion_receipt_ref,
-            "run_completion_receipt_hash": row.run_completion_receipt_hash,
-            "basis_kind": row.basis_kind,
-            "basis_ref": row.basis_ref,
-            "basis_receipt_issuer": row.basis_receipt_issuer,
-            "basis_receipt_kind": row.basis_receipt_kind,
-            "basis_receipt_subject_ref": row.basis_receipt_subject_ref,
-            "basis_receipt_ref": row.basis_receipt_ref,
-            "basis_receipt_hash": row.basis_receipt_hash,
-        }
+    if row.disposition == SKIPPED_DISPOSITION:
+        return common
     bindings = {
         "request_ref": row.request_ref,
         "cycle_ref": row.cycle_ref,
@@ -12390,40 +11370,6 @@ def _stage_commit(row) -> StageCommit:
         ):
             raise OwnerConflict("stage_commit_disposition_invalid")
         run_completion_receipt = None
-        outcome_receipt = None
-        basis_receipt = AcceptanceReceipt(
-            issuer=row.basis_receipt_issuer,
-            kind=row.basis_receipt_kind,
-            receipt_ref=row.basis_receipt_ref,
-            subject_ref=row.basis_receipt_subject_ref,
-            payload_hash=row.basis_receipt_hash,
-        )
-    elif row.disposition == EXHAUSTED_DISPOSITION:
-        if (
-            not row.request_ref
-            or not row.run_ref
-            or not row.run_completion_receipt_ref
-            or not row.run_completion_receipt_hash
-            or row.outcome_ref is not None
-            or row.outcome_kind is not None
-            or row.outcome_receipt_ref is not None
-            or row.outcome_receipt_hash is not None
-            or not row.basis_kind
-            or not row.basis_ref
-            or not row.basis_receipt_issuer
-            or not row.basis_receipt_kind
-            or not row.basis_receipt_subject_ref
-            or not row.basis_receipt_ref
-            or not row.basis_receipt_hash
-        ):
-            raise OwnerConflict("stage_commit_disposition_invalid")
-        run_completion_receipt = AcceptanceReceipt(
-            issuer="agent_runtime",
-            kind="run_execution_completed",
-            receipt_ref=row.run_completion_receipt_ref,
-            subject_ref=row.run_ref,
-            payload_hash=row.run_completion_receipt_hash,
-        )
         outcome_receipt = None
         basis_receipt = AcceptanceReceipt(
             issuer=row.basis_receipt_issuer,

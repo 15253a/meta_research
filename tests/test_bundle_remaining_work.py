@@ -13,7 +13,7 @@ from test_public_bundle_stage import _accept_real_target_root_commit
 from test_target_root_finalizer import _current_bundle_runtime, _root_finalizer_fixture, _EvidenceReader
 
 
-def test_remaining_work_includes_unproposed_frozen_cells_with_no_frontier(tmp_path):
+def test_remaining_work_returns_empty_after_cell_relaxation(tmp_path):
     runtime = _current_bundle_runtime(tmp_path / "unproposed", bundle_skill=_NoActionBundle("wait"))
     try:
         _accept_real_target_root_commit(runtime)
@@ -22,9 +22,7 @@ def test_remaining_work_includes_unproposed_frozen_cells_with_no_frontier(tmp_pa
         graph = owner.query_target_graph(request_ref)
         assert owner.query_target_frontier(graph.graph_ref) == ()
         assert len(owner.query_target_commits(graph.graph_ref)) == len(graph.targets) == 1
-        projection = owner.query_target_formal_plan_projection(graph_ref=graph.graph_ref)
-        assert owner.query_bundle_remaining_work(graph.graph_ref) == tuple(sorted(
-            brief.experiment_key for brief in projection.formal_plan.briefs))
+        assert owner.query_bundle_remaining_work(graph.graph_ref) == ()
     finally:
         runtime.close()
 

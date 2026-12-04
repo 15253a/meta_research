@@ -68,7 +68,9 @@ def _verified_treatment(row):
                 or guide["constraint_ref"] != row.constraint_ref
                 or guide["revision"] != row.revision or guide["guidance_hash"] != row.guidance_hash
                 or any(not isinstance(receipt[key], str) or not receipt[key].strip()
-                    for key in ("understanding", "changes", "continuing_work", "reasons", "disposition", "goal_impact"))):
+                    for key in ("understanding", "reasons", "disposition", "goal_impact"))
+                or any(not isinstance(receipt[key], str)
+                    for key in ("changes", "continuing_work"))):
             raise ValueError("feedback identity mismatch")
     except (TypeError, ValueError, KeyError, AttributeError) as error:
         raise OwnerConflict("guidance_receipt_invalid") from error
@@ -112,8 +114,9 @@ class HumanResearchInputMixin:
                     "semantic_scope": guide.get("semantic_scope"), "status": row.status,
                     "meaning": "formally_submitted_guidance", "revision": row.revision,
                     "content_reader": {"source_ref": row.constraint_ref, "version_ref": row.guidance_hash},
-                    "reader": {"operation": "human_request.read", "constraint_ref": row.constraint_ref,
-                               "version_ref": row.guidance_hash}})
+                    "reader": {"operation_id": "human_interaction.read", "arguments": {
+                        "entry_kind": "guidance", "constraint_ref": row.constraint_ref,
+                        "version_ref": row.guidance_hash}}})
             next_offset = offset + limit if len(rows) > limit else None
         return {"items": items, "offset": offset, "next_offset": next_offset,
                 "query_revision": revision, **page_state(items, next_offset, offset=offset, query=query)}
@@ -137,8 +140,9 @@ class HumanResearchInputMixin:
             ), {"ref": constraint_ref, "version": version_ref}).scalar_one()
             return {**binding, "status": row.status, "meaning": "formally_submitted_guidance",
                     "treatment_count": count, "treatment_state": "recorded" if count else "not_processed",
-                    "treatments_reader": {"operation": "human_request.read", "entry_kind": "treatments",
-                        "constraint_ref": constraint_ref, "version_ref": version_ref, "treatment_offset": 0},
+                    "treatments_reader": {"operation_id": "human_interaction.read", "arguments": {
+                        "entry_kind": "treatments", "constraint_ref": constraint_ref,
+                        "version_ref": version_ref}},
                     "work_materials": material_submissions_for(self._database, "guidance", row.constraint_ref)}
 
     def query_research_guidance_treatments(self, constraint_ref, *, quest_ref, version_ref,
@@ -168,8 +172,9 @@ class HumanResearchInputMixin:
                     "root_kind": row.root_kind, "run_ref": row.run_ref, "operation_ref": row.operation_ref,
                     "disposition": receipt["disposition"], "goal_impact": receipt["goal_impact"],
                     "created_at": row.created_at,
-                    "reader": {"operation": "human_request.read", "constraint_ref": constraint_ref,
-                        "treatment_ref": row.effect_key, "version_ref": row.receipt_hash},
+                    "reader": {"operation_id": "human_interaction.read", "arguments": {
+                        "entry_kind": "treatments", "constraint_ref": constraint_ref,
+                        "treatment_ref": row.effect_key, "version_ref": row.receipt_hash}},
                     "content_reader": {"source_ref": row.effect_key, "version_ref": row.receipt_hash}})
             next_offset = offset + limit if len(rows) > limit else None
         return {"items": items, "offset": offset, "next_offset": next_offset,

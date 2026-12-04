@@ -343,22 +343,56 @@ class HumanGuidanceMixin:
             })
             return receipt
 
+    def reconcile_operation_guidance(
+        self,
+        *,
+        scope: GuidanceRuntimeScope,
+        binding: FrozenGuidanceBinding,
+        kind: str,
+        effect_id: str,
+        delivery_ref: str | None = None,
+    ) -> dict[str, object] | None:
+        if kind not in {"read", "feedback"}:
+            raise OwnerConflict("guidance_effect_conflict")
+        cut = self._authorize_guidance(scope, binding, reconcile=True)
+        if delivery_ref is not None:
+            _delivery(cut, delivery_ref)
+        key = _effect_key(binding, kind, effect_id)
+        with self._database.read_snapshot() as connection:
+            row = connection.execute(
+                text("SELECT * FROM hc_guidance_effects WHERE effect_key=:key"),
+                {"key": key},
+            ).first()
+        if row is None:
+            return None
+        if row.kind != kind or (delivery_ref is not None and row.delivery_ref != delivery_ref):
+            raise OwnerConflict("guidance_effect_conflict")
+        receipt = decoded_object(row.receipt_json)
+        if canonical_hash(receipt) != row.receipt_hash:
+            raise OwnerConflict("guidance_receipt_invalid")
+        return receipt
+
     def feedback_operation_guidance(
         self, *, scope: GuidanceRuntimeScope, binding: FrozenGuidanceBinding,
-        delivery_ref: str, effect_id: str, understanding: str, changes: str,
-        continuing_work: str, reasons: str, disposition: str,
+        delivery_ref: str, effect_id: str, understanding: str, reasons: str,
+        disposition: str, changes: str = "", continuing_work: str = "",
         goal_impact: str | None = None,
         resolves_receipts: list[str] | None = None,
         reconcile: bool = False,
     ) -> dict[str, object]:
+        normalized_changes = "" if changes is None else changes
+        normalized_continuing_work = "" if continuing_work is None else continuing_work
         command = {"delivery_ref": delivery_ref, "understanding": understanding,
-            "changes": changes, "continuing_work": continuing_work, "reasons": reasons,
+            "changes": normalized_changes, "continuing_work": normalized_continuing_work,
+            "reasons": reasons,
             "disposition": disposition,
             **({} if goal_impact is None else {"goal_impact": goal_impact}),
             **({} if resolves_receipts is None else {"resolves_receipts": resolves_receipts})}
         if (any(not isinstance(command[key], str) or not command[key].strip()
                     or len(command[key]) > 8192
-                for key in ("understanding", "changes", "continuing_work", "reasons"))
+                for key in ("understanding", "reasons"))
+                or any(not isinstance(command[key], str) or len(command[key]) > 8192
+                    for key in ("changes", "continuing_work"))
                 or disposition not in {"applied", "considered", "deferred", "goal_alignment_pending"}
                 or goal_impact not in {None, "none", "requires_evolution", "undetermined"}
                 or disposition == "goal_alignment_pending" and goal_impact == "none"):
@@ -600,7 +634,7 @@ def _effect_key(binding, kind, effect_id):
         raise OwnerConflict("guidance_effect_id_invalid", {
             "category": "arguments",
             "message": "effect_id must contain 1–128 characters.",
-            "correction": "If previously submitted, reconcile the original arguments first. Supply a stable effect_id for this read or feedback.",
+            "correction": "If previously submitted, call effects.reconcile with the original operation_id and effect_id. Supply a stable effect_id for this read or feedback.",
             "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "unknown",
         })
     return "guidance_effect_" + canonical_hash({"identity": vars(binding.identity),

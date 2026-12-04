@@ -62,11 +62,10 @@ def test_idea_delivers_method_without_forcing_optional_checklist(tmp_path):
     from test_idea_skill_contract import _request as idea_request, _idea_set, _provider_idea_message, _SequenceRunner as IdeaRunner
     outcome = _idea_set()
     outcome["notes"] = "保留当前证据边界，交 Plan 判断具体投入。"
-    for candidate in outcome["candidates"]:
-        for key in ("assumptions", "risks", "falsification_hint", "material_difference"):
-            candidate.pop(key, None)
-        candidate["notes"] = "现有观察尚不能区分两种解释；新比较将改变本轮选择。"
-    delegate = IdeaRunner([{"outcome": outcome}])
+    wire_outcome = json.loads(json.dumps(outcome))
+    wire_outcome.pop("question_ref", None)
+    wire_outcome.pop("context_pack_ref", None)
+    delegate = IdeaRunner([{"outcome": wire_outcome}])
     runner = RoleReadingRunner(delegate, "idea_stage", ("references/io-contract.md", "references/contract.md"))
     adapter = CodexIdeaSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     result = adapter.generate_draft(idea_request(runtime_binding=adapter.runtime_binding()))
@@ -74,7 +73,7 @@ def test_idea_delivers_method_without_forcing_optional_checklist(tmp_path):
     schema = delegate.calls[0][2]
     # Provider output transport must allow the same focused candidate as the domain contract.
     from jsonschema import Draft202012Validator
-    Draft202012Validator(schema).validate(_provider_idea_message(outcome))
+    Draft202012Validator(schema).validate(_provider_idea_message(wire_outcome))
 
 
 @pytest.mark.parametrize("stage", ["idea", "plan"])

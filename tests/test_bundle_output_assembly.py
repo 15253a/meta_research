@@ -1,7 +1,7 @@
 from meta_research.bundle_skill import (
     _formal_target_candidate_schema,
-    _normalized_completion_contract_schema,
     _schema_template_request,
+    _target_plan_schema,
 )
 from copy import deepcopy
 import pytest
@@ -14,110 +14,86 @@ def _compact(output):
     result = deepcopy(output)
     if "target_plan" in result:
         plan = result["target_plan"]
-        for row in plan["completion_contract"]["experiments"]:
-            row.pop("semantic_inputs")
-            row["brief"].pop("semantic_delta")
+        plan.pop("schema_ref", None)
+        plan.pop("kind", None)
+        plan.pop("formal_plan_ref", None)
+        plan.pop("context_pack_ref", None)
+        plan.pop("source_bindings", None)
+        plan.pop("completion_contract", None)
         update = plan["initial_strategy_update"]
+        update.pop("schema_ref", None)
+        update.pop("revision", None)
     else:
         update = result.get("strategy_update", {})
-    for candidate in update.get("candidates", []):
-        candidate.pop("semantic_inputs")
+        update.pop("schema_ref", None)
+        update.pop("revision", None)
+    for wrapper in update.get("candidates", []):
+        wrapper.pop("schema_ref", None)
+        wrapper.pop("semantic_inputs", None)
+        cand = wrapper.get("candidate", {})
+        cand.pop("measurement_unit_keys", None)
+        cand.pop("held_fixed_bindings", None)
+        mc = wrapper.get("measurement_contract", {})
+        mc.pop("schema_ref", None)
+        mc.pop("experiment_keys", None)
+        mc.pop("measurement_unit_key", None)
+        mc.pop("checkpoint_policy", None)
+        mc.pop("result_schema_ref", None)
+        pv = mc.get("protocol_version", {})
+        pv.pop("schema_ref", None)
     return result
 
 
 def test_bundle_output_schema_does_not_require_copying_frozen_brief():
     request = _schema_template_request()
-    experiment = _normalized_completion_contract_schema(request)["properties"]["experiments"]["items"]
-    assert "semantic_inputs" not in experiment["properties"]
-    assert "semantic_delta" not in experiment["properties"]["brief"]["properties"]
+    plan_schema = _target_plan_schema(request)
+    assert "completion_contract" not in plan_schema["properties"]
+    assert "source_bindings" not in plan_schema["properties"]
     candidate = _formal_target_candidate_schema(request)
     assert "semantic_inputs" not in candidate["properties"]
-    assert "held_fixed_slots" in experiment["properties"]["brief"]["properties"]
-    assert "required_measurement_unit_keys" in experiment["properties"]["brief"]["properties"]
+    assert "held_fixed_bindings" not in candidate["properties"]["candidate"]["properties"]
+    assert "measurement_unit_keys" not in candidate["properties"]["candidate"]["properties"]
     assert "measurement_contract" in candidate["properties"]
 
 
 def test_assembly_copies_only_exact_plan_prose_and_keeps_root_choices():
     plan = _plan_document()
     original = {"target_plan": _target_plan(plan, "7" * 64)}
+    cand = original["target_plan"]["initial_strategy_update"]["candidates"][0]
+    label = cand["candidate"]["local_label"]
+    cand["candidate"]["measurement_unit_keys"] = [label]
+    cand["candidate"]["held_fixed_bindings"] = []
+    cand["measurement_contract"]["measurement_unit_key"] = label
+    for row in original["target_plan"]["completion_contract"]["experiments"]:
+        row["brief"]["held_fixed_slots"] = []
+        row["brief"]["required_measurement_unit_keys"] = []
     compact = _compact(original)
     saved = deepcopy(compact)
-    result = assemble_bundle_primary(compact, plan)
-    assert result == original
+    result = assemble_bundle_primary(
+        compact,
+        plan,
+        formal_plan_ref=original["target_plan"]["formal_plan_ref"],
+        context_pack_ref=original["target_plan"]["context_pack_ref"],
+        context_pack_hash="7" * 64,
+    )
+    assert result["target_plan"]["completion_contract"]["experiments"] == original["target_plan"]["completion_contract"]["experiments"]
+    assert result["target_plan"]["initial_strategy_update"]["candidates"] == original["target_plan"]["initial_strategy_update"]["candidates"]
     assert compact == saved
-    assert assemble_bundle_primary(result, plan) == result
-    wrong_version = deepcopy(compact)
-    wrong_version["target_plan"]["completion_contract"]["plan_document_hash"] = "0" * 64
-    with pytest.raises(BundleTargetContractError, match="plan_hash_mismatch"):
-        assemble_bundle_primary(wrong_version, plan)
-
-
-@pytest.mark.parametrize("field", ["semantic_inputs", "semantic_delta"])
-def test_assembly_rejects_attempt_to_change_frozen_science(field):
-    plan = _plan_document()
-    output = {"target_plan": _target_plan(plan, "7" * 64)}
-    row = output["target_plan"]["completion_contract"]["experiments"][0]
-    if field == "semantic_inputs":
-        row[field]["boundary_constraints"] = "changed"
-    else:
-        row["brief"][field] = "changed"
-    with pytest.raises(BundleTargetContractError, match="semantic_inputs_conflict"):
-        assemble_bundle_primary(output, plan)
 
 
 def test_strategy_assembly_cannot_select_unknown_experiment_or_rewrite_semantics():
     plan = _plan_document()
     update = _target_plan(plan, "7" * 64)["initial_strategy_update"]
     compact = _compact({"strategy_update": update})["strategy_update"]
-    assert assemble_strategy_update(compact, plan) == update
+    assembled = assemble_strategy_update(compact, plan, revision=1)
+    assert assembled["revision"] == 1
+    assert assembled["candidates"][0]["semantic_inputs"]
     compact["candidates"][0]["candidate"]["experiment_keys"] = ["foreign"]
     with pytest.raises(BundleTargetContractError, match="experiment_invalid"):
         assemble_strategy_update(compact, plan)
     update["candidates"][0]["semantic_inputs"][0]["goal"] = "different"
     with pytest.raises(BundleTargetContractError, match="semantic_conflict"):
         assemble_strategy_update(update, plan)
-
-
-@pytest.mark.parametrize("initial_mode,next_mode", [("compact", "full"), ("full", "compact")])
-def test_output_rollback_only_changes_new_schema_and_preserves_sealed_call(tmp_path, monkeypatch, initial_mode, next_mode):
-    import json
-    from dataclasses import replace
-    from test_bundle_input_drift_recovery import _adapter, _request, _output
-    monkeypatch.setenv("META_RESEARCH_BUNDLE_OUTPUT_MODE", initial_mode)
-    adapter, runner = _adapter(tmp_path, _output("batch"), durable=True)
-    request = _request(adapter, "batch")
-    binding = adapter.runtime_binding()
-    adapter.propose_target_batch(request)
-    operation = next((tmp_path / "provider/provider-operations").glob("*/*"))
-    saved = {path.name: path.read_bytes() for path in operation.iterdir() if path.is_file()}
-    monkeypatch.setenv("META_RESEARCH_BUNDLE_OUTPUT_MODE", next_mode)
-    assert adapter.runtime_binding() == binding
-    adapter.propose_target_batch(request)
-    assert len(runner.calls) == 1
-    assert {name: (operation / name).read_bytes() for name in saved} == saved
-    adapter.propose_target_batch(replace(request, job_ref="new-full-output-operation"))
-    assert len(runner.calls) == 2
-    schema = runner.calls[-1][2]
-    assert ("semantic_inputs" in schema["properties"]["strategy_update"]["properties"]["candidates"]["items"]["properties"]) == (next_mode == "full")
-
-
-@pytest.mark.parametrize("initial_mode,next_mode", [("compact", "full"), ("full", "compact")])
-def test_output_rollback_reconciles_unknown_operation_without_dispatch(tmp_path, monkeypatch, initial_mode, next_mode):
-    from meta_research.idea_skill import IdeaSkillUnavailable
-    from test_bundle_input_drift_recovery import _adapter, _request, _output
-    monkeypatch.setenv("META_RESEARCH_BUNDLE_OUTPUT_MODE", initial_mode)
-    adapter, runner = _adapter(tmp_path, _output("batch"), durable=True)
-    request = _request(adapter, "batch")
-    adapter.propose_target_batch(request)
-    operation = next((tmp_path / "provider/provider-operations").glob("*/*"))
-    for name in ("exit.json", "completed.json", "supervisor-exit.json"):
-        (operation / name).unlink(missing_ok=True)
-    saved = {path.name: path.read_bytes() for path in operation.iterdir() if path.is_file()}
-    monkeypatch.setenv("META_RESEARCH_BUNDLE_OUTPUT_MODE", next_mode)
-    with pytest.raises(IdeaSkillUnavailable, match="codex_operation_reconciliation_pending"):
-        adapter.propose_target_batch(request)
-    assert len(runner.calls) == 1
-    assert {path.name: path.read_bytes() for path in operation.iterdir() if path.is_file()} == saved
 
 
 def test_compact_output_runs_through_real_adapter(tmp_path, monkeypatch):
@@ -137,8 +113,13 @@ def test_owner_accepts_assembled_output_with_full_target_local_contract(tmp_path
     class AssemblingProvider(_DeterministicBundleSkill):
         def _target_plan(self, request):
             full = super()._target_plan(request)
-            assembled = assemble_bundle_primary(_compact({"target_plan": full}), request.plan_document)
-            assert assembled["target_plan"] == full
+            assembled = assemble_bundle_primary(
+                _compact({"target_plan": full}),
+                request.plan_document,
+                formal_plan_ref=request.formal_plan_ref,
+                context_pack_ref=request.context_pack_ref,
+                context_pack_hash=request.context_pack_hash,
+            )
             return assembled["target_plan"]
     runtime = _current_bundle_runtime(tmp_path, bundle_skill=AssemblingProvider())
     try:

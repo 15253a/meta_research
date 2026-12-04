@@ -25,13 +25,6 @@ from pathlib import Path
 import subprocess
 from typing import Callable, Protocol, cast
 
-from meta_research.bundle_exhaustion import (
-    BUNDLE_EXHAUSTION_ASSESSMENT_SCHEMA,
-    BUNDLE_EXHAUSTION_REVIEW_RESPONSE_SCHEMA,
-    BundleExhaustionReviewTrace,
-    bundle_exhaustion_advisory_review_document,
-    validate_bundle_exhaustion_assessment,
-)
 from meta_research.bundle_contract import (
     BUNDLE_DISPATCH_DECISION_SCHEMA_REF,
     MAX_BUNDLE_TARGETS,
@@ -253,7 +246,6 @@ class BundleSkillRequest:
     runtime_binding: BundleRuntimeBinding
     inbox_checkpoint: dict[str, object]
     native_replacement_context: dict[str, object] | None = None
-    predecessor_rejections: tuple[dict[str, object], ...] = ()
     native_session_ref: str | None = None
     predecessor_candidate_ref: str | None = None
     owner_rejection_receipt_ref: str | None = None
@@ -284,18 +276,7 @@ class BundleSkillResult:
     review_mode: str
     reviewer_agent_ref: str | None
     adapter_kind: str
-
-
-@dataclass(frozen=True)
-class BundleExhaustionSkillResult:
-    reviewed_assessment: dict[str, object]
-    reviewed_assessment_hash: str
-    findings: tuple[str, ...]
-    primary_session_ref: str
-    review_mode: str
-    reviewer_agent_ref: str | None
-    adapter_kind: str
-    review_trace: BundleExhaustionReviewTrace | None
+    output_kind: str = "target_plan"
 
 
 @dataclass(frozen=True)
@@ -329,6 +310,7 @@ class BundleDispatchResult:
     rationale: str
     native_session_ref: str
     adapter_kind: str
+    replan_basis: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -378,11 +360,11 @@ class BundleSkillProvider(Protocol):
 
     def finalize_draft(
         self, request: BundleSkillRequest, draft: BundleSkillDraft
-    ) -> BundleSkillResult | BundleExhaustionSkillResult: ...
+    ) -> BundleSkillResult: ...
 
     def execute(
         self, request: BundleSkillRequest
-    ) -> BundleSkillResult | BundleExhaustionSkillResult: ...
+    ) -> BundleSkillResult: ...
 
     def schedule_targets(
         self, request: BundleDispatchRequest
@@ -418,9 +400,18 @@ def validate_bundle_dispatch_result(
         or not result.adapter_kind
         or not isinstance(result.rationale, str)
         or not result.rationale.strip()
-        or len(result.rationale) > 512
+        or len(result.rationale) > 1000
     ):
         raise BundleSkillContractError("bundle_dispatch_invalid")
+    if result.action != "replan_required" and result.replan_basis is not None:
+        raise BundleSkillContractError("bundle_dispatch_replan_basis_unexpected")
+    if result.replan_basis is not None:
+        from meta_research.bundle_batch_replan import validate_replan_basis
+
+        try:
+            validate_replan_basis(result.replan_basis)
+        except (KeyError, TypeError, ValueError) as error:
+            raise BundleSkillContractError(str(error)) from error
     try:
         validate_dispatch_selection(
             result.action, result.selected_target_refs, request.frontier, request.state
@@ -444,6 +435,11 @@ def validate_bundle_dispatch_result(
             "action": result.action,
             "selected_target_refs": list(result.selected_target_refs),
             "rationale": result.rationale,
+            **(
+                {"replan_basis": result.replan_basis}
+                if result.replan_basis is not None
+                else {}
+            ),
             "native_session_ref": result.native_session_ref,
             "adapter_kind": result.adapter_kind,
         }
@@ -456,6 +452,7 @@ def _bundle_dispatch_result_from_output(
     action = output.get("action")
     refs = output.get("selected_target_refs")
     rationale = output.get("rationale")
+    replan_basis = output.get("replan_basis")
     if (
         native_session_ref is None
         or not isinstance(action, str)
@@ -469,6 +466,7 @@ def _bundle_dispatch_result_from_output(
         rationale=rationale,
         native_session_ref=native_session_ref,
         adapter_kind="codex_cli",
+        replan_basis=replan_basis if isinstance(replan_basis, dict) else None,
     )
 
 
@@ -554,11 +552,10 @@ def validate_bundle_target_batch_result(
     if result.action == "replan_required":
         from meta_research.bundle_batch_replan import validate_replan_basis
 
-        if result.strategy_update is not None or len(result.rationale) > 512:
+        if result.strategy_update is not None or len(result.rationale) > 1000:
             raise BundleSkillContractError("bundle_batch_replan_invalid")
         try:
-            validate_replan_basis(result.replan_basis, tuple(
-                commit["commit_ref"] for commit in request.target_commits))
+            validate_replan_basis(result.replan_basis)
         except (KeyError, TypeError, ValueError) as error:
             raise BundleSkillContractError(str(error)) from error
         return canonical_hash({
@@ -624,10 +621,33 @@ def validate_bundle_target_batch_result(
             "inbox_checkpoint_hash": checkpoint_hash,
             "strategy_update": result.strategy_update,
             "rationale": result.rationale,
+            **(
+                {"replan_basis": result.replan_basis}
+                if result.replan_basis is not None
+                else {}
+            ),
             "native_session_ref": result.native_session_ref,
             "adapter_kind": result.adapter_kind,
         }
     )
+
+
+def _validate_primary_replan_required(document: object) -> str:
+    from meta_research.bundle_batch_replan import validate_replan_basis
+
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"rationale", "replan_basis"}
+        or not isinstance(document.get("rationale"), str)
+        or not document["rationale"].strip()
+        or len(document["rationale"]) > 1000
+    ):
+        raise BundleSkillContractError("bundle_primary_replan_invalid")
+    try:
+        validate_replan_basis(document["replan_basis"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise BundleSkillContractError(str(error)) from error
+    return canonical_hash(document)
 
 
 def validate_bundle_skill_draft(
@@ -649,11 +669,8 @@ def validate_bundle_skill_draft(
                 context_pack_hash=request.context_pack_hash,
                 plan_document=request.plan_document,
             )
-        if result.output_kind == "exhaustion_assessment":
-            return validate_bundle_exhaustion_assessment(
-                result.draft,
-                plan_document=request.plan_document,
-            )
+        if result.output_kind == "replan_required":
+            return _validate_primary_replan_required(result.draft)
         raise BundleSkillContractError("bundle_skill_output_kind_invalid")
     except OwnerConflict as error:
         raise RecoverableBundleSkillCandidateError(error.code) from error
@@ -680,20 +697,26 @@ def validate_bundle_skill_result(
             or result.final_target_plan != result.reviewed_draft
         ):
             raise BundleSkillContractError("bundle_advisory_review_invalid")
-        draft_hash = validate_target_plan(
-            result.reviewed_draft,
-            formal_plan_ref=request.formal_plan_ref,
-            context_pack_ref=request.context_pack_ref,
-            context_pack_hash=request.context_pack_hash,
-            plan_document=request.plan_document,
-        )
-        final_hash = validate_target_plan(
-            result.final_target_plan,
-            formal_plan_ref=request.formal_plan_ref,
-            context_pack_ref=request.context_pack_ref,
-            context_pack_hash=request.context_pack_hash,
-            plan_document=request.plan_document,
-        )
+        if result.output_kind == "replan_required":
+            draft_hash = _validate_primary_replan_required(result.reviewed_draft)
+            final_hash = draft_hash
+        elif result.output_kind == "target_plan":
+            draft_hash = validate_target_plan(
+                result.reviewed_draft,
+                formal_plan_ref=request.formal_plan_ref,
+                context_pack_ref=request.context_pack_ref,
+                context_pack_hash=request.context_pack_hash,
+                plan_document=request.plan_document,
+            )
+            final_hash = validate_target_plan(
+                result.final_target_plan,
+                formal_plan_ref=request.formal_plan_ref,
+                context_pack_ref=request.context_pack_ref,
+                context_pack_hash=request.context_pack_hash,
+                plan_document=request.plan_document,
+            )
+        else:
+            raise BundleSkillContractError("bundle_skill_output_kind_invalid")
         review = review_record(
             result, draft_hash=draft_hash, final_target_plan_hash=final_hash
         )
@@ -703,61 +726,27 @@ def validate_bundle_skill_result(
     return draft_hash, final_hash, review_hash
 
 
-def validate_bundle_exhaustion_skill_result(
-    request: BundleSkillRequest,
-    result: BundleExhaustionSkillResult,
-) -> tuple[str, str]:
-    """Validate the immutable assessment; review provenance is advisory."""
-
-    _validate_request(request)
-    _validate_identity(
-        request,
-        primary_session_ref=result.primary_session_ref,
-        reviewer_agent_ref=None,
-        adapter_kind=result.adapter_kind,
-    )
-    try:
-        if (
-            result.review_mode != "advisory_unobserved"
-            or result.reviewer_agent_ref is not None
-            or result.findings != ()
-            or result.review_trace is not None
-        ):
-            raise BundleSkillContractError(
-                "bundle_exhaustion_advisory_review_invalid"
-            )
-        assessment_hash = validate_bundle_exhaustion_assessment(
-            result.reviewed_assessment,
-            plan_document=request.plan_document,
-        )
-        if result.reviewed_assessment_hash != assessment_hash:
-            raise BundleSkillContractError(
-                "bundle_exhaustion_review_binding_invalid"
-            )
-        advisory_document = bundle_exhaustion_advisory_review_document(
-            reviewed_assessment_hash=assessment_hash,
-            reviewer_agent_ref=result.reviewer_agent_ref,
-            findings=result.findings,
-        )
-    except OwnerConflict as error:
-        raise RecoverableBundleSkillCandidateError(error.code) from error
-    except BundleSkillContractError as error:
-        raise RecoverableBundleSkillCandidateError(str(error)) from error
-    return assessment_hash, canonical_hash(advisory_document)
-
-
 def review_record(
     result: BundleSkillResult,
     *,
     draft_hash: str,
     final_target_plan_hash: str,
 ) -> dict[str, object]:
+    replan_anchor = (
+        result.output_kind == "replan_required"
+        and isinstance(result.reviewed_draft, dict)
+        and set(result.reviewed_draft) == {"rationale", "replan_basis"}
+        and isinstance(result.final_target_plan, dict)
+        and isinstance(result.final_target_plan.get("initial_strategy_update"), dict)
+        and result.final_target_plan["initial_strategy_update"].get("candidates") == []
+        and result.final_target_plan["initial_strategy_update"].get("strategy_complete") is True
+    )
     if (
         result.review_mode != "advisory_unobserved"
         or result.reviewer_agent_ref is not None
         or result.findings != ()
         or result.dispositions != ()
-        or result.final_target_plan != result.reviewed_draft
+        or (not replan_anchor and result.final_target_plan != result.reviewed_draft)
         or draft_hash != canonical_hash(result.reviewed_draft)
         or final_target_plan_hash != canonical_hash(result.final_target_plan)
     ):
@@ -797,7 +786,6 @@ def _validate_request(request: BundleSkillRequest) -> None:
         attempt_ref=request.attempt_ref,
         fence_ref=request.fence_ref,
     )
-    _validate_predecessor_rejections(request.predecessor_rejections)
     feedback_revision = request.predecessor_candidate_ref is not None
     if feedback_revision != (request.owner_rejection_receipt_ref is not None) or (
         feedback_revision != (request.owner_rejection_kind is not None)
@@ -860,80 +848,6 @@ def _validate_inbox_checkpoint_projection(
         raise BundleSkillContractError(error.code) from error
 
 
-def _validate_predecessor_rejections(
-    values: tuple[dict[str, object], ...],
-) -> None:
-    if type(values) is not tuple or len(values) > BUNDLE_PROJECTION_MAX_TUPLE_ITEMS:
-        raise BundleSkillContractError("bundle_predecessor_rejections_invalid")
-    seen_attempts: set[str] = set()
-    seen_submissions: set[str] = set()
-    receipt_fields = {
-        "status",
-        "issuer",
-        "kind",
-        "receipt_ref",
-        "subject_ref",
-        "payload_hash",
-    }
-    for item in values:
-        if type(item) is not dict or set(item) != {
-            "attempt_ref",
-            "submission_ref",
-            "submission_content_hash",
-            "execution_receipt",
-            "rejection_receipt",
-        }:
-            raise BundleSkillContractError("bundle_predecessor_rejections_invalid")
-        attempt_ref = item.get("attempt_ref")
-        submission_ref = item.get("submission_ref")
-        content_hash = item.get("submission_content_hash")
-        execution = item.get("execution_receipt")
-        rejection = item.get("rejection_receipt")
-        if (
-            not isinstance(attempt_ref, str)
-            or not attempt_ref
-            or not isinstance(submission_ref, str)
-            or not submission_ref
-            or not isinstance(content_hash, str)
-            or len(content_hash) != 64
-            or any(character not in "0123456789abcdef" for character in content_hash)
-            or attempt_ref in seen_attempts
-            or submission_ref in seen_submissions
-            or type(execution) is not dict
-            or set(execution) != receipt_fields
-            or execution.get("status") != "accepted"
-            or execution.get("issuer") != "agent_runtime"
-            or type(rejection) is not dict
-            or set(rejection) != receipt_fields
-            or rejection.get("status") != "accepted"
-            or rejection.get("issuer") != "research_graph"
-        ):
-            raise BundleSkillContractError("bundle_predecessor_rejections_invalid")
-        for receipt in (execution, rejection):
-            if any(
-                not isinstance(receipt.get(field), str)
-                or not cast(str, receipt[field])
-                for field in ("kind", "receipt_ref", "subject_ref")
-            ) or (
-                not isinstance(receipt.get("payload_hash"), str)
-                or len(cast(str, receipt["payload_hash"])) != 64
-                or any(
-                    character not in "0123456789abcdef"
-                    for character in cast(str, receipt["payload_hash"])
-                )
-            ):
-                raise BundleSkillContractError(
-                    "bundle_predecessor_rejections_invalid"
-                )
-        seen_attempts.add(attempt_ref)
-        seen_submissions.add(submission_ref)
-    if (
-        len(canonical_json(list(values)).encode("utf-8"))
-        > BUNDLE_PROVIDER_TRANSPORT_LIMITS.prompt_max_bytes // 2
-    ):
-        raise BundleSkillContractError("bundle_predecessor_rejections_too_large")
-
-
 def _validate_identity(
     request: BundleSkillRequest,
     *,
@@ -961,12 +875,12 @@ def _owner_rejection_prompt(request: BundleSkillRequest) -> str:
     if request.owner_rejection_kind == "domain":
         instruction = (
             "这是 RG domain rejection 后在同一 Root/native Session 中的新 Attempt。"
-            "必须实质修订 TargetPlan 并逐条处理正式 feedback。"
+            "请结合正式 feedback 与实际研究判断作出修改或说明后重交。"
         )
     else:
         instruction = (
             "这是 Owner structured-completion rejection 后在同一 Root/native Session "
-            "中的新 Attempt。必须修正被拒绝的 completion 表达并逐条处理正式 feedback。"
+            "中的新 Attempt。请修正被拒绝的表达并逐条处理正式 feedback。"
         )
     return (
         f"\n{instruction}\n"
@@ -1166,20 +1080,17 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         )
 
     def _operation_output_schema(self, schema, job_ref, operation_name):
-        from meta_research.bundle_output_assembly import full_prose_output_schema
         from meta_research.sealed_provider_operations import read_sealed_invocation
-        full = full_prose_output_schema(schema)
         if job_ref is not None:
             path = (self._workspace / "provider-operations" / canonical_hash({"job_ref": job_ref})
                     / operation_name / "invocation.json")
             if path.exists():
                 _, key = self._transport_key()
                 sealed = read_sealed_invocation(path, key=key)
-                for candidate in (schema, full):
-                    if sealed.get("output_schema_hash") == canonical_hash(_compile_codex_output_schema(candidate)):
-                        return candidate
+                if sealed.get("output_schema_hash") == canonical_hash(_compile_codex_output_schema(schema)):
+                    return schema
                 raise BundleSkillUnavailable("codex_operation_identity_conflict")
-        return full if os.environ.get("META_RESEARCH_BUNDLE_OUTPUT_MODE") == "full" else schema
+        return schema
 
     def bind_full_conformance_authority(
         self, authority: BundleFullConformanceAuthority
@@ -1352,9 +1263,6 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             "target-dispatch": _dispatch_schema(),
             "target-batch": _target_batch_schema(_schema_template_request()),
         }
-        from meta_research.bundle_output_assembly import full_prose_output_schema
-        schemas.update({name + "-full": full_prose_output_schema(schema)
-                        for name, schema in list(schemas.items()) if name != "target-dispatch"})
         schemas = {
             name: _compile_codex_output_schema(schema)
             for name, schema in schemas.items()
@@ -1472,8 +1380,9 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
             "本回合按角色方法及 references/contract.md 的正式输出合同形成完整候选，"
             f"{_bundle_output_assembly_prompt()}"
-            "完成独立子智能体审阅并由根自主修订后，返回 target_plan 或 exhaustion_assessment。"
-            "保持本请求绑定的准确 FormalPlan、完整采用来源与当前反馈；核验未知效果后再决定是否可提交。\n"
+            "完成必要审阅后，返回 target_plan（派发首批 Target）或 replan_required（当前轮零 Target 科学重规划）。"
+            "区分工程问题与科学问题：工程问题尽量自行解决或求助，仅当确认属于科学前提/设计不可行时才走 replan_required。"
+            "保持本请求绑定的准确 FormalPlan 与当前反馈。\n"
             f"{lineage}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"cycle_ref={request.cycle_ref}\n"
@@ -1483,16 +1392,12 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"context_pack_hash={request.context_pack_hash}\n"
             + goal_guidance + "\n"
             f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
-            "predecessor_rejections_hash="
-            f"{canonical_hash(list(request.predecessor_rejections))}\n"
-            "predecessor_rejections="
-            f"{canonical_json(list(request.predecessor_rejections))}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             + STAGE_CONTEXT_DELIVERY_GUIDANCE
             + f"provider_context_view={stage_context_json('bundle', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "bundle") +
-            "继续原 Bundle 根，处理本次反馈并按原合同返回完整 target_plan 或 exhaustion_assessment。"
+            "继续原 Bundle 根，处理本次反馈并按原合同返回 target_plan 或 replan_required。"
             "仅在确实缺少材料时用 research_memory.stage_context.read 定向读取原冻结正文。\n"
             f"{lineage}\n{_provider_correction_prompt(request.provider_feedback)}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
@@ -1526,14 +1431,19 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         from meta_research.bundle_output_assembly import assemble_bundle_primary
         from meta_research.bundle_target_contract import BundleTargetContractError
         try:
-            output = assemble_bundle_primary(output, request.plan_document)
+            output = assemble_bundle_primary(
+                output,
+                request.plan_document,
+                formal_plan_ref=request.formal_plan_ref,
+                context_pack_ref=request.context_pack_ref,
+                context_pack_hash=request.context_pack_hash,
+            )
         except BundleTargetContractError as error:
             raise self._sealed_result_failure(job_ref=request.job_ref, operation_name="primary",
                 native_session_ref=session_ref, failure_code="bundle_primary_result_contract_invalid",
                 detail_code=str(error), rejected_candidate=output) from error
-        # Collaboration trace is advisory provenance.  TargetPlan and
-        # exhaustion assessment acceptance stays with the Skill-defined
-        # structural/domain validators.
+        # Collaboration trace is advisory provenance. TargetPlan / replan_required
+        # acceptance stays with the Skill-defined structural/domain validators.
         if set(output) == {"target_plan"} and isinstance(
             output.get("target_plan"), dict
         ):
@@ -1543,14 +1453,14 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 adapter_kind="codex_cli",
                 output_kind="target_plan",
             )
-        if set(output) == {"exhaustion_assessment"} and isinstance(
-            output.get("exhaustion_assessment"), dict
+        if set(output) == {"replan_required"} and isinstance(
+            output.get("replan_required"), dict
         ):
             return BundleSkillDraft(
-                draft=cast(dict[str, object], output),
+                draft=cast(dict[str, object], output["replan_required"]),
                 primary_session_ref=session_ref,
                 adapter_kind="codex_cli",
-                output_kind="exhaustion_assessment",
+                output_kind="replan_required",
             )
         raise self._sealed_result_failure(
             job_ref=request.job_ref,
@@ -1564,18 +1474,16 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
     @resource_preparation
     def finalize_draft(
         self, request: BundleSkillRequest, draft: BundleSkillDraft
-    ) -> BundleSkillResult | BundleExhaustionSkillResult:
+    ) -> BundleSkillResult:
         _validate_request(request)
         if (
             not bundle_bindings_compatible(request.runtime_binding, self.runtime_binding())
             or request.native_session_ref != draft.primary_session_ref
         ):
             raise BundleSkillUnavailable("bundle_runtime_binding_drift")
-        if draft.output_kind == "exhaustion_assessment":
-            return self._review_exhaustion_assessment(request, draft)
-        if draft.output_kind != "target_plan":
+        if draft.output_kind not in {"target_plan", "replan_required"}:
             raise BundleSkillUnavailable("bundle_skill_output_kind_invalid")
-        # The primary TargetPlan has already passed the exact Skill-defined
+        # The primary output has already passed the exact Skill-defined
         # structural/domain validator.  Do not require another provider turn,
         # child choreography, or completion wrapper before persisting it.
         return BundleSkillResult(
@@ -1587,76 +1495,13 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             review_mode="advisory_unobserved",
             reviewer_agent_ref=None,
             adapter_kind=draft.adapter_kind,
+            output_kind=draft.output_kind,
         )
-
-    def _review_exhaustion_assessment(
-        self,
-        request: BundleSkillRequest,
-        draft: BundleSkillDraft,
-    ) -> BundleExhaustionSkillResult:
-        try:
-            assessment_hash = validate_bundle_exhaustion_assessment(
-                draft.draft,
-                plan_document=request.plan_document,
-            )
-        except OwnerConflict as error:
-            raise BundleSkillUnavailable(error.code) from error
-        # Exhaustion acceptance is rebuilt from the exact primary assessment,
-        # the Owner inventory/frontier, HumanRequest currentness, and the
-        # frozen FormalPlan.  A second provider turn or child transcript adds
-        # optional advice only, so absence of either cannot reject the usable
-        # assessment and must not be replaced with synthetic child events.
-        result = BundleExhaustionSkillResult(
-            reviewed_assessment=draft.draft,
-            reviewed_assessment_hash=assessment_hash,
-            findings=(),
-            primary_session_ref=draft.primary_session_ref,
-            review_mode="advisory_unobserved",
-            reviewer_agent_ref=None,
-            adapter_kind=draft.adapter_kind,
-            review_trace=None,
-        )
-        validate_bundle_exhaustion_skill_result(request, result)
-        return result
-
-    def _bundle_exhaustion_trace_seal(
-        self,
-        trace: BundleExhaustionReviewTrace,
-        *,
-        runtime_binding_hash: str,
-    ) -> str:
-        _key_path, transport_key = self._transport_key()
-        payload = canonical_json(
-            {
-                "runtime_binding_hash": runtime_binding_hash,
-                "trace": trace.unsigned_dict(),
-            }
-        ).encode("utf-8")
-        return hmac.new(transport_key, payload, hashlib.sha256).hexdigest()
-
-    def verify_bundle_exhaustion_review_trace(
-        self,
-        trace: BundleExhaustionReviewTrace,
-        *,
-        runtime_binding_hash: str,
-    ) -> None:
-        if (
-            type(trace) is not BundleExhaustionReviewTrace
-            or canonical_hash(self.runtime_binding().as_dict())
-            != runtime_binding_hash
-        ):
-            raise OwnerConflict("bundle_exhaustion_review_trace_invalid")
-        expected = self._bundle_exhaustion_trace_seal(
-            trace,
-            runtime_binding_hash=runtime_binding_hash,
-        )
-        if not hmac.compare_digest(trace.transport_seal, expected):
-            raise OwnerConflict("bundle_exhaustion_review_trace_invalid")
 
     @resource_preparation
     def execute(
         self, request: BundleSkillRequest
-    ) -> BundleSkillResult | BundleExhaustionSkillResult:
+    ) -> BundleSkillResult:
         draft = self.generate_draft(request)
         return self.finalize_draft(
             replace(request, native_session_ref=draft.primary_session_ref), draft
@@ -1919,7 +1764,11 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         from meta_research.bundle_target_contract import BundleTargetContractError
         try:
             if action == "propose_targets":
-                strategy_update = assemble_strategy_update(strategy_update, request.plan_document)
+                strategy_update = assemble_strategy_update(
+                    strategy_update,
+                    request.plan_document,
+                    revision=request.base_generation + 2,
+                )
         except BundleTargetContractError as error:
             raise self._sealed_result_failure(job_ref=request.job_ref, operation_name=operation_name,
                 native_session_ref=session_ref, failure_code="bundle_review_result_contract_invalid",
@@ -1946,19 +1795,17 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
 
 
 def _bundle_output_assembly_prompt() -> str:
-    if os.environ.get("META_RESEARCH_BUNDLE_OUTPUT_MODE") == "full":
-        return "本次按完整输出 schema 携带 semantic_inputs 与 semantic_delta，逐字保留本次 Plan 的 Brief 原文。"
-    return "输出只选择 experiment_key、完成单元和固定条件；冻结 Brief 的 semantic_inputs 与 semantic_delta 由装配层按本次 Plan 原文补入。"
+    return "目标与方案语义按本次 Plan 的 Brief 原文对齐，系统字段由装配层自动补入。"
 
 
 def _provider_correction_prompt(feedback: dict[str, object] | None) -> str:
     if not feedback:
         return ""
-    if feedback.get("detail_code") in {"bundle_replan_work_already_complete", "bundle_completion_synthesis_missing"}:
+    if feedback.get("detail_code") == "bundle_completion_synthesis_missing":
         return (
             "继续原 Bundle Root 的 native Session，根据当前冻结 Plan 和正式接纳的 Target 结果重新判断。"
             "原决定和实验结果保持原样；不要重复已完成的 Target。按照 Owner 反馈，"
-            "通过现有最终综合、资源整理和原生独立审阅流程，提交完整 notes 与正常收尾。\n"
+            "提交完整 notes 与正常收尾。\n"
             f"provider_correction_feedback={canonical_json(feedback)}"
         )
     return (
@@ -2031,18 +1878,27 @@ def _validate_rolling_native_request(request) -> None:
             raise BundleSkillUnavailable("bundle_native_replacement_context_invalid")
         return
     context = request.native_replacement_context
+    basis = context.get("isolation_basis") if isinstance(context, dict) else None
     if (request.native_session_ref is not None or not isinstance(context, dict)
             or context.get("kind") != "native_session_replacement"
-            or context.get("stage_request_ref") != request.stage_request_ref
-            or context.get("retired_attempt_ref") == request.attempt_ref
-            or any(not isinstance(context.get(field), str) or not context[field] for field in (
+            or not isinstance(basis, dict)
+            or basis.get("kind") != "native_session_replacement"
+            or basis.get("stage_request_ref") != request.stage_request_ref
+            or basis.get("retired_attempt_ref") == request.attempt_ref
+            or any(not isinstance(basis.get(field), str) or not basis[field] for field in (
                 "safe_point_ref", "retired_attempt_ref", "retired_native_session_ref", "provider_operation_ref"))
-            or not isinstance(context.get("frozen_stage_input"), dict)
-            or not isinstance(context.get("isolation_basis"), dict)
-            or context["isolation_basis"].get("context_pack_hash") != canonical_hash(context["frozen_stage_input"])
-            or any(context.get(field) != context["isolation_basis"].get(field) for field in (
-                "kind", "stage_request_ref", "safe_point_ref", "retired_attempt_ref",
-                "retired_native_session_ref", "provider_operation_ref"))
+            or any(
+                field in context and context[field] != basis[field]
+                for field in (
+                    "kind", "stage_request_ref", "safe_point_ref",
+                    "retired_attempt_ref", "retired_native_session_ref", "provider_operation_ref",
+                )
+            )
+            or not isinstance(basis.get("context_pack_hash"), str)
+            or (
+                isinstance(context.get("frozen_stage_input"), dict)
+                and basis.get("context_pack_hash") != canonical_hash(context["frozen_stage_input"])
+            )
             or not isinstance(context.get("accepted_target_graph"), dict)
             or context["accepted_target_graph"].get("graph_ref") != request.graph_ref):
         raise BundleSkillUnavailable("bundle_native_replacement_context_invalid")
@@ -2057,7 +1913,8 @@ def _rolling_native_result_matches(request, native_session_ref) -> bool:
         _validate_rolling_native_request(request)
     except BundleSkillUnavailable:
         return False
-    return native_session_ref != request.native_replacement_context["retired_native_session_ref"]
+    basis = request.native_replacement_context["isolation_basis"]
+    return native_session_ref != basis["retired_native_session_ref"]
 
 
 def _rolling_position_prompt(request: BundleDispatchRequest | BundleTargetBatchRequest) -> str:
@@ -2150,6 +2007,8 @@ def _schema_template_request() -> BundleSkillRequest:
 def _target_plan_envelope_schema(
     request: BundleSkillRequest,
 ) -> dict[str, object]:
+    from meta_research.bundle_batch_replan import replan_basis_schema
+
     return {
         "oneOf": [
             {
@@ -2160,138 +2019,33 @@ def _target_plan_envelope_schema(
                 },
                 "required": ["target_plan"],
             },
-            _exhaustion_assessment_envelope_schema(request),
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "replan_required": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "rationale": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 1000,
+                            },
+                            "replan_basis": replan_basis_schema(),
+                        },
+                        "required": ["rationale", "replan_basis"],
+                    }
+                },
+                "required": ["replan_required"],
+            },
         ]
     }
 
 
-def _exhaustion_assessment_envelope_schema(
-    request: BundleSkillRequest,
-) -> dict[str, object]:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "exhaustion_assessment": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "schema_ref": {"const": BUNDLE_EXHAUSTION_ASSESSMENT_SCHEMA},
-                    "completion_contract": _normalized_completion_contract_schema(
-                        request
-                    ),
-                    "exploration_records": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": BUNDLE_PROJECTION_MAX_TUPLE_ITEMS,
-                        "items": _exhaustion_exploration_record_schema(request),
-                    },
-                },
-                "required": [
-                    "schema_ref",
-                    "completion_contract",
-                    "exploration_records",
-                ],
-            }
-        },
-        "required": ["exhaustion_assessment"],
-    }
-
-
-def _exhaustion_exploration_record_schema(
-    request: BundleSkillRequest,
-) -> dict[str, object]:
-    del request
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "record_ref": _ref_schema(),
-            "experiment_key": _plan_semantic_text_schema(),
-            "measurement_unit_key": _ref_schema(),
-            "held_fixed_bindings": {
-                "type": "array",
-                "maxItems": BUNDLE_PROJECTION_MAX_TUPLE_ITEMS,
-                "uniqueItems": True,
-                "items": _held_fixed_binding_schema(),
-            },
-            "route": _route_schema(),
-            "route_disposition": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "disposition_ref": _ref_schema(),
-                    "route_ref": _ref_schema(),
-                    "experiment_keys": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": BUNDLE_PROJECTION_MAX_TUPLE_ITEMS,
-                        "uniqueItems": True,
-                        "items": _plan_semantic_text_schema(),
-                    },
-                    "outcome": {
-                        "type": "string",
-                        "enum": [
-                            "duplicate_frozen_semantics",
-                            "semantically_ineligible",
-                            "attempted_rejected",
-                        ],
-                    },
-                    "required_changes": {
-                        "type": "array",
-                        "maxItems": 0,
-                        "items": {"type": "string"},
-                    },
-                    "evidence_refs": _ref_array_schema(min_items=1),
-                    "external_reconciliations": {
-                        "type": "array",
-                        "maxItems": BUNDLE_PROJECTION_MAX_TUPLE_ITEMS,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "properties": {
-                                "operation_ref": _ref_schema(),
-                                "receipt": _receipt_schema(),
-                                "outcome": {
-                                    "type": "string",
-                                    "enum": sorted(
-                                        TERMINAL_EXTERNAL_OUTCOMES
-                                    ),
-                                },
-                            },
-                            "required": [
-                                "operation_ref",
-                                "receipt",
-                                "outcome",
-                            ],
-                        },
-                    },
-                },
-                "required": [
-                    "disposition_ref",
-                    "route_ref",
-                    "experiment_keys",
-                    "outcome",
-                    "required_changes",
-                    "evidence_refs",
-                    "external_reconciliations",
-                ],
-            },
-            "frozen_semantic_fingerprint": _sha256_schema(),
-        },
-        "required": [
-            "record_ref",
-            "experiment_key",
-            "measurement_unit_key",
-            "held_fixed_bindings",
-            "route",
-            "route_disposition",
-            "frozen_semantic_fingerprint",
-        ],
-    }
-
-
 def _dispatch_schema() -> dict[str, object]:
+    from meta_research.bundle_batch_replan import replan_basis_schema
+
     text = {"type": "string", "minLength": 1}
     return {
         "type": "object",
@@ -2307,9 +2061,10 @@ def _dispatch_schema() -> dict[str, object]:
                 "maxItems": MAX_BUNDLE_TARGETS,
                 "uniqueItems": True,
             },
-            "rationale": {**text, "maxLength": 512},
+            "replan_basis": {"anyOf": [replan_basis_schema(), {"type": "null"}]},
+            "rationale": {**text, "maxLength": 1000},
         },
-        "required": ["action", "selected_target_refs", "rationale"],
+        "required": ["action", "selected_target_refs", "replan_basis", "rationale"],
     }
 
 
@@ -2345,92 +2100,14 @@ def _target_plan_schema(
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "schema_ref": {"const": TARGET_PLAN_SCHEMA_REF},
-            "kind": {"const": "TargetPlan"},
-            "notes": {"type": "string"},
-            "formal_plan_ref": {"const": request.formal_plan_ref},
-            "context_pack_ref": {"const": request.context_pack_ref},
-            "completion_contract": _normalized_completion_contract_schema(request),
             "initial_strategy_update": _formal_strategy_update_schema(
                 request,
                 initial=True,
             ),
-            "source_bindings": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "formal_plan_ref": {"const": request.formal_plan_ref},
-                    "plan_document_hash": {
-                        "const": canonical_hash(request.plan_document)
-                    },
-                    "context_pack_ref": {"const": request.context_pack_ref},
-                    "context_pack_hash": {"const": request.context_pack_hash},
-                },
-                "required": [
-                    "formal_plan_ref",
-                    "plan_document_hash",
-                    "context_pack_ref",
-                    "context_pack_hash",
-                ],
-            },
         },
         "required": [
-            "schema_ref",
-            "kind",
-            "notes",
-            "formal_plan_ref",
-            "context_pack_ref",
-            "completion_contract",
             "initial_strategy_update",
-            "source_bindings",
         ],
-    }
-
-
-def _normalized_completion_contract_schema(
-    request: BundleSkillRequest | BundleTargetBatchRequest,
-) -> dict[str, object]:
-    briefs = _plan_briefs(request)
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "schema_ref": {"const": NORMALIZED_COMPLETION_CONTRACT_SCHEMA_REF},
-            "plan_document_hash": {"const": canonical_hash(request.plan_document)},
-            "experiments": {
-                "type": "array",
-                "minItems": len(briefs),
-                "maxItems": len(briefs),
-                "items": _normalized_experiment_schema(),
-            },
-        },
-        "required": ["schema_ref", "plan_document_hash", "experiments"],
-    }
-
-
-def _normalized_experiment_schema() -> dict[str, object]:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "brief": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "experiment_key": _plan_semantic_text_schema(),
-                    "held_fixed_slots": _ref_array_schema(min_items=0),
-                    "required_measurement_unit_keys": _ref_array_schema(
-                        min_items=1
-                    ),
-                },
-                "required": [
-                    "experiment_key",
-                    "held_fixed_slots",
-                    "required_measurement_unit_keys",
-                ],
-            },
-        },
-        "required": ["brief"],
     }
 
 
@@ -2439,19 +2116,10 @@ def _formal_strategy_update_schema(
     *,
     initial: bool,
 ) -> dict[str, object]:
-    revision: dict[str, object]
-    if initial:
-        revision = {"const": 1}
-    elif isinstance(request, BundleTargetBatchRequest):
-        revision = {"const": request.base_generation + 2}
-    else:
-        revision = {"type": "integer", "minimum": 2}
     return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "schema_ref": {"const": FORMAL_STRATEGY_UPDATE_SCHEMA_REF},
-            "revision": revision,
             "candidates": {
                 "type": "array",
                 "minItems": 1 if initial else 0,
@@ -2466,8 +2134,6 @@ def _formal_strategy_update_schema(
         },
         "required": [
             "notes",
-            "schema_ref",
-            "revision",
             "candidates",
             "requires_accepted_labels",
             "strategy_complete",
@@ -2478,12 +2144,12 @@ def _formal_strategy_update_schema(
 def _formal_target_candidate_schema(
     request: BundleSkillRequest | BundleTargetBatchRequest,
 ) -> dict[str, object]:
+    del request
     text = _ref_schema()
     return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "schema_ref": {"const": FORMAL_TARGET_CANDIDATE_SCHEMA_REF},
             "candidate": {
                 "type": "object",
                 "additionalProperties": False,
@@ -2494,15 +2160,6 @@ def _formal_target_candidate_schema(
                         "minItems": 1,
                         "uniqueItems": True,
                         "items": _plan_semantic_text_schema(),
-                    },
-                    "measurement_unit_keys": {
-                        **_ref_array_schema(min_items=1),
-                        "maxItems": 1,
-                    },
-                    "held_fixed_bindings": {
-                        "type": "array",
-                        "uniqueItems": True,
-                        "items": _held_fixed_binding_schema(),
                     },
                     "implementation_revision_ref": {"anyOf": [{"type": "null"}, text]},
                     "code_changed": {"type": "boolean"},
@@ -2520,8 +2177,6 @@ def _formal_target_candidate_schema(
                 "required": [
                     "local_label",
                     "experiment_keys",
-                    "measurement_unit_keys",
-                    "held_fixed_bindings",
                     "implementation_revision_ref",
                     "code_changed",
                     "routes",
@@ -2533,7 +2188,6 @@ def _formal_target_candidate_schema(
             "risk_class": {"type": "string", "enum": ["normal", "high"]},
         },
         "required": [
-            "schema_ref",
             "candidate",
             "measurement_contract",
             "risk_class",
@@ -2546,39 +2200,17 @@ def _measurement_contract_schema() -> dict[str, object]:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "schema_ref": {
-                "const": MEASUREMENT_CONTRACT_CANDIDATE_SCHEMA_REF
-            },
-            "experiment_keys": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": MAX_PLAN_EXPERIMENT_BRIEFS,
-                "uniqueItems": True,
-                "items": _plan_semantic_text_schema(),
-            },
-            "measurement_unit_key": _ref_schema(),
             "baseline_forward_contract": _domain_document_schema(),
             "variant_recipe": _domain_document_schema(),
             "evaluation_protocol_lineage": _domain_document_schema(),
             "protocol_version": _protocol_version_candidate_schema(),
-            "checkpoint_policy": {
-                "type": "string",
-                "enum": ["forbidden", "optional", "required"],
-                "description": "既有保存建议；Target Agent 按研究价值、未来复用与存储成本自主选择实际保存的状态与粒度。",
-            },
-            "result_schema_ref": _ref_schema(),
             "result_schema": _domain_document_schema(),
         },
         "required": [
-            "schema_ref",
-            "experiment_keys",
-            "measurement_unit_key",
             "baseline_forward_contract",
             "variant_recipe",
             "evaluation_protocol_lineage",
             "protocol_version",
-            "checkpoint_policy",
-            "result_schema_ref",
             "result_schema",
         ],
     }
@@ -2590,7 +2222,6 @@ def _protocol_version_candidate_schema() -> dict[str, object]:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "schema_ref": {"const": PROTOCOL_VERSION_CANDIDATE_SCHEMA_REF},
             "evaluation_data": _domain_document_schema(),
             "split": _domain_document_schema(),
             "preprocessing": _domain_document_schema(),
@@ -2617,7 +2248,6 @@ def _protocol_version_candidate_schema() -> dict[str, object]:
             },
         },
         "required": [
-            "schema_ref",
             "evaluation_data",
             "split",
             "preprocessing",
@@ -2668,18 +2298,6 @@ def _domain_document_schema() -> dict[str, object]:
             "max_serialized_bytes": BUNDLE_ROOT_MAX_SERIALIZED_BYTES,
             "max_string_bytes": BUNDLE_PROJECTION_STRING_MAX_UTF8_BYTES,
         }
-    }
-
-
-def _held_fixed_binding_schema() -> dict[str, object]:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "semantic_slot": _ref_schema(),
-            "implementation_revision_ref": _ref_schema(),
-        },
-        "required": ["semantic_slot", "implementation_revision_ref"],
     }
 
 

@@ -23,9 +23,6 @@ from meta_research.bundle_skill import (
     BundleSkillRequest,
     CodexBundleSkillAdapter,
 )
-from meta_research.bundle_exhaustion import (
-    bundle_exhaustion_review_response_document,
-)
 from meta_research.plan_skill import (
     CodexPlanSkillAdapter,
     PlanSkillContractError,
@@ -59,7 +56,6 @@ from test_public_bundle_stage import (
     _finish_plan_stage,
     _prepare_bundle_request,
 )
-from test_bundle_exhaustion_owner import _ExhaustionBundleSkill
 from test_bundle_skill_adapter import (
     _SequenceRunner as _BundleSequenceRunner,
     _provider_wire_value,
@@ -608,48 +604,6 @@ class _InvalidLocalTargetPlanReviewProvider(_DeterministicBundleSkill):
         )
 
 
-class _AdvisoryExhaustionBundleProvider(_ExhaustionBundleSkill):
-    def __init__(self) -> None:
-        super().__init__()
-        self.review_calls = 0
-
-    def runtime_binding(self) -> BundleRuntimeBinding:
-        return _operation_bound_bundle_runtime_binding()
-
-    def finalize_draft(self, request, draft):
-        self.review_calls += 1
-        result = super().finalize_draft(request, draft)
-        return replace(
-            result,
-            review_mode="advisory_unobserved",
-            reviewer_agent_ref=None,
-            review_trace=None,
-        )
-
-
-class _CeilingExhaustionBundleProvider(_ExhaustionBundleSkill):
-    def __init__(self) -> None:
-        super().__init__()
-        self.review_calls = 0
-
-    def runtime_binding(self) -> BundleRuntimeBinding:
-        return _operation_bound_bundle_runtime_binding()
-
-    def finalize_draft(self, request, draft):
-        del request, draft
-        self.review_calls += 1
-        raise IdeaSkillUnavailable(
-            "codex_operation_timeout",
-            recovery_checkpoint=_signed_ceiling_evidence("timeout"),
-        )
-
-
-class _InvalidExhaustionBundleProvider(_AdvisoryExhaustionBundleProvider):
-    def finalize_draft(self, request, draft):
-        result = super().finalize_draft(request, draft)
-        return replace(result, reviewed_assessment_hash="0" * 64)
-
-
 class _SealedMaterialContractFailureReasoningProvider(
     _DeterministicReasoningSkill
 ):
@@ -990,106 +944,6 @@ def test_bundle_local_target_plan_review_failure_does_not_invent_provider_phase(
                 ),
                 {"invocation_ref": primary_invocation_ref},
             ).scalar_one() == 1
-    finally:
-        runtime.close()
-
-
-def test_bundle_exhaustion_local_finalization_has_no_provider_unit_or_safe_point(tmp_path, monkeypatch):
-    provider = _AdvisoryExhaustionBundleProvider()
-    runtime = _bundle_runtime(tmp_path / "bundle-exhaustion-local", bundle_skill_provider=provider, harness_ready=False)
-    try:
-        _prepare_bundle_request(runtime)
-        assert runtime.bundle_stage.process_once()
-        assert runtime.bundle_stage.process_once()
-        view = runtime.bundle_stage.query_current()
-        run = runtime.owners.agent_runtime.query_bundle_stage_run(view["stage_run_request"]["request_ref"])
-        assert run is not None
-        def provider_state():
-            with runtime._database.read() as connection:
-                invocations = [tuple(row) for row in connection.execute(text(
-                    "SELECT invocation_ref,phase,status,response_hash FROM ar_stage_provider_invocations WHERE run_ref=:run ORDER BY invocation_ref"
-                ), {"run": run.run_ref})]
-                units = [tuple(row) for row in connection.execute(text(
-                    "SELECT unit_ref,unit_kind,status FROM ar_provider_units WHERE run_ref=:run ORDER BY unit_ref"
-                ), {"run": run.run_ref})]
-            return invocations, units
-        before = provider_state()
-        assert [row[1] for row in before[0]] == ["primary"]
-        finalize = provider.finalize_draft
-        def local(request, draft):
-            assert provider_state() == before
-            return finalize(request, draft)
-        monkeypatch.setattr(provider, "finalize_draft", local)
-        def no_fake_ack(**_values):
-            raise AssertionError("local finalization must not acknowledge a provider safe point")
-        monkeypatch.setattr(runtime.owners.agent_runtime, "acknowledge_provider_safe_point", no_fake_ack)
-        assert runtime.bundle_stage.process_once()
-        assert provider.review_calls == 1
-        assert provider_state() == before
-    finally:
-        runtime.close()
-
-
-def test_bundle_exhaustion_invalid_candidate_keeps_completed_primary_evidence(
-    tmp_path: Path,
-) -> None:
-    provider = _InvalidExhaustionBundleProvider()
-    runtime = _bundle_runtime(
-        tmp_path / "bundle-exhaustion-review-rejection",
-        bundle_skill_provider=provider,
-        harness_ready=False,
-    )
-    try:
-        _prepare_bundle_request(runtime)
-        assert runtime.bundle_stage.process_once()  # Run admission.
-        assert runtime.bundle_stage.process_once()  # Primary assessment.
-        before = runtime.bundle_stage.query_current()["run"]
-
-        assert runtime.bundle_stage.process_once()
-        current = runtime.bundle_stage.query_current()["run"]
-        assert current["attempt_ref"] != before["attempt_ref"]
-        assert current["root_session_ref"] == before["root_session_ref"]
-        assert current["native_session_ref"] == before["native_session_ref"]
-        assert current["completion_rejection"]["reason"] == {
-            "code": "bundle_local_result_contract_invalid",
-            "detail": "bundle_exhaustion_review_binding_invalid",
-        }
-        with runtime._database.read() as connection:
-            old_unit_status = connection.execute(
-                text(
-                    "SELECT status FROM ar_provider_units WHERE unit_ref = "
-                    ":unit_ref"
-                ),
-                {
-                    "unit_ref": before["provider_operations"]["primary"][
-                        "invocation_ref"
-                    ]
-                },
-            ).scalar_one()
-        assert old_unit_status == "completed"
-    finally:
-        runtime.close()
-
-
-def test_bundle_local_exhaustion_exception_cannot_forge_provider_ceiling(tmp_path, monkeypatch):
-    provider = _CeilingExhaustionBundleProvider()
-    runtime = _bundle_runtime(tmp_path / "bundle-exhaustion-local-error", bundle_skill_provider=provider, harness_ready=False)
-    try:
-        _prepare_bundle_request(runtime)
-        assert runtime.bundle_stage.process_once()
-        assert runtime.bundle_stage.process_once()
-        before = runtime.bundle_stage.query_current()["run"]
-        assert not runtime.bundle_stage.process_once()
-        after = runtime.bundle_stage.query_current()["run"]
-        assert after["attempt_ref"] == before["attempt_ref"]
-        assert after["status"] == before["status"]
-        assert after["blocker"] is None
-        assert after["recovery_checkpoint"] is None
-        assert runtime.bundle_stage.observation.kind == "failure"
-        assert runtime.bundle_stage.observation.code == "codex_operation_timeout"
-        assert set(after["provider_operations"]) == {"primary"}
-        assert after["provider_operations"] == before["provider_operations"]
-        assert provider.review_calls == 1
     finally:
         runtime.close()
 
@@ -1869,72 +1723,6 @@ def test_bundle_rolling_invalid_result_retains_terminal_proof_for_correction(
         assert no_replay.calls == []
     finally:
         restarted.close()
-
-
-def test_bundle_exhaustion_primary_assessment_reaches_owner_acceptance(
-    tmp_path: Path,
-) -> None:
-    data_path = tmp_path / "bundle-exhaustion-review-contract"
-    workspace = tmp_path / "bundle-exhaustion-review-provider"
-    runtime_holder: dict[str, object] = {}
-
-    def provider_outputs():
-        runtime = runtime_holder["runtime"]
-        current = runtime.bundle_stage.query_current()
-        request_view = current["stage_run_request"]
-        request = runtime.owners.advancement_engine.query_bundle_stage_request(
-            request_view["cycle_ref"]
-        )
-        run = runtime.owners.agent_runtime.query_bundle_stage_run(
-            request.request_ref
-        )
-        assert request.accepted_formal_plan is not None and run is not None
-        skill_request = BundleSkillRequest(
-            accepted_question_content=runtime.owners.research_memory.read_question_content(
-                request.accepted_question.content_ref, request.accepted_question.content_hash),
-            stage_request_ref=request.request_ref,
-            run_ref=run.run_ref,
-            attempt_ref=run.attempt_ref,
-            fence_ref=run.fence_ref,
-            cycle_ref=request.cycle_ref,
-            question_ref=request.accepted_question.question_ref,
-            formal_plan_ref=request.accepted_formal_plan.formal_plan_ref,
-            context_pack_ref=request.context_pack_ref,
-            context_pack_hash=request.context_pack_hash,
-            context_pack=request.context_pack,
-            plan_document=request.accepted_formal_plan.plan_document,
-            root_session_ref=run.root_session_ref,
-            runtime_binding=run.runtime_binding,
-            inbox_checkpoint={},
-            job_ref=run.primary_invocation.operation_ref,
-        )
-        assessment = _ExhaustionBundleSkill()._assessment(skill_request)
-        yield assessment
-        yield bundle_exhaustion_review_response_document(
-            reviewer_agent_ref="codex-bundle-primary:1",
-            reviewed_assessment_hash=canonical_hash(assessment),
-        )
-
-    runner = _BundleSequenceRunner(provider_outputs())  # type: ignore[arg-type]
-    adapter = CodexBundleSkillAdapter(workspace, process_runner=runner)
-    runtime = _bundle_runtime(data_path, bundle_skill_provider=adapter)
-    runtime_holder["runtime"] = runtime
-    runtime.bundle_stage.configure_resident_mcp_endpoint("http://127.0.0.1:8765")
-    try:
-        _confirm_direct_quest(runtime)
-        _finish_idea_stage(runtime)
-        _finish_plan_stage(runtime)
-        for _step in range(12):
-            current = runtime.bundle_stage.query_current()
-            if current["stage_commit"] is not None:
-                break
-            assert runtime.bundle_stage.process_once(), runtime.bundle_stage.observation.code
-        assert current["stage_commit"]["disposition"] == "exhausted"
-        assert current["run"]["status"] == "completed"
-        assert current["run"]["blocker"] is None
-        assert len(runner.calls) == 1
-    finally:
-        runtime.close()
 
 
 def test_reasoning_production_adapter_missing_review_trace_accepts_result(

@@ -67,7 +67,8 @@ _CREATION_DIRECT_MCP_SHAPES: dict[str, dict[str, object]] = {
         "observation_ref": "<from_discover>",
         "effect_id": "<unique_effect_id>",
     },
-    "research_workspace.materials.copy.reconcile": {
+    "effects.reconcile": {
+        "operation_id": "research_workspace.materials.copy",
         "effect_id": "<unique_effect_id>",
     },
     "research_memory.creation_basis.read": {

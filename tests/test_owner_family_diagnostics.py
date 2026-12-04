@@ -3,9 +3,9 @@ import json
 
 from meta_research.owners.common import OwnerConflict
 from meta_research.semantic_mcp import SemanticCallContext
-from test_bundle_exhaustion_owner import _ExhaustionBundleSkill, _advance_to_evidence
 from test_public_bundle_stage import (
-    _bundle_runtime, _FixtureTargetCommitEvidenceAuthority, _install_fixture_plan_evidence,
+    _DeterministicBundleSkill, _bundle_runtime, _FixtureTargetCommitEvidenceAuthority,
+    _finish_plan_stage, _install_fixture_plan_evidence,
 )
 from test_public_plan_stage import _confirm_direct_quest, _finish_idea_stage
 from test_root_workspace import _bundle_context, _channel, _call
@@ -29,9 +29,16 @@ def _failure(result, code):
 
 
 def test_bundle_implementation_conflict_reconciles_original_content_and_continues(tmp_path, monkeypatch):
-    runtime = _bundle_runtime(tmp_path / 'runtime', bundle_skill_provider=_ExhaustionBundleSkill())
+    runtime = _bundle_runtime(tmp_path / 'runtime', bundle_skill_provider=_DeterministicBundleSkill())
     try:
-        _advance_to_evidence(runtime)
+        _confirm_direct_quest(runtime)
+        _finish_idea_stage(runtime)
+        _finish_plan_stage(runtime)
+        for _ in range(8):
+            runtime.bundle_stage.process_once()
+            current = runtime.bundle_stage.query_current()
+            if current['target_graph']['status'] == 'accepted':
+                break
         channel = _channel(runtime, _bundle_context(runtime))
         operation = 'research_memory.implementation_content.accept'
         submitted = _implementation_content_arguments('original-implementation')

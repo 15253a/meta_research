@@ -107,54 +107,6 @@ def test_resident_distinguishes_protocol_auth_and_unavailable(monkeypatch, statu
         assert "reconcile" in caught.value.details["correction"]
 
 
-def test_bundle_conflict_preserves_reason_then_reconciles_original_proposal(tmp_path):
-    from dataclasses import replace
-    from meta_research.bundle_exhaustion import BundleExhaustionProposal
-    from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
-    from test_bundle_exhaustion_owner import _ExhaustionBundleSkill, _advance_to_evidence
-
-    runtime = _bundle_runtime(tmp_path / "exhaustion", bundle_skill_provider=_ExhaustionBundleSkill())
-    try:
-        request, run, evidence = _advance_to_evidence(runtime)
-        graph = runtime.owners.research_graph
-        accepted = request.accepted_formal_plan
-        formal = graph.accept_formal_plan_content(formal_plan_ref=accepted.formal_plan_ref,
-            idempotency_key="diagnostic-formal-content")
-        proposal = BundleExhaustionProposal(
-            proposal_identity="diagnostic-proposal", stage_run_request_ref=request.request_ref,
-            stage_run_request_receipt_ref=request.receipt.receipt_ref,
-            stage_run_request_receipt_hash=request.receipt.payload_hash,
-            cycle_ref=request.cycle_ref, epoch=request.epoch, run_ref=run.run_ref,
-            attempt_ref=run.attempt_ref, root_session_ref=run.root_session_ref,
-            execution_fence_ref=run.fence_ref, context_pack_ref=request.context_pack_ref,
-            context_pack_hash=request.context_pack_hash, formal_plan_ref=formal.formal_plan_ref,
-            formal_plan_content_hash=formal.plan_document_hash, formal_plan_content_receipt=formal.receipt,
-            evidence_ref=evidence.evidence_ref, evidence_hash=evidence.evidence.evidence_hash,
-            evidence_receipt=evidence.receipt)
-        gateway = create_semantic_owner_gateway(research_graph=graph,
-            advancement_engine=runtime.owners.advancement_engine,
-            research_memory=runtime.owners.research_memory, agent_runtime=runtime.owners.agent_runtime,
-            human_collaboration_snapshot=runtime.owners.human_collaboration.query_snapshot)
-        scope = {key: getattr(run, key) for key in (
-            "run_ref", "attempt_ref", "root_session_ref", "fence_ref", "runtime_binding_hash")}
-        operations = ("advancement_engine.bundle_exhaustion.submit", "advancement_engine.bundle_exhaustion.reconcile")
-        channel = _channel(gateway, scope, root_kind="bundle", operation_ids=operations)
-        original = {"effect_id": proposal.proposal_identity, "proposal": proposal.as_dict()}
-        submitted = _call(gateway, channel, operations[0], original)
-        assert submitted["isError"] is False, submitted
-        assert submitted["structuredContent"]["status"] == "accepted", submitted
-        changed = {**original, "proposal": replace(proposal, evidence_hash="f" * 64).as_dict()}
-        for operation in operations:
-            rejected = _call(gateway, channel, operation, changed)
-            assert rejected["isError"] is True
-            assert rejected["structuredContent"]["code"] == "bundle_exhaustion_proposal_conflict"
-            assert "original" in rejected["structuredContent"]["details"]["correction"].lower()
-        recovered = _call(gateway, channel, operations[1], original)
-        assert recovered["structuredContent"] == submitted["structuredContent"]
-    finally:
-        runtime.close()
-
-
 def test_deepfetch_host_failure_diagnostics_survive_worker_and_restart(tmp_path):
     from meta_research.composition import build_production_runtime
     from meta_research.deepfetch import DeepFetchUnavailable

@@ -56,7 +56,7 @@ from meta_research.reasoning_skill import (
     validate_reasoning_skill_draft,
     validate_reasoning_skill_result,
 )
-from test_bundle_exhaustion_owner import _ExhaustionBundleSkill
+from test_public_bundle_stage import _ReplanBundleSkill
 from test_public_advancement_runtime_control import _confirmed_control, _execute_control
 from test_public_autonomous_creation import (
     _CHECKPOINT_SCHEMA_REF,
@@ -1073,7 +1073,7 @@ def test_completed_quest_raises_quest_goal_closed_and_natural_key_survives_goal_
 
     idea_skill = _DeterministicIdeaSkill(no_viable=False)
     plan_skill = _DeterministicPlanSkill(no_gap=False)
-    bundle_skill = _ExhaustionBundleSkill()
+    bundle_skill = _ReplanBundleSkill()
     runtime = _reasoning_runtime(
         tmp_path / "fix5-natural-key",
         reasoning_skill=_AcceptedAssetRouteReasoningSkill(entry_stage="idea"),

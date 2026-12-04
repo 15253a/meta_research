@@ -13,7 +13,9 @@ from collections.abc import Iterable, Mapping
 from meta_research.bundle_protocol import (
     AcceptedMeasurementClosure,
     BundleProtocolError,
+    BundleReplanBasis,
     BundleReport,
+    BundleReportTargetOutcome,
     CodeReviewRecord,
     ExperimentBrief,
     FormalPlan,
@@ -59,8 +61,6 @@ def _validate_brief(brief: ExperimentBrief) -> None:
         raise BundleProtocolError("ExperimentBrief repeats a held-fixed slot")
     if any(not slot.strip() for slot in brief.held_fixed_slots):
         raise BundleProtocolError("ExperimentBrief has an empty held-fixed slot")
-    if not brief.required_measurement_unit_keys:
-        raise BundleProtocolError("ExperimentBrief has no required measurement cell")
     if len(brief.required_measurement_unit_keys) != len(
         set(brief.required_measurement_unit_keys)
     ):
@@ -127,34 +127,9 @@ def _verify_candidate(
         raise BundleProtocolError("Target candidate repeats an ExperimentKey")
     if not set(candidate.experiment_keys) <= known_experiment_keys:
         raise BundleProtocolError("Target candidate references an unknown ExperimentKey")
-    if len(candidate.measurement_unit_keys) != 1:
-        raise BundleProtocolError(
-            "one result-bearing Target must contain exactly one measurement cell"
-        )
-    unit = _require_ref(
-        candidate.measurement_unit_keys[0],
-        "Target measurement cell",
-    )
     if candidate.local_label in candidate.depends_on_labels:
         raise BundleProtocolError("Target candidate has a self dependency")
-    for experiment_key in candidate.experiment_keys:
-        brief = briefs_by_key[experiment_key]
-        _validate_brief(brief)
-        if unit not in brief.required_measurement_unit_keys:
-            raise BundleProtocolError(
-                "Target measurement cell is not required by its ExperimentBrief"
-            )
-
-    expected_slots = {
-        slot
-        for experiment_key in candidate.experiment_keys
-        for slot in briefs_by_key[experiment_key].held_fixed_slots
-    }
     bindings = _binding_map(candidate.held_fixed_bindings)
-    if set(bindings) != expected_slots:
-        raise BundleProtocolError(
-            "Target candidate does not bind every held-fixed slot exactly once"
-        )
     if candidate.implementation_revision_ref is not None:
         _require_ref(
             candidate.implementation_revision_ref,
@@ -208,48 +183,14 @@ def _verify_completion_cells(
     plan: FormalPlan,
     candidates: Mapping[str, TargetCandidate],
 ) -> None:
-    """Gate strategy completion on exact one-Target-per-cell coverage."""
+    """Verify per-candidate well-formedness and DAG acyclicity without a cell matrix."""
 
     briefs_by_key = _briefs_by_key(plan)
-    planned_cells: Counter[tuple[str, str]] = Counter()
-    target_by_unit: dict[str, str] = {}
-    held_fixed_by_experiment: dict[str, dict[str, str]] = {}
     for label, candidate in candidates.items():
         if label != candidate.local_label:
             raise BundleProtocolError("candidate mapping changed its local label")
-        bindings = _verify_candidate(candidate, briefs_by_key)
-        unit = candidate.measurement_unit_keys[0]
-        previous_label = target_by_unit.setdefault(unit, label)
-        if previous_label != label:
-            raise BundleProtocolError(
-                "independent measurement cell appears in two Targets"
-            )
-        for experiment_key in candidate.experiment_keys:
-            planned_cells[(experiment_key, unit)] += 1
-            established = held_fixed_by_experiment.setdefault(experiment_key, {})
-            for slot in briefs_by_key[experiment_key].held_fixed_slots:
-                previous_revision = established.setdefault(slot, bindings[slot])
-                if previous_revision != bindings[slot]:
-                    raise BundleProtocolError(
-                        "comparison Targets drifted a held-fixed semantic slot"
-                    )
+        _verify_candidate(candidate, briefs_by_key)
     _verify_acyclic(candidates)
-    for brief in plan.briefs:
-        expected = {
-            (brief.experiment_key, unit)
-            for unit in brief.required_measurement_unit_keys
-        }
-        actual = {
-            cell
-            for cell, count in planned_cells.items()
-            if cell[0] == brief.experiment_key and count == 1
-        }
-        if actual != expected or any(
-            planned_cells[cell] != 1 for cell in expected
-        ):
-            raise BundleProtocolError(
-                "completed strategy does not cover each FormalPlan cell exactly once"
-            )
 
 
 def _verify_code_review(
@@ -318,15 +259,15 @@ def _verify_accepted_closure(
         ("TargetRunRef", closure.target_run_ref),
         ("TargetCommitRef", closure.target_commit_ref),
         ("VariantRunRef", closure.variant_run_ref),
-        ("EvaluationRef", closure.evaluation_ref),
         ("ProtocolVersionRef", closure.protocol_version_ref),
         ("AssetManifestRef", closure.asset_manifest_ref),
         ("ExecutionAttemptRef", closure.execution_attempt_ref),
         ("ExecutionFenceRef", closure.execution_fence_ref),
         ("ImplementationRevisionRef", closure.implementation_revision_ref),
-        ("measurement cell", closure.measurement_unit_key),
     ):
         _require_ref(value, name)
+    if closure.evaluation_attempt_ref is not None or closure.evaluation_ref is not None:
+        _require_ref(closure.evaluation_ref, "EvaluationRef")
     if (
         (closure.formal_measurement_accepted is not True and not (
             closure.formal_measurement_accepted is False
@@ -355,13 +296,6 @@ def _verify_accepted_closure(
         raise BundleProtocolError("measurement closure has invalid ExperimentKey coverage")
     if not set(closure.experiment_keys) <= set(briefs_by_key):
         raise BundleProtocolError("measurement closure references an unknown ExperimentKey")
-    for experiment_key in closure.experiment_keys:
-        if closure.measurement_unit_key not in (
-            briefs_by_key[experiment_key].required_measurement_unit_keys
-        ):
-            raise BundleProtocolError(
-                "measurement closure does not match its ExperimentBrief cell"
-            )
     if len(closure.checkpoint_artifact_refs) != len(
         set(closure.checkpoint_artifact_refs)
     ):
@@ -394,17 +328,6 @@ def _verify_accepted_closure(
             closure.execution_attempt_ref,
             "root completion receipt",
         )
-    closure_bindings = _binding_map(closure.held_fixed_bindings)
-    expected_slots = {
-        slot
-        for experiment_key in closure.experiment_keys
-        for slot in briefs_by_key[experiment_key].held_fixed_slots
-    }
-    if set(closure_bindings) != expected_slots:
-        raise BundleProtocolError(
-            "measurement closure does not bind every held-fixed slot exactly once"
-        )
-
     for binding, subject_ref, name in (
         (
             closure.variant_run_input_binding,
@@ -543,66 +466,20 @@ def _result_sets(
     plan: FormalPlan,
     accepted: Mapping[str, AcceptedMeasurementClosure],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return realized and remaining ExperimentKeys from accepted cells only."""
+    """Return realized ExperimentKeys from accepted closures without a cell matrix."""
 
     briefs_by_key = _briefs_by_key(plan)
-    required_by_experiment = {
-        brief.experiment_key: set(brief.required_measurement_unit_keys)
-        for brief in plan.briefs
-    }
-    accepted_cells: Counter[tuple[str, str]] = Counter()
-    held_fixed_by_experiment: dict[str, dict[str, str]] = {}
-    identities: dict[str, set[str]] = {
-        "TargetCommit": set(),
-        "EvaluationAttempt": set(),
-        "MetricResult": set(),
-    }
+    target_commits: set[str] = set()
+    realized: set[str] = set()
     for target_ref, closure in accepted.items():
         if target_ref != closure.target_ref:
             raise BundleProtocolError("accepted closure mapping changed its TargetRef")
         _verify_accepted_closure(closure, briefs_by_key)
-        for name, value in (
-            ("TargetCommit", closure.target_commit_ref),
-            ("EvaluationAttempt", closure.evaluation_attempt_ref),
-            ("MetricResult", closure.metric_result_ref),
-        ):
-            if value is None:
-                continue
-            if value in identities[name]:
-                raise BundleProtocolError(f"two Targets selected one {name}")
-            identities[name].add(value)
-        for experiment_key in closure.experiment_keys:
-            accepted_cells[(experiment_key, closure.measurement_unit_key)] += 1
-            closure_bindings = _binding_map(closure.held_fixed_bindings)
-            established = held_fixed_by_experiment.setdefault(experiment_key, {})
-            for slot in briefs_by_key[experiment_key].held_fixed_slots:
-                previous_revision = established.setdefault(
-                    slot,
-                    closure_bindings[slot],
-                )
-                if previous_revision != closure_bindings[slot]:
-                    raise BundleProtocolError(
-                        "accepted closures drifted a held-fixed semantic slot"
-                    )
-
-    duplicates = [cell for cell, count in accepted_cells.items() if count != 1]
-    if duplicates:
-        raise BundleProtocolError("one measurement cell has multiple accepted closures")
-    accepted_by_experiment = {
-        experiment_key: {
-            unit
-            for key, unit in accepted_cells
-            if key == experiment_key
-        }
-        for experiment_key in required_by_experiment
-    }
-    realized = {
-        experiment_key
-        for experiment_key, required_units in required_by_experiment.items()
-        if required_units == accepted_by_experiment[experiment_key]
-    }
-    remaining = set(required_by_experiment) - realized
-    return tuple(sorted(realized)), tuple(sorted(remaining))
+        if closure.target_commit_ref in target_commits:
+            raise BundleProtocolError("two Targets selected one TargetCommit")
+        target_commits.add(closure.target_commit_ref)
+        realized.update(closure.experiment_keys)
+    return tuple(sorted(realized)), ()
 
 
 def _freeze_refs(values: Iterable[str], name: str) -> tuple[str, ...]:
@@ -624,7 +501,10 @@ def _verify_report_gate(
     active_target_refs: tuple[str, ...],
     pending_submission_refs: tuple[str, ...],
     outcome_unknown_refs: tuple[str, ...],
+    *,
+    replan_synthesis: BundleReplanBasis | None = None,
 ) -> None:
+    del realized, remaining, all_experiment_keys
     if disposition not in {"realized", "blocked", "replan_required"}:
         raise BundleProtocolError("Bundle report disposition is invalid")
     if active_target_refs or pending_submission_refs or outcome_unknown_refs:
@@ -636,20 +516,16 @@ def _verify_report_gate(
     if disposition == "blocked":
         if not blocker_refs:
             raise BundleProtocolError("blocked disposition lacks a blocker")
-        if semantic_change_required:
+        if semantic_change_required or replan_synthesis is not None:
             raise BundleProtocolError("technical blocker is not semantic replan")
         return
     if disposition == "realized":
-        if set(realized) != all_experiment_keys or remaining:
-            raise BundleProtocolError(
-                "realized disposition does not cover every ExperimentBrief"
-            )
-        if semantic_change_required:
+        if semantic_change_required or replan_synthesis is not None:
             raise BundleProtocolError("realized disposition carries semantic changes")
         return
-    if not remaining or not semantic_change_required:
+    if not semantic_change_required and replan_synthesis is None:
         raise BundleProtocolError(
-            "replan disposition lacks remaining work or required semantic change"
+            "replan disposition lacks required semantic change"
         )
 
 
@@ -695,21 +571,14 @@ def _closed_semantic_replan_payload(
     expected_barrier_targets = {
         target_by_label[label] for label in unresolved_labels
     }
-    if set(semantic_barriers) != expected_barrier_targets:
+    if not semantic_barriers or not set(semantic_barriers) <= expected_barrier_targets:
         return None
 
-    _realized, remaining_keys = _result_sets(plan, accepted)
-    remaining_key_set = set(remaining_keys)
-    barrier_key_set = {
-        experiment_key
-        for barrier in semantic_barriers.values()
-        for experiment_key in barrier.experiment_keys
-    }
-    if not remaining_key_set or barrier_key_set != remaining_key_set:
-        raise BundleProtocolError(
-            "semantic barriers do not exactly cover remaining ExperimentKeys"
-        )
-
+    barrier_labels = sorted(
+        label
+        for label in unresolved_labels
+        if target_by_label[label] in semantic_barriers
+    )
     expected_route_refs: set[str] = set()
     actual_route_refs: set[str] = set()
     required_changes: set[str] = set()
@@ -719,7 +588,7 @@ def _closed_semantic_replan_payload(
     reconciliations_by_operation: dict[str, tuple[str, ReceiptProof]] = {}
     reconciliation_receipt_subjects: dict[str, str] = {}
 
-    for label in sorted(unresolved_labels):
+    for label in barrier_labels:
         candidate = candidates[label]
         target_ref = target_by_label[label]
         barrier = semantic_barriers[target_ref]
@@ -800,6 +669,8 @@ def _build_report(
     active_target_refs: Iterable[str] = (),
     pending_submission_refs: Iterable[str] = (),
     outcome_unknown_refs: Iterable[str] = (),
+    target_outcomes: Iterable[BundleReportTargetOutcome] = (),
+    replan_synthesis: BundleReplanBasis | None = None,
 ) -> BundleReport:
     """Build an immutable disposition candidate; never advance the Stage."""
 
@@ -864,19 +735,21 @@ def _build_report(
         frozen_active,
         frozen_pending,
         frozen_unknown,
+        replan_synthesis=replan_synthesis,
     )
     closures = tuple(accepted.values())
+    frozen_outcomes = tuple(target_outcomes)
+    for outcome in frozen_outcomes:
+        _validate_projection(outcome, "BundleReportTargetOutcome")
+    if replan_synthesis is not None:
+        _validate_projection(replan_synthesis, "BundleReplanBasis")
     provenance = tuple(
         sorted(
             (
                 closure.target_commit_ref,
                 tuple(
                     sorted(
-                        {
-                            binding.implementation_revision_ref
-                            for binding in closure.held_fixed_bindings
-                        }
-                        | {closure.implementation_revision_ref}
+                        {closure.implementation_revision_ref}
                         | set(closure.implementation_provenance_refs)
                     )
                 ),
@@ -917,10 +790,10 @@ def _build_report(
             sorted(closure.target_commit_ref for closure in closures)
         ),
         accepted_evaluation_attempt_refs=tuple(
-            sorted(closure.evaluation_attempt_ref for closure in closures if closure.evaluation_attempt_ref is not None)
+            sorted({closure.evaluation_attempt_ref for closure in closures if closure.evaluation_attempt_ref is not None})
         ),
         metric_result_refs=tuple(
-            sorted(closure.metric_result_ref for closure in closures if closure.metric_result_ref is not None)
+            sorted({closure.metric_result_ref for closure in closures if closure.metric_result_ref is not None})
         ),
         execution_attempt_refs=tuple(
             sorted(closure.execution_attempt_ref for closure in closures)
@@ -1011,6 +884,8 @@ def _build_report(
             )
         ),
         provenance=provenance,
+        target_outcomes=frozen_outcomes,
+        replan_synthesis=replan_synthesis,
     )
     validate_bundle_report(report)
     return report
@@ -1070,6 +945,8 @@ def build_report(
     active_target_refs: Iterable[str] = (),
     pending_submission_refs: Iterable[str] = (),
     outcome_unknown_refs: Iterable[str] = (),
+    target_outcomes: Iterable[BundleReportTargetOutcome] = (),
+    replan_synthesis: BundleReplanBasis | None = None,
 ) -> BundleReport:
     """Public production seam for an immutable Bundle disposition candidate."""
 
@@ -1090,6 +967,8 @@ def build_report(
         active_target_refs=active_target_refs,
         pending_submission_refs=pending_submission_refs,
         outcome_unknown_refs=outcome_unknown_refs,
+        target_outcomes=target_outcomes,
+        replan_synthesis=replan_synthesis,
     )
 
 

@@ -931,26 +931,45 @@ class CreationBasisMemory:
         return {**page, "content": content}
 
     @staticmethod
-    def _retained_original_files(basis, reference_ref):
-        return [{"material_key": item["material_key"], "relative_path": item["relative_path"],
-            "binding": item["binding"], "reader": {"operation": "research_memory.content.read",
-                "source_ref": item["binding"]["version_ref"], "version_ref": item["binding"]["version_ref"]}}
-            for item in basis["sources"] if item["binding"] is not None
-            and item.get("source", {}).get("kind") == "original_file"
-            and item["source"]["reference_ref"] == reference_ref]
+    def _retained_original_files(basis, reference_ref, source_quest_ref=None):
+        files = []
+        for item in basis["sources"]:
+            if (
+                item["binding"] is not None
+                and item.get("source", {}).get("kind") == "original_file"
+                and item["source"]["reference_ref"] == reference_ref
+            ):
+                reader = {
+                    "operation": "research_memory.content.read",
+                    "source_ref": item["binding"]["version_ref"],
+                    "version_ref": item["binding"]["version_ref"],
+                }
+                if source_quest_ref is not None:
+                    reader.setdefault("source_quest_ref", source_quest_ref)
+                files.append(
+                    {
+                        "material_key": item["material_key"],
+                        "relative_path": item["relative_path"],
+                        "binding": item["binding"],
+                        "reader": reader,
+                    }
+                )
+        return files
 
-    def source_views(self, basis):
+    def source_views(self, basis, *, source_quest_ref=None):
         views = []
         for source in basis["sources"]:
             binding = source["binding"]
             reader = ({"operation": "research_memory.content.read", "source_ref": binding["version_ref"], "version_ref": binding["version_ref"]}
                 if binding is not None else {"operation": "research_memory.creation_basis.read", "basis_ref": basis["basis_ref"],
                     "expected_basis_hash": basis["basis_hash"], "view": "source", "material_key": source["material_key"]})
+            if source_quest_ref is not None:
+                reader.setdefault("source_quest_ref", source_quest_ref)
             view = {**source, "reader": reader}
             reference = source.get("reference", {})
             if binding is None and reference.get("source", {}).get("kind") == "directory":
                 view.update(reader=None, read_status="directory_reference",
-                    retained_files=self._retained_original_files(basis, reference["reference_ref"]))
+                    retained_files=self._retained_original_files(basis, reference["reference_ref"], source_quest_ref=source_quest_ref))
             if basis.get("input_identity") is not None:
                 view["coverage"] = {**source["coverage"], "read_ranges": [
                     self.citation_view(basis, item) for item in source["coverage"]["read_ranges"]]}
@@ -1113,7 +1132,8 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
                 entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=min(int(arguments.get("limit", 8192)), 65536))
             # Preserve page offset_unit if supplied (e.g. "utf8_bytes" or "bytes"); default to raw "bytes".
             return {"offset_unit": "bytes", **page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
-        value = {"understanding": memory.creation_bases.understanding_view(basis), "sources": memory.creation_bases.source_views(basis),
+        value = {"understanding": memory.creation_bases.understanding_view(basis),
+            "sources": memory.creation_bases.source_views(basis, source_quest_ref=arguments.get("source_quest_ref")),
             "corrections": basis["corrections"], "search_assessment": basis["search_assessment"],
             "literature_snapshot": basis["literature_snapshot"], "predecessor": basis["predecessor"],
             "applicability": basis.get("applicability"), "inherited_literature": basis.get("inherited_literature", []),

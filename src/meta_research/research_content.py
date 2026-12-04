@@ -177,7 +177,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref, entry_pa
             raise
         value = {
             "understanding": memory.creation_bases.understanding_view(basis),
-            "sources": memory.creation_bases.source_views(basis),
+            "sources": memory.creation_bases.source_views(basis, source_quest_ref=reader_source_quest_ref),
             "corrections": basis["corrections"],
             "search_assessment": basis["search_assessment"],
             "literature_snapshot": basis["literature_snapshot"],
@@ -777,7 +777,8 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
             ) or str(item.get("record_ref") or "")
             items.append(item)
     next_offset = offset + limit if offset + limit < len(filtered) else None
-    return {"items": items, "offset": offset, "next_offset": next_offset, "query_revision": query_revision_token,
+    return {"items": items, "offset": offset, "limit": limit, "offset_unit": "items",
+            "next_offset": next_offset, "query_revision": query_revision_token,
             **page_state(items, next_offset, offset=offset, query=query)}
 
 
@@ -875,7 +876,7 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                     source_quest_ref=selected_quest, **arguments)
             except OwnerConflict as error:raise SemanticMcpError(error.code, error.details) from error
         properties={"source_quest_ref":{"type":"string","minLength":1,"maxLength":256}, "query":{"type":"string","maxLength":1024},"offset":{"type":"integer","minimum":0},
-                    "limit":{"type":"integer","minimum":1,"maximum":100},
+                    "limit":{"type":"integer","minimum":1,"maximum":100,"default":12 if reader is discover_literature else 50},
                     "query_revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}
         if reader is discover_questions:properties["entry_kind"]={"type":"string","enum":["questions","quests"]}
         if reader is discover_literature:properties["record_ref"]={"type":"string","minLength":1,"maxLength":1024}

@@ -392,7 +392,7 @@ class ResearchDatasetOwnerMixin:
                 items = [self._dataset_record(operation, entry[2]) for entry in scored[offset:offset + limit]]
         next_offset = offset + len(items) if offset + len(items) < total else None
         return {"kind": operation, "items": items, "total": total, "offset": offset,
-                "limit": limit, "next_offset": next_offset, "query_revision":revision,
+                "limit": limit, "offset_unit": "items", "next_offset": next_offset, "query_revision":revision,
                 **page_state(items,next_offset,offset=offset,query=query)}
 
     def _verify_dataset_asset(self, binding, *, current):

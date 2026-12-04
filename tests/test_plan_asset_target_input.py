@@ -37,8 +37,10 @@ class _InputBundle(_CurrentBindingBundleSkill):
 
     def _target_plan(self, request):
         document = super()._target_plan(request)
-        document["initial_strategy_update"]["candidates"][0]["candidate"][
-            "direct_accepted_input_asset_refs"] = [self.source_ref]
+        cand = document["initial_strategy_update"]["candidates"][0]["candidate"]
+        cand["code_changed"] = True
+        cand["implementation_revision_ref"] = None
+        cand["direct_accepted_input_asset_refs"] = [self.source_ref]
         return document
 
 

@@ -17,14 +17,28 @@ def _scope(agent_runtime, context, *, reconcile=False):
     return scope
 
 
+def reconcile_environment_operation(
+    *, graph, agent_runtime, context, action: str, effect_id: str
+) -> dict[str, object]:
+    try:
+        key = context.environment_effect_key(effect_id)
+        _scope(agent_runtime, context, reconcile=True)
+        result = graph.reconcile_environment_operation(operation=action, idempotency_key=key)
+        return {"status": "not_found" if result is None else "accepted", "result": result}
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+
+
 def environment_operations(graph, agent_runtime, human_collaboration=None):
+    from meta_research.asset_lifecycle_operations import ASSET_BINDING_SCHEMA
+
     string = {"type": "string", "minLength": 1, "maxLength": 1024}
     schemas = {
         "register": ({"semantic_key": string, "name": string, "source": string,
                       "meaning": {"type": "string", "minLength": 1, "maxLength": 65536},
                       "metadata": {"type": "object"}, "source_environment_ref": string,
                       "selections": {"type": "array", "maxItems": 256, "items": {
-                          "type": "object", "properties": {"asset_binding": {"type": "object"},
+                          "type": "object", "properties": {"asset_binding": ASSET_BINDING_SCHEMA,
                               "path": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096}},
                           "required": ["asset_binding", "path"], "additionalProperties": False}}},
                      ["semantic_key", "name", "meaning", "source"]),
@@ -94,24 +108,19 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
     for action, (properties, required) in schemas.items():
         name = "research_graph.environments." + action
         operations.append(SemanticOperation(semantic_operation_id=name, owning_module="research_graph",
-            description=descriptions[action], access_mode="effect", reconciliation_operation_id=name + ".reconcile",
+            description=descriptions[action] + " Use effects.reconcile with this operation_id and effect_id if an acknowledgement is uncertain.",
+            access_mode="effect", reconciliation_operation_id="effects.reconcile",
             input_schema={"type": "object", "properties": {**properties,
                 "effect_id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "notes": {"type": "string", "maxLength": 65536}}, "required": ["effect_id", *required], "additionalProperties": False},
             output_schema={"type": "object"},
             handler=lambda context, arguments, action=action: effect(context, arguments, action, False)))
-        operations.append(SemanticOperation(semantic_operation_id=name + ".reconcile", owning_module="research_graph",
-            description="Read the original Environment effect after a lost response or Root recovery; keep the same effect_id.",
-            access_mode="reconcile", input_schema={"type": "object", "properties": {
-                "effect_id": {"type": "string", "minLength": 1, "maxLength": 128}}, "required": ["effect_id"], "additionalProperties": False},
-            output_schema={"type": "object"},
-            handler=lambda context, arguments, action=action: effect(context, arguments, action, True)))
     operations.append(SemanticOperation(semantic_operation_id="research_graph.environments.page", owning_module="research_graph",
         description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 分页发现本 Quest 登记或使用的 Environment。query 按语义搜索含义/来源（可与 question_ref 组合筛选某问题关联的环境），semantic_key 查看同资源不可变快照，environment_ref 或 question_ref 查看用途（其余过滤模式互斥）。有 selections 时使用 selection_readers 的准确 content.read 参数；entry_path 相对于所选范围，selection_ref 可作为 Target 的 direct_accepted_input_asset_refs。整个资产的 reader.selection_path 为 null。用 next_offset/query_revision 续页并保持过滤与limit；research_query_changed 后从0重开，research_query_revision_required 表示缺修订。result_state/scan_complete 区分空结果与扫描结束。物理设备、服务或现成目录可仅有资源说明，hash不证明实体状态。",
         input_schema={"type": "object", "properties": {"source_quest_ref": string, "query": {"type": "string", "maxLength": 1024},
             "semantic_key": string, "environment_ref": string, "question_ref": string,
             "query_revision": {"type":"string","pattern":"^[0-9a-f]{64}$"},
-            "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
+            "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
             "additionalProperties": False}, output_schema={"type": "object"},
         handler=lambda context, arguments: read(context, arguments, True)))
     operations.append(SemanticOperation(semantic_operation_id="research_graph.environments.read", owning_module="research_graph",
@@ -125,4 +134,15 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
 def _carry_selection_quest(record, source_quest_ref):
     if source_quest_ref is not None and record is not None:
         for item in record.get("selection_readers", []):
-            item["reader"] = {**item["reader"], "source_quest_ref": source_quest_ref}
+            reader = dict(item["reader"])
+            if isinstance(reader.get("arguments"), dict):
+                args = dict(reader["arguments"])
+                args.setdefault("source_quest_ref", source_quest_ref)
+                reader["arguments"] = args
+            elif isinstance(reader.get("args"), dict):
+                args = dict(reader["args"])
+                args.setdefault("source_quest_ref", source_quest_ref)
+                reader["args"] = args
+            else:
+                reader.setdefault("source_quest_ref", source_quest_ref)
+            item["reader"] = reader

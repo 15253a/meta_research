@@ -130,113 +130,79 @@ _RESEARCH_GRAPH_READ_OPERATION_IDS: tuple[str, ...] = (
     "research_graph.literature.read",
     "research_memory.assets.page",
     "research_memory.assets.lifecycle",
-    "research_memory.assets.current",
 )
 
 _RESEARCH_GRAPH_WRITE_OPERATION_IDS: tuple[str, ...] = (
     "research_memory.assets.intake",
-    "research_memory.assets.intake.reconcile",
-    "research_memory.assets.retire",
-    "research_memory.assets.retire.reconcile",
-    "research_graph.artifact_roles.adjust",
-    "research_graph.artifact_roles.adjust.reconcile",
     "research_graph.datasets.register",
-    "research_graph.datasets.register.reconcile",
     "research_graph.datasets.register_version",
-    "research_graph.datasets.register_version.reconcile",
     "research_graph.datasets.reference",
-    "research_graph.datasets.reference.reconcile",
     "research_graph.datasets.derive",
-    "research_graph.datasets.derive.reconcile",
     "research_graph.environments.register",
-    "research_graph.environments.register.reconcile",
     "research_graph.environments.reference",
-    "research_graph.environments.reference.reconcile",
     "research_graph.literature.register",
-    "research_graph.literature.register.reconcile",
     "research_graph.literature.reference",
-    "research_graph.literature.reference.reconcile",
 )
 
 _RESEARCH_ACQUISITION_OPERATION_IDS: tuple[str, ...] = (
     "agent_runtime.acquisition.request",
-    "agent_runtime.acquisition.request.reconcile",
 )
 
-_STAGE_SHARED_OPERATION_IDS: tuple[str, ...] = (
-    "assistant.content.generate",
+_STAGE_BASE_OPERATION_IDS: tuple[str, ...] = (
+    "effects.reconcile",
+    "human_request.open",
+    "research_memory.creation_basis.read",
     "advancement_engine.research_time.read",
     *GUIDANCE_OPERATION_IDS,
     *GOAL_OPERATION_IDS,
     *_RESEARCH_GRAPH_READ_OPERATION_IDS,
-    *_RESEARCH_GRAPH_WRITE_OPERATION_IDS,
     *_RESEARCH_ACQUISITION_OPERATION_IDS,
     "research_memory.research_notes.read",
+)
+
+_UPSTREAM_STAGE_OPERATION_IDS: tuple[str, ...] = (
+    *_STAGE_BASE_OPERATION_IDS,
     "research_memory.stage_context.read",
+    "research_graph.question_relations.record",
+    *_RESEARCH_GRAPH_WRITE_OPERATION_IDS,
 )
 
 ROOT_ROLE_OPERATION_DELTAS: dict[RootAgentKind, tuple[str, ...]] = {
     "deepfetch": (
+        "effects.reconcile",
+        "human_request.open",
+        "research_memory.creation_basis.read",
         "deepfetch_source_action",
         *_RESEARCH_ACQUISITION_OPERATION_IDS,
         "research_graph.questions.page",
         "research_graph.literature.page",
         "research_graph.literature.read",
     ),
-    "acquisition": (),
+    "acquisition": (
+        "effects.reconcile",
+        "human_request.open",
+    ),
     "companion": (
         "assistant.content.generate",
-        *_RESEARCH_GRAPH_READ_OPERATION_IDS,
-        "research_memory.stage_context.read",
+        "research_memory.creation_basis.read",
+        *(
+            op
+            for op in _RESEARCH_GRAPH_READ_OPERATION_IDS
+        ),
     ),
-    "idea": (
-        *_STAGE_SHARED_OPERATION_IDS,
-        "research_graph.question_relations.record",
-        "research_graph.question_relations.record.reconcile",
-    ),
-    "plan": (
-        *_STAGE_SHARED_OPERATION_IDS,
-        "research_graph.question_relations.record",
-        "research_graph.question_relations.record.reconcile",
-        "research_graph.plan_evidence.page",
-        "research_memory.plan_evidence.read",
-    ),
-    "bundle": (
-        *_STAGE_SHARED_OPERATION_IDS,
-        "research_graph.question_relations.record",
-        "research_graph.question_relations.record.reconcile",
-        "advancement_engine.bundle_stage_run.observe",
-        "advancement_engine.bundle_exhaustion.submit",
-        "advancement_engine.bundle_exhaustion.reconcile",
-        "agent_runtime.bundle_run_binding.observe",
-        "research_memory.implementation_content.accept",
-        "research_memory.implementation_content.accept.reconcile",
-        "research_memory.implementation_content.read",
-        "research_graph.target_launch_request.read",
-        "agent_runtime.target_work.request",
-        "agent_runtime.target_work.request.reconcile",
-        "agent_runtime.target_frontier.read",
-        "agent_runtime.bundle_inbox.read",
-    ),
+    "idea": _UPSTREAM_STAGE_OPERATION_IDS,
+    "plan": _UPSTREAM_STAGE_OPERATION_IDS,
+    "bundle": _UPSTREAM_STAGE_OPERATION_IDS,
     "target": (
-        *_STAGE_SHARED_OPERATION_IDS,
-        "agent_runtime.target_run.observe",
+        *_STAGE_BASE_OPERATION_IDS,
         "agent_runtime.target_run.progress",
+        "assistant.content.generate",
     ),
-    "reasoning": (
-        *_STAGE_SHARED_OPERATION_IDS,
-        "research_graph.question_relations.record",
-        "research_graph.question_relations.record.reconcile",
-        "advancement_engine.reasoning_stage_run.observe",
-        "research_memory.reasoning_evidence.read",
-        "research_graph.reasoning_context.read",
-    ),
+    "reasoning": _UPSTREAM_STAGE_OPERATION_IDS,
 }
 
-# Every native Session receives one discoverable Semantic MCP catalog. Operation
-# handlers retain their Owner and scope checks, so visibility does not grant a
-# cross-stage effect. Companion therefore sees the same contracts while its
-# formal effects remain rejected by the gateway before a handler runs.
+# Union of all per-role operations for structural reference. Each role channel
+# only receives its own exact delta plus the 4 common read-only operations.
 ALL_ROOT_ROLE_OPERATION_IDS: tuple[str, ...] = tuple(dict.fromkeys(
     operation_id
     for root_kind in ROOT_AGENT_KINDS
@@ -1038,11 +1004,10 @@ def root_operation_catalog(
         )
     ):
         raise ValueError("root_common_operation_catalog_invalid")
-    delta = ALL_ROOT_ROLE_OPERATION_IDS
+    delta = ROOT_ROLE_OPERATION_DELTAS[root_kind]
     overlap = set(common_operation_ids) & set(delta)
     if overlap:
         raise ValueError("root_operation_catalog_overlap")
-    # Give every native Session one complete catalog and a common suffix seam.
     return (*delta, *common_operation_ids)
 
 

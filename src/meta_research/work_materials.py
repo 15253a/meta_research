@@ -13,7 +13,7 @@ from sqlalchemy import text
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json, new_ref
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 from meta_research.work_material_contract import WORK_MATERIAL_OPERATION_IDS, CREATION_MATERIAL_OPERATION_IDS
-from meta_research.material_processing import MaterialProcessingMixin, material_treatments, material_processing_operations
+from meta_research.material_processing import MaterialProcessingMixin, material_treatments
 
 
 @dataclass(frozen=True)
@@ -554,22 +554,17 @@ def material_operations(human):
                 return human.discover_work_materials(context=context, **arguments)
             if context.operation_id == WORK_MATERIAL_OPERATION_IDS[1]:
                 return human.read_work_material(context=context, **arguments)
-            if context.operation_id == CREATION_MATERIAL_OPERATION_IDS[2]:
-                return human.copy_creation_material(context=context, **arguments)
-            return human.reconcile_creation_copy(context=context, **arguments)
+            return human.copy_creation_material(context=context, **arguments)
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
     properties = {"reference_ref": {"type": "string", "maxLength": 96}, "path": {"type": "string", "maxLength": 4096}}
-    return (*material_processing_operations(human), SemanticOperation(WORK_MATERIAL_OPERATION_IDS[0], "human_collaboration",
+    return (SemanticOperation(WORK_MATERIAL_OPERATION_IDS[0], "human_collaboration",
         "Discover saved work material references visible to this actual root and eligible earlier work. Human directory references stay read-only and visible to current authorized roots throughout their Quest while their original receiver remains unchanged. A registered Quest Companion also sees submitted inputs for its Quest. Expand one original server directory at a time without preloading, hashing, copying or formal RM intake. Entries and unexpanded scope do not prove reading or understanding. Use observation_ref from an entry for a bounded read.", call,
         {"type": "object", "properties": {**properties, "cursor": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False}, {"type": "object"}),
         SemanticOperation(WORK_MATERIAL_OPERATION_IDS[1], "human_collaboration",
         "Read at most 65536 requested bytes from a saved server material reference. observation_ref is optional: when omitted, the server computes and returns the current observation_ref on-the-fly; when supplied, strict identity validation applies. Recheck original source identity and current root visibility. Returns UTF-8 or base64, exact byte interval, observation.observation_ref and EOF; records successful ranges and failures without claiming comprehension. No RM binding is required.", call,
         {"type": "object", "properties": {**properties, "observation_ref": {"type": "string", "minLength": 1}, "offset": {"type": "integer", "minimum": 0, "default": 0}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 65536}}, "required": ["reference_ref"], "additionalProperties": False}, {"type": "object"}),
         SemanticOperation(CREATION_MATERIAL_OPERATION_IDS[2], "human_collaboration",
-        "Copy one explicitly requested observed original file into independent editable work using the shared observed-file copier. Research roots write under .work-materials, outside Target's automatic output custody. Creation operations keep their isolated work. Reads bounded original ranges; default 1MiB, maximum8MiB; no directory recursion. Retry unchanged effect_id or reconcile; edited copies are never overwritten. Neither copies nor new outputs are automatically retained.", call,
+        "Copy one explicitly requested observed original file into independent editable work using the shared observed-file copier. Creation operations keep their isolated work. Reads bounded original ranges; default 1MiB, maximum 8MiB; no directory recursion. Retry unchanged effect_id or reconcile via effects.reconcile; edited copies are never overwritten. Neither copies nor new outputs are automatically retained.", call,
         {"type": "object", "properties": {**properties, "observation_ref": {"type": "string", "minLength": 1}, "effect_id": {"type": "string", "minLength": 1, "maxLength": 128}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 8388608}},
-         "required": ["reference_ref", "path", "observation_ref", "effect_id"], "additionalProperties": False}, {"type": "object"}, "effect", CREATION_MATERIAL_OPERATION_IDS[3]),
-        SemanticOperation(CREATION_MATERIAL_OPERATION_IDS[3], "human_collaboration",
-        "Read this creation operation's exact copy receipt. Pending or failed copies remain explicit; no implicit retry or replacement of edited work.", call,
-        {"type": "object", "properties": {"effect_id": {"type": "string", "minLength": 1, "maxLength": 128}}, "required": ["effect_id"], "additionalProperties": False}, {"type": "object"}, "reconcile"))
+         "required": ["reference_ref", "path", "observation_ref", "effect_id"], "additionalProperties": False}, {"type": "object"}, "effect", "effects.reconcile"))

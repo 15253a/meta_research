@@ -10,7 +10,7 @@ import pytest
 import meta_research.deepfetch as deepfetch_module
 from meta_research.deepfetch import CodexDeepFetchAdapter, DeepFetchUnavailable
 from test_deepfetch_adapter import (
-    PROTOTYPE_ACQUIRE,
+    DEFAULT_ACQUISITION_EFFECT,
     RecordingAcquisitionClient,
     _bind_acquisition,
     _request,
@@ -46,8 +46,20 @@ def _native_event(effect):
     }})
 
 
+def _wrapped_event(effect):
+    return json.dumps({"type": "item.completed", "item": {
+        "id": "native-acquisition-wrapped", "type": "mcp_tool_call",
+        "server": "meta_research", "tool": "tools.call",
+        "arguments": {"operation_id": "agent_runtime.acquisition.request", "arguments": effect},
+        "result": {}, "error": None, "status": "completed",
+    }})
+
+
 def test_captured_local_acquisition_arguments_preserve_exact_owner_target():
     assert deepfetch_module._native_acquisition_effects(_native_event(CAPTURED_EFFECT)) == (
+        CAPTURED_EFFECT,
+    )
+    assert deepfetch_module._native_acquisition_effects(_wrapped_event(CAPTURED_EFFECT)) == (
         CAPTURED_EFFECT,
     )
 
@@ -66,12 +78,12 @@ class _ProvidedNativeRunner(NativeAcquisitionRunner):
         return completed
 
 
-def _setup(tmp_path, monkeypatch, *, commit=True):
-    monkeypatch.setitem(PROTOTYPE_ACQUIRE["acquisition_request"]["targets"][0],
-                        "source_urls", CAPTURED_EFFECT["targets"][0]["source_urls"])
+def _setup(tmp_path, _monkeypatch, *, commit=True):
+    effect = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
+    effect["targets"][0]["source_urls"] = list(CAPTURED_EFFECT["targets"][0]["source_urls"])
     workspace = tmp_path / "provider"
     authority = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
-    runner = _ProvidedNativeRunner(workspace, authority, commit=commit)
+    runner = _ProvidedNativeRunner(workspace, authority, commit=commit, effect=effect)
     runner.emit_web_evidence = False
     adapter = _bind_acquisition(CodexDeepFetchAdapter(
         workspace, model_ref="gpt-test", process_runner=runner), authority)
@@ -114,7 +126,7 @@ def test_signed_result_before_checkpoint_recovers_local_effect_without_redispatc
 
 def test_local_uri_is_not_an_owner_commit(tmp_path, monkeypatch):
     adapter, request, authority, _runner = _setup(tmp_path, monkeypatch, commit=False)
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_acquisition_reattestation_required"):
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_provider_reconciliation_pending"):
         adapter.execute(request)
     assert authority.calls == []
 

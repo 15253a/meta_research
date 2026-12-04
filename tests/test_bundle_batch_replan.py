@@ -19,7 +19,6 @@ class _BatchReplan(_NoActionBundle):
         self.batches.append(request)
         self.basis = {
             "work_summary": "Preparation produced retained installation materials and a real technical-failure report, not optimizer performance evidence.",
-            "source_target_commit_refs": [item["commit_ref"] for item in request.target_commits],
             "limitations": ["No usable environment or frozen comparison configuration was obtained."],
             "unfinished_work": ["The comparison measurement cell remains unperformed."],
             "next_focus": "Reassess the preparation and comparison commitments using the retained materials in the next Plan.",
@@ -57,9 +56,11 @@ def test_typed_batch_replan_preserves_real_work_and_reaches_reasoning(tmp_path, 
         assert report is not None, "Typed batch replan did not reach a formal BundleReport"
         assert report.report.disposition == "replan_required"
         assert report.report.accepted_target_commit_refs == tuple(item.commit_ref for item in commits)
-        assert report.report.remaining_experiment_keys
-        assert provider.basis["work_summary"] in "\n".join(report.report.semantic_change_required)
-        assert provider.basis["next_focus"] in "\n".join(report.report.semantic_change_required)
+        assert report.report.remaining_experiment_keys == ()
+        assert report.report.target_outcomes
+        assert report.report.replan_synthesis is not None
+        assert report.report.replan_synthesis.work_summary == provider.basis["work_summary"]
+        assert report.report.replan_synthesis.next_focus == provider.basis["next_focus"]
         decision = owner.query_bundle_dispatch_decisions(run.run_ref)[-1]
         assert decision.action == "replan_required"
         assert decision.state["batch_replan"]["basis"] == provider.basis
@@ -77,7 +78,7 @@ def test_typed_batch_replan_preserves_real_work_and_reaches_reasoning(tmp_path, 
         runtime.close()
 
 
-@pytest.mark.parametrize("damage", ["foreign-commit", "stale-head", "wrong-unit", "active-unit"])
+@pytest.mark.parametrize("damage", ["stale-head", "wrong-unit", "active-unit"])
 def test_owner_rejects_unproven_batch_replan_source(tmp_path, damage):
     from meta_research.owners.common import OwnerConflict
 
@@ -94,10 +95,7 @@ def test_owner_rejects_unproven_batch_replan_source(tmp_path, damage):
             if decision.action == "replan_required":
                 break
         state = deepcopy(decision.state)
-        if damage == "foreign-commit":
-            state["target_commit_refs"] = ["foreign-commit"]
-            state["batch_replan"]["basis"]["source_target_commit_refs"] = ["foreign-commit"]
-        elif damage == "stale-head":
+        if damage == "stale-head":
             state["batch_replan"]["base_head_receipt"]["payload_hash"] = "f" * 64
         elif damage == "wrong-unit":
             state["batch_replan"]["provider_unit_ref"] = "not-the-completed-batch"
@@ -129,7 +127,6 @@ def test_real_batch_adapter_seals_and_replays_typed_synthesis(tmp_path):
     context_hash = "a" * 64
     initial = _target_plan(plan, context_hash)
     basis = {"work_summary": "Retained preparation artifacts do not establish optimizer performance.",
-             "source_target_commit_refs": ["target-commit:1"],
              "limitations": ["No verified comparison configuration."],
              "unfinished_work": ["The comparison cell remains unperformed."],
              "next_focus": "Reassess preparation in the successor Plan."}
@@ -194,92 +191,18 @@ def test_real_batch_adapter_seals_and_replays_typed_synthesis(tmp_path):
     assert calls.read_text().splitlines() == ["called"]
 
 
-@pytest.mark.parametrize("full_prose", [False, True])
-def test_nullable_batch_contract_roundtrips_strict_wire_documents(full_prose):
+def test_nullable_batch_contract_roundtrips_strict_wire_documents():
     from meta_research.bundle_skill import _target_batch_schema, _schema_template_request
-    from meta_research.bundle_output_assembly import full_prose_output_schema
     from meta_research.idea_skill import _compile_codex_output_schema, _decode_codex_provider_output
-    from test_bundle_skill_adapter import _plan_document, _target_plan, _provider_wire_value
+    from test_bundle_output_assembly import _compact
+    from test_bundle_skill_adapter import _plan_document, _provider_wire_value, _target_plan
 
     schema = _target_batch_schema(_schema_template_request())
-    if full_prose:
-        schema = full_prose_output_schema(schema)
-    strategy = deepcopy(_target_plan(_plan_document(), "a" * 64)["initial_strategy_update"])
-    strategy.update(revision=2, notes="")
+    strategy = _compact({"target_plan": _target_plan(_plan_document(), "a" * 64)})["target_plan"]["initial_strategy_update"]
+    strategy.update(strategy_complete=True, notes="")
     output = {"action": "propose_targets", "strategy_update": strategy,
               "replan_basis": None, "rationale": "The next candidate addresses an unfinished cell."}
     wire = _provider_wire_value(output, _compile_codex_output_schema(schema))
     assert wire["replan_basis"] is None
     assert isinstance(wire["strategy_update"]["candidates"][0]["measurement_contract"]["baseline_forward_contract"], str)
     assert _decode_codex_provider_output(wire, schema) == output
-
-
-def test_real_cf6_batch_binding_renews_after_formal_pause_resume(tmp_path, monkeypatch):
-    """Derive old schemas from cf6 code, with shared resources held current.
-
-    This isolates the adapter/schema/helper transition; complete installed
-    release bindings are separately checked by the deployment probes.
-    """
-    import hashlib
-    import os
-    import sys
-    import types
-    from pathlib import Path
-    import meta_research.bundle_skill as current_module
-    from test_bundle_no_action_coordination import _rejected_batch
-    from test_bundle_strategy_revision import _coordinate
-    from test_bundle_skill_adapter import _fake_codex
-    from test_quest_research_time import _control
-
-    source_path = os.environ.get("BATCH_REPLAN_BASELINE_BUNDLE_SKILL")
-    if not source_path:
-        pytest.skip("Requires the immutable cf6 release source supplied by the bounded acceptance runner")
-    old_source = Path(source_path).read_bytes()
-    assert b"class BundleTargetBatchResult" in old_source and b"replan_basis" not in old_source
-    historical_module = types.ModuleType("meta_research._cf6_bundle_skill_for_test")
-    historical_module.__file__ = current_module.__file__
-    monkeypatch.setitem(sys.modules, historical_module.__name__, historical_module)
-    exec(compile(old_source, str(source_path), "exec"), historical_module.__dict__)
-    original_hash = historical_module._file_sha256
-    historical_module._file_sha256 = lambda path: (
-        hashlib.sha256(old_source).hexdigest() if path.name == "bundle_skill.py" else original_hash(path))
-    historical = [True]
-    executable = str(_fake_codex(tmp_path / "binding-codex"))
-
-    def binding(provider):
-        module = historical_module if historical[0] else current_module
-        adapter = module.CodexBundleSkillAdapter(tmp_path / "binding", executable=executable)
-        adapter.bind_full_conformance_authority(provider._authority)
-        return adapter.runtime_binding()
-
-    monkeypatch.setattr(_NoActionBundle, "runtime_binding", binding)
-    runtime, provider, run, graph, _commits, _feedback = _rejected_batch(tmp_path, "wait")
-    try:
-        _coordinate(runtime, provider)
-        owner = runtime.owners.agent_runtime
-        run = owner.query_bundle_stage_run(run.request_ref)
-        old_execution = owner.query_bundle_attempt_execution(graph.submission_ref)
-        _control(runtime, graph.quest_ref, "pause", "batch-contract-upgrade-pause")
-        root = runtime.data_root.root
-        runtime.close()
-        historical[0] = False
-        runtime = _current_bundle_runtime(root, bundle_skill=provider)
-        owner = runtime.owners.agent_runtime
-        new_binding = provider.runtime_binding()
-        old_resources, new_resources = set(run.runtime_binding.resource_bindings), set(new_binding.resource_bindings)
-        for prefix in ("output-schema:target-batch@", "output-schema:target-batch-full@"):
-            assert {r for r in old_resources if r.startswith(prefix)} != {r for r in new_resources if r.startswith(prefix)}
-        assert not any(r.startswith("adapter-source:meta_research.bundle_batch_replan@") for r in old_resources)
-        assert any(r.startswith("adapter-source:meta_research.bundle_batch_replan@") for r in new_resources)
-        _control(runtime, graph.quest_ref, "resume", "batch-contract-upgrade-resume")
-        for _ in range(8):
-            runtime.bundle_stage.process_once()
-            current = owner.query_bundle_stage_run(run.request_ref)
-            if current.runtime_binding == new_binding:
-                break
-        assert current.runtime_binding == new_binding
-        assert current.run_ref == run.run_ref and current.root_session_ref == run.root_session_ref
-        assert current.native_session_ref == run.native_session_ref and current.attempt_ref != run.attempt_ref
-        assert owner.query_bundle_attempt_execution(graph.submission_ref) == old_execution
-    finally:
-        runtime.close()

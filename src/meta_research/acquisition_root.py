@@ -421,7 +421,7 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
             + phase_instruction
             + "\n普通笔记保留路径、适用条件与失败弯路，凭据留受控配置；笔记不建立跨账号授权。\n"
             "若需要人处理访问，调用 human_request.open 并核对正式回执；waiting_user"
-            "或求助文本不代表已投递。收到回应先沿原 effect 调用 human_request.open.reconcile，"
+            "或求助文本不代表已投递。收到回应先沿原 effect_id 调用 effects.reconcile(operation_id='human_request.open', effect_id=...)，"
             "读取回应并复验连接，再接续未完成项。未知效果先检查既有 manifest／产物／操作。\n"
             f"Nature Downloader installed source: {skill_path.resolve()}\n"
             "脚本与相对链接均相对此目录；原生 shell/file 工具可直接运行脚本。"

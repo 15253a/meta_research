@@ -90,6 +90,35 @@ class BundleTargetCandidateOwnerProofVerifier:
             receipt_subject_ref=receipt.subject_ref,
         )
 
+    def verify_implementation_revision_ref(
+        self,
+        *,
+        quest_ref: str,
+        implementation_revision_ref: str,
+    ) -> None:
+        accepted = self._research_memory.query_implementation_content(
+            implementation_revision_ref
+        )
+        if accepted is not None:
+            return
+        query_quest_impl = getattr(
+            self._research_graph,
+            "query_accepted_implementation_revision_in_quest",
+            None,
+        )
+        if callable(query_quest_impl) and query_quest_impl(
+            quest_ref=quest_ref,
+            implementation_revision_ref=implementation_revision_ref,
+        ):
+            return
+        raise OwnerConflict(
+            "target_candidate_implementation_revision_unverified",
+            {
+                "implementation_revision_ref": implementation_revision_ref,
+                "quest_ref": quest_ref,
+            },
+        )
+
 
 def _require_current_receipt(
     receipt: ReceiptProof,

@@ -14,7 +14,6 @@ from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 QUESTION_RELATION_OPERATION_IDS = (
     "research_graph.question_relations.read",
     "research_graph.question_relations.record",
-    "research_graph.question_relations.record.reconcile",
 )
 
 QUESTION_HISTORY_OPERATION_ID = "research_graph.question_history.read"
@@ -109,12 +108,12 @@ class QuestionRelationOwnerMixin:
                               {key: values[key] for key in ("relation_ref", "quest_ref", "left_question_ref", "right_question_ref", "source_run_ref")})
         return {**values, "kind": kind}
 
-    def query_question_relations(self, *, quest_ref, question_ref=None, offset=0,
+    def query_question_relations(self, *, quest_ref, question_ref=None, offset=0, limit=12,
                                  source_run_ref=None, effect_id=None, query_revision=None):
-        if type(offset) is not int or offset < 0:
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise OwnerConflict("question_relation_page_invalid")
         parameters = {"quest_ref": quest_ref, "question_ref": question_ref, "offset": offset,
-                      "source_run_ref": source_run_ref, "effect_id": effect_id}
+                      "limit_plus_one": limit + 1, "source_run_ref": source_run_ref, "effect_id": effect_id}
         where = "quest_ref=:quest_ref"
         if question_ref is not None:
             question = _question(self, question_ref)
@@ -129,14 +128,15 @@ class QuestionRelationOwnerMixin:
                 + where + " ORDER BY relation_ref"), parameters).all()
             token = bind_page({"operation": "question_relations", "quest_ref": quest_ref,
                                "question_ref": question_ref, "source_run_ref": source_run_ref,
-                               "effect_id": effect_id}, [list(row) for row in revisions],
+                               "effect_id": effect_id, "limit": limit}, [list(row) for row in revisions],
                               offset=offset, query_revision=query_revision)
             rows = connection.execute(text("SELECT * FROM rg_question_relations WHERE " + where
-                + " ORDER BY created_at,relation_ref LIMIT 13 OFFSET :offset"), parameters).all()
-        items = [_relation(row) for row in rows[:12]]
-        next_offset = offset + 12 if len(rows) > 12 else None
-        return {"items": items, "offset": offset, "query_revision": token,
-                "next_offset": next_offset, **page_state(items, next_offset, offset=offset)}
+                + " ORDER BY created_at,relation_ref LIMIT :limit_plus_one OFFSET :offset"), parameters).all()
+        items = [_relation(row) for row in rows[:limit]]
+        next_offset = offset + limit if len(rows) > limit else None
+        return {"items": items, "offset": offset, "limit": limit, "offset_unit": "items",
+                "query_revision": token, "next_offset": next_offset,
+                **page_state(items, next_offset, offset=offset)}
 
 
 def _relation(row):
@@ -161,12 +161,17 @@ def _question(owner, question_ref):
         raise
 
 
-def _read_scope(agent_runtime, context, *, allowed_root_kinds=None):
+def _read_scope(agent_runtime, context, *, allowed_root_kinds=None, reconcile=False):
     """Verify a bound Root's scope; reads admit any root, effects pass stage roots."""
     allowed = ROOT_AGENT_KINDS if allowed_root_kinds is None else allowed_root_kinds
     if context.root_kind not in allowed:
         raise OwnerConflict("question_relation_scope_invalid")
-    scope = agent_runtime.verify_root_agent_runtime_scope(
+    verify = (
+        agent_runtime.verify_root_agent_human_request_reconcile_scope
+        if reconcile
+        else agent_runtime.verify_root_agent_runtime_scope
+    )
+    scope = verify(
         root_kind=context.root_kind, run_ref=context.run_ref,
         attempt_ref=context.attempt_ref, root_session_ref=context.root_session_ref,
         fence_ref=context.fence_ref, runtime_binding_hash=context.capability_binding_hash)
@@ -229,7 +234,18 @@ def question_history_operations(*, research_graph, agent_runtime, human_collabor
                     for stage in cycle["stages"]:
                         for key in ("reader", "basis_reader"):
                             if key in stage:
-                                stage[key] = {**stage[key], "source_quest_ref": quest_ref}
+                                updated = dict(stage[key])
+                                if "arguments" in updated and isinstance(updated["arguments"], dict):
+                                    args = dict(updated["arguments"])
+                                    args.setdefault("source_quest_ref", quest_ref)
+                                    updated["arguments"] = args
+                                elif "args" in updated and isinstance(updated["args"], dict):
+                                    args = dict(updated["args"])
+                                    args.setdefault("source_quest_ref", quest_ref)
+                                    updated["args"] = args
+                                else:
+                                    updated.setdefault("source_quest_ref", quest_ref)
+                                stage[key] = updated
             creation_basis = question_creation_basis_descriptor(
                 research_graph,
                 research_memory,
@@ -255,44 +271,63 @@ def question_history_operations(*, research_graph, agent_runtime, human_collabor
         handler=lambda context, arguments: read(context, arguments))
 
 
+def reconcile_question_relation(
+    *, research_graph, agent_runtime, context, effect_id: str
+) -> dict[str, object]:
+    try:
+        quest_ref = _read_scope(
+            agent_runtime,
+            context,
+            allowed_root_kinds=QUESTION_RELATION_WRITER_ROOT_KINDS,
+            reconcile=True,
+        )
+        result = research_graph.query_question_relations(
+            quest_ref=quest_ref,
+            source_run_ref=context.run_ref,
+            effect_id=effect_id,
+        )
+        return {
+            "status": "recorded" if result["items"] else "not_found",
+            "relation": result["items"][0] if result["items"] else None,
+        }
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+
+
 def question_relation_operations(*, research_graph, agent_runtime, human_collaboration=None):
     def invoke(action, context, arguments):
         try:
             arguments = dict(arguments)
             quest_ref = (_reading_quest(agent_runtime, context, source_quest_ref=arguments.pop("source_quest_ref", None),
                 human_collaboration=human_collaboration) if action == "read" else
-                _read_scope(agent_runtime, context, allowed_root_kinds=QUESTION_RELATION_WRITER_ROOT_KINDS))
+                _read_scope(agent_runtime, context, allowed_root_kinds=QUESTION_RELATION_WRITER_ROOT_KINDS,
+                            reconcile=False))
             if action == "record":
                 return research_graph.record_question_relation(quest_ref=quest_ref,
                     source_run_ref=context.run_ref, source_stage=context.root_kind, **arguments)
-            if action == "reconcile":
-                result = research_graph.query_question_relations(quest_ref=quest_ref,
-                    source_run_ref=context.run_ref, effect_id=arguments["effect_id"])
-                return {"status": "recorded" if result["items"] else "not_found",
-                        "relation": result["items"][0] if result["items"] else None}
             return research_graph.query_question_relations(quest_ref=quest_ref, **arguments)
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
     ref = {"type": "string", "minLength": 1, "maxLength": 96}
     effect = {"type": "string", "minLength": 1, "maxLength": 128}
     schemas = (
-        {"type": "object", "properties": {"source_quest_ref": ref, "question_ref": ref, "offset": {"type": "integer", "minimum": 0},
+        {"type": "object", "properties": {"source_quest_ref": ref, "question_ref": ref,
+         "offset": {"type": "integer", "minimum": 0, "default": 0},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 12},
          "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}, "additionalProperties": False},
         {"type": "object", "properties": {"effect_id": effect, "left_question_ref": ref,
          "right_question_ref": ref, "kind": {"type": "string", "enum": list(QUESTION_RELATION_KINDS)},
          "notes": {"type": "string", "minLength": 1, "maxLength": 8000}},
          "required": ["effect_id", "left_question_ref", "right_question_ref", "notes"], "additionalProperties": False},
-        {"type": "object", "properties": {"effect_id": effect}, "required": ["effect_id"], "additionalProperties": False},
     )
     descriptions = (
         "Companion may select another HC-authorized source_quest_ref. Read a page of related accepted Questions in this Quest, optionally focused on one Question. Continue with next_offset and query_revision; restart if the query or scoped Owner facts changed.",
-        "Record a typed Question relation (related, overlaps, competes, depends_on, subquestion_of, refines, supersedes) and concise explanation, using exact accepted refs. For directed kinds, left_question_ref relates to right_question_ref in order. An Idea, Plan, Bundle, or Reasoning stage run supplies provenance; effect_id has stable retry identity.",
-        "Reconcile a Question relation effect recorded by this same stage run, including after a technical retry.",
+        "Record a typed Question relation (related, overlaps, competes, depends_on, subquestion_of, refines, supersedes) and concise explanation, using exact accepted refs. For directed kinds, left_question_ref relates to right_question_ref in order. An Idea, Plan, Bundle, or Reasoning stage run supplies provenance; effect_id has stable retry identity. Reconcile unknown outcomes via effects.reconcile.",
     )
     return tuple(SemanticOperation(semantic_operation_id=operation, owning_module="research_graph",
         description=description, input_schema=schema, output_schema={"type": "object"},
-        access_mode="effect" if action == "record" else "reconcile" if action == "reconcile" else "read",
-        reconciliation_operation_id=QUESTION_RELATION_OPERATION_IDS[2] if action == "record" else None,
+        access_mode="effect" if action == "record" else "read",
+        reconciliation_operation_id="effects.reconcile" if action == "record" else None,
         handler=lambda context, arguments, action=action: invoke(action, context, arguments))
         for operation, schema, description, action in zip(QUESTION_RELATION_OPERATION_IDS,
-            schemas, descriptions, ("read", "record", "reconcile")))
+            schemas, descriptions, ("read", "record")))

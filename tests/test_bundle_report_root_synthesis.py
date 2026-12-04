@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from meta_research.bundle_protocol import BundleReport, BundleProtocolError, canonical_projection_bytes, validate_bundle_report, validate_closed_bundle_projection
+from meta_research.bundle_protocol import BundleReplanBasis, BundleReport, BundleProtocolError, canonical_projection_bytes, validate_bundle_report, validate_closed_bundle_projection
 from meta_research.owners.common import canonical_json
 from test_bundle_batch_replan import _BatchReplan
 from test_public_bundle_stage import _accept_real_target_root_commit
@@ -14,16 +14,15 @@ from test_quest_research_time import _control
 
 
 def _actual_basis():
-    return json.loads((Path(__file__).parent/'fixtures/bundle_replan_basis_real_274.json').read_text(encoding='utf-8'))['basis']
+    basis = json.loads((Path(__file__).parent/'fixtures/bundle_replan_basis_real_274.json').read_text(encoding='utf-8'))['basis']
+    basis.pop('source_target_commit_refs', None)
+    return basis
 
 
 class _ActualSynthesis(_BatchReplan):
     def propose_target_batch(self, request):
         result = super().propose_target_batch(request)
         self.basis = _actual_basis()
-        # Bind the reproduced text to this test's actual Commit set. The
-        # source production decision and text remain preserved in the fixture.
-        self.basis['source_target_commit_refs'] = [item['commit_ref'] for item in request.target_commits]
         result.replan_basis = self.basis
         return result
 
@@ -37,6 +36,7 @@ def test_accepted_chinese_synthesis_survives_pause_restart_without_new_model(tmp
         request_ref = runtime.bundle_stage.query_current()['stage_run_request']['request_ref']
         run = owner.query_bundle_stage_run(request_ref)
         graph = runtime.owners.research_graph.query_target_graph(request_ref)
+        commits = runtime.owners.research_graph.query_target_commits(graph.graph_ref)
         for _ in range(8):
             runtime.bundle_stage.process_once()
             decisions = owner.query_bundle_dispatch_decisions(run.run_ref)
@@ -59,21 +59,25 @@ def test_accepted_chinese_synthesis_survives_pause_restart_without_new_model(tmp
                 break
         report = owner.query_bundle_run_report(run.run_ref)
         assert report is not None
-        assert encoded in report.report.semantic_change_required
-        assert report.report.remaining_experiment_keys
-        assert report.report.accepted_target_commit_refs == tuple(provider.basis['source_target_commit_refs'])
+        assert report.report.replan_synthesis == BundleReplanBasis(
+            work_summary=provider.basis['work_summary'],
+            limitations=tuple(provider.basis['limitations']),
+            unfinished_work=tuple(provider.basis['unfinished_work']),
+            next_focus=provider.basis['next_focus'],
+        )
+        assert report.report.accepted_target_commit_refs == tuple(c.commit_ref for c in commits)
         assert owner.query_bundle_dispatch_decisions(run.run_ref)[-1] == decision
         assert owner.query_bundle_stage_run(request_ref).attempt_ref == decision.attempt_ref
         assert len(provider.batches) == 1 and provider.coordination == []
         committed = runtime.owners.advancement_engine.query_bundle_stage_commit(request_ref)
         assert committed is not None
-        assert encoded in committed.closure['bundle_report']['semantic_change_required']
+        assert committed.closure['bundle_report']['replan_synthesis']['work_summary'] == provider.basis['work_summary']
         # The next Stage reads the actual accepted closure, not an enum-only
         # substitute. Do not invoke a new model in this engineering regression.
         runtime.reasoning_stage.process_once()
         request = runtime.owners.advancement_engine.query_reasoning_stage_request(graph.cycle_ref)
         assert request is not None
-        assert _contains(request.context_pack, encoded)
+        assert _contains(request.context_pack, provider.basis['work_summary'])
     finally:
         runtime.close()
 
@@ -88,38 +92,31 @@ def _contains(value, expected):
     return False
 
 
-def _report(text):
+def _report(text, *, replan_synthesis=None):
     return BundleReport(disposition='replan_required', stage_request_ref='request', formal_plan_ref='plan',
-        accepted_target_commit_refs=tuple(_actual_basis()['source_target_commit_refs']), accepted_evaluation_attempt_refs=(), metric_result_refs=(),
+        accepted_target_commit_refs=('target-commit:1',), accepted_evaluation_attempt_refs=(), metric_result_refs=(),
         execution_attempt_refs=(), execution_fence_refs=(), checkpoint_artifact_refs=(),
-        realized_experiment_keys=(), remaining_experiment_keys=('unfinished',), semantic_change_required=(text,))
+        realized_experiment_keys=(), remaining_experiment_keys=('unfinished',), semantic_change_required=(text,),
+        replan_synthesis=replan_synthesis)
 
 
 def test_long_synthesis_is_exact_and_still_obeys_whole_report_capacity():
-    value = canonical_json(_actual_basis())
-    report = _report(value)
+    basis = _actual_basis()
+    synth = BundleReplanBasis(
+        work_summary=basis['work_summary'],
+        limitations=tuple(basis['limitations']),
+        unfinished_work=tuple(basis['unfinished_work']),
+        next_focus=basis['next_focus'],
+    )
+    report = _report('Need successor Plan.', replan_synthesis=synth)
     assert len(validate_bundle_report(report)) == 64
-    assert report.semantic_change_required == (value,)
+    assert report.replan_synthesis == synth
     with pytest.raises(BundleProtocolError, match='budget'):
         validate_closed_bundle_projection(report, max_serialized_bytes=len(canonical_projection_bytes(report))-1)
 
 
-@pytest.mark.parametrize('damage', ['unstructured-text', 'extra-field', 'duplicate-key', 'foreign-commit', 'noncanonical', 'reference-field'])
-def test_long_synthesis_does_not_weaken_other_shapes_or_references(damage):
-    basis = _actual_basis()
-    value = canonical_json(basis)
-    if damage == 'unstructured-text':
-        value = '无法核验的长文本' * 700
-    elif damage == 'extra-field':
-        value = canonical_json({**basis, 'unrecognized': True})
-    elif damage == 'duplicate-key':
-        value = value[:-1] + ',"next_focus":"duplicated"}'
-    elif damage == 'foreign-commit':
-        value = canonical_json({**basis, 'source_target_commit_refs': ['foreign-commit']})
-    elif damage == 'noncanonical':
-        value = json.dumps(basis, ensure_ascii=False, indent=2)
-    report = _report(value)
-    if damage == 'reference-field':
-        report = replace(report, semantic_change_required=('short reason',), evidence_refs=(value,))
+def test_long_synthesis_does_not_weaken_other_reference_field_limits():
+    value = canonical_json(_actual_basis())
+    report = replace(_report('short reason'), evidence_refs=(value,))
     with pytest.raises(BundleProtocolError, match='oversized text'):
         validate_bundle_report(report)

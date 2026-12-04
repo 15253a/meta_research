@@ -55,7 +55,7 @@ from test_public_advancement_runtime_control import (
     _confirmed_control,
     _execute_control,
 )
-from test_bundle_exhaustion_owner import _ExhaustionBundleSkill
+from test_public_bundle_stage import _ReplanBundleSkill
 from test_harness_full_conformance import _FullConformanceAdapter, _full_request
 
 
@@ -367,24 +367,10 @@ class _MultiRunPlanSkill(_DeterministicPlanSkill):
         )
 
 
-class _MultiRunExhaustionBundleSkill(_ExhaustionBundleSkill):
+class _MultiRunExhaustionBundleSkill(_ReplanBundleSkill):
     def __init__(self) -> None:
         super().__init__()
         self.requests: list[BundleSkillRequest] = []
-
-    def _assessment(self, request: BundleSkillRequest) -> dict[str, object]:
-        assessment = super()._assessment(request)
-        body = assessment["exhaustion_assessment"]
-        assert isinstance(body, dict)
-        records = body["exploration_records"]
-        assert isinstance(records, list)
-        suffix = canonical_hash(
-            {"request_ref": request.stage_request_ref}
-        )[:16]
-        for record in records:
-            assert isinstance(record, dict)
-            record["record_ref"] = f"{record['record_ref']}:{suffix}"
-        return assessment
 
     def generate_draft(self, request: BundleSkillRequest) -> BundleSkillDraft:
         self.requests.append(request)
@@ -1015,7 +1001,7 @@ def test_source_current_direct_plan_reuses_exact_accepted_idea_set(
         reasoning_skill=reasoning_skill,
         idea_skill=_DeterministicIdeaSkill(),
         plan_skill=source_plan_skill,
-        bundle_skill=_ExhaustionBundleSkill(),
+        bundle_skill=_ReplanBundleSkill(),
     )
     try:
         quest = _confirm_deepfetch_quest(runtime)
@@ -1031,7 +1017,7 @@ def test_source_current_direct_plan_reuses_exact_accepted_idea_set(
         assert accepted_idea_set is not None
         assert accepted_idea_set.outcome_ref == idea["stage_commit"]["outcome_ref"]
         assert source_plan["stage_commit"]["outcome_kind"] == "FormalPlan"
-        assert source_bundle["stage_commit"]["disposition"] == "exhausted"
+        assert source_bundle["stage_commit"]["disposition"] == "replan_required"
 
         for _step in range(8):
             reasoning = _tick_reasoning(runtime)
@@ -1061,7 +1047,7 @@ def test_source_current_direct_plan_reuses_exact_accepted_idea_set(
             reasoning_skill=_AcceptedAssetRouteReasoningSkill(entry_stage="plan"),
             idea_skill=_DeterministicIdeaSkill(),
             plan_skill=replay_plan_skill,
-            bundle_skill=_ExhaustionBundleSkill(),
+            bundle_skill=_ReplanBundleSkill(),
         )
         replayed_foreground = runtime.owners.advancement_engine.query_foreground(
             str(quest["quest_ref"])

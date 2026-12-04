@@ -9,7 +9,6 @@ from meta_research.owners.common import OwnerConflict, canonical_hash
 GOAL_OPERATION_IDS = (
     "research_graph.quest_goal.read",
     "research_graph.quest_goal.evolve",
-    "research_graph.quest_goal.evolve.reconcile",
 )
 GOAL_ROOT_KINDS = frozenset({"idea", "plan", "bundle", "target", "reasoning"})
 GOAL_REVISION_RECEIPT_KIND = "quest_goal_evolution_accepted"

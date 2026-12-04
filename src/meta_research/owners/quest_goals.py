@@ -446,6 +446,36 @@ class QuestGoalOwnerMixin:
             "work": work,
         }
 
+    def reconcile_quest_goal_evolution(
+        self,
+        *,
+        quest_ref: str,
+        run_ref: str,
+        effect_id: str,
+    ) -> dict[str, object] | None:
+        _required_ref(quest_ref, "quest_goal_quest_invalid")
+        _required_ref(run_ref, "goal_evolution_run_invalid")
+        _required_ref(effect_id, "goal_evolution_effect_invalid", maximum=128)
+        effect_key = _goal_effect_key(
+            quest_ref=quest_ref,
+            run_ref=run_ref,
+            effect_id=effect_id,
+        )
+        with self._database.read() as connection:
+            row = connection.execute(
+                text("SELECT * FROM rg_goal_evolution_effects WHERE effect_key=:effect_key"),
+                {"effect_key": effect_key},
+            ).first()
+        if row is None:
+            return None
+        try:
+            receipt = decoded_object(row.receipt_json)
+        except (TypeError, ValueError) as error:
+            raise OwnerConflict("goal_evolution_effect_invalid") from error
+        if canonical_hash(receipt) != row.receipt_hash:
+            raise OwnerConflict("goal_evolution_effect_conflict")
+        return {**receipt, "replayed": True}
+
     def evolve_quest_goal(
         self,
         *,
@@ -469,14 +499,11 @@ class QuestGoalOwnerMixin:
             "direction_cut": direction_cut,
             "decision": decision.as_dict(),
         }
-        effect_key = "goal_evolution_effect_" + canonical_hash(
-            {
-                "root_kind": author.kind,
-                "run_ref": author.run_ref,
-                "operation_ref": author.operation_ref,
-                "effect_id": effect_id,
-            }
-        )[:64]
+        effect_key = _goal_effect_key(
+            quest_ref=quest_ref,
+            run_ref=author.run_ref,
+            effect_id=effect_id,
+        )
         preverified_assets: dict[str, tuple[object | None, OwnerConflict | None]] = {}
         if not reconcile:
             memory = getattr(self, "_quest_goal_research_memory", None)
@@ -1440,6 +1467,16 @@ def _condition_public(row) -> dict[str, object]:
     if row.superseding_source_json is not None:
         value["superseding_source"] = decoded_object(row.superseding_source_json)
     return value
+
+
+def _goal_effect_key(*, quest_ref: str, run_ref: str, effect_id: str) -> str:
+    return "goal_evolution_effect_" + canonical_hash(
+        {
+            "quest_ref": quest_ref,
+            "run_ref": run_ref,
+            "effect_id": effect_id,
+        }
+    )[:64]
 
 
 def _goal_effect_replay(connection, effect_key: str, command: dict[str, object]):

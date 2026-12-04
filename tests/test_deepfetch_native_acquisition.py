@@ -18,7 +18,7 @@ from meta_research.provider_supervisor import (
     write_exit_receipt,
 )
 from test_deepfetch_adapter import (
-    PROTOTYPE_ACQUIRE,
+    DEFAULT_ACQUISITION_EFFECT,
     PROTOTYPE_FINAL,
     RecordingAcquisitionClient,
     SequencedPrototypeRunner,
@@ -29,30 +29,36 @@ from test_deepfetch_adapter import (
 
 class NativeAcquisitionRunner(SequencedPrototypeRunner):
     def __init__(self, workspace: Path, authority: RecordingAcquisitionClient, *,
-                 commit: bool = True, emit: bool = True) -> None:
+                 commit: bool = True, emit: bool = True,
+                 effect: dict[str, object] | None = None) -> None:
         super().__init__([copy.deepcopy(PROTOTYPE_FINAL)])
         self.workspace = workspace
         self.authority = authority
         self.commit = commit
         self.emit = emit
+        self.effect = effect
 
     def __call__(self, argv, prompt, timeout):
         completed = super().__call__(argv, prompt, timeout)
         if "web_evidence_gate=v1" in prompt:
             return completed
-        effect = copy.deepcopy(PROTOTYPE_ACQUIRE["acquisition_request"])
+        effect = copy.deepcopy(self.effect or DEFAULT_ACQUISITION_EFFECT)
+        call_payload = {
+            "operation_id": "agent_runtime.acquisition.request",
+            "arguments": effect,
+        }
         if self.commit:
             self.authority.dispatch_mcp("deepfetch-token", {
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "agent_runtime.acquisition.request", "arguments": effect},
+                "params": {"name": "tools.call", "arguments": call_payload},
             })
         if not self.emit:
             return completed
         # Deliberately omit tool result claims: acceptance must query the Owner.
         event = {"type": "item.completed", "item": {
             "id": "native-acquisition", "type": "mcp_tool_call",
-            "server": "meta_research", "tool": "agent_runtime.acquisition.request",
-            "arguments": effect, "result": {}, "error": None, "status": "completed",
+            "server": "meta_research", "tool": "tools.call",
+            "arguments": call_payload, "result": {}, "error": None, "status": "completed",
         }}
         return subprocess.CompletedProcess(argv, completed.returncode,
             completed.stdout + "\n" + json.dumps(event), completed.stderr)
@@ -89,7 +95,7 @@ def test_native_acquisition_is_reattested_and_replays_without_dispatch(tmp_path)
     result = adapter.execute(request)
     assert len(result.fulltexts) == 1
     assert len(authority.calls) == 1
-    assert ("turn-1", PROTOTYPE_ACQUIRE["acquisition_request"]["effect_id"]) in authority.query_calls
+    assert ("turn-1", DEFAULT_ACQUISITION_EFFECT["effect_id"]) in authority.query_calls
     count = len(runner.calls)
     replay = adapter.execute(replace(request, reconcile_only=True,
                                     native_session_ref=result.native_session_ref))

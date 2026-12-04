@@ -18,7 +18,6 @@ from meta_research.acquisition import (
 from meta_research.auth import Authentication
 from meta_research.acquisition_root import CodexAcquisitionRootAdapter
 from meta_research.autonomous_creation import AutonomousCreationService
-from meta_research.bundle_exhaustion import BundleExhaustionOwnerProofVerifier
 from meta_research.bundle_stage import BundleStageWorker
 from meta_research.bundle_skill import CodexBundleSkillAdapter, BundleSkillProvider
 from meta_research.bundle_reuse_owner_proofs import (
@@ -847,7 +846,6 @@ def build_production_runtime(
     )
     if callable(bind_dispatch_verifier):
         bind_dispatch_verifier(advancement_engine)
-    agent_runtime.bind_bundle_exhaustion_verifier(advancement_engine)
     agent_runtime.bind_bundle_report_disposition_verifier(advancement_engine)
     human_collaboration = create_human_collaboration_interface(
         database=database,
@@ -860,15 +858,6 @@ def build_production_runtime(
         intent_drafting_provider=intent_drafting_provider,
         acquisition_provider=acquisition_provider,
         runtime_protection=runtime_protection,
-    )
-    bundle_exhaustion_owner_proofs = BundleExhaustionOwnerProofVerifier(
-        agent_runtime,
-        research_graph,
-        research_memory,
-        human_collaboration,
-    )
-    advancement_engine.bind_bundle_exhaustion_evidence_verifier(
-        bundle_exhaustion_owner_proofs
     )
     owners = OwnerInterfaces(
         research_graph=research_graph,
@@ -1098,15 +1087,6 @@ def build_production_runtime(
         if callable(bind_resident_mcp):
             bind_resident_mcp(harnesses)
             resident_mcp_providers.append(provider)
-    verify_bundle_exhaustion_trace = getattr(
-        bundle_skill_provider,
-        "verify_bundle_exhaustion_review_trace",
-        None,
-    )
-    if callable(verify_bundle_exhaustion_trace):
-        owners.agent_runtime.bind_bundle_exhaustion_review_trace_verifier(
-            bundle_skill_provider
-        )
     idea_stage = IdeaStageWorker(
         feed,
         owners.advancement_engine,

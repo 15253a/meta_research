@@ -247,7 +247,7 @@ class HumanCollaborationInterface(Protocol):
     ) -> dict[str, object] | None: ...
 
     def query_research_help_page(
-        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = ""
+        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = "", status: str | None = None
     ) -> dict[str, object]: ...
 
     def respond_to_human_request(
@@ -2063,7 +2063,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             raise
 
     def query_research_help_page(
-        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = ""
+        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = "", status: str | None = None
     ) -> dict[str, object]:
         """Read a bounded cross-issuer page, including answered prior requests.
 
@@ -2072,13 +2072,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         """
         if not isinstance(quest_ref, str) or not quest_ref or len(quest_ref) > 256:
             raise OwnerConflict("human_request_quest_ref_invalid")
-        if (type(limit) is not int or not 1 <= limit <= 12
-                or not isinstance(query, str) or len(query) > 1024):
+        if (type(limit) is not int or not 1 <= limit <= 100
+                or not isinstance(query, str) or len(query) > 1024
+                or (status is not None and status not in {"open", "closed"})):
             raise OwnerConflict("research_help_page_invalid")
         from meta_research.research_pagination import bind_page, page_state
         from meta_research.rg_semantic_search import extract_semantic_fields, parse_query, score_semantic_fields
         parsed = parse_query(query)
         parameters = {"quest_ref": quest_ref, "limit": limit + 1, "query": query}
+        status_clause = (
+            " AND status = 'open'" if status == "open"
+            else " AND status != 'open'" if status == "closed"
+            else ""
+        )
         clause = ""
         previous_revision = None
         cursor_offset = 0
@@ -2112,20 +2118,20 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "LEFT JOIN hc_reply_deliveries d ON d.response_ref=s.response_ref "
                 "WHERE r.quest_ref=:quest_ref ORDER BY s.response_ref"
             ), parameters).all()
-            revision = bind_page({"entry": "human_requests", "quest_ref": quest_ref, "query": query},
+            revision = bind_page({"entry": "human_requests", "quest_ref": quest_ref, "query": query, "status": status},
                 {"requests": [list(row) for row in requests], "responses": [list(row) for row in responses]},
                 offset=int(cursor is not None), query_revision=previous_revision)
             if parsed.is_empty:
                 rows = connection.execute(text(
                     "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref"
-                    + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
+                    + status_clause + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
                 ), parameters).all()
                 items = [self._research_help_summary(connection, row) for row in rows[:limit]]
                 tail = rows[limit - 1] if len(rows) > limit else None
                 next_cursor = None if tail is None else canonical_json([float(tail.created_at), tail.request_ref, revision])
             else:
                 all_rows = connection.execute(text(
-                    "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref ORDER BY request_ref"
+                    "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref" + status_clause + " ORDER BY request_ref"
                 ), parameters).all()
                 resp_rows = connection.execute(text(
                     "SELECT s.request_ref, s.decision, s.note, s.facts_json FROM hc_human_request_responses s "
@@ -2201,8 +2207,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "acceptance_conditions", "required_authorization", "status", "current")},
             "response_count": response_count,
             "responses": [] if latest is None else [_public_human_response(latest)],
-            "responses_reader": {"operation": "human_request.read", "entry_kind": "responses",
-                                 "request_ref": row.request_ref, "response_offset": 0}}
+            "responses_reader": {"operation": "human_interaction.read", "entry_kind": "responses",
+                                 "request_ref": row.request_ref}}
 
     def query_research_help_request(self, request_ref, *, quest_ref):
         with self._database.read_snapshot() as connection:

@@ -702,7 +702,7 @@ class RootWorkspaces:
         if mounted:
             prompt += (
                 "\nMounted server materials (persistent read-only references, directly accessible on host "
-                "or via research_workspace.materials.*): "
+                "or via human_interaction.read with entry_kind=\"materials\"): "
                 + canonical_json(list(mounted))
             )
             if mounted_page["next_offset"] is not None:
@@ -715,8 +715,8 @@ class RootWorkspaces:
                         "limit": mounted_page["limit"],
                         "next_offset": mounted_page["next_offset"],
                         "reader": {
-                            "operation": "research_workspace.materials.discover",
-                            "arguments": {"offset": 0, "limit": 50},
+                            "operation_id": "human_interaction.read",
+                            "arguments": {"entry_kind": "materials", "limit": 50},
                         },
                     })
                 )

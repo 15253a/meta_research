@@ -230,7 +230,11 @@ def recover_rejected_target_batch(
     rationale = output.get("rationale")
     try:
         if action == "propose_targets" and isinstance(strategy_update, dict):
-            strategy_update = assemble_strategy_update(strategy_update, original.plan_document)
+            strategy_update = assemble_strategy_update(
+                strategy_update,
+                original.plan_document,
+                revision=original.base_generation + 2,
+            )
     except BundleTargetContractError as error:
         _correction(adapter, request, operation_name, str(error), session)
     result = BundleTargetBatchResult(

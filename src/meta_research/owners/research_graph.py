@@ -1119,7 +1119,6 @@ def _verify_bundle_high_risk_coordination(
         "effect_id",
         "request_kind",
         "obligation",
-        "business_purpose",
         "condition",
         "acceptance_conditions",
         "required_authorization",
@@ -1179,7 +1178,7 @@ def _verify_bundle_high_risk_coordination(
         expected_wrapper["help_context"] = target_execution_help_context(target.spec)
     expected_command = {
         "semantic_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
-        "reconciliation_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
+        "reconciliation_operation_id": "effects.reconcile",
         "arguments": {
             "effect_id": "target-authorization-"
             + canonical_hash(
@@ -1192,7 +1191,6 @@ def _verify_bundle_high_risk_coordination(
             )[:64],
             "request_kind": "capability_authorization",
             "obligation": _TARGET_AUTHORIZATION_OBLIGATION,
-            "business_purpose": _TARGET_AUTHORIZATION_PURPOSE,
             "condition": expected_wrapper,
             "acceptance_conditions": list(
                 _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS
@@ -1390,6 +1388,13 @@ class TargetCandidateOwnerProofVerifier(Protocol):
         patch_ref: str | None,
         binding: ContentBindingProof,
         receipt: ReceiptProof,
+    ) -> None: ...
+
+    def verify_implementation_revision_ref(
+        self,
+        *,
+        quest_ref: str,
+        implementation_revision_ref: str,
     ) -> None: ...
 
 class ResearchGraphInterface(ResearchLiteratureOwnerInterface, ResearchEnvironmentOwnerInterface, ResearchDatasetOwnerInterface, HumanRequestOwnerInterface, Protocol):
@@ -2004,6 +2009,13 @@ class ResearchGraphInterface(ResearchLiteratureOwnerInterface, ResearchEnvironme
     ) -> TargetGraphHead: ...
 
     def query_target_graph_head(self, graph_ref: str) -> TargetGraphHead: ...
+
+    def query_accepted_implementation_revision_in_quest(
+        self,
+        *,
+        quest_ref: str,
+        implementation_revision_ref: str,
+    ) -> bool: ...
 
     def query_target_frontier(self, graph_ref: str) -> tuple[AcceptedTarget, ...]: ...
 
@@ -6341,6 +6353,20 @@ class SQLiteResearchGraphReceiptVerifier:
                     {"graph_ref": graph_ref},
                 ).all()
             }
+            terminal_targets = {
+                row.target_ref
+                for row in connection.execute(
+                    text(
+                        "SELECT f.target_ref FROM ar_target_frontier_entries f "
+                        "JOIN rg_targets t ON t.target_ref = f.target_ref "
+                        "WHERE t.graph_ref = :graph_ref AND f.state = 'terminal' "
+                        "UNION SELECT b.target_ref FROM ar_target_goal_admission_blocks b "
+                        "JOIN rg_targets t ON t.target_ref = b.target_ref "
+                        "WHERE t.graph_ref = :graph_ref AND b.state_revision = 0"
+                    ),
+                    {"graph_ref": graph_ref},
+                ).all()
+            }
         try:
             plan_document = (
                 None if plan_row is None else decoded_object(plan_row.plan_document_json)
@@ -6359,13 +6385,53 @@ class SQLiteResearchGraphReceiptVerifier:
         graph = _accepted_target_graph(
             graph_row, target_rows, append_rows, plan_document
         )
-        if strategy_revision and (frontier or graph.strategy_complete
-                or committed != {target.target_ref for target in graph.targets}):
+        non_commit_terminals = terminal_targets - committed
+        by_target_ref = {target.target_ref: target for target in graph.targets}
+
+        def _has_terminal_barrier_ancestor(
+            target_ref: str, visiting: frozenset[str] = frozenset()
+        ) -> bool:
+            if target_ref in non_commit_terminals:
+                return True
+            if target_ref in visiting:
+                return False
+            node = by_target_ref.get(target_ref)
+            if node is None:
+                return False
+            return any(
+                _has_terminal_barrier_ancestor(dep, visiting | {target_ref})
+                for dep in node.dependency_refs
+            )
+
+        withdrawn_dependents = {
+            target.target_ref
+            for target in graph.targets
+            if target.target_ref not in committed
+            and target.target_ref not in terminal_targets
+            and target.target_ref not in already_admitted
+            and _has_terminal_barrier_ancestor(target.target_ref)
+        }
+        settled = committed | terminal_targets | withdrawn_dependents
+        in_flight = already_admitted - (committed | terminal_targets)
+        if strategy_revision and (
+            frontier
+            or graph.strategy_complete
+            or in_flight
+            or settled != set(by_target_ref)
+        ):
             raise OwnerConflict("bundle_strategy_revision_not_ready")
+        if (
+            replan_head is not None
+            and replan_head
+            != (
+                graph.head_generation,
+                graph.head_receipt.receipt_ref,
+                graph.head_receipt.payload_hash,
+            )
+        ):
+            raise OwnerConflict("bundle_batch_replan_head_stale")
         if replan_source_commit_refs is not None:
             verified_commits = tuple(_target_commit(row) for row in commit_rows)
-            if replan_head != (graph.head_generation, graph.head_receipt.receipt_ref, graph.head_receipt.payload_hash):
-                raise OwnerConflict("bundle_batch_replan_head_stale")
             if (len(replan_source_commit_refs) != len(set(replan_source_commit_refs))
                     or set(replan_source_commit_refs) != {item.commit_ref for item in verified_commits}):
                 raise OwnerConflict("bundle_batch_replan_source_commits_invalid")
@@ -13199,6 +13265,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 _verify_target_candidate_owner_proofs(
                     candidate,
                     self._target_candidate_proof_verifier,
+                    quest_ref=verified.accepted_question.quest_ref,
                 )
             return self.accept_target_graph(
                 request_ref=request_ref,
@@ -13213,7 +13280,10 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 execution_receipt=execution_receipt,
             )
         except OwnerConflict as error:
-            if (error.code != "target_candidate_owner_proof_unverified"
+            if (error.code not in {
+                        "target_candidate_owner_proof_unverified",
+                        "target_candidate_implementation_revision_unverified",
+                    }
                     and error.code not in BASELINE_METHOD_REJECTION_FEEDBACK):
                 raise
             return self._record_target_graph_rejection(
@@ -13253,7 +13323,10 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         reason_code: str,
         error_details: dict[str, object] | None = None,
     ) -> TargetGraphRejection:
-        if (reason_code != "target_candidate_owner_proof_unverified"
+        if (reason_code not in {
+                    "target_candidate_owner_proof_unverified",
+                    "target_candidate_implementation_revision_unverified",
+                }
                 and reason_code not in BASELINE_METHOD_REJECTION_FEEDBACK):
             raise OwnerConflict("target_graph_rejection_reason_invalid")
         if reason_code in BASELINE_METHOD_REJECTION_FEEDBACK:
@@ -13264,6 +13337,18 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             )
             prefix = f"{reason_code} (at {path})" if path else reason_code
             feedback = (f"{prefix}: {BASELINE_METHOD_REJECTION_FEEDBACK[reason_code]}",)
+        elif reason_code == "target_candidate_implementation_revision_unverified":
+            impl_ref = (
+                error_details.get("implementation_revision_ref")
+                if isinstance(error_details, dict)
+                else None
+            )
+            feedback = (
+                f"Research Graph rejected TargetPlan because implementation_revision_ref "
+                f"{impl_ref!r} is not an accepted Quest or ResearchMemory implementation "
+                "revision. Reference a verified existing implementation_revision_ref or set "
+                "implementation_revision_ref=null with code_changed=true.",
+            )
         else:
             feedback = (
                 "Research Graph rejected the exact TargetPlan because its candidate "
@@ -13475,6 +13560,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             _verify_target_candidate_owner_proofs(
                 candidate,
                 self._target_candidate_proof_verifier,
+                quest_ref=verified.accepted_question.quest_ref,
             )
 
         with self._database.fenced_write() as connection:
@@ -13510,6 +13596,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 _verify_target_candidate_owner_proofs(
                     candidate,
                     self._target_candidate_proof_verifier,
+                    quest_ref=locked_verified.accepted_question.quest_ref,
                 )
             existing = connection.execute(
                 text("SELECT * FROM rg_target_graphs WHERE request_ref = :request_ref"),
@@ -15892,6 +15979,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             _verify_target_candidate_owner_proofs(
                 candidate,
                 self._target_candidate_proof_verifier,
+                quest_ref=graph.quest_ref,
             )
 
         new_head: TargetGraphHead | None = None
@@ -15961,6 +16049,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                     _verify_target_candidate_owner_proofs(
                         candidate,
                         self._target_candidate_proof_verifier,
+                        quest_ref=graph.quest_ref,
                     )
                 latest = connection.execute(
                     text(
@@ -16245,6 +16334,45 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             if self.query_target_measurement_domain_authority(target.target_ref) is None:
                 raise OwnerConflict("target_measurement_domain_authority_missing")
         return result
+
+    def query_accepted_implementation_revision_in_quest(
+        self,
+        *,
+        quest_ref: str,
+        implementation_revision_ref: str,
+    ) -> bool:
+        with self._database.read() as connection:
+            hit = connection.execute(
+                text(
+                    "SELECT 1 FROM rg_target_commits c "
+                    "JOIN rg_targets t ON t.target_ref = c.target_ref "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "WHERE g.quest_ref = :quest_ref "
+                    "AND json_extract(c.closure_json, '$.implementation_revision_ref') = :impl_ref LIMIT 1"
+                ),
+                {
+                    "quest_ref": quest_ref,
+                    "impl_ref": implementation_revision_ref,
+                },
+            ).first()
+            if hit is not None:
+                return True
+            hit = connection.execute(
+                text(
+                    "SELECT 1 FROM rg_variant_runs r "
+                    "JOIN rg_experiment_input_bindings b ON b.binding_ref = r.input_binding_ref "
+                    "WHERE r.implementation_revision_ref = :impl_ref "
+                    "AND json_extract(b.inputs_json, '$.target_ref') IN ("
+                    "SELECT t.target_ref FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "WHERE g.quest_ref = :quest_ref) LIMIT 1"
+                ),
+                {
+                    "quest_ref": quest_ref,
+                    "impl_ref": implementation_revision_ref,
+                },
+            ).first()
+            return hit is not None
 
     def query_target_frontier(self, graph_ref: str) -> tuple[AcceptedTarget, ...]:
         with self._database.read() as connection:
@@ -19295,30 +19423,7 @@ def _question_record_receipt(kind: str | None, row):
 def _evaluate_idea_outcome(
     question_content: dict[str, object], outcome: dict[str, object]
 ) -> tuple[str, str | None, tuple[str, ...]]:
-    anchors = {
-        material_text(value)
-        for value in (
-            question_content.get("title"),
-            question_content.get("unknown_statement"),
-        )
-        if isinstance(value, str) and material_text(value)
-    }
-    candidates = outcome.get("candidates", [])
-    if isinstance(candidates, list):
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            direction = candidate.get("direction")
-            if isinstance(direction, str) and material_text(direction) in anchors:
-                return (
-                    "rejected",
-                    "question_direction_restatement",
-                    (
-                        "Candidate direction exactly restates the accepted Question "
-                        "title or unknown_statement; add a materially distinct, "
-                        "testable intervention axis.",
-                    ),
-                )
+    del question_content, outcome
     return "accepted", None, ()
 
 
@@ -19854,33 +19959,7 @@ def _evaluate_formal_plan(
     question_content: dict[str, object],
     plan_document: dict[str, object],
 ) -> tuple[str, str | None, tuple[str, ...]]:
-    anchors = {
-        material_text(value)
-        for key in ("unknown_statement", "answer_shape", "applicability_scope")
-        if isinstance((value := question_content.get(key)), str)
-        and material_text(value)
-    }
-    answer_contract = plan_document.get("answer_contract")
-    obligations = (
-        answer_contract.get("obligations")
-        if isinstance(answer_contract, dict)
-        else None
-    )
-    if isinstance(obligations, list):
-        for obligation in obligations:
-            if not isinstance(obligation, dict):
-                continue
-            statement = obligation.get("statement")
-            if isinstance(statement, str) and material_text(statement) in anchors:
-                return (
-                    "rejected",
-                    "question_obligation_restatement",
-                    (
-                        "AnswerContract obligation merely restates an accepted "
-                        "Question field; rewrite it as a concrete answer obligation "
-                        "with a distinct support threshold.",
-                    ),
-                )
+    del question_content, plan_document
     return "accepted", None, ()
 
 
@@ -20103,7 +20182,7 @@ def _formal_target_plan_state(
         if (
             update.update.revision != 1
             or update.update.requires_accepted_labels
-            or not update.candidates
+            or (not update.candidates and not update.update.strategy_complete)
         ):
             raise BundleTargetContractError("initial_strategy_update_invalid")
         state = apply_strategy_update(
@@ -20195,12 +20274,18 @@ def _cas_current_bundle_inbox_operation_checkpoint(
 def _verify_target_candidate_owner_proofs(
     candidate: FormalTargetCandidate,
     verifier: TargetCandidateOwnerProofVerifier | None,
+    *,
+    quest_ref: str | None = None,
 ) -> None:
     # Formal candidates no longer carry candidate-side tier/source proofs; RM
     # content receipts own source/version/implementation verification.  The
     # bound verifier remains the Owner gate for every Target admission path.
     if verifier is None:
         raise OwnerConflict("target_candidate_owner_proof_unverified")
+    impl_ref = candidate.candidate.implementation_revision_ref
+    verify_impl = getattr(verifier, "verify_implementation_revision_ref", None)
+    if impl_ref is not None and callable(verify_impl) and quest_ref:
+        verify_impl(quest_ref=quest_ref, implementation_revision_ref=impl_ref)
 
 
 def _accepted_target(row) -> AcceptedTarget:

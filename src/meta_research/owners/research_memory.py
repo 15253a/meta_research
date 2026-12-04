@@ -953,6 +953,11 @@ class ResearchMemoryInterface(HumanRequestOwnerInterface, Protocol):
 
     def query_asset_intake(self, job_ref: str) -> AssetIntakeResult: ...
 
+    def reconcile_asset_intake_by_idempotency_key(
+        self,
+        idempotency_key: str,
+    ) -> AssetIntakeResult | None: ...
+
     def query_asset_intake_by_idempotency_key(
         self,
         idempotency_key: str,
@@ -3513,7 +3518,8 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     "UPDATE rm_asset_intakes SET status = 'queued', started_at = "
                     "NULL, next_attempt_at = :now, updated_at = :now WHERE "
                     "status = 'processing' AND started_at IS NOT NULL AND "
-                    "started_at <= :expired_before"
+                    "started_at <= :expired_before "
+                    "AND CASE WHEN json_valid(request_json) THEN COALESCE(json_extract(request_json, '$.effect_scope_required'), 0) ELSE 0 END = 0"
                 ),
                 {
                     "now": now,
@@ -3862,9 +3868,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 raise OwnerConflict("asset_source_unavailable")
             if not directory_source and not source.is_file():
                 raise OwnerConflict("asset_source_entry_unsupported")
-            streaming_link = (
-                custody_mode == "linked_local" and bool(request.get("asynchronous"))
-            )
+            streaming_link = custody_mode == "linked_local"
             entries: list[dict[str, object]] = []
             byte_count = 0
             if custody_mode == "managed":
@@ -4026,7 +4030,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 source_matches = _linked_source_matches(
                     prepared.manifest,
                     Path(source_locator),
-                    enforce_limits=request.get("custody_mode") != "managed" and not bool(request.get("asynchronous")),
+                    enforce_limits=request.get("custody_mode") not in {"managed", "linked_local"} and not bool(request.get("asynchronous")),
                     verify_bytes=selected_source,
                 )
             except (OSError, OwnerConflict) as error:
@@ -4321,6 +4325,22 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             asset=asset,
             failure_code=row.failure_code,
         )
+
+    def reconcile_asset_intake_by_idempotency_key(
+        self,
+        idempotency_key: str,
+    ) -> AssetIntakeResult | None:
+        with self._database.read() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT job_ref FROM rm_asset_intakes WHERE "
+                    "idempotency_key = :idempotency_key"
+                ),
+                {"idempotency_key": idempotency_key},
+            ).first()
+        if row is None:
+            return None
+        return self.query_asset_intake(row.job_ref)
 
     def query_asset_intake_by_idempotency_key(
         self,

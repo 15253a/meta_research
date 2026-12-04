@@ -4,8 +4,14 @@ from meta_research.deepfetch_sources import source_operations
 
 from meta_research.stage_context_access import stage_context_operations
 from meta_research.work_materials import material_operations
-from meta_research.environment_operations import environment_operations
-from meta_research.literature_operations import literature_operations
+from meta_research.environment_operations import (
+    environment_operations,
+    reconcile_environment_operation,
+)
+from meta_research.literature_operations import (
+    literature_operations,
+    reconcile_literature_operation,
+)
 
 from collections.abc import Callable
 import math
@@ -24,11 +30,6 @@ from meta_research.acquisition import (
     freeze_acquisition_item_artifacts,
 )
 from meta_research.bundle_contract import target_execution_authorization_requirement
-from meta_research.bundle_exhaustion import (
-    BundleExhaustionOperationResult,
-    BundleExhaustionProposal,
-    bundle_exhaustion_proposal_from_dict,
-)
 from meta_research.bundle_protocol import (
     BundleProtocolError,
     TargetFrontierEntry,
@@ -40,6 +41,7 @@ from meta_research.bundle_protocol import (
 )
 from meta_research.owners.advancement_engine import AdvancementEngineInterface
 from meta_research.owners.agent_runtime import (
+    _TARGET_AUTHORIZATION_PURPOSE,
     AgentRuntimeInterface,
     BundleStageRun,
 )
@@ -286,25 +288,34 @@ def create_semantic_owner_gateway(
             )
         ),
         SemanticOperation(
+            semantic_operation_id="effects.reconcile",
+            owning_module="harness",
+            description=(
+                "Unified pure read-only effect reconciliation for all active write effects. "
+                "Supply the original operation_id and effect_id; pass optional predecessor_request_ref "
+                "only for human_request.open or delivery_ref only for human_guidance.read/feedback."
+            ),
+            input_schema=_effects_reconcile_input_schema(),
+            output_schema={"type": "object"},
+            access_mode="reconcile",
+            handler=lambda context, arguments: _dispatch_effects_reconcile(
+                context=context,
+                arguments=arguments,
+                agent_runtime=agent_runtime,
+                research_graph=research_graph,
+                research_memory=research_memory,
+                human_collaboration=human_collaboration,
+            ),
+        ),
+        SemanticOperation(
             semantic_operation_id="agent_runtime.host_compute.observe",
             owning_module="agent_runtime",
             description="Observe host compute once under a stable effect identity.",
             input_schema=_effect_input_schema(),
             output_schema=_effect_result_schema(),
             access_mode="effect",
-            reconciliation_operation_id="agent_runtime.host_compute.reconcile",
+            reconciliation_operation_id="effects.reconcile",
             handler=lambda context, arguments: _observe_host_compute(
-                agent_runtime, context, arguments
-            ),
-        ),
-        SemanticOperation(
-            semantic_operation_id="agent_runtime.host_compute.reconcile",
-            owning_module="agent_runtime",
-            description="Reconcile a host-compute effect before considering replay.",
-            input_schema=_effect_input_schema(),
-            output_schema=_effect_result_schema(),
-            access_mode="reconcile",
-            handler=lambda context, arguments: _reconcile_host_compute(
                 agent_runtime, context, arguments
             ),
         ),
@@ -334,7 +345,6 @@ def create_semantic_owner_gateway(
     ]
     if human_collaboration is not None:
         from meta_research.human_interaction_operations import human_interaction_operations
-        from meta_research.human_research_context import human_research_context_operations
         from meta_research.human_guidance_operations import human_guidance_operations
         from meta_research.quest_goal_operations import quest_goal_operations
         operations.extend(human_guidance_operations(human_collaboration))
@@ -343,8 +353,6 @@ def create_semantic_owner_gateway(
             human_collaboration=human_collaboration,
         ))
         operations.extend(human_interaction_operations(
-            agent_runtime=agent_runtime, human_collaboration=human_collaboration))
-        operations.extend(human_research_context_operations(
             agent_runtime=agent_runtime, human_collaboration=human_collaboration))
     from meta_research.question_relations import (
         question_history_operations,
@@ -361,23 +369,9 @@ def create_semantic_owner_gateway(
         operations.extend(
             (
                 _research_time_operation(advancement_engine, agent_runtime),
-                *_bundle_target_operations(
-                    advancement_engine=advancement_engine,
-                    research_graph=research_graph,
-                    research_memory=research_memory,
-                    agent_runtime=agent_runtime,
-                ),
                 *stage_context_operations(advancement_engine=advancement_engine,
                     agent_runtime=agent_runtime,research_graph=research_graph,research_memory=research_memory,
                     human_collaboration=human_collaboration),
-                *_plan_evidence_operations(
-                    advancement_engine=advancement_engine, agent_runtime=agent_runtime,
-                    research_graph=research_graph, research_memory=research_memory,
-                ),
-                *_reasoning_operations(
-                    advancement_engine=advancement_engine,
-                    agent_runtime=agent_runtime,
-                ),
             )
         )
     if target_run_agent is not None:
@@ -530,17 +524,18 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 "query": {"type": "string", "maxLength": 1024},
                 "method_contract_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                 "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
                 "offset": {"type": "integer", "minimum": 0}}, "additionalProperties": False},
             output_schema={"type": "object", "properties": {
                 "items": {"type": "array", "items": {"type": "object"}},
+                "offset_unit": {"type": "string", "enum": ["items"]},
                 "next_offset": {"type": ["integer", "null"], "minimum": 0},
                 "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                 "result_state": {"type": "string", "enum": ["matches", "page_pending", "exhausted", "no_match", "no_records"]},
                 "scan_complete": {"type": "boolean"},
                 "selection_required": {"type": "boolean"},
                 "automatic_merge": {"type": "boolean"},
-            }, "required": ["items", "next_offset", "query_revision", "result_state",
+            }, "required": ["items", "offset_unit", "next_offset", "query_revision", "result_state",
                               "scan_complete", "selection_required", "automatic_merge"],
                "additionalProperties": False},
             handler=lambda context, arguments: read(context, arguments, page=True)),
@@ -575,30 +570,6 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             }, "required": ["items", "execution_registration", "resource_candidates"],
                "additionalProperties": False},
             handler=lambda context, arguments: _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration)),
-        SemanticOperation(
-            semantic_operation_id="research_graph.artifact_roles.adjust", owning_module="research_graph",
-            description="Correct the current attribution of one retained research artifact: move its owning run or assessment with a short reason. The exact content version, receipts and historical references stay unchanged; no new run, attempt or approval flow is created.",
-            input_schema={"type": "object", "properties": {
-                "role_ref": _string(max_length=1024),
-                "to_subject_kind": {"type": "string", "enum": ["variant_run", "evaluation_attempt"]},
-                "to_subject_ref": _string(max_length=1024),
-                "reason": _string(max_length=4096),
-                "effect_id": _string(max_length=128)}, "required": ["role_ref", "to_subject_kind", "to_subject_ref", "reason", "effect_id"], "additionalProperties": False},
-            output_schema={"type": "object"},
-            access_mode="effect",
-            reconciliation_operation_id="research_graph.artifact_roles.adjust.reconcile",
-            handler=lambda context, arguments: _artifact_role_adjust(
-                research_graph, agent_runtime, context, arguments)),
-        SemanticOperation(
-            semantic_operation_id="research_graph.artifact_roles.adjust.reconcile", owning_module="research_graph",
-            description="Reconcile one artifact-role adjustment effect before considering replay.",
-            input_schema={"type": "object", "properties": {
-                "effect_id": _string(max_length=128)},
-                "required": ["effect_id"], "additionalProperties": False},
-            output_schema={"type": "object"},
-            access_mode="reconcile",
-            handler=lambda context, arguments: _artifact_role_adjust_reconcile(
-                research_graph, agent_runtime, context, arguments)),
         SemanticOperation(
             semantic_operation_id="research_graph.formal_results.read", owning_module="research_graph",
             description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix, including target-root refs) with its verified lineage: a metric result resolves to its evaluation attempt and variant run, a variant run to its Target context. implementation_artifacts exposes the retained code entries actually selected by that run, with exact versions and content.read readers; a run may select multiple archives, and a reused run retains its original code. Uses the same receipt-verified reads as target_formal_results.read.",
@@ -695,13 +666,27 @@ def _dataset_content_readers(result, source_quest_ref):
     from meta_research.resource_selections import selection_readers
     readers = selection_readers(result, result["dataset_version_ref"])
     if source_quest_ref is not None:
+        updated_readers = []
         for item in readers["selection_readers"]:
-            item["reader"]["source_quest_ref"] = source_quest_ref
+            reader = dict(item["reader"])
+            if isinstance(reader.get("arguments"), dict):
+                args = dict(reader["arguments"])
+                args.setdefault("source_quest_ref", source_quest_ref)
+                reader["arguments"] = args
+            elif isinstance(reader.get("args"), dict):
+                args = dict(reader["args"])
+                args.setdefault("source_quest_ref", source_quest_ref)
+                reader["args"] = args
+            else:
+                reader.setdefault("source_quest_ref", source_quest_ref)
+            updated_readers.append({**item, "reader": reader})
+        readers = {**readers, "selection_readers": updated_readers}
     return {**result, **readers}
 
 
 def _dataset_operations(research_graph, agent_runtime, human_collaboration=None):
     """Global discovery and scope-bound semantic effects; RM owns every byte."""
+    from meta_research.asset_lifecycle_operations import ASSET_BINDING_SCHEMA
     common = {"effect_id": _string(max_length=128), "notes": {"type": "string"}}
     payloads = {
         "register": ({"semantic_key": _string(max_length=1024), "name": _string(max_length=1024),
@@ -711,7 +696,7 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
                               "meaning": _string(max_length=65536),
                               "selections": {"type": "array", "minItems": 1, "maxItems": 256,
                                   "items": {"type": "object", "properties": {
-                                      "asset_binding": {"type": "object"},
+                                      "asset_binding": ASSET_BINDING_SCHEMA,
                                       "path": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096}},
                                       "required": ["asset_binding", "path"], "additionalProperties": False}},
                               "metadata": {"type": "object"}},
@@ -736,22 +721,13 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
         operation_id = f"research_graph.datasets.{action}"
         result.append(SemanticOperation(
             semantic_operation_id=operation_id, owning_module="research_graph",
-            description=descriptions[action],
+            description=descriptions[action] + " Use effects.reconcile with this operation_id and effect_id if an acknowledgement is uncertain.",
             input_schema={"type": "object", "properties": {**common, **properties},
                           "required": ["effect_id", *required], "additionalProperties": False},
             output_schema={"type": "object"}, access_mode="effect",
-            reconciliation_operation_id=operation_id + ".reconcile",
+            reconciliation_operation_id="effects.reconcile",
             handler=lambda context, arguments, action=action: _dataset_effect(
                 research_graph, agent_runtime, context, arguments, action, reconcile=False),
-        ))
-        result.append(SemanticOperation(
-            semantic_operation_id=operation_id + ".reconcile", owning_module="research_graph",
-            description="Read a Dataset effect receipt under the original effect identity after an interrupted or lost response.",
-            input_schema={"type": "object", "properties": {"effect_id": _string(max_length=128)},
-                          "required": ["effect_id"], "additionalProperties": False},
-            output_schema={"type": "object"}, access_mode="reconcile",
-            handler=lambda context, arguments, action=action: _dataset_effect(
-                research_graph, agent_runtime, context, arguments, action, reconcile=True),
         ))
     result.extend((
         SemanticOperation(
@@ -764,18 +740,19 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
                 "direction": {"type": "string", "enum": ["sources", "derived", "both"]},
                 "query_revision": {"type":"string","pattern":"^[0-9a-f]{64}$"},
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
                     "kind": {"type": "string", "enum": ["register", "register_version", "reference", "derive"]},
                     "items": {"type": "array", "items": {"type": "object"}},
                     "total": {"type": "integer", "minimum": 0},
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset_unit": {"type": "string", "enum": ["items"]},
                     "next_offset": {"type": ["integer", "null"], "minimum": 0},
                     "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                     "result_state": {"type": "string", "enum": ["matches", "page_pending", "exhausted", "no_match", "no_records"]},
                     "scan_complete": {"type": "boolean"},
-                }, "required": ["kind", "items", "total", "offset", "limit", "next_offset",
+                }, "required": ["kind", "items", "total", "offset", "limit", "offset_unit", "next_offset",
                                   "query_revision", "result_state", "scan_complete"],
                    "additionalProperties": False},
             handler=lambda context, arguments: _dataset_read(research_graph, agent_runtime, context, arguments, page=True, human_collaboration=human_collaboration)),
@@ -1050,7 +1027,6 @@ def _bundle_target_operations(
                 advancement_engine, agent_runtime, context, arguments
             ),
         ),
-        *_bundle_exhaustion_operations(advancement_engine, agent_runtime),
         *_implementation_content_operations(research_memory, agent_runtime),
         SemanticOperation(
             semantic_operation_id="research_graph.target_launch_request.read",
@@ -1144,53 +1120,6 @@ def _reasoning_operations(
             input_schema=_empty_schema(),
             output_schema=_reasoning_context_output_schema(),
             handler=lambda context, arguments: _read_reasoning_context(
-                advancement_engine,
-                agent_runtime,
-                context,
-                arguments,
-            ),
-        ),
-    )
-
-
-def _bundle_exhaustion_operations(
-    advancement_engine: AdvancementEngineInterface,
-    agent_runtime: AgentRuntimeInterface,
-) -> tuple[SemanticOperation, SemanticOperation]:
-    submit_id = "advancement_engine.bundle_exhaustion.submit"
-    reconcile_id = "advancement_engine.bundle_exhaustion.reconcile"
-    input_schema = _bundle_exhaustion_input_schema()
-    output_schema = _bundle_exhaustion_output_schema()
-    return (
-        SemanticOperation(
-            semantic_operation_id=submit_id,
-            owning_module="advancement_engine",
-            description=(
-                "Submit one non-authoritative Bundle ExhaustionProposal for "
-                "mechanical AE evaluation without creating a StageCommit."
-            ),
-            input_schema=input_schema,
-            output_schema=output_schema,
-            access_mode="effect",
-            reconciliation_operation_id=reconcile_id,
-            handler=lambda context, arguments: _submit_bundle_exhaustion(
-                advancement_engine,
-                agent_runtime,
-                context,
-                arguments,
-            ),
-        ),
-        SemanticOperation(
-            semantic_operation_id=reconcile_id,
-            owning_module="advancement_engine",
-            description=(
-                "Reconcile the original Bundle ExhaustionProposal identity and "
-                "hash before any replay."
-            ),
-            input_schema=input_schema,
-            output_schema=output_schema,
-            access_mode="reconcile",
-            handler=lambda context, arguments: _reconcile_bundle_exhaustion(
                 advancement_engine,
                 agent_runtime,
                 context,
@@ -1300,8 +1229,8 @@ def _root_agent_human_request_operations(
     *,
     agent_runtime: AgentRuntimeInterface,
     research_memory: ResearchMemoryInterface | None,
-) -> tuple[SemanticOperation, SemanticOperation]:
-    open_id, reconcile_id = ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS
+) -> tuple[SemanticOperation, ...]:
+    (open_id,) = ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS
     return (
         SemanticOperation(
             semantic_operation_id=open_id,
@@ -1309,20 +1238,20 @@ def _root_agent_human_request_operations(
             description=(
                 "自主完成 Agent 或系统可完成的工作；为确需人类判断、资源或行动的条件打开当前已认证根操作的 HumanRequest，"
                 "由 Agent 明确选择 request_kind，服务确定归属和 local waiter；持有该 operation bearer 的参与 Session 可调用。"
-                "通用请求中，capability_authorization 必须提供 required_authorization，其他分类省略该字段；"
-                "condition.guidance_asset_ref 仅用于 external_material_api_access 或 offline_action，引用已接纳资产版本。"
+                "通用请求中，capability_authorization 必须提供 required_authorization（capability/destination/duration/exclusions），"
+                "其他分类省略该字段；condition.guidance_asset_ref 仅用于 external_material_api_access 或 offline_action，引用已接纳资产版本。"
                 "condition.background 记录背景，attempted_work 逐项记录真实 action/result（未尝试用 []），"
-                "problem 说明困难或缺少条件，requested_delivery 说明应交付内容；impact 与 safe_response 说明后续影响和本请求页面回传方式。"
+                "problem 说明困难或缺少条件，requested_delivery 说明应交付内容，impact 说明后续影响。"
                 "这些发起时事实与当前请求修订一起保存，页面与 Markdown/HTML/PDF 共用；导出不补造尝试，不自动提交答复，也不启动助手。"
                 "acceptance_conditions 提供 1–32 条非空、去除首尾空格后互不重复的条件。"
-                "research_time_extension 供五个研究根按需协商调整规划预算：先读取 advancement_engine.research_time.read，"
-                "在 condition.time_extension 提供 budget_revision 与 requested_additional_seconds；"
-                "说明已做工作、缺口、后续价值与估计不确定性。等待仍计时，普通答复不改变预算记录；预算不是继续研究的授权前提。"
+                "research_time_extension 为正式阻塞式人类审批（用于向人类正式申请调整规划时间预算）：先读取 advancement_engine.research_time.read，"
+                "在 condition.time_extension 提供 budget_revision 与正数 requested_additional_seconds；"
+                "说明已做工作、缺口、后续价值与估计不确定性，等待人类确认批复或拒绝。确认前若发生超时或丢包，沿 effects.reconcile(operation_id='human_request.open', effect_id=...) 对账。"
             ),
             input_schema=_root_human_request_open_input_schema(),
             output_schema=_root_human_request_output_schema(),
             access_mode="effect",
-            reconciliation_operation_id=reconcile_id,
+            reconciliation_operation_id="effects.reconcile",
             handler=lambda context, arguments: _open_root_agent_human_request(
                 agent_runtime,
                 research_memory,
@@ -1331,26 +1260,9 @@ def _root_agent_human_request_operations(
             ),
             error_descriptions={
                 "research_time_extension_invalid": "Supply condition.time_extension with the current budget_revision and a positive finite requested_additional_seconds. Keep the current root and waiter binding.",
-                "research_time_budget_stale": "The approved budget revision changed. Reconcile an uncertain original effect first; for new work read advancement_engine.research_time.read and submit a new effect against that revision. Elapsed time alone does not change the revision.",
+                "research_time_budget_stale": "The approved budget revision changed. Reconcile via effects.reconcile(operation_id='human_request.open', effect_id=...) first; for a new request read advancement_engine.research_time.read and submit against that revision.",
                 "quest_research_time_root_unauthorized": "Only an authenticated Idea, Plan, Bundle, Target or Reasoning root can request time. Supporting roles return the need to their research root.",
             },
-        ),
-        SemanticOperation(
-            semantic_operation_id=reconcile_id,
-            owning_module="agent_runtime",
-            description=(
-                "Read the receipt for an earlier HumanRequest open effect. For a "
-                "system_operation_help successor, supply its exact predecessor_request_ref "
-                "to read that revision. Without it, retain the original effect lineage lookup."
-            ),
-            input_schema=_root_human_request_reconcile_input_schema(),
-            output_schema=_root_human_request_output_schema(),
-            access_mode="reconcile",
-            handler=lambda context, arguments: _reconcile_root_agent_human_request(
-                agent_runtime,
-                context,
-                arguments,
-            ),
         ),
     )
 
@@ -1359,8 +1271,8 @@ def _root_agent_acquisition_operations(
     *,
     agent_runtime: AgentRuntimeInterface,
     acquisition_provider: AcquisitionProvider | None,
-) -> tuple[SemanticOperation, SemanticOperation]:
-    request_id, reconcile_id = ROOT_AGENT_ACQUISITION_OPERATION_IDS
+) -> tuple[SemanticOperation, ...]:
+    (request_id,) = ROOT_AGENT_ACQUISITION_OPERATION_IDS
     return (
         SemanticOperation(
             semantic_operation_id=request_id,
@@ -1370,31 +1282,15 @@ def _root_agent_acquisition_operations(
                 "Acquisition Session. Provider, route, Session and private storage "
                 "are selected by the server. New or waiting batches require a configured Provider; "
                 "otherwise acquisition_provider_unavailable is returned. An already recorded result "
-                "can still be replayed without a Provider; reconcile never invokes one."
+                "can still be replayed without a Provider; effects.reconcile never invokes one."
             ),
             input_schema=_root_acquisition_request_input_schema(),
             output_schema=_root_acquisition_output_schema(),
             access_mode="effect",
-            reconciliation_operation_id=reconcile_id,
+            reconciliation_operation_id="effects.reconcile",
             handler=lambda context, arguments: _request_root_agent_acquisition(
                 agent_runtime,
                 acquisition_provider,
-                context,
-                arguments,
-            ),
-        ),
-        SemanticOperation(
-            semantic_operation_id=reconcile_id,
-            owning_module="agent_runtime",
-            description=(
-                "Read the recorded result for one Acquisition batch request after "
-                "a lost acknowledgement; this operation never invokes a Provider."
-            ),
-            input_schema=_effect_input_schema(),
-            output_schema=_root_acquisition_output_schema(),
-            access_mode="reconcile",
-            handler=lambda context, arguments: _reconcile_root_agent_acquisition(
-                agent_runtime,
                 context,
                 arguments,
             ),
@@ -1831,39 +1727,62 @@ def _root_human_request_command(
 ) -> _RootHumanRequestCommand:
     request_kind = arguments.get("request_kind")
     obligation = arguments.get("obligation")
-    business_purpose = arguments.get("business_purpose")
     condition = arguments.get("condition")
     acceptance_conditions = arguments.get("acceptance_conditions")
     authorization = arguments.get("required_authorization")
     predecessor_request_ref = arguments.get("predecessor_request_ref")
+    target_bound = (
+        isinstance(condition, dict)
+        and condition.get("schema_ref")
+        == "meta-research/root-agent-human-request-target/v1"
+    )
     extension = condition.get("time_extension") if isinstance(condition, dict) else None
     if (request_kind == "research_time_extension") != (extension is not None):
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments",
             "message": "research_time_extension requires condition.time_extension; other kinds omit it.",
-            "correction": "Read advancement_engine.research_time.read and supply its budget_revision plus requested_additional_seconds. Reconcile an uncertain prior submission before changing it.",
+            "correction": "Read advancement_engine.research_time.read and supply its budget_revision plus requested_additional_seconds.",
             "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
         })
     if request_kind == "capability_authorization" and authorization is None:
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments",
             "message": "capability_authorization requires required_authorization.",
-            "correction": "If previously submitted, reconcile the original arguments first. Describe the exact capability, destination, duration and exclusions being authorized.",
+            "correction": "Describe the exact capability, destination, duration and exclusions being authorized (or target scope for execute_high_risk_target).",
             "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
         })
     if request_kind != "capability_authorization" and authorization is not None:
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments",
             "message": "required_authorization is only valid for request_kind=capability_authorization.",
-            "correction": "If previously submitted, reconcile the original arguments first. Omit required_authorization or select the matching request_kind.",
+            "correction": "Omit required_authorization or select request_kind=capability_authorization.",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+        })
+    if target_bound and (
+        request_kind != "capability_authorization"
+        or not _valid_bound_target_authorization(authorization)
+    ):
+        raise SemanticMcpError("root_agent_human_request_condition_invalid", {
+            "category": "arguments",
+            "message": "Target-bound authorization requests require request_kind=capability_authorization and required_authorization with capability='execute_high_risk_target' and exact target scope.",
+            "correction": "Provide matching required_authorization.capability/scope for the target-bound request, or omit target-bound condition fields for a generic request.",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+        })
+    if (
+        not target_bound
+        and request_kind == "capability_authorization"
+        and not _valid_generic_human_request_authorization(authorization)
+    ):
+        raise SemanticMcpError("root_agent_human_request_condition_invalid", {
+            "category": "arguments",
+            "message": "Generic capability_authorization requires required_authorization with capability, destination, duration and exclusions.",
+            "correction": "Provide capability, destination, duration and exclusions in required_authorization.",
             "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
         })
     if (
         request_kind not in HUMAN_REQUEST_KINDS
         or not isinstance(obligation, str)
         or not obligation.strip()
-        or not isinstance(business_purpose, str)
-        or not business_purpose.strip()
         or not isinstance(condition, dict)
         or not condition
         or not _valid_root_human_request_condition(condition)
@@ -1875,23 +1794,11 @@ def _root_human_request_command(
             for item in acceptance_conditions
         )
         or (
-            authorization is not None
-            and not _valid_root_human_request_authorization(authorization)
-        )
-        or (
             predecessor_request_ref is not None
             and (
                 not isinstance(predecessor_request_ref, str)
                 or not predecessor_request_ref.strip()
             )
-        )
-        or (
-            request_kind == "capability_authorization"
-            and not _valid_root_human_request_authorization(authorization)
-        )
-        or (
-            request_kind != "capability_authorization"
-            and authorization is not None
         )
         or (
             isinstance(condition, dict)
@@ -1900,16 +1807,26 @@ def _root_human_request_command(
             not in {"external_material_api_access", "offline_action"}
         )
     ):
-        raise SemanticMcpError("root_agent_human_request_condition_invalid")
+        raise SemanticMcpError("root_agent_human_request_condition_invalid", {
+            "category": "arguments",
+            "message": "HumanRequest arguments failed validation (generic requests require condition.impact; target-bound requests require schema_ref, root, condition).",
+            "correction": "Fix the invalid field and submit again; use effects.reconcile only if a prior open result was lost.",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+        })
     normalized_conditions = tuple(
         str(item).strip() for item in acceptance_conditions
     )
     if len(set(normalized_conditions)) != len(normalized_conditions):
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments", "message": "acceptance_conditions must be unique after trimming.",
-            "correction": "If previously submitted, reconcile the original arguments first. Remove repeated conditions.",
+            "correction": "Remove repeated conditions.",
             "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
         })
+    if target_bound:
+        business_purpose = _TARGET_AUTHORIZATION_PURPOSE
+    else:
+        raw_purpose = condition.get("problem") or condition.get("background") or obligation
+        business_purpose = str(raw_purpose).strip()[:4000] or obligation.strip()[:4000]
     return _RootHumanRequestCommand(
         request_kind=str(request_kind),
         obligation=obligation,
@@ -1927,8 +1844,8 @@ def _root_human_request_command(
     )
 
 
-def _valid_root_human_request_authorization(value: object) -> bool:
-    return _valid_bound_target_authorization(value) or (
+def _valid_generic_human_request_authorization(value: object) -> bool:
+    return (
         isinstance(value, dict)
         and set(value) == {
             "capability",
@@ -1948,6 +1865,10 @@ def _valid_root_human_request_authorization(value: object) -> bool:
     )
 
 
+def _valid_root_human_request_authorization(value: object) -> bool:
+    return _valid_bound_target_authorization(value) or _valid_generic_human_request_authorization(value)
+
+
 def _valid_time_extension(value: object) -> bool:
     return (
         isinstance(value, dict)
@@ -1964,35 +1885,44 @@ def _valid_time_extension(value: object) -> bool:
 def _valid_root_human_request_condition(value: object) -> bool:
     if not isinstance(value, dict):
         return False
-    generic_fields = {"impact", "safe_response"}
     help_fields = {"background", "attempted_work", "problem", "requested_delivery"}
-    if generic_fields <= set(value) <= generic_fields | help_fields | {"guidance_asset_ref", "time_extension"}:
-        return all(
-            isinstance(value.get(name), str) and bool(value.get(name))
-            for name in ("impact", "safe_response")
-        ) and all(
-            name not in value
-            or isinstance(value[name], str) and bool(value[name].strip())
-            for name in ("background", "problem", "requested_delivery")
-        ) and (
-            "attempted_work" not in value
-            or isinstance(value["attempted_work"], list)
-            and len(value["attempted_work"]) <= 32
-            and all(
-                isinstance(attempt, dict)
-                and set(attempt) == {"action", "result"}
-                and all(
-                    isinstance(attempt[name], str) and bool(attempt[name].strip())
-                    for name in ("action", "result")
-                )
-                for attempt in value["attempted_work"]
+    allowed_generic = {"impact", "safe_response", *help_fields, "guidance_asset_ref", "time_extension"}
+    if "impact" in value and set(value) <= allowed_generic:
+        return (
+            isinstance(value.get("impact"), str)
+            and bool(value.get("impact"))
+            and (
+                "safe_response" not in value
+                or isinstance(value.get("safe_response"), str)
+                and bool(value.get("safe_response"))
             )
-        ) and (
-            "guidance_asset_ref" not in value
-            or isinstance(value.get("guidance_asset_ref"), str)
-            and bool(value.get("guidance_asset_ref"))
-        ) and (
-            "time_extension" not in value or _valid_time_extension(value["time_extension"])
+            and all(
+                name not in value
+                or isinstance(value[name], str) and bool(value[name].strip())
+                for name in ("background", "problem", "requested_delivery")
+            )
+            and (
+                "attempted_work" not in value
+                or isinstance(value["attempted_work"], list)
+                and len(value["attempted_work"]) <= 32
+                and all(
+                    isinstance(attempt, dict)
+                    and set(attempt) == {"action", "result"}
+                    and all(
+                        isinstance(attempt[name], str) and bool(attempt[name].strip())
+                        for name in ("action", "result")
+                    )
+                    for attempt in value["attempted_work"]
+                )
+            )
+            and (
+                "guidance_asset_ref" not in value
+                or isinstance(value.get("guidance_asset_ref"), str)
+                and bool(value.get("guidance_asset_ref"))
+            )
+            and (
+                "time_extension" not in value or _valid_time_extension(value["time_extension"])
+            )
         )
     if set(value) - {"help_context"} != {"schema_ref", "root", "condition"}:
         return False
@@ -2740,132 +2670,6 @@ def _read_reasoning_context(
     }
 
 
-def _submit_bundle_exhaustion(
-    advancement_engine: AdvancementEngineInterface,
-    agent_runtime: AgentRuntimeInterface,
-    context: SemanticCallContext,
-    arguments: dict[str, object],
-) -> dict[str, object]:
-    request, run = _bundle_stage_run(advancement_engine, agent_runtime, context)
-    effect_id, effect_key = _semantic_effect_key(context, arguments)
-    proposal = _bundle_exhaustion_proposal(arguments)
-    _require_bundle_exhaustion_scope(effect_id, proposal, request, run)
-    try:
-        result = advancement_engine.submit_bundle_exhaustion_proposal(
-            proposal=proposal,
-            idempotency_key=effect_key,
-        )
-    except OwnerConflict as error:
-        raise _bundle_exhaustion_owner_error(error, proposal) from error
-    return _bundle_exhaustion_public(effect_id, proposal, result)
-
-
-def _reconcile_bundle_exhaustion(
-    advancement_engine: AdvancementEngineInterface,
-    agent_runtime: AgentRuntimeInterface,
-    context: SemanticCallContext,
-    arguments: dict[str, object],
-) -> dict[str, object]:
-    request, run = _bundle_stage_run(advancement_engine, agent_runtime, context)
-    effect_id, _effect_key = _semantic_effect_key(context, arguments)
-    proposal = _bundle_exhaustion_proposal(arguments)
-    _require_bundle_exhaustion_scope(effect_id, proposal, request, run)
-    try:
-        result = advancement_engine.reconcile_bundle_exhaustion_proposal(
-            proposal_identity=proposal.proposal_identity,
-            expected_proposal_hash=proposal.proposal_hash,
-        )
-    except OwnerConflict as error:
-        raise _bundle_exhaustion_owner_error(error, proposal) from error
-    if result is None:
-        return {
-            "status": "outcome_unknown",
-            "effect_id": effect_id,
-            "proposal_identity": proposal.proposal_identity,
-            "proposal_hash": proposal.proposal_hash,
-        }
-    return _bundle_exhaustion_public(effect_id, proposal, result)
-
-
-def _bundle_exhaustion_owner_error(
-    error: OwnerConflict, proposal: BundleExhaustionProposal,
-) -> SemanticMcpError:
-    details = dict(error.details or {})
-    details.update({"proposal_identity": proposal.proposal_identity,
-                    "proposal_hash": proposal.proposal_hash})
-    if error.code in {"bundle_exhaustion_proposal_conflict", "idempotency_conflict"}:
-        details.setdefault("category", "precondition")
-        details.setdefault("message", "This proposal identity or idempotency key already names a different submission.")
-        details.setdefault("correction", "Reconcile the original effect_id and original unchanged proposal through advancement_engine.bundle_exhaustion.reconcile. Do not alter that submission or choose a new identity to repeat accepted work.")
-    return SemanticMcpError(error.code, details)
-
-
-def _bundle_exhaustion_proposal(
-    arguments: dict[str, object],
-) -> BundleExhaustionProposal:
-    try:
-        return bundle_exhaustion_proposal_from_dict(arguments["proposal"])
-    except OwnerConflict as error:
-        raise SemanticMcpError(error.code, error.details) from error
-    except (KeyError, TypeError, ValueError) as error:
-        raise SemanticMcpError("bundle_exhaustion_proposal_invalid") from error
-
-
-def _require_bundle_exhaustion_scope(
-    effect_id: str,
-    proposal: BundleExhaustionProposal,
-    request: object,
-    run: BundleStageRun,
-) -> None:
-    accepted = request.accepted_formal_plan
-    if accepted is None or (
-        proposal.proposal_identity != effect_id
-        or proposal.stage_run_request_ref != request.request_ref
-        or proposal.stage_run_request_receipt_ref != request.receipt.receipt_ref
-        or proposal.stage_run_request_receipt_hash != request.receipt.payload_hash
-        or proposal.cycle_ref != request.cycle_ref
-        or proposal.epoch != request.epoch
-        or proposal.run_ref != run.run_ref
-        or proposal.attempt_ref != run.attempt_ref
-        or proposal.root_session_ref != run.root_session_ref
-        or proposal.execution_fence_ref != run.fence_ref
-        or proposal.context_pack_ref != request.context_pack_ref
-        or proposal.context_pack_hash != request.context_pack_hash
-        or proposal.formal_plan_ref != accepted.formal_plan_ref
-        or proposal.formal_plan_content_hash != accepted.plan_document_hash
-    ):
-        raise SemanticMcpError("bundle_exhaustion_scope_invalid")
-
-
-def _bundle_exhaustion_public(
-    effect_id: str,
-    proposal: BundleExhaustionProposal,
-    result: BundleExhaustionOperationResult,
-) -> dict[str, object]:
-    if (
-        type(result) is not BundleExhaustionOperationResult
-        or result.proposal_identity != proposal.proposal_identity
-        or result.proposal_hash != proposal.proposal_hash
-    ):
-        raise SemanticMcpError("bundle_exhaustion_reconciliation_conflict")
-    value: dict[str, object] = {
-        "status": result.status,
-        "effect_id": effect_id,
-        "operation_ref": result.operation_ref,
-        "proposal_identity": result.proposal_identity,
-        "proposal_hash": result.proposal_hash,
-        "decision_receipt": result.decision_receipt.as_public_dict(),
-        "feedback": list(result.feedback),
-    }
-    if result.accepted_proposal_ref is not None:
-        value["accepted_proposal_ref"] = result.accepted_proposal_ref
-    if result.human_request_ref is not None:
-        value["human_request_ref"] = result.human_request_ref
-    if result.blocker_ref is not None:
-        value["blocker_ref"] = result.blocker_ref
-    return value
-
-
 def _accept_implementation_content(
     research_memory: ResearchMemoryInterface,
     agent_runtime: AgentRuntimeInterface,
@@ -3299,20 +3103,202 @@ def _root_acquisition_output_schema() -> dict[str, object]:
     )
 
 
-def _root_human_request_reconcile_input_schema() -> dict[str, object]:
+def _effects_reconcile_input_schema() -> dict[str, object]:
     return _closed_object(
         {
+            "operation_id": {
+                **_string(max_length=128),
+                "description": "Exact active write operation_id whose uncertain outcome should be reconciled.",
+            },
             "effect_id": _string(max_length=128),
             "predecessor_request_ref": {
                 **_string(max_length=96),
-                "description": "Exact predecessor supplied to the original system_operation_help successor open; omit for the original effect lineage.",
+                "description": "Optional predecessor_request_ref; only valid for operation_id='human_request.open' successor lookups.",
+            },
+            "delivery_ref": {
+                **_string(max_length=96),
+                "description": "Optional delivery_ref; only valid for human_guidance.read or human_guidance.feedback.",
             },
         },
-        required=("effect_id",),
+        required=("operation_id", "effect_id"),
+    )
+
+
+def _dispatch_effects_reconcile(
+    *,
+    context: SemanticCallContext,
+    arguments: dict[str, object],
+    agent_runtime: AgentRuntimeInterface,
+    research_graph: ResearchGraphInterface,
+    research_memory: ResearchMemoryInterface | None,
+    human_collaboration: object | None,
+) -> dict[str, object]:
+    target_op = str(arguments["operation_id"])
+    effect_id = str(arguments["effect_id"])
+    predecessor = arguments.get("predecessor_request_ref")
+    delivery_ref = arguments.get("delivery_ref")
+    if predecessor is not None and target_op != "human_request.open":
+        raise SemanticMcpError(
+            "semantic_input_schema_mismatch",
+            {
+                "path": ["predecessor_request_ref"],
+                "message": "predecessor_request_ref is only valid when operation_id='human_request.open'.",
+                "correction": "Omit predecessor_request_ref or pass operation_id='human_request.open'.",
+            },
+        )
+    if delivery_ref is not None and target_op not in {"human_guidance.read", "human_guidance.feedback"}:
+        raise SemanticMcpError(
+            "semantic_input_schema_mismatch",
+            {
+                "path": ["delivery_ref"],
+                "message": "delivery_ref is only valid when operation_id is 'human_guidance.read' or 'human_guidance.feedback'.",
+                "correction": "Omit delivery_ref for other operations.",
+            },
+        )
+    granted = context.grant_operation_ids or context.authorized_operation_ids
+    if target_op not in granted:
+        raise SemanticMcpError(
+            "capability_unavailable",
+            {
+                "reason": "not_granted",
+                "operation_id": target_op,
+                "call_execution": "not_started",
+                "current_root_kind": context.root_kind,
+            },
+        )
+    target_ctx = replace(context, operation_id=target_op)
+    if target_op == "agent_runtime.host_compute.observe":
+        return _reconcile_host_compute(agent_runtime, target_ctx, {"effect_id": effect_id})
+    if target_op == "human_request.open":
+        sub_args: dict[str, object] = {"effect_id": effect_id}
+        if predecessor is not None:
+            sub_args["predecessor_request_ref"] = predecessor
+        return _reconcile_root_agent_human_request(agent_runtime, target_ctx, sub_args)
+    if target_op == "agent_runtime.acquisition.request":
+        return _reconcile_root_agent_acquisition(agent_runtime, target_ctx, {"effect_id": effect_id})
+    if target_op.startswith("research_graph.datasets."):
+        action = target_op.removeprefix("research_graph.datasets.")
+        if action in {"register", "register_version", "reference", "derive"}:
+            return _dataset_effect(
+                research_graph, agent_runtime, target_ctx, {"effect_id": effect_id}, action, reconcile=True
+            )
+    if target_op.startswith("research_graph.environments."):
+        action = target_op.removeprefix("research_graph.environments.")
+        if action in {"register", "reference"}:
+            return reconcile_environment_operation(
+                graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, action=action, effect_id=effect_id
+            )
+    if target_op.startswith("research_graph.literature."):
+        action = target_op.removeprefix("research_graph.literature.")
+        if action in {"register", "reference"}:
+            return reconcile_literature_operation(
+                graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, action=action, effect_id=effect_id
+            )
+    if target_op == "research_graph.question_relations.record":
+        from meta_research.question_relations import reconcile_question_relation
+        return reconcile_question_relation(
+            research_graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, effect_id=effect_id
+        )
+    if target_op == "research_memory.assets.intake":
+        if research_memory is None:
+            raise SemanticMcpError("capability_unavailable", {"reason": "research_memory_unavailable"})
+        from meta_research.asset_lifecycle_operations import reconcile_asset_intake
+        return reconcile_asset_intake(
+            research_memory, agent_runtime, context=target_ctx, effect_id=effect_id
+        )
+    if target_op in {"human_guidance.read", "human_guidance.feedback"}:
+        if human_collaboration is None:
+            raise SemanticMcpError("capability_unavailable", {"reason": "human_collaboration_unavailable"})
+        from meta_research.human_guidance_operations import reconcile_human_guidance
+        return reconcile_human_guidance(
+            human_collaboration,
+            target_ctx,
+            kind=target_op.rsplit(".", 1)[-1],
+            effect_id=effect_id,
+            delivery_ref=cast(str | None, delivery_ref),
+        )
+    if target_op == "research_graph.quest_goal.evolve":
+        if human_collaboration is None:
+            raise SemanticMcpError("capability_unavailable", {"reason": "human_collaboration_unavailable"})
+        from meta_research.quest_goal_operations import reconcile_quest_goal_evolution
+        return reconcile_quest_goal_evolution(
+            research_graph=research_graph,
+            human_collaboration=human_collaboration,
+            context=target_ctx,
+            effect_id=effect_id,
+        )
+    if target_op == "research_workspace.materials.copy":
+        if human_collaboration is None:
+            raise SemanticMcpError("capability_unavailable", {"reason": "human_collaboration_unavailable"})
+        try:
+            return human_collaboration.reconcile_creation_copy(context=target_ctx, effect_id=effect_id)
+        except OwnerConflict as error:
+            raise SemanticMcpError(error.code, error.details) from error
+    raise SemanticMcpError(
+        "capability_unavailable",
+        {"reason": "reconciliation_unsupported", "operation_id": target_op},
     )
 
 
 def _root_human_request_open_input_schema() -> dict[str, object]:
+    help_fields = {
+        "background": {
+            **_string(max_length=4000),
+            "description": "Recorded research background needed to understand this request.",
+        },
+        "attempted_work": {
+            "type": "array",
+            "maxItems": 32,
+            "description": "Actual actions and their observed results; use [] if no work was attempted.",
+            "items": _closed_object(
+                {"action": _string(max_length=4000), "result": _string(max_length=4000)},
+                required=("action", "result"),
+            ),
+        },
+        "problem": {
+            **_string(max_length=4000),
+            "description": "The current difficulty or missing condition, expressed for the human reader.",
+        },
+        "requested_delivery": {
+            **_string(max_length=4000),
+            "description": "The specific judgment, material, permission, or action the human should return.",
+        },
+        "impact": _string(max_length=4000),
+    }
+    target_wrapper_schema = _closed_object(
+        {
+            "schema_ref": _string(enum=("meta-research/root-agent-human-request-target/v1",)),
+            "root": _closed_object(
+                {
+                    "run_kind": _string(),
+                    "run_ref": _string(),
+                    "attempt_ref": _string(),
+                    "root_session_ref": _string(),
+                    "fence_ref": _string(),
+                    "waiter_generation": {"type": "integer", "minimum": 1},
+                },
+                required=("run_kind", "run_ref", "attempt_ref", "root_session_ref", "fence_ref", "waiter_generation"),
+            ),
+            "condition": _closed_object(
+                {
+                    "schema_ref": _string(),
+                    "operation": _string(),
+                    "quest_ref": _string(),
+                    "stage_request_ref": _string(),
+                    "graph_ref": _string(),
+                    "target_ref": _string(),
+                    "target_spec_hash": _hash_schema(),
+                    "risk_class": _string(),
+                },
+                required=(
+                    "schema_ref", "operation", "quest_ref", "stage_request_ref",
+                    "graph_ref", "target_ref", "target_spec_hash", "risk_class",
+                ),
+            ),
+            "help_context": _closed_object(help_fields),
+        },
+        required=("schema_ref", "root", "condition"),
+    )
     return _closed_object(
         {
             "effect_id": _string(max_length=128),
@@ -3324,46 +3310,17 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
                     "human work; offline_action for human research judgment, "
                     "expert advice, fieldwork or physical/offline action; "
                     "capability_authorization for formal permission; "
-                    "system_operation_help for a Meta Research runtime failure."
-                    " research_time_extension for optional human input on changing the advisory Quest planning budget."
+                    "system_operation_help for a Meta Research runtime failure; "
+                    "research_time_extension for formal blocking human approval to adjust the Quest planning budget."
                 ),
             },
             "obligation": {
                 **_string(max_length=8000),
                 "description": "Raw Agent-written short title.",
             },
-            "business_purpose": {
-                **_string(max_length=4000),
-                "description": (
-                    "Describe work attempted, observed results, the current uncertainty, "
-                    "the specific human judgment/resource/action needed, and its impact on next steps."
-                ),
-            },
             "condition": _closed_object(
                 {
-                    "background": {
-                        **_string(max_length=4000),
-                        "description": "Recorded research background needed to understand this request.",
-                    },
-                    "attempted_work": {
-                        "type": "array",
-                        "maxItems": 32,
-                        "description": "Actual actions and their observed results; use [] if no work was attempted.",
-                        "items": _closed_object(
-                            {"action": _string(max_length=4000), "result": _string(max_length=4000)},
-                            required=("action", "result"),
-                        ),
-                    },
-                    "problem": {
-                        **_string(max_length=4000),
-                        "description": "The current difficulty or missing condition, expressed for the human reader.",
-                    },
-                    "requested_delivery": {
-                        **_string(max_length=4000),
-                        "description": "The specific judgment, material, permission, or action the human should return.",
-                    },
-                    "impact": _string(max_length=4000),
-                    "safe_response": _string(max_length=4000),
+                    **help_fields,
                     "time_extension": _closed_object({
                         "budget_revision": _hash_schema(),
                         "requested_additional_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 9_007_199_254_740_991},
@@ -3372,8 +3329,11 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
                         **_string(max_length=96),
                         "description": "One already accepted Research Asset version.",
                     },
+                    "schema_ref": _string(),
+                    "root": target_wrapper_schema["properties"]["root"],
+                    "condition": target_wrapper_schema["properties"]["condition"],
+                    "help_context": _closed_object(help_fields),
                 },
-                required=("impact", "safe_response"),
             ),
             "acceptance_conditions": {
                 "type": "array",
@@ -3385,24 +3345,32 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
                     "destination": _string(max_length=1000),
                     "duration": _string(max_length=1000),
                     "exclusions": _string_array(),
+                    "scope": _closed_object(
+                        {
+                            "authorization_mode": _string(),
+                            "quest_ref": _string(),
+                            "stage_request_ref": _string(),
+                            "graph_ref": _string(),
+                            "target_ref": _string(),
+                            "target_spec_hash": _hash_schema(),
+                        },
+                        required=(
+                            "authorization_mode", "quest_ref", "stage_request_ref",
+                            "graph_ref", "target_ref", "target_spec_hash",
+                        ),
+                    ),
                 },
-                required=(
-                    "capability",
-                    "destination",
-                    "duration",
-                    "exclusions",
-                ),
+                required=("capability",),
             ),
             "predecessor_request_ref": {
                 **_string(max_length=96),
-                "description": "Continue a terminal request lineage only. A repeated system_operation_help must retain that predecessor's effect_id; an unrelated new request omits this field. Reconcile a system-help successor with the same effect_id and predecessor_request_ref.",
+                "description": "Continue a terminal request lineage only. A repeated system_operation_help must retain that predecessor's effect_id; an unrelated new request omits this field. Reconcile via effects.reconcile with operation_id='human_request.open', the same effect_id, and predecessor_request_ref.",
             },
         },
         required=(
             "effect_id",
             "request_kind",
             "obligation",
-            "business_purpose",
             "condition",
             "acceptance_conditions",
         ),
@@ -3801,75 +3769,6 @@ def _target_work_output_schema() -> dict[str, object]:
             "operation_ref": _string(),
         },
         required=("status", "effect_id"),
-    )
-
-
-def _bundle_exhaustion_input_schema() -> dict[str, object]:
-    proposal_fields: dict[str, object] = {
-        "schema_ref": _string(
-            enum=("meta-research/bundle-exhaustion-proposal/v1",)
-        ),
-        "proposal_identity": _string(max_length=128),
-        "stage_run_request_ref": _string(max_length=256),
-        "stage_run_request_receipt_ref": _string(max_length=256),
-        "stage_run_request_receipt_hash": _hash_schema(),
-        "cycle_ref": _string(max_length=256),
-        "epoch": {"type": "integer", "minimum": 1},
-        "run_ref": _string(max_length=256),
-        "attempt_ref": _string(max_length=256),
-        "root_session_ref": _string(max_length=256),
-        "execution_fence_ref": _string(max_length=256),
-        "context_pack_ref": _string(max_length=256),
-        "context_pack_hash": _hash_schema(),
-        "formal_plan_ref": _string(max_length=256),
-        "formal_plan_content_hash": _hash_schema(),
-        "formal_plan_content_receipt": _receipt_schema(),
-        "evidence_ref": _string(max_length=256),
-        "evidence_hash": _hash_schema(),
-        "evidence_receipt": _receipt_schema(),
-        "authoritative": {"type": "boolean", "enum": [False]},
-    }
-    return _closed_object(
-        {
-            "effect_id": _string(max_length=128),
-            "proposal": _closed_object(
-                proposal_fields,
-                required=tuple(proposal_fields),
-            ),
-        },
-        required=("effect_id", "proposal"),
-    )
-
-
-def _bundle_exhaustion_output_schema() -> dict[str, object]:
-    return _closed_object(
-        {
-            "status": _string(
-                enum=(
-                    "accepted",
-                    "rejected",
-                    "stale",
-                    "needs_input",
-                    "outcome_unknown",
-                    "technical_blocker",
-                )
-            ),
-            "effect_id": _string(max_length=128),
-            "operation_ref": _string(max_length=256),
-            "proposal_identity": _string(max_length=128),
-            "proposal_hash": _hash_schema(),
-            "accepted_proposal_ref": _string(max_length=256),
-            "decision_receipt": _receipt_schema(),
-            "feedback": _string_array(),
-            "human_request_ref": _string(max_length=256),
-            "blocker_ref": _string(max_length=256),
-        },
-        required=(
-            "status",
-            "effect_id",
-            "proposal_identity",
-            "proposal_hash",
-        ),
     )
 
 

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeAlias, cast
 
 if TYPE_CHECKING:
-    from meta_research.bundle_exhaustion import BundleExhaustionProposal
     from meta_research.bundle_protocol import (
         AcceptedMeasurementClosure,
         BundleReport,
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
 
 OwnerFact: TypeAlias = int | str | bool | None
 QUESTION_PROPOSAL_SCHEMA = "meta-research/question-proposal/v1"
-BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND = "bundle_replan_run_retired"
 
 
 @dataclass(frozen=True)
@@ -124,25 +122,6 @@ class VerifiedBundleReportDispositionReceipt:
     status: str
     next_stage: str
     next_epoch: int
-    receipt: AcceptanceReceipt
-
-
-@dataclass(frozen=True)
-class VerifiedBundleReplanRunRetirement:
-    """AR-authenticated retirement of one exact Bundle Run identity."""
-
-    retirement_ref: str
-    disposition_ref: str
-    request_ref: str
-    run_ref: str
-    attempt_ref: str
-    fence_ref: str
-    run_identity_hash: str
-    report_ref: str
-    report_hash: str
-    control_operation_ref: str
-    control_receipt_ref: str
-    control_receipt_hash: str
     receipt: AcceptanceReceipt
 
 
@@ -833,19 +812,6 @@ class BundleReportDispositionReceiptVerifier(Protocol):
         receipt: AcceptanceReceipt,
         expected_disposition: str | None = None,
     ) -> VerifiedBundleReportDispositionReceipt: ...
-
-
-class BundleExhaustionAcceptanceVerifier(Protocol):
-    """AE issuer seam used by AR to close only an accepted exhaustion proposal."""
-
-    def verify_bundle_exhaustion_proposal_acceptance(
-        self,
-        *,
-        proposal_ref: str,
-        receipt: AcceptanceReceipt,
-        require_current: bool = False,
-        phase: str = "submission",
-    ) -> "BundleExhaustionProposal": ...
 
 
 class AcceptedFormalPlanBindingVerifier(Protocol):

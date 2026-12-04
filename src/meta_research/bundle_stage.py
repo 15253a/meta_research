@@ -13,7 +13,7 @@ from meta_research.quest_research_time import research_time_work_constraint
 import json
 import time
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Callable, Literal, cast
 
 from meta_research.bundle_contract import (
@@ -23,12 +23,6 @@ from meta_research.bundle_contract import (
     target_execution_authorization_requirement,
     target_execution_help_context,
     target_execution_technical_binding,
-)
-from meta_research.bundle_exhaustion import (
-    BUNDLE_EXHAUSTION_BASIS_KIND,
-    BundleExhaustionEvidence,
-    BundleExhaustionProposal,
-    bundle_exhaustion_exploration_record_from_claim,
 )
 from meta_research.bundle_protocol import (
     AcceptedMeasurementClosure,
@@ -43,7 +37,6 @@ from meta_research.bundle_skill import (
     BundleDispatchRequest,
     BundleSkillContractError,
     BundleSkillDraft,
-    BundleExhaustionSkillResult,
     BundleSkillProvider,
     BundleSkillRequest,
     BundleSkillResult,
@@ -53,7 +46,6 @@ from meta_research.bundle_skill import (
     review_record,
     validate_bundle_dispatch_result,
     validate_bundle_skill_draft,
-    validate_bundle_exhaustion_skill_result,
     validate_bundle_skill_result,
     validate_bundle_target_batch_result,
 )
@@ -402,16 +394,6 @@ class BundleStageWorker:
                     return True
         if run.status in {"running", "awaiting_acceptance"}:
             self._drain_bundle_inbox(run)
-        if _bundle_primary_output_kind(run) == "exhaustion_assessment":
-            accepted_exhaustion_evidence = (
-                self._agent_runtime.query_bundle_exhaustion_evidence_for_run(
-                    run_ref=run.run_ref,
-                    attempt_ref=run.attempt_ref,
-                )
-            )
-            if accepted_exhaustion_evidence is None:
-                return self._execute_target_plan(request, run)
-            return self._advance_exhaustion(request, run)
         graph = self._research_graph.query_target_graph(request.request_ref)
         if run.execution is None and run.completion is None:
             if graph is None:
@@ -512,6 +494,41 @@ class BundleStageWorker:
             raise OwnerConflict("bundle_formal_plan_projection_invalid")
         commits = self._research_graph.query_target_commits(graph.graph_ref)
         committed_refs = {commit.target_ref for commit in commits}
+        if (
+            _bundle_primary_output_kind(run) == "replan_required"
+            and not graph.targets
+            and graph.strategy_complete
+            and run.completion is None
+            and run.status != "cancelled"
+        ):
+            decisions = self._agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
+            if not decisions:
+                primary_draft = run.primary_draft
+                assert primary_draft is not None
+                state = self._dispatch_state(graph, commits, run=run)
+                state["primary_replan"] = {
+                    "schema_ref": "meta-research/bundle-primary-replan-source/v1",
+                    "basis": primary_draft.draft["replan_basis"],
+                }
+                self._agent_runtime.record_bundle_dispatch_decision(
+                    run_ref=run.run_ref,
+                    attempt_ref=run.attempt_ref,
+                    fence_ref=run.fence_ref,
+                    native_session_ref=run.native_session_ref or primary_draft.native_session_ref,
+                    graph_ref=graph.graph_ref,
+                    generation=1,
+                    frontier=(),
+                    state=state,
+                    action="replan_required",
+                    selected_target_refs=(),
+                    rationale=cast(str, primary_draft.draft["rationale"]),
+                    inbox_checkpoint=self._drain_bundle_inbox(run),
+                    idempotency_key=_operation_key(
+                        "bundle-primary-replan", run.run_ref, graph.graph_ref
+                    ),
+                )
+                self._observation = BundleObservation("ready")
+                return True
         evidence_catalog = self._evidence_for_commits(graph.quest_ref, commits)
         published_roots = {
             cast(str, evidence["target_commit_root_ref"])
@@ -524,11 +541,16 @@ class BundleStageWorker:
                     commit=commit,
                 )
                 return True
+        settlement = self._batch_settlement_state(graph, committed_refs)
+        all_targets_settled = bool(settlement["all_settled"])
         # An unfinished strategy first initializes its proven replacement in
         # the rolling batch/dispatch below. Report admission requires that
         # authenticated native attachment and cannot run ahead of it.
-        initialize_batch = (run.native_session_ref is None
-            and len(commits) == len(graph.targets) and not graph.strategy_complete)
+        initialize_batch = (
+            run.native_session_ref is None
+            and all_targets_settled
+            and not graph.strategy_complete
+        )
         synthesis_pending = self._replan_completion_synthesis_pending(
             run=run, graph=graph,
             formal_plan_content_receipt=formal_plan_content.receipt,
@@ -543,13 +565,11 @@ class BundleStageWorker:
         )
         if report_progress is not None:
             return report_progress
-        # A complete set of commits is only an input to the rolling planner.
+        # A complete set of settled targets is only an input to the rolling planner.
         # Stage completion is exclusively authorized by the durable report
-        # path above, after AR has reread every current terminal handoff and
-        # exact FormalPlan measurement cell.
-        all_targets_committed = len(commits) == len(graph.targets)
+        # path above, after AR has reread every current terminal handoff.
         coordination_after_no_action = False
-        if all_targets_committed and not graph.strategy_complete:
+        if all_targets_settled and not graph.strategy_complete:
             feedback = self._agent_runtime.query_stage_provider_correction_feedback(
                 run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref,
             )
@@ -588,7 +608,7 @@ class BundleStageWorker:
                         operation_kind="dispatch", operation_ref=latest.decision_ref,
                         checkpoint=checkpoint,
                     )
-        if all_targets_committed and (not graph.strategy_complete or synthesis_pending) and not coordination_after_no_action:
+        if all_targets_settled and (not graph.strategy_complete or synthesis_pending) and not coordination_after_no_action:
             inbox_checkpoint = self._drain_bundle_inbox(run)
             proposals = self._agent_runtime.query_bundle_target_proposals(
                 run.run_ref
@@ -813,7 +833,10 @@ class BundleStageWorker:
                 if error.code == "completed_strategy_cell_coverage_invalid":
                     self._observation = BundleObservation("waiting", "bundle_strategy_incomplete")
                     return False
-                if error.code in BASELINE_METHOD_REJECTION_FEEDBACK:
+                if (
+                    error.code in BASELINE_METHOD_REJECTION_FEEDBACK
+                    or error.code == "target_candidate_implementation_revision_unverified"
+                ):
                     detail_path = (
                         str(error.details["path"])
                         if isinstance(error.details, dict)
@@ -1090,6 +1113,24 @@ class BundleStageWorker:
                     return False
                 self._bind_rolling_replacement(run, graph, dispatch_unit_ref,
                     result.native_session_ref, replacement_context)
+                if result.action == "replan_required" and result.replan_basis is not None:
+                    self._agent_runtime.acknowledge_provider_safe_point(
+                        unit_ref=dispatch_unit_ref,
+                        run_ref=run.run_ref,
+                        attempt_ref=run.attempt_ref,
+                        fence_ref=run.fence_ref,
+                    )
+                    provider_safe = False
+                    dispatch_state["batch_replan"] = {
+                        "schema_ref": "meta-research/bundle-batch-replan-source/v1",
+                        "basis": result.replan_basis,
+                        "provider_operation_ref": dispatch_operation_ref,
+                        "provider_unit_ref": dispatch_unit_ref,
+                        "operation_name": f"dispatch-{dispatch_request.generation}",
+                        "base_generation": graph.head_generation,
+                        "base_head_receipt": graph.head_receipt.as_public_dict(),
+                        "result_hash": validate_bundle_dispatch_result(dispatch_request, result),
+                    }
                 self._agent_runtime.record_bundle_dispatch_decision(
                     run_ref=run.run_ref,
                     attempt_ref=run.attempt_ref,
@@ -1168,10 +1209,109 @@ class BundleStageWorker:
         return False
 
     def _validate_replan_remaining_work(self, graph: AcceptedTargetGraph, action: str) -> None:
-        # Empty launch frontiers and completed proposed Targets do not prove
-        # completion of the frozen Plan. Use the report's accepted-cell facts.
-        if action == "replan_required" and not self._research_graph.query_bundle_remaining_work(graph.graph_ref):
-            raise BundleSkillContractError("bundle_replan_work_already_complete")
+        del graph, action
+        return None
+
+    def _batch_settlement_state(
+        self,
+        graph: AcceptedTargetGraph,
+        committed_refs: set[str] | frozenset[str],
+        *,
+        check_admitted_launches: bool = True,
+    ) -> dict[str, object]:
+        barrier_roots: set[str] = set()
+        blocker_roots: set[str] = set()
+        in_flight_refs: set[str] = set()
+        unlaunched_refs: set[str] = set()
+        terminals: list[object] = []
+        for target in graph.targets:
+            tref = target.target_ref
+            if tref in committed_refs:
+                continue
+            frontier = self._agent_runtime.query_target_frontier_entry(tref)
+            notice = self._agent_runtime.query_target_work_notice(tref)
+            if frontier is None:
+                if notice is not None:
+                    if notice.target_ref != tref:
+                        raise OwnerConflict("bundle_report_handoff_invalid")
+                    handoff = self._agent_runtime.read_target_run_handoff(
+                        notice.handoff_manifest_ref
+                    )
+                    if (
+                        type(handoff.terminal) is GoalWorkDisposition
+                        and handoff.terminal.disposition == "not_started"
+                    ):
+                        barrier_roots.add(tref)
+                        terminals.append(handoff.terminal)
+                        continue
+                    raise OwnerConflict("bundle_report_handoff_invalid")
+                if check_admitted_launches and self._agent_runtime.query_admitted_target_launch(tref) is not None:
+                    in_flight_refs.add(tref)
+                else:
+                    unlaunched_refs.add(tref)
+                continue
+            if (
+                frontier.state != "terminal"
+                or frontier.currentness_known is not True
+                or frontier.current is not True
+            ):
+                in_flight_refs.add(tref)
+                continue
+            if notice is None:
+                raise OwnerConflict("bundle_report_handoff_missing")
+            if notice.target_ref != tref:
+                raise OwnerConflict("bundle_report_handoff_invalid")
+            handoff = self._agent_runtime.read_target_run_handoff(
+                notice.handoff_manifest_ref
+            )
+            terminals.append(handoff.terminal)
+            if type(handoff.terminal) is TechnicalBlocker:
+                blocker_roots.add(tref)
+                barrier_roots.add(tref)
+            elif type(handoff.terminal) in {SemanticBarrier, GoalWorkDisposition}:
+                barrier_roots.add(tref)
+            elif type(handoff.terminal) is AcceptedMeasurementClosure:
+                in_flight_refs.add(tref)
+            else:
+                raise OwnerConflict("bundle_report_handoff_invalid")
+
+        by_ref = {target.target_ref: target for target in graph.targets}
+
+        def _has_barrier_ancestor(
+            tref: str, visiting: frozenset[str] = frozenset()
+        ) -> bool:
+            if tref in barrier_roots:
+                return True
+            if tref in visiting:
+                return False
+            node = by_ref.get(tref)
+            if node is None:
+                return False
+            return any(
+                _has_barrier_ancestor(dep, visiting | {tref})
+                for dep in node.dependency_refs
+            )
+
+        withdrawn_refs = {
+            tref for tref in unlaunched_refs if _has_barrier_ancestor(tref)
+        }
+        remaining_unlaunched = unlaunched_refs - withdrawn_refs
+        settled_refs = set(committed_refs) | barrier_roots | withdrawn_refs
+        all_settled = (
+            bool(graph.targets)
+            and not in_flight_refs
+            and not remaining_unlaunched
+            and settled_refs == set(by_ref)
+        )
+        return {
+            "barrier_roots": barrier_roots,
+            "blocker_roots": blocker_roots,
+            "withdrawn_refs": withdrawn_refs,
+            "remaining_unlaunched": remaining_unlaunched,
+            "in_flight_refs": in_flight_refs,
+            "terminals": tuple(terminals),
+            "all_settled": all_settled,
+        }
 
     def _replan_completion_synthesis_pending(
         self, *, run: BundleStageRun, graph: AcceptedTargetGraph,
@@ -1235,21 +1375,7 @@ class BundleStageWorker:
         replan = decisions[-1] if decisions else None
         if (replan is not None and replan.action == "replan_required"
             and replan.graph_ref == graph.graph_ref):
-            # A legacy decision, or a Target accepted after the decision, can
-            # now cover the entire Plan. Return to the exact originating turn;
-            # retain that decision and let the Root submit its normal synthesis.
-            if not self._research_graph.query_bundle_remaining_work(graph.graph_ref):
-                source = self._agent_runtime.verify_bundle_replan_correction_source(
-                    run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref,
-                    graph_ref=graph.graph_ref, decision_ref=replan.decision_ref,
-                )
-                if source is not None:
-                    return self._correct_rolling_result(
-                        run=run, unit_ref=source["unit_ref"], job_ref=source["operation_ref"],
-                        operation_name=source["operation_name"], native_session_ref=source["native_session_ref"],
-                        detail_code="bundle_replan_work_already_complete",
-                    )
-            elif replan.attempt_ref == run.attempt_ref and replan.fence_ref == run.fence_ref:
+            if replan.attempt_ref == run.attempt_ref and replan.fence_ref == run.fence_ref:
                 # Stop expanding research while admitted work reaches its real
                 # terminal handoff.  Unlaunched Targets remain pending in the report.
                 for target in graph.targets:
@@ -1328,8 +1454,11 @@ class BundleStageWorker:
     ) -> str | None:
         """Read current AR terminal projections without inventing completion."""
 
-        handoff_manifest_refs: list[str] = []
-        unlaunched = False
+        if not graph.targets:
+            return None
+        barrier_roots: set[str] = set()
+        unlaunched_refs: set[str] = set()
+        handoff_manifest_refs: list[tuple[str, str]] = []
         for target in graph.targets:
             frontier = self._agent_runtime.query_target_frontier_entry(
                 target.target_ref
@@ -1347,11 +1476,12 @@ class BundleStageWorker:
                         and handoff.terminal.disposition == "not_started"
                     ):
                         handoff_manifest_refs.append(
-                            notice.handoff_manifest_ref
+                            (target.target_ref, notice.handoff_manifest_ref)
                         )
+                        barrier_roots.add(target.target_ref)
                         continue
                     raise OwnerConflict("bundle_report_handoff_invalid")
-                unlaunched = True
+                unlaunched_refs.add(target.target_ref)
                 continue
             if (
                 frontier.state != "terminal"
@@ -1363,25 +1493,50 @@ class BundleStageWorker:
                 raise OwnerConflict("bundle_report_handoff_missing")
             if notice.target_ref != target.target_ref:
                 raise OwnerConflict("bundle_report_handoff_invalid")
-            handoff_manifest_refs.append(notice.handoff_manifest_ref)
+            handoff_manifest_refs.append((target.target_ref, notice.handoff_manifest_ref))
 
         terminals: list[object] = []
-        for manifest_ref in handoff_manifest_refs:
+        for tref, manifest_ref in handoff_manifest_refs:
             handoff = self._agent_runtime.read_target_run_handoff(manifest_ref)
             terminals.append(handoff.terminal)
+            if type(handoff.terminal) in {
+                TechnicalBlocker,
+                SemanticBarrier,
+                GoalWorkDisposition,
+            }:
+                barrier_roots.add(tref)
 
-        # The fixed prototype gives a technical blocker precedence.  Targets
-        # that were never launched may only be omitted if AR later proves they
-        # are descendants of that blocker while building the report.
         if any(type(terminal) is TechnicalBlocker for terminal in terminals):
             return "blocked"
-        if unlaunched:
+        by_ref = {target.target_ref: target for target in graph.targets}
+
+        def _has_barrier_ancestor(
+            tref: str, visiting: frozenset[str] = frozenset()
+        ) -> bool:
+            if tref in barrier_roots:
+                return True
+            if tref in visiting:
+                return False
+            node = by_ref.get(tref)
+            if node is None:
+                return False
+            return any(
+                _has_barrier_ancestor(dep, visiting | {tref})
+                for dep in getattr(node, "dependency_refs", ())
+            )
+
+        non_withdrawn_unlaunched = any(
+            not _has_barrier_ancestor(tref) for tref in unlaunched_refs
+        )
+        if non_withdrawn_unlaunched:
+            return None
+        if not getattr(graph, "strategy_complete", True):
             return None
         if any(type(terminal) is SemanticBarrier for terminal in terminals):
             return "replan_required"
         if any(type(terminal) is GoalWorkDisposition for terminal in terminals):
             return "replan_required"
-        if terminals and all(
+        if terminals and not unlaunched_refs and all(
             type(terminal) is AcceptedMeasurementClosure for terminal in terminals
         ):
             return "realized"
@@ -1866,10 +2021,17 @@ class BundleStageWorker:
         run: BundleStageRun,
     ) -> dict[str, object]:
         committed = {commit.target_ref: commit for commit in commits}
+        settlement = self._batch_settlement_state(
+            graph, committed, check_admitted_launches=False
+        )
+        settled_non_commit = (
+            cast(set[str], settlement["barrier_roots"])
+            | cast(set[str], settlement["withdrawn_refs"])
+        )
         blocked: list[dict[str, object]] = []
         running: list[dict[str, object]] = []
         for target in graph.targets:
-            if target.target_ref in committed:
+            if target.target_ref in committed or target.target_ref in settled_non_commit:
                 continue
             frontier = self._agent_runtime.query_target_frontier_entry(
                 target.target_ref
@@ -1885,10 +2047,7 @@ class BundleStageWorker:
                 if frontier is None
                 else None
             )
-            if notice is not None and notice.kind in {
-                "coordination_required",
-                "semantic_change_required",
-            }:
+            if notice is not None and notice.kind == "coordination_required":
                 blocked.append(
                     {
                         "target_ref": target.target_ref,
@@ -1959,8 +2118,12 @@ class BundleStageWorker:
             "target_commit_refs": [commit.commit_ref for commit in commits],
             "running_targets": running,
             "blocked_targets": blocked,
-            "strategy_revision_available": (not graph.strategy_complete
-                and len(commits) == len(graph.targets) and not running and not blocked),
+            "strategy_revision_available": (
+                not graph.strategy_complete
+                and bool(settlement["all_settled"])
+                and not running
+                and not blocked
+            ),
         }
 
     def _dispatch_target(
@@ -2009,23 +2172,37 @@ class BundleStageWorker:
         return value
 
     def _rolling_replacement_context(self, request, run, graph, commits):
+        del request
         if run.native_session_ref is not None:
             return None
         basis = self._agent_runtime.query_stage_native_replacement_context(
             run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref)
         if basis is None:
             raise OwnerConflict("bundle_native_replacement_context_missing")
-        return {**{name: basis[name] for name in (
-            "kind", "stage_request_ref", "retired_attempt_ref", "retired_native_session_ref",
-            "safe_point_ref", "provider_operation_ref")},
-            "isolation_basis": basis, "frozen_stage_input": request.context_pack,
-            "accepted_target_graph": {"graph_ref": graph.graph_ref,
-                "initial_target_plan": graph.target_plan, "generation": graph.head_generation,
+        return {
+            "isolation_basis": basis,
+            "accepted_target_graph": {
+                "graph_ref": graph.graph_ref,
+                "generation": graph.head_generation,
                 "head_receipt": graph.head_receipt.as_public_dict(),
-                "targets": [self._target_projection(target) for target in graph.targets],
-                "target_commits": [{"commit_ref": commit.commit_ref, "target_ref": commit.target_ref,
-                    "closure_hash": commit.closure_hash, "closure": commit.closure,
-                    "receipt": commit.receipt.as_public_dict()} for commit in commits]}}
+                "targets": [
+                    {
+                        "target_ref": target.target_ref,
+                        "target_key": target.target_key,
+                        "dependency_refs": list(target.dependency_refs),
+                    }
+                    for target in graph.targets
+                ],
+                "target_commits": [
+                    {
+                        "commit_ref": commit.commit_ref,
+                        "target_ref": commit.target_ref,
+                        "closure_hash": commit.closure_hash,
+                    }
+                    for commit in commits
+                ],
+            },
+        }
 
     def _bind_rolling_replacement(self, run, graph, unit_ref, native_session_ref, context):
         if context is None:
@@ -2158,21 +2335,6 @@ class BundleStageWorker:
             if request is None
             else self._advancement_engine.query_bundle_stage_commit(request.request_ref)
         )
-        exhaustion_operation = (
-            None
-            if request is None
-            else self._advancement_engine.query_bundle_exhaustion_for_request(
-                request.request_ref
-            )
-        )
-        exhaustion_evidence = (
-            None
-            if run is None
-            else self._agent_runtime.query_bundle_exhaustion_evidence_for_run(
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-            )
-        )
         bundle_report = (
             None
             if run is None
@@ -2183,22 +2345,6 @@ class BundleStageWorker:
             if bundle_report is None
             else self._advancement_engine.query_bundle_report_disposition(
                 bundle_report.report_ref
-            )
-        )
-        replan_retirement = (
-            None
-            if report_disposition is None
-            or report_disposition.disposition != "replan_required"
-            else self._agent_runtime.query_bundle_replan_run_retirement(
-                report_disposition.disposition_ref
-            )
-        )
-        replan_activation = (
-            None
-            if report_disposition is None
-            or report_disposition.disposition != "replan_required"
-            else self._advancement_engine.query_bundle_replan_activation(
-                report_disposition.disposition_ref
             )
         )
         graph_projection = {
@@ -2472,47 +2618,12 @@ class BundleStageWorker:
                 "receipt": bundle_report.receipt.as_public_dict(),
             }
         )
-        exhaustion_projection = (
-            None
-            if exhaustion_operation is None
-            else {
-                "kind": "BundleExhaustion",
-                "status": exhaustion_operation.status,
-                "operation_ref": exhaustion_operation.operation_ref,
-                "proposal_identity": exhaustion_operation.proposal_identity,
-                "proposal_hash": exhaustion_operation.proposal_hash,
-                "proposal_ref": exhaustion_operation.accepted_proposal_ref,
-                "decision_receipt": (
-                    exhaustion_operation.decision_receipt.as_public_dict()
-                ),
-                "evidence": (
-                    None
-                    if exhaustion_evidence is None
-                    else exhaustion_evidence.as_dict()
-                ),
-                "basis_kind": (
-                    None if stage_commit is None else stage_commit.basis_kind
-                ),
-                "basis_ref": (
-                    None if stage_commit is None else stage_commit.basis_ref
-                ),
-                "basis_receipt": (
-                    None
-                    if stage_commit is None or stage_commit.basis_receipt is None
-                    else stage_commit.basis_receipt.as_public_dict()
-                ),
-            }
-        )
         disposition: dict[str, object] = {"status": "not_attempted"}
         if bundle_report is not None:
             if stage_commit is not None:
                 report_status = "completed"
             elif report_disposition is None:
                 report_status = "report_accepted"
-            elif replan_activation is not None:
-                report_status = "replan_activated"
-            elif replan_retirement is not None:
-                report_status = "pending_replan_activation"
             else:
                 report_status = report_disposition.status
             disposition = {
@@ -2529,39 +2640,6 @@ class BundleStageWorker:
                     None
                     if report_disposition is None
                     else report_disposition.receipt.as_public_dict()
-                ),
-                "retirement_ref": (
-                    None
-                    if replan_retirement is None
-                    else replan_retirement.retirement_ref
-                ),
-                "activation_ref": (
-                    None
-                    if replan_activation is None
-                    else replan_activation.activation_ref
-                ),
-            }
-        elif exhaustion_operation is not None:
-            disposition = {
-                "status": (
-                    "completed"
-                    if stage_commit is not None
-                    else exhaustion_operation.status
-                ),
-                "report_disposition": (
-                    "exhausted"
-                    if stage_commit is not None
-                    else None
-                ),
-                "operation_ref": exhaustion_operation.operation_ref,
-                "proposal_ref": exhaustion_operation.accepted_proposal_ref,
-                "decision_receipt": (
-                    exhaustion_operation.decision_receipt.as_public_dict()
-                ),
-                "basis_receipt": (
-                    None
-                    if stage_commit is None or stage_commit.basis_receipt is None
-                    else stage_commit.basis_receipt.as_public_dict()
                 ),
             }
         elif graph is not None:
@@ -2614,11 +2692,6 @@ class BundleStageWorker:
             "target_commits": target_commit_projection,
             "baseline_pool": baseline_pool,
             "bundle_report": report_projection,
-            **(
-                {"bundle_exhaustion": exhaustion_projection}
-                if exhaustion_projection is not None
-                else {}
-            ),
             "disposition": disposition,
             "stage_commit": (
                 None if stage_commit is None else _public_commit(stage_commit)
@@ -2727,172 +2800,6 @@ class BundleStageWorker:
         ):
             raise OwnerConflict("bundle_stage_request_lineage_invalid")
 
-    def _advance_exhaustion(
-        self,
-        request: StageRunRequest,
-        run: BundleStageRun,
-    ) -> bool:
-        """Advance the fixed exhaustion path by one durable Owner boundary."""
-
-        accepted_formal_plan = request.accepted_formal_plan
-        if accepted_formal_plan is None:
-            raise OwnerConflict("bundle_formal_plan_binding_invalid")
-        evidence = self._agent_runtime.query_bundle_exhaustion_evidence_for_run(
-            run_ref=run.run_ref,
-            attempt_ref=run.attempt_ref,
-        )
-        if evidence is None:
-            raise OwnerConflict("bundle_exhaustion_evidence_missing")
-        if (
-            evidence.evidence.stage_run_request_ref != request.request_ref
-            or evidence.evidence.run_ref != run.run_ref
-            or evidence.evidence.attempt_ref != run.attempt_ref
-            or evidence.evidence.execution_fence_ref != run.fence_ref
-            or evidence.evidence.formal_plan_ref
-            != accepted_formal_plan.formal_plan_ref
-            or evidence.evidence.formal_plan_content_hash
-            != accepted_formal_plan.plan_document_hash
-        ):
-            raise OwnerConflict("bundle_exhaustion_evidence_binding_invalid")
-
-        formal_content = (
-            self._research_graph.query_formal_plan_content_acceptance(
-                accepted_formal_plan.formal_plan_ref
-            )
-        )
-        if formal_content is None:
-            self._research_graph.accept_formal_plan_content(
-                formal_plan_ref=accepted_formal_plan.formal_plan_ref,
-                idempotency_key=_operation_key(
-                    "bundle-exhaustion-formal-plan-content",
-                    request.request_ref,
-                    accepted_formal_plan.formal_plan_ref,
-                ),
-            )
-            return True
-        if (
-            formal_content.plan_document_hash
-            != accepted_formal_plan.plan_document_hash
-            or formal_content.formal_plan_ref
-            != accepted_formal_plan.formal_plan_ref
-        ):
-            raise OwnerConflict(
-                "bundle_exhaustion_formal_plan_content_acceptance_invalid"
-            )
-
-        operation = self._advancement_engine.query_bundle_exhaustion_for_request(
-            request.request_ref
-        )
-        proposal = BundleExhaustionProposal(
-            proposal_identity=(
-                "bundle-exhaustion-proposal:"
-                + canonical_hash(
-                    {
-                        "request_ref": request.request_ref,
-                        "run_ref": run.run_ref,
-                        "attempt_ref": run.attempt_ref,
-                        "fence_ref": run.fence_ref,
-                        "evidence_ref": evidence.evidence_ref,
-                        "evidence_hash": evidence.evidence.evidence_hash,
-                    }
-                )[:48]
-            ),
-            stage_run_request_ref=request.request_ref,
-            stage_run_request_receipt_ref=request.receipt.receipt_ref,
-            stage_run_request_receipt_hash=request.receipt.payload_hash,
-            cycle_ref=request.cycle_ref,
-            epoch=request.epoch,
-            run_ref=run.run_ref,
-            attempt_ref=run.attempt_ref,
-            root_session_ref=run.root_session_ref,
-            execution_fence_ref=run.fence_ref,
-            context_pack_ref=request.context_pack_ref,
-            context_pack_hash=request.context_pack_hash,
-            formal_plan_ref=formal_content.formal_plan_ref,
-            formal_plan_content_hash=formal_content.plan_document_hash,
-            formal_plan_content_receipt=formal_content.receipt,
-            evidence_ref=evidence.evidence_ref,
-            evidence_hash=evidence.evidence.evidence_hash,
-            evidence_receipt=evidence.receipt,
-        )
-        if operation is None:
-            self._advancement_engine.submit_bundle_exhaustion_proposal(
-                proposal=proposal,
-                idempotency_key=_operation_key(
-                    "bundle-exhaustion-submit",
-                    request.request_ref,
-                    proposal.proposal_identity,
-                ),
-            )
-            return True
-        if (
-            operation.proposal_identity != proposal.proposal_identity
-            or operation.proposal_hash != proposal.proposal_hash
-        ):
-            raise OwnerConflict("bundle_exhaustion_proposal_conflict")
-        if operation.status in {"outcome_unknown", "technical_blocker"}:
-            reconciled = (
-                self._advancement_engine.reconcile_bundle_exhaustion_proposal(
-                    proposal_identity=proposal.proposal_identity,
-                    expected_proposal_hash=proposal.proposal_hash,
-                )
-            )
-            if reconciled is None:
-                self._observation = BundleObservation("waiting", "bundle_exhaustion_outcome_unknown")
-                return False
-            changed = (
-                reconciled.status != operation.status
-                or reconciled.decision_receipt != operation.decision_receipt
-            )
-            self._observation = (BundleObservation("ready") if reconciled.status == "accepted" else BundleObservation("waiting" if reconciled.status in {"rejected", "stale", "needs_input", "outcome_unknown", "technical_blocker"} else "failure", f"bundle_exhaustion_{reconciled.status}"))
-            return changed
-        if operation.status != "accepted":
-            self._observation = (BundleObservation("ready") if operation.status == "accepted" else BundleObservation("waiting" if operation.status in {"rejected", "stale", "needs_input", "outcome_unknown", "technical_blocker"} else "failure", f"bundle_exhaustion_{operation.status}"))
-            return False
-        if operation.accepted_proposal_ref is None:
-            raise OwnerConflict("bundle_exhaustion_acceptance_invalid")
-        if run.completion is None:
-            self._agent_runtime.complete_bundle_exhaustion_run(
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
-                proposal_ref=operation.accepted_proposal_ref,
-                decision_receipt=operation.decision_receipt,
-                idempotency_key=_operation_key(
-                    "bundle-exhaustion-complete",
-                    run.run_ref,
-                    operation.accepted_proposal_ref,
-                ),
-            )
-            self._observation = BundleObservation("ready")
-            return True
-        if (
-            self._advancement_engine.query_bundle_stage_commit(
-                request.request_ref
-            )
-            is None
-        ):
-            self._advancement_engine.commit_stage_disposition(
-                request_ref=request.request_ref,
-                run_ref=run.run_ref,
-                disposition="exhausted",
-                basis_kind=BUNDLE_EXHAUSTION_BASIS_KIND,
-                basis_ref=operation.accepted_proposal_ref,
-                basis_receipt=operation.decision_receipt,
-                run_completion_receipt=run.completion.receipt,
-                idempotency_key=_operation_key(
-                    "bundle-exhaustion-commit",
-                    request.request_ref,
-                    operation.accepted_proposal_ref,
-                ),
-            )
-            self._finish_bundle_jobs(run)
-            self._observation = BundleObservation("ready")
-            return True
-        self._finish_bundle_jobs(run)
-        self._observation = BundleObservation("ready")
-        return False
-
     def _execute_target_plan(
         self, request: StageRunRequest, run: BundleStageRun
     ) -> bool:
@@ -2927,13 +2834,6 @@ class BundleStageWorker:
                 {"invocation_ref": invocation.invocation_ref, "job_ref": job_ref}
             )[:64]
         )
-        predecessor_rejections = (
-            self._agent_runtime.query_bundle_exhaustion_rejected_submissions(
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
-            )
-        )
         (
             predecessor_candidate_ref,
             owner_rejection_receipt_ref,
@@ -2953,6 +2853,7 @@ class BundleStageWorker:
             if replayable_primary_attempts
             else ()
         )
+        from meta_research.idea_skill import enrich_replacement_context_with_rg_rejection
         from meta_research.rg_overview import build_rg_overview
         rg_overview = build_rg_overview(
             self._research_graph,
@@ -2962,8 +2863,24 @@ class BundleStageWorker:
             human_collaboration=self._human_collaboration,
         )
         skill_request = BundleSkillRequest(
-            native_replacement_context=self._agent_runtime.query_stage_native_replacement_context(
-                run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref),
+            native_replacement_context=enrich_replacement_context_with_rg_rejection(
+                self._agent_runtime.query_stage_native_replacement_context(
+                    run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref
+                ),
+                decision=(
+                    None
+                    if run.predecessor_execution is None
+                    else self._research_graph.query_target_graph_rejection(
+                        run.predecessor_execution.submission_ref
+                    )
+                ),
+                submission_ref=(
+                    None
+                    if run.predecessor_execution is None
+                    else run.predecessor_execution.submission_ref
+                ),
+                query_decision=self._research_graph.query_target_graph_rejection,
+            ),
             stage_request_ref=request.request_ref,
             run_ref=run.run_ref,
             attempt_ref=run.attempt_ref,
@@ -2981,9 +2898,6 @@ class BundleStageWorker:
             inbox_checkpoint=inbox_checkpoint.as_public_dict(),
             native_session_ref=run.native_session_ref,
             job_ref=job_ref,
-            predecessor_rejections=tuple(
-                item.as_dict() for item in predecessor_rejections
-            ),
             predecessor_candidate_ref=predecessor_candidate_ref,
             owner_rejection_receipt_ref=owner_rejection_receipt_ref,
             owner_rejection_kind=owner_rejection_kind,
@@ -3135,38 +3049,7 @@ class BundleStageWorker:
             adapter_kind=run.primary_draft.adapter_kind,
             output_kind=cast(str, _bundle_primary_output_kind(run)),
         )
-        # Both exhaustion and TargetPlan wrapping validate the persisted primary
-        # locally. Neither owns another provider operation, unit, or safe point.
-        if draft.output_kind == "exhaustion_assessment":
-            result = None
-            try:
-                result = provider.finalize_draft(skill_request, draft)
-                if not isinstance(result, BundleExhaustionSkillResult):
-                    raise BundleSkillContractError("bundle_skill_result_invalid")
-                validate_bundle_exhaustion_skill_result(skill_request, result)
-            except BundleSkillUnavailable as error:
-                self._observation = BundleObservation("failure", error.code, classification=getattr(error, "upstream_classification", None))
-                return False
-            except RecoverableBundleSkillCandidateError as error:
-                if result is not None:
-                    self._reject_completion_candidate(
-                        unit_ref=run.primary_invocation.invocation_ref,
-                        run=run, operation_name="local",
-                        native_session_ref=result.primary_session_ref,
-                        candidate=asdict(result),
-                        failure_code="bundle_local_result_contract_invalid",
-                        detail_code=str(error),
-                    )
-                self._observation = BundleObservation("failure", str(error))
-                return result is not None
-            except BundleSkillContractError as error:
-                self._observation = BundleObservation("failure", str(error))
-                return False
-            self._accept_exhaustion_assessment(request=request, run=run, result=result)
-            self._observation = BundleObservation("ready")
-            return True
-
-        if draft.output_kind != "target_plan":
+        if draft.output_kind not in {"target_plan", "replan_required"}:
             self._observation = BundleObservation("failure", "bundle_skill_output_kind_invalid")
             return False
         result = None
@@ -3195,11 +3078,53 @@ class BundleStageWorker:
         except BundleSkillContractError as error:
             self._observation = BundleObservation("failure", str(error))
             return False
-        review = review_record(
-            result,
-            draft_hash=draft_hash,
-            final_target_plan_hash=target_plan_hash,
-        )
+        if draft.output_kind == "replan_required":
+            from meta_research.bundle_contract import BundleContractError, validate_target_plan
+            from meta_research.bundle_output_assembly import assemble_bundle_primary
+            from meta_research.bundle_target_contract import BundleTargetContractError
+            try:
+                assembled_anchor = assemble_bundle_primary(
+                    {
+                        "target_plan": {
+                            "initial_strategy_update": {
+                                "candidates": [],
+                                "strategy_complete": True,
+                                "notes": cast(str, result.final_target_plan["rationale"]),
+                            }
+                        }
+                    },
+                    request.plan_document,
+                    formal_plan_ref=accepted_formal_plan.formal_plan_ref,
+                    context_pack_ref=request.context_pack_ref,
+                    context_pack_hash=request.context_pack_hash,
+                )
+                persisted_target_plan = cast(
+                    dict[str, object], assembled_anchor["target_plan"]
+                )
+                persisted_hash = validate_target_plan(
+                    persisted_target_plan,
+                    formal_plan_ref=accepted_formal_plan.formal_plan_ref,
+                    context_pack_ref=request.context_pack_ref,
+                    context_pack_hash=request.context_pack_hash,
+                    plan_document=request.plan_document,
+                )
+            except (BundleContractError, BundleTargetContractError) as error:
+                self._observation = BundleObservation("failure", str(error))
+                return False
+            persisted_result = replace(result, final_target_plan=persisted_target_plan)
+            review = review_record(
+                persisted_result,
+                draft_hash=draft_hash,
+                final_target_plan_hash=persisted_hash,
+            )
+        else:
+            persisted_target_plan = result.final_target_plan
+            persisted_hash = target_plan_hash
+            review = review_record(
+                result,
+                draft_hash=draft_hash,
+                final_target_plan_hash=target_plan_hash,
+            )
         submission_ref = (
             "bundle_submission_"
             + canonical_hash(
@@ -3207,7 +3132,7 @@ class BundleStageWorker:
                     "request_ref": request.request_ref,
                     "attempt_ref": run.attempt_ref,
                     "fence_ref": run.fence_ref,
-                    "target_plan_hash": target_plan_hash,
+                    "target_plan_hash": persisted_hash,
                 }
             )[:32]
         )
@@ -3218,7 +3143,7 @@ class BundleStageWorker:
             submission_ref=submission_ref,
             native_session_ref=result.primary_session_ref,
             runtime_binding=run.runtime_binding,
-            target_plan=result.final_target_plan,
+            target_plan=persisted_target_plan,
             reviewed_draft=result.reviewed_draft,
             review=review,
             idempotency_key=_operation_key(
@@ -3255,7 +3180,15 @@ class BundleStageWorker:
                 or rejection.execution_payload_hash != predecessor.payload_hash
                 or rejection.execution_receipt != predecessor.receipt
                 or not rejection.feedback
-                or run.native_session_ref is None
+                or (
+                    run.native_session_ref is None
+                    and self._agent_runtime.query_stage_native_replacement_context(
+                        run_ref=run.run_ref,
+                        attempt_ref=run.attempt_ref,
+                        fence_ref=run.fence_ref,
+                    )
+                    is None
+                )
             ):
                 raise OwnerConflict("rejection_lineage_invalid")
             domain_feedback = rejection.feedback
@@ -3429,118 +3362,6 @@ class BundleStageWorker:
                 or (checkpoint.get("schema_ref") == "meta-research/provider-hard-ceiling/v1"
                     and failure_code == "codex_operation_failed"
                     and checkpoint.get("termination_reason") in {"completed", "launch_failed"})))
-
-    def _accept_exhaustion_assessment(
-        self,
-        *,
-        request: StageRunRequest,
-        run: BundleStageRun,
-        result: BundleExhaustionSkillResult,
-    ) -> None:
-        accepted_formal_plan = request.accepted_formal_plan
-        checkpoint = run.primary_draft
-        primary_response_hash = run.primary_invocation.response_hash
-        if (
-            accepted_formal_plan is None
-            or checkpoint is None
-            or primary_response_hash is None
-            or result.reviewed_assessment != checkpoint.draft
-            or result.reviewed_assessment_hash != checkpoint.draft_hash
-        ):
-            raise OwnerConflict("bundle_exhaustion_primary_binding_invalid")
-        assessment_value = result.reviewed_assessment.get(
-            "exhaustion_assessment"
-        )
-        if not isinstance(assessment_value, dict):
-            raise OwnerConflict("bundle_exhaustion_assessment_invalid")
-        try:
-            completion = normalized_completion_contract_from_dict(
-                assessment_value.get("completion_contract"),
-                plan_document=accepted_formal_plan.plan_document,
-            )
-        except BundleTargetContractError as error:
-            raise OwnerConflict(
-                "bundle_exhaustion_completion_contract_invalid"
-            ) from error
-        raw_records = assessment_value.get("exploration_records")
-        if not isinstance(raw_records, list):
-            raise OwnerConflict("bundle_exhaustion_exploration_invalid")
-        assessment_receipt = (
-            self._agent_runtime.query_bundle_exhaustion_assessment_receipt(
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
-            )
-        )
-        rejected_submissions = (
-            self._agent_runtime.query_bundle_exhaustion_rejected_submissions(
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
-            )
-        )
-        records = tuple(
-            bundle_exhaustion_exploration_record_from_claim(
-                raw,
-                assessment_content_hash=result.reviewed_assessment_hash,
-                assessment_receipt=assessment_receipt,
-            )
-            for raw in cast(list[dict[str, object]], raw_records)
-        )
-        evidence_identity = (
-            "bundle-exhaustion-evidence:"
-            + canonical_hash(
-                {
-                    "request_ref": request.request_ref,
-                    "run_ref": run.run_ref,
-                    "attempt_ref": run.attempt_ref,
-                    "fence_ref": run.fence_ref,
-                    "assessment_hash": result.reviewed_assessment_hash,
-                }
-            )[:48]
-        )
-        evidence = BundleExhaustionEvidence(
-            evidence_identity=evidence_identity,
-            stage_run_request_ref=request.request_ref,
-            stage_run_request_receipt_ref=request.receipt.receipt_ref,
-            stage_run_request_receipt_hash=request.receipt.payload_hash,
-            cycle_ref=request.cycle_ref,
-            epoch=request.epoch,
-            run_ref=run.run_ref,
-            attempt_ref=run.attempt_ref,
-            root_session_ref=run.root_session_ref,
-            execution_fence_ref=run.fence_ref,
-            context_pack_ref=request.context_pack_ref,
-            context_pack_hash=request.context_pack_hash,
-            formal_plan_ref=accepted_formal_plan.formal_plan_ref,
-            formal_plan_content_hash=(
-                accepted_formal_plan.plan_document_hash
-            ),
-            native_session_ref=result.primary_session_ref,
-            primary_invocation_ref=run.primary_invocation.invocation_ref,
-            primary_response_hash=primary_response_hash,
-            primary_assessment_hash=result.reviewed_assessment_hash,
-            reviewer_agent_ref=result.reviewer_agent_ref,
-            review_findings=result.findings,
-            # New evidence never promotes optional collaboration provenance to
-            # an independent-child acceptance claim. Historical persisted
-            # traces remain readable through the v1 decoder.
-            review_trace=None,
-            completion_contract=completion,
-            exploration_records=records,
-            rejected_submissions=rejected_submissions,
-        )
-        accepted = self._agent_runtime.accept_bundle_exhaustion_evidence(
-            evidence=evidence,
-            idempotency_key=_operation_key(
-                "bundle-exhaustion-evidence",
-                run.run_ref,
-                run.attempt_ref,
-                evidence.evidence_hash,
-            ),
-        )
-        if accepted.evidence != evidence:
-            raise OwnerConflict("bundle_exhaustion_evidence_conflict")
 
     def _drain_bundle_inbox(
         self, run: BundleStageRun
@@ -3754,10 +3575,10 @@ def _bundle_primary_output_kind(run: BundleStageRun) -> str | None:
     checkpoint = run.primary_draft
     if checkpoint is None:
         return None
-    if set(checkpoint.draft) == {"exhaustion_assessment"} and isinstance(
-        checkpoint.draft.get("exhaustion_assessment"), dict
+    if set(checkpoint.draft) == {"rationale", "replan_basis"} and isinstance(
+        checkpoint.draft.get("replan_basis"), dict
     ):
-        return "exhaustion_assessment"
+        return "replan_required"
     return "target_plan"
 
 
@@ -3796,28 +3617,18 @@ def _public_target_graph_rejection(
 
 
 def _public_commit(commit: StageCommit) -> dict[str, object]:
-    is_bundle_exhaustion = (
-        commit.disposition == "exhausted"
-        and commit.basis_kind == BUNDLE_EXHAUSTION_BASIS_KIND
-    )
-    if commit.stage != "bundle" or (
-        commit.closure is None and not is_bundle_exhaustion
-    ):
+    if commit.stage != "bundle" or commit.closure is None:
         raise OwnerConflict("bundle_stage_commit_invalid")
-    if commit.outcome_kind == "bundle_report" and commit.closure is not None:
+    if commit.outcome_kind == "bundle_report":
         report = commit.closure.get("bundle_report")
         if not isinstance(report, dict):
             raise OwnerConflict("bundle_stage_commit_invalid")
         target_commit_refs = report.get("accepted_target_commit_refs")
     else:
-        target_commit_refs = (
-            [] if commit.closure is None else commit.closure.get("target_commit_refs")
-        )
+        target_commit_refs = commit.closure.get("target_commit_refs")
     if not isinstance(target_commit_refs, list):
         raise OwnerConflict("bundle_stage_commit_invalid")
-    if is_bundle_exhaustion:
-        public_outcome_kind = "BundleExhaustion"
-    elif commit.outcome_kind == "bundle_skip":
+    if commit.outcome_kind == "bundle_skip":
         public_outcome_kind = "BundleSkip"
     elif commit.outcome_kind == "bundle_report":
         public_outcome_kind = "BundleReport"
@@ -3929,7 +3740,7 @@ def _target_authorization_command(
         condition["help_context"] = target_execution_help_context(target.spec)
     return {
         "semantic_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
-        "reconciliation_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
+        "reconciliation_operation_id": "effects.reconcile",
         "arguments": {
             "effect_id": "target-authorization-"
             + canonical_hash(
@@ -3942,7 +3753,6 @@ def _target_authorization_command(
             )[:64],
             "request_kind": "capability_authorization",
             "obligation": _TARGET_AUTHORIZATION_OBLIGATION,
-            "business_purpose": _TARGET_AUTHORIZATION_PURPOSE,
             "condition": condition,
             "acceptance_conditions": list(
                 _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS

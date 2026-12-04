@@ -55,6 +55,7 @@ _MATERIAL_IDENTITY_FIELDS = {
     "candidate_key",
     "question_ref",
     "context_pack_ref",
+    "notes",
     # Idea recommendation is explicitly advisory/non-binding and cannot make a
     # rejected research direction into a materially new successor.
     "recommendation",
@@ -592,29 +593,14 @@ def _validate_idea_set(
     material_candidates: list[str] = []
     for candidate in candidates:
         required = {"candidate_key", "direction", "rationale", "evidence_boundary"}
-        optional = {"assumptions", "risks", "falsification_hint", "material_difference", "notes"}
-        if (not isinstance(candidate, dict) or not required <= set(candidate)
-                or not set(candidate) <= required | optional):
+        if not isinstance(candidate, dict) or set(candidate) != required:
             raise IdeaContractError("idea_candidate_shape_invalid")
-        if "notes" in candidate and not isinstance(candidate["notes"], str):
-            raise IdeaContractError("idea_notes_invalid")
         for field in ("candidate_key", "direction", "rationale"):
             _require_text(candidate[field], field)
         keys.append(cast(str, candidate["candidate_key"]))
-        for field in ("assumptions", "risks"):
-            if field in candidate:
-                _require_text_list(candidate[field], "candidate_" + field)
         _validate_evidence_boundary(candidate["evidence_boundary"], accepted_refs)
-        if "falsification_hint" in candidate:
-            _validate_text_object(candidate["falsification_hint"], {"test", "would_refute"}, "falsification_hint")
-        if "material_difference" in candidate:
-            _validate_text_object(candidate["material_difference"], {"from_history", "from_peers", "plan_commitment_change"}, "material_difference")
         material_candidate = dict(candidate)
         material_candidate.pop("candidate_key")
-        if "material_difference" in candidate:
-            difference = dict(cast(dict[str, object], candidate["material_difference"]))
-            difference.pop("from_peers")
-            material_candidate["material_difference"] = difference
         material_candidates.append(
             _canonical_hash(_material_value(material_candidate))
         )
@@ -624,14 +610,7 @@ def _validate_idea_set(
         raise IdeaContractError("idea_candidate_material_duplicate")
     recommendation = outcome["recommendation"]
     if recommendation is not None:
-        if not isinstance(recommendation, dict) or set(recommendation) != {
-            "note",
-            "binding",
-        }:
-            raise IdeaContractError("idea_recommendation_shape_invalid")
-        _require_text(recommendation["note"], "recommendation_note")
-        if recommendation["binding"] is not False:
-            raise IdeaContractError("idea_recommendation_must_be_advisory")
+        _require_text(recommendation, "recommendation")
 
 
 def _validate_no_viable(

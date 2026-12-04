@@ -78,7 +78,7 @@ def continued_target_record(record):
     candidate = record.get("spec", {}).get("candidate", record.get("candidate", {}))
     if isinstance(candidate, dict):
         value["accepted_candidate"] = {name: deepcopy(candidate[name]) for name in (
-            "local_label", "experiment_keys", "measurement_unit_keys", "held_fixed_bindings",
+            "local_label", "experiment_keys",
         ) if name in candidate}
     return value
 
@@ -241,7 +241,7 @@ def render_delta_batch_reading_context(request, prompt_context, *, verified_plan
             if field == "current_targets":
                 candidate = item["spec"]["candidate"]
                 entry.update({name: deepcopy(candidate[name]) for name in (
-                    "local_label", "experiment_keys", "measurement_unit_keys", "held_fixed_bindings") if name in candidate})
+                    "local_label", "experiment_keys") if name in candidate})
                 entry["dependency_refs"] = deepcopy(item.get("dependency_refs", []))
                 entry["accepted_commit_refs"] = list(commit_refs.get(ref, ()))
             else:
@@ -261,8 +261,7 @@ def render_delta_batch_reading_context(request, prompt_context, *, verified_plan
                           if item.get("obligation_key") in brief.get("gap_obligation_keys", [])]}
                      for item in coverage if isinstance(item, dict)],
         "gap_keys": deepcopy(request.plan_document.get("gap_set", [])),
-        "experiments": [{key: deepcopy(item["brief"][key]) for key in (
-            "experiment_key", "held_fixed_slots", "required_measurement_unit_keys")}
+        "experiments": [{"experiment_key": deepcopy(item["brief"]["experiment_key"])}
             for item in completion["experiments"]],
         **indexes}
     view["retained_body_reasons"] = retained

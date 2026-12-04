@@ -524,7 +524,7 @@ class BaselineIdentityQueries:
                 if ref in hits_by_baseline:
                     item["matched_hits"] = hits_by_baseline[ref]
                 items.append(item)
-        return {"items": items, "next_offset": next_offset, "query_revision": revision,
+        return {"items": items, "offset_unit": "items", "next_offset": next_offset, "query_revision": revision,
                 **page_state(items, next_offset, offset=offset, query=query or method_contract_hash or ""),
                 "selection_required": True, "automatic_merge": False}
 

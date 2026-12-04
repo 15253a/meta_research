@@ -80,6 +80,7 @@ from meta_research.root_resident_mcp import (
     semantic_mcp_environment,
 )
 from meta_research.semantic_mcp import ROOT_AGENT_ACQUISITION_OPERATION_IDS
+from meta_research.tool_navigation import normalize_reader_call
 from meta_research.owners.common import OwnerConflict
 from meta_research.runtime_binding_compatibility import (
     deepfetch_bindings_compatible,
@@ -128,7 +129,7 @@ _DEEPFETCH_COMPLETION_RULES = (
     "或其他证据局限；"
     "honest_empty：papers 为空且 limitations 非空。"
     "workflow.main_agent_status=complete 只表示研究流程已执行完，不能据此选择 "
-    "completion=complete。action=acquire 时 completion 必须为 null。"
+    "completion=complete。"
 )
 
 
@@ -487,13 +488,12 @@ class DeepFetchResult:
 @dataclass(frozen=True)
 class _DeepFetchProtocolCheckpoint:
     identity_hash: str
-    phase: Literal["ready_for_turn", "pending_acquisition", "finalized"]
+    phase: Literal["ready_for_turn", "finalized"]
     native_session_ref: str | None
     next_turn_number: int
     evidence_parts: tuple[dict[str, object], ...]
     acquisition_request_ids: tuple[str, ...]
     acquisition_item_proofs: tuple[dict[str, object], ...]
-    pending_acquisition: dict[str, object] | None
     next_prompt: str | None
     final_envelope: dict[str, object] | None
     turn_sources: tuple[dict[str, str], ...] = ()
@@ -509,7 +509,6 @@ class _DeepFetchProtocolCheckpoint:
             "evidence_parts": list(self.evidence_parts),
             "acquisition_request_ids": list(self.acquisition_request_ids),
             "acquisition_item_proofs": list(self.acquisition_item_proofs),
-            "pending_acquisition": self.pending_acquisition,
             "next_prompt": self.next_prompt,
             "final_envelope": self.final_envelope,
             "turn_sources": list(self.turn_sources),
@@ -1735,13 +1734,6 @@ class CodexDeepFetchAdapter:
                     raise ValueError("deepfetch reconciliation gate position invalid")
                 _validate_web_evidence_gate_result(raw)
                 _merge_web_evidence([evidence])
-            elif raw.get("action") == "acquire":
-                acquisition_effects.append(
-                    (
-                        f"turn-{turn_number}",
-                        _validated_v4_acquisition_effect(raw),
-                    )
-                )
             elif raw.get("action") == "finalize":
                 _validate_final_envelope_shape(raw)
                 if turn_number != checkpoint.next_turn_number - 1:
@@ -1818,38 +1810,6 @@ class CodexDeepFetchAdapter:
                 raise ValueError("deepfetch reconciliation final mismatch")
             return replace(checkpoint, final_envelope=final_raw)
 
-        if checkpoint.phase == "pending_acquisition":
-            assert checkpoint.pending_acquisition is not None
-            pending_target_count = len(
-                cast(
-                    list[dict[str, object]],
-                    checkpoint.pending_acquisition["targets"],
-                )
-            )
-            pending_already_recorded = any(
-                proof["phase"] == f"turn-{checkpoint.next_turn_number - 1}"
-                and proof["effect_id"] == checkpoint.pending_acquisition["effect_id"]
-                for proof in checkpoint.acquisition_item_proofs
-            )
-            prior_effects = (
-                observed_effects if pending_already_recorded
-                else observed_effects[:-pending_target_count]
-            )
-            if (
-                not acquisition_effects
-                or checkpoint.pending_acquisition
-                != acquisition_effects[-1][1]
-                or prior_effects != recorded_effects
-                or recorded_request_ids != checkpoint.acquisition_request_ids
-            ):
-                raise ValueError("deepfetch reconciliation acquisition mismatch")
-            assert checkpoint.native_session_ref is not None
-            raise DeepFetchUnavailable(
-                "deepfetch_runtime_binding_transition_required",
-                durable_outcome="terminal",
-                native_session_ref=checkpoint.native_session_ref,
-            )
-
         if (
             observed_effects != recorded_effects
             or recorded_request_ids != checkpoint.acquisition_request_ids
@@ -1877,15 +1837,7 @@ class CodexDeepFetchAdapter:
                 native_session_ref=native_session_ref,
             )
         if raw.get("action") != "finalize":
-            # The predecessor provider effect is signed-terminal at this turn
-            # boundary, but continuing would start a new old-binding effect.
-            # Retire the old Attempt so a later command can transition binding.
-            _validated_v4_acquisition_effect(raw)
-            raise DeepFetchUnavailable(
-                "deepfetch_runtime_binding_transition_required",
-                durable_outcome="terminal",
-                native_session_ref=native_session_ref,
-            )
+            raise DeepFetchUnavailable("codex_deepfetch_output_invalid")
         _validate_final_envelope_shape(raw)
         if request.native_session_ref is not None and (
             native_session_ref != request.native_session_ref
@@ -2503,76 +2455,6 @@ class CodexDeepFetchAdapter:
         checkpoint: _DeepFetchProtocolCheckpoint,
     ) -> DeepFetchResult:
         while checkpoint.phase != "finalized":
-            if checkpoint.phase == "pending_acquisition":
-                assert checkpoint.pending_acquisition is not None
-                effect = _acquisition_effect_from_checkpoint(
-                    checkpoint.pending_acquisition
-                )
-                effect_phase = f"turn-{checkpoint.next_turn_number - 1}"
-                execution = self._call_acquisition_operation(
-                    request,
-                    operation_id=ROOT_AGENT_ACQUISITION_OPERATION_IDS[1],
-                    phase=effect_phase,
-                    arguments={"effect_id": effect["effect_id"]},
-                )
-                if execution.get("status") in {
-                    "unknown_outcome",
-                    "waiting_user",
-                }:
-                    execution = self._call_acquisition_operation(
-                        request,
-                        operation_id=ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
-                        phase=effect_phase,
-                        arguments=effect,
-                    )
-                if execution.get("status") == "waiting_user":
-                    raise DeepFetchUnavailable(
-                        "deepfetch_acquisition_waiting_user",
-                        durable_outcome="pending",
-                        native_session_ref=checkpoint.native_session_ref,
-                    )
-                try:
-                    targets = cast(
-                        list[dict[str, object]], effect["targets"]
-                    )
-                    item_proofs = _semantic_acquisition_item_proofs(
-                        execution,
-                        effect_id=cast(str, effect["effect_id"]),
-                        phase=effect_phase,
-                        target_hashes={
-                            cast(str, target["paper_id"]): canonical_hash(target)
-                            for target in targets
-                        },
-                    )
-                except DeepFetchUnavailable as error:
-                    # Acquisition already committed this immutable request.  A
-                    # proof failure cannot be repaired by reopening the same
-                    # DeepFetch attempt or replaying the Acquisition Provider.
-                    raise DeepFetchUnavailable(
-                        error.code,
-                        details=error.details,
-                        durable_outcome="pending",
-                        native_session_ref=checkpoint.native_session_ref,
-                    ) from error
-                checkpoint = _append_acquisition_proofs(checkpoint, item_proofs)
-                acquisition_prompt = self._acquisition_result_prompt(
-                    public_root, execution, item_proofs,
-                    literature_access_mode=_effective_access_mode(request),
-                    scientific_context=self._context_reference(request),
-                )
-                if checkpoint.native_session_ref is None:
-                    acquisition_prompt = self._initial_prompt(
-                        request, public_root=public_root, private_root=checkpoint_path.parent,
-                    ) + "\n" + acquisition_prompt
-                checkpoint = replace(
-                    checkpoint,
-                    phase="ready_for_turn",
-                    pending_acquisition=None,
-                    next_prompt=acquisition_prompt,
-                )
-                _write_protocol_checkpoint(checkpoint_path, checkpoint)
-                continue
-
             assert checkpoint.next_prompt is not None
             turn_number = checkpoint.next_turn_number
             provider_job_ref = (
@@ -2659,21 +2541,7 @@ class CodexDeepFetchAdapter:
                     final_envelope=raw,
                 )
                 break
-            if raw.get("action") != "acquire":
-                raise DeepFetchUnavailable("codex_deepfetch_output_invalid")
-            effect = _validated_v4_acquisition_effect(raw)
-            checkpoint = replace(
-                checkpoint,
-                phase="pending_acquisition",
-                native_session_ref=native_session_ref,
-                next_turn_number=turn_number + 1,
-                evidence_parts=evidence_parts,
-                turn_sources=turn_sources,
-                pending_acquisition=effect,
-                next_prompt=None,
-            )
-            # The exact effect is durable before the Owner-side effect begins.
-            _write_protocol_checkpoint(checkpoint_path, checkpoint)
+            raise DeepFetchUnavailable("codex_deepfetch_output_invalid")
 
         assert checkpoint.final_envelope is not None
         assert checkpoint.native_session_ref is not None
@@ -2743,9 +2611,12 @@ class CodexDeepFetchAdapter:
                 effect_id = cast(str, effect["effect_id"])
                 execution = self._call_acquisition_operation(
                     request,
-                    operation_id=ROOT_AGENT_ACQUISITION_OPERATION_IDS[1],
+                    operation_id="effects.reconcile",
                     phase=phase,
-                    arguments={"effect_id": effect_id},
+                    arguments={
+                        "operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
+                        "effect_id": effect_id,
+                    },
                 )
                 if execution.get("status") == "unknown_outcome":
                     raise DeepFetchUnavailable("deepfetch_provider_reconciliation_pending")
@@ -2790,9 +2661,12 @@ class CodexDeepFetchAdapter:
             for (effect_id, phase, request_id), recorded_batch in batches.items():
                 execution = self._call_acquisition_operation(
                     request,
-                    operation_id=ROOT_AGENT_ACQUISITION_OPERATION_IDS[1],
+                    operation_id="effects.reconcile",
                     phase=phase,
-                    arguments={"effect_id": effect_id},
+                    arguments={
+                        "operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
+                        "effect_id": effect_id,
+                    },
                 )
                 if execution.get("status") == "unknown_outcome":
                     raise DeepFetchUnavailable(
@@ -2950,7 +2824,7 @@ class CodexDeepFetchAdapter:
             f"public_output_root={public_root}\n"
             f"private_work_root={private_root}\n"
             f"phase=substantive\n{scientific_input}{route}"
-            "Acquisition 的公开请求只传 effect_id/targets；action=acquire 仅属于 Provider 输出信封。"
+            "Acquisition 统一通过原生 agent_runtime.acquisition.request（传 effect_id/targets）获取全文。"
             "Reader 的 assignment 由 papers.py prepare-readers 产生，输入含研究任务和条件、论文记录、"
             "准确路径和 SHA-256、reading_contract_path 与 patch 模板。原生 spawn_agent 的 task_name "
             "写入 workflow.reader_assignments.reader_agent_ref，等待真实终态。获取不等于全文理解。\n"
@@ -2975,7 +2849,7 @@ class CodexDeepFetchAdapter:
         return (
             "human_request_resume=v1\nphase=human_response\n"
             "这是同一逻辑 DeepFetch Session 在人工回应后的恢复 Attempt。先调用 "
-            "human_request.open.reconcile，使用下列 exact effect_id，"
+            "effects.reconcile(operation_id='human_request.open', effect_id=...)，使用下列 exact effect_id，"
             "读取 resolution 后再判断回应是否足够；不得把旧 open receipt 当作新"
             " waiter 的授权。随后继续当前研究任务，必要时可显式提出 successor "
             "HumanRequest。\n"
@@ -3911,14 +3785,13 @@ def _load_or_create_protocol_checkpoint(
         return checkpoint
     checkpoint = _DeepFetchProtocolCheckpoint(
         identity_hash=identity_hash,
-        phase="pending_acquisition" if previous is not None and previous.phase == "pending_acquisition" else "ready_for_turn",
+        phase="ready_for_turn",
         native_session_ref=native_session_ref,
         next_turn_number=0 if previous is None else previous.next_turn_number,
         evidence_parts=() if previous is None else previous.evidence_parts,
         acquisition_request_ids=() if previous is None else previous.acquisition_request_ids,
         acquisition_item_proofs=() if previous is None else previous.acquisition_item_proofs,
-        pending_acquisition=None if previous is None else previous.pending_acquisition,
-        next_prompt=initial_prompt if previous is None or previous.phase != "pending_acquisition" else None,
+        next_prompt=initial_prompt,
         final_envelope=None,
         turn_sources=() if previous is None else previous.turn_sources,
         public_root_job_ref=public_root_job_ref,
@@ -3946,7 +3819,6 @@ def _read_protocol_checkpoint(
         "evidence_parts",
         "acquisition_request_ids",
         "acquisition_item_proofs",
-        "pending_acquisition",
         "next_prompt",
         "final_envelope",
         "turn_sources",
@@ -3968,7 +3840,7 @@ def _read_protocol_checkpoint(
     evidence_parts = value.get("evidence_parts")
     acquisition_request_ids = value.get("acquisition_request_ids")
     if (
-        phase not in {"ready_for_turn", "pending_acquisition", "finalized"}
+        phase not in {"ready_for_turn", "finalized"}
         or native_session_ref is not None
         and (not isinstance(native_session_ref, str) or not native_session_ref)
         or not isinstance(next_turn_number, int)
@@ -3998,37 +3870,18 @@ def _read_protocol_checkpoint(
     validated_evidence = tuple(
         _validated_turn_evidence_part(item) for item in evidence_parts
     )
-    pending = value.get("pending_acquisition")
     prompt = value.get("next_prompt")
     final = value.get("final_envelope")
     if phase == "ready_for_turn":
         if (
-            pending is not None
-            or not isinstance(prompt, str)
+            not isinstance(prompt, str)
             or not prompt
             or final is not None
         ):
             raise DeepFetchUnavailable("deepfetch_protocol_checkpoint_invalid")
-    elif phase == "pending_acquisition":
-        if (
-            not isinstance(pending, dict)
-            or prompt is not None
-            or final is not None
-            or native_session_ref is None
-        ):
-            raise DeepFetchUnavailable("deepfetch_protocol_checkpoint_invalid")
-        effect = _acquisition_effect_from_checkpoint(pending)
-        pending_phase = f"turn-{next_turn_number - 1}"
-        if any(
-            proof["effect_id"] == effect["effect_id"]
-            and proof["phase"] == pending_phase
-            for proof in validated_item_proofs
-        ):
-            raise DeepFetchUnavailable("deepfetch_protocol_checkpoint_invalid")
     else:
         if (
-            pending is not None
-            or prompt is not None
+            prompt is not None
             or not isinstance(final, dict)
             or native_session_ref is None
         ):
@@ -4037,7 +3890,7 @@ def _read_protocol_checkpoint(
     return _DeepFetchProtocolCheckpoint(
         identity_hash=identity_hash,
         phase=cast(
-            Literal["ready_for_turn", "pending_acquisition", "finalized"],
+            Literal["ready_for_turn", "finalized"],
             phase,
         ),
         native_session_ref=cast(str | None, native_session_ref),
@@ -4045,7 +3898,6 @@ def _read_protocol_checkpoint(
         evidence_parts=validated_evidence,
         acquisition_request_ids=tuple(cast(list[str], acquisition_request_ids)),
         acquisition_item_proofs=validated_item_proofs,
-        pending_acquisition=cast(dict[str, object] | None, pending),
         next_prompt=cast(str | None, prompt),
         final_envelope=cast(dict[str, object] | None, final),
         turn_sources=tuple(value["turn_sources"]),
@@ -5427,8 +5279,15 @@ def _native_acquisition_effects(stdout: str) -> tuple[dict[str, object], ...]:
             or item.get("server") != "meta_research"
         ):
             continue
+        tool_name = item.get("tool")
+        raw_args = item.get("arguments")
+        if tool_name == "tools.call":
+            normalized = normalize_reader_call(raw_args)
+            if normalized is not None:
+                tool_name = normalized["operation_id"]
+                raw_args = normalized["arguments"]
         if event_type == "item.started":
-            if (item.get("tool") == ROOT_AGENT_ACQUISITION_OPERATION_IDS[0]
+            if (tool_name == ROOT_AGENT_ACQUISITION_OPERATION_IDS[0]
                 and item.get("status") == "in_progress"
                 and isinstance(item_id, str) and item_id):
                 unfinished[(turn, item_id)] = (position, item)
@@ -5436,20 +5295,34 @@ def _native_acquisition_effects(stdout: str) -> tuple[dict[str, object], ...]:
             calls.append((position, item, False))
     calls.extend((position, item, True) for position, item in unfinished.values())
     calls.sort(key=lambda call: call[0])
-    reconciled_effect_ids = {
-        arguments["effect_id"]
-        for _position, item, interrupted in calls
-        if not interrupted and item.get("tool") == ROOT_AGENT_ACQUISITION_OPERATION_IDS[1]
-        and item.get("status") == "completed"
-        and item.get("error") is None
-        and isinstance(arguments := item.get("arguments"), dict)
-        and isinstance(arguments.get("effect_id"), str)
-    }
+
+    def _unwrap(item: dict[str, object]) -> tuple[object, object]:
+        t = item.get("tool")
+        a = item.get("arguments")
+        if t == "tools.call":
+            norm = normalize_reader_call(a)
+            if norm is not None:
+                return norm["operation_id"], norm["arguments"]
+        return t, a
+
+    reconciled_effect_ids = set()
+    for _position, item, interrupted in calls:
+        t, arguments = _unwrap(item)
+        if (
+            not interrupted
+            and t == "effects.reconcile"
+            and item.get("status") == "completed"
+            and item.get("error") is None
+            and isinstance(arguments, dict)
+            and arguments.get("operation_id") == ROOT_AGENT_ACQUISITION_OPERATION_IDS[0]
+            and isinstance(arguments.get("effect_id"), str)
+        ):
+            reconciled_effect_ids.add(arguments["effect_id"])
     effects: dict[str, dict[str, object]] = {}
     for _position, item, interrupted in calls:
-        if item.get("tool") != ROOT_AGENT_ACQUISITION_OPERATION_IDS[0]:
+        t, arguments = _unwrap(item)
+        if t != ROOT_AGENT_ACQUISITION_OPERATION_IDS[0]:
             continue
-        arguments = item.get("arguments")
         error = item.get("error")
         transport_timeout = (
             isinstance(error, dict)
@@ -5773,19 +5646,12 @@ def _deepfetch_output_schema() -> dict[str, object]:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "action": {"type": "string", "enum": ["acquire", "finalize"]},
-            "acquisition_request": {
-                "anyOf": [acquisition_request, {"type": "null"}]
-            },
+            "action": {"type": "string", "const": "finalize"},
+            "acquisition_request": {"type": "null"},
             "completion": {
                 "description": _DEEPFETCH_COMPLETION_RULES,
-                "anyOf": [
-                    {
-                        "type": "string",
-                        "enum": ["complete", "limited", "honest_empty"],
-                    },
-                    {"type": "null"},
-                ]
+                "type": "string",
+                "enum": ["complete", "limited", "honest_empty"],
             },
             "limitations": {
                 "type": "array",

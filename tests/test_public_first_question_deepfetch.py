@@ -340,35 +340,24 @@ class FailOnceDeepFetchProvider(DeterministicDeepFetchProvider):
 
 class CommonAcquisitionEffectRunner:
     def __init__(self) -> None:
+        self.runtime: Any = None
         self.calls: list[tuple[list[str], str, float | None, dict[str, str]]] = []
-        self.acquisition_reply = {
-            "action": "acquire",
-            "acquisition_request": {
-                "effect_id": "deepfetch-fulltext-1",
-                "targets": [
-                    {
-                        "paper_id": "doi:10.1000/example.one",
-                        "title": "Self-supervised denoising for fluorescence microscopy",
-                        "doi": "10.1000/example.one",
-                        "source_urls": ["https://example.org/papers/one"],
-                    },
-                    {
-                        "paper_id": "arxiv:2401.00002",
-                        "title": "A second microscopy paper",
-                        "arxiv_id": "2401.00002",
-                        "source_urls": ["https://example.org/papers/two"],
-                    },
-                ],
-            },
-            "completion": None,
-            "limitations": [],
-            "workflow": {
-                "prototype_commit": PROTOTYPE_COMMIT,
-                "main_agent_status": "running",
-                "reader_assignments": [],
-                "finalize_status": "pending",
-                "finalized_at": None,
-            },
+        self.acquisition_request = {
+            "effect_id": "deepfetch-fulltext-1",
+            "targets": [
+                {
+                    "paper_id": "doi:10.1000/example.one",
+                    "title": "Self-supervised denoising for fluorescence microscopy",
+                    "doi": "10.1000/example.one",
+                    "source_urls": ["https://example.org/papers/one"],
+                },
+                {
+                    "paper_id": "arxiv:2401.00002",
+                    "title": "A second microscopy paper",
+                    "arxiv_id": "2401.00002",
+                    "source_urls": ["https://example.org/papers/two"],
+                },
+            ],
         }
 
     def __call__(
@@ -382,32 +371,6 @@ class CommonAcquisitionEffectRunner:
         assert environment["META_RESEARCH_MCP_TOKEN"]
         self.calls.append((argv, prompt, timeout, environment))
         result_path = Path(argv[argv.index("--output-last-message") + 1])
-        if "web_evidence_gate=v1" in prompt:
-            output = {"status": "web_evidence_ready"}
-        elif "acquisition_result=" not in prompt:
-            output = self.acquisition_reply
-        else:
-            public_root = Path(
-                next(
-                    line.removeprefix("public_output_root=")
-                    for line in prompt.splitlines()
-                    if line.startswith("public_output_root=")
-                )
-            )
-            fulltext_root = public_root / "fulltext"
-            fulltext_root.mkdir(parents=True, exist_ok=True)
-            (public_root / "papers.json").write_text(
-                json.dumps(PROTOTYPE_EMPTY_LEDGER, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            (public_root / "summary.md").write_text(
-                "# 范围\n\n本轮检索未形成可纳入的精确论文。\n",
-                encoding="utf-8",
-            )
-            output = PROTOTYPE_EMPTY_FINAL
-        result_path.write_text(
-            json.dumps(output, ensure_ascii=False), encoding="utf-8"
-        )
         call_number = len(self.calls)
         events: list[dict[str, object]] = [
             {"type": "thread.started", "thread_id": "native-common-effect"},
@@ -430,6 +393,66 @@ class CommonAcquisitionEffectRunner:
                 },
             },
         ]
+        if "web_evidence_gate=v1" in prompt:
+            output = {"status": "web_evidence_ready"}
+        else:
+            assert self.runtime is not None
+            status, body = self.runtime.harnesses.dispatch_mcp(
+                environment["META_RESEARCH_MCP_TOKEN"],
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "tools.call",
+                        "arguments": {
+                            "operation_id": "agent_runtime.acquisition.request",
+                            "arguments": self.acquisition_request,
+                        },
+                    },
+                },
+            )
+            assert status == 200, body
+            assert not body["result"]["isError"], body
+            events.append({
+                "type": "item.completed",
+                "item": {
+                    "id": f"acq-{call_number}",
+                    "type": "mcp_tool_call",
+                    "server": "meta_research",
+                    "tool": "tools.call",
+                    "arguments": {
+                        "operation_id": "agent_runtime.acquisition.request",
+                        "arguments": self.acquisition_request,
+                    },
+                    "status": "completed",
+                    "error": None,
+                },
+            })
+            public_root = Path(
+                next(
+                    line.removeprefix("public_output_root=")
+                    for line in prompt.splitlines()
+                    if line.startswith("public_output_root=")
+                )
+            )
+            fulltext_root = public_root / "fulltext"
+            fulltext_root.mkdir(parents=True, exist_ok=True)
+            (public_root / "papers.json").write_text(
+                json.dumps(
+                    {**PROTOTYPE_EMPTY_LEDGER, "schema_version": "deepfetch.papers.v4.1"},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (public_root / "summary.md").write_text(
+                "# 范围\n\n本轮检索未形成可纳入的精确论文。\n",
+                encoding="utf-8",
+            )
+            output = PROTOTYPE_EMPTY_FINAL
+        result_path.write_text(
+            json.dumps(output, ensure_ascii=False), encoding="utf-8"
+        )
         stdout = "\n".join(json.dumps(event) for event in events)
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
@@ -1301,6 +1324,7 @@ def test_codex_deepfetch_uses_the_resident_common_acquisition_effect(
         acquisition_provider=acquisition_provider,
         host_compute_probe=DeterministicProbe(),
     )
+    runner.runtime = runtime
     client, write_headers = _authenticate(runtime)
     try:
         initialization_id, _queued = _open_and_queue_deepfetch(
@@ -1311,7 +1335,7 @@ def test_codex_deepfetch_uses_the_resident_common_acquisition_effect(
             f"/api/v1/quest-initializations/{initialization_id}"
         ).json()
         assert succeeded["deepfetch"]["status"] == "succeeded"
-        assert len(runner.calls) == 3
+        assert len(runner.calls) == 2
         assert all(
             call[3]["META_RESEARCH_MCP_TOKEN"] for call in runner.calls
         )
@@ -1338,7 +1362,7 @@ def test_codex_deepfetch_uses_the_resident_common_acquisition_effect(
         assert execution.status == "obtained"
         assert execution.results[0].content_sha256 is not None
         assert execution.results[0].content_bytes is not None
-        assert set(runner.acquisition_reply["acquisition_request"]) == {
+        assert set(runner.acquisition_request) == {
             "effect_id",
             "targets",
         }

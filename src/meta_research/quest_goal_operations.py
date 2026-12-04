@@ -11,6 +11,39 @@ from meta_research.quest_goal import (
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
 
+def reconcile_quest_goal_evolution(
+    *, research_graph, human_collaboration, context, effect_id: str
+) -> dict[str, object]:
+    if context.root_kind not in {"idea", "plan", "bundle", "target", "reasoning"}:
+        raise SemanticMcpError("quest_goal_root_unauthorized")
+    if context.guidance_binding is None:
+        raise SemanticMcpError("goal_direction_cut_missing")
+    scope = GuidanceRuntimeScope(
+        root_kind=context.root_kind,
+        run_ref=context.run_ref,
+        attempt_ref=context.attempt_ref,
+        root_session_ref=context.root_session_ref,
+        fence_ref=context.fence_ref,
+        runtime_binding_hash=context.capability_binding_hash,
+    )
+    try:
+        cut = human_collaboration.authorize_quest_goal_operation(
+            scope=scope,
+            binding=context.guidance_binding,
+            reconcile=True,
+        )
+        result = research_graph.reconcile_quest_goal_evolution(
+            quest_ref=cut.binding.quest_ref,
+            run_ref=context.run_ref,
+            effect_id=effect_id,
+        )
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+    if result is None:
+        return {"status": "not_found", "effect_id": effect_id, "result": None}
+    return result
+
+
 def quest_goal_operations(*, research_graph, human_collaboration):
     def authorized(context, *, reconcile: bool):
         if context.root_kind not in {"idea", "plan", "bundle", "target", "reasoning"}:
@@ -98,28 +131,15 @@ def quest_goal_operations(*, research_graph, human_collaboration):
                 "whole-Quest completion criteria together, preserve or exactly "
                 "supersede sourced enduring conditions, and cover every work handle "
                 "from this operation's frozen cut. Stop decisions record custody "
-                "judgment; mechanical cancellation follows independently."
+                "judgment; mechanical cancellation follows independently. Use "
+                "effects.reconcile with this operation_id and effect_id to inspect an unknown outcome."
             ),
             input_schema=evolution_input_schema(),
             output_schema={"type": "object"},
             access_mode="effect",
-            reconciliation_operation_id=GOAL_OPERATION_IDS[2],
+            reconciliation_operation_id="effects.reconcile",
             handler=lambda context, arguments: evolve(
                 context, arguments, reconcile=False
-            ),
-        ),
-        SemanticOperation(
-            semantic_operation_id=GOAL_OPERATION_IDS[2],
-            owning_module="research_graph",
-            description=(
-                "Recover only an already accepted exact Quest goal evolution. Use the "
-                "same effect_id and byte-equivalent decision after an uncertain reply."
-            ),
-            input_schema=evolution_input_schema(),
-            output_schema={"type": "object"},
-            access_mode="reconcile",
-            handler=lambda context, arguments: evolve(
-                context, arguments, reconcile=True
             ),
         ),
     )

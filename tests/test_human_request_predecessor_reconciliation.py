@@ -76,7 +76,7 @@ def test_predecessor_rejection_proves_no_open_and_allows_corrected_new_request(
             opened = _structured(_call(client, headers, "human_request.open", corrected))
             assert len(opens) == 1
             assert opened["request_ref"] != predecessor
-            assert _structured(_call(client, headers, "human_request.open.reconcile", {"effect_id": corrected["effect_id"]}))["receipt"] == opened["receipt"]
+            assert _structured(_call(client, headers, "effects.reconcile", {"operation_id": "human_request.open", "effect_id": corrected["effect_id"]}))["receipt"] == opened["receipt"]
     finally:
         runtime.close()
 
@@ -101,20 +101,20 @@ def test_system_help_successor_reconciles_exact_revision_across_logical_phase(
             )
             headers = _initialized_child(client, channel.connection.token)
             second = _structured(_call(client, headers, "human_request.open", _open_arguments(effect_id, "system_operation_help", predecessor_request_ref=first["request_ref"])))
-            exact_second = {"effect_id": effect_id, "predecessor_request_ref": first["request_ref"]}
-            assert _structured(_call(client, headers, "human_request.open.reconcile", exact_second))["receipt"] == second["receipt"]
+            exact_second = {"operation_id": "human_request.open", "effect_id": effect_id, "predecessor_request_ref": first["request_ref"]}
+            assert _structured(_call(client, headers, "effects.reconcile", exact_second))["receipt"] == second["receipt"]
             padded_second = {**exact_second, "predecessor_request_ref": " " + first["request_ref"] + " "}
-            assert _structured(_call(client, headers, "human_request.open.reconcile", padded_second))["receipt"] == second["receipt"]
+            assert _structured(_call(client, headers, "effects.reconcile", padded_second))["receipt"] == second["receipt"]
             _retry(runtime, second["request_ref"], "retry-second")
             third = _structured(_call(client, headers, "human_request.open", _open_arguments(effect_id, "system_operation_help", predecessor_request_ref=second["request_ref"])))
-            exact_third = {"effect_id": effect_id, "predecessor_request_ref": second["request_ref"]}
-            assert _structured(_call(client, headers, "human_request.open.reconcile", exact_second))["receipt"] == second["receipt"]
-            assert _structured(_call(client, headers, "human_request.open.reconcile", exact_third))["receipt"] == third["receipt"]
+            exact_third = {"operation_id": "human_request.open", "effect_id": effect_id, "predecessor_request_ref": second["request_ref"]}
+            assert _structured(_call(client, headers, "effects.reconcile", exact_second))["receipt"] == second["receipt"]
+            assert _structured(_call(client, headers, "effects.reconcile", exact_third))["receipt"] == third["receipt"]
             # Original lineage lookup remains compatible. A different phase or
             # predecessor does not cause a fallback search for a convenient key.
-            assert _structured(_call(client, original_headers, "human_request.open.reconcile", {"effect_id": effect_id}))["request_ref"] == third["request_ref"]
-            for arguments in [{"effect_id": effect_id}, {"effect_id": effect_id, "predecessor_request_ref": "human_request_wrong:r1"}]:
-                rejected = _call(client, headers, "human_request.open.reconcile", arguments)
+            assert _structured(_call(client, original_headers, "effects.reconcile", {"operation_id": "human_request.open", "effect_id": effect_id}))["request_ref"] == third["request_ref"]
+            for arguments in [{"operation_id": "human_request.open", "effect_id": effect_id}, {"operation_id": "human_request.open", "effect_id": effect_id, "predecessor_request_ref": "human_request_wrong:r1"}]:
+                rejected = _call(client, headers, "effects.reconcile", arguments)
                 assert rejected["isError"] is True
                 assert rejected["structuredContent"]["code"] == "effect_not_found"
                 assert rejected["structuredContent"]["details"]["effect_status"] == "unknown"
@@ -142,7 +142,7 @@ def test_lost_response_after_effect_still_requires_reconciliation(
             result = _call(client, headers, "human_request.open", _open_arguments("lost-response", "system_operation_help"))
             assert result["isError"] is True
             assert result["structuredContent"]["details"]["effect_status"] == "unknown"
-            reconciled = _structured(_call(client, headers, "human_request.open.reconcile", {"effect_id": "lost-response"}))
+            reconciled = _structured(_call(client, headers, "effects.reconcile", {"operation_id": "human_request.open", "effect_id": "lost-response"}))
             assert len(receipts) == 1
             assert reconciled["request_ref"] == receipts[0]["request_ref"]
     finally:

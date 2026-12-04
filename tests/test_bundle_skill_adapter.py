@@ -20,24 +20,19 @@ from meta_research.bundle_skill import (
     BUNDLE_PROVIDER_TRANSPORT_LIMITS,
     BUNDLE_TARGET_BATCH_PROMPT_MAX_BYTES,
     BundleDispatchRequest,
-    BundleExhaustionSkillResult,
     BundleSkillRequest,
+    BundleSkillResult,
     BundleSkillUnavailable,
     BundleTargetBatchRequest,
     CodexBundleSkillAdapter,
     _owner_rejection_prompt,
     _validate_request as _validate_bundle_request,
-    validate_bundle_exhaustion_skill_result,
     validate_bundle_skill_result,
 )
 from meta_research.idea_skill import (
     CodexIdeaSkillAdapter,
     IdeaSkillUnavailable,
     ProviderTransportLimits,
-)
-from meta_research.bundle_exhaustion import (
-    BUNDLE_EXHAUSTION_ASSESSMENT_SCHEMA,
-    bundle_exhaustion_route_fingerprint,
 )
 from meta_research.bundle_protocol import (
     BUNDLE_HANDOFF_MAX_SERIALIZED_BYTES,
@@ -487,7 +482,7 @@ class _SequenceRunner:
         ]
         if self._emit_primary_review_trace and (
             "target_plan" in schema.get("properties", {})
-            or "exhaustion_assessment" in schema.get("properties", {})
+            or "replan_required" in schema.get("properties", {})
         ):
             reviewer = "codex-bundle-primary-reviewer:1"
             for tool, status in (
@@ -1007,7 +1002,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
         for line in primary_prompt.splitlines() if line.startswith("Role skill source: ")))
     contract = (role_source.parent / "references" / "contract.md").read_text(encoding="utf-8")
     assert "Target 是 RG 工作身份，TargetRun 是 AR 可恢复执行" in contract
-    assert "返回 target_plan 或 exhaustion_assessment" in primary_prompt
+    assert "replan_required" in primary_prompt
     assert "领域规则不携带 provider、adapter、image、command 或 execution 路由" in contract
     assert contract not in primary_prompt
     assert "installed_experiment_provider_catalog=" not in primary_prompt
@@ -1027,17 +1022,17 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
         for branch in provider_output_schema["anyOf"]
         if "target_plan" in branch["properties"]
     )
-    exhaustion_branch = next(
+    replan_branch = next(
         branch
         for branch in provider_output_schema["anyOf"]
-        if "exhaustion_assessment" in branch["properties"]
+        if "replan_required" in branch["properties"]
     )
     assert target_plan_branch["additionalProperties"] is False
     assert target_plan_branch["required"] == ["target_plan"]
-    assert exhaustion_branch["additionalProperties"] is False
-    assert exhaustion_branch["required"] == ["exhaustion_assessment"]
-    assert "target_plan" not in exhaustion_branch["properties"]
-    assert "exhaustion_assessment" not in target_plan_branch["properties"]
+    assert replan_branch["additionalProperties"] is False
+    assert replan_branch["required"] == ["replan_required"]
+    assert "target_plan" not in replan_branch["properties"]
+    assert "replan_required" not in target_plan_branch["properties"]
     target_plan_schema = target_plan_branch["properties"]["target_plan"]
     assert "targets" not in target_plan_schema["properties"]
     assert "strategy_complete" not in target_plan_schema["properties"]
@@ -1254,14 +1249,14 @@ def test_production_adapter_fails_before_provider_without_resident_mcp(
     assert runner.calls == []
 
 
-def test_production_exhaustion_acceptance_does_not_require_child_trace(
+def test_production_replan_acceptance_does_not_require_child_trace(
     tmp_path: Path,
 ) -> None:
     plan = _plan_document()
     context = {
         "schema_ref": "meta-research/bundle-context-pack/v1",
-        "cycle_ref": "cycle:bundle-exhaustion",
-        "cycle_position": {"cycle_ref": "cycle:bundle-exhaustion", "round": 1, "cycle_focus": "Audit frozen scientific inputs", "focus_source": {"request_ref": "fixture-start"}},
+        "cycle_ref": "cycle:bundle-replan",
+        "cycle_position": {"cycle_ref": "cycle:bundle-replan", "round": 1, "cycle_focus": "Audit frozen scientific inputs", "focus_source": {"request_ref": "fixture-start"}},
         "accepted_question_binding": {"question_ref": "question:bundle-1", "content_hash": canonical_hash(_question_content())},
         "accepted_formal_plan_binding": {
             "formal_plan_ref": "formal-plan:bundle-1",
@@ -1270,71 +1265,18 @@ def test_production_exhaustion_acceptance_does_not_require_child_trace(
             "answer_contract_hash": "a" * 64,
         },
     }
-    target_plan = _target_plan(plan, canonical_hash(context))
-    held_fixed = (
-        HeldFixedBinding(
-            semantic_slot="shared-model",
-            implementation_revision_ref="implementation:shared-model",
-        ),
-    )
-
-    def exploration_record(
-        *, cell: str, suffix: str, outcome: str
-    ) -> dict[str, object]:
-        route = RouteSpec(
-            route_ref=f"route:semantic-{suffix}",
-            known_external_operation_refs=(),
-        )
-        return {
-            "record_ref": f"exploration:{suffix}",
-            "experiment_key": "experiment:structure",
-            "measurement_unit_key": cell,
-            "held_fixed_bindings": [
-                {
-                    "semantic_slot": "shared-model",
-                    "implementation_revision_ref": "implementation:shared-model",
-                }
-            ],
-            "route": {
-                "route_ref": route.route_ref,
-                "known_external_operation_refs": [],
+    replan_output = {
+        "replan_required": {
+            "rationale": "The frozen plan cannot proceed without prerequisite data.",
+            "replan_basis": {
+                "work_summary": "Audited frozen Plan requirements.",
+                "limitations": ["Prerequisite data source missing."],
+                "unfinished_work": ["Comparison cell pending."],
+                "next_focus": "Re-scope data preparation before running comparison.",
             },
-            "route_disposition": {
-                "disposition_ref": f"route-disposition:{suffix}",
-                "route_ref": route.route_ref,
-                "experiment_keys": ["experiment:structure"],
-                "outcome": outcome,
-                "required_changes": [],
-                "evidence_refs": [f"evidence:{suffix}"],
-                "external_reconciliations": [],
-            },
-            "frozen_semantic_fingerprint": bundle_exhaustion_route_fingerprint(
-                formal_plan_content_hash=canonical_hash(plan),
-                experiment_key="experiment:structure",
-                measurement_unit_key=cell,
-                held_fixed_bindings=held_fixed,
-                route=route,
-            ),
-        }
-
-    assessment = {
-        "exhaustion_assessment": {
-            "schema_ref": BUNDLE_EXHAUSTION_ASSESSMENT_SCHEMA,
-            "completion_contract": target_plan["completion_contract"],
-            "exploration_records": [
-                exploration_record(
-                    cell="cell:structure-primary",
-                    suffix="primary",
-                    outcome="semantically_ineligible",
-                ),
-                exploration_record(
-                    cell="cell:structure-replication",
-                    suffix="replication",
-                    outcome="duplicate_frozen_semantics",
-                ),
-            ],
         }
     }
+
     def configured_adapter(runner: _SequenceRunner, name: str):
         adapter = CodexBundleSkillAdapter(
             tmp_path / name,
@@ -1346,57 +1288,57 @@ def test_production_exhaustion_acceptance_does_not_require_child_trace(
         adapter.configure_resident_mcp_endpoint("http://127.0.0.1:8765")
         return adapter
 
-    runner = _SequenceRunner([assessment])
-    adapter = configured_adapter(runner, "exhaustion-provider")
+    runner = _SequenceRunner([replan_output])
+    adapter = configured_adapter(runner, "replan-provider")
     binding = adapter.runtime_binding()
     request = BundleSkillRequest(
         accepted_question_content=_question_content(),
-        stage_request_ref="stage-request:bundle-exhaustion",
-        run_ref="bundle-run:exhaustion",
-        attempt_ref="bundle-attempt:exhaustion",
-        fence_ref="bundle-fence:exhaustion",
-        cycle_ref="cycle:bundle-exhaustion",
+        stage_request_ref="stage-request:bundle-replan",
+        run_ref="bundle-run:replan",
+        attempt_ref="bundle-attempt:replan",
+        fence_ref="bundle-fence:replan",
+        cycle_ref="cycle:bundle-replan",
         question_ref="question:bundle-1",
         formal_plan_ref="formal-plan:bundle-1",
-        context_pack_ref="context-pack:bundle-exhaustion",
+        context_pack_ref="context-pack:bundle-replan",
         context_pack_hash=canonical_hash(context),
         context_pack=context,
         plan_document=plan,
-        root_session_ref="ar-session:bundle-exhaustion",
+        root_session_ref="ar-session:bundle-replan",
         runtime_binding=binding,
         inbox_checkpoint=_inbox_checkpoint(
-            run_ref="bundle-run:exhaustion",
-            attempt_ref="bundle-attempt:exhaustion",
-            fence_ref="bundle-fence:exhaustion",
+            run_ref="bundle-run:replan",
+            attempt_ref="bundle-attempt:replan",
+            fence_ref="bundle-fence:replan",
         ),
     )
     result = adapter.execute(request)
-    assert isinstance(result, BundleExhaustionSkillResult)
-    validate_bundle_exhaustion_skill_result(request, result)
+    assert isinstance(result, BundleSkillResult)
+    assert result.output_kind == "replan_required"
+    validate_bundle_skill_result(request, result)
     assert result.review_mode == "advisory_unobserved"
     assert result.reviewer_agent_ref is None
-    assert result.review_trace is None
     assert len(runner.calls) == 1
 
     missing_trace_runner = _SequenceRunner(
-        [assessment], emit_review_trace=False
+        [replan_output], emit_primary_review_trace=False
     )
     missing_trace_adapter = configured_adapter(
-        missing_trace_runner, "missing-exhaustion-trace"
+        missing_trace_runner, "missing-replan-trace"
     )
     missing_binding = missing_trace_adapter.runtime_binding()
     missing_request = replace(
         request,
         runtime_binding=missing_binding,
-        job_ref="bundle-exhaustion-missing-trace-job",
+        job_ref="bundle-replan-missing-trace-job",
     )
     missing_result = missing_trace_adapter.execute(missing_request)
-    assert isinstance(missing_result, BundleExhaustionSkillResult)
-    assert missing_result.review_trace is None
+    assert isinstance(missing_result, BundleSkillResult)
+    assert missing_result.output_kind == "replan_required"
     assert len(missing_trace_runner.calls) == 1
 
     no_replay = _SequenceRunner([])
-    restarted = configured_adapter(no_replay, "missing-exhaustion-trace")
+    restarted = configured_adapter(no_replay, "missing-replan-trace")
     replay = restarted.execute(
         replace(missing_request, runtime_binding=restarted.runtime_binding())
     )

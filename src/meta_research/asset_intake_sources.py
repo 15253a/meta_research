@@ -58,51 +58,6 @@ def _selector_parts(selector):
     return parts
 
 
-def reconcile_intake_source(memory, *, effect_key, quest_ref, selector, values):
-    """Read an exact prior operation after its caller's reconcile scope check.
-
-    Reconciliation does not reopen source authority or perform new admission.
-    Stored source facts are usable only when the complete submitted request
-    still matches RM's existing immutable operation hash.
-    """
-    _selector_parts(selector)
-    record = memory.query_asset_intake_effect_record(effect_key)
-    if record is None:
-        return {"status": "not_found", "result": None}
-    stored = record["request"]
-    if stored is None:
-        asset = record["result"]["asset"]
-        source_kind = asset["source_kind"]
-        # RM adds source_kind to accepted provenance; it was not part of the
-        # selected source's submitted provenance. Other source facts remain
-        # receipt-verified and need no live workspace or original to recover.
-        provenance = {key: value for key, value in asset["provenance"].items() if key != "source_kind"}
-        locators = record["source_locators"]
-    else:
-        source_kind = stored.get("source_kind")
-        provenance = stored.get("provenance", {})
-        locators = [stored["source_locator"]]
-    if (source_kind not in {"local_path", "directory"}
-        or not isinstance(provenance, dict)
-        or provenance.get("kind") not in {"workspace_selection", "material_selection"}
-        or provenance.get("source") != selector):
-        raise OwnerConflict("asset_intake_idempotency_conflict")
-    for locator in locators:
-        request = AssetIntakeRequest(**{**values,
-            "source_locator": locator,
-            "provenance": {**provenance, "declared_provenance": values.get("provenance", {})},
-            "origin_quest_ref": quest_ref, "effect_scope_required": True})
-        try:
-            result = memory.query_asset_intake_by_idempotency_key(effect_key, request)
-        except OwnerConflict as error:
-            if error.code != "asset_intake_idempotency_conflict":
-                raise
-            continue
-        return {"status": "not_found" if result is None else result.status,
-                "result": None if result is None else result.as_public_dict()}
-    raise OwnerConflict("asset_intake_idempotency_conflict")
-
-
 def resolve_intake_source(human, context, selector):
     if human is None or human._root_workspaces is None:
         raise OwnerConflict("asset_source_authority_unavailable")

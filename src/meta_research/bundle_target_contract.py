@@ -328,6 +328,7 @@ def build_normalized_completion_contract(
         cells = _string_tuple(
             normalized["required_measurement_unit_keys"],
             "required_measurement_unit_keys",
+            allow_empty=True,
         )
         semantic = FrozenSemanticInputs(
             experiment_key=key,
@@ -1028,6 +1029,7 @@ def _validate_completion_contract(
         _string_tuple(
             list(item.brief.required_measurement_unit_keys),
             "required_measurement_unit_keys",
+            allow_empty=True,
         )
     if set(by_key) != set(plan_briefs):
         raise BundleTargetContractError("completion_contract_experiment_set_incomplete")
@@ -1054,9 +1056,9 @@ def _validate_formal_candidate(
         {key: item.brief for key, item in contract_by_key.items()},
     )
     _validate_measurement_contract(formal.measurement_contract)
-    if (
-        formal.measurement_contract.experiment_keys != candidate.experiment_keys
-        or formal.measurement_contract.measurement_unit_key
+    if formal.measurement_contract.experiment_keys != candidate.experiment_keys or (
+        candidate.measurement_unit_keys
+        and formal.measurement_contract.measurement_unit_key
         != candidate.measurement_unit_keys[0]
     ):
         raise BundleTargetContractError("candidate_measurement_contract_binding_drift")
@@ -1236,7 +1238,7 @@ def _verify_candidate(
     candidate: TargetCandidate,
     briefs_by_key: Mapping[str, ExperimentBrief],
 ) -> dict[str, str]:
-    """Production spelling of the fixed prototype's ``_verify_candidate``."""
+    """Verify Target candidate basics without legacy cell/held-fixed locks."""
 
     validate_closed_bundle_projection(candidate, "TargetCandidate")
     _exact_bool(candidate.code_changed, "code_changed")
@@ -1246,25 +1248,17 @@ def _verify_candidate(
     )
     if not set(experiment_keys) <= set(briefs_by_key):
         raise BundleTargetContractError("candidate_references_unknown_experiment")
-    if len(candidate.measurement_unit_keys) != 1:
-        raise BundleTargetContractError("candidate_must_cover_exactly_one_measurement_cell")
-    unit = _ref(candidate.measurement_unit_keys[0], "measurement cell")
+    _canonical_string_tuple(
+        candidate.measurement_unit_keys,
+        "measurement_unit_keys",
+        allow_empty=True,
+    )
     dependencies = _canonical_string_tuple(
         candidate.depends_on_labels, "candidate dependencies", allow_empty=True
     )
     if candidate.local_label in dependencies:
         raise BundleTargetContractError("candidate_self_dependency")
-    for key in experiment_keys:
-        if unit not in briefs_by_key[key].required_measurement_unit_keys:
-            raise BundleTargetContractError("candidate_measurement_cell_not_required")
-    expected_slots = {
-        slot
-        for key in experiment_keys
-        for slot in briefs_by_key[key].held_fixed_slots
-    }
     bindings = _binding_map(candidate.held_fixed_bindings)
-    if set(bindings) != expected_slots:
-        raise BundleTargetContractError("candidate_held_fixed_binding_incomplete")
     if candidate.implementation_revision_ref is not None:
         _ref(
             candidate.implementation_revision_ref, "ImplementationRevisionRef"
@@ -1292,25 +1286,13 @@ def _verify_candidate_set(
     contract: NormalizedCompletionContract,
 ) -> None:
     by_label: dict[str, TargetCandidate] = {}
-    used_units: dict[str, str] = {}
-    held_by_experiment: dict[str, dict[str, str]] = {}
     briefs = {item.brief.experiment_key: item.brief for item in contract.experiments}
     for formal in candidates:
         candidate = formal.candidate
         if candidate.local_label in by_label:
             raise BundleTargetContractError("strategy_repeats_target_label")
-        bindings = _verify_candidate(candidate, briefs)
+        _verify_candidate(candidate, briefs)
         by_label[candidate.local_label] = candidate
-        unit = candidate.measurement_unit_keys[0]
-        previous = used_units.setdefault(unit, candidate.local_label)
-        if previous != candidate.local_label:
-            raise BundleTargetContractError("measurement_cell_appears_in_two_targets")
-        for key in candidate.experiment_keys:
-            established = held_by_experiment.setdefault(key, {})
-            for slot in briefs[key].held_fixed_slots:
-                previous_revision = established.setdefault(slot, bindings[slot])
-                if previous_revision != bindings[slot]:
-                    raise BundleTargetContractError("held_fixed_binding_drift")
     _verify_acyclic(by_label)
 
 
@@ -1319,19 +1301,6 @@ def _verify_completion_cells(
     contract: NormalizedCompletionContract,
 ) -> None:
     _verify_candidate_set(candidates, contract)
-    counts: Counter[tuple[str, str]] = Counter()
-    for formal in candidates:
-        candidate = formal.candidate
-        unit = candidate.measurement_unit_keys[0]
-        for key in candidate.experiment_keys:
-            counts[(key, unit)] += 1
-    expected = {
-        (item.brief.experiment_key, unit)
-        for item in contract.experiments
-        for unit in item.brief.required_measurement_unit_keys
-    }
-    if set(counts) != expected or any(counts[cell] != 1 for cell in expected):
-        raise BundleTargetContractError("completed_strategy_cell_coverage_invalid")
 
 
 def _verify_acyclic(candidates: Mapping[str, TargetCandidate]) -> None:
@@ -1449,6 +1418,7 @@ def _brief_from_dict(value: object) -> ExperimentBrief:
         required_measurement_unit_keys=_string_tuple(
             document["required_measurement_unit_keys"],
             "required_measurement_unit_keys",
+            allow_empty=True,
         ),
     )
 

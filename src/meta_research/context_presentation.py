@@ -28,8 +28,7 @@ _STAGE_SCIENTIFIC_INPUTS = {
     "idea": frozenset({"prior_accepted_bindings", "goal_revision_ref", "quest_goal_revision"}),
     "plan": frozenset({"prior_accepted_bindings", "goal_revision_ref", "quest_goal_revision"}),  # The adapter supplies the exact IdeaSet once.
     "bundle": frozenset({"accepted_formal_plan_binding", "goal_revision_ref", "quest_goal_revision"}),
-    "reasoning": frozenset({"prior_accepted_bindings", "plan_evidence_input",
-                            "typed_skip_basis_refs_by_stage"}),
+    "reasoning": frozenset({"prior_accepted_bindings", "plan_evidence_input"}),
 }
 _REQUIRED_CURRENT_MATERIAL = frozenset({
     "execution_contract", "measurement_contract", "selected_input_manifest",
@@ -164,7 +163,7 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 return {**bounded_text(value, 2048), "reader": reader(path)}
             return value
         if isinstance(value, list):
-            limit = LITERATURE_LIMIT if path and path[-1] == "records" else HISTORY_LIMIT
+            limit = LITERATURE_LIMIT if path and (path[-1] == "records" or path[-2:] == ["records_preview", "items"]) else HISTORY_LIMIT
             transformed = [preview(item, path + [i], depth + 1)
                            for i, item in enumerate(value[:limit])]
             page = bounded_list(transformed, limit=limit, max_bytes=8192, reader=reader(path))
@@ -195,6 +194,14 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                     result[key] = {k: item[k] for k in ("receipt_ref", "payload_hash", "issuer", "kind") if k in item}
                     if result[key] != item:
                         mark_preview(path)
+                elif (
+                    key == "reader"
+                    and isinstance(item, dict)
+                    and item.get("operation") == "research_memory.stage_context.read"
+                    and item.get("source") == "literature_records"
+                    and "context_pack_ref" not in item
+                ):
+                    result[key] = {**item, "context_pack_ref": context_pack_ref}
                 else:
                     result[key] = preview(item, path + [key], depth + 1)
             return result
@@ -352,10 +359,11 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 if not overview.get("omitted_from_preview"):
                     view["rg_overview"] = {
                         "schema_ref": overview.get("schema_ref"),
+                        **({"status": overview["status"]} if "status" in overview else {}),
                         "omitted_from_preview": True,
                         "counts": {
                             k: overview[k].get("count")
-                            for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests")
+                            for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests", "materials")
                             if isinstance(overview.get(k), dict)
                         },
                     }

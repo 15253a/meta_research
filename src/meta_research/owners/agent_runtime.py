@@ -21,21 +21,6 @@ from meta_research.runtime_binding_compatibility import (
     stage_bindings_mcp_rebind_compatible,
 )
 
-from meta_research.bundle_exhaustion import (
-    BUNDLE_EXHAUSTION_ACCEPTED_RECEIPT_KIND,
-    BUNDLE_EXHAUSTION_ASSESSMENT_RECEIPT_KIND,
-    BUNDLE_EXHAUSTION_EVIDENCE_RECEIPT_KIND,
-    BUNDLE_EXHAUSTION_RECORD_RECEIPT_KIND,
-    BUNDLE_EXHAUSTION_REVIEWER_UNOBSERVED,
-    BundleExhaustionEvidence,
-    BundleExhaustionProposal,
-    BundleExhaustionRejectedSubmission,
-    BundleExhaustionReviewTraceVerifier,
-    VerifiedBundleExhaustionEvidence,
-    bundle_exhaustion_evidence_from_dict,
-    bundle_exhaustion_review_response_hash,
-    verify_bundle_exhaustion_assessment_envelope,
-)
 from meta_research.bundle_protocol import (
     decode_target_metric_values,
     BUNDLE_PROJECTION_MAX_TUPLE_ITEMS,
@@ -52,6 +37,8 @@ from meta_research.bundle_protocol import (
     MonitorObservation,
     ReceiptProof,
     SemanticBarrier,
+    BundleReplanBasis,
+    BundleReportTargetOutcome,
     StopDecisionProof,
     TargetCandidate,
     TargetExecutionPreflight,
@@ -185,12 +172,9 @@ from meta_research.owners.common import (
     AcceptedAssetBinding,
     AcceptedTargetCommitTransition,
     AcceptanceReceipt,
-    BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
     BundleReportDispositionReceiptVerifier,
     BundleReportEvidenceVerifier,
-    BundleExhaustionAcceptanceVerifier,
     VerifiedBundleReportReceipt,
-    VerifiedBundleReplanRunRetirement,
     DeepFetchRunRequestVerifier,
     FormalPlanDecisionVerifier,
     ReasoningOutcomeDecisionVerifier,
@@ -1505,22 +1489,6 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         idempotency_key: str,
     ) -> BundleStageRun: ...
 
-    def query_bundle_exhaustion_assessment_receipt(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-        fence_ref: str,
-    ) -> AcceptanceReceipt: ...
-
-    def query_bundle_exhaustion_rejected_submissions(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-        fence_ref: str,
-    ) -> tuple[BundleExhaustionRejectedSubmission, ...]: ...
-
     def verify_bundle_runtime_scope(
         self,
         *,
@@ -1659,59 +1627,6 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         self, verifier: BundleReportDispositionReceiptVerifier
     ) -> None: ...
 
-    def retire_bundle_run_for_replan(
-        self,
-        *,
-        disposition_ref: str,
-        disposition_receipt: AcceptanceReceipt,
-        idempotency_key: str,
-    ) -> VerifiedBundleReplanRunRetirement: ...
-
-    def query_bundle_replan_run_retirement(
-        self, disposition_ref: str
-    ) -> VerifiedBundleReplanRunRetirement | None: ...
-
-    def verify_bundle_replan_run_retirement(
-        self,
-        *,
-        retirement_ref: str,
-        receipt: AcceptanceReceipt,
-    ) -> VerifiedBundleReplanRunRetirement: ...
-
-    def accept_bundle_exhaustion_evidence(
-        self,
-        *,
-        evidence: BundleExhaustionEvidence,
-        idempotency_key: str,
-    ) -> VerifiedBundleExhaustionEvidence: ...
-
-    def reconcile_bundle_exhaustion_evidence(
-        self,
-        *,
-        evidence_identity: str,
-        expected_evidence_hash: str,
-    ) -> VerifiedBundleExhaustionEvidence | None: ...
-
-    def query_bundle_exhaustion_evidence(
-        self, evidence_ref: str
-    ) -> VerifiedBundleExhaustionEvidence | None: ...
-
-    def query_bundle_exhaustion_evidence_for_run(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-    ) -> VerifiedBundleExhaustionEvidence | None: ...
-
-    def verify_bundle_exhaustion_evidence_receipt(
-        self,
-        *,
-        evidence_ref: str,
-        evidence_hash: str,
-        receipt: AcceptanceReceipt,
-        phase: str = "submission",
-    ) -> VerifiedBundleExhaustionEvidence: ...
-
     def complete_bundle_run(
         self,
         *,
@@ -1722,25 +1637,6 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         decision_receipt: AcceptanceReceipt,
         idempotency_key: str,
     ) -> RunCompletion: ...
-
-    def complete_bundle_exhaustion_run(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-        fence_ref: str,
-        proposal_ref: str,
-        decision_receipt: AcceptanceReceipt,
-        idempotency_key: str,
-    ) -> RunCompletion: ...
-
-    def bind_bundle_exhaustion_verifier(
-        self, verifier: BundleExhaustionAcceptanceVerifier
-    ) -> None: ...
-
-    def bind_bundle_exhaustion_review_trace_verifier(
-        self, verifier: BundleExhaustionReviewTraceVerifier
-    ) -> None: ...
 
     def query_bundle_run_completion(self, run_ref: str) -> RunCompletion | None: ...
 
@@ -4080,7 +3976,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     _stored_bundle_record(
                         stop_row.stop_json,
                         stop_row.stop_hash,
-                        StopDecisionProof,
+                        BundleReplanBasis,
+    BundleReportTargetOutcome,
+    StopDecisionProof,
                         "target_run_recovery_invalid",
                     )
                     != issued_failure.stop_decision
@@ -6607,7 +6505,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         target_graph_verifier: TargetGraphReceiptVerifier | None = None,
         bundle_report_evidence_verifier: BundleReportEvidenceVerifier | None = None,
         target_run_harness_verifier: TargetRunHarnessVerifier | None = None,
-        bundle_exhaustion_verifier: BundleExhaustionAcceptanceVerifier | None = None,
         bundle_report_disposition_verifier: (
             BundleReportDispositionReceiptVerifier | None
         ) = None,
@@ -6629,10 +6526,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         self._bundle_report_evidence_verifier = bundle_report_evidence_verifier
         self._target_run_harness_verifier = target_run_harness_verifier
         self._target_root_completion_reader: TargetRootCompletionReader | None = None
-        self._bundle_exhaustion_verifier = bundle_exhaustion_verifier
-        self._bundle_exhaustion_review_trace_verifier: (
-            BundleExhaustionReviewTraceVerifier | None
-        ) = None
         self._bundle_report_disposition_verifier = (
             bundle_report_disposition_verifier
         )
@@ -6652,7 +6545,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             database,
             stage_request_verifier,
             bundle_report_evidence_verifier,
-            bundle_exhaustion_verifier,
             bundle_report_disposition_verifier,
         )
         if self._target_run_harness_verifier is not None:
@@ -6801,25 +6693,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             reader,
             self._target_graph_verifier,
         )
-
-    def bind_bundle_exhaustion_verifier(
-        self, verifier: BundleExhaustionAcceptanceVerifier
-    ) -> None:
-        current = self._bundle_exhaustion_verifier
-        if current is not None and current is not verifier:
-            raise OwnerConflict("bundle_exhaustion_verifier_already_bound")
-        self._bundle_exhaustion_verifier = verifier
-        self._receipt_verifier.bind_bundle_exhaustion_verifier(verifier)
-
-    def bind_bundle_exhaustion_review_trace_verifier(
-        self, verifier: BundleExhaustionReviewTraceVerifier
-    ) -> None:
-        current = self._bundle_exhaustion_review_trace_verifier
-        if current is not None and current is not verifier:
-            raise OwnerConflict(
-                "bundle_exhaustion_review_trace_verifier_already_bound"
-            )
-        self._bundle_exhaustion_review_trace_verifier = verifier
 
     def bind_bundle_report_disposition_verifier(
         self, verifier: BundleReportDispositionReceiptVerifier
@@ -17538,1019 +17411,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         values.setdefault("expected_disposition", None)
         return self._receipt_verifier.verify_bundle_report_receipt(**values)
 
-    def retire_bundle_run_for_replan(
-        self,
-        *,
-        disposition_ref: str,
-        disposition_receipt: AcceptanceReceipt,
-        idempotency_key: str,
-    ) -> VerifiedBundleReplanRunRetirement:
-        _validate_stage_idempotency_key(idempotency_key)
-        verifier = self._bundle_report_disposition_verifier
-        if verifier is None:
-            raise OwnerConflict("bundle_report_disposition_verifier_unavailable")
-        disposition = verifier.verify_bundle_report_disposition_receipt(
-            disposition_ref=disposition_ref,
-            receipt=disposition_receipt,
-            expected_disposition="replan_required",
-        )
-        if (
-            disposition.status != "pending_run_retirement"
-            or disposition.next_stage != "plan"
-            or disposition.next_epoch != disposition.epoch + 1
-        ):
-            raise OwnerConflict("bundle_replan_disposition_invalid")
-        command_hash = canonical_hash(
-            {
-                "command": "retire_bundle_run_for_replan",
-                "disposition_ref": disposition_ref,
-                "disposition_receipt": disposition_receipt.as_public_dict(),
-                "request_ref": disposition.request_ref,
-                "run_ref": disposition.run_ref,
-                "report_ref": disposition.report_ref,
-            }
-        )
-        with self._database.read() as connection:
-            replay = connection.execute(
-                text(
-                    "SELECT * FROM ar_bundle_replan_retirements WHERE "
-                    "idempotency_key = :idempotency_key"
-                ),
-                {"idempotency_key": idempotency_key},
-            ).first()
-            existing = connection.execute(
-                text(
-                    "SELECT * FROM ar_bundle_replan_retirements WHERE "
-                    "disposition_ref = :disposition_ref"
-                ),
-                {"disposition_ref": disposition_ref},
-            ).first()
-        if replay is not None:
-            if replay.request_hash != command_hash:
-                raise OwnerConflict("idempotency_conflict")
-            return self._receipt_verifier.verify_bundle_replan_run_retirement(
-                retirement_ref=replay.retirement_ref,
-                receipt=AcceptanceReceipt(
-                    issuer=AR_OWNER,
-                    kind=BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
-                    receipt_ref=replay.receipt_ref,
-                    subject_ref=replay.run_identity_hash,
-                    payload_hash=replay.receipt_hash,
-                ),
-            )
-        if existing is not None:
-            return self._receipt_verifier.verify_bundle_replan_run_retirement(
-                retirement_ref=existing.retirement_ref,
-                receipt=AcceptanceReceipt(
-                    issuer=AR_OWNER,
-                    kind=BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
-                    receipt_ref=existing.receipt_ref,
-                    subject_ref=existing.run_identity_hash,
-                    payload_hash=existing.receipt_hash,
-                ),
-            )
-
-        target = {
-            "quest_ref": disposition.quest_ref,
-            "cycle_ref": disposition.cycle_ref,
-            "question_ref": disposition.question_ref,
-            "epoch": disposition.epoch,
-            "target_scope": "stage",
-        }
-        control_payload = {
-            "action": "cancel",
-            "target": target,
-            "reason": "bundle_replan_run_retirement",
-        }
-        control_operation_ref = (
-            "bundle_replan_control_"
-            + canonical_hash({"disposition_ref": disposition_ref})[:48]
-        )
-        control_receipt = self.query_runtime_control_receipt(control_operation_ref)
-        if control_receipt is None:
-            _preview, revision = self.preview_runtime_control(control_payload)
-            control_receipt = self.apply_runtime_control(
-                operation_ref=control_operation_ref,
-                payload=control_payload,
-                expected_revision=revision,
-                idempotency_key=(
-                    "bundle-replan-control-"
-                    + canonical_hash({"disposition_ref": disposition_ref})[:48]
-                ),
-            )
-        self._receipt_verifier.verify_runtime_control_receipt(
-            operation_ref=control_operation_ref,
-            action="cancel",
-            target=target,
-            receipt=control_receipt,
-        )
-        affected = control_receipt.get("affected_runs")
-        retired_run = (
-            None
-            if not isinstance(affected, list)
-            else next(
-                (
-                    item
-                    for item in affected
-                    if isinstance(item, dict)
-                    and item.get("run_ref") == disposition.run_ref
-                ),
-                None,
-            )
-        )
-        if (
-            not isinstance(retired_run, dict)
-            or retired_run.get("status") != "terminated"
-            or not isinstance(control_receipt.get("receipt_ref"), str)
-            or not isinstance(control_receipt.get("receipt_hash"), str)
-        ):
-            raise OwnerConflict("bundle_replan_run_retirement_invalid")
-        with self._database.read() as connection:
-            run = connection.execute(
-                text("SELECT * FROM ar_stage_runs WHERE run_ref = :run_ref"),
-                {"run_ref": disposition.run_ref},
-            ).first()
-            control = connection.execute(
-                text("SELECT * FROM ar_run_controls WHERE run_ref = :run_ref"),
-                {"run_ref": disposition.run_ref},
-            ).first()
-            fence = (
-                None
-                if run is None
-                else connection.execute(
-                    text(
-                        "SELECT * FROM ar_execution_fences WHERE fence_ref = "
-                        ":fence_ref"
-                    ),
-                    {"fence_ref": run.current_fence_ref},
-                ).first()
-            )
-        if (
-            run is None
-            or control is None
-            or fence is None
-            or run.request_ref != disposition.request_ref
-            or run.stage != "bundle"
-            or int(run.epoch) != disposition.epoch
-            or control.status != "terminated"
-            or control.attempt_ref != run.current_attempt_ref
-            or control.fence_ref != run.current_fence_ref
-            or fence.status != "rejected"
-        ):
-            raise OwnerConflict("bundle_replan_run_retirement_invalid")
-        run_identity_hash = canonical_hash(
-            {
-                "run_ref": run.run_ref,
-                "attempt_ref": run.current_attempt_ref,
-                "fence_ref": run.current_fence_ref,
-            }
-        )
-        retirement_ref = new_ref("bundle_replan_retirement")
-        receipt_ref = new_ref("ar_bundle_replan_retirement_receipt")
-        bindings = {
-            "disposition_ref": disposition_ref,
-            "request_ref": disposition.request_ref,
-            "run_ref": run.run_ref,
-            "attempt_ref": run.current_attempt_ref,
-            "fence_ref": run.current_fence_ref,
-            "run_identity_hash": run_identity_hash,
-            "report_ref": disposition.report_ref,
-            "report_hash": disposition.report_hash,
-            "disposition_receipt_ref": disposition_receipt.receipt_ref,
-            "disposition_receipt_hash": disposition_receipt.payload_hash,
-            "control_operation_ref": control_operation_ref,
-            "control_receipt_ref": control_receipt["receipt_ref"],
-            "control_receipt_hash": control_receipt["receipt_hash"],
-        }
-        receipt_hash = _owner_receipt_hash(
-            BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
-            run_identity_hash,
-            bindings,
-        )
-        try:
-            with self._database.write() as connection:
-                current = connection.execute(
-                    text(
-                        "SELECT * FROM ar_bundle_replan_retirements WHERE "
-                        "disposition_ref = :disposition_ref OR idempotency_key = "
-                        ":idempotency_key"
-                    ),
-                    {
-                        "disposition_ref": disposition_ref,
-                        "idempotency_key": idempotency_key,
-                    },
-                ).first()
-                if current is not None:
-                    if current.request_hash != command_hash:
-                        raise OwnerConflict("idempotency_conflict")
-                    retirement_ref = current.retirement_ref
-                else:
-                    connection.execute(
-                        text(
-                            "INSERT INTO ar_bundle_replan_retirements "
-                            "(retirement_ref, disposition_ref, request_ref, run_ref, "
-                            "attempt_ref, fence_ref, run_identity_hash, report_ref, "
-                            "report_hash, disposition_receipt_ref, "
-                            "disposition_receipt_hash, control_operation_ref, "
-                            "control_receipt_ref, control_receipt_hash, "
-                            "idempotency_key, request_hash, receipt_ref, "
-                            "receipt_hash, retired_at) VALUES (:retirement_ref, "
-                            ":disposition_ref, :request_ref, :run_ref, :attempt_ref, "
-                            ":fence_ref, :run_identity_hash, :report_ref, "
-                            ":report_hash, :disposition_receipt_ref, "
-                            ":disposition_receipt_hash, :control_operation_ref, "
-                            ":control_receipt_ref, :control_receipt_hash, "
-                            ":idempotency_key, :request_hash, :receipt_ref, "
-                            ":receipt_hash, :retired_at)"
-                        ),
-                        {
-                            **bindings,
-                            "retirement_ref": retirement_ref,
-                            "idempotency_key": idempotency_key,
-                            "request_hash": command_hash,
-                            "receipt_ref": receipt_ref,
-                            "receipt_hash": receipt_hash,
-                            "retired_at": time.time(),
-                        },
-                    )
-                    connection.execute(
-                        text(
-                            "UPDATE agent_runtime_state SET revision = revision + "
-                            "1, bundle_replan_retirement_count = "
-                            "bundle_replan_retirement_count + 1 WHERE singleton = "
-                            "'owner'"
-                        )
-                    )
-                    self._feed.record(
-                        connection,
-                        "agent_runtime.bundle_replan_run_retired",
-                        {
-                            "retirement_ref": retirement_ref,
-                            "disposition_ref": disposition_ref,
-                            "run_ref": run.run_ref,
-                            "attempt_ref": run.current_attempt_ref,
-                            "fence_ref": run.current_fence_ref,
-                            "run_identity_hash": run_identity_hash,
-                            "receipt_ref": receipt_ref,
-                        },
-                    )
-        except IntegrityError as error:
-            raise OwnerConflict("bundle_replan_run_retirement_conflict") from error
-        retired = self.query_bundle_replan_run_retirement(disposition_ref)
-        if retired is None:
-            raise OwnerConflict("bundle_replan_run_retirement_missing_after_commit")
-        return retired
-
-    def query_bundle_replan_run_retirement(
-        self, disposition_ref: str
-    ) -> VerifiedBundleReplanRunRetirement | None:
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT * FROM ar_bundle_replan_retirements WHERE "
-                    "disposition_ref = :disposition_ref"
-                ),
-                {"disposition_ref": disposition_ref},
-            ).first()
-        if row is None:
-            return None
-        return self._receipt_verifier.verify_bundle_replan_run_retirement(
-            retirement_ref=row.retirement_ref,
-            receipt=AcceptanceReceipt(
-                issuer=AR_OWNER,
-                kind=BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
-                receipt_ref=row.receipt_ref,
-                subject_ref=row.run_identity_hash,
-                payload_hash=row.receipt_hash,
-            ),
-        )
-
-    def verify_bundle_replan_run_retirement(
-        self,
-        *,
-        retirement_ref: str,
-        receipt: AcceptanceReceipt,
-    ) -> VerifiedBundleReplanRunRetirement:
-        return self._receipt_verifier.verify_bundle_replan_run_retirement(
-            retirement_ref=retirement_ref,
-            receipt=receipt,
-        )
-
-    def query_bundle_exhaustion_assessment_receipt(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-        fence_ref: str,
-    ) -> AcceptanceReceipt:
-        """Project an issuer-backed receipt for the persisted primary turn."""
-
-        with self._database.read() as connection:
-            run, attempt, session, fence = _load_stage_fence(
-                connection, run_ref, attempt_ref, fence_ref
-            )
-            _assert_runtime_control_allows(connection, run_ref, fence_ref)
-            _require_current_fence(run, attempt, fence, "running", "current")
-            primary, review = _provider_invocations(
-                connection, run, attempt, fence
-            )
-            draft = _primary_draft(run, attempt, session)
-        if (
-            run.stage != "bundle"
-            or draft is None
-            or primary.status != "completed"
-            or primary.response_hash is None
-            or attempt.submission_ref is not None
-            or attempt.execution_receipt_ref is not None
-        ):
-            raise OwnerConflict("bundle_exhaustion_assessment_receipt_invalid")
-        return _bundle_exhaustion_assessment_receipt(
-            run, attempt, session, primary, draft
-        )
-
-    def query_bundle_exhaustion_rejected_submissions(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-        fence_ref: str,
-    ) -> tuple[BundleExhaustionRejectedSubmission, ...]:
-        """Enumerate the exact AR/RG-verified predecessor rejection ledger."""
-
-        with self._database.read() as connection:
-            run, attempt, session, fence = _load_stage_fence(
-                connection, run_ref, attempt_ref, fence_ref
-            )
-            _assert_runtime_control_allows(connection, run_ref, fence_ref)
-            _require_current_fence(run, attempt, fence, "running", "current")
-            if run.stage != "bundle":
-                raise OwnerConflict("bundle_exhaustion_history_invalid")
-            return self._bundle_exhaustion_history(
-                connection,
-                run,
-                attempt,
-                session,
-            )
-
-    def accept_bundle_exhaustion_evidence(
-        self,
-        *,
-        evidence: BundleExhaustionEvidence,
-        idempotency_key: str,
-    ) -> VerifiedBundleExhaustionEvidence:
-        """Freeze one exact, Owner-verifiable exploration inventory.
-
-        AR proves the primary provider turn, current Fence, exact content, and
-        per-record immutability. Optional review provenance is retained but is
-        not an acceptance gate. AE remains the sole semantic exhaustion
-        decision maker.
-        """
-
-        _validate_stage_idempotency_key(idempotency_key)
-        if type(evidence) is not BundleExhaustionEvidence:
-            raise OwnerConflict("bundle_exhaustion_evidence_invalid")
-        if evidence.review_trace is not None:
-            # Legacy trace-bearing rows remain readable, but the retired child
-            # completion envelope is not a production write format.
-            raise OwnerConflict("bundle_exhaustion_review_trace_read_only")
-        if (
-            evidence.reviewer_agent_ref is not None
-            or evidence.review_findings != ()
-        ):
-            raise OwnerConflict("bundle_exhaustion_advisory_review_invalid")
-        if evidence.schema_ref != "meta-research/bundle-exhaustion-evidence/v2":
-            raise OwnerConflict("bundle_exhaustion_evidence_schema_invalid")
-        verified_request = self._verified_bundle_exhaustion_request(evidence)
-        accepted_plan = verified_request.accepted_formal_plan
-        if accepted_plan is None:
-            raise OwnerConflict("bundle_exhaustion_formal_plan_binding_invalid")
-        try:
-            revalidated_contract = bundle_exhaustion_evidence_from_dict(
-                evidence.as_dict(),
-                plan_document=accepted_plan.plan_document,
-            )
-        except OwnerConflict:
-            raise
-        if revalidated_contract != evidence:
-            raise OwnerConflict("bundle_exhaustion_evidence_invalid")
-        current_run = self.query_bundle_stage_run(
-            evidence.stage_run_request_ref
-        )
-        if current_run is None or (
-            current_run.run_ref != evidence.run_ref
-            or current_run.attempt_ref != evidence.attempt_ref
-            or current_run.fence_ref != evidence.execution_fence_ref
-        ):
-            raise OwnerConflict("bundle_exhaustion_provider_proof_invalid")
-        evidence_hash = evidence.evidence_hash
-        review_response_hash = bundle_exhaustion_review_response_hash(evidence)
-        completion_hash = completion_contract_hash(evidence.completion_contract)
-        request_hash = canonical_hash(
-            {
-                "command": "accept_bundle_exhaustion_evidence",
-                "evidence_identity": evidence.evidence_identity,
-                "evidence_hash": evidence_hash,
-            }
-        )
-        evidence_json = canonical_json(evidence.as_dict())
-        with self._database.fenced_write() as connection:
-            replay = connection.execute(
-                text(
-                    "SELECT * FROM ar_bundle_exhaustion_evidence WHERE "
-                    "evidence_identity = :evidence_identity OR idempotency_key = "
-                    ":idempotency_key"
-                ),
-                {
-                    "evidence_identity": evidence.evidence_identity,
-                    "idempotency_key": idempotency_key,
-                },
-            ).first()
-            if replay is not None:
-                if (
-                    replay.evidence_identity != evidence.evidence_identity
-                    or replay.evidence_hash != evidence_hash
-                    or replay.request_hash != request_hash
-                ):
-                    raise OwnerConflict("bundle_exhaustion_evidence_conflict")
-                evidence_ref = replay.evidence_ref
-            else:
-                run, attempt, session, fence = _load_stage_fence(
-                    connection,
-                    evidence.run_ref,
-                    evidence.attempt_ref,
-                    evidence.execution_fence_ref,
-                )
-                _assert_runtime_control_allows(
-                    connection, evidence.run_ref, evidence.execution_fence_ref
-                )
-                _require_current_fence(run, attempt, fence, "running", "current")
-                primary, review = _provider_invocations(
-                    connection, run, attempt, fence
-                )
-                primary_draft = _primary_draft(run, attempt, session)
-                if (
-                    run.stage != "bundle"
-                    or run.request_ref != evidence.stage_run_request_ref
-                    or run.context_pack_ref != evidence.context_pack_ref
-                    or run.context_pack_hash != evidence.context_pack_hash
-                    or run.root_session_ref != evidence.root_session_ref
-                    or attempt.execution_receipt_ref is not None
-                    or attempt.submission_ref is not None
-                    or session.native_session_ref != evidence.native_session_ref
-                    or primary.invocation_ref != evidence.primary_invocation_ref
-                    or primary.run_ref != evidence.run_ref
-                    or primary.attempt_ref != evidence.attempt_ref
-                    or primary.fence_ref != evidence.execution_fence_ref
-                    or primary.phase != "primary"
-                    or primary.status != "completed"
-                    or primary.response_hash != evidence.primary_response_hash
-                    or primary_draft is None
-                    or primary_draft.draft_hash
-                    != evidence.primary_assessment_hash
-                    or run.runtime_binding_hash
-                    != current_run.runtime_binding_hash
-                ):
-                    raise OwnerConflict("bundle_exhaustion_provider_proof_invalid")
-                assessment_receipt = _bundle_exhaustion_assessment_receipt(
-                    run,
-                    attempt,
-                    session,
-                    primary,
-                    primary_draft,
-                )
-                if any(
-                    record.assessment_content_hash
-                    != primary_draft.draft_hash
-                    or record.assessment_receipt != assessment_receipt
-                    for record in evidence.exploration_records
-                ):
-                    raise OwnerConflict(
-                        "bundle_exhaustion_assessment_receipt_invalid"
-                    )
-                verify_bundle_exhaustion_assessment_envelope(
-                    primary_draft.draft,
-                    evidence=evidence,
-                )
-                self._assert_bundle_exhaustion_history(
-                    connection,
-                    run,
-                    attempt,
-                    session,
-                    evidence.rejected_submissions,
-                )
-                evidence_ref = new_ref("bundle_exhaustion_evidence")
-                receipt_ref = new_ref("ar_bundle_exhaustion_evidence_receipt")
-                bindings = _bundle_exhaustion_evidence_bindings(
-                    evidence,
-                    evidence_ref=evidence_ref,
-                    evidence_hash=evidence_hash,
-                    review_response_hash=review_response_hash,
-                    completion_contract_hash=completion_hash,
-                )
-                receipt_hash = _owner_receipt_hash(
-                    BUNDLE_EXHAUSTION_EVIDENCE_RECEIPT_KIND,
-                    evidence_ref,
-                    bindings,
-                )
-                now = time.time()
-                connection.execute(
-                    text(
-                        "INSERT INTO ar_bundle_exhaustion_evidence "
-                        "(evidence_ref, evidence_identity, request_ref, "
-                        "request_receipt_ref, request_receipt_hash, cycle_ref, "
-                        "epoch, run_ref, attempt_ref, root_session_ref, fence_ref, "
-                        "context_pack_ref, context_pack_hash, formal_plan_ref, "
-                        "formal_plan_content_hash, native_session_ref, "
-                        "primary_invocation_ref, primary_response_hash, "
-                        "primary_assessment_hash, review_invocation_ref, "
-                        "review_response_hash, "
-                        "reviewer_agent_ref, completion_contract_hash, "
-                        "evidence_json, evidence_hash, idempotency_key, "
-                        "request_hash, receipt_ref, receipt_hash, accepted_at) "
-                        "VALUES (:evidence_ref, :evidence_identity, :request_ref, "
-                        ":request_receipt_ref, :request_receipt_hash, :cycle_ref, "
-                        ":epoch, :run_ref, :attempt_ref, :root_session_ref, "
-                        ":fence_ref, :context_pack_ref, :context_pack_hash, "
-                        ":formal_plan_ref, :formal_plan_content_hash, "
-                        ":native_session_ref, :primary_invocation_ref, "
-                        ":primary_response_hash, :primary_assessment_hash, "
-                        ":review_invocation_ref, "
-                        ":review_response_hash, :reviewer_agent_ref, "
-                        ":completion_contract_hash, :evidence_json, "
-                        ":evidence_hash, :idempotency_key, :request_hash, "
-                        ":receipt_ref, :receipt_hash, :accepted_at)"
-                    ),
-                    {
-                        **bindings,
-                        "evidence_json": evidence_json,
-                        "idempotency_key": idempotency_key,
-                        "request_hash": request_hash,
-                        "receipt_ref": receipt_ref,
-                        "receipt_hash": receipt_hash,
-                        "accepted_at": now,
-                    },
-                )
-                for ordinal, record in enumerate(
-                    evidence.exploration_records, start=1
-                ):
-                    record_hash = record.record_hash
-                    record_receipt_ref = new_ref(
-                        "ar_bundle_exhaustion_record_receipt"
-                    )
-                    record_bindings = {
-                        "evidence_ref": evidence_ref,
-                        "evidence_hash": evidence_hash,
-                        "ordinal": ordinal,
-                        "record_hash": record_hash,
-                    }
-                    record_receipt_hash = _owner_receipt_hash(
-                        BUNDLE_EXHAUSTION_RECORD_RECEIPT_KIND,
-                        record.record_ref,
-                        record_bindings,
-                    )
-                    connection.execute(
-                        text(
-                            "INSERT INTO ar_bundle_exhaustion_evidence_records "
-                            "(evidence_ref, ordinal, record_ref, record_json, "
-                            "record_hash, receipt_ref, receipt_hash) VALUES "
-                            "(:evidence_ref, :ordinal, :record_ref, "
-                            ":record_json, :record_hash, :receipt_ref, "
-                            ":receipt_hash)"
-                        ),
-                        {
-                            **record_bindings,
-                            "record_ref": record.record_ref,
-                            "record_json": canonical_json(record.as_dict()),
-                            "receipt_ref": record_receipt_ref,
-                            "receipt_hash": record_receipt_hash,
-                        },
-                    )
-                connection.execute(
-                    text(
-                        "UPDATE agent_runtime_state SET revision = revision + 1, "
-                        "bundle_exhaustion_evidence_count = "
-                        "bundle_exhaustion_evidence_count + 1 WHERE singleton = "
-                        "'owner'"
-                    )
-                )
-                self._feed.record(
-                    connection,
-                    "agent_runtime.bundle_exhaustion_evidence_accepted",
-                    {
-                        "evidence_ref": evidence_ref,
-                        "evidence_identity": evidence.evidence_identity,
-                        "evidence_hash": evidence_hash,
-                        "run_ref": evidence.run_ref,
-                        "receipt_ref": receipt_ref,
-                    },
-                )
-        accepted = self.query_bundle_exhaustion_evidence(evidence_ref)
-        if accepted is None:
-            raise OwnerConflict("bundle_exhaustion_evidence_missing_after_commit")
-        return accepted
-
-    def reconcile_bundle_exhaustion_evidence(
-        self,
-        *,
-        evidence_identity: str,
-        expected_evidence_hash: str,
-    ) -> VerifiedBundleExhaustionEvidence | None:
-        if not evidence_identity or len(evidence_identity) > 128:
-            raise OwnerConflict("bundle_exhaustion_evidence_identity_invalid")
-        if len(expected_evidence_hash) != 64:
-            raise OwnerConflict("bundle_exhaustion_evidence_hash_invalid")
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT evidence_ref, evidence_hash FROM "
-                    "ar_bundle_exhaustion_evidence WHERE evidence_identity = "
-                    ":evidence_identity"
-                ),
-                {"evidence_identity": evidence_identity},
-            ).first()
-        if row is None:
-            return None
-        if row.evidence_hash != expected_evidence_hash:
-            raise OwnerConflict("bundle_exhaustion_evidence_conflict")
-        return self.query_bundle_exhaustion_evidence(row.evidence_ref)
-
-    def query_bundle_exhaustion_evidence(
-        self, evidence_ref: str
-    ) -> VerifiedBundleExhaustionEvidence | None:
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT * FROM ar_bundle_exhaustion_evidence WHERE "
-                    "evidence_ref = :evidence_ref"
-                ),
-                {"evidence_ref": evidence_ref},
-            ).first()
-        if row is None:
-            return None
-        return self._verified_bundle_exhaustion_evidence_row(row)
-
-    def query_bundle_exhaustion_evidence_for_run(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-    ) -> VerifiedBundleExhaustionEvidence | None:
-        if not run_ref or not attempt_ref:
-            raise OwnerConflict("bundle_exhaustion_run_ref_invalid")
-        with self._database.read() as connection:
-            rows = connection.execute(
-                text(
-                    "SELECT evidence_ref FROM ar_bundle_exhaustion_evidence "
-                    "WHERE run_ref = :run_ref AND attempt_ref = :attempt_ref "
-                    "ORDER BY accepted_at DESC, evidence_ref DESC LIMIT 2"
-                ),
-                {"run_ref": run_ref, "attempt_ref": attempt_ref},
-            ).all()
-        if not rows:
-            return None
-        if len(rows) != 1:
-            raise OwnerConflict("bundle_exhaustion_evidence_conflict")
-        return self.query_bundle_exhaustion_evidence(rows[0].evidence_ref)
-
-    def verify_bundle_exhaustion_evidence_receipt(
-        self,
-        *,
-        evidence_ref: str,
-        evidence_hash: str,
-        receipt: AcceptanceReceipt,
-        phase: str = "submission",
-    ) -> VerifiedBundleExhaustionEvidence:
-        if (
-            receipt.issuer != AR_OWNER
-            or receipt.kind != BUNDLE_EXHAUSTION_EVIDENCE_RECEIPT_KIND
-            or receipt.subject_ref != evidence_ref
-        ):
-            raise OwnerConflict("bundle_exhaustion_evidence_receipt_issuer_invalid")
-        if phase not in {"submission", "completion", "commit"}:
-            raise OwnerConflict("bundle_exhaustion_verification_phase_invalid")
-        accepted = self.query_bundle_exhaustion_evidence(evidence_ref)
-        if (
-            accepted is None
-            or accepted.evidence.evidence_hash != evidence_hash
-            or accepted.receipt != receipt
-        ):
-            raise OwnerConflict("bundle_exhaustion_evidence_receipt_invalid")
-        evidence = accepted.evidence
-        with self._database.read() as connection:
-            run, attempt, session, fence = _load_stage_fence(
-                connection,
-                evidence.run_ref,
-                evidence.attempt_ref,
-                evidence.execution_fence_ref,
-            )
-            primary, review = _provider_invocations(
-                connection, run, attempt, fence
-            )
-            primary_draft = _primary_draft(run, attempt, session)
-            if phase == "commit":
-                if (
-                    run.status != "completed"
-                    or attempt.status != "completed"
-                    or fence.status != "completed"
-                ):
-                    raise OwnerConflict("bundle_exhaustion_evidence_stale")
-            else:
-                _assert_runtime_control_allows(
-                    connection, evidence.run_ref, evidence.execution_fence_ref
-                )
-                _require_current_fence(run, attempt, fence, "running", "current")
-            if (
-                run.stage != "bundle"
-                or run.request_ref != evidence.stage_run_request_ref
-                or attempt.execution_receipt_ref is not None
-                or attempt.submission_ref is not None
-                or primary_draft is None
-                or primary_draft.draft_hash
-                != evidence.primary_assessment_hash
-                or primary.invocation_ref != evidence.primary_invocation_ref
-                or primary.response_hash != evidence.primary_response_hash
-                or (evidence.review_invocation_ref is not None and (
-                    review is None or review.invocation_ref != evidence.review_invocation_ref
-                or (
-                    evidence.review_trace is None
-                    and (
-                        review.status != "prepared"
-                        or review.response_hash is not None
-                    )
-                )
-                or (
-                    evidence.review_trace is not None
-                    and (
-                        review.status != "completed"
-                        or review.response_hash
-                        != bundle_exhaustion_review_response_hash(evidence)
-                    )
-                )
-                ))
-            ):
-                raise OwnerConflict("bundle_exhaustion_evidence_stale")
-            assessment_receipt = _bundle_exhaustion_assessment_receipt(
-                run, attempt, session, primary, primary_draft
-            )
-            if any(
-                record.assessment_content_hash != primary_draft.draft_hash
-                or record.assessment_receipt != assessment_receipt
-                for record in evidence.exploration_records
-            ):
-                raise OwnerConflict("bundle_exhaustion_evidence_stale")
-            verify_bundle_exhaustion_assessment_envelope(
-                primary_draft.draft,
-                evidence=evidence,
-            )
-            self._assert_bundle_exhaustion_history(
-                connection,
-                run,
-                attempt,
-                session,
-                evidence.rejected_submissions,
-            )
-        return accepted
-
-    def _verified_bundle_exhaustion_request(self, evidence):
-        verifier = self._stage_request_verifier
-        if verifier is None:
-            raise OwnerConflict("stage_request_verifier_unavailable")
-        requested = verifier.query_verified_bundle_stage_request(
-            request_ref=evidence.stage_run_request_ref,
-            context_pack_ref=evidence.context_pack_ref,
-        )
-        accepted = requested.accepted_formal_plan
-        if accepted is None or (
-            requested.receipt.receipt_ref
-            != evidence.stage_run_request_receipt_ref
-            or requested.receipt.payload_hash
-            != evidence.stage_run_request_receipt_hash
-            or requested.cycle_ref != evidence.cycle_ref
-            or requested.epoch != evidence.epoch
-            or requested.context_pack_hash != evidence.context_pack_hash
-            or accepted.formal_plan_ref != evidence.formal_plan_ref
-            or accepted.plan_document_hash != evidence.formal_plan_content_hash
-        ):
-            raise OwnerConflict("bundle_exhaustion_invocation_binding_stale")
-        return requested
-
-    def _assert_bundle_exhaustion_history(
-        self,
-        connection,
-        run,
-        attempt,
-        session,
-        rejected_submissions,
-    ) -> None:
-        """Rebuild every predecessor fact; never accept caller-supplied refs."""
-
-        expected = self._bundle_exhaustion_history(
-            connection,
-            run,
-            attempt,
-            session,
-        )
-        if rejected_submissions != expected:
-            raise OwnerConflict("bundle_exhaustion_history_invalid")
-
-    def _bundle_exhaustion_history(
-        self,
-        connection,
-        run,
-        attempt,
-        session,
-    ) -> tuple[BundleExhaustionRejectedSubmission, ...]:
-        """Return every terminal domain rejection after issuer verification."""
-
-        facts: list[BundleExhaustionRejectedSubmission] = []
-        successor_ref = attempt.attempt_ref
-        predecessor_ref = attempt.predecessor_attempt_ref
-        visited: set[str] = set()
-        while predecessor_ref is not None:
-            if predecessor_ref in visited:
-                raise OwnerConflict("bundle_exhaustion_history_invalid")
-            visited.add(predecessor_ref)
-            predecessor = connection.execute(
-                text(
-                    "SELECT * FROM ar_stage_attempts WHERE attempt_ref = "
-                    ":attempt_ref AND run_ref = :run_ref"
-                ),
-                {"attempt_ref": predecessor_ref, "run_ref": run.run_ref},
-            ).first()
-            if predecessor is None:
-                raise OwnerConflict("bundle_exhaustion_history_invalid")
-            technical = connection.execute(
-                text(
-                    "SELECT retired_attempt_ref FROM "
-                    "ar_stage_attempt_replacements WHERE "
-                    "replacement_attempt_ref = :successor_ref AND run_ref = "
-                    ":run_ref"
-                ),
-                {"successor_ref": successor_ref, "run_ref": run.run_ref},
-            ).first()
-            if technical is not None:
-                if technical.retired_attempt_ref != predecessor.attempt_ref:
-                    raise OwnerConflict("bundle_exhaustion_history_invalid")
-            else:
-                if (
-                    predecessor.status != "rejected"
-                    or predecessor.submission_ref is None
-                    or predecessor.material_outcome_hash is None
-                    or predecessor.execution_receipt_ref is None
-                    or predecessor.execution_receipt_hash is None
-                    or predecessor.decision_receipt_ref is None
-                    or predecessor.decision_receipt_subject_ref is None
-                    or predecessor.decision_receipt_hash is None
-                ):
-                    raise OwnerConflict("bundle_exhaustion_outcome_unknown")
-                execution = _attempt_execution(run, predecessor, session)
-                self._receipt_verifier.verify_attempt_execution_receipt(
-                    request_ref=run.request_ref,
-                    run_ref=run.run_ref,
-                    attempt_ref=predecessor.attempt_ref,
-                    fence_ref=predecessor.fence_ref,
-                    submission_ref=predecessor.submission_ref,
-                    payload_hash=predecessor.payload_hash,
-                    receipt=execution.receipt,
-                )
-                rejection_receipt = AcceptanceReceipt(
-                    issuer="research_graph",
-                    kind="target_graph_rejected",
-                    receipt_ref=predecessor.decision_receipt_ref,
-                    subject_ref=predecessor.decision_receipt_subject_ref,
-                    payload_hash=predecessor.decision_receipt_hash,
-                )
-                verify_rejection = getattr(
-                    self._target_graph_verifier,
-                    "verify_target_graph_rejection_receipt",
-                    None,
-                )
-                if not callable(verify_rejection):
-                    raise OwnerConflict(
-                        "bundle_exhaustion_rejection_verifier_unavailable"
-                    )
-                verify_rejection(
-                    request_ref=run.request_ref,
-                    submission_ref=predecessor.submission_ref,
-                    receipt=rejection_receipt,
-                )
-                facts.append(
-                    BundleExhaustionRejectedSubmission(
-                        attempt_ref=predecessor.attempt_ref,
-                        submission_ref=predecessor.submission_ref,
-                        submission_content_hash=(
-                            predecessor.material_outcome_hash
-                        ),
-                        execution_receipt=execution.receipt,
-                        rejection_receipt=rejection_receipt,
-                    )
-                )
-            successor_ref = predecessor.attempt_ref
-            predecessor_ref = predecessor.predecessor_attempt_ref
-        return tuple(sorted(facts, key=lambda item: item.submission_ref))
-
-    def _verified_bundle_exhaustion_evidence_row(
-        self, row
-    ) -> VerifiedBundleExhaustionEvidence:
-        verifier = self._stage_request_verifier
-        if verifier is None:
-            raise OwnerConflict("stage_request_verifier_unavailable")
-        requested = verifier.query_verified_bundle_stage_request(
-            request_ref=row.request_ref,
-            context_pack_ref=row.context_pack_ref,
-        )
-        accepted_plan = requested.accepted_formal_plan
-        if accepted_plan is None:
-            raise OwnerConflict("bundle_exhaustion_evidence_integrity_invalid")
-        try:
-            evidence = bundle_exhaustion_evidence_from_dict(
-                decoded_object(row.evidence_json),
-                plan_document=accepted_plan.plan_document,
-            )
-        except (OwnerConflict, TypeError, ValueError) as error:
-            raise OwnerConflict(
-                "bundle_exhaustion_evidence_integrity_invalid"
-            ) from error
-        bindings = _bundle_exhaustion_evidence_bindings(
-            evidence,
-            evidence_ref=row.evidence_ref,
-            evidence_hash=row.evidence_hash,
-            review_response_hash=row.review_response_hash,
-            completion_contract_hash=row.completion_contract_hash,
-        )
-        receipt = AcceptanceReceipt(
-            issuer=AR_OWNER,
-            kind=BUNDLE_EXHAUSTION_EVIDENCE_RECEIPT_KIND,
-            receipt_ref=row.receipt_ref,
-            subject_ref=row.evidence_ref,
-            payload_hash=row.receipt_hash,
-        )
-        with self._database.read() as connection:
-            record_rows = connection.execute(
-                text(
-                    "SELECT * FROM ar_bundle_exhaustion_evidence_records WHERE "
-                    "evidence_ref = :evidence_ref ORDER BY ordinal"
-                ),
-                {"evidence_ref": row.evidence_ref},
-            ).all()
-        if (
-            canonical_json(evidence.as_dict()) != row.evidence_json
-            or evidence.evidence_hash != row.evidence_hash
-            or bundle_exhaustion_review_response_hash(evidence)
-            != row.review_response_hash
-            or completion_contract_hash(evidence.completion_contract)
-            != row.completion_contract_hash
-            or any(getattr(row, name) != value for name, value in bindings.items())
-            or row.receipt_hash
-            != _owner_receipt_hash(
-                BUNDLE_EXHAUSTION_EVIDENCE_RECEIPT_KIND,
-                row.evidence_ref,
-                bindings,
-            )
-            or len(record_rows) != len(evidence.exploration_records)
-        ):
-            raise OwnerConflict("bundle_exhaustion_evidence_integrity_invalid")
-        record_receipts: list[AcceptanceReceipt] = []
-        for ordinal, (record, record_row) in enumerate(
-            zip(evidence.exploration_records, record_rows, strict=True), start=1
-        ):
-            record_bindings = {
-                "evidence_ref": row.evidence_ref,
-                "evidence_hash": row.evidence_hash,
-                "ordinal": ordinal,
-                "record_hash": record.record_hash,
-            }
-            if (
-                int(record_row.ordinal) != ordinal
-                or record_row.record_ref != record.record_ref
-                or record_row.record_json != canonical_json(record.as_dict())
-                or record_row.record_hash != record.record_hash
-                or record_row.receipt_hash
-                != _owner_receipt_hash(
-                    BUNDLE_EXHAUSTION_RECORD_RECEIPT_KIND,
-                    record.record_ref,
-                    record_bindings,
-                )
-            ):
-                raise OwnerConflict(
-                    "bundle_exhaustion_evidence_record_integrity_invalid"
-                )
-            record_receipts.append(
-                AcceptanceReceipt(
-                    issuer=AR_OWNER,
-                    kind=BUNDLE_EXHAUSTION_RECORD_RECEIPT_KIND,
-                    receipt_ref=record_row.receipt_ref,
-                    subject_ref=record.record_ref,
-                    payload_hash=record_row.receipt_hash,
-                )
-            )
-        return VerifiedBundleExhaustionEvidence(
-            evidence_ref=row.evidence_ref,
-            evidence=evidence,
-            record_receipts=tuple(record_receipts),
-            receipt=receipt,
-        )
-
     def complete_bundle_run(
         self,
         *,
@@ -18593,59 +17453,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             expected_stage="bundle",
             required_attempt_status="running" if replacement_status else "executed",
             required_fence_status="current" if replacement_status else "submitted",
-        )
-
-    def complete_bundle_exhaustion_run(
-        self,
-        *,
-        run_ref: str,
-        attempt_ref: str,
-        fence_ref: str,
-        proposal_ref: str,
-        decision_receipt: AcceptanceReceipt,
-        idempotency_key: str,
-    ) -> RunCompletion:
-        verifier = self._bundle_exhaustion_verifier
-        if verifier is None:
-            raise OwnerConflict("bundle_exhaustion_verifier_unavailable")
-        proposal = verifier.verify_bundle_exhaustion_proposal_acceptance(
-            proposal_ref=proposal_ref,
-            receipt=decision_receipt,
-            require_current=True,
-            phase="completion",
-        )
-        if type(proposal) is not BundleExhaustionProposal:
-            raise OwnerConflict("bundle_exhaustion_acceptance_invalid")
-        with self._database.read() as connection:
-            run, attempt, session, fence = _load_stage_fence(
-                connection, run_ref, attempt_ref, fence_ref
-            )
-            _assert_runtime_control_allows(connection, run_ref, fence_ref)
-            _require_current_fence(run, attempt, fence, "running", "current")
-            if (
-                run.stage != "bundle"
-                or attempt.submission_ref is not None
-                or attempt.execution_receipt_ref is not None
-                or proposal.stage_run_request_ref != run.request_ref
-                or proposal.run_ref != run_ref
-                or proposal.attempt_ref != attempt_ref
-                or proposal.root_session_ref != session.session_ref
-                or proposal.execution_fence_ref != fence_ref
-                or proposal.context_pack_ref != run.context_pack_ref
-                or proposal.context_pack_hash != run.context_pack_hash
-            ):
-                raise OwnerConflict("bundle_exhaustion_run_binding_invalid")
-        return self._complete_stage_run(
-            run_ref=run_ref,
-            attempt_ref=attempt_ref,
-            fence_ref=fence_ref,
-            outcome_ref=proposal_ref,
-            decision_receipt=decision_receipt,
-            idempotency_key=idempotency_key,
-            expected_stage="bundle",
-            command_kind_override="complete_bundle_exhaustion_run",
-            required_attempt_status="running",
-            required_fence_status="current",
         )
 
     def admit_bundle_stage(
@@ -20934,25 +19741,53 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 if verifier is None:
                     raise OwnerConflict("target_graph_verifier_unavailable")
                 batch_replan = state.get("batch_replan")
-                replan_refs = None
+                primary_replan = state.get("primary_replan")
+                if batch_replan is not None and primary_replan is not None:
+                    raise OwnerConflict("bundle_batch_replan_source_invalid")
+                replan_head = None
+                is_batch_replan_revision = False
+                if primary_replan is not None:
+                    from meta_research.bundle_batch_replan import validate_replan_basis
+
+                    if (
+                        action != "replan_required"
+                        or frontier
+                        or not isinstance(primary_replan, dict)
+                        or set(primary_replan) != {"schema_ref", "basis"}
+                        or primary_replan["schema_ref"]
+                        != "meta-research/bundle-primary-replan-source/v1"
+                    ):
+                        raise OwnerConflict("bundle_batch_replan_source_invalid")
+                    try:
+                        validate_replan_basis(primary_replan["basis"])
+                    except (TypeError, ValueError) as error:
+                        raise OwnerConflict(str(error)) from error
                 if batch_replan is not None:
                     from meta_research.bundle_batch_replan import validate_replan_basis
 
                     expected_fields = {"schema_ref", "basis", "provider_operation_ref", "provider_unit_ref",
                                        "operation_name", "base_generation", "base_head_receipt", "result_hash"}
+                    valid_op_names = (
+                        isinstance(batch_replan, dict)
+                        and type(batch_replan.get("base_generation")) is int
+                        and batch_replan.get("operation_name") in {
+                            f"target-batch-{batch_replan['base_generation'] + 1}",
+                            f"dispatch-{generation}",
+                        }
+                    )
                     if (action != "replan_required" or frontier
                             or not isinstance(batch_replan, dict) or set(batch_replan) != expected_fields
                             or batch_replan["schema_ref"] != "meta-research/bundle-batch-replan-source/v1"
                             or type(batch_replan["base_generation"]) is not int or batch_replan["base_generation"] < 0
-                            or batch_replan["operation_name"] != f"target-batch-{batch_replan['base_generation'] + 1}"
+                            or not valid_op_names
                             or not isinstance(batch_replan["result_hash"], str)
                             or not re.fullmatch(r"[0-9a-f]{64}", batch_replan["result_hash"])):
                         raise OwnerConflict("bundle_batch_replan_source_invalid")
+                    is_batch_replan_revision = str(batch_replan["operation_name"]).startswith("target-batch-")
                     try:
-                        basis = validate_replan_basis(batch_replan["basis"], tuple(state.get("target_commit_refs", ())))
+                        validate_replan_basis(batch_replan["basis"])
                     except (TypeError, ValueError) as error:
                         raise OwnerConflict(str(error)) from error
-                    replan_refs = tuple(basis["source_target_commit_refs"])
                     head = batch_replan["base_head_receipt"]
                     if not isinstance(head, dict) or not all(isinstance(head.get(key), str) for key in ("receipt_ref", "payload_hash")):
                         raise OwnerConflict("bundle_batch_replan_source_invalid")
@@ -20970,16 +19805,19 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     if connection.execute(text("SELECT unit_ref FROM ar_provider_units WHERE run_ref=:run "
                             "AND status NOT IN ('completed','revoked') LIMIT 1"), {"run": run_ref}).first() is not None:
                         raise OwnerConflict("bundle_batch_replan_source_not_settled")
+                    replan_head = (
+                        batch_replan["base_generation"],
+                        head["receipt_ref"],
+                        head["payload_hash"],
+                    )
                 verifier.verify_bundle_dispatch_frontier(
                     request_ref=run.request_ref,
                     run_ref=run_ref,
                     graph_ref=graph_ref,
                     frontier=frontier,
                     allow_legacy_high_risk=False,
-                    strategy_revision=action == "revise_strategy" or batch_replan is not None,
-                    **({"replan_source_commit_refs": replan_refs,
-                        "replan_head": (batch_replan["base_generation"], head["receipt_ref"], head["payload_hash"])}
-                       if replan_refs is not None else {}),
+                    strategy_revision=action == "revise_strategy" or is_batch_replan_revision,
+                    **({"replan_head": replan_head} if replan_head is not None else {}),
                 )
                 expected_root = {
                     "run_kind": "bundle_stage",
@@ -22071,40 +20909,14 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     {"receipt_ref": attempt.decision_receipt_ref},
                 ).first()
             )
-            exhaustion = (
-                None
-                if run.stage != "bundle" or attempt is None
-                else connection.execute(
-                    text(
-                        "SELECT p.proposal_ref, d.receipt_kind FROM "
-                        "ae_bundle_exhaustion_proposals p JOIN "
-                        "ae_bundle_exhaustion_operations o ON "
-                        "o.proposal_ref = p.proposal_ref JOIN "
-                        "ae_bundle_exhaustion_decisions d ON d.decision_ref = "
-                        "o.current_decision_ref WHERE p.proposal_ref = "
-                        ":proposal_ref AND o.status = 'accepted' AND "
-                        "d.status = 'accepted' AND d.receipt_ref = :receipt_ref"
-                    ),
-                    {
-                        "proposal_ref": run.outcome_ref,
-                        "receipt_ref": attempt.decision_receipt_ref,
-                    },
-                ).first()
-            )
         if attempt is None:
             raise OwnerConflict("run_completion_invalid")
         completed = _run_completion(
             run,
             attempt,
-            decision_receipt_issuer=(
-                AR_OWNER
-                if bundle_report is not None
-                else ("advancement_engine" if exhaustion is not None else None)
-            ),
+            decision_receipt_issuer=AR_OWNER if bundle_report is not None else None,
             decision_receipt_kind=(
-                BUNDLE_REPORT_RECEIPT_KIND
-                if bundle_report is not None
-                else (exhaustion.receipt_kind if exhaustion is not None else None)
+                BUNDLE_REPORT_RECEIPT_KIND if bundle_report is not None else None
             ),
         )
         self._receipt_verifier.verify_run_completion_receipt(
@@ -22194,20 +21006,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 return
             if decision != "accepted" or outcome_ref is None:
                 raise OwnerConflict("bundle_report_decision_invalid")
-            if (
-                receipt.issuer == "advancement_engine"
-                and receipt.kind == BUNDLE_EXHAUSTION_ACCEPTED_RECEIPT_KIND
-            ):
-                verifier = self._bundle_exhaustion_verifier
-                if verifier is None:
-                    raise OwnerConflict("bundle_exhaustion_verifier_unavailable")
-                proposal = verifier.verify_bundle_exhaustion_proposal_acceptance(
-                    proposal_ref=outcome_ref,
-                    receipt=receipt,
-                )
-                if proposal.stage_run_request_ref != request_ref:
-                    raise OwnerConflict("bundle_exhaustion_run_binding_invalid")
-                return
             accepted = self._receipt_verifier.verify_bundle_report_receipt(
                 report_ref=outcome_ref,
                 receipt=receipt,
@@ -22269,7 +21067,6 @@ class SQLiteAgentRuntimeReceiptVerifier:
         database: Database,
         stage_request_verifier: StageRunRequestVerifier | None = None,
         bundle_report_evidence_verifier: BundleReportEvidenceVerifier | None = None,
-        bundle_exhaustion_verifier: BundleExhaustionAcceptanceVerifier | None = None,
         bundle_report_disposition_verifier: (
             BundleReportDispositionReceiptVerifier | None
         ) = None,
@@ -22277,7 +21074,6 @@ class SQLiteAgentRuntimeReceiptVerifier:
         self._database = database
         self._stage_request_verifier = stage_request_verifier
         self._bundle_report_evidence_verifier = bundle_report_evidence_verifier
-        self._bundle_exhaustion_verifier = bundle_exhaustion_verifier
         self._bundle_report_disposition_verifier = (
             bundle_report_disposition_verifier
         )
@@ -22317,14 +21113,6 @@ class SQLiteAgentRuntimeReceiptVerifier:
             raise OwnerConflict("target_root_completion_reader_already_bound")
         self._target_root_completion_reader = reader
         self._target_graph_verifier = graph_verifier
-
-    def bind_bundle_exhaustion_verifier(
-        self, verifier: BundleExhaustionAcceptanceVerifier
-    ) -> None:
-        current = self._bundle_exhaustion_verifier
-        if current is not None and current is not verifier:
-            raise OwnerConflict("bundle_exhaustion_verifier_already_bound")
-        self._bundle_exhaustion_verifier = verifier
 
     def bind_bundle_report_disposition_verifier(
         self, verifier: BundleReportDispositionReceiptVerifier
@@ -22835,178 +21623,6 @@ class SQLiteAgentRuntimeReceiptVerifier:
                 raise OwnerConflict("bundle_report_disposition_invalid")
             return accepted
 
-    def verify_bundle_replan_run_retirement(
-        self,
-        *,
-        retirement_ref: str,
-        receipt: AcceptanceReceipt,
-    ) -> VerifiedBundleReplanRunRetirement:
-        verifier = self._bundle_report_disposition_verifier
-        if verifier is None:
-            raise OwnerConflict("bundle_report_disposition_verifier_unavailable")
-        with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT * FROM ar_bundle_replan_retirements WHERE "
-                    "retirement_ref = :retirement_ref"
-                ),
-                {"retirement_ref": retirement_ref},
-            ).first()
-            run = (
-                None
-                if row is None
-                else connection.execute(
-                    text("SELECT * FROM ar_stage_runs WHERE run_ref = :run_ref"),
-                    {"run_ref": row.run_ref},
-                ).first()
-            )
-            control = (
-                None
-                if row is None
-                else connection.execute(
-                    text("SELECT * FROM ar_run_controls WHERE run_ref = :run_ref"),
-                    {"run_ref": row.run_ref},
-                ).first()
-            )
-            fence = (
-                None
-                if row is None
-                else connection.execute(
-                    text(
-                        "SELECT * FROM ar_execution_fences WHERE fence_ref = "
-                        ":fence_ref"
-                    ),
-                    {"fence_ref": row.fence_ref},
-                ).first()
-            )
-            control_row = (
-                None
-                if row is None
-                else connection.execute(
-                    text(
-                        "SELECT * FROM ar_control_operations WHERE operation_ref = "
-                        ":operation_ref"
-                    ),
-                    {"operation_ref": row.control_operation_ref},
-                ).first()
-            )
-        if row is None or run is None or control is None or fence is None or control_row is None:
-            raise OwnerConflict("bundle_replan_run_retirement_invalid")
-        disposition_receipt = AcceptanceReceipt(
-            issuer="advancement_engine",
-            kind=BUNDLE_REPORT_DISPOSITION_RECEIPT_KIND,
-            receipt_ref=row.disposition_receipt_ref,
-            subject_ref=row.disposition_ref,
-            payload_hash=row.disposition_receipt_hash,
-        )
-        disposition = verifier.verify_bundle_report_disposition_receipt(
-            disposition_ref=row.disposition_ref,
-            receipt=disposition_receipt,
-            expected_disposition="replan_required",
-        )
-        target = {
-            "quest_ref": disposition.quest_ref,
-            "cycle_ref": disposition.cycle_ref,
-            "question_ref": disposition.question_ref,
-            "epoch": disposition.epoch,
-            "target_scope": "stage",
-        }
-        control_receipt = _runtime_control_receipt(control_row)
-        self.verify_runtime_control_receipt(
-            operation_ref=row.control_operation_ref,
-            action="cancel",
-            target=target,
-            receipt=control_receipt,
-        )
-        affected = control_receipt.get("affected_runs")
-        affected_run = (
-            None
-            if not isinstance(affected, list)
-            else next(
-                (
-                    item
-                    for item in affected
-                    if isinstance(item, dict) and item.get("run_ref") == row.run_ref
-                ),
-                None,
-            )
-        )
-        bindings = {
-            "disposition_ref": row.disposition_ref,
-            "request_ref": row.request_ref,
-            "run_ref": row.run_ref,
-            "attempt_ref": row.attempt_ref,
-            "fence_ref": row.fence_ref,
-            "run_identity_hash": row.run_identity_hash,
-            "report_ref": row.report_ref,
-            "report_hash": row.report_hash,
-            "disposition_receipt_ref": row.disposition_receipt_ref,
-            "disposition_receipt_hash": row.disposition_receipt_hash,
-            "control_operation_ref": row.control_operation_ref,
-            "control_receipt_ref": row.control_receipt_ref,
-            "control_receipt_hash": row.control_receipt_hash,
-        }
-        expected_receipt = AcceptanceReceipt(
-            issuer=AR_OWNER,
-            kind=BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
-            receipt_ref=row.receipt_ref,
-            subject_ref=row.run_identity_hash,
-            payload_hash=row.receipt_hash,
-        )
-        if (
-            receipt != expected_receipt
-            or disposition.status != "pending_run_retirement"
-            or disposition.request_ref != row.request_ref
-            or disposition.run_ref != row.run_ref
-            or disposition.report_ref != row.report_ref
-            or disposition.report_hash != row.report_hash
-            or disposition.receipt != disposition_receipt
-            or run.request_ref != row.request_ref
-            or run.stage != "bundle"
-            or run.current_attempt_ref != row.attempt_ref
-            or run.current_fence_ref != row.fence_ref
-            or canonical_hash(
-                {
-                    "run_ref": row.run_ref,
-                    "attempt_ref": row.attempt_ref,
-                    "fence_ref": row.fence_ref,
-                }
-            )
-            != row.run_identity_hash
-            or control.status != "terminated"
-            or control.attempt_ref != row.attempt_ref
-            or control.fence_ref != row.fence_ref
-            or fence.status != "rejected"
-            or not isinstance(affected_run, dict)
-            or affected_run.get("attempt_ref") != row.attempt_ref
-            or affected_run.get("fence_ref") != row.fence_ref
-            or affected_run.get("status") != "terminated"
-            or control_receipt.get("receipt_ref") != row.control_receipt_ref
-            or control_receipt.get("receipt_hash") != row.control_receipt_hash
-            or row.receipt_hash
-            != _owner_receipt_hash(
-                BUNDLE_REPLAN_RUN_RETIRED_RECEIPT_KIND,
-                row.run_identity_hash,
-                bindings,
-            )
-        ):
-            raise OwnerConflict("bundle_replan_run_retirement_invalid")
-        return VerifiedBundleReplanRunRetirement(
-            retirement_ref=row.retirement_ref,
-            disposition_ref=row.disposition_ref,
-            request_ref=row.request_ref,
-            run_ref=row.run_ref,
-            attempt_ref=row.attempt_ref,
-            fence_ref=row.fence_ref,
-            run_identity_hash=row.run_identity_hash,
-            report_ref=row.report_ref,
-            report_hash=row.report_hash,
-            control_operation_ref=row.control_operation_ref,
-            control_receipt_ref=row.control_receipt_ref,
-            control_receipt_hash=row.control_receipt_hash,
-            receipt=receipt,
-        )
-
     @snapshot_cached
     def verify_run_completion_receipt(
         self,
@@ -23050,25 +21666,6 @@ class SQLiteAgentRuntimeReceiptVerifier:
                     {"report_ref": run.outcome_ref},
                 ).first()
             )
-            exhaustion_row = (
-                None
-                if run.stage != "bundle" or report_row is not None
-                else connection.execute(
-                    text(
-                        "SELECT p.proposal_ref, p.request_ref, p.run_ref, "
-                        "p.attempt_ref, p.root_session_ref, p.fence_ref, "
-                        "d.receipt_ref, d.receipt_kind, d.receipt_subject_ref, "
-                        "d.receipt_hash FROM ae_bundle_exhaustion_proposals p "
-                        "JOIN ae_bundle_exhaustion_operations o ON "
-                        "o.proposal_ref = p.proposal_ref JOIN "
-                        "ae_bundle_exhaustion_decisions d ON d.decision_ref = "
-                        "o.current_decision_ref WHERE p.proposal_ref = "
-                        ":proposal_ref AND o.status = 'accepted' AND "
-                        "d.status = 'accepted'"
-                    ),
-                    {"proposal_ref": run.outcome_ref},
-                ).first()
-            )
         if attempt is None or (
             run.request_ref != request_ref
             or run.run_ref != run_ref
@@ -23096,33 +21693,6 @@ class SQLiteAgentRuntimeReceiptVerifier:
             )
             if accepted_report.report.disposition not in {"realized", "replan_required"}:
                 raise OwnerConflict("bundle_report_completion_disposition_invalid")
-        elif run.stage == "bundle" and exhaustion_row is not None:
-            verifier = self._bundle_exhaustion_verifier
-            if verifier is None:
-                raise OwnerConflict("bundle_exhaustion_verifier_unavailable")
-            decision_receipt = AcceptanceReceipt(
-                issuer="advancement_engine",
-                kind=exhaustion_row.receipt_kind,
-                receipt_ref=exhaustion_row.receipt_ref,
-                subject_ref=exhaustion_row.receipt_subject_ref,
-                payload_hash=exhaustion_row.receipt_hash,
-            )
-            proposal = verifier.verify_bundle_exhaustion_proposal_acceptance(
-                proposal_ref=exhaustion_row.proposal_ref,
-                receipt=decision_receipt,
-            )
-            if (
-                exhaustion_row.receipt_kind
-                != BUNDLE_EXHAUSTION_ACCEPTED_RECEIPT_KIND
-                or attempt.decision_receipt_ref != exhaustion_row.receipt_ref
-                or attempt.decision_receipt_hash != exhaustion_row.receipt_hash
-                or proposal.stage_run_request_ref != run.request_ref
-                or proposal.run_ref != run.run_ref
-                or proposal.attempt_ref != attempt.attempt_ref
-                or proposal.root_session_ref != run.root_session_ref
-                or proposal.execution_fence_ref != run.current_fence_ref
-            ):
-                raise OwnerConflict("bundle_exhaustion_run_binding_invalid")
         elif run.stage == "bundle":
             # Legacy graph-based completions remain readable only until a new
             # acceptance is attempted; no new command can create one.
@@ -23762,82 +22332,6 @@ def _owner_receipt_hash(
             "bindings": bindings,
         }
     )
-
-
-def _bundle_exhaustion_assessment_receipt(
-    run,
-    attempt,
-    session,
-    primary: IdeaProviderInvocation,
-    draft: IdeaPrimaryDraft,
-) -> AcceptanceReceipt:
-    if primary.response_hash is None:
-        raise OwnerConflict("bundle_exhaustion_assessment_receipt_invalid")
-    bindings = {
-        "request_ref": run.request_ref,
-        "run_ref": run.run_ref,
-        "attempt_ref": attempt.attempt_ref,
-        "fence_ref": attempt.fence_ref,
-        "root_session_ref": session.session_ref,
-        "native_session_ref": draft.native_session_ref,
-        "runtime_binding_hash": run.runtime_binding_hash,
-        "draft_hash": draft.draft_hash,
-        "primary_response_hash": primary.response_hash,
-    }
-    return AcceptanceReceipt(
-        issuer=AR_OWNER,
-        kind=BUNDLE_EXHAUSTION_ASSESSMENT_RECEIPT_KIND,
-        receipt_ref=f"ar_bundle_exhaustion_assessment:{primary.invocation_ref}",
-        subject_ref=primary.invocation_ref,
-        payload_hash=_owner_receipt_hash(
-            BUNDLE_EXHAUSTION_ASSESSMENT_RECEIPT_KIND,
-            primary.invocation_ref,
-            bindings,
-        ),
-    )
-
-
-def _bundle_exhaustion_evidence_bindings(
-    evidence: BundleExhaustionEvidence,
-    *,
-    evidence_ref: str,
-    evidence_hash: str,
-    review_response_hash: str,
-    completion_contract_hash: str,
-) -> dict[str, object]:
-    return {
-        "evidence_ref": evidence_ref,
-        "evidence_identity": evidence.evidence_identity,
-        "request_ref": evidence.stage_run_request_ref,
-        "request_receipt_ref": evidence.stage_run_request_receipt_ref,
-        "request_receipt_hash": evidence.stage_run_request_receipt_hash,
-        "cycle_ref": evidence.cycle_ref,
-        "epoch": evidence.epoch,
-        "run_ref": evidence.run_ref,
-        "attempt_ref": evidence.attempt_ref,
-        "root_session_ref": evidence.root_session_ref,
-        "fence_ref": evidence.execution_fence_ref,
-        "context_pack_ref": evidence.context_pack_ref,
-        "context_pack_hash": evidence.context_pack_hash,
-        "formal_plan_ref": evidence.formal_plan_ref,
-        "formal_plan_content_hash": evidence.formal_plan_content_hash,
-        "native_session_ref": evidence.native_session_ref,
-        "primary_invocation_ref": evidence.primary_invocation_ref,
-        "primary_response_hash": evidence.primary_response_hash,
-        "primary_assessment_hash": evidence.primary_assessment_hash,
-        "review_invocation_ref": evidence.review_invocation_ref,
-        "review_response_hash": review_response_hash,
-        # The legacy column is non-null.  This explicit sentinel preserves its
-        # shape without inventing a reviewer or child identity when optional
-        # advisory provenance was not observed.
-        "reviewer_agent_ref": (
-            evidence.reviewer_agent_ref
-            if evidence.reviewer_agent_ref is not None
-            else BUNDLE_EXHAUSTION_REVIEWER_UNOBSERVED
-        ),
-        "completion_contract_hash": completion_contract_hash,
-        "evidence_hash": evidence_hash,
-    }
 
 
 def _stage_execution_schema(stage: str) -> str:
@@ -25867,6 +24361,14 @@ def _validate_bundle_advisory_review_contract(
 ) -> None:
     """Validate the exact no-review Bundle payload used by new writes."""
 
+    replan_anchor = (
+        isinstance(reviewed_draft, dict)
+        and set(reviewed_draft) == {"rationale", "replan_basis"}
+        and isinstance(outcome, dict)
+        and isinstance(outcome.get("initial_strategy_update"), dict)
+        and outcome["initial_strategy_update"].get("candidates") == []
+        and outcome["initial_strategy_update"].get("strategy_complete") is True
+    )
     if (
         set(review)
         != {
@@ -25887,7 +24389,7 @@ def _validate_bundle_advisory_review_contract(
         or review.get("dispositions") != []
         or review.get("independent") is not False
         or review.get("advisory_only") is not True
-        or outcome != reviewed_draft
+        or (not replan_anchor and outcome != reviewed_draft)
         or review.get("reviewed_draft_hash")
         != canonical_hash(reviewed_draft)
         or review.get("final_target_plan_hash") != canonical_hash(outcome)
@@ -27839,16 +26341,115 @@ def _prepare_bundle_report_material_in_snapshot(
         missing_labels = {
             label_by_target[target_ref] for target_ref in missing_target_refs
         }
+        evidence_by_target = {
+            item.target_ref: item for item in target_evidence
+        }
+        semantic_barrier_labels = {
+            label_by_target[target_ref] for target_ref in semantic_barriers
+        }
+        goal_disposition_labels = {
+            label_by_target[target_ref] for target_ref in goal_dispositions
+        }
 
-        def has_blocked_ancestor(label: str, visiting: frozenset[str]) -> bool:
-            if label in blocker_labels:
+        def has_ancestor_in(
+            label: str, visiting: frozenset[str], roots: set[str]
+        ) -> bool:
+            if label in roots:
                 return True
             if label in visiting:
                 raise OwnerConflict("bundle_report_dependency_cycle")
             return any(
-                has_blocked_ancestor(dependency, visiting | {label})
+                has_ancestor_in(dependency, visiting | {label}, roots)
                 for dependency in typed_candidates[label].depends_on_labels
             )
+
+        def _verify_semantic_barriers() -> None:
+            if not semantic_barriers:
+                return
+            verify_barriers = getattr(
+                verifier,
+                "verify_bundle_report_semantic_barriers",
+                None,
+            )
+            if not callable(verify_barriers):
+                raise OwnerConflict(
+                    "bundle_report_replan_evidence_verifier_unavailable"
+                )
+            barrier_facts = tuple(
+                sorted(
+                    (
+                        item.semantic_barrier_fact_ref,
+                        item.handoff.terminal,
+                    )
+                    for item in target_evidence
+                    if type(item.handoff.terminal) is SemanticBarrier
+                    and item.semantic_barrier_fact_ref is not None
+                )
+            )
+            if len(barrier_facts) != len(semantic_barriers):
+                raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            barrier_receipts = verify_barriers(
+                graph_ref=target_graph_ref,
+                barriers=barrier_facts,
+            )
+            if (
+                type(barrier_receipts) is not tuple
+                or len(barrier_receipts) != len(barrier_facts)
+                or any(
+                    type(receipt) is not AcceptanceReceipt
+                    or receipt.subject_ref != fact_ref
+                    for (fact_ref, _barrier), receipt in zip(
+                        barrier_facts,
+                        barrier_receipts,
+                        strict=True,
+                    )
+                )
+            ):
+                raise OwnerConflict("bundle_report_replan_evidence_invalid")
+            additional_receipt_refs.update(
+                receipt.receipt_ref for receipt in barrier_receipts
+            )
+
+        target_outcomes = tuple(
+            BundleReportTargetOutcome(
+                target_ref=target_ref,
+                local_label=label_by_target[target_ref],
+                status=(
+                    "committed"
+                    if target_ref in accepted
+                    else "semantic_barrier"
+                    if target_ref in semantic_barriers
+                    else "technical_blocker"
+                    if target_ref in blockers
+                    else "goal_disposition"
+                    if target_ref in goal_dispositions
+                    else "withdrawn"
+                ),
+                target_commit_ref=(
+                    accepted[target_ref].target_commit_ref
+                    if target_ref in accepted
+                    else None
+                ),
+                handoff_manifest_ref=(
+                    evidence_by_target[target_ref].handoff_manifest_ref
+                    if target_ref in evidence_by_target
+                    else None
+                ),
+                summary=(
+                    semantic_barriers[target_ref].reason
+                    if target_ref in semantic_barriers
+                    else cast(
+                        TechnicalBlocker,
+                        evidence_by_target[target_ref].handoff.terminal,
+                    ).reason
+                    if target_ref in blockers
+                    else goal_dispositions[target_ref].reason
+                    if target_ref in goal_dispositions
+                    else ""
+                ),
+            )
+            for target_ref in typed_target_refs
+        )
 
         request = BundleCompletionRequest(
             request_ref=request_ref,
@@ -27863,10 +26464,12 @@ def _prepare_bundle_report_material_in_snapshot(
             "stop_decision_refs": tuple(sorted(stop_decision_refs)),
             "recovery_evidence_refs": tuple(sorted(recovery_evidence_refs)),
             "code_review_preflights": tuple(preflights),
+            "target_outcomes": target_outcomes,
         }
         if disposition == "realized":
             if (
-                not strategy_complete
+                not typed_target_refs
+                or not strategy_complete
                 or missing_target_refs
                 or blockers
                 or semantic_barriers
@@ -27875,14 +26478,59 @@ def _prepare_bundle_report_material_in_snapshot(
                 raise OwnerConflict("bundle_report_realized_incomplete")
         elif disposition == "blocked":
             if not blockers or any(
-                not has_blocked_ancestor(label, frozenset())
+                not has_ancestor_in(label, frozenset(), blocker_labels)
                 for label in missing_labels
             ):
                 raise OwnerConflict("bundle_report_blocked_incomplete")
             report_kwargs["blocker_refs"] = tuple(sorted(blockers.values()))
         elif disposition == "replan_required":
-            if goal_dispositions:
-                if missing_target_refs or blockers or semantic_barriers:
+            if replan_decision is not None and not blockers:
+                additional_receipt_refs.add(replan_decision.receipt.receipt_ref)
+                _verify_semantic_barriers()
+                evidence_refs: set[str] = {replan_decision.decision_ref}
+                semantic_reasons: list[str] = [replan_decision.rationale]
+                for terminal in goal_dispositions.values():
+                    semantic_reasons.append(terminal.reason)
+                    evidence_refs.update(
+                        (
+                            terminal.terminal_fact_ref,
+                            terminal.goal_work_intent_ref,
+                            terminal.goal_revision_ref,
+                            *terminal.custody_refs,
+                        )
+                    )
+                for barrier in semantic_barriers.values():
+                    for route_disp in barrier.route_dispositions:
+                        evidence_refs.update(route_disp.evidence_refs)
+                batch_source = replan_decision.state.get("batch_replan")
+                primary_source = replan_decision.state.get("primary_replan")
+                synthesis_source = batch_source if batch_source is not None else primary_source
+                if synthesis_source is not None:
+                    from meta_research.bundle_batch_replan import validate_replan_basis
+
+                    try:
+                        basis = validate_replan_basis(synthesis_source["basis"])
+                    except (KeyError, TypeError, ValueError) as error:
+                        raise OwnerConflict("bundle_batch_replan_source_commits_invalid") from error
+                    report_kwargs["replan_synthesis"] = BundleReplanBasis(
+                        work_summary=cast(str, basis["work_summary"]),
+                        limitations=tuple(cast(list[str], basis["limitations"])),
+                        unfinished_work=tuple(cast(list[str], basis["unfinished_work"])),
+                        next_focus=cast(str, basis["next_focus"]),
+                    )
+                report_kwargs.update({
+                    "semantic_change_required": tuple(semantic_reasons),
+                    "evidence_refs": tuple(sorted(evidence_refs)),
+                })
+            elif goal_dispositions:
+                if (
+                    blockers
+                    or semantic_barriers
+                    or any(
+                        not has_ancestor_in(label, frozenset(), goal_disposition_labels)
+                        for label in missing_labels
+                    )
+                ):
                     raise OwnerConflict("bundle_report_replan_incomplete")
                 semantic_reasons = {
                     terminal.reason for terminal in goal_dispositions.values()
@@ -27897,12 +26545,6 @@ def _prepare_bundle_report_material_in_snapshot(
                         *terminal.custody_refs,
                     )
                 }
-                if replan_decision is not None:
-                    additional_receipt_refs.add(
-                        replan_decision.receipt.receipt_ref
-                    )
-                    semantic_reasons.add(replan_decision.rationale)
-                    evidence_refs.add(replan_decision.decision_ref)
                 report_kwargs.update(
                     {
                         "semantic_change_required": tuple(
@@ -27911,72 +26553,13 @@ def _prepare_bundle_report_material_in_snapshot(
                         "evidence_refs": tuple(sorted(evidence_refs)),
                     }
                 )
-            elif replan_decision is not None and not blockers:
-                additional_receipt_refs.add(replan_decision.receipt.receipt_ref)
-                semantic_changes = (replan_decision.rationale,)
-                batch_source = replan_decision.state.get("batch_replan")
-                if batch_source is not None:
-                    from meta_research.bundle_batch_replan import validate_replan_basis
-
-                    try:
-                        basis = validate_replan_basis(batch_source["basis"], tuple(
-                            closure.target_commit_ref for closure in accepted.values()))
-                    except (KeyError, TypeError, ValueError) as error:
-                        raise OwnerConflict("bundle_batch_replan_source_commits_invalid") from error
-                    # Retain the precise root synthesis, not a mechanically
-                    # generated success claim. Actual remaining cells below
-                    # still come from verified domain facts and frozen Briefs.
-                    semantic_changes += (canonical_json(basis),)
-                report_kwargs.update({
-                    "semantic_change_required": semantic_changes,
-                    "evidence_refs": (replan_decision.decision_ref,),
-                })
             else:
-                if missing_target_refs or blockers:
-                    raise OwnerConflict("bundle_report_replan_incomplete")
-                verify_barriers = getattr(
-                    verifier,
-                    "verify_bundle_report_semantic_barriers",
-                    None,
-                )
-                if not callable(verify_barriers):
-                    raise OwnerConflict(
-                        "bundle_report_replan_evidence_verifier_unavailable"
-                    )
-                barrier_facts = tuple(
-                    sorted(
-                        (
-                            item.semantic_barrier_fact_ref,
-                            item.handoff.terminal,
-                        )
-                        for item in target_evidence
-                        if type(item.handoff.terminal) is SemanticBarrier
-                        and item.semantic_barrier_fact_ref is not None
-                    )
-                )
-                if len(barrier_facts) != len(semantic_barriers):
-                    raise OwnerConflict("bundle_report_replan_evidence_invalid")
-                barrier_receipts = verify_barriers(
-                    graph_ref=target_graph_ref,
-                    barriers=barrier_facts,
-                )
-                if (
-                    type(barrier_receipts) is not tuple
-                    or len(barrier_receipts) != len(barrier_facts)
-                    or any(
-                        type(receipt) is not AcceptanceReceipt
-                        or receipt.subject_ref != fact_ref
-                        for (fact_ref, _barrier), receipt in zip(
-                            barrier_facts,
-                            barrier_receipts,
-                            strict=True,
-                        )
-                    )
+                if blockers or any(
+                    not has_ancestor_in(label, frozenset(), semantic_barrier_labels)
+                    for label in missing_labels
                 ):
-                    raise OwnerConflict("bundle_report_replan_evidence_invalid")
-                additional_receipt_refs.update(
-                    receipt.receipt_ref for receipt in barrier_receipts
-                )
+                    raise OwnerConflict("bundle_report_replan_incomplete")
+                _verify_semantic_barriers()
                 replan = closed_semantic_replan_payload(
                     plan,
                     typed_candidates,
@@ -29561,7 +28144,9 @@ def _target_handoff_context(
         _stored_bundle_record(
             row.stop_json,
             row.stop_hash,
-            StopDecisionProof,
+            BundleReplanBasis,
+    BundleReportTargetOutcome,
+    StopDecisionProof,
             "target_run_handoff_integrity_invalid",
         )
         for row in stop_rows
@@ -31330,7 +29915,6 @@ def create_agent_runtime_interface(
     target_graph_verifier: TargetGraphReceiptVerifier | None = None,
     bundle_report_evidence_verifier: BundleReportEvidenceVerifier | None = None,
     target_run_harness_verifier: TargetRunHarnessVerifier | None = None,
-    bundle_exhaustion_verifier: BundleExhaustionAcceptanceVerifier | None = None,
     reasoning_outcome_verifier: ReasoningOutcomeDecisionVerifier | None = None,
     runtime_protection: RuntimeProtection | None = None,
     receipt_verifier: SQLiteAgentRuntimeReceiptVerifier | None = None,
@@ -31348,7 +29932,6 @@ def create_agent_runtime_interface(
         target_graph_verifier=target_graph_verifier,
         bundle_report_evidence_verifier=bundle_report_evidence_verifier,
         target_run_harness_verifier=target_run_harness_verifier,
-        bundle_exhaustion_verifier=bundle_exhaustion_verifier,
         reasoning_outcome_verifier=reasoning_outcome_verifier,
         runtime_protection=runtime_protection,
         receipt_verifier=receipt_verifier,
@@ -31359,13 +29942,11 @@ def create_agent_runtime_receipt_verifier(
     database: Database,
     stage_request_verifier: StageRunRequestVerifier | None = None,
     bundle_report_evidence_verifier: BundleReportEvidenceVerifier | None = None,
-    bundle_exhaustion_verifier: BundleExhaustionAcceptanceVerifier | None = None,
 ) -> SQLiteAgentRuntimeReceiptVerifier:
     return SQLiteAgentRuntimeReceiptVerifier(
         database,
         stage_request_verifier,
         bundle_report_evidence_verifier,
-        bundle_exhaustion_verifier,
     )
 
 

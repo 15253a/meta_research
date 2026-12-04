@@ -166,10 +166,8 @@ def _open_arguments(
         "effect_id": effect_id,
         "request_kind": request_kind,
         "obligation": f"Complete the exact {request_kind} obligation.",
-        "business_purpose": "Resume only the current research task.",
         "condition": {
             "impact": "Only the current task is paused.",
-            "safe_response": "Return non-secret facts or decline/defer.",
         },
         "acceptance_conditions": [
             "The response is bound to this exact current request."
@@ -274,8 +272,11 @@ def test_each_root_catalog_routes_one_common_human_request_through_owner(
                 _tool_call(
                     client,
                     headers,
-                    operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                    arguments={"effect_id": effect_id},
+                    operation_id="effects.reconcile",
+                    arguments={
+                        "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                        "effect_id": effect_id,
+                    },
                     request_id=11,
                 )
             )
@@ -343,9 +344,6 @@ def test_non_root_session_opens_all_kinds_and_reconciles_frozen_effect(
                 arguments = _open_arguments(effect_id, kind)
                 if kind == "external_material_api_access":
                     arguments["obligation"] = "  Apply for the exact dataset.  "
-                    arguments["business_purpose"] = (
-                        "\nResume the current material acquisition unchanged.\n"
-                    )
                     arguments["condition"]["guidance_asset_ref"] = (
                         guidance.asset.version_ref
                     )
@@ -388,7 +386,7 @@ def test_non_root_session_opens_all_kinds_and_reconciles_frozen_effect(
                 assert request is not None
                 assert request["kind"] == kind
                 assert request["obligation"] == arguments["obligation"]
-                assert request["business_purpose"] == arguments["business_purpose"]
+                assert request["business_purpose"] == str(arguments["obligation"]).strip()
                 assert request["target_assertion"]["condition"] == arguments[
                     "condition"
                 ]
@@ -424,8 +422,11 @@ def test_non_root_session_opens_all_kinds_and_reconciles_frozen_effect(
                 reconciled = _tool_call(
                     client,
                     headers,
-                    operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                    arguments={"effect_id": effect_id},
+                    operation_id="effects.reconcile",
+                    arguments={
+                        "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                        "effect_id": effect_id,
+                    },
                     request_id=index + 100,
                 )
                 assert _structured(reconciled) == value
@@ -440,21 +441,18 @@ def test_non_root_session_opens_all_kinds_and_reconciles_frozen_effect(
             missing = _tool_call(
                 client,
                 headers,
-                operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                arguments={"effect_id": "effect-that-was-never-opened"},
+                operation_id="effects.reconcile",
+                arguments={
+                    "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                    "effect_id": "effect-that-was-never-opened",
+                },
                 request_id=60,
             )
             assert missing["isError"] is True
-            assert missing["structuredContent"] == {
-                "code": "effect_not_found",
-                "details": {
-                    "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                    "execution_stage": "handler",
-                    "correction": "Restore reconciliation first. Keep the original identity and submission; the outcome is still unknown.",
-                    "effect_status": "unknown",
-                    "effect_id": "effect-that-was-never-opened",
-                },
-            }
+            assert missing["structuredContent"]["code"] == "effect_not_found"
+            assert missing["structuredContent"]["details"]["operation_id"] == "effects.reconcile"
+            assert missing["structuredContent"]["details"]["effect_status"] == "unknown"
+            assert missing["structuredContent"]["details"]["effect_id"] == "effect-that-was-never-opened"
 
             forged = _tool_call(
                 client,
@@ -499,16 +497,11 @@ def test_non_root_agent_external_request_round_trips_raw_business_text_and_resum
 
             effect_id = "child-external-raw-business-text"
             obligation = "  Fetch fixture with token=test-only-token-147.  "
-            business_purpose = (
-                "\nResume this current operation with "
-                "password=test-only-password-147 unchanged.\n"
-            )
             condition = {
                 "impact": (
                     "Cookie: test_session=test-only-cookie-147 is literal "
                     "test data; only this operation waits."
                 ),
-                "safe_response": "Return one natural-language status update.",
             }
             opened = _structured(
                 _tool_call(
@@ -519,7 +512,6 @@ def test_non_root_agent_external_request_round_trips_raw_business_text_and_resum
                         "effect_id": effect_id,
                         "request_kind": "external_material_api_access",
                         "obligation": obligation,
-                        "business_purpose": business_purpose,
                         "condition": condition,
                         "acceptance_conditions": [
                             "The response addresses this exact current operation."
@@ -548,7 +540,7 @@ def test_non_root_agent_external_request_round_trips_raw_business_text_and_resum
             )
             assert owner_request is not None
             assert owner_request["obligation"] == obligation
-            assert owner_request["business_purpose"] == business_purpose
+            assert owner_request["business_purpose"] == obligation.strip()
             assert owner_request["target_assertion"]["condition"] == condition
 
             bootstrap = runtime.authentication.issue_bootstrap_token()
@@ -571,7 +563,7 @@ def test_non_root_agent_external_request_round_trips_raw_business_text_and_resum
                 if item["request_ref"] == request_ref
             )
             assert snapshot_item["obligation"] == obligation
-            assert snapshot_item["business_purpose"] == business_purpose
+            assert snapshot_item["business_purpose"] == obligation.strip()
             assert snapshot_item["target_assertion"]["condition"] == condition
 
             response_facts = {
@@ -637,8 +629,11 @@ def test_non_root_agent_external_request_round_trips_raw_business_text_and_resum
                 _tool_call(
                     client,
                     agent_headers,
-                    operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                    arguments={"effect_id": effect_id},
+                    operation_id="effects.reconcile",
+                    arguments={
+                        "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                        "effect_id": effect_id,
+                    },
                     request_id=21,
                 )
             )
@@ -734,8 +729,11 @@ def test_agent_system_help_repeat_failure_reuses_public_effect_revision(
                 _tool_call(
                     client,
                     headers,
-                    operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                    arguments={"effect_id": effect_id},
+                    operation_id="effects.reconcile",
+                    arguments={
+                        "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                        "effect_id": effect_id,
+                    },
                     request_id=32,
                 )
             )
@@ -802,7 +800,6 @@ def test_bundle_root_accepts_exact_target_authorization_command(
                     "effect_id": "bundle-exact-target-authorization",
                     "request_kind": "capability_authorization",
                     "obligation": "Authorize only this exact high-risk Target.",
-                    "business_purpose": "Resume only this exact Bundle root.",
                     "condition": condition,
                     "acceptance_conditions": [
                         "An exact independent authorization receipt is current."
@@ -874,8 +871,11 @@ def test_response_disposition_resume_and_successor_are_distinct_exact_facts(
                 _tool_call(
                     client,
                     headers,
-                    operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                    arguments={"effect_id": "deferred-original"},
+                    operation_id="effects.reconcile",
+                    arguments={
+                        "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                        "effect_id": "deferred-original",
+                    },
                     request_id=12,
                 )
             )

@@ -235,8 +235,18 @@ def content_model_operation(agent_runtime, human_collaboration=None, credentials
             root_session_ref=context.root_session_ref, fence_ref=context.fence_ref,
             runtime_binding_hash=context.capability_binding_hash)
         return {**({"config_ref": selection} if isinstance(selection, str) else {"model": selection}), "content": result}
+    def unavailable_reason(context):
+        if context.root_kind == "target" and not (
+            credentials is not None
+            or os.environ.get("META_RESEARCH_CONTENT_MODELS")
+            or os.environ.get("META_RESEARCH_CONTENT_CREDENTIALS")
+        ):
+            return "writing_model_unconfigured"
+        return None
+
     return SemanticOperation(semantic_operation_id="assistant.content.generate",
         owning_module="agent_runtime", access_mode="read",
+        unavailable_reason=unavailable_reason,
         description="调用用户选择的写作内容模型。普通Writing只传messages，沿本原生会话持久绑定的模型；研究内传config_ref或task_api的model对象。支持OpenAI Chat Completions、Responses和Anthropic Messages文本协议，地址须为完整端点；instructions为非秘密内容要求，不执行自定义代码/headers。仅发送本次所需授权材料，不附加目录或历史。凭据只由受限引用解析。失败按details.reason_code/correction处理，超时或结果未知先查服务和已有输出，不能盲重试或换模型。文本仍须核对修订并制作文件。",
         input_schema={"type": "object", "properties": {
             "config_ref": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
