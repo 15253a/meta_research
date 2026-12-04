@@ -1,5 +1,6 @@
 from meta_research.research_content import research_content_operations
 from meta_research.semantic_mcp import SemanticMcpGateway
+from meta_research.semantic_owner_gateway import effects_reconcile_operation
 from test_dataset_effect_scope_recovery import _scope
 from test_public_research_asset_web import _authenticated_client
 from test_research_datasets import _runtime, _quest
@@ -9,14 +10,22 @@ def channel(runtime, question, generation=1):
     scope = _scope(
         runtime,
         quest_ref=question.quest_ref,
-        run_ref=question.quest_ref,
-        root_ref=question.question_ref,
+        run_ref=f"asset-lc-{question.quest_ref}"[:64],
+        root_ref=f"asset-root-{question.quest_ref}"[:64],
         generation=generation,
+        root_kind="idea",
     )
-    operations = research_content_operations(
-        research_graph=runtime.owners.research_graph,
-        research_memory=runtime.owners.research_memory,
-        agent_runtime=runtime.owners.agent_runtime,
+    operations = (
+        *research_content_operations(
+            research_graph=runtime.owners.research_graph,
+            research_memory=runtime.owners.research_memory,
+            agent_runtime=runtime.owners.agent_runtime,
+        ),
+        effects_reconcile_operation(
+            agent_runtime=runtime.owners.agent_runtime,
+            research_graph=runtime.owners.research_graph,
+            research_memory=runtime.owners.research_memory,
+        ),
     )
     gateway = SemanticMcpGateway(operations)
     token, _ = gateway.issue_channel(
@@ -25,7 +34,7 @@ def channel(runtime, question, generation=1):
         root_session_ref=scope["root_session_ref"],
         fence_ref=scope["fence_ref"],
         capability_binding_hash=scope["runtime_binding_hash"],
-        root_kind="companion",
+        root_kind="idea",
         phase="primary",
         operation_ids=tuple(op.semantic_operation_id for op in operations),
     )
@@ -107,8 +116,10 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
     runtime = _runtime(tmp_path / "adapters")
     client, headers = _authenticated_client(runtime)
     try:
-        one, two = _quest(runtime, "one"), _quest(runtime, "two")
+        one = _quest(runtime, "one")
         call = channel(runtime, one)
+        two = _quest(runtime, "two")
+        call_two = channel(runtime, two)
 
         def semantic_intake(key, body, **values):
             result = call(
@@ -176,14 +187,14 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
             )
             assert response.status_code == 201, response.text
             second = response.json()["asset"]
-            current = call(
-                "research_memory.assets.current", version_ref=first["version_ref"]
+            lifecycle = call(
+                "research_memory.assets.lifecycle", version_ref=first["version_ref"]
             )["structuredContent"]
-            assert current["asset"]["version_ref"] == second["version_ref"]
+            assert lifecycle["current_version_ref"] == second["version_ref"]
             detail = client.get(
                 "/api/v1/research-assets/" + first["version_ref"]
             ).json()
-            assert detail["lifecycle"]["changes"] == current["lifecycle"]["changes"]
+            assert detail["lifecycle"]["changes"] == lifecycle["changes"]
             for asset, literal in ((first, "wrong unit\n"), (second, "right unit\n")):
                 page = call(
                     "research_memory.content.read",
@@ -199,7 +210,7 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                     == literal.encode()
                 )
             assert (
-                channel(runtime, two)(
+                call_two(
                     "research_memory.assets.lifecycle", version_ref=first["version_ref"]
                 )["structuredContent"]["code"]
                 == "asset_quest_scope_invalid"
@@ -209,8 +220,7 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                 "research_memory.assets.lifecycle",
                 version_ref=disposable["version_ref"],
             )["structuredContent"]
-            request = {
-                "version_ref": disposable["version_ref"],
+            retire_body = {
                 "expected_revision": 1,
                 "expected_reference_revision": state["reference_revision"],
                 "explanation": "Verified obsolete draft with no dependent research or explanation value.",
@@ -219,35 +229,15 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                 "incorrect": True,
                 "impact_understood": True,
                 "has_explanation_value": False,
-                "effect_id": "retire-draft",
             }
-            result = call("research_memory.assets.retire", **request)
-            assert result["isError"] is False, result
-            fact = result["structuredContent"]
+            retired_resp = client.post(
+                f"/api/v1/research-assets/{disposable['version_ref']}/retirement",
+                headers={**headers, "Idempotency-Key": "retire-draft"},
+                json=retire_body,
+            )
+            assert retired_resp.status_code == 201, retired_resp.text
+            fact = retired_resp.json()
             assert fact["kind"] == "retirement"
-            assert (
-                call("research_memory.assets.retire", **request)["structuredContent"]
-                == fact
-            )
-            assert call("research_memory.assets.retire.reconcile", **request)[
-                "structuredContent"
-            ] == {"status": "accepted", "result": fact}
-            changed = call(
-                "research_memory.assets.retire.reconcile",
-                **{**request, "explanation": "Changed interpretation"},
-            )
-            assert (
-                changed["structuredContent"]["code"]
-                == "asset_retirement_idempotency_conflict"
-            )
-            missing = call(
-                "research_memory.assets.retire.reconcile",
-                **{**request, "effect_id": "never-submitted"},
-            )
-            assert missing["structuredContent"] == {
-                "status": "not_found",
-                "result": None,
-            }
             assert (
                 client.get(
                     "/api/v1/research-assets/" + disposable["version_ref"]
@@ -255,10 +245,9 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                 == fact
             )
             assert (
-                call(
-                    "research_memory.assets.current",
-                    version_ref=disposable["version_ref"],
-                )["structuredContent"]["asset"]
+                runtime.owners.research_memory.query_current_asset(
+                    disposable["asset_ref"]
+                )
                 is None
             )
             retired_page = call("research_memory.assets.page")["structuredContent"]
@@ -269,8 +258,13 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
             assert retired_item["asset"]["version_ref"] == disposable["version_ref"]
             assert retired_item["asset"]["lifecycle_state"] == "retired"
             assert retired_item["lifecycle"]["current_version_ref"] is None
-            assert retired_item["lifecycle"]["versions"][0]["state"] == "retired"
-            assert retired_item["lifecycle"]["changes"][-1] == fact
+            assert retired_item["lifecycle"]["state"] == "retired"
+            retired_detail = call(
+                "research_memory.assets.lifecycle",
+                version_ref=disposable["version_ref"],
+            )["structuredContent"]
+            assert retired_detail["versions"][0]["state"] == "retired"
+            assert retired_detail["changes"][-1] == fact
             assert (
                 call(
                     "research_memory.content.read",
@@ -279,22 +273,27 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                 )["structuredContent"]["text"]
                 == "obsolete incorrect draft\n"
             )
-            protected = call(
-                "research_memory.assets.retire",
-                **{
-                    **request,
-                    "version_ref": basis["version_ref"],
-                    "effect_id": "retire-basis",
-                },
+            protected = client.post(
+                f"/api/v1/research-assets/{basis['version_ref']}/retirement",
+                headers={**headers, "Idempotency-Key": "retire-basis"},
+                json=retire_body,
             )
-            assert protected["structuredContent"]["code"] == "asset_retirement_blocked"
-            assert protected["structuredContent"]["details"]["reasons"] == [
+            assert protected.status_code == 409, protected.text
+            assert protected.json()["detail"]["code"] == "asset_retirement_blocked"
+            assert protected.json()["detail"]["details"]["reasons"] == [
                 "active_references"
             ]
             channel(runtime, one, generation=2)
             assert (
                 call(
-                    "research_memory.assets.current", version_ref=first["version_ref"]
+                    "research_memory.assets.intake",
+                    effect_id="stale-after-rotate",
+                    intake={
+                        "source_kind": "text",
+                        "custody_mode": "managed",
+                        "display_name": "stale.txt",
+                        "text": "stale\n",
+                    },
                 )["isError"]
                 is True
             )
@@ -362,7 +361,7 @@ def test_http_and_semantic_require_and_preserve_a_no_affected_work_assessment(tm
             assert denied["isError"]
             assert (
                 denied["structuredContent"]["code"]
-                == "asset_change_no_affected_work_explanation_required"
+                == "semantic_input_schema_mismatch"
             )
             assessment = "Checked the Quest inventory and this unused draft; no accepted work uses this observation."
             change["no_affected_work_explanation"] = assessment
@@ -394,14 +393,18 @@ def test_http_and_semantic_require_and_preserve_a_no_affected_work_assessment(tm
                 == third["structuredContent"]
             )
             assert (
-                call("research_memory.assets.intake.reconcile", **arguments)["structuredContent"]
+                call(
+                    "effects.reconcile",
+                    operation_id="research_memory.assets.intake",
+                    effect_id=arguments["effect_id"],
+                )["structuredContent"]
                 == {"status": "accepted", "result": third["structuredContent"]}
             )
-            current = call(
-                "research_memory.assets.current", version_ref=first["version_ref"]
+            lifecycle = call(
+                "research_memory.assets.lifecycle", version_ref=first["version_ref"]
             )["structuredContent"]
-            assert current["lifecycle"]["changes"][-1]["no_affected_work_explanation"] == assessment
-            assert current["lifecycle"]["changes"][-1]["impact"] == []
+            assert lifecycle["changes"][-1]["no_affected_work_explanation"] == assessment
+            assert lifecycle["changes"][-1]["impact"] == []
             assert (
                 client.get("/api/v1/research-assets/" + first["version_ref"] + "/content").content
                 == b"unused draft: 1000 g\n"
@@ -519,11 +522,8 @@ def test_current_full_conformance_accepts_the_expanded_asset_operation_catalog(
         assert {
             "research_memory.assets.page",
             "research_memory.assets.lifecycle",
-            "research_memory.assets.current",
             "research_memory.assets.intake",
-            "research_memory.assets.intake.reconcile",
-            "research_memory.assets.retire",
-            "research_memory.assets.retire.reconcile",
+            "effects.reconcile",
         } <= required
         for _ in range(4):
             if runtime.harnesses.query_status()["status"] == "ready":

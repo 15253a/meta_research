@@ -54,16 +54,15 @@ def test_public_discovery_and_current_offer_an_accurate_history_reader(tmp_path,
         read = channel(runtime, question)
         full_history = memory.query_asset_lifecycle
         monkeypatch.setattr(memory, 'query_asset_lifecycle', lambda *a: pytest.fail('ordinary page rebuilt history'))
-        for operation, args in [('research_memory.assets.page', {}),
-                                ('research_memory.assets.current', {'version_ref': first.version_ref})]:
-            result = read(operation, **args)
-            assert not result['isError'], result
-            body = result['structuredContent']
-            selected = body['items'][0] if 'items' in body else body
-            assert selected['asset']['version_ref'] == second.version_ref
-            assert selected['lifecycle']['version_ref'] == second.version_ref
-            assert selected['lifecycle']['state'] == 'current'
-            assert 'changes' not in selected['lifecycle']
+        assert read('research_memory.assets.current', version_ref=first.version_ref)['structuredContent'] == {'code': 'capability_unavailable'}
+        result = read('research_memory.assets.page')
+        assert not result['isError'], result
+        body = result['structuredContent']
+        selected = body['items'][0]
+        assert selected['asset']['version_ref'] == second.version_ref
+        assert selected['lifecycle']['version_ref'] == second.version_ref
+        assert selected['lifecycle']['state'] == 'current'
+        assert 'changes' not in selected['lifecycle']
         monkeypatch.setattr(memory, 'query_asset_lifecycle', full_history)
         reader = selected['lifecycle']['history_reader']
         result = read(reader['operation'], **reader['args'])

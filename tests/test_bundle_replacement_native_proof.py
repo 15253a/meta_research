@@ -105,6 +105,10 @@ class _EmptyGuidanceAuthority:
     def prepare_live_guidance(self, **scope):
         return ()
 
+    def human_response_events(self, *, scope=None):
+        del scope
+        return ()
+
 
 class _GuidanceConformance(_FullConformanceAuthority):
     def issue_resident_mcp_channel(self, *, guidance_binding=None, **scope):

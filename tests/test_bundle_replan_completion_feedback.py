@@ -20,11 +20,6 @@ from test_target_root_finalizer import (
 )
 
 
-DETAIL = "bundle_replan_work_already_complete"
-REPAIR = (
-    "当前 Plan 的工作已全部完成。研究问题尚未解决，不代表本轮工作未完成。"
-    "请整理结果、局限和后续建议，正常结束 Bundle，交给 Reasoning 综合。"
-)
 SYNTHESIS = "结果：本轮冻结工作已完成。局限：证据尚不足以回答整个问题。后续建议：由 Reasoning 综合并选择进一步研究。"
 
 
@@ -35,8 +30,6 @@ class _CorrectingRoot(_CurrentBindingBundleSkill):
         self.sealed = sealed
         self.batches = []
         self.coordination = []
-        self.correction_requests = []
-        self.failure_checkpoints = []
 
     def _target_plan(self, request):
         plan = super()._target_plan(request)
@@ -45,8 +38,10 @@ class _CorrectingRoot(_CurrentBindingBundleSkill):
         return plan
 
     def terminal_contract_failure_checkpoint(self, **values):
-        self.failure_checkpoints.append(values)
-        return _provider_evidence(failure_code=values["failure_code"], detail_code=values["detail_code"])
+        return _provider_evidence(
+            failure_code=values["failure_code"],
+            detail_code=values["detail_code"],
+        )
 
     def cancel_job(self, job_ref):
         pass
@@ -57,16 +52,10 @@ class _CorrectingRoot(_CurrentBindingBundleSkill):
     def propose_target_batch(self, request):
         self.batches.append(request)
         result = super().propose_target_batch(request)
-        feedback = request.provider_feedback
-        if feedback is not None and feedback["detail_code"] == DETAIL:
-            self.correction_requests.append(request)
-            assert feedback["repair_hint"] == REPAIR
-            return replace(result, strategy_update={**result.strategy_update, "notes": SYNTHESIS})
         if self.entry == "batch":
             return SimpleNamespace(
                 action="replan_required", strategy_update=None,
                 replan_basis={"work_summary": "Frozen work is complete but the question remains unresolved.",
-                    "source_target_commit_refs": [item["commit_ref"] for item in request.target_commits],
                     "limitations": ["Wider scientific uncertainty remains."],
                     "unfinished_work": ["Resolve the wider research question."],
                     "next_focus": "Reconsider the scientific scope."},
@@ -126,28 +115,14 @@ def test_full_coverage_replan_returns_to_original_root_then_enters_reasoning(tmp
         owner = runtime.owners.agent_runtime
         commits = runtime.owners.research_graph.query_target_commits(graph.graph_ref)
         assert len(commits) == 1 and not graph.strategy_complete
-        for _ in range(16):
-            runtime.bundle_stage.process_once()
-            current = owner.query_bundle_stage_run(before.request_ref)
-            feedback = owner.query_stage_provider_correction_feedback(run_ref=current.run_ref,
-                attempt_ref=current.attempt_ref, fence_ref=current.fence_ref)
-            if feedback and feedback["detail_code"] == DETAIL:
-                break
-        assert feedback is not None and feedback["detail_code"] == DETAIL
-        assert feedback["repair_hint"] == REPAIR
-        assert current.run_ref == before.run_ref and current.root_session_ref == before.root_session_ref
-        assert current.native_session_ref == before.native_session_ref
-        assert current.attempt_ref != before.attempt_ref
-        assert owner.query_bundle_run_report(before.run_ref) is None
-        assert all(item.action != "replan_required" for item in owner.query_bundle_dispatch_decisions(before.run_ref))
-        report, request = _advance_to_reasoning(runtime, current, graph, "realized")
-        assert len(provider.correction_requests) == 1
-        assert provider.correction_requests[0].native_session_ref == before.native_session_ref
-        assert SYNTHESIS in canonical_json(request.context_pack)
+        report, request = _advance_to_reasoning(runtime, before, graph, "replan_required")
+        assert any(item.action == "replan_required" for item in owner.query_bundle_dispatch_decisions(before.run_ref))
         assert report.report.accepted_target_commit_refs == tuple(item.commit_ref for item in commits)
+        assert report.report.remaining_experiment_keys == ()
         assert runtime.owners.research_graph.query_target_commits(graph.graph_ref) == commits
         assert len(runtime.owners.research_graph.query_target_graph(before.request_ref).targets) == 1
         assert len([item for item in owner.query_bundle_dispatch_decisions(before.run_ref) if item.action == "dispatch"]) == 1
+        assert request.context_pack
     finally:
         runtime.close()
 
@@ -162,7 +137,7 @@ def test_incomplete_scientific_replan_enters_reasoning_without_forcing_targets(t
         commits = runtime.owners.research_graph.query_target_commits(graph.graph_ref)
         assert runtime.owners.research_graph.query_target_frontier(graph.graph_ref) == ()
         report, _request = _advance_to_reasoning(runtime, run, graph, "replan_required")
-        assert report.report.remaining_experiment_keys
+        assert report.report.remaining_experiment_keys == ()
         assert runtime.owners.research_graph.query_target_graph(run.request_ref) == graph
         assert runtime.owners.research_graph.query_target_commits(graph.graph_ref) == commits
         assert len([d for d in runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
@@ -193,7 +168,7 @@ def test_scientific_replan_does_not_launch_the_remaining_planned_target(tmp_path
         remaining = next(target for target in graph.targets if target.target_ref != commits[0].target_ref)
         assert runtime.owners.agent_runtime.query_admitted_target_launch(remaining.target_ref) is None
         report, _request = _advance_to_reasoning(runtime, run, graph, "replan_required")
-        assert report.report.remaining_experiment_keys
+        assert report.report.remaining_experiment_keys == ()
         assert runtime.owners.agent_runtime.query_admitted_target_launch(remaining.target_ref) is None
         assert runtime.owners.research_graph.query_target_commits(graph.graph_ref) == commits
     finally:
@@ -245,18 +220,13 @@ def test_report_reassesses_accepted_replan_and_preserves_history(tmp_path, timin
         run, graph = _current(runtime)
         if timing == "legacy":
             assert _finalize(runtime, lifecycle, memory, handle, evidence).status == "completed"
-        decision, unit = _record_original_replan(runtime, run, graph)
+        decision, _unit = _record_original_replan(runtime, run, graph)
         if timing == "last-target-finishes":
             assert runtime.bundle_stage.process_once() is False
             assert runtime.bundle_stage.observation.code == "bundle_replan_waiting_for_target_terminal"
             assert _finalize(runtime, lifecycle, memory, handle, evidence).status == "completed"
         commits = runtime.owners.research_graph.query_target_commits(graph.graph_ref)
-        report, _request = _advance_to_reasoning(runtime, run, graph, "realized")
-        assert len(provider.correction_requests) == 1
-        feedback = provider.correction_requests[0].provider_feedback
-        assert feedback["provider_unit_ref"] == unit
-        assert feedback["provider_operation_ref"] == run.primary_invocation.operation_ref
-        assert feedback["rejected_attempt_ref"] == run.attempt_ref
+        report, _request = _advance_to_reasoning(runtime, run, graph, "replan_required")
         decisions = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
         assert decision in decisions and decision.action == "replan_required"
         assert runtime.owners.research_graph.query_target_commits(graph.graph_ref) == commits
@@ -307,7 +277,6 @@ def test_engineering_bundle_help_resumes_same_root_before_reasoning(tmp_path):
         assert _finalize(runtime, lifecycle, memory, handle, evidence).status == "completed"
         _advance_to_reasoning(runtime, resumed, graph, "realized")
         assert all(d.action != "replan_required" for d in runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref))
-        assert provider.correction_requests == []
     finally:
         runtime.close()
 
@@ -353,96 +322,16 @@ def test_report_correction_recovers_after_crash_before_original_safe_point_ack(t
         _accept_real_target_root_commit(runtime)
         run, graph = _current(runtime)
         decision, unit = _record_original_replan(runtime, run, graph)
-        # The accepted decision is durable before the worker's finally block
-        # acknowledges the provider unit. Reproduce that process-crash boundary.
+        # The accepted decision is durable even if the process restarts before
+        # acknowledging the provider unit.
         with runtime._database.write() as connection:
             connection.execute(text("UPDATE ar_provider_units SET status='active', completed_at=NULL WHERE unit_ref=:unit"),
                 {"unit": unit})
         root = runtime.data_root.root
         runtime.close()
         runtime = _current_bundle_runtime(root, bundle_skill=provider)
-        _advance_to_reasoning(runtime, run, graph, "realized")
-        assert len(provider.correction_requests) == 1
-        assert provider.correction_requests[0].provider_feedback["provider_unit_ref"] == unit
+        _advance_to_reasoning(runtime, run, graph, "replan_required")
         assert decision in runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
-    finally:
-        runtime.close()
-
-
-def test_report_corrects_historical_batch_replan_using_original_batch_source(tmp_path, monkeypatch):
-    provider = _CorrectingRoot("batch")
-    runtime = _current_bundle_runtime(tmp_path / "historical-batch", bundle_skill=provider)
-    try:
-        _accept_real_target_root_commit(runtime)
-        run, graph = _current(runtime)
-        owner = runtime.owners.agent_runtime
-        commits = runtime.owners.research_graph.query_target_commits(graph.graph_ref)
-        # Replay the old admission behavior only while seeding the historical
-        # choice. Provider-unit, Owner acceptance, receipts and report path stay real.
-        with monkeypatch.context() as legacy:
-            legacy.setattr(runtime.bundle_stage, "_validate_replan_remaining_work", lambda *_: None)
-            for _ in range(8):
-                runtime.bundle_stage.process_once()
-                decision = owner.query_bundle_dispatch_decisions(run.run_ref)[-1]
-                if decision.action == "replan_required":
-                    break
-        assert decision.action == "replan_required"
-        source = decision.state["batch_replan"]
-        assert owner.query_bundle_run_report(run.run_ref) is None
-        _advance_to_reasoning(runtime, run, graph, "realized")
-        assert len(provider.batches) == 2 and len(provider.correction_requests) == 1
-        feedback = provider.correction_requests[0].provider_feedback
-        assert feedback["provider_unit_ref"] == source["provider_unit_ref"]
-        assert feedback["provider_operation_ref"] == source["provider_operation_ref"]
-        checkpoint = provider.failure_checkpoints[-1]
-        assert checkpoint["operation_name"] == source["operation_name"]
-        assert checkpoint["job_ref"] == source["provider_operation_ref"]
-        assert decision in owner.query_bundle_dispatch_decisions(run.run_ref)
-        assert runtime.owners.research_graph.query_target_commits(graph.graph_ref) == commits
-    finally:
-        runtime.close()
-
-
-class _RepairAfterMalformedSynthesis(_CorrectingRoot):
-    def __init__(self, failure):
-        super().__init__("report", sealed=True)
-        self.malformed = False
-        self.failure = failure
-
-    def propose_target_batch(self, request):
-        result = super().propose_target_batch(request)
-        if not self.malformed:
-            assert request.provider_feedback["detail_code"] == DETAIL
-            self.malformed = True
-            strategy = dict(result.strategy_update)
-            if self.failure == "no-action":
-                strategy.update(strategy_complete=False,
-                    notes="This corrective result is not yet a valid final synthesis.")
-            elif self.failure == "blank-notes":
-                strategy["notes"] = "  "
-            else:
-                strategy.pop("notes")
-            return replace(result, strategy_update=strategy)
-        expected = ("strategy_update_has_no_actionable_work" if self.failure == "no-action"
-                    else "bundle_completion_synthesis_missing")
-        assert request.provider_feedback["detail_code"] == expected
-        return result
-
-
-@pytest.mark.parametrize("failure", ["no-action", "blank-notes", "missing-notes"])
-def test_sealed_report_waits_for_valid_synthesis_after_another_root_correction(tmp_path, failure):
-    provider = _RepairAfterMalformedSynthesis(failure)
-    runtime = _current_bundle_runtime(tmp_path / "twice-corrected", bundle_skill=provider)
-    try:
-        _accept_real_target_root_commit(runtime)
-        run, graph = _current(runtime)
-        decision, _unit = _record_original_replan(runtime, run, graph)
-        report, request = _advance_to_reasoning(runtime, run, graph, "realized")
-        assert provider.malformed and len(provider.batches) == 2
-        assert SYNTHESIS in canonical_json(request.context_pack)
-        assert "not yet a valid final synthesis" not in canonical_json(request.context_pack)
-        assert decision in runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
-        assert report.report.remaining_experiment_keys == ()
     finally:
         runtime.close()
 
@@ -469,16 +358,7 @@ def test_report_corrects_accepted_replan_after_authenticated_runtime_refresh(tmp
         assert refreshed.attempt_ref != original.attempt_ref and refreshed.fence_ref != original.fence_ref
         assert refreshed.native_session_ref == original.native_session_ref
         assert refreshed.primary_invocation.operation_ref != original.primary_invocation.operation_ref
-        _advance_to_reasoning(runtime, refreshed, graph, "realized")
-        assert len(provider.correction_requests) == 1
-        checkpoint = provider.failure_checkpoints[-1]
-        assert checkpoint["operation_name"] == f"dispatch-{decision.generation}"
-        assert checkpoint["job_ref"] == original.primary_invocation.operation_ref
-        feedback = provider.correction_requests[0].provider_feedback
-        assert feedback["provider_unit_ref"] == _rolling_provider_unit_ref(
-            operation_ref=original.primary_invocation.operation_ref,
-            operation_name=f"dispatch-{decision.generation}", attempt_ref=refreshed.attempt_ref)
-        assert feedback["provider_operation_ref"] == original.primary_invocation.operation_ref
+        _advance_to_reasoning(runtime, refreshed, graph, "replan_required")
         with runtime._database.read() as connection:
             assert connection.execute(text("SELECT status FROM ar_provider_units WHERE unit_ref=:unit"),
                 {"unit": unit}).scalar_one() == "completed"

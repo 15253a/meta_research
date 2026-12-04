@@ -49,13 +49,14 @@ def _replay_graph(runtime, graph):
     )
 
 
-def test_historical_reused_plan_cycles_keep_distinct_graphs_and_projection_receipts(tmp_path, monkeypatch):
-    from meta_research import reasoning_contract
-    monkeypatch.setattr(reasoning_contract, "REASONING_SUCCESSOR_ENTRY_STAGES",
-                        ("idea", "plan", "bundle", "reasoning"))
+def test_historical_reused_plan_cycles_keep_distinct_graphs_and_projection_receipts(tmp_path):
+    import pytest
+    from sqlalchemy import text
+    from meta_research.owners.common import OwnerConflict
+
     runtime = _reasoning_runtime(
         tmp_path / "reused-plan-graphs",
-        reasoning_skill=_ReusingPlanReasoningSkill(entry_stage="bundle"),
+        reasoning_skill=_ReusingPlanReasoningSkill(entry_stage="plan"),
         idea_skill=_DeterministicIdeaSkill(),
         plan_skill=_MultiRunPlanSkill(no_gap=False),
         bundle_skill=_ReplanningGraphBundleSkill(),
@@ -71,47 +72,79 @@ def test_historical_reused_plan_cycles_keep_distinct_graphs_and_projection_recei
         _finish_idea_stage(runtime)
         _finish_plan_and_bundle(runtime)
         ae, rg = runtime.owners.advancement_engine, runtime.owners.research_graph
+        first_plan_request = ae.query_plan_stage_request(str(quest["cycle_ref"]))
         first_request = ae.query_bundle_stage_request(str(quest["cycle_ref"]))
-        assert first_request is not None
+        assert first_plan_request is not None and first_request is not None
         first_graph = rg.query_target_graph(first_request.request_ref)
         assert first_graph is not None and first_graph.targets
         first_projection = rg.query_target_formal_plan_projection(graph_ref=first_graph.graph_ref)
         assert first_projection is not None
+
+        # Slice 1 D8 closes the legacy direct "bundle" successor entry stage,
+        # while the fresh schema keeps rg_target_graphs non-unique on formal_plan_ref.
+        with pytest.raises(OwnerConflict, match="reasoning_next_cycle_route_invalid"):
+            rg._receipt_verifier.validate_reasoning_transition_route(
+                outcome_ref="scientific-outcome:bundle-closed",
+                transition={
+                    "entry_stage": "bundle",
+                    "typed_skip_basis_refs_by_stage": {
+                        "idea": [first_plan_request.accepted_idea_set.outcome_ref],
+                        "plan": [first_graph.formal_plan_ref],
+                    },
+                },
+            )
+        with runtime._database.read() as connection:
+            unique_indexed_cols = [
+                tuple(
+                    row.name
+                    for row in connection.execute(text(f"PRAGMA index_info('{idx.name}')")).all()
+                )
+                for idx in connection.execute(text("PRAGMA index_list('rg_target_graphs')")).all()
+                if int(idx.unique) == 1
+            ]
+        assert ("formal_plan_ref",) not in unique_indexed_cols
 
         for _ in range(12):
             reasoning = _tick_reasoning(runtime)
             if reasoning["stage_commit"] is not None:
                 break
         else:
-            raise AssertionError("Reasoning did not accept the reused Plan route")
+            raise AssertionError("Reasoning did not accept the reused IdeaSet route")
         successor = ae.query_foreground(str(quest["quest_ref"]))
-        assert successor is not None and successor["stage"] == "bundle"
+        assert successor is not None and successor["stage"] == "plan"
         assert successor["cycle_ref"] != first_request.cycle_ref
 
-        second_graph = second_request = None
+        second_plan_request = None
+        for _ in range(12):
+            second_plan_request = ae.query_plan_stage_request(str(successor["cycle_ref"]))
+            if second_plan_request is not None and ae.query_plan_stage_commit(second_plan_request.request_ref) is not None:
+                break
+            assert runtime.plan_stage.process_once()
+        assert second_plan_request is not None
+        assert second_plan_request.accepted_idea_set == first_plan_request.accepted_idea_set
+
+        second_graph = second_request = second_projection = None
         for _ in range(16):
             second_request = ae.query_bundle_stage_request(str(successor["cycle_ref"]))
             if second_request is not None:
                 second_graph = rg.query_target_graph(second_request.request_ref)
                 if second_graph is not None:
-                    break
-            # Before the fresh-schema fix this real Owner INSERT fails with
-            # UNIQUE constraint failed: rg_target_graphs.formal_plan_ref.
+                    second_projection = rg.query_target_formal_plan_projection(
+                        graph_ref=second_graph.graph_ref
+                    )
+                    if second_projection is not None:
+                        break
             assert runtime.bundle_stage.process_once()
-        assert second_request is not None and second_graph is not None
-        assert second_request.accepted_formal_plan == first_request.accepted_formal_plan
+        assert second_request is not None and second_graph is not None and second_projection is not None
         assert second_graph.cycle_ref == second_request.cycle_ref
-        assert second_graph.formal_plan_ref == first_graph.formal_plan_ref
         assert second_graph.graph_ref != first_graph.graph_ref
         assert second_graph.run_ref != first_graph.run_ref
         assert {item.target_ref for item in second_graph.targets}.isdisjoint(
             item.target_ref for item in first_graph.targets)
 
-        monkeypatch.setattr(reasoning_contract, "REASONING_SUCCESSOR_ENTRY_STAGES",
-                            ("idea", "plan", "reasoning"))
-        second_projection = rg.accept_target_formal_plan_projection(
+        replayed_projection = rg.accept_target_formal_plan_projection(
             graph_ref=second_graph.graph_ref, idempotency_key="second-cycle-plan-projection")
-        assert second_projection.projection_digest == first_projection.projection_digest
+        assert replayed_projection == second_projection
         assert second_projection.receipt != first_projection.receipt
         assert rg.accept_target_formal_plan_projection(
             graph_ref=second_graph.graph_ref, idempotency_key="second-cycle-plan-projection") == second_projection

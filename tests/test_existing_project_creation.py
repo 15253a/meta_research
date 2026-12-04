@@ -108,12 +108,19 @@ class ReadingIdea(_DeterministicIdeaSkill):
     def generate_draft(self, request):
         context = _context(request, "idea")
         channel = _channel(self.runtime, context)
-        self.understanding = _accepted(_call(self.runtime, channel, "research_memory.stage_context.read",
-            context_pack_ref=request.context_pack_ref, source="creation_understanding", path=[], offset=0, limit=8192))
-        sources = _accepted(_call(self.runtime, channel, "research_memory.stage_context.read",
-            context_pack_ref=request.context_pack_ref, source="creation_sources", path=[], offset=0, limit=8192))
-        self.sources = sources
         basis = self.runtime.owners.research_memory.creation_bases.for_question(request.question_ref)
+        chunks = []
+        offset = 0
+        while True:
+            page = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read",
+                basis_ref=basis["basis_ref"], expected_basis_hash=basis["basis_hash"], view="understanding", offset=offset, limit=8192))
+            chunks.append(page["text"])
+            if page["next_offset"] is None:
+                break
+            offset = page["next_offset"]
+        basis_view = json.loads("".join(chunks))
+        self.understanding = basis_view["understanding"]
+        self.sources = basis_view["sources"]
         csv = next(source for source in basis["sources"] if source["relative_path"] == "project/data/results.csv")
         self.csv = _accepted(_call(self.runtime, channel, "research_memory.content.read",
             source_ref=csv["binding"]["version_ref"], version_ref=csv["binding"]["version_ref"], offset=0, limit=65536))

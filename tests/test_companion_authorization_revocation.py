@@ -49,10 +49,11 @@ def test_cross_quest_readers_and_discovery_recheck_confirmed_human_revocation(tm
         assert asset_reader["args"]["source_quest_ref"] == other
         assert _accepted(_call(runtime, channel, asset_reader["operation"],
             **asset_reader["args"]))["text"] == "Other Quest exact original."
-        asset_current = _accepted(_call(runtime, channel, "research_memory.assets.current", source_quest_ref=other,
+        asset_lifecycle = _accepted(_call(runtime, channel, "research_memory.assets.lifecycle", source_quest_ref=other,
             version_ref=asset.version_ref))
+        assert asset_lifecycle["current_version_ref"] == asset.version_ref
         content = _accepted(_call(runtime, channel, exact["operation"], **exact["args"]))
-        for value in (asset_page["items"][0], asset_current, content):
+        for value in (asset_page["items"][0], content):
             history = value["lifecycle"]["history_reader"]
             lifecycle = _accepted(_call(runtime, channel, history["operation"], **history["args"]))
             assert lifecycle["current_version_ref"] == asset.version_ref

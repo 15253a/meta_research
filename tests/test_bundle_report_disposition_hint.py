@@ -174,3 +174,20 @@ def test_blocker_does_not_skip_strict_validation_of_later_terminal_handoff():
     assert owner.read_target_run_handoff.call_args_list == [
         call("handoff-target-0"), call("handoff-target-1")
     ]
+
+
+def test_semantic_barrier_with_incomplete_strategy_returns_none():
+    worker, graph, owner, _, _ = _worker(("terminal",), (SemanticBarrier,))
+    graph.strategy_complete = False
+    assert worker._bundle_report_disposition_hint(graph) is None
+    owner.read_target_run_handoff.assert_called_once_with("handoff-target-0")
+
+
+def test_semantic_barrier_with_complete_strategy_and_withdrawn_dependent_returns_replan():
+    worker, graph, owner, _, _ = _worker(
+        ("terminal", None), (SemanticBarrier, AcceptedMeasurementClosure)
+    )
+    graph.strategy_complete = True
+    graph.targets[1].dependency_refs = ("target-0",)
+    assert worker._bundle_report_disposition_hint(graph) == "replan_required"
+    owner.read_target_run_handoff.assert_called_once_with("handoff-target-0")

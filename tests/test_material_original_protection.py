@@ -122,12 +122,12 @@ def test_linked_original_keeps_ancestors_but_releases_unrelated_workspace_bytes(
         context = _external_context(scope)
         channel = _channel(runtime, context)
         registered = submission['references'][0]['reference_ref']
-        listed = _accepted(_call(runtime, channel, 'research_workspace.materials.discover',
-                                 reference_ref=registered))
+        listed = _accepted(_call(runtime, channel, 'human_interaction.read',
+                                 entry_kind='materials', reference_ref=registered))
         entry, = listed['entries']
-        args = {'reference_ref': registered, 'path': entry['path'],
+        args = {'entry_kind': 'materials', 'reference_ref': registered, 'path': entry['path'],
                 'observation_ref': entry['observation']['observation_ref']}
-        read = 'research_workspace.materials.read'
+        read = 'human_interaction.read'
         assert _accepted(_call(runtime, channel, read, **args))['text'] == '\x00human original'
         foreign = _external_context(_scope(runtime, quest_ref='another-quest',
                                            run_ref='foreign-reader', root_ref='foreign-root'))

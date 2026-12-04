@@ -285,10 +285,9 @@ def test_initial_connection_failure_has_formal_receipt_and_original_effect_recon
                     return result["structuredContent"]
                 self.opened = call("human_request.open", {"effect_id": "first-login",
                     "request_kind": "library_reconnect", "obligation": "Reconnect library access",
-                    "business_purpose": "The configured library requires login to fetch the requested file.",
-                    "condition": {"impact": "Download cannot continue.", "safe_response": "Sign in in the controlled browser."},
+                    "condition": {"impact": "Download cannot continue."},
                     "acceptance_conditions": ["Institution access verified."]})
-                self.reconciled = call("human_request.open.reconcile", {"effect_id": "first-login"})
+                self.reconciled = call("effects.reconcile", {"operation_id": "human_request.open", "effect_id": "first-login"})
             return super().__call__(argv, prompt, timeout, environment)
 
     runner = Runner([waiting, ready])

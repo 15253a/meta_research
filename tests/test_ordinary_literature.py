@@ -47,21 +47,27 @@ def _gateway(runtime, question, generation=1):
     This explicit test grant uses a real AR scope that can advance generations;
     production Companion grants remain read-only and are tested separately.
     """
-    from meta_research.literature_operations import literature_operations
-    from meta_research.semantic_mcp import SemanticMcpGateway, ROOT_AGENT_LITERATURE_OPERATION_IDS
+    from meta_research.semantic_mcp import ROOT_AGENT_LITERATURE_OPERATION_IDS
+    from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
     from test_dataset_effect_scope_recovery import _scope
     scope = _scope(runtime, quest_ref=question.quest_ref, run_ref="literature-writer",
                    root_ref="literature-root", generation=generation)
-    gateway = SemanticMcpGateway(literature_operations(runtime.owners.research_graph,
-        runtime.owners.agent_runtime))
+    gateway = create_semantic_owner_gateway(
+        research_graph=runtime.owners.research_graph,
+        agent_runtime=runtime.owners.agent_runtime,
+        advancement_engine_snapshot=lambda: {},
+        research_memory_snapshot=lambda: {},
+        human_collaboration_snapshot=lambda: {},
+    )
     channel, _ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
         root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
         capability_binding_hash=scope["runtime_binding_hash"], root_kind="companion", phase="primary",
-        operation_ids=ROOT_AGENT_LITERATURE_OPERATION_IDS)
+        operation_ids=(*ROOT_AGENT_LITERATURE_OPERATION_IDS, "effects.reconcile"))
     def call(op, **args):
+        name = op if op == "effects.reconcile" else "research_graph.literature." + op
         status,response=gateway.dispatch(channel.token,
             {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-                "name":"research_graph.literature."+op,"arguments":args}})
+                "name":name,"arguments":args}})
         return response["result"] if status == 200 else {"isError":True,"http_status":status,"response":response}
     return scope,call
 
@@ -77,13 +83,13 @@ def test_gateway_unknown_effect_recovery_and_unauthorized_write(tmp_path):
         assert not first["isError"],first
         expected = first["structuredContent"]["result"]
         scope, recovered = _gateway(runtime,q,2)
-        assert recovered("register.reconcile",effect_id="one-paper")["structuredContent"]["result"] == expected
+        assert recovered("effects.reconcile",operation_id="research_graph.literature.register",effect_id="one-paper")["structuredContent"]["result"] == expected
         assert recovered("register",**args)["structuredContent"]["result"] == expected
         invalid = recovered("register",**{**args,"title":"different"})
         assert invalid["isError"] and "literature_idempotency_conflict" in str(invalid)
         stale = call("register",**{**args,"effect_id":"stale"})
         assert stale["isError"] and stale["structuredContent"]["code"] == "root_agent_human_request_scope_stale"
-        stale_reconcile = call("register.reconcile",effect_id="one-paper")
+        stale_reconcile = call("effects.reconcile",operation_id="research_graph.literature.register",effect_id="one-paper")
         assert stale_reconcile["isError"] and stale_reconcile["structuredContent"]["code"] == "root_agent_human_request_scope_stale"
         runtime.owners.agent_runtime.complete_external_root_task_scope(root_kind="companion",root_runtime_scope=scope)
         retired = recovered("register",**{**args,"effect_id":"retired"})

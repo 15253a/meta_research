@@ -43,31 +43,37 @@ def test_production_companion_reads_exact_other_quest_literature_but_cannot_writ
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, mcp_session_id=None)
         assert {item["name"] for item in listing["result"]["tools"]} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
         names = {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, companion.connection.token)}
-        assert {"research_graph.literature.page", "research_graph.literature.read", "assistant.content.generate"} <= names
-        assert {"research_graph.literature.register", "research_graph.literature.reference",
-            "research_graph.literature.register.reconcile", "research_graph.literature.reference.reconcile"} <= names
-        registered_contract = _accepted(_call(runtime, companion, "tools.contracts.read",
+        assert {"research_graph.literature.page", "assistant.content.generate"} <= names
+        assert "research_graph.literature.read" not in names
+        assert not ({"research_graph.literature.register", "research_graph.literature.reference"} & names)
+        all_names = {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, companion.connection.token, view="all_contracts")}
+        assert {"research_graph.literature.page", "research_graph.literature.read", "assistant.content.generate"} <= all_names
+        assert not ({"research_graph.literature.register", "research_graph.literature.reference", "effects.reconcile"} & all_names)
+        assert not any(op.endswith(".reconcile") and op != "effects.reconcile" for op in all_names)
+        denied_contract = _call(runtime, companion, "tools.contracts.read",
+            operation_id="research_graph.literature.register")
+        assert denied_contract["isError"] and denied_contract["structuredContent"]["code"] == "capability_unavailable"
+        assert denied_contract["structuredContent"]["details"]["reason"] == "not_granted"
+        registered_contract = _accepted(_call(runtime, idea, "tools.contracts.read",
             operation_id="research_graph.literature.register"))
         assert registered_contract["access_mode"] == "effect"
-        assert registered_contract["reconciliation_operation_id"] == "research_graph.literature.register.reconcile"
+        assert registered_contract["reconciliation_operation_id"] == "effects.reconcile"
         denied_write = _call(runtime, companion, "research_graph.literature.register", effect_id="forbidden",
             record_ref="doi:no", title="No", source="No", fulltext_status="missing")
         assert denied_write["isError"] and denied_write["structuredContent"]["code"] == "capability_unavailable"
-        assert denied_write["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+        assert denied_write["structuredContent"]["details"]["reason"] == "not_granted"
 
         assert _accepted(_call(runtime, companion, "research_graph.literature.read", literature_ref=record["ref"]))["status"] == "not_found"
         page = _accepted(_call(runtime, companion, "research_graph.literature.page", source_quest_ref=other))
         item, = page["items"]
         for descriptor, expected in ((item["reader"], record), (item["judgments"][0]["reader"], usage)):
-            selected = dict(descriptor)
-            operation = selected.pop("operation")
-            exact = _accepted(_call(runtime, companion, operation, **selected))
+            exact = _accepted(_call(runtime, companion, descriptor["operation_id"], **descriptor["arguments"]))
             assert exact["result"] == expected
-        original = _accepted(_call(runtime, companion, "research_memory.content.read", **item["readers"][0]))
+        original = _accepted(_call(runtime, companion, item["readers"][0]["operation_id"], **item["readers"][0]["arguments"]))
         assert original["text"] == "External authors: selected first version."
         assert original["selected_evidence_binding"]["source_binding"]["version_ref"] == paper.version_ref
-        reading = _accepted(_call(runtime, companion, "research_memory.content.read",
-            **item["judgments"][0]["readers"][0]))
+        reading = _accepted(_call(runtime, companion, item["judgments"][0]["readers"][0]["operation_id"],
+            **item["judgments"][0]["readers"][0]["arguments"]))
         assert reading["text"] == "Our reading: the evidence has limits."
         denied_idea = _call(runtime, idea, "research_graph.literature.read", source_quest_ref=other, literature_ref=record["ref"])
         assert denied_idea["isError"] and denied_idea["structuredContent"]["code"] == "content_quest_not_authorized"
@@ -75,7 +81,7 @@ def test_production_companion_reads_exact_other_quest_literature_but_cannot_writ
         for operation, args in (("research_graph.literature.page", {}),
                 ("research_graph.literature.read", {"literature_ref": record["ref"]}),
                 ("research_graph.literature.read", {"literature_ref": usage["ref"]}),
-                ("research_memory.content.read", {k: v for k, v in item["readers"][0].items() if k != "source_quest_ref"})):
+                ("research_memory.content.read", {k: v for k, v in item["readers"][0]["arguments"].items() if k != "source_quest_ref"})):
             denied = _call(runtime, companion, operation, source_quest_ref=other, **args)
             assert denied["isError"] and denied["structuredContent"]["code"] == "content_quest_not_authorized"
     finally:

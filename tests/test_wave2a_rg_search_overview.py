@@ -712,21 +712,21 @@ def test_rg_overview_is_bounded_o1_and_preserves_cycle1_foundations_amidst_25_ne
         print(f"RG_OVERVIEW_BYTES_WITH_100PLUS_ASSETS={encoded_bytes}")
         assert encoded_bytes <= 2560, f"rg_overview exceeded O(1) cap: {encoded_bytes} bytes"
 
-        # Accurate total counts across all 6 entrypoints
+        # Accurate total counts and next_readers across all 6 entrypoints
         assert overview["question_tree"]["count"] == 2
         assert overview["baselines"]["count"] == 26
         assert overview["datasets"]["count"] == 26
         assert overview["environments"]["count"] == 26
         assert overview["literature"]["count"] == 26
         assert "human_requests" in overview and "next_reader" in overview["human_requests"]
+        assert overview["budget"] == {"max_bytes": 2560, "trimmed": True}
 
-        # Cycle 1 foundational assets MUST survive amidst 25 newer noisy assets!
+        # Two-step T8/R5 budget trim keeps root+current question_tree nodes and
+        # clears cabinet pointers when 6 sections exceed 2560B (counts & next_readers remain).
         assert root_q.question_ref in [n["ref"] for n in overview["question_tree"]["nodes"]]
         assert child_q.question_ref in [n["ref"] for n in overview["question_tree"]["nodes"]]
-        assert c1_baseline in [p["ref"] for p in overview["baselines"]["pointers"]]
-        assert c1_dataset["dataset_ref"] in [p["ref"] for p in overview["datasets"]["pointers"]]
-        assert c1_env["environment_ref"] in [p["ref"] for p in overview["environments"]["pointers"]]
-        assert "doi:10.1000/cycle1-seminal" in [p["ref"] for p in overview["literature"]["pointers"]]
+        for sec in ("baselines", "datasets", "environments", "literature", "materials"):
+            assert "next_reader" in overview[sec]
 
         # Measure single-card one_line sizes across all 6 RG entrypoints
         q_card = discover_questions(graph, memory, quest_ref=root_q.quest_ref, limit=1)["items"][0]
@@ -1868,15 +1868,26 @@ def test_patch_rg_overview_pass3_preserves_all_six_sections_with_32hex_ids_and_d
             current_question_ref=child_q,
         )
         assert overview is not None
+        assert overview["budget"] == {"max_bytes": RG_OVERVIEW_MAX_BYTES, "trimmed": True}
         assert len(canonical_json(overview).encode("utf-8")) <= RG_OVERVIEW_MAX_BYTES
         node_refs = [node["ref"] for node in overview["question_tree"]["nodes"]]
         assert len(node_refs) >= 2 and child_q in node_refs
         for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
             assert overview[sec]["count"] >= 1, sec
-            assert len(overview[sec]["pointers"]) >= 1, f"{sec} dropped under default budget: {overview[sec]}"
-            ptr_reader = overview[sec]["pointers"][0]["reader"]
+            assert set(overview[sec]["next_reader"]) == {"operation_id", "arguments"}, sec
+        expanded = build_rg_overview(
+            graph,
+            memory,
+            human_collaboration=human,
+            quest_ref=quest,
+            current_question_ref=child_q,
+            max_bytes=4096,
+        )
+        for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
+            assert len(expanded[sec]["pointers"]) >= 1, sec
+            ptr_reader = expanded[sec]["pointers"][0]["reader"]
             assert set(ptr_reader) == {"operation_id", "arguments"}, (sec, ptr_reader)
-        lit_args = overview["literature"]["pointers"][0]["reader"]["arguments"]
+        lit_args = expanded["literature"]["pointers"][0]["reader"]["arguments"]
         assert str(lit_args["version_ref"]).startswith("question_literature_revision_")
     finally:
         runtime.close()
@@ -1970,9 +1981,17 @@ def test_patch_rg_overview_all_six_readers_dispatch_live_through_production_gate
             )
             assert isinstance(nr_payload, dict) and nr_payload["items"], (sec, nr, nr_payload)
 
+        expanded = build_rg_overview(
+            graph,
+            memory,
+            human_collaboration=human,
+            quest_ref=quest,
+            current_question_ref=q_ref,
+            max_bytes=4096,
+        )
         for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
-            assert len(overview[sec]["pointers"]) >= 1, sec
-            ptr_reader = overview[sec]["pointers"][0]["reader"]
+            assert len(expanded[sec]["pointers"]) >= 1, sec
+            ptr_reader = expanded[sec]["pointers"][0]["reader"]
             ptr_payload = _accepted(
                 _call(
                     runtime,

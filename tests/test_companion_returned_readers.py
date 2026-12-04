@@ -8,6 +8,8 @@ from test_root_workspace import _channel, _call, _accepted, _external_context
 
 
 def follow(runtime, channel, descriptor):
+    if "operation_id" in descriptor:
+        return _accepted(_call(runtime, channel, descriptor["operation_id"], **descriptor["arguments"]))
     operation = descriptor.get("operation", "research_memory.content.read")
     arguments = descriptor.get("args", {key: value for key, value in descriptor.items() if key != "operation"})
     return _accepted(_call(runtime, channel, operation, **arguments))
@@ -51,12 +53,11 @@ def test_human_input_and_guidance_readers_preserve_source_quest(tmp_path):
         human.submit_research_input(quest_ref=other, text_content="A specific negative observation.", idempotency_key="input")
         human.submit_human_guidance(quest_ref=other, original_text="Retain the negative result.", idempotency_key="guide")
         channel = _channel(runtime, _external_context(_scope(runtime, quest_ref=current)))
-        directory = _accepted(_call(runtime, channel, "human_request.read", source_quest_ref=other))
-        summary = json.loads(directory["text"])
-        original = follow(runtime, channel, summary["research_inputs"]["items"][0]["reader"])
+        inputs_page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="inputs", source_quest_ref=other))
+        original = follow(runtime, channel, inputs_page["items"][0]["reader"])
         assert json.loads(original["text"])["text"] == "A specific negative observation."
-        guidance = follow(runtime, channel, summary["formal_guidance_reader"])
-        exact = follow(runtime, channel, json.loads(guidance["text"])["items"][0]["reader"])
+        guidance = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="guidance", source_quest_ref=other))
+        exact = follow(runtime, channel, guidance["items"][0]["reader"])
         assert "Retain the negative result." in exact["text"]
     finally:
         runtime.close()

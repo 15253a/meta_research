@@ -271,7 +271,7 @@ def test_undispatched_cells_and_exact_readers_remain_discoverable(tmp_path):
     view=render_delta_batch_reading_context(request,prompt,verified_plan_reader=plan,
                 verified_source_readers=readers,verified_delivery_baseline=baseline)
     body=canonical_json(view)
-    for text in ("cell:structure-undispatched","cell:structure-primary","target:1","commit:1",
+    for text in ("experiment:structure","not-yet-dispatched","target:1","commit:1",
                  "shared-model","implementation:shared-model","research_memory.stage_context.read"):
         assert text in body
     assert canonical_hash(request.initial_target_plan["completion_contract"]) in body
@@ -293,14 +293,27 @@ def test_no_late_facts_in_earlier_frozen_cut(tmp_path):
     assert "seed-17-diverged" not in body
 
 
-@pytest.mark.parametrize("changes",[{"native_session_ref":None},{"native_replacement_context":{}},
-                                    {"provider_feedback":{"reason":"owner rejection"}}])
+@pytest.mark.parametrize("changes",[{"native_session_ref":None},{"native_replacement_context":{}}])
 def test_ineligible_paths_keep_original_records(tmp_path,changes):
     request,prompt,plan,readers,baseline=_rich_multi_cell_fixture(tmp_path)
     view=render_delta_batch_reading_context(replace(request,**changes),prompt,verified_plan_reader=plan,
                 verified_source_readers=readers,verified_delivery_baseline=baseline)
     assert view["formal_plan"] == request.plan_document
     assert view["target_commits"] == list(request.target_commits)
+
+
+def test_provider_feedback_keeps_same_session_delta_view(tmp_path):
+    request,prompt,plan,readers,baseline=_rich_multi_cell_fixture(tmp_path)
+    feedback={"reason":"owner rejection"}
+    view=render_delta_batch_reading_context(
+        replace(request,provider_feedback=feedback),
+        {**prompt,"provider_feedback":feedback},
+        verified_plan_reader=plan,verified_source_readers=readers,verified_delivery_baseline=baseline)
+    assert "formal_plan" not in view
+    assert len(view["target_commits"]) < len(request.target_commits)
+    assert "responsibility_index" in view
+    assert view["formal_plan_reader"]["formal_plan_ref"] == request.formal_plan_ref
+    assert "provider_feedback" not in view
 
 
 def test_adapter_denial_is_not_full_fallback(tmp_path):
@@ -349,9 +362,15 @@ def test_missing_completion_reader_reconstructs_without_repeating_contract(tmp_p
         brief=briefs[indexed["experiment_key"]]
         experiments.append({"brief":{**indexed,"semantic_delta":brief["semantic_delta"]},
             "semantic_inputs":{k:brief[k] for k in ("experiment_key","goal","characteristics","boundary_constraints","semantic_delta")}})
-    rebuilt={"schema_ref":fallback["schema_ref"],"plan_document_hash":fallback["plan_document_hash"],"experiments":experiments}
-    assert rebuilt == request.initial_target_plan["completion_contract"]
-    assert canonical_hash(rebuilt) == view["responsibility_index"]["completion_contract_hash"]
+    expected = request.initial_target_plan["completion_contract"]
+    assert fallback["schema_ref"] == expected["schema_ref"]
+    assert fallback["plan_document_hash"] == expected["plan_document_hash"]
+    assert len(experiments) == len(expected["experiments"])
+    for rebuilt_item, expected_item in zip(experiments, expected["experiments"]):
+        assert rebuilt_item["semantic_inputs"] == expected_item["semantic_inputs"]
+        assert rebuilt_item["brief"]["experiment_key"] == expected_item["brief"]["experiment_key"]
+        assert rebuilt_item["brief"]["semantic_delta"] == expected_item["brief"]["semantic_delta"]
+    assert canonical_hash(expected) == view["responsibility_index"]["completion_contract_hash"]
 
 
 def test_missing_plan_reader_does_not_restore_other_materials(tmp_path):

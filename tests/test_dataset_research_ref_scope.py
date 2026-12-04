@@ -4,7 +4,7 @@ from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict
 from meta_research.semantic_mcp import SemanticMcpGateway
-from meta_research.semantic_owner_gateway import _dataset_operations
+from meta_research.semantic_owner_gateway import _dataset_operations, effects_reconcile_operation
 from meta_research.target_run_finalizer import TargetRunFinalizer
 from test_formal_run_snapshots import _scenario
 from test_research_notes_and_call_observations import _SystemEvidenceReader
@@ -28,6 +28,13 @@ def accepted_research(tmp_path_factory):
         bundle_skill_provider=_CurrentBindingBundleSkill(),
         harness_adapters=(bundle_fixtures._FullConformanceAdapter("codex"),),
         power_inhibitor=bundle_fixtures._TogglePowerInhibitor())
+    runtime.owners.research_memory.accept_implementation_content(
+        source_ref="source:rare-morphology-comparison",
+        exact_version_ref="source-version:rare-morphology-comparison",
+        implementation_revision_ref="implementation:rare-morphology-comparison",
+        verification_evidence_ref="source-pin:rare-morphology-comparison",
+        idempotency_key="accept-rare-morphology-impl",
+    )
     runtime, lifecycle, memory, handle, evidence, _ = _scenario(path, runtime=runtime)
     finalizer = TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
         workspace_resolver=runtime.target_run_authorities.agent_runtime,
@@ -86,10 +93,16 @@ def _counts(runtime):
 def test_all_research_lineages_require_same_quest(accepted_research, action, boundary):
     runtime, own, foreign, source, derived, refs = accepted_research
     graph = runtime.owners.research_graph
-    gateway = SemanticMcpGateway(_dataset_operations(graph, runtime.owners.agent_runtime))
+    gateway = SemanticMcpGateway((
+        *_dataset_operations(graph, runtime.owners.agent_runtime),
+        effects_reconcile_operation(
+            agent_runtime=runtime.owners.agent_runtime,
+            research_graph=graph,
+        ),
+    ))
     channels = {question.quest_ref: _channel(gateway, _scope(runtime,
         quest_ref=question.quest_ref, run_ref=f"{boundary}-{action}-{label}",
-        root_ref=f"{boundary}-{action}-{label}-root"))
+        root_ref=f"{boundary}-{action}-{label}-root", root_kind="idea"))
         for label, question in (("own", own), ("foreign", foreign))}
     for kind, ref in refs.items():
         arguments = _arguments(action, own, source, derived, ref)

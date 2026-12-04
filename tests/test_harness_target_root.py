@@ -779,7 +779,7 @@ def test_target_request_from_pre_union_catalog_survives_catalog_extension(
             )
         )
     )
-    assert legacy_operation_ids != TARGET_ROOT_SEMANTIC_OPERATION_IDS
+    assert legacy_operation_ids == TARGET_ROOT_SEMANTIC_OPERATION_IDS
     legacy_request = replace(
         request, required_operation_ids=legacy_operation_ids
     )
@@ -840,7 +840,13 @@ def test_target_pre_union_binding_reuses_unchanged_operation_bindings(
         full_conformance_binding=binding,
         full_conformance_binding_hash=canonical_hash(binding),
     )
-    runtime._verify_target_runtime_binding_is_current(legacy_request)
+    # Slice 1 converged Target back from the temporary union catalog to its
+    # role-scoped catalog, so legacy_operation_ids now equals the active
+    # Target catalog and catalog-hash drift is rejected on resume.
+    with pytest.raises(
+        HarnessAdmissionError, match="target_harness_runtime_binding_drift"
+    ):
+        runtime._verify_target_runtime_binding_is_current(legacy_request)
 
 
 def test_target_resume_rejects_current_operation_binding_hash_drift(
@@ -1194,7 +1200,7 @@ def test_suspended_root_keeps_bearer_only_for_mcp_and_lost_ack_reconcile(
     ordinary_operation = next(
         operation_id
         for operation_id in BUNDLE_ROOT_SEMANTIC_OPERATION_IDS
-        if not operation_id.startswith("human_request.")
+        if not operation_id.startswith(("human_request.", "effects.", "tools."))
     )
 
     verifier.current = False
@@ -1209,8 +1215,10 @@ def test_suspended_root_keeps_bearer_only_for_mcp_and_lost_ack_reconcile(
         },
         mcp_session_id="suspended-root",
     )
-    assert denied == 401
-    assert verifier.reconcile_root_kinds == []
+    assert denied == 200
+    assert _payload["result"]["isError"] is True
+    assert _payload["result"]["structuredContent"]["code"] == "runtime_run_suspended"
+    assert verifier.reconcile_root_kinds == ["bundle"]
 
     listed, _payload, _ = runtime.dispatch_mcp_http(
         token,
@@ -1218,7 +1226,7 @@ def test_suspended_root_keeps_bearer_only_for_mcp_and_lost_ack_reconcile(
         mcp_session_id="suspended-root",
     )
     assert listed == 200
-    assert verifier.reconcile_root_kinds == ["bundle"]
+    assert verifier.reconcile_root_kinds == ["bundle", "bundle"]
 
     reconciled, _payload, _ = runtime.dispatch_mcp_http(
         token,
@@ -1227,14 +1235,14 @@ def test_suspended_root_keeps_bearer_only_for_mcp_and_lost_ack_reconcile(
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "human_request.open.reconcile",
+                "name": "effects.reconcile",
                 "arguments": {},
             },
         },
         mcp_session_id="suspended-root",
     )
     assert reconciled == 200
-    assert verifier.reconcile_root_kinds == ["bundle", "bundle"]
+    assert verifier.reconcile_root_kinds == ["bundle", "bundle", "bundle"]
 
     verifier.current = True
     resumed, _payload, _ = runtime.dispatch_mcp_http(
@@ -1273,7 +1281,7 @@ def test_suspended_root_can_reissue_exact_reconcile_channel_after_restart(
     ordinary_operation = next(
         operation_id
         for operation_id in BUNDLE_ROOT_SEMANTIC_OPERATION_IDS
-        if not operation_id.startswith("human_request.")
+        if not operation_id.startswith(("human_request.", "effects.", "tools."))
     )
 
     denied, _payload, _ = runtime.dispatch_mcp_http(
@@ -1286,7 +1294,9 @@ def test_suspended_root_can_reissue_exact_reconcile_channel_after_restart(
         },
         mcp_session_id="restarted-root",
     )
-    assert denied == 401
+    assert denied == 200
+    assert _payload["result"]["isError"] is True
+    assert _payload["result"]["structuredContent"]["code"] == "runtime_run_suspended"
 
     listed, _payload, _ = runtime.dispatch_mcp_http(
         channel.connection.token,
@@ -1302,7 +1312,7 @@ def test_suspended_root_can_reissue_exact_reconcile_channel_after_restart(
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "human_request.open.reconcile",
+                "name": "effects.reconcile",
                 "arguments": {},
             },
         },
@@ -1310,7 +1320,7 @@ def test_suspended_root_can_reissue_exact_reconcile_channel_after_restart(
     )
     assert reconciled == 200
     assert verifier.root_kinds == ["bundle"] * 4
-    assert verifier.reconcile_root_kinds == ["bundle", "bundle", "bundle"]
+    assert verifier.reconcile_root_kinds == ["bundle", "bundle", "bundle", "bundle"]
 
 
 def test_operation_tree_bearers_keep_exact_catalog_and_revocation_boundaries(

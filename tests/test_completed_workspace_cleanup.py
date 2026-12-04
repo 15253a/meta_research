@@ -69,6 +69,13 @@ def _cleanup_runtime(path, *, idea=None):
         bundle_skill=skills['bundle'], reasoning_skill=skills['reasoning'])
     for skill in skills.values():
         skill.runtime = runtime
+    runtime.owners.research_memory.accept_implementation_content(
+        source_ref="source:rare-morphology-comparison",
+        exact_version_ref="source-version:rare-morphology-comparison",
+        implementation_revision_ref="implementation:rare-morphology-comparison",
+        verification_evidence_ref="source-pin:rare-morphology-comparison",
+        idempotency_key="accept-rare-morphology-impl",
+    )
     runtime.cleanup_test_skills = skills
     return runtime
 

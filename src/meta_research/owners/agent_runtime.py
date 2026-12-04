@@ -1554,6 +1554,10 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         self, run_ref: str
     ) -> tuple[BundleDispatchDecision, ...]: ...
 
+    def bundle_dispatch_lineage_is_current(
+        self, *, run_ref: str, dispatch: BundleDispatchDecision
+    ) -> bool: ...
+
     def verify_bundle_replan_correction_source(
         self, *, run_ref: str, attempt_ref: str, fence_ref: str,
         graph_ref: str, decision_ref: str,
@@ -20470,6 +20474,21 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             ).all()
         return tuple(_bundle_dispatch_decision(row) for row in rows)
 
+    def bundle_dispatch_lineage_is_current(
+        self, *, run_ref: str, dispatch: BundleDispatchDecision
+    ) -> bool:
+        """Check whether a Bundle dispatch decision belongs to the current lineage."""
+        with self._database.read() as connection:
+            run = connection.execute(
+                text("SELECT * FROM ar_stage_runs WHERE run_ref = :run_ref"),
+                {"run_ref": run_ref},
+            ).first()
+            if run is None:
+                return False
+            return _target_frontier_dispatch_lineage_is_current(
+                connection, stage_run=run, dispatch=dispatch
+            )
+
     def verify_bundle_replan_correction_source(
         self, *, run_ref: str, attempt_ref: str, fence_ref: str,
         graph_ref: str, decision_ref: str,
@@ -25456,6 +25475,7 @@ def _target_frontier_dispatch_lineage_is_current(
     *,
     stage_run,
     dispatch,
+    allow_completed: bool = False,
 ) -> bool:
     """Keep an admitted Target current across verified Bundle replacements."""
 
@@ -25515,7 +25535,11 @@ def _target_frontier_dispatch_lineage_is_current(
             or (
                 head
                 and (attempt.status, fence.status)
-                not in {("running", "current"), ("executed", "submitted")}
+                not in (
+                    {("running", "current"), ("executed", "submitted"), ("completed", "completed")}
+                    if allow_completed and stage_run.status == "completed"
+                    else {("running", "current"), ("executed", "submitted")}
+                )
             )
             or (
                 not head
@@ -26728,8 +26752,9 @@ def _bundle_report_replan_decision(
     ).first()
     if run is None or (
         decision.graph_ref != graph_ref
-        or decision.attempt_ref != run.current_attempt_ref
-        or decision.fence_ref != run.current_fence_ref
+        or not _target_frontier_dispatch_lineage_is_current(
+            connection, stage_run=run, dispatch=decision, allow_completed=True
+        )
     ):
         return None
     return decision

@@ -89,13 +89,30 @@ def test_every_root_launch_pairs_six_discovery_entries_with_actual_tools(root_ki
         "research_memory.content.read",
     ):
         assert operation in instructions
+    for operation in (
+        "research_graph.questions.page",
+        "research_graph.literature.page",
+        "human_interaction.read",
+        "research_memory.content.read",
+    ):
         assert operation in available
+    assert "human_request.read" not in available
+    if root_kind != "deepfetch":
+        for operation in (
+            "research_graph.baselines.page",
+            "research_graph.datasets.page",
+            "research_graph.environments.page",
+        ):
+            assert operation in available
     for operation in (
         "research_graph.environments.register",
         "research_graph.environments.reference",
     ):
         assert operation in instructions
-        assert operation in available
+        if root_kind in {"idea", "plan", "bundle", "reasoning"}:
+            assert operation in available
+        else:
+            assert operation not in available
     assert "六入口" in instructions
 
 

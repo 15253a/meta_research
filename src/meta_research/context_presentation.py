@@ -29,11 +29,6 @@ _STAGE_SCIENTIFIC_INPUTS = {
     "plan": frozenset({"prior_accepted_bindings", "goal_revision_ref", "quest_goal_revision"}),  # The adapter supplies the exact IdeaSet once.
     "bundle": frozenset({"accepted_formal_plan_binding", "goal_revision_ref", "quest_goal_revision"}),
     "reasoning": frozenset({
-        "accepted_question_binding",
-        "research_context",
-        "upstream_stage_closure",
-        "current_target_evidence_closure",
-        "accepted_target_commit_closures",
         "prior_accepted_bindings",
         "plan_evidence_input",
     }),

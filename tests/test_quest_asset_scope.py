@@ -1,7 +1,7 @@
 from test_research_datasets import _runtime, _quest, _asset, _dataset, _version
 from test_dataset_effect_scope_recovery import _scope, _channel, _call
 from meta_research.semantic_mcp import SemanticMcpGateway
-from meta_research.semantic_owner_gateway import _dataset_operations
+from meta_research.semantic_owner_gateway import _dataset_operations, effects_reconcile_operation
 
 
 def test_quest_dataset_discovery_and_effects_require_existing_asset_origin(tmp_path):
@@ -16,9 +16,15 @@ def test_quest_dataset_discovery_and_effects_require_existing_asset_origin(tmp_p
         version = _version(graph, dataset, asset)
         graph.reference_dataset(dataset_version_ref=version["dataset_version_ref"],
                                 question_ref=one.question_ref, purpose="Reusable observations", idempotency_key="usage")
-        gateway = SemanticMcpGateway(_dataset_operations(graph, runtime.owners.agent_runtime))
-        own = _channel(gateway, _scope(runtime, quest_ref=one.quest_ref, run_ref="one", root_ref="one-root"))
-        foreign = _channel(gateway, _scope(runtime, quest_ref=two.quest_ref, run_ref="two", root_ref="two-root"))
+        gateway = SemanticMcpGateway((
+            *_dataset_operations(graph, runtime.owners.agent_runtime),
+            effects_reconcile_operation(
+                agent_runtime=runtime.owners.agent_runtime,
+                research_graph=graph,
+            ),
+        ))
+        own = _channel(gateway, _scope(runtime, quest_ref=one.quest_ref, run_ref="one", root_ref="one-root", root_kind="idea"))
+        foreign = _channel(gateway, _scope(runtime, quest_ref=two.quest_ref, run_ref="two", root_ref="two-root", root_kind="idea"))
         assert _call(gateway, own, "page", query="Qualitative")["structuredContent"]["items"][0]["dataset_ref"] == dataset["dataset_ref"]
         assert _call(gateway, foreign, "page", query="Qualitative")["structuredContent"]["items"] == []
         assert _call(gateway, foreign, "read", dataset_version_ref=version["dataset_version_ref"])["structuredContent"]["status"] == "not_found"

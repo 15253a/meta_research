@@ -3,14 +3,14 @@ import json
 
 import pytest
 
-from meta_research.semantic_mcp import SemanticCallContext, SemanticMcpGateway
+from meta_research.semantic_mcp import SemanticCallContext, SemanticMcpGateway, SemanticOperation
 from meta_research.target_run_semantic import target_run_semantic_operations
 from test_target_root_finalizer import _root_finalizer_fixture
 from test_dataset_effect_scope_recovery import _scope
 from test_root_workspace import _make, _external_context, _channel
 from test_public_plan_stage import _confirm_direct_quest
 from test_formal_run_snapshots import _scenario
-from meta_research.human_guidance_operations import human_guidance_operations
+from meta_research.human_guidance_operations import human_guidance_operations, reconcile_human_guidance
 from test_human_guidance_inboxes import _InboxIdea, _run_idea, _finish
 from test_root_human_request_lifecycle import _open_arguments
 
@@ -65,45 +65,6 @@ def test_target_progress_explains_mode_fields_and_same_grant_continues(tmp_path,
         runtime.close()
 
 
-def test_material_acquire_requires_one_source_before_recording_and_same_effect_can_continue(tmp_path):
-    source = tmp_path / "observation.txt"
-    source.write_text("Retained uncalibrated observation.\n")
-    runtime, _, _, handle, _, _ = _scenario(tmp_path)
-    try:
-        owner = runtime.owners.agent_runtime
-        owner.harness_runs.start_operation(run_ref=handle.target_run_ref,
-            operation_ref="material-diagnostic-turn", generation=1, invocation_hash="a" * 64, resume=False)
-        run = owner.harness_runs.query_target_run_by_ref(handle.target_run_ref)
-        context = SemanticCallContext(run.run_ref, run.attempt_ref, run.root_session_ref,
-            run.fence_ref, run.capability_binding_hash, "target", "target_root", "")
-        channel = _channel(runtime, context).connection
-        gateway = runtime.harnesses._gateway
-        command = {"effect_id": "original-acquisition", "description": "Acquire the reported observation."}
-        for invalid in ({}, {"selection": {}, "absolute_path": str(source)}):
-            rejected = _call(gateway, channel, "research_workspace.materials.acquire", **command, **invalid)
-            assert rejected["isError"]
-            error = rejected["structuredContent"]
-            assert error["code"] == "material_acquisition_source_invalid"
-            assert "exactly one" in error["details"]["message"]
-            assert all(name in error["details"]["message"] for name in ("selection", "absolute_path"))
-            assert error["details"]["execution_stage"] == "before_effect_reservation"
-            assert error["details"]["effect_status"] == "not_recorded"
-            absent = _call(gateway, channel, "research_workspace.materials.acquire.reconcile",
-                           effect_id=command["effect_id"])
-            assert absent["structuredContent"] == {"state": "absent"}
-
-        acquired = _call(gateway, channel, "research_workspace.materials.acquire",
-                         **command, absolute_path=str(source))
-        assert not acquired["isError"], acquired
-        assert len(acquired["structuredContent"]["references"]) == 1
-        reconciled = _call(gateway, channel, "research_workspace.materials.acquire.reconcile",
-                          effect_id=command["effect_id"])
-        assert reconciled["structuredContent"] == acquired["structuredContent"]
-        assert source.read_text() == "Retained uncalibrated observation.\n"
-    finally:
-        runtime.close()
-
-
 def test_guidance_read_names_missing_selection_before_effect_and_same_operation_continues(tmp_path):
     observed = {}
 
@@ -111,7 +72,33 @@ def test_guidance_read_names_missing_selection_before_effect_and_same_operation_
         cut = human.freeze_operation_guidance(operation)
         delivery, = cut.deliveries
         scope = operation.scope
-        operations = human_guidance_operations(human)
+        operations = (
+            *human_guidance_operations(human),
+            SemanticOperation(
+                "effects.reconcile",
+                "harness",
+                "Reconcile.",
+                lambda ctx, args: reconcile_human_guidance(
+                    human,
+                    ctx,
+                    kind="read",
+                    effect_id=str(args["effect_id"]),
+                    delivery_ref=args.get("delivery_ref"),
+                ),
+                {
+                    "type": "object",
+                    "properties": {
+                        "operation_id": {"type": "string", "minLength": 1},
+                        "effect_id": {"type": "string", "minLength": 1},
+                        "delivery_ref": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["operation_id", "effect_id"],
+                    "additionalProperties": False,
+                },
+                {"type": "object"},
+                access_mode="reconcile",
+            ),
+        )
         gateway = SemanticMcpGateway(operations)
         channel, _ = gateway.issue_channel(
             run_ref=scope.run_ref, attempt_ref=scope.attempt_ref,
@@ -122,12 +109,18 @@ def test_guidance_read_names_missing_selection_before_effect_and_same_operation_
         observed["errors"] = [
             _call(gateway, channel, "human_guidance.read", **{"effect_id": "original-read"}),
             _call(gateway, channel, "human_guidance.read", **{"offset": 1}),
-            _call(gateway, channel, "human_guidance.read.reconcile", **{"delivery_ref": delivery.delivery_ref}),
         ]
+        observed["reconcile_missing"] = _call(
+            gateway, channel, "effects.reconcile",
+            operation_id="human_guidance.read", delivery_ref=delivery.delivery_ref,
+        )
         observed["before"] = human.query_guidance_deliveries(observed["guide_ref"])
         command = {"delivery_ref": delivery.delivery_ref, "effect_id": "original-read"}
         observed["corrected"] = _call(gateway, channel, "human_guidance.read", **command)
-        observed["reconciled"] = _call(gateway, channel, "human_guidance.read.reconcile", **command)
+        observed["reconciled"] = _call(
+            gateway, channel, "effects.reconcile",
+            operation_id="human_guidance.read", **command,
+        )
 
     provider = _InboxIdea(primary, lambda human, operation: None)
     runtime, quest = _run_idea(tmp_path, provider)
@@ -136,16 +129,16 @@ def test_guidance_read_names_missing_selection_before_effect_and_same_operation_
             quest_ref=quest, original_text="Preserve the independent audit.", idempotency_key="diagnostic-guidance")
         observed["guide_ref"] = guide["constraint_ref"]
         _finish(runtime)
-        for rejected, code, field in zip(observed["errors"],
-                ("guidance_delivery_required", "guidance_delivery_required", "guidance_effect_id_invalid"),
-                ("delivery_ref", "delivery_ref", "effect_id")):
+        for rejected in observed["errors"]:
             assert rejected["isError"]
             error = rejected["structuredContent"]
-            assert error["code"] == code
-            assert field in error["details"]["message"]
+            assert error["code"] == "guidance_delivery_required"
+            assert "delivery_ref" in error["details"]["message"]
             assert error["details"]["execution_stage"] == "before_effect_lookup"
             assert error["details"]["effect_status"] == "unknown"
             assert error["details"]["call_execution"] == "not_started"
+        assert observed["reconcile_missing"]["isError"]
+        assert observed["reconcile_missing"]["structuredContent"]["code"] == "semantic_input_schema_mismatch"
         assert all(item["read_at"] is None for item in observed["before"])
         assert not observed["corrected"]["isError"]
         assert observed["corrected"]["structuredContent"]["original_text"] == "Preserve the independent audit."
@@ -182,19 +175,19 @@ def test_human_request_conditions_and_reader_selectors_explain_fields_on_same_ta
         request_ref = "request:selected"
         for arguments, code, field in (
                 ({"entry_kind": "responses"}, "research_help_selection_invalid", "request_ref"),
-                ({"constraint_ref": "guidance", "request_ref": request_ref}, "research_help_selection_invalid", "constraint_ref"),
-                ({"constraint_ref": "guidance", "response_ref": "response"}, "research_help_selection_invalid", "response_ref"),
-                ({"constraint_ref": "guidance", "cursor": "cursor"}, "research_help_selection_invalid", "cursor"),
-                ({"request_ref": request_ref, "cursor": "cursor"}, "research_help_cursor_invalid", "cursor")):
-            rejected = _call(gateway, channel, "human_request.read", **arguments)
+                ({"constraint_ref": "guidance", "request_ref": request_ref}, "research_help_selection_invalid", "request"),
+                ({"constraint_ref": "guidance", "response_ref": "response"}, "research_help_selection_invalid", "request"),
+                ({"entry_kind": "guidance", "constraint_ref": "guidance", "cursor": "cursor"}, "research_help_selection_invalid", "version_ref"),
+                ({"entry_kind": "requests", "request_ref": request_ref, "cursor": "cursor"}, "research_help_cursor_invalid", "cursor")):
+            rejected = _call(gateway, channel, "human_interaction.read", **arguments)
             assert rejected["isError"]
             error = rejected["structuredContent"]
             assert error["code"] == code
             assert field in error["details"]["message"]
             assert error["details"]["correction"]
-        corrected_read = _call(gateway, channel, "human_request.read")
+        corrected_read = _call(gateway, channel, "human_interaction.read")
         assert not corrected_read["isError"], corrected_read
-        assert json.loads(corrected_read["structuredContent"]["text"])["summary_only"] is True
+        assert corrected_read["structuredContent"]["entry_kind"] == "requests"
         opened = _call(gateway, channel, "human_request.open", **ordinary)
         assert not opened["isError"], opened
         assert opened["structuredContent"]["request_ref"]
@@ -203,6 +196,8 @@ def test_human_request_conditions_and_reader_selectors_explain_fields_on_same_ta
 
 
 def test_human_reader_reports_public_index_aliases_and_continues_exact_revision(tmp_path):
+    from meta_research.research_pagination import decode_page_cursor, encode_page_cursor
+
     runtime = _make(tmp_path / "runtime")
     try:
         quest = _confirm_direct_quest(runtime)["quest_ref"]
@@ -215,28 +210,28 @@ def test_human_reader_reports_public_index_aliases_and_continues_exact_revision(
         context = _external_context(_scope(runtime, quest_ref=quest))
         channel = _channel(runtime, context).connection
         gateway = runtime.harnesses._gateway
-        for selectors, offset_name, revision_name, section in (
-                ({"entry_kind": "guidance"}, "guidance_offset", "query_revision", None),
-                ({}, "input_offset", "input_query_revision", "research_inputs")):
-            first = _call(gateway, channel, "human_request.read", **selectors, limit=16384)
+        for entry_kind in ("guidance", "inputs"):
+            first = _call(gateway, channel, "human_interaction.read", entry_kind=entry_kind, limit=12)
             assert not first["isError"], first
-            value = json.loads(first["structuredContent"]["text"])
-            page = value if section is None else value[section]
-            assert page["next_offset"] == 12
-            rejected = _call(gateway, channel, "human_request.read", **selectors,
-                             **{offset_name: 12, revision_name: "0" * 64, "offset": 1})
+            page = first["structuredContent"]
+            assert page["next_cursor"] is not None
+            decoded = decode_page_cursor(page["next_cursor"])
+            stale_cursor = encode_page_cursor(
+                offset=int(decoded["offset"]),
+                query_revision="0" * 64,
+                extra={"entry_kind": entry_kind},
+            )
+            rejected = _call(gateway, channel, "human_interaction.read", entry_kind=entry_kind,
+                             limit=12, cursor=stale_cursor)
             assert rejected["isError"]
             error = rejected["structuredContent"]
             assert error["code"] == "research_query_changed"
-            assert error["details"]["path"] == [offset_name]
-            assert f"{offset_name}=0" in error["details"]["correction"]
-            assert "offset=0" in error["details"]["correction"]
-            assert revision_name in error["details"]["correction"]
-            continued = _call(gateway, channel, "human_request.read", **selectors,
-                              **{offset_name: 12, revision_name: page["query_revision"], "offset": 0})
+            assert error["details"]["path"] == ["cursor"]
+            assert error["details"]["correction"]
+            continued = _call(gateway, channel, "human_interaction.read", entry_kind=entry_kind,
+                              limit=12, cursor=page["next_cursor"])
             assert not continued["isError"], continued
-            value = json.loads(continued["structuredContent"]["text"])
-            last_page = value if section is None else value[section]
+            last_page = continued["structuredContent"]
             assert len(last_page["items"]) == 1
             assert last_page["query_revision"] == page["query_revision"]
     finally:
@@ -244,16 +239,11 @@ def test_human_reader_reports_public_index_aliases_and_continues_exact_revision(
 
 
 def test_asset_intake_explains_payload_and_source_fields_then_reuses_original_effect(tmp_path):
-    runtime, _, _, handle, _, _ = _scenario(tmp_path)
+    from test_stage_asset_intake import channel as intake_channel
+
+    runtime = _make(tmp_path / "runtime")
     try:
-        owner = runtime.owners.agent_runtime
-        owner.harness_runs.start_operation(run_ref=handle.target_run_ref,
-            operation_ref="asset-diagnostic-turn", generation=1, invocation_hash="a" * 64, resume=False)
-        run = owner.harness_runs.query_target_run_by_ref(handle.target_run_ref)
-        context = SemanticCallContext(run.run_ref, run.attempt_ref, run.root_session_ref,
-            run.fence_ref, run.capability_binding_hash, "target", "target_root", "")
-        channel = _channel(runtime, context).connection
-        gateway = runtime.harnesses._gateway
+        _, call_fn = intake_channel(runtime, stage_name="asset-diagnostic-turn")
         intake = {"source_kind": "text", "custody_mode": "managed", "display_name": "observation.txt"}
         for payload, code, field in (
                 ({}, "asset_source_payload_ambiguous", "exactly one"),
@@ -266,8 +256,8 @@ def test_asset_intake_explains_payload_and_source_fields_then_reuses_original_ef
                  "asset_source_selector_invalid", "reference_ref"),
                 ({"source_kind": "local_path", "source": {"kind": "other", "path": ""}},
                  "asset_source_selector_invalid", "kind")):
-            rejected = _call(gateway, channel, "research_memory.assets.intake",
-                             effect_id="original-intake", intake={**intake, **payload})
+            rejected = call_fn("research_memory.assets.intake",
+                               effect_id="original-intake", intake={**intake, **payload})
             assert rejected["isError"]
             error = rejected["structuredContent"]
             assert error["code"] == code
@@ -276,18 +266,22 @@ def test_asset_intake_explains_payload_and_source_fields_then_reuses_original_ef
             assert error["details"]["effect_status"] == "unknown"
             assert error["details"]["call_execution"] == "not_started"
         command = {"effect_id": "original-intake", "intake": {**intake, "text": "Retained reported observation.\n"}}
-        accepted = _call(gateway, channel, "research_memory.assets.intake", **command)
+        accepted = call_fn("research_memory.assets.intake", **command)
         assert not accepted["isError"], accepted
         assert accepted["structuredContent"]["status"] == "accepted"
-        malformed = _call(gateway, channel, "research_memory.assets.intake",
-                          effect_id=command["effect_id"], intake=intake)
+        malformed = call_fn("research_memory.assets.intake",
+                            effect_id=command["effect_id"], intake=intake)
         assert malformed["isError"]
         prior_error = malformed["structuredContent"]
         assert prior_error["code"] == "asset_source_payload_ambiguous"
         assert prior_error["details"]["call_execution"] == "not_started"
         assert prior_error["details"]["effect_status"] == "unknown"
         assert "original" in prior_error["details"]["correction"]
-        reconciled = _call(gateway, channel, "research_memory.assets.intake.reconcile", **command)
+        reconciled = call_fn(
+            "effects.reconcile",
+            operation_id="research_memory.assets.intake",
+            effect_id=command["effect_id"],
+        )
         assert reconciled["structuredContent"]["result"] == accepted["structuredContent"]
         asset = accepted["structuredContent"]["asset"]
         assert runtime.owners.research_memory.materialize_asset(asset["version_ref"]).content == b"Retained reported observation.\n"

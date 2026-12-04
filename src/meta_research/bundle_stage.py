@@ -303,7 +303,7 @@ class BundleStageWorker:
                 raise OwnerConflict("bundle_foreground_epoch_stale")
             accepted_formal_plan = eligible.accepted_formal_plan()
             accepted_idea_set = eligible.accepted_idea_set
-            creation_bases = getattr(self._research_memory, "creation_bases", None)
+            creation_bases = getattr(getattr(self, "_research_memory", None), "creation_bases", None)
             basis = (
                 creation_bases.for_question(
                     current.question.question_ref, current.question.quest_ref
@@ -387,8 +387,10 @@ class BundleStageWorker:
                         attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, runtime_binding=current_binding,
                         harness_authority=self._harnesses)
                 except OwnerConflict as error:
-                    self._observation = BundleObservation("failure", error.code, classification=getattr(error, "upstream_classification", None))
-                    return False
+                    if error.code != "bundle_runtime_refresh_not_ready":
+                        self._observation = BundleObservation("failure", error.code, classification=getattr(error, "upstream_classification", None))
+                        return False
+                    refreshed = False
                 if refreshed:
                     self._observation = BundleObservation("ready")
                     return True
@@ -541,6 +543,16 @@ class BundleStageWorker:
                     commit=commit,
                 )
                 return True
+        if run.completion is not None or run.status == "cancelled":
+            report_progress = self._advance_bundle_report_closure(
+                request=request,
+                run=run,
+                graph=graph,
+                formal_plan_content_receipt=formal_plan_content.receipt,
+                formal_plan_projection_receipt=formal_plan_projection.receipt,
+            )
+            assert report_progress is not None
+            return report_progress
         settlement = self._batch_settlement_state(graph, committed_refs)
         all_targets_settled = bool(settlement["all_settled"])
         # An unfinished strategy first initializes its proven replacement in
@@ -1372,7 +1384,13 @@ class BundleStageWorker:
         replan = decisions[-1] if decisions else None
         if (replan is not None and replan.action == "replan_required"
             and replan.graph_ref == graph.graph_ref):
-            if replan.attempt_ref == run.attempt_ref and replan.fence_ref == run.fence_ref:
+            lineage_checker = getattr(
+                self._agent_runtime, "bundle_dispatch_lineage_is_current", None
+            )
+            if (
+                (replan.attempt_ref == run.attempt_ref and replan.fence_ref == run.fence_ref)
+                or (callable(lineage_checker) and lineage_checker(run_ref=run.run_ref, dispatch=replan))
+            ):
                 # Stop expanding research while admitted work reaches its real
                 # terminal handoff.  Unlaunched Targets remain pending in the report.
                 for target in graph.targets:
@@ -2403,9 +2421,11 @@ class BundleStageWorker:
             frontier_by_target = {}
             observation_errors = {}
             for target in graph.targets:
-                if target.target_ref in commit_by_target:
-                    # Accepted results remain committed after their execution
-                    # fence retires; they no longer need an active frontier.
+                if target.target_ref in commit_by_target or (
+                    run is not None and (run.completion is not None or run.status == "cancelled")
+                ):
+                    # Accepted results (and settled terminal runs) no longer
+                    # need an active execution frontier.
                     frontier_by_target[target.target_ref] = None
                     continue
                 try:

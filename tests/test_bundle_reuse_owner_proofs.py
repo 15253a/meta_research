@@ -50,30 +50,12 @@ class _OwnerProofBundleSkill(_DeterministicBundleSkill):
         plan = super()._target_plan(request)
         accepted = self.accepted
         assert accepted is not None
-        source = plan["initial_strategy_update"]["candidates"][0]["candidate"][
-            "reuse_trace"
-        ]["tier_decisions"][0]["source_proofs"][0]
-        source["verification_receipt"] = {
-            "receipt_ref": (
-                "forged-source-receipt"
-                if self.forge_source_receipt
-                else accepted.source_verification_receipt.receipt_ref
-            ),
-            "subject_ref": accepted.source_verification_receipt.subject_ref,
-            "verified": True,
-            "currentness_known": True,
-            "current": True,
-        }
-        source["implementation_binding"]["content_hash_ref"] = (
-            accepted.content_hash_ref
+        candidate = plan["initial_strategy_update"]["candidates"][0]["candidate"]
+        candidate["implementation_revision_ref"] = (
+            "implementation:unverified-forged"
+            if self.forge_source_receipt
+            else accepted.implementation_revision_ref
         )
-        source["implementation_acceptance_receipt"] = {
-            "receipt_ref": accepted.content_acceptance_receipt.receipt_ref,
-            "subject_ref": accepted.content_acceptance_receipt.subject_ref,
-            "verified": True,
-            "currentness_known": True,
-            "current": True,
-        }
         return plan
 
 
@@ -87,11 +69,17 @@ def _accept_implementation(runtime):
     )
 
 
-def _install_accepted_target_commit(runtime, *, graph, target) -> str:
+def _install_accepted_target_commit(
+    runtime,
+    *,
+    graph,
+    target,
+    implementation_revision_ref: str | None = None,
+) -> str:
     """Install an issuer-valid commit row around the real accepted Target.
 
     TargetCommit measurement admission is independently covered by its public
-    suite.  This fixture keeps this test focused on the new eligibility seam
+    suite.  This fixture keeps this test focused on owner proof verification
     while still making RG re-read and validate the canonical Target, graph and
     TargetCommit receipt rather than trusting a caller-provided anchor label.
     """
@@ -100,6 +88,8 @@ def _install_accepted_target_commit(runtime, *, graph, target) -> str:
     target_run_ref = "target_run_owner_reuse_anchor"
     evaluation_attempt_ref = "evaluation_attempt_owner_reuse_anchor"
     closure = {"schema_ref": "fixture/accepted-target-commit-closure/v1"}
+    if implementation_revision_ref is not None:
+        closure["implementation_revision_ref"] = implementation_revision_ref
     closure_hash = canonical_hash(closure)
     bindings = {
         "target_ref": target.target_ref,
@@ -185,7 +175,6 @@ def test_rm_content_receipts_keep_exact_subjects_and_survive_restart(
             runtime.owners.research_graph,
         )
         verifier.verify_reuse_source_receipt(
-            tier="mature-external",
             source_ref=external.source_ref,
             exact_version_ref=external.exact_version_ref,
             implementation_revision_ref=external.implementation_revision_ref,
@@ -195,14 +184,13 @@ def test_rm_content_receipts_keep_exact_subjects_and_survive_restart(
             receipt=_proof(external.source_verification_receipt),
         )
         with pytest.raises(
-            OwnerConflict, match="mature_external_source_proof_incomplete"
+            OwnerConflict, match="reuse_source_version_receipt_invalid"
         ):
             verifier.verify_reuse_source_receipt(
-                tier="mature-external",
                 source_ref=accepted.source_ref,
                 exact_version_ref=accepted.exact_version_ref,
                 implementation_revision_ref=accepted.implementation_revision_ref,
-                license_ref=None,
+                license_ref="license:mismatched",
                 source_content_hash_ref=None,
                 patch_ref=None,
                 receipt=_proof(accepted.source_verification_receipt),
@@ -221,7 +209,6 @@ def test_rm_content_receipts_keep_exact_subjects_and_survive_restart(
             restarted.owners.research_graph,
         )
         verifier.verify_reuse_source_receipt(
-            tier="self-implementation",
             source_ref=SOURCE_REF,
             exact_version_ref=VERSION_REF,
             implementation_revision_ref=IMPLEMENTATION_REF,
@@ -230,9 +217,20 @@ def test_rm_content_receipts_keep_exact_subjects_and_survive_restart(
             patch_ref=None,
             receipt=_proof(accepted.source_verification_receipt),
         )
+        verifier.verify_reuse_content_receipt(
+            source_ref=SOURCE_REF,
+            exact_version_ref=VERSION_REF,
+            implementation_revision_ref=IMPLEMENTATION_REF,
+            license_ref=None,
+            source_content_hash_ref=None,
+            patch_ref=None,
+            binding=ContentBindingProof(
+                IMPLEMENTATION_REF, accepted.content_hash_ref
+            ),
+            receipt=_proof(accepted.content_acceptance_receipt),
+        )
         with pytest.raises(OwnerConflict, match="implementation_content_receipt"):
             verifier.verify_reuse_content_receipt(
-                tier="self-implementation",
                 source_ref=SOURCE_REF,
                 exact_version_ref=VERSION_REF,
                 implementation_revision_ref=IMPLEMENTATION_REF,
@@ -305,6 +303,10 @@ def test_owner_verifier_rejects_before_rg_creates_any_target_row(
             raise AssertionError("forged source receipt reached RG Target creation")
         assert rejection is not None
         assert rejection.reason_code == "target_candidate_owner_proof_unverified"
+        assert any(
+            "target_candidate_implementation_revision_unverified" in line
+            for line in rejection.feedback
+        )
         with runtime._database.read() as connection:
             assert connection.execute(
                 text("SELECT COUNT(*) FROM rg_targets")
@@ -333,75 +335,58 @@ def test_rg_eligibility_is_content_bound_to_current_accepted_target_commit(
             )
         )
         graph, target, _run, _dispatch, _request = _ready_launch(runtime)
-        with pytest.raises(OwnerConflict, match="reuse_eligibility_anchor_invalid"):
-            runtime.owners.research_graph.accept_reuse_eligibility(
-                tier="accepted-local",
-                target_commit_ref="target_commit_missing",
-                source_ref=SOURCE_REF,
-                exact_version_ref=VERSION_REF,
-                implementation_revision_ref=IMPLEMENTATION_REF,
-                implementation_content_hash_ref=accepted.content_hash_ref,
-                idempotency_key="missing-anchor",
-            )
-        commit_ref = _install_accepted_target_commit(
-            runtime, graph=graph, target=target
-        )
-        eligibility = runtime.owners.research_graph.accept_reuse_eligibility(
-            tier="accepted-local",
-            target_commit_ref=commit_ref,
-            source_ref=SOURCE_REF,
-            exact_version_ref=VERSION_REF,
-            implementation_revision_ref=IMPLEMENTATION_REF,
-            implementation_content_hash_ref=accepted.content_hash_ref,
-            idempotency_key="accepted-local-eligibility",
-        )
-        assert eligibility.receipt.subject_ref == eligibility.payload_hash
-        assert eligibility.content_binding().content_hash_ref == eligibility.payload_hash
         verifier = BundleTargetCandidateOwnerProofVerifier(
             runtime.owners.research_memory,
             runtime.owners.research_graph,
         )
-        verifier.verify_reuse_eligibility_receipt(
-            tier="accepted-local",
-            source_ref=SOURCE_REF,
-            exact_version_ref=VERSION_REF,
-            implementation_revision_ref=IMPLEMENTATION_REF,
-            implementation_content_hash_ref=accepted.content_hash_ref,
-            eligibility_anchor_ref=commit_ref,
-            binding=eligibility.content_binding(),
-            receipt=_proof(eligibility.receipt),
-        )
-        with pytest.raises(OwnerConflict, match="reuse_eligibility_receipt_invalid"):
-            verifier.verify_reuse_eligibility_receipt(
-                tier="related-history",
-                source_ref=SOURCE_REF,
-                exact_version_ref=VERSION_REF,
-                implementation_revision_ref=IMPLEMENTATION_REF,
-                implementation_content_hash_ref=accepted.content_hash_ref,
-                eligibility_anchor_ref=commit_ref,
-                binding=eligibility.content_binding(),
-                receipt=_proof(eligibility.receipt),
+        with pytest.raises(
+            OwnerConflict,
+            match="target_candidate_implementation_revision_unverified",
+        ):
+            verifier.verify_implementation_revision_ref(
+                quest_ref=graph.quest_ref,
+                implementation_revision_ref="implementation:missing",
             )
-        eligibility_ref = eligibility.eligibility_ref
+        verifier.verify_implementation_revision_ref(
+            quest_ref=graph.quest_ref,
+            implementation_revision_ref=accepted.implementation_revision_ref,
+        )
+        rg_committed_impl = "implementation:rg-committed-v1"
+        _install_accepted_target_commit(
+            runtime,
+            graph=graph,
+            target=target,
+            implementation_revision_ref=rg_committed_impl,
+        )
+        verifier.verify_implementation_revision_ref(
+            quest_ref=graph.quest_ref,
+            implementation_revision_ref=rg_committed_impl,
+        )
+        with pytest.raises(
+            OwnerConflict,
+            match="target_candidate_implementation_revision_unverified",
+        ):
+            verifier.verify_implementation_revision_ref(
+                quest_ref="quest:foreign",
+                implementation_revision_ref=rg_committed_impl,
+            )
+        quest_ref = graph.quest_ref
     finally:
         runtime.close()
 
     restarted = build_production_runtime(prepare_data_root(data_root))
     try:
-        assert restarted.owners.research_graph.query_reuse_eligibility(
-            eligibility_ref
-        ) is not None
-        with restarted._database.write() as connection:
-            connection.execute(
-                text(
-                    "UPDATE rg_reuse_eligibilities SET source_ref = "
-                    "'source:tampered' WHERE eligibility_ref = :eligibility_ref"
-                ),
-                {"eligibility_ref": eligibility_ref},
-            )
-        with pytest.raises(OwnerConflict, match="reuse_eligibility_invalid"):
-            restarted.owners.research_graph.query_reuse_eligibility(
-                eligibility_ref
-            )
+        verifier = BundleTargetCandidateOwnerProofVerifier(
+            restarted.owners.research_memory,
+            restarted.owners.research_graph,
+        )
+        verifier.verify_implementation_revision_ref(
+            quest_ref=quest_ref,
+            implementation_revision_ref=IMPLEMENTATION_REF,
+        )
+        verifier.verify_implementation_revision_ref(
+            quest_ref=quest_ref,
+            implementation_revision_ref=rg_committed_impl,
+        )
     finally:
         restarted.close()

@@ -287,25 +287,11 @@ def create_semantic_owner_gateway(
                 ("human_collaboration", human_collaboration_snapshot),
             )
         ),
-        SemanticOperation(
-            semantic_operation_id="effects.reconcile",
-            owning_module="harness",
-            description=(
-                "Unified pure read-only effect reconciliation for all active write effects. "
-                "Supply the original operation_id and effect_id; pass optional predecessor_request_ref "
-                "only for human_request.open or delivery_ref only for human_guidance.read/feedback."
-            ),
-            input_schema=_effects_reconcile_input_schema(),
-            output_schema={"type": "object"},
-            access_mode="reconcile",
-            handler=lambda context, arguments: _dispatch_effects_reconcile(
-                context=context,
-                arguments=arguments,
-                agent_runtime=agent_runtime,
-                research_graph=research_graph,
-                research_memory=research_memory,
-                human_collaboration=human_collaboration,
-            ),
+        effects_reconcile_operation(
+            agent_runtime=agent_runtime,
+            research_graph=research_graph,
+            research_memory=research_memory,
+            human_collaboration=human_collaboration,
         ),
         SemanticOperation(
             semantic_operation_id="agent_runtime.host_compute.observe",
@@ -2206,6 +2192,37 @@ def _root_human_request_resolution(
         **({"delivery": selected["delivery"]} if "delivery" in selected else {}),
         **({"time_budget_approval": selected["time_budget_approval"]} if "time_budget_approval" in selected else {}),
     }
+
+
+def effects_reconcile_operation(
+    *,
+    agent_runtime: AgentRuntimeInterface | None = None,
+    research_graph: ResearchGraphInterface | None = None,
+    research_memory: ResearchMemoryInterface | None = None,
+    human_collaboration: HumanCollaborationInterface | None = None,
+) -> SemanticOperation:
+    """Build the unified read-only `effects.reconcile` SemanticOperation for a gateway."""
+
+    return SemanticOperation(
+        semantic_operation_id="effects.reconcile",
+        owning_module="harness",
+        description=(
+            "Unified pure read-only effect reconciliation for all active write effects. "
+            "Supply the original operation_id and effect_id; pass optional predecessor_request_ref "
+            "only for human_request.open or delivery_ref only for human_guidance.read/feedback."
+        ),
+        input_schema=_effects_reconcile_input_schema(),
+        output_schema={"type": "object"},
+        access_mode="reconcile",
+        handler=lambda context, arguments: _dispatch_effects_reconcile(
+            context=context,
+            arguments=arguments,
+            agent_runtime=agent_runtime,
+            research_graph=research_graph,
+            research_memory=research_memory,
+            human_collaboration=human_collaboration,
+        ),
+    )
 
 
 def _snapshot_operation(

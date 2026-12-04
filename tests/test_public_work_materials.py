@@ -162,12 +162,12 @@ def test_original_request_reference_is_readable_through_actual_root_and_child_mc
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, mcp_session_id=None)
         assert status == 200
         assert {item["name"] for item in catalog["result"]["tools"]} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
-        assert {"research_workspace.materials.discover", "research_workspace.materials.read"}.issubset({item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, channel.connection.token, purpose="RM")})
-        listed = _accepted(_call(runtime, channel, "research_workspace.materials.discover"))
-        assert [item["reference_ref"] for item in listed["references"]] == [reference_ref]
-        page = _accepted(_call(runtime, channel, "research_workspace.materials.discover", reference_ref=reference_ref))
+        assert {"human_interaction.read"}.issubset({item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, channel.connection.token, purpose="HC")})
+        listed = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials"))
+        assert [item["reference_ref"] for item in listed["items"]] == [reference_ref]
+        page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference_ref))
         entry = page["entries"][0]
-        child_arguments = {"reference_ref": reference_ref, "path": entry["path"], "observation_ref": entry["observation"]["observation_ref"], "max_bytes": 20}
+        child_arguments = {"entry_kind": "materials", "reference_ref": reference_ref, "path": entry["path"], "observation_ref": entry["observation"]["observation_ref"], "byte_limit": 20}
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
@@ -189,7 +189,7 @@ def call(payload):
 catalog = call({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
 assert {item['name'] for item in catalog['result']['tools']} == {'tools.catalog.page', 'tools.contracts.read', 'tools.call'}
 print(json.dumps(call({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
-    'params': {'name': 'tools.call', 'arguments': {'operation_id': 'research_workspace.materials.read', 'arguments': json.loads(arguments)}}})))
+    'params': {'name': 'tools.call', 'arguments': {'operation_id': 'human_interaction.read', 'arguments': json.loads(arguments)}}})))
 """
         output = subprocess.check_output([sys.executable, "-c", child, f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", channel.connection.token, json.dumps(child_arguments)], text=True, timeout=20)
         value = json.loads(output)["result"]["structuredContent"]
@@ -198,7 +198,7 @@ print(json.dumps(call({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
         thread.join(5)
         assert not thread.is_alive()
         foreign = _external_context(_scope(runtime, quest_ref="foreign-quest", run_ref="foreign-work", root_ref="foreign-root"))
-        denied = _call(runtime, _channel(runtime, foreign), "research_workspace.materials.read", **child_arguments)
+        denied = _call(runtime, _channel(runtime, foreign), "human_interaction.read", **child_arguments)
         assert denied["structuredContent"]["code"] == "material_not_visible"
         assert runtime.owners.human_collaboration.query_work_material(reference_ref)["read_ranges"][0]["bytes"] == 20
         assert runtime.owners.research_memory.query_snapshot() == before

@@ -487,7 +487,8 @@ class ResearchDatasetOwnerMixin:
                     verify_new()
                 ref = new_ref(key.removesuffix("_ref"))
                 now, receipt_ref = time.time(), new_ref("rg_dataset_receipt")
-                values = {key: ref, "payload_json": canonical_json(payload), "payload_hash": payload_hash,
+                payload_json = canonical_json(payload)
+                values = {key: ref, "payload_json": payload_json, "payload_hash": payload_hash,
                           "accepted_at": now, "receipt_ref": receipt_ref,
                           "receipt_hash": _receipt_hash(schema, ref, payload_hash, receipt_ref, now)}
                 for column in _INDEXED_FIELDS[operation]:
@@ -502,12 +503,13 @@ class ResearchDatasetOwnerMixin:
                     index_resource_selections(connection, "dataset_version", ref, payload["selections"])
                 connection.execute(text("UPDATE research_graph_state SET revision = revision + 1 WHERE singleton = 'owner'"))
                 self._feed.record(connection, f"research_graph.dataset_{operation}_accepted", {key: ref, "payload_hash": payload_hash})
-                result = {"schema_ref": schema, key: ref, **payload, "payload_hash": payload_hash,
+                canonical_payload = json.loads(payload_json)
+                result = {"schema_ref": schema, key: ref, **canonical_payload, "payload_hash": payload_hash,
                           "accepted_at": now, "receipt": _receipt(schema, ref, payload_hash, receipt_ref, now),
-                          "one_line": _dataset_one_line(operation, payload, ref)}
+                          "one_line": _dataset_one_line(operation, canonical_payload, ref)}
                 if operation == "register_version":
                     from meta_research.resource_selections import selection_readers
-                    result.update(selection_readers(payload, ref))
+                    result.update(selection_readers(canonical_payload, ref))
             connection.execute(text("INSERT INTO rg_dataset_commands (idempotency_key, operation, request_hash, result_ref, recorded_at) VALUES (:key, :operation, :hash, :ref, :now)"),
                                {"key": idempotency_key, "operation": operation, "hash": payload_hash, "ref": ref, "now": time.time()})
         return result

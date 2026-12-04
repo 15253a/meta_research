@@ -143,16 +143,17 @@ def _target_row(
 
 class _RecordingProofVerifier:
     def __init__(self) -> None:
-        self.calls: list[str] = []
+        self.calls: list[tuple[str, str, str]] = []
 
-    def verify_reuse_source_receipt(self, **_values) -> None:
-        self.calls.append("source")
-
-    def verify_reuse_content_receipt(self, **_values) -> None:
-        self.calls.append("content")
-
-    def verify_reuse_eligibility_receipt(self, **_values) -> None:
-        self.calls.append("eligibility")
+    def verify_implementation_revision_ref(
+        self,
+        *,
+        quest_ref: str,
+        implementation_revision_ref: str,
+    ) -> None:
+        self.calls.append(
+            ("implementation_revision", quest_ref, implementation_revision_ref)
+        )
 
 
 def test_append_proposal_preserves_the_exact_formal_strategy_update() -> None:
@@ -192,7 +193,6 @@ def test_owner_proof_verification_is_required_and_checks_all_three_proofs() -> N
         contract,
         "target-a",
         "cell-a",
-        tier="accepted-local",
     )
     update = strategy_update_from_dict(
         _update(1, [value], complete=True),
@@ -206,8 +206,14 @@ def test_owner_proof_verification_is_required_and_checks_all_three_proofs() -> N
         _verify_target_candidate_owner_proofs(update.candidates[0], None)
 
     verifier = _RecordingProofVerifier()
-    _verify_target_candidate_owner_proofs(update.candidates[0], verifier)
-    assert verifier.calls == ["source", "content", "eligibility"]
+    _verify_target_candidate_owner_proofs(
+        update.candidates[0],
+        verifier,
+        quest_ref="quest-1",
+    )
+    assert verifier.calls == [
+        ("implementation_revision", "quest-1", "implementation-target-a")
+    ]
 
 
 def test_generation_zero_can_be_formally_sealed_from_the_initial_update() -> None:

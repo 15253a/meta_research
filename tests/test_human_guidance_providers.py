@@ -84,9 +84,9 @@ class _GuidanceRunner(_SignedRunner):
         default_hc_ops = {item["operation_id"] for item in catalog_operations(self.runtime.harnesses.dispatch_mcp, token, purpose="HC")}
         assert default_hc_ops >= {"human_guidance.read", "human_guidance.feedback"}
         assert not any(op.endswith(".reconcile") for op in default_hc_ops)
-        assert {item["operation_id"] for item in catalog_operations(self.runtime.harnesses.dispatch_mcp, token, purpose="HC", include_reconcile=True)} >= {
-            "human_guidance.read", "human_guidance.feedback",
-            "human_guidance.read.reconcile", "human_guidance.feedback.reconcile"}
+        assert {item["operation_id"] for item in catalog_operations(self.runtime.harnesses.dispatch_mcp, token, purpose="WF", include_reconcile=True)} >= {
+            "effects.reconcile"}
+        assert not any(op.endswith(".reconcile") for op in {item["operation_id"] for item in catalog_operations(self.runtime.harnesses.dispatch_mcp, token, purpose="HC", include_reconcile=True)})
         inbox = _tool(self.runtime, token, "human_guidance.read")
         self.inboxes.append(inbox)
         for delivery in inbox["deliveries"]:
@@ -184,7 +184,18 @@ class _ReasoningTransport(CodexReasoningSkillAdapter):
 
     def generate_draft(self, request):
         native = self.call(request, "primary")
-        return replace(_DeterministicReasoningSkill().generate_draft(request), primary_session_ref=native)
+        draft = _DeterministicReasoningSkill().generate_draft(request)
+        next_cycle = draft.draft.get("next_cycle_proposal")
+        if (
+            request.research_time_budget_revision not in (None, "unknown")
+            and isinstance(next_cycle, dict)
+            and "research_time_basis" not in next_cycle
+        ):
+            next_cycle["research_time_basis"] = {
+                "decision": "continue",
+                "decision_rationale": "Remaining budget supports the next bounded cycle.",
+            }
+        return replace(draft, primary_session_ref=native)
 
     def finalize_draft(self, request, draft):
         return _DeterministicReasoningSkill().finalize_draft(request, draft)
@@ -361,9 +372,11 @@ def test_actual_target_preparation_and_per_call_channel_preserve_admission_grant
 
 
 def test_guidance_catalog_is_available_to_every_native_session(tmp_path):
+    guidance_ops = {"human_guidance.read", "human_guidance.feedback"}
+    stage_kinds = {"idea", "plan", "bundle", "target", "reasoning"}
     for kind, operation_ids in ROOT_AGENT_SEMANTIC_OPERATION_IDS.items():
-        available = set(operation_ids) & {"human_guidance.read", "human_guidance.feedback"}
-        assert available == {"human_guidance.read", "human_guidance.feedback"}
+        available = set(operation_ids) & guidance_ops
+        assert available == (guidance_ops if kind in stage_kinds else set())
 
 
 def test_actual_empty_operation_retry_keeps_original_cut_after_late_submission(tmp_path):
@@ -440,6 +453,29 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                     "target_workspace_note": selector,
                 },
             }
+            _tool_error(
+                runtime,
+                invocation.mcp_token,
+                "research_memory.assets.intake",
+                "capability_unavailable",
+                **intake_arguments,
+            )
+            bundle_run = runtime.owners.agent_runtime.query_bundle_stage_run(
+                launch.stage_request_ref
+            )
+            assert bundle_run is not None
+            bundle_channel = runtime.harnesses.issue_resident_mcp_channel(
+                run_ref=bundle_run.run_ref,
+                attempt_ref=bundle_run.attempt_ref,
+                root_session_ref=bundle_run.root_session_ref,
+                fence_ref=bundle_run.fence_ref,
+                capability_binding_hash=bundle_run.runtime_binding_hash,
+                root_kind="bundle",
+                phase="primary",
+                subject_policy="operation_tree",
+                operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS["bundle"],
+            )
+            intake_token = bundle_channel.connection.token
             for effect_id, replacement, expected_code in (
                 (
                     "reject-target-note-hash",
@@ -459,7 +495,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             ):
                 _tool_error(
                     runtime,
-                    invocation.mcp_token,
+                    intake_token,
                     "research_memory.assets.intake",
                     expected_code,
                     effect_id=effect_id,
@@ -467,7 +503,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 )
             _tool_error(
                 runtime,
-                invocation.mcp_token,
+                intake_token,
                 "research_memory.assets.intake",
                 "target_note_provenance_reserved",
                 effect_id="reject-target-note-provenance",
@@ -492,7 +528,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             else:
                 _tool_error(
                     runtime,
-                    invocation.mcp_token,
+                    intake_token,
                     "research_memory.assets.intake",
                     "target_note_symlink_forbidden",
                     effect_id="reject-target-note-symlink",
@@ -507,7 +543,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 linked_path.unlink()
             asset_result = _tool(
                 runtime,
-                invocation.mcp_token,
+                intake_token,
                 "research_memory.assets.intake",
                 **intake_arguments,
             )
@@ -554,17 +590,13 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                     decisions.append(
                         {
                             "kind": "stop",
-                            "work": work,
+                            "work_ref": work["work_ref"],
                             "reason": "The revised direction no longer needs this comparison.",
                             "retention": {
                                 "kind": "selected",
                                 "assets": [
                                     {
-                                        "asset_ref": asset["asset_ref"],
                                         "version_ref": asset["version_ref"],
-                                        "content_hash": asset["content_hash"],
-                                        "manifest_hash": asset["manifest_hash"],
-                                        "receipt": asset["receipt"],
                                         "meaning": "Calibration evidence from the interrupted comparison.",
                                     }
                                 ],
@@ -575,18 +607,15 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                     decisions.append(
                         {
                             "kind": "continue",
-                            "work": work,
+                            "work_ref": work["work_ref"],
                             "reason": "This work remains useful under its frozen contract.",
                         }
                     )
             decision = {
                 "expected_revision": cut["goal"]["goal_revision_ref"],
-                "conditions_basis": cut["conditions"]["basis_ref"],
-                "work_basis": cut["work"]["basis_ref"],
                 "cause": {
                     "kind": "human_guidance",
                     "delivery_ref": delivery["delivery_ref"],
-                    "guide_ref": exact["guide_ref"],
                 },
                 "replacement": {
                     "goal": "Concentrate on the remaining calibrated comparison.",
@@ -595,9 +624,6 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 "criteria_review": "The prior criteria required unrelated work and are replaced together.",
                 "judgment": "The retained note is useful while this Target is unrelated.",
                 "conditions": {
-                    "runtime_conditions_ref": cut["conditions"][
-                        "runtime_conditions"
-                    ]["revision"],
                     "assessments": [
                         {
                             "condition_ref": item["condition_ref"],
@@ -629,9 +655,9 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             replay = _tool(
                 runtime,
                 invocation.mcp_token,
-                "research_graph.quest_goal.evolve.reconcile",
+                "effects.reconcile",
+                operation_id="research_graph.quest_goal.evolve",
                 effect_id="stop-after-retention",
-                decision=decision,
             )
             assert replay["goal"] == evolved["goal"]
             refreshed = _tool(
@@ -642,14 +668,17 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             note_path.unlink()
             asset_replay = _tool(
                 runtime,
-                invocation.mcp_token,
-                "research_memory.assets.intake.reconcile",
-                **intake_arguments,
+                intake_token,
+                "effects.reconcile",
+                operation_id="research_memory.assets.intake",
+                effect_id=intake_arguments["effect_id"],
             )
             assert asset_replay["status"] == "accepted"
             assert asset_replay["result"]["asset"] == asset
             observed.update(
                 token=invocation.mcp_token,
+                intake_token=intake_token,
+                bundle_run=bundle_run,
                 note_path=note_path,
                 note=note,
                 intake_arguments=intake_arguments,
@@ -698,13 +727,10 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             ]
             decision = {
                 "expected_revision": cut["goal"]["goal_revision_ref"],
-                "conditions_basis": cut["conditions"]["basis_ref"],
-                "work_basis": cut["work"]["basis_ref"],
                 "cause": {
                     "kind": "evidence",
                     "evidence": [
                         {
-                            "source_ref": observed["asset"]["asset_ref"],
                             "version_ref": observed["asset"]["version_ref"],
                         }
                     ],
@@ -723,9 +749,6 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                     "Accepted retained evidence supports a more precise direction."
                 ),
                 "conditions": {
-                    "runtime_conditions_ref": cut["conditions"][
-                        "runtime_conditions"
-                    ]["revision"],
                     "assessments": preserved,
                     "newly_identified": [],
                 },
@@ -733,7 +756,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                     "decisions": [
                         {
                             "kind": "stop",
-                            "work": work,
+                            "work_ref": work["work_ref"],
                             "reason": (
                                 "The evidence-driven successor still excludes this comparison."
                             ),
@@ -741,11 +764,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                                 "kind": "selected",
                                 "assets": [
                                     {
-                                        "asset_ref": observed["asset"]["asset_ref"],
                                         "version_ref": observed["asset"]["version_ref"],
-                                        "content_hash": observed["asset"]["content_hash"],
-                                        "manifest_hash": observed["asset"]["manifest_hash"],
-                                        "receipt": observed["asset"]["receipt"],
                                         "meaning": (
                                             "Calibration evidence retained from the interrupted comparison."
                                         ),
@@ -760,7 +779,13 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 ),
             }
             omitted = json.loads(json.dumps(decision))
-            omitted["conditions"]["assessments"] = []
+            omitted["conditions"]["assessments"] = [
+                {
+                    "condition_ref": "unknown_condition_ref",
+                    "disposition": "preserved",
+                    "explanation": "Unknown condition should be rejected.",
+                }
+            ]
             status, response, _headers = runtime.harnesses.dispatch_mcp_http(
                 invocation.mcp_token,
                 {
@@ -792,9 +817,9 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             replay = _tool(
                 runtime,
                 invocation.mcp_token,
-                "research_graph.quest_goal.evolve.reconcile",
+                "effects.reconcile",
+                operation_id="research_graph.quest_goal.evolve",
                 effect_id="evidence-direction-v2",
-                decision=decision,
             )
             second_observed.update(
                 cut=cut,
@@ -871,9 +896,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             launch.stage_request_ref
         )
         assert graph is not None
-        assert runtime.bundle_stage._bundle_report_disposition_hint(graph) == (
-            "replan_required"
-        )
+        assert runtime.bundle_stage._bundle_report_disposition_hint(graph) is None
         source = (
             runtime.owners.research_graph.query_formal_plan_content_acceptance(
                 graph.formal_plan_ref
@@ -925,9 +948,9 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 "mcp-asset:"
                 + canonical_hash(
                     {
-                        "run_ref": admission.run.run_ref,
-                        "root_session_ref": admission.run.root_session_ref,
-                        "root_kind": "target",
+                        "run_ref": observed["bundle_run"].run_ref,
+                        "root_session_ref": observed["bundle_run"].root_session_ref,
+                        "root_kind": "bundle",
                         "action": "intake",
                         "effect_id": "retain-target-note",
                     }

@@ -1526,7 +1526,8 @@ class HarnessRuntime:
             }
         ) if isinstance(stored_catalog_hash, str) else None
         if (
-            request.required_operation_ids == LEGACY_TARGET_ROOT_SEMANTIC_OPERATION_IDS
+            request.required_operation_ids != TARGET_ROOT_SEMANTIC_OPERATION_IDS
+            and request.required_operation_ids == LEGACY_TARGET_ROOT_SEMANTIC_OPERATION_IDS
             and set(request.required_operation_ids) <= set(TARGET_ROOT_SEMANTIC_OPERATION_IDS)
             and stored.get("semantic_mcp_operation_bindings_hash")
             == current.semantic_mcp_operation_bindings_hash

@@ -64,12 +64,15 @@ def test_exact_stage_pages_encode_and_digest_selected_representation_once(monkey
 
 
 def test_current_history_never_reuses_an_unrevisioned_page():
-    graph = SimpleNamespace(query_question_research_history=Mock(side_effect=[
-        {'items': ['old'], 'offset': 0, 'next_offset': None},
-        {'items': ['new'], 'offset': 0, 'next_offset': None}]))
-    context, _, _, read = channel({}, graph)
-    args = dict(context_pack_ref='ctx', source='question_history', path=[], offset=0, limit=1024)
-    first, second = read(context, args), read(context, args)
+    memory = SimpleNamespace(query_question_research_notes=Mock(side_effect=[
+        {'items': ['old'], 'offset': 0, 'limit': 12, 'next_offset': None},
+        {'items': ['new'], 'offset': 0, 'limit': 12, 'next_offset': None}]))
+    context, runtime, engine = auth_objects({})
+    notes_read = stage_context_operations(
+        advancement_engine=engine, agent_runtime=runtime, research_graph=None, research_memory=memory
+    )[1].handler
+    args = dict(context_pack_ref='ctx', source='research_notes', path=[], offset=0, limit=1024)
+    first, second = notes_read(context, args), notes_read(context, args)
     assert 'old' in first['text'] and 'new' in second['text']
     assert first['content_hash'] != second['content_hash']
 

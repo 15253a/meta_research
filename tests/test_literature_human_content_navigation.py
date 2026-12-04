@@ -99,9 +99,9 @@ def test_human_input_directory_asset_is_reachable_from_history(tmp_path):
         accepted = runtime.owners.human_collaboration.submit_research_input(quest_ref=q.quest_ref,
             text_content="Keep the original and appendix.", asset_bindings=[binding.as_dict()], idempotency_key="input")
         channel = _channel(runtime, _external_context(_scope(runtime, quest_ref=q.quest_ref)))
-        listing = json.loads(_accepted(_call(runtime, channel, "human_request.read"))["text"])
-        reader = listing["research_inputs"]["items"][0]["reader"]
-        exact = json.loads(_accepted(_call(runtime, channel, "research_memory.content.read", **reader))["text"])
+        listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="inputs"))
+        reader = listing["items"][0]["reader"]
+        exact = json.loads(_accepted(_call(runtime, channel, reader["operation_id"], **reader["arguments"]))["text"])
         assert exact["input_ref"] == accepted["input_ref"]
         returned = exact["asset_bindings"][0]
         assert returned["version_ref"] == binding.version_ref
@@ -124,16 +124,15 @@ def test_human_request_reply_directory_is_reachable_from_history(tmp_path):
         runtime.owners.human_collaboration.respond_to_human_request(opened["request_ref"],
             reply=ProvidedReply("Read both original files.", {}, (ServerReference(selection),)), idempotency_key="reply")
         channel = _channel(runtime, context)
-        listing = json.loads(_accepted(_call(runtime, channel, "human_request.read"))["text"])
+        listing = _accepted(_call(runtime, channel, "human_interaction.read"))
         reader = next(item for item in listing["items"] if item["request_ref"] == opened["request_ref"])["latest_response"]["reader"]
-        exact = json.loads(_accepted(_call(runtime, channel, reader["operation"],
-            **{key: value for key, value in reader.items() if key != "operation"}))["text"])
+        exact = json.loads(_accepted(_call(runtime, channel, reader["operation_id"], **reader["arguments"]))["text"])
         reference = exact["response"]["delivery"]["work_materials"][0]["reference_ref"]
-        directory = _accepted(_call(runtime, channel, "research_workspace.materials.discover", reference_ref=reference))
+        directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference))
         assert {entry["path"] for entry in directory["entries"]} == {"raw.txt", "notes.txt"}
         for entry in directory["entries"]:
-            read = _accepted(_call(runtime, channel, "research_workspace.materials.read", reference_ref=reference,
-                path=entry["path"], observation_ref=entry["observation"]["observation_ref"], max_bytes=1000))
+            read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference,
+                path=entry["path"], observation_ref=entry["observation"]["observation_ref"], byte_limit=1000))
             assert read["text"] == (original / entry["path"]).read_text()
     finally:
         runtime.close()
@@ -155,10 +154,9 @@ def test_human_request_uploaded_reply_is_readable_by_a_later_history_reader(tmp_
         context = _external_context(_scope(runtime, quest_ref=accepted["delivery"]["quest_ref"],
             run_ref="later-history-reader", root_ref="later-history-root"))
         channel = _channel(runtime, context)
-        listing = _json_call(runtime, channel, "human_request.read")
+        listing = _accepted(_call(runtime, channel, "human_interaction.read"))
         reader = next(item for item in listing["items"] if item["request_ref"] == opened["request_ref"])["latest_response"]["reader"]
-        exact = _json_call(runtime, channel, reader["operation"],
-            **{key: value for key, value in reader.items() if key != "operation"})
+        exact = _json_call(runtime, channel, reader["operation_id"], **reader["arguments"])
         upload = exact["response"]["delivery"]["uploaded_files"][0]
         visible = {item["workspace_ref"] for item in _directories(runtime, context)}
         assert upload["workspace_ref"] not in visible
@@ -166,7 +164,7 @@ def test_human_request_uploaded_reply_is_readable_by_a_later_history_reader(tmp_
         assert descriptor["path"] == "measurement.bin"
         assert _uploaded_bytes(runtime, channel, descriptor["reader"]) == literal
         from meta_research.owners.common import canonical_hash
-        assert canonical_hash(exact["response"]) == reader["version_ref"]
+        assert canonical_hash(exact["response"]) == reader["arguments"]["version_ref"]
     finally:
         runtime.close()
 
@@ -196,14 +194,13 @@ def test_human_guidance_and_input_original_directories_are_reachable_from_histor
         context = _external_context(_scope(runtime, quest_ref=q.quest_ref))
         channel = _channel(runtime, context)
         if kind == "guidance":
-            listing = _json_call(runtime, channel, "human_request.read", entry_kind="guidance")
+            listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="guidance"))
             reader = listing["items"][0]["reader"]
-            exact = _json_call(runtime, channel, reader["operation"],
-                **{key: value for key, value in reader.items() if key != "operation"})
+            exact = _json_call(runtime, channel, reader["operation_id"], **reader["arguments"])
         else:
-            listing = _json_call(runtime, channel, "human_request.read")
-            reader = listing["research_inputs"]["items"][0]["reader"]
-            exact = _json_call(runtime, channel, "research_memory.content.read", **reader)
+            listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="inputs"))
+            reader = listing["items"][0]["reader"]
+            exact = _json_call(runtime, channel, reader["operation_id"], **reader["arguments"])
         upload = exact["work_materials"][0]["uploads"][0]["file"]
         if kind == "guidance":
             visible = {item["workspace_ref"] for item in _directories(runtime, context)}
@@ -217,11 +214,11 @@ def test_human_guidance_and_input_original_directories_are_reachable_from_histor
         assert literal == b"\xffhuman measurement\x80"
         assert hashlib.sha256(literal).hexdigest() == upload["sha256"]
         reference = exact["work_materials"][0]["references"][0]["reference_ref"]
-        directory = _accepted(_call(runtime, channel, "research_workspace.materials.discover", reference_ref=reference))
+        directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference))
         assert {entry["path"] for entry in directory["entries"]} == {"raw.txt", "notes.txt"}
         for entry in directory["entries"]:
-            read = _accepted(_call(runtime, channel, "research_workspace.materials.read", reference_ref=reference,
-                path=entry["path"], observation_ref=entry["observation"]["observation_ref"], max_bytes=1000))
+            read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference,
+                path=entry["path"], observation_ref=entry["observation"]["observation_ref"], byte_limit=1000))
             assert read["text"] == (source / entry["path"]).read_text()
     finally:
         runtime.close()

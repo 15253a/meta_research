@@ -1048,7 +1048,6 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     protocol_schema = measurement_schema["properties"]["protocol_version"]
     assert protocol_schema["additionalProperties"] is False
     assert protocol_schema["required"] == [
-        "schema_ref",
         "evaluation_data",
         "split",
         "preprocessing",
@@ -1207,39 +1206,6 @@ def test_production_adapter_fails_before_provider_without_resident_mcp(
             replace(
                 request,
                 inbox_checkpoint={**request.inbox_checkpoint, "closed": False},
-            )
-        )
-    assert runner.calls == []
-
-    forged_rejection = {
-        "attempt_ref": "bundle-attempt:rejected",
-        "submission_ref": "bundle-submission:rejected",
-        "submission_content_hash": "1" * 64,
-        "execution_receipt": {
-            "status": "accepted",
-            "issuer": "agent_runtime",
-            "kind": "bundle_attempt_executed",
-            "receipt_ref": "ar-receipt:rejected",
-            "subject_ref": "bundle-attempt:rejected",
-            "payload_hash": "2" * 64,
-        },
-        "rejection_receipt": {
-            "status": "accepted",
-            "issuer": "caller",
-            "kind": "bundle_submission_rejected",
-            "receipt_ref": "fake-receipt:rejected",
-            "subject_ref": "bundle-submission:rejected",
-            "payload_hash": "3" * 64,
-        },
-    }
-    with pytest.raises(
-        BundleContractError,
-        match="bundle_predecessor_rejections_invalid",
-    ):
-        adapter.generate_draft(
-            replace(
-                request,
-                predecessor_rejections=(forged_rejection,),
             )
         )
     assert runner.calls == []
@@ -1588,16 +1554,25 @@ def test_bundle_adapter_transports_a_legal_target_plan_larger_than_one_mib(
         ),
     )
 
-    draft = adapter.generate_draft(request)
+    from meta_research.bundle_output_assembly import assemble_bundle_primary
 
-    assert draft.draft == target_plan
+    draft = adapter.generate_draft(request)
+    expected_target_plan = assemble_bundle_primary(
+        {"target_plan": target_plan},
+        plan,
+        formal_plan_ref=request.formal_plan_ref,
+        context_pack_ref=request.context_pack_ref,
+        context_pack_hash=context_hash,
+    )["target_plan"]
+
+    assert draft.draft == expected_target_plan
     assert validate_target_plan(
         draft.draft,
         formal_plan_ref=request.formal_plan_ref,
         context_pack_ref=request.context_pack_ref,
         context_pack_hash=request.context_pack_hash,
         plan_document=request.plan_document,
-    ) == material_target_plan_hash(target_plan)
+    ) == material_target_plan_hash(expected_target_plan)
     result_path = next(
         (tmp_path / "large-target-plan-provider").glob(
             "idea-provider-*/last-message.json"

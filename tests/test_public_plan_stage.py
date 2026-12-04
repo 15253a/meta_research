@@ -174,8 +174,6 @@ class _DeterministicPlanSkill:
     def _document(self, request: PlanSkillRequest) -> dict[str, object]:
         idea_ref = request.accepted_idea_set["candidates"][0]["candidate_key"]
         statement = "比较去噪条件对稀有形态保真的差异并报告反例边界。"
-        if self.reject_once and not request.owner_feedback:
-            statement = request.accepted_question_content["answer_shape"]
         obligation = {
             "obligation_key": "rare-morphology-comparison",
             "statement": statement,
@@ -238,7 +236,18 @@ class _DeterministicPlanSkill:
             "idea_set_ref": request.idea_set_ref,
             "context_pack_ref": request.context_pack_ref,
             "answer_contract": contract,
-            "evidence_accounting": [],
+            "evidence_accounting": (
+                [
+                    {
+                        "evidence_ref": "missing-evidence",
+                        "target_commit_ref": "missing-commit",
+                        "status": "not_used",
+                        "reason": "Trigger genuine RG domain rejection.",
+                    }
+                ]
+                if self.reject_once and not request.owner_feedback
+                else []
+            ),
             "evidence_reuse_set": evidence_reuse_set,
             "coverage": [coverage],
             "gap_set": [] if self.no_gap else ["rare-morphology-comparison"],

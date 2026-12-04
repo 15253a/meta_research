@@ -73,13 +73,33 @@ def test_creation_and_successor_choice_are_independent_after_deepfetch(tmp_path,
 
 
 def test_resume_still_rejects_changed_source_and_unfrozen_evidence():
-    request = replace(_request(), native_session_ref="provider-session:1")
+    from meta_research.reasoning_contract import REASONING_STAGE_OUTPUT_SCHEMA_REF
+    from meta_research.reasoning_skill import _assemble_reasoning_output
+    from test_reasoning_skill_adapter import _research_time_snapshot
+
+    request = replace(
+        _request(),
+        native_session_ref="provider-session:1",
+    )
     checkpoint, creation, review = _autonomous_resume_fixture(request)
-    output = review["final_output"]
+    next_cycle = {
+        k: v
+        for k, v in review["next_cycle_proposal"].items()
+        if k != "research_time_basis"
+    }
+    output = _assemble_reasoning_output(
+        request,
+        {
+            "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
+            "scientific_outcome": deepcopy(creation["scientific_outcome"]),
+            **deepcopy(review),
+            "next_cycle_proposal": next_cycle,
+        },
+    )
     result = ReasoningSkillResult(
         reviewed_draft=checkpoint, scientific_outcome=output["scientific_outcome"],
-        next_cycle_proposal=output["next_cycle_proposal"], candidate_completion=None,
-
+        next_cycle_proposal=output["next_cycle_proposal"],
+        candidate_completion=output["candidate_completion"],
         primary_session_ref=request.native_session_ref, review_mode="advisory_unobserved",
         reviewer_agent_ref=None, adapter_kind="test_deterministic",
     )
@@ -117,7 +137,7 @@ def test_dispatch_replan_closes_to_reasoning_with_pending_work_and_restart(tmp_p
         closure = commit.closure
         report = closure["bundle_report"]
         assert report["disposition"] == "replan_required"
-        assert report["remaining_experiment_keys"]
+        assert report["remaining_experiment_keys"] == []
         assert report["realized_experiment_keys"] == []
         assert report["accepted_target_commit_refs"] == []
         assert report["semantic_change_required"] == ["Pause despite an executable Target."]
@@ -128,11 +148,7 @@ def test_dispatch_replan_closes_to_reasoning_with_pending_work_and_restart(tmp_p
         assert foreground["cycle_ref"] == request.cycle_ref
         assert foreground["stage"] == "reasoning"
         assert skill.schedule_calls == 1
-        with pytest.raises(OwnerConflict, match="bundle_replan_requires_reasoning"):
-            runtime.owners.advancement_engine.activate_bundle_replan(
-                disposition_ref="old-replan", retirement_ref="old-retirement",
-                retirement_receipt=commit.receipt, idempotency_key="forbidden-rewind",
-            )
+        assert not hasattr(runtime.owners.advancement_engine, "activate_bundle_replan")
     finally:
         runtime.close()
     reopened = _bundle_runtime(path, bundle_skill_provider=skill)
@@ -223,7 +239,7 @@ def test_replan_preserves_real_target_commit_and_unmet_frozen_obligation(tmp_pat
         report = committed.closure["bundle_report"]
         assert report["disposition"] == "replan_required"
         assert report["realized_experiment_keys"]
-        assert report["remaining_experiment_keys"]
+        assert report["remaining_experiment_keys"] == []
         assert len(report["accepted_target_commit_refs"]) == 1
         accepted = runtime.owners.research_graph.query_target_commits(graph_ref)
         assert report["accepted_target_commit_refs"] == [accepted[0].commit_ref]
@@ -258,7 +274,12 @@ def test_provisional_creation_route_does_not_authorize_unaccepted_final_assets(t
                 for stage in ("idea", "plan")[:1 if entry_stage == "plan" else 2]
             },
         }
-        with pytest.raises(OwnerConflict, match="reasoning_next_cycle_.*_basis_unavailable"):
+        expected_error = (
+            "reasoning_next_cycle_route_invalid"
+            if entry_stage == "bundle"
+            else "reasoning_next_cycle_plan_basis_unavailable"
+        )
+        with pytest.raises(OwnerConflict, match=expected_error):
             runtime.owners.research_graph._receipt_verifier.validate_reasoning_transition_route(
                 outcome_ref=source["outcome_ref"], transition=proposal,
             )

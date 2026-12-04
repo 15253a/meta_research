@@ -3,9 +3,8 @@ from copy import deepcopy
 
 from sqlalchemy import text
 
-from meta_research.research_content import research_content_operations
 from meta_research.semantic_mcp import SemanticMcpGateway, ROOT_AGENT_DATASET_OPERATION_IDS
-from meta_research.semantic_owner_gateway import _dataset_operations
+from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
 from test_dataset_effect_scope_recovery import _scope
 from test_dataset_research_ref_scope import accepted_research
 
@@ -13,8 +12,8 @@ from test_dataset_research_ref_scope import accepted_research
 def _channel(gateway, scope):
     channel, _ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
         root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
-        capability_binding_hash=scope["runtime_binding_hash"], root_kind="companion", phase="primary",
-        operation_ids=(*ROOT_AGENT_DATASET_OPERATION_IDS, "research_memory.content.read"))
+        capability_binding_hash=scope["runtime_binding_hash"], root_kind="idea", phase="primary",
+        operation_ids=(*ROOT_AGENT_DATASET_OPERATION_IDS, "research_memory.content.read", "effects.reconcile"))
     return channel
 
 
@@ -38,9 +37,14 @@ def _counts(runtime):
 def test_native_formal_product_read_register_reference_and_reconcile(accepted_research):
     runtime, own, foreign, _, _, refs = accepted_research
     graph, memory, agent = runtime.owners.research_graph, runtime.owners.research_memory, runtime.owners.agent_runtime
-    gateway = SemanticMcpGateway((*_dataset_operations(graph, agent),
-        *research_content_operations(research_graph=graph, research_memory=memory, agent_runtime=agent)))
-    scope = _scope(runtime, quest_ref=own.quest_ref, run_ref="product-handoff", root_ref="product-handoff-root")
+    gateway = create_semantic_owner_gateway(
+        research_graph=graph,
+        agent_runtime=agent,
+        research_memory=memory,
+        advancement_engine_snapshot=lambda: runtime.owners.advancement_engine.query_snapshot(),
+        human_collaboration_snapshot=lambda: runtime.owners.human_collaboration.query_snapshot(),
+    )
+    scope = _scope(runtime, quest_ref=own.quest_ref, run_ref="product-handoff", root_ref="product-handoff-root", root_kind="idea")
     channel = _channel(gateway, scope)
     dataset = _accepted(_call(gateway, channel, "research_graph.datasets.register",
         effect_id="product-dataset", semantic_key="formal-output:bounded-observation",
@@ -80,7 +84,7 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
         **{**args, "source_ref": version["dataset_version_ref"]}))
     assert dataset_page["asset_binding"] == binding
     foreign_scope = _scope(runtime, quest_ref=foreign.quest_ref,
-        run_ref="foreign-product-handoff", root_ref="foreign-product-handoff-root")
+        run_ref="foreign-product-handoff", root_ref="foreign-product-handoff-root", root_kind="idea")
     foreign_channel = _channel(gateway, foreign_scope)
     before = _counts(runtime)
     denied = _call(gateway, foreign_channel, "research_memory.content.read", **args)
@@ -91,13 +95,16 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
     assert denied.get("isError") and "scope" in str(denied)
     assert _counts(runtime) == before
     next_scope = _scope(runtime, quest_ref=own.quest_ref, run_ref="product-handoff",
-        root_ref="product-handoff-root", generation=2)
+        root_ref="product-handoff-root", generation=2, root_kind="idea")
     assert _call(gateway, channel, "research_memory.content.read", **args).get("isError")
-    assert _call(gateway, channel, "research_graph.datasets.register_version.reconcile",
+    assert _call(gateway, channel, "effects.reconcile",
+        operation_id="research_graph.datasets.register_version",
         effect_id="exact-version").get("isError")
     current = _channel(gateway, next_scope)
-    assert _accepted(_call(gateway, current, "research_graph.datasets.register_version.reconcile",
+    assert _accepted(_call(gateway, current, "effects.reconcile",
+        operation_id="research_graph.datasets.register_version",
         effect_id="exact-version")) == registered
-    assert _accepted(_call(gateway, current, "research_graph.datasets.reference.reconcile",
+    assert _accepted(_call(gateway, current, "effects.reconcile",
+        operation_id="research_graph.datasets.reference",
         effect_id="exact-reference")) == reference
     assert _accepted(_call(gateway, current, "research_memory.content.read", **args))["asset_binding"] == binding

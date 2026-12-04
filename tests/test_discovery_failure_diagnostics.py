@@ -68,7 +68,7 @@ def test_dataset_read_requires_one_reference_and_preserves_owner_diagnosis(admit
     assert not restored['isError']
     assert restored['structuredContent']['status'] == 'accepted'
     assert restored['structuredContent']['result']['dataset_ref'] == ref
-    retained = _call(runtime, channel, 'research_graph.datasets.register.reconcile', effect_id='original-dataset')
+    retained = _call(runtime, channel, 'effects.reconcile', operation_id='research_graph.datasets.register', effect_id='original-dataset')
     assert retained['structuredContent']['result']['dataset_ref'] == ref
 
 
@@ -102,7 +102,7 @@ def test_literature_fulltext_diagnostic_preserves_actual_missing_status(admitted
         title='Abstract only', source='Supplied abstract', fulltext_status='obtained')
     details = failure(_call(runtime, channel, 'research_graph.literature.register', **submitted), 'literature_fulltext_binding_required')
     assert 'fulltext_status' in details['message'] and 'asset_bindings' in details['message']
-    absent = _call(runtime, channel, 'research_graph.literature.register.reconcile', effect_id=submitted['effect_id'])
+    absent = _call(runtime, channel, 'effects.reconcile', operation_id='research_graph.literature.register', effect_id=submitted['effect_id'])
     assert absent['structuredContent']['result'] is None
     accepted = _call(runtime, channel, 'research_graph.literature.register', **{**submitted, 'fulltext_status': 'missing'})
     assert not accepted['isError']

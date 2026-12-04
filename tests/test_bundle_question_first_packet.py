@@ -84,7 +84,8 @@ def test_bundle_rejection_resumes_original_root_without_repeating_question_or_pl
     assert "accepted_question=" not in prompt
     assert "provider_context_view=" not in prompt
     assert request.context_pack_ref in prompt
-    assert request.context_pack_hash in prompt
+    assert request.context_pack_hash not in prompt
+    assert request.context_pack["cycle_position"]["cycle_focus"] in prompt
     assert "research_memory.stage_context.read" in prompt
 
 

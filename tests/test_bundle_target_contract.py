@@ -679,12 +679,12 @@ def test_formal_wrapper_requires_explicit_owner_admission_risk() -> None:
         formal_target_candidate_from_dict(unknown, completion_contract=contract)
 
 
-def test_candidate_rejects_multi_cell_unknown_dependency_and_semantic_drift() -> None:
+def test_candidate_allows_multi_cell_and_rejects_unknown_dependency_and_semantic_drift() -> None:
     _, contract = _contract()
     multi = _candidate(contract, "target-a", "cell-a")
     multi["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-b"]
-    with pytest.raises(BundleTargetContractError, match="exactly_one_measurement_cell"):
-        formal_target_candidate_from_dict(multi, completion_contract=contract)
+    parsed_multi = formal_target_candidate_from_dict(multi, completion_contract=contract)
+    assert parsed_multi.candidate.measurement_unit_keys == ("cell-a", "cell-b")
 
     semantic_drift = _candidate(contract, "target-a", "cell-a")
     semantic_drift["semantic_inputs"][0]["goal"] = "缩小后的目标"
@@ -790,7 +790,7 @@ def test_rolling_initial_append_and_empty_seal_cover_exact_cells() -> None:
     assert restored == state
 
 
-def test_seal_rejects_partial_experiment_set_and_held_fixed_drift() -> None:
+def test_seal_allows_partial_experiment_set_and_varied_held_fixed_bindings() -> None:
     _, contract = _contract(second_experiment=True)
     partial = strategy_update_from_dict(
         _update(
@@ -803,12 +803,12 @@ def test_seal_rejects_partial_experiment_set_and_held_fixed_drift() -> None:
         ),
         completion_contract=contract,
     )
-    with pytest.raises(BundleTargetContractError, match="cell_coverage_invalid"):
-        apply_strategy_update(
-            start_rolling_strategy(contract),
-            partial,
-            completion_contract=contract,
-        )
+    sealed_partial = apply_strategy_update(
+        start_rolling_strategy(contract),
+        partial,
+        completion_contract=contract,
+    )
+    assert sealed_partial.strategy.strategy_complete is True
 
     _, one_contract = _contract()
     drift = strategy_update_from_dict(
@@ -832,12 +832,12 @@ def test_seal_rejects_partial_experiment_set_and_held_fixed_drift() -> None:
         ),
         completion_contract=one_contract,
     )
-    with pytest.raises(BundleTargetContractError, match="held_fixed_binding_drift"):
-        apply_strategy_update(
-            start_rolling_strategy(one_contract),
-            drift,
-            completion_contract=one_contract,
-        )
+    sealed_varied = apply_strategy_update(
+        start_rolling_strategy(one_contract),
+        drift,
+        completion_contract=one_contract,
+    )
+    assert sealed_varied.strategy.strategy_complete is True
 
 
 def test_durable_snapshot_cannot_shrink_candidates_to_claim_complete() -> None:

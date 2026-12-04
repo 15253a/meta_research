@@ -9,7 +9,11 @@ from sqlalchemy import text
 from meta_research.owners.common import OwnerConflict
 from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.semantic_mcp import ROOT_AGENT_DATASET_OPERATION_IDS, SemanticMcpGateway
-from meta_research.semantic_owner_gateway import _dataset_operations
+from meta_research.semantic_owner_gateway import (
+    _dataset_operations,
+    create_semantic_owner_gateway,
+    effects_reconcile_operation,
+)
 from test_public_research_asset_roles import _runtime
 
 
@@ -228,21 +232,33 @@ def test_dataset_mcp_effect_read_reconcile_and_stale_scope(runtime):
         if not state["valid"]:
             raise OwnerConflict("root_agent_human_request_scope_stale")
         return {"quest_ref": question.quest_ref}
-    agent = SimpleNamespace(verify_root_agent_runtime_scope=scope, verify_root_agent_human_request_reconcile_scope=scope)
-    gateway = SemanticMcpGateway(_dataset_operations(graph, agent))
+    agent = SimpleNamespace(
+        verify_root_agent_runtime_scope=scope,
+        verify_root_agent_human_request_reconcile_scope=scope,
+        query_snapshot=lambda: {},
+    )
+    gateway = create_semantic_owner_gateway(
+        research_graph=graph,
+        agent_runtime=agent,
+        advancement_engine_snapshot=lambda: {},
+        research_memory_snapshot=lambda: {},
+        human_collaboration_snapshot=lambda: {},
+    )
     channel, _binding = gateway.issue_channel(run_ref="run", attempt_ref="attempt", root_session_ref="root",
-        fence_ref="fence", capability_binding_hash="a" * 64, operation_ids=ROOT_AGENT_DATASET_OPERATION_IDS,
+        fence_ref="fence", capability_binding_hash="a" * 64,
+        operation_ids=(*ROOT_AGENT_DATASET_OPERATION_IDS, "effects.reconcile"),
         root_kind="idea", phase="execute")
     def call(operation, arguments):
+        name = operation if operation == "effects.reconcile" else "research_graph.datasets." + operation
         _, response = gateway.dispatch(channel.token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "research_graph.datasets." + operation, "arguments": arguments}})
+            "params": {"name": name, "arguments": arguments}})
         return response["result"]
     args = {"effect_id": "register", "semantic_key": "field:2026", "name": "Field observations",
             "meaning": "Human observations, no computed metric", "notes": "Preserve this handoff context"}
     first = call("register", args)
     assert not first.get("isError")
     accepted = first["structuredContent"]["result"]
-    assert call("register.reconcile", {"effect_id": "register"})["structuredContent"]["result"] == accepted
+    assert call("effects.reconcile", {"operation_id": "research_graph.datasets.register", "effect_id": "register"})["structuredContent"]["result"] == accepted
     # Own Quest immediately discovers its registered identity even before referencing.
     assert call("page", {"query": "observations"})["structuredContent"]["items"] == [accepted]
     binding = _asset(runtime)
@@ -250,12 +266,12 @@ def test_dataset_mcp_effect_read_reconcile_and_stale_scope(runtime):
     version = call("register_version", {"effect_id": "version", "dataset_ref": accepted["dataset_ref"],
         "version_label": "2026-observation", "meaning": "Collected by field observers",
         "selections": [{"asset_binding": binding.as_dict(), "path": None}], "notes": "Uncertain observations retained"})["structuredContent"]["result"]
-    assert call("register_version.reconcile", {"effect_id": "version"})["structuredContent"]["result"] == version
+    assert call("effects.reconcile", {"operation_id": "research_graph.datasets.register_version", "effect_id": "version"})["structuredContent"]["result"] == version
     usage = call("reference", {"effect_id": "use", "dataset_version_ref": version["dataset_version_ref"],
         "question_ref": question.question_ref, "purpose": "Compare interpretations", "notes": "Do not treat absence as certainty"})["structuredContent"]["result"]
     assert call("read", {"dataset_ref": accepted["dataset_ref"]})["structuredContent"]["result"]["notes"] == args["notes"]
     assert call("read", {"dataset_version_ref": version["dataset_version_ref"]})["structuredContent"]["result"]["asset_bindings"] == [binding.as_dict()]
-    assert call("reference.reconcile", {"effect_id": "use"})["structuredContent"]["result"] == usage
+    assert call("effects.reconcile", {"operation_id": "research_graph.datasets.reference", "effect_id": "use"})["structuredContent"]["result"] == usage
     assert call("page", {"question_ref": question.question_ref})["structuredContent"]["items"] == [usage]
     state["valid"] = False
     assert call("register", {**args, "effect_id": "stale"})["isError"]
@@ -267,9 +283,13 @@ def test_dataset_mcp_rejects_cross_quest_reference(runtime):
     question = _quest(runtime, "scope")
     version = _version(graph, _dataset(graph), _asset(runtime))
     agent = SimpleNamespace(verify_root_agent_runtime_scope=lambda **_kwargs: {"quest_ref": "unrelated"})
-    gateway = SemanticMcpGateway(_dataset_operations(graph, agent))
+    gateway = SemanticMcpGateway((
+        *_dataset_operations(graph, agent),
+        effects_reconcile_operation(agent_runtime=agent, research_graph=graph),
+    ))
     channel, _binding = gateway.issue_channel(run_ref="run", attempt_ref="attempt", root_session_ref="root",
-        fence_ref="fence", capability_binding_hash="a" * 64, operation_ids=ROOT_AGENT_DATASET_OPERATION_IDS,
+        fence_ref="fence", capability_binding_hash="a" * 64,
+        operation_ids=(*ROOT_AGENT_DATASET_OPERATION_IDS, "effects.reconcile"),
         root_kind="idea", phase="execute")
     _, response = gateway.dispatch(channel.token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "research_graph.datasets.reference", "arguments": {

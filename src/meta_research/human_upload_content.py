@@ -99,7 +99,11 @@ def _response_uploads(human, connection, quest_ref, source_ref, version_ref):
 
 
 def _uploads(human, *, quest_ref, source_ref, version_ref):
-    with human._database.read_snapshot() as connection:
+    database = getattr(human, "_database", None)
+    if database is None:
+        code = "material_receipt_invalid" if source_ref.startswith("soft_constraint_") else "human_response_spool_invalid"
+        return [], code
+    with database.read_snapshot() as connection:
         if source_ref.startswith("soft_constraint_"):
             uploads, code = _guidance_uploads(human, connection, quest_ref, source_ref, version_ref)
         else:

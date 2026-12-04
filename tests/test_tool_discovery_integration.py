@@ -114,7 +114,7 @@ def test_bundle_discovery_tracks_human_wait_and_same_root_resume(tmp_path):
             waiting_ids = {item["operation_id"] for item in waiting["items"]}
             assert waiting_ids < before_with_reconcile_ids
             assert {"tools.catalog.page", "tools.contracts.read",
-                    "human_request.open.reconcile"} <= waiting_ids
+                    "effects.reconcile"} <= waiting_ids
             assert reader not in waiting_ids
             assert "human_request.open" not in waiting_ids
             assert waiting["catalog_hash"] != before["catalog_hash"]
@@ -131,9 +131,9 @@ def test_bundle_discovery_tracks_human_wait_and_same_root_resume(tmp_path):
             assert listed.status_code == 200
             assert {tool["name"] for tool in listed.json()["result"]["tools"]} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
             contract = _structured(call("tools.contracts.read", {
-                "operation_id": "human_request.open.reconcile",
+                "operation_id": "effects.reconcile",
             }))
-            assert contract["name"] == "human_request.open.reconcile"
+            assert contract["name"] == "effects.reconcile"
             denied_contract = call("tools.contracts.read", {"operation_id": reader})
             assert denied_contract["isError"] is True
             assert denied_contract["structuredContent"]["code"] == "capability_unavailable"
@@ -141,17 +141,20 @@ def test_bundle_discovery_tracks_human_wait_and_same_root_resume(tmp_path):
                 "jsonrpc": "2.0", "id": 21, "method": "tools/call",
                 "params": {"name": "tools.call", "arguments": {"operation_id": reader, "arguments": {}}},
             })
-            assert denied_reader.status_code == 401
+            assert denied_reader.status_code == 200
+            assert denied_reader.json()["result"]["isError"] is True
+            assert denied_reader.json()["result"]["structuredContent"]["code"] == "runtime_run_suspended"
             for invalid_identity in ([], {}, None):
                 malformed = client.post("/mcp", headers=headers, json={
                     "jsonrpc": "2.0", "id": 23, "method": "tools/call",
                     "params": {"name": "tools.call", "arguments": {
                         "operation_id": invalid_identity, "arguments": {}}},
                 })
-                assert malformed.status_code == 401
-                assert malformed.json()["error"]["code"] == "mcp_channel_authentication_required"
-            reconciled = _structured(call("tools.call", {"operation_id": "human_request.open.reconcile",
-                "arguments": {"effect_id": "wait-for-required-material"}}))
+                assert malformed.status_code == 200
+                assert malformed.json()["result"]["isError"] is True
+                assert malformed.json()["result"]["structuredContent"]["code"] == "runtime_run_suspended"
+            reconciled = _structured(call("tools.call", {"operation_id": "effects.reconcile",
+                "arguments": {"operation_id": "human_request.open", "effect_id": "wait-for-required-material"}}))
             assert reconciled["request_ref"] == opened["request_ref"]
 
             # A real HC response releases this exact root without inventing a new grant.

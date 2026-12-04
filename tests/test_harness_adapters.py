@@ -2272,7 +2272,7 @@ def test_target_codex_invocation_is_workspace_write_and_profiles_it(
         provider_operation_timeout_seconds=300.0,
         root_kind="target",
         entry_path="recovery",
-        authorized_operation_ids=("agent_runtime.target_run.observe",),
+        authorized_operation_ids=("agent_runtime.target_run.progress",),
     )
     runner = _RecordedRunner(
         "codex",
@@ -2324,7 +2324,7 @@ def test_target_codex_invocation_is_workspace_write_and_profiles_it(
     assert diagnostics["provider_feature_inventory"]["features"]["plugins"] is True
     assert diagnostics["provider_feature_inventory"]["evidence_refs"]
     assert diagnostics["side_effect_authorization"]["operation_ids"] == [
-        "agent_runtime.target_run.observe"
+        "agent_runtime.target_run.progress"
     ]
 
 
@@ -2336,7 +2336,7 @@ def test_target_codex_reports_one_disabled_provider_feature_locally(
         target_workspace_ref="target-workspace:unsupported-plugin",
         working_directory=str(tmp_path.resolve()),
         root_kind="target",
-        authorized_operation_ids=("agent_runtime.target_run.observe",),
+        authorized_operation_ids=("agent_runtime.target_run.progress",),
     )
     runner = _RecordedRunner(
         "codex",
@@ -2365,7 +2365,7 @@ def test_target_codex_reports_one_disabled_provider_feature_locally(
     assert diagnostics["availability"]["shell"]["status"] == "available"
     assert diagnostics["usage"]["plugin"]["status"] == "not_used"
     assert diagnostics["side_effect_authorization"]["operation_ids"] == [
-        "agent_runtime.target_run.observe"
+        "agent_runtime.target_run.progress"
     ]
 
 

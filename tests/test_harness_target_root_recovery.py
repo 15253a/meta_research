@@ -215,10 +215,8 @@ class _TargetHumanRequestRunner:
                     "effect_id": "target-provider-human-request",
                     "request_kind": "offline_action",
                     "obligation": "Choose the safe offline action for this Target.",
-                    "business_purpose": "Resume this exact Target root task.",
                     "condition": {
                         "impact": "Only this Target task is paused.",
-                        "safe_response": "Decline or defer without secrets.",
                     },
                     "acceptance_conditions": [
                         "The response is bound to this exact request."
@@ -230,8 +228,11 @@ class _TargetHumanRequestRunner:
         else:
             result = self._tool_call(
                 token,
-                operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                arguments={"effect_id": "target-provider-human-request"},
+                operation_id="effects.reconcile",
+                arguments={
+                    "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                    "effect_id": "target-provider-human-request",
+                },
                 request_id=2,
             )
             resolution = result.get("resolution")

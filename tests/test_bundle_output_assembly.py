@@ -7,6 +7,7 @@ from copy import deepcopy
 import pytest
 from meta_research.bundle_output_assembly import assemble_bundle_primary, assemble_strategy_update
 from meta_research.bundle_target_contract import BundleTargetContractError
+from meta_research.owners.common import canonical_hash
 from test_bundle_skill_adapter import _plan_document, _target_plan
 
 
@@ -64,6 +65,10 @@ def test_assembly_copies_only_exact_plan_prose_and_keeps_root_choices():
     cand["candidate"]["measurement_unit_keys"] = [label]
     cand["candidate"]["held_fixed_bindings"] = []
     cand["measurement_contract"]["measurement_unit_key"] = label
+    cand["measurement_contract"]["checkpoint_policy"] = "optional"
+    cand["measurement_contract"]["result_schema_ref"] = canonical_hash(
+        cand["measurement_contract"]["result_schema"]
+    )
     for row in original["target_plan"]["completion_contract"]["experiments"]:
         row["brief"]["held_fixed_slots"] = []
         row["brief"]["required_measurement_unit_keys"] = []

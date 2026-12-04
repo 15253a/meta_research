@@ -4,7 +4,6 @@ from meta_research.web import create_app
 from guidance_confirmation_helpers import prepare_guidance_submission
 from test_public_human_reply_delivery import _login
 from test_root_workspace import _make, _channel, _call, _accepted, _context, _external_context
-from test_root_material_processing import _feedback
 from test_public_plan_stage import _confirm_direct_quest, _DeterministicIdeaSkill
 from test_dataset_effect_scope_recovery import _scope
 
@@ -38,15 +37,13 @@ def test_confirmed_material_scope_is_readable_and_retained_without_rebinding_the
                 assert provenance["assistant_understanding"]
                 assert provenance["preserve_conditions"] == []
                 assert reference["receiver"] == receiver
-                discovered = _accepted(_call(self.runtime, channel, "research_workspace.materials.discover",
-                    reference_ref=reference["reference_ref"]))
-                observation = discovered["entries"][0]["observation"]["observation_ref"]
-                treatment = _accepted(_call(self.runtime, channel, "research_workspace.materials.feedback",
-                    **_feedback(reference["reference_ref"], selections=[{
-                        "source": {"kind": "original_file", "path": "", "observation_ref": observation},
-                        "custody": "linked_local", "purpose": "Keep the supplied observation with its local guidance boundary."}])))
-                assert treatment["source_guidance"] == provenance
-                observed.update(reference=reference["reference_ref"], treatment=treatment,
+                listed = _accepted(_call(self.runtime, channel, "human_interaction.read", entry_kind="materials"))
+                item = next(entry for entry in listed["items"] if entry["reference_ref"] == reference["reference_ref"])
+                assert item["source_guidance"] == provenance
+                read_mat = _accepted(_call(self.runtime, channel, "human_interaction.read",
+                    entry_kind="materials", reference_ref=reference["reference_ref"], path=""))
+                assert read_mat["text"] == "Reported observation requiring independent calibration.\n"
+                observed.update(reference=reference["reference_ref"],
                     provenance=provenance, receiver=receiver)
             return super().generate_draft(request)
 
@@ -56,15 +53,14 @@ def test_confirmed_material_scope_is_readable_and_retained_without_rebinding_the
         observed["quest_ref"] = _confirm_direct_quest(runtime)["quest_ref"]
         for _ in range(8):
             runtime.idea_stage.process_once()
-            if "treatment" in observed:
+            if "reference" in observed:
                 break
-        assert "treatment" in observed
+        assert "reference" in observed
         successor = _external_context(_scope(runtime, quest_ref=observed["quest_ref"],
             run_ref="later-material-reader", root_ref="later-material-session"))
-        discovered = _accepted(_call(runtime, _channel(runtime, successor), "research_workspace.materials.discover"))
-        retained = next(item for item in discovered["retained_treatments"] if item["reference_ref"] == observed["reference"])
+        discovered = _accepted(_call(runtime, _channel(runtime, successor), "human_interaction.read", entry_kind="materials"))
+        retained = next(item for item in discovered["items"] if item["reference_ref"] == observed["reference"])
         assert retained["source_guidance"] == observed["provenance"]
-        assert retained["receiver"] == observed["receiver"]
-        assert observed["reference"] in [item["reference_ref"] for item in discovered["references"]]
+        assert observed["reference"] in [item["reference_ref"] for item in discovered["items"]]
     finally:
         runtime.close()

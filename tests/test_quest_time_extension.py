@@ -67,9 +67,7 @@ def test_original_root_requires_explicit_approval_then_consumes_new_allowance(tm
             arguments = {
                 "effect_id": "root-extension", "request_kind": "research_time_extension",
                 "obligation": "Allow one extra hour for verification.",
-                "business_purpose": "The negative pilot needs uncertainty checks before handoff.",
                 "condition": {"impact": "Without more time, hand off the pilot and its uncertainty.",
-                    "safe_response": "Explicitly approve an allowance or decline.",
                     "time_extension": {"budget_revision": budget["budget_revision"],
                                        "requested_additional_seconds": 3600}},
                 "acceptance_conditions": ["The approved allowance is applied to this Quest."],
@@ -115,8 +113,8 @@ def test_original_root_requires_explicit_approval_then_consumes_new_allowance(tm
             assert after_budget["used_seconds"] == 180.0
             assert after_budget["approved_seconds"] == budget["approved_seconds"] + 3600
             reconciled = _structured(_tool_call(client, headers,
-                operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                arguments={"effect_id": "root-extension"}, request_id=11))
+                operation_id="effects.reconcile",
+                arguments={"operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0], "effect_id": "root-extension"}, request_id=11))
             assert reconciled["resolution"]["time_budget_approval"] == approved["time_budget_approval"]
             retried = client.post(f"/api/v1/human-requests/{quote(request_ref, safe='')}/responses",
                                   headers=response_headers, json=response_body)
@@ -314,9 +312,9 @@ def test_declined_or_deferred_extension_returns_decision_to_original_root(tmp_pa
             opened = _structured(_tool_call(client, headers,
                 operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0], request_id=10, arguments={
                     "effect_id": "decline-extension", "request_kind": "research_time_extension",
-                    "obligation": "Allow verification time.", "business_purpose": "Need one more verification hour.",
+                    "obligation": "Allow verification time.",
                     "condition": {"impact": "Otherwise close with current uncertainty.",
-                        "safe_response": "Approve an allowance or decline.", "time_extension": {
+                        "time_extension": {
                             "budget_revision": before["budget_revision"], "requested_additional_seconds": 3600}},
                     "acceptance_conditions": ["A human-approved allowance is applied."],
                 }))
@@ -333,8 +331,8 @@ def test_declined_or_deferred_extension_returns_decision_to_original_root(tmp_pa
             assert budget["budget_revision"] == before["budget_revision"]
             assert budget["approved_seconds"] == before["approved_seconds"]
             reconciled = _structured(_tool_call(client, headers,
-                operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                arguments={"effect_id": "decline-extension"}, request_id=11))
+                operation_id="effects.reconcile",
+                arguments={"operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0], "effect_id": "decline-extension"}, request_id=11))
             assert reconciled["resolution"]["decision"] == decision
             assert "time_budget_approval" not in reconciled["resolution"]
     finally:

@@ -324,6 +324,14 @@ class _FakeTargetAgent:
             raise OwnerConflict("target_run_harness_identity_invalid")
         return handle
 
+    def query_target_progress(self, target_ref, *, target_run_ref, **_kwargs):
+        return {
+            "target_ref": target_ref,
+            "target_run_ref": target_run_ref,
+            "status": "running",
+            "streams": [],
+        }
+
 
 def _gateway():
     graph = _FakeResearchGraph()
@@ -428,6 +436,10 @@ def test_every_native_session_can_page_the_complete_live_catalog(root_kind):
     # unavailable operation is omitted from the callable catalog page.
     if root_kind == "deepfetch":
         expected.remove("deepfetch_source_action")
+    # _gateway() binds credentials=None and leaves writing env vars unset, so
+    # assistant.content.generate reports writing_model_unconfigured for target.
+    if root_kind == "target":
+        expected.remove("assistant.content.generate")
     assert seen == expected
     default_page = _call(gateway, connection, "tools.catalog.page", {"view": "operations", "limit": 100})
     assert default_page["isError"] is False
@@ -438,15 +450,21 @@ def test_every_native_session_can_page_the_complete_live_catalog(root_kind):
 
 def test_live_bundle_channel_gates_other_role_effect_and_reconcile():
     gateway, _graph, _memory, _runtime = _gateway()
-    connection = _issue(gateway, TARGET_ROOT_SEMANTIC_OPERATION_IDS, root_kind="target")
-    for operation_id in (
-        "research_graph.question_relations.record",
-        "research_graph.question_relations.record.reconcile",
-    ):
-        result = _call(gateway, connection, operation_id, {})
-        assert result["isError"] is True
-        assert result["structuredContent"]["code"] == "capability_unavailable"
-        assert result["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+    ungranted = _issue(gateway, TARGET_ROOT_SEMANTIC_OPERATION_IDS, root_kind="target")
+    denied = _call(gateway, ungranted, "research_graph.question_relations.record", {})
+    assert denied["isError"] is True
+    assert denied["structuredContent"]["code"] == "capability_unavailable"
+    assert denied["structuredContent"]["details"]["reason"] == "not_granted"
+
+    explicit = _issue(
+        gateway,
+        (*TARGET_ROOT_SEMANTIC_OPERATION_IDS, "research_graph.question_relations.record"),
+        root_kind="target",
+    )
+    owner_gated = _call(gateway, explicit, "research_graph.question_relations.record", {})
+    assert owner_gated["isError"] is True
+    assert owner_gated["structuredContent"]["code"] == "capability_unavailable"
+    assert owner_gated["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
 
 
 def test_external_content_generation_is_owner_gated_before_provider_call():
@@ -464,24 +482,39 @@ def test_external_content_generation_is_owner_gated_before_provider_call():
     )
     assert result["isError"] is True
     assert result["structuredContent"]["code"] == "capability_unavailable"
-    assert result["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+    assert "assistant.content.generate" not in ROOT_AGENT_SEMANTIC_OPERATION_IDS["deepfetch"]
+
+    explicit = _issue(
+        gateway,
+        (*ROOT_AGENT_SEMANTIC_OPERATION_IDS["deepfetch"], "assistant.content.generate"),
+        root_kind="deepfetch",
+    )
+    owner_gated = _call(
+        gateway,
+        explicit,
+        "assistant.content.generate",
+        {"messages": [{"role": "user", "content": "should not run"}]},
+    )
+    assert owner_gated["isError"] is True
+    assert owner_gated["structuredContent"]["code"] == "capability_unavailable"
+    assert owner_gated["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
 
 
 @pytest.mark.parametrize(
-    ("operation_id", "owner_kinds"),
+    ("operation_id", "owner_kinds", "caller_kind"),
     (
-        ("research_graph.plan_evidence.page", {"plan"}),
-        ("research_graph.reasoning_context.read", {"reasoning"}),
+        ("research_memory.stage_context.read", {"idea", "plan", "bundle", "reasoning"}, "target"),
+        ("agent_runtime.target_run.progress", {"target"}, "plan"),
     ),
 )
 def test_role_only_readers_report_owner_scope_before_handler(
-    operation_id, owner_kinds
+    operation_id, owner_kinds, caller_kind
 ):
     gateway, _graph, _memory, _runtime = _gateway()
     connection = _issue(
         gateway,
-        TARGET_ROOT_SEMANTIC_OPERATION_IDS,
-        root_kind="target",
+        (*ROOT_AGENT_SEMANTIC_OPERATION_IDS[caller_kind], operation_id),
+        root_kind=caller_kind,
     )
 
     contract = _call(
@@ -496,7 +529,7 @@ def test_role_only_readers_report_owner_scope_before_handler(
     for root_kind in owner_kinds:
         owner_connection = _issue(
             gateway,
-            TARGET_ROOT_SEMANTIC_OPERATION_IDS,
+            (*ROOT_AGENT_SEMANTIC_OPERATION_IDS[caller_kind], operation_id),
             root_kind=root_kind,
         )
         owner_contract = _call(
@@ -554,6 +587,7 @@ def test_rg_reader_output_contract_rejects_malformed_owner_return(
     operations = (
         *_baseline_operations(graph, runtime),
         *_dataset_operations(graph, runtime),
+        gateway._operations["effects.reconcile"],
     )
     malformed = tuple(
         replace(operation, handler=lambda _context, _arguments: {})
@@ -606,68 +640,39 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
     # These operations return Owner records or bounded research content directly.
     # Name each operation so a new unconstrained output cannot silently pass.
     owner_record_outputs = {
+        "effects.reconcile",
         "research_graph.quest_goal.read",
         "research_graph.quest_goal.evolve",
-        "research_graph.quest_goal.evolve.reconcile",
         "human_guidance.read",
-        "human_guidance.read.reconcile",
         "human_guidance.feedback",
-        "human_guidance.feedback.reconcile",
-        "research_workspace.materials.discover",
-        "research_workspace.materials.read",
         "research_memory.research_notes.read",
         "research_memory.stage_context.read",
         "research_memory.content.read",
         "research_memory.creation_basis.read",
-        "research_workspace.materials.acquire",
-        "research_workspace.materials.acquire.reconcile",
-        "research_workspace.materials.copy",
-        "research_workspace.materials.copy.reconcile",
-        "research_workspace.materials.feedback",
-        "research_workspace.materials.feedback.reconcile",
         "research_graph.literature.page",
         "research_graph.questions.page",
         "research_graph.question_history.read",
         "research_graph.question_relations.read",
         "research_graph.question_relations.record",
-        "research_graph.question_relations.record.reconcile",
         "human_interaction.read",
-        "human_request.responses.page",
-        "human_collaboration.inputs.page",
-        "human_collaboration.guidance.page",
-        "human_collaboration.guidance.treatments.page",
-        "research_graph.artifact_roles.adjust",
-        "research_graph.artifact_roles.adjust.reconcile",
         "agent_runtime.target_run.progress",
         "assistant.content.generate",
         "deepfetch_source_action",
-        *("research_memory.assets." + action for action in (
-            "page", "lifecycle", "current", "intake", "intake.reconcile",
-            "retire", "retire.reconcile",
-        )),
-        *("research_graph.datasets." + action for action in (
-            "register", "register.reconcile", "register_version",
-            "register_version.reconcile", "reference", "reference.reconcile",
-            "derive", "derive.reconcile",
-        )),
-        *("research_graph.literature." + action for action in (
-            "read", "register", "register.reconcile", "reference", "reference.reconcile",
-        )),
-        *("research_graph.environments." + action for action in (
-            "page", "read", "register", "register.reconcile", "reference",
-            "reference.reconcile",
-        )),
+        *("research_memory.assets." + action for action in ("page", "lifecycle", "intake")),
+        *("research_graph.datasets." + action for action in ("register", "register_version", "reference", "derive")),
+        *("research_graph.literature." + action for action in ("read", "register", "reference")),
+        *("research_graph.environments." + action for action in ("page", "read", "register", "reference")),
     }
     opaque_inputs = {
         "research_graph.literature.register": (("metadata",), ("asset_bindings", "items")),
         "research_graph.literature.reference": (("reading_bindings", "items"),),
         "research_graph.datasets.register": (("metadata",),),
         "research_graph.datasets.register_version": (
-            ("metadata",), ("asset_bindings", "items"),
+            ("metadata",),
             ("selections", "items", "asset_binding"),
         ),
         "research_graph.environments.register": (
-            ("metadata",), ("asset_bindings", "items"),
+            ("metadata",),
             ("selections", "items", "asset_binding"),
         ),
         "research_memory.assets.intake": (
@@ -675,13 +680,6 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
             ("intake", "provenance"),
             ("intake", "change", "evidence_bindings", "items"),
         ),
-        "research_memory.assets.intake.reconcile": (
-            ("intake", "source"),
-            ("intake", "provenance"),
-            ("intake", "change", "evidence_bindings", "items"),
-        ),
-        "research_workspace.materials.acquire": (("selection",),),
-        "research_workspace.materials.acquire.reconcile": (("selection",),),
         "deepfetch_source_action": (("arguments",),),
     }
 
@@ -690,10 +688,7 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
             # Metadata/provenance and exact Owner-issued asset bindings are
             # content payloads; their surrounding command remains closed.
             assert_closed(tool["inputSchema"], opaque_inputs.get(tool["name"], ()))
-            if tool["name"] in {
-                "research_memory.assets.intake",
-                "research_memory.assets.intake.reconcile",
-            }:
+            if tool["name"] == "research_memory.assets.intake":
                 intake = tool["inputSchema"]["properties"]["intake"]
                 binding = intake["properties"]["change"]["properties"]["evidence_bindings"]["items"]
                 assert set(binding["properties"]) == set(binding["required"]) == {
@@ -709,9 +704,6 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
                 # HumanRequest has a fixed receipt/scope envelope around the
                 # human's open-ended resolution facts; keep checking that envelope.
                 dynamic_output_paths = {
-                    "research_graph.plan_evidence.page": (
-                        ("page",), ("evidence_catalog", "items"),
-                    ),
                     "research_graph.baselines.page": (("items", "items"),),
                     "research_graph.baselines.read": (("result",),),
                     "research_graph.target_formal_results.read": (
@@ -720,19 +712,6 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
                     "research_graph.formal_results.read": (("result",),),
                     "research_graph.datasets.page": (("items", "items"),),
                     "research_graph.datasets.read": (("result",),),
-                    "research_memory.plan_evidence.read": (
-                        ("source_binding",), ("selected_evidence_binding",),
-                    ),
-                    "research_graph.reasoning_context.read": (
-                        ("accepted_question_binding",),
-                        ("upstream_stage_closure", "items"),
-                        ("research_context",),
-                    ),
-                    "research_memory.reasoning_evidence.read": (
-                        ("question_literature_input",),
-                        ("plan_evidence_input",),
-                        ("accepted_target_commit_closures", "items"),
-                    ),
                     "tools.catalog.page": (
                         ("items", "items"), ("purposes", "items"), ("topics", "items"),
                     ),
@@ -740,59 +719,10 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
                         ("inputSchema",), ("outputSchema",), ("errors",),
                     ),
                 }
-                opaque_output = (("resolution", "facts"), ("resolution", "time_budget_approval")) if tool["name"] in {
-                    "human_request.open", "human_request.open.reconcile",
-                } else dynamic_output_paths.get(tool["name"], ())
+                opaque_output = (("resolution", "facts"), ("resolution", "time_budget_approval")) if tool["name"] == "human_request.open" else dynamic_output_paths.get(tool["name"], ())
                 assert_closed(tool["outputSchema"], opaque_output)
         except AssertionError as error:
             raise AssertionError(tool["name"]) from error
-
-
-def test_bundle_inbox_read_uses_owner_cursor_and_exact_call_scope():
-    gateway, _graph, _memory, runtime = _gateway()
-    operation_id = "agent_runtime.bundle_inbox.read"
-    connection = _issue(gateway, (operation_id,))
-    listed_status, listed = gateway.dispatch(
-        connection.token,
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-    )
-    assert listed_status == 200
-    tool = next(
-        item
-        for item in listed["result"]["tools"]
-        if item["name"] == operation_id
-    )
-    assert tool["inputSchema"]["required"] == []
-    assert tool["inputSchema"]["properties"]["limit"]["default"] == 32
-    assert set(tool["inputSchema"]["properties"]) == {"limit"}
-    default_result = _call(gateway, connection, operation_id, {})
-    assert default_result["isError"] is False
-
-    result = _call(gateway, connection, operation_id, {"limit": 64})
-    assert result["isError"] is False
-    assert result["structuredContent"] == {
-        "status": "current",
-        "batch": {
-            "after_cursor": 4,
-            "next_cursor": 4,
-            "generation": 2,
-            "notices": [],
-        },
-    }
-    assert runtime.inbox_reads == [
-        {
-            "run_ref": "bundle-run:1",
-            "attempt_ref": "bundle-attempt:1",
-            "fence_ref": "bundle-fence:1",
-            "limit": 32,
-        },
-        {
-            "run_ref": "bundle-run:1",
-            "attempt_ref": "bundle-attempt:1",
-            "fence_ref": "bundle-fence:1",
-            "limit": 64,
-        },
-    ]
 
 
 def test_missing_matrix_is_typed_and_does_not_register_placeholder_tools():
@@ -836,76 +766,6 @@ def test_missing_matrix_is_typed_and_does_not_register_placeholder_tools():
     } & missing_names
 
 
-def test_target_work_waits_for_host_admission_and_revalidates_scope():
-    gateway, _graph, _memory, runtime = _gateway()
-    operation_ids = (
-        "agent_runtime.target_work.request",
-        "agent_runtime.target_work.request.reconcile",
-    )
-    connection = _issue(gateway, operation_ids)
-    arguments = {
-        "effect_id": "launch:1",
-        "target_ref": "target:1",
-        "dispatch_decision_ref": "dispatch:1",
-    }
-    result = _call(gateway, connection, operation_ids[0], arguments)
-    assert result["isError"] is False
-    assert result["structuredContent"] == {
-        "status": "unknown_outcome",
-        "effect_id": "launch:1",
-    }
-    assert runtime.launch is None
-    assert runtime.scope_checks == 1
-
-    runtime.launch = SimpleNamespace(
-        request=_launch_request(),
-        dispatch_decision_ref="dispatch:other",
-        ack=TargetLaunchAck(
-            target_ref="target:1",
-            operation_ref="target-launch-operation:1",
-        ),
-    )
-    mismatched = _call(gateway, connection, operation_ids[1], arguments)
-    assert mismatched["isError"] is True
-    assert mismatched["structuredContent"]["code"] == "target_work_dispatch_invalid"
-
-    runtime.launch.dispatch_decision_ref = "dispatch:1"
-    for operation_id in operation_ids:
-        reconciled = _call(gateway, connection, operation_id, arguments)
-        assert reconciled["isError"] is False
-        assert reconciled["structuredContent"] == {
-            "status": "effect_confirmed",
-            "effect_id": "launch:1",
-            "target_ref": "target:1",
-            "operation_ref": "target-launch-operation:1",
-        }
-    assert runtime.scope_checks == 4
-
-
-def test_bundle_handler_rejects_stale_context_before_rg_or_ar_side_effects():
-    gateway, graph, _memory, runtime = _gateway()
-    operation_ids = (
-        "agent_runtime.target_work.request",
-        "agent_runtime.target_work.request.reconcile",
-    )
-    connection = _issue(gateway, operation_ids)
-    runtime.stale = True
-    result = _call(
-        gateway,
-        connection,
-        "agent_runtime.target_work.request",
-        {
-            "effect_id": "launch:stale",
-            "target_ref": "target:1",
-            "dispatch_decision_ref": "dispatch:1",
-        },
-    )
-    assert result["isError"] is True
-    assert result["structuredContent"]["code"] == "semantic_call_scope_stale"
-    assert graph.launch_queries == 0
-    assert runtime.launch_reads == []
-
-
 def test_target_handler_rereads_frontier_and_rejects_a_stale_context_identity():
     gateway, _graph, _memory, runtime = _gateway()
     handle = TargetWorkHandle(
@@ -939,16 +799,16 @@ def test_target_handler_rereads_frontier_and_rejects_a_stale_context_identity():
         currentness_known=True,
         current=True,
     )
-    operation_ids = ("agent_runtime.target_run.observe",)
+    operation_ids = ("agent_runtime.target_run.progress",)
     connection = _issue(gateway, operation_ids, root_kind="target")
     result = _call(
         gateway,
         connection,
-        "agent_runtime.target_run.observe",
+        "agent_runtime.target_run.progress",
         {"target_ref": "target:1"},
     )
     assert result["isError"] is False
-    assert json.loads(result["structuredContent"]["handle_json"]) == {
+    assert result["structuredContent"]["work_summary"]["handle"] == {
         "target_ref": "target:1",
         "target_run_ref": "bundle-run:1",
         "root_session_ref": "bundle-session:1",
@@ -977,133 +837,8 @@ def test_target_handler_rereads_frontier_and_rejects_a_stale_context_identity():
     rejected = _call(
         gateway,
         connection,
-        "agent_runtime.target_run.observe",
+        "agent_runtime.target_run.progress",
         {"target_ref": "target:1"},
     )
     assert rejected["isError"] is True
     assert rejected["structuredContent"]["code"] == "semantic_call_scope_stale"
-
-
-def _implementation_content_arguments(effect_id: str) -> dict[str, object]:
-    return {
-        "effect_id": effect_id,
-        "source_ref": "source:semantic-reuse",
-        "exact_version_ref": "source-version:semantic-reuse-v1",
-        "implementation_revision_ref": "implementation:semantic-reuse-v1",
-        "verification_evidence_ref": "evidence:semantic-reuse-pin",
-    }
-
-
-def test_rm_implementation_content_effect_read_and_reconcile_are_exact():
-    gateway, _graph, memory, runtime = _gateway()
-    operation_ids = (
-        "research_memory.implementation_content.accept",
-        "research_memory.implementation_content.accept.reconcile",
-        "research_memory.implementation_content.read",
-    )
-    connection = _issue(gateway, operation_ids)
-    arguments = _implementation_content_arguments("implementation:accept:1")
-    accepted = _call(
-        gateway,
-        connection,
-        "research_memory.implementation_content.accept",
-        arguments,
-    )
-    assert accepted["isError"] is False
-    result = accepted["structuredContent"]
-    assert result["status"] == "effect_confirmed"
-    assert result["accepted"]["source_verification_receipt"] == (
-        memory.accepted_content.source_verification_receipt.as_public_dict()
-    )
-    assert result["accepted"]["content_acceptance_receipt"] == (
-        memory.accepted_content.content_acceptance_receipt.as_public_dict()
-    )
-    assert memory.accept_calls[0]["idempotency_key"].startswith("mcp-effect:")
-    assert runtime.scope_checks == 1
-
-    read = _call(
-        gateway,
-        connection,
-        "research_memory.implementation_content.read",
-        {"implementation_revision_ref": "implementation:semantic-reuse-v1"},
-    )
-    assert read["structuredContent"]["status"] == "present"
-    reconciled = _call(
-        gateway,
-        connection,
-        "research_memory.implementation_content.accept.reconcile",
-        arguments,
-    )
-    assert reconciled["structuredContent"] == result
-    assert runtime.scope_checks == 3
-
-    conflict_arguments = {
-        **arguments,
-        "verification_evidence_ref": "evidence:different-pin",
-    }
-    conflict = _call(
-        gateway,
-        connection,
-        "research_memory.implementation_content.accept.reconcile",
-        conflict_arguments,
-    )
-    assert conflict["isError"] is True
-    assert conflict["structuredContent"]["code"] == (
-        "implementation_content_reconciliation_conflict"
-    )
-
-
-@pytest.mark.parametrize("binding", ("content_hash", "source_receipt", "content_receipt"))
-def test_rm_implementation_content_reconcile_rejects_inexact_owner_bindings(binding):
-    gateway, _graph, memory, runtime = _gateway()
-    assert {
-        "research_graph.reuse_eligibility.read",
-        "research_graph.reuse_inputs.verify",
-    }.isdisjoint(gateway.operation_ids)
-    connection = _issue(
-        gateway,
-        (
-            "research_memory.implementation_content.accept",
-            "research_memory.implementation_content.accept.reconcile",
-        ),
-    )
-    arguments = _implementation_content_arguments("implementation:accept:binding")
-    accepted = _call(
-        gateway,
-        connection,
-        "research_memory.implementation_content.accept",
-        arguments,
-    )
-    assert accepted["isError"] is False
-    content = memory.accepted_content
-    if binding == "content_hash":
-        memory.accepted_content = replace(content, content_hash_ref="f" * 64)
-    elif binding == "source_receipt":
-        memory.accepted_content = replace(
-            content,
-            source_verification_receipt=replace(
-                content.source_verification_receipt,
-                subject_ref="source-version:different",
-            ),
-        )
-    else:
-        memory.accepted_content = replace(
-            content,
-            content_acceptance_receipt=replace(
-                content.content_acceptance_receipt,
-                subject_ref="f" * 64,
-            ),
-        )
-
-    reconciled = _call(
-        gateway,
-        connection,
-        "research_memory.implementation_content.accept.reconcile",
-        arguments,
-    )
-    assert reconciled["isError"] is True
-    assert reconciled["structuredContent"]["code"] == (
-        "implementation_content_reconciliation_conflict"
-    )
-    assert len(memory.accept_calls) == 1
-    assert runtime.scope_checks == 2

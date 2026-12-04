@@ -197,16 +197,36 @@ def test_each_root_actual_adapter_uses_its_effective_catalog_without_tool_ritual
         operation_ids
     )
     assert len(operation_ids) == len(set(operation_ids))
-    assert "research_memory.content.read" in operation_ids
     assert {
-        "human_request.read",
-        "research_graph.baselines.page",
-        "research_graph.baselines.read",
-        "research_graph.target_formal_results.read",
-        "research_graph.datasets.read",
+        "tools.catalog.page",
+        "tools.contracts.read",
+        "human_interaction.read",
+        "research_memory.content.read",
     }.issubset(operation_ids)
-    assert {"research_graph.datasets.derive", "research_graph.datasets.derive.reconcile"}.issubset(operation_ids)
-    assert "research_memory.research_notes.read" in operation_ids
+    assert not any(
+        op.endswith(".reconcile") and op != "effects.reconcile"
+        for op in operation_ids
+    )
+    if root_kind not in {"deepfetch", "acquisition"}:
+        assert {
+            "research_graph.baselines.page",
+            "research_graph.baselines.read",
+            "research_graph.target_formal_results.read",
+            "research_graph.datasets.read",
+        }.issubset(operation_ids)
+    if root_kind in {"idea", "plan", "bundle", "reasoning"}:
+        assert {
+            "research_graph.datasets.derive",
+            "research_memory.stage_context.read",
+            "effects.reconcile",
+            "research_memory.research_notes.read",
+        }.issubset(operation_ids)
+    elif root_kind == "target":
+        assert {
+            "agent_runtime.target_run.progress",
+            "effects.reconcile",
+            "research_memory.research_notes.read",
+        }.issubset(operation_ids)
     assert diagnostics["tool_inventory"] == {
         "status": "not_reported",
         "evidence_refs": [],

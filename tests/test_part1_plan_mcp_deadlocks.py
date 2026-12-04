@@ -69,8 +69,14 @@ from test_two_cycle_actual_work import _finish_stage
 
 
 class _TwoTargetCurrentBundleSkill(_CurrentBindingBundleSkill):
-    _target_plan = _TwoTargetBundleSkill._target_plan
     _second_dependencies = _TwoTargetBundleSkill._second_dependencies
+
+    def _target_plan(self, request):
+        plan = _TwoTargetBundleSkill._target_plan(self, request)
+        for item in plan["initial_strategy_update"]["candidates"]:
+            item["candidate"]["implementation_revision_ref"] = None
+            item["candidate"]["code_changed"] = True
+        return plan
 
 
 class _Cycle2AccountingPlanSkill(_MultiRunPlanSkill):
@@ -213,11 +219,8 @@ class _Cycle1ReasoningSkill(_MultiRunReasoningSkill):
             "support_scope": ["The exact MetricResult from Cycle 1 executed Targets."],
             "limitations": ["No evidence outside the frozen Cycle 1 targets."],
             "causal_interpretation": {
-                **request.context_pack["research_context"]["causal_context"],
                 "attribution_basis_refs": [str(metric["ref"])],
-                "claim_scope": "Cycle 1 executed Targets.",
                 "statement": "The executed Target metric supports bounded observation.",
-                "sufficiency_rationale": "Issuer-accepted MetricResult is present.",
                 "confounders": ["Limited to Cycle 1 test condition."],
             },
             "research_synthesis": _research_synthesis(request),
@@ -758,56 +761,69 @@ def test_non_owner_effect_and_reconcile_admission_returns_rejected_without_recon
     )
     try:
         gateway = runtime.harnesses._gateway
-        for root_kind, ops in (
-            (
-                "target",
-                (
-                    "research_graph.question_relations.record",
-                    "research_graph.question_relations.record.reconcile",
-                ),
-            ),
-            (
-                "companion",
-                (
-                    "research_graph.literature.register",
-                    "research_graph.literature.register.reconcile",
-                ),
-            ),
+        for root_kind, op_id in (
+            ("target", "research_graph.question_relations.record"),
+            ("companion", "research_graph.literature.register"),
         ):
+            default_conn, _ = gateway.issue_channel(
+                run_ref=f"run-default-{root_kind}",
+                attempt_ref=f"attempt-default-{root_kind}",
+                root_session_ref=f"session-default-{root_kind}",
+                fence_ref=f"fence-default-{root_kind}",
+                capability_binding_hash="a" * 64,
+                operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind],
+                root_kind=root_kind,
+                phase="primary",
+            )
+            _, default_resp = gateway.dispatch(
+                default_conn.token,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": op_id, "arguments": {}},
+                },
+            )
+            assert default_resp is not None
+            assert default_resp["result"]["structuredContent"]["details"]["reason"] == "not_granted"
+
             conn, _ = gateway.issue_channel(
                 run_ref=f"run-{root_kind}",
                 attempt_ref=f"attempt-{root_kind}",
                 root_session_ref=f"session-{root_kind}",
                 fence_ref=f"fence-{root_kind}",
                 capability_binding_hash="a" * 64,
-                operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind],
+                operation_ids=tuple(
+                    dict.fromkeys(
+                        (*ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind], op_id, "effects.reconcile")
+                    )
+                ),
                 root_kind=root_kind,
                 phase="primary",
             )
-            for req_id, op_id in enumerate(ops, start=1):
-                status, response = gateway.dispatch(
-                    conn.token,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "tools/call",
-                        "params": {"name": op_id, "arguments": {}},
-                    },
-                )
-                assert status == 200 and response is not None
-                result = response["result"]
-                assert result["isError"] is True
-                payload = result["structuredContent"]
-                assert payload["code"] == "capability_unavailable"
-                details = payload["details"]
-                assert details["reason"] == "root_kind_not_owner"
-                assert details["call_execution"] == "not_started"
-                assert details["effect_status"] == "rejected"
-                assert details["reconcile_same_effect"] is False
-                assert details["next_action"] == "correct_input"
-                assert details["retry_allowed"] is False
-                assert details["operator_required"] is False
-                assert details["recovery_owner"] == "agent"
+            status, response = gateway.dispatch(
+                conn.token,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": op_id, "arguments": {}},
+                },
+            )
+            assert status == 200 and response is not None
+            result = response["result"]
+            assert result["isError"] is True
+            payload = result["structuredContent"]
+            assert payload["code"] == "capability_unavailable"
+            details = payload["details"]
+            assert details["reason"] == "root_kind_not_owner"
+            assert details["call_execution"] == "not_started"
+            assert details["effect_status"] == "rejected"
+            assert details["reconcile_same_effect"] is False
+            assert details["next_action"] == "correct_input"
+            assert details["retry_allowed"] is False
+            assert details["operator_required"] is False
+            assert details["recovery_owner"] == "agent"
 
         # Transient admission unavailability (non-owner-mismatch) stays not_started without reconcile.
         transient_gw = SemanticMcpGateway(
@@ -1063,13 +1079,11 @@ def test_schema_problem_enforces_oneof_anyof_pattern_const_minitems_with_field_d
                 "effect_id": "eff-min",
                 "decision": {
                     "expected_revision": "rev-1",
-                    "conditions_basis": "cb-1",
-                    "work_basis": "wb-1",
                     "cause": {"kind": "evidence", "evidence": []},
                     "replacement": {"goal": "g", "completion_criteria": "c"},
                     "criteria_review": "cr",
                     "judgment": "j",
-                    "conditions": {"runtime_conditions_ref": "rc-1", "assessments": []},
+                    "conditions": {"assessments": []},
                     "arrangements": {"decisions": []},
                     "following_direction": "next",
                 },
@@ -1276,7 +1290,7 @@ def test_all_registered_production_mcp_schemas_pass_contract_validation(
     )
     try:
         operations = runtime.harnesses._gateway._operations
-        assert len(operations) >= 90
+        assert len(operations) >= 54
         for op_id, operation in operations.items():
             assert _valid_schema_contract(operation.input_schema), op_id
             assert _valid_schema_contract(operation.output_schema), op_id
@@ -1327,22 +1341,19 @@ def test_tools_catalog_overview_exposes_session_call_permissions(tmp_path: Path)
                     "method": "tools/call",
                     "params": {
                         "name": "tools.catalog.page",
-                        "arguments": {"view": "overview", "callable_only": False},
+                        "arguments": {"view": "all_contracts", "limit": 100},
                     },
                 },
             )
             assert all_resp is not None and all_resp["result"]["isError"] is False
-            all_overview = all_resp["result"]["structuredContent"]
-            assert all_overview["current_root_kind"] == role
-            assert 0 < all_overview["callable_total"] < all_overview["total"]
-            assert all(isinstance(item.get("callable_in_current_session"), bool) for item in all_overview["items"])
-            by_purpose = {entry["purpose"]: entry for entry in all_overview["purposes"]}
+            all_contracts = all_resp["result"]["structuredContent"]
+            all_items = all_contracts["items"]
+            assert len(all_items) == all_contracts["total"]
+            assert all(item.get("callable_in_current_session") is True for item in all_items)
+            by_purpose = {entry["purpose"]: entry for entry in overview["purposes"]}
             for entry in by_purpose.values():
                 assert isinstance(entry["callable_in_current_session"], bool)
                 assert entry["callable_operations"] + entry["inspectable_only_operations"] == entry["total_operations"]
-            if role == "companion":
-                assert by_purpose["WF"]["inspectable_only_operations"] > 0
-                assert by_purpose["RG"]["inspectable_only_operations"] > 0
-                assert by_purpose["RM"]["inspectable_only_operations"] > 0
+                assert entry["inspectable_only_operations"] == 0
     finally:
         runtime.close()

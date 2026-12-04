@@ -13807,6 +13807,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 else None
             )
             feedback = (
+                f"target_candidate_implementation_revision_unverified: "
                 f"Research Graph rejected TargetPlan because implementation_revision_ref "
                 f"{impl_ref!r} is not an accepted Quest or ResearchMemory implementation "
                 "revision. Reference a verified existing implementation_revision_ref or set "
@@ -13817,6 +13818,13 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 "Research Graph rejected the exact TargetPlan because its candidate "
                 "Owner proofs were not accepted.",
             )
+        # rg_target_graph_rejections CHECK constraint ck_rg_target_graph_rejection_reason
+        # permits "target_candidate_owner_proof_unverified" plus baseline-method codes.
+        stored_reason_code = (
+            "target_candidate_owner_proof_unverified"
+            if reason_code == "target_candidate_implementation_revision_unverified"
+            else reason_code
+        )
         feedback_hash = canonical_hash(list(feedback))
         rejection_ref = new_ref("target_graph_rejection")
         receipt_ref = new_ref("rg_target_graph_rejection_receipt")
@@ -13835,7 +13843,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             execution_payload_hash=execution_payload_hash,
             execution_receipt_ref=execution_receipt.receipt_ref,
             execution_receipt_hash=execution_receipt.payload_hash,
-            reason_code=reason_code,
+            reason_code=stored_reason_code,
             feedback_hash=feedback_hash,
         )
         receipt_hash = _receipt_hash(
@@ -13918,7 +13926,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                             "attempt_ref": attempt_ref,
                             "submission_ref": submission_ref,
                             "target_plan_hash": target_plan_hash,
-                            "reason_code": reason_code,
+                            "reason_code": stored_reason_code,
                             "receipt_ref": receipt_ref,
                         },
                     )
@@ -13940,7 +13948,7 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             or rejected.target_plan_hash != target_plan_hash
             or rejected.execution_payload_hash != execution_payload_hash
             or rejected.execution_receipt != execution_receipt
-            or rejected.reason_code != reason_code
+            or rejected.reason_code != stored_reason_code
         ):
             raise OwnerConflict("target_graph_rejection_conflict")
         return rejected

@@ -7,7 +7,7 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Callable, Protocol, cast
 
 from sqlalchemy import text
 
@@ -4670,6 +4670,15 @@ class SQLiteAdvancementEngine(
         )
         if replay_ref is not None:
             return self._query_stage_request_ref(replay_ref)
+        def _verify_sources() -> None:
+            # Reuse strict source proofs only for this read-only validation phase.
+            # Release the cut before the write-side currentness check and admission.
+            with self._database.read_snapshot():
+                self._verify_cycle_question(cycle_ref, accepted_question)
+                if accepted_idea_set is not None:
+                    self._verify_plan_idea_set(cycle_ref, accepted_idea_set)
+                self._verify_bundle_formal_plan(cycle_ref, accepted_formal_plan)
+
         replay_ref = self._replay_existing_stage_request(
             idempotency_key,
             "ensure_bundle_stage_request",
@@ -4681,6 +4690,7 @@ class SQLiteAdvancementEngine(
             accepted_formal_plan=accepted_formal_plan,
             accepted_idea_set=accepted_idea_set,
             context_pack=caller_context_pack,
+            before_write=_verify_sources,
         )
         if replay_ref is not None:
             return self._query_stage_request_ref(replay_ref)
@@ -4719,13 +4729,7 @@ class SQLiteAdvancementEngine(
             )
         except BundleContractError as error:
             raise OwnerConflict(str(error)) from error
-        # Reuse strict source proofs only for this read-only validation phase.
-        # Release the cut before the write-side currentness check and admission.
-        with self._database.read_snapshot():
-            self._verify_cycle_question(cycle_ref, accepted_question)
-            if accepted_idea_set is not None:
-                self._verify_plan_idea_set(cycle_ref, accepted_idea_set)
-            self._verify_bundle_formal_plan(cycle_ref, accepted_formal_plan)
+        _verify_sources()
 
         with self._database.write() as connection:
             replay_ref = self._existing_command_result(
@@ -5356,6 +5360,8 @@ class SQLiteAdvancementEngine(
         current = verifier.query_current_quest_goal_revision(quest_ref)
         if current is None or current.get("goal_revision_ref") != goal_revision_ref:
             raise OwnerConflict("quest_goal_revision_stale")
+        with self._database.read() as connection:
+            self._assert_quest_completion_open(connection, quest_ref)
         verifier.verify_current_quest_goal_revision(current)
         with self._database.fenced_write() as connection:
             replay_ref = _ae_command_replay(
@@ -5364,8 +5370,8 @@ class SQLiteAdvancementEngine(
             if replay_ref is not None:
                 result_ref = replay_ref
             else:
-                verifier.verify_current_quest_goal_revision(current)
                 self._assert_quest_completion_open(connection, quest_ref)
+                verifier.verify_current_quest_goal_revision(current)
                 row = connection.execute(
                     text(
                         "SELECT h.*,g.grant_ref,r.request_ref,r.context_pack_json,"
@@ -6658,6 +6664,7 @@ class SQLiteAdvancementEngine(
         context_pack: dict[str, object] | None = None,
         check_question_literature: bool = False,
         question_literature_revision: dict[str, object] | None = None,
+        before_write: Callable[[], None] | None = None,
     ) -> str | None:
         with self._database.read() as connection:
             existing = connection.execute(
@@ -6682,6 +6689,8 @@ class SQLiteAdvancementEngine(
             question_literature_revision=question_literature_revision,
             conflict_code="stage_run_request_conflict",
         )
+        if before_write is not None:
+            before_write()
         with self._database.write() as connection:
             connection.execute(
                 text(
@@ -11450,7 +11459,9 @@ def _stage_commit_bindings(row) -> dict[str, object]:
             "basis_receipt_ref": row.basis_receipt_ref,
             "basis_receipt_hash": row.basis_receipt_hash,
         }
-    if row.disposition == SKIPPED_DISPOSITION:
+    if row.disposition == SKIPPED_DISPOSITION and not (
+        row.stage == BUNDLE_STAGE and row.outcome_kind == BUNDLE_SKIP_OUTCOME_KIND
+    ):
         return common
     bindings = {
         "request_ref": row.request_ref,

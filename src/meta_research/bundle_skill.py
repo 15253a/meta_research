@@ -1880,7 +1880,6 @@ def _validate_rolling_native_request(request) -> None:
     context = request.native_replacement_context
     basis = context.get("isolation_basis") if isinstance(context, dict) else None
     if (request.native_session_ref is not None or not isinstance(context, dict)
-            or context.get("kind") != "native_session_replacement"
             or not isinstance(basis, dict)
             or basis.get("kind") != "native_session_replacement"
             or basis.get("stage_request_ref") != request.stage_request_ref

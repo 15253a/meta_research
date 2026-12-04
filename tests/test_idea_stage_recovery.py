@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from provider_supervisor_support import closed_tree_fixture
 
 from meta_research.composition import build_production_runtime
 from meta_research.idea_skill import (
@@ -88,11 +89,6 @@ class _IdeaProvider:
     def generate_draft(self, request: IdeaSkillRequest) -> IdeaSkillDraft:
         self.requests.append(request)
         rejected_shape = self.reject_first and request.submission_revision == 1
-        direction = (
-            str(request.accepted_question_content["title"])
-            if rejected_shape
-            else "以跨增强的拓扑一致性约束自监督去噪。"
-        )
         outcome = {
             "kind": "IdeaSet",
             "question_ref": request.question_ref,
@@ -100,34 +96,25 @@ class _IdeaProvider:
             "candidates": [
                 {
                     "candidate_key": (
-                        "rejected-title-copy"
+                        "rejected-unresolved-evidence"
                         if rejected_shape
                         else f"topology-consistency-r{request.submission_revision}"
                     ),
-                    "direction": direction,
+                    "direction": "以跨增强的拓扑一致性约束自监督去噪。",
                     "rationale": (
                         "像素重建易压低低频形态，拓扑约束保留结构。"
                     ),
-                    "assumptions": ["受控增强下稀有形态拓扑稳定。"],
-                    "risks": ["约束可能同时保留传感器伪影。"],
                     "evidence_boundary": {
-                        "accepted_evidence_refs": [],
+                        "accepted_evidence_refs": (
+                            ["asset_version_unresolved_rejection_trigger"]
+                            if rejected_shape
+                            else []
+                        ),
                         "supported": (
                             "Question 固定了低照度形态保真的范围。"
                         ),
                         "inferred": "拓扑一致性可能提高稀有结构保真。",
                         "unknown": "跨设备稳健性仍未知。",
-                    },
-                    "falsification_hint": {
-                        "test": "比较稀有形态召回率与伪影率。",
-                        "would_refute": "召回率未提高或伪影显著增加。",
-                    },
-                    "material_difference": {
-                        "from_history": "不复用已接纳 Idea。",
-                        "from_peers": "以拓扑而非像素误差组织机制。",
-                        "plan_commitment_change": (
-                            "Plan 比较拓扑干预轴与基线。"
-                        ),
                     },
                 }
             ],
@@ -286,6 +273,7 @@ class _NonzeroHumanRequestIdeaRunner:
     def __init__(self) -> None:
         self.runtime = None
         self.provider_calls: list[tuple[list[str], str, dict[str, str]]] = []
+        self.question_ref: str | None = None
         self.request_ref: str | None = None
         self.resolution: dict[str, object] | None = None
 
@@ -308,6 +296,7 @@ class _NonzeroHumanRequestIdeaRunner:
         self.provider_calls.append((list(argv), prompt, dict(environment)))
         token = environment["META_RESEARCH_MCP_TOKEN"]
         if len(self.provider_calls) == 1:
+            self.question_ref = self._prompt_value(prompt, "question_ref")
             opened = self._tool_call(
                 token,
                 operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
@@ -315,10 +304,8 @@ class _NonzeroHumanRequestIdeaRunner:
                     "effect_id": self.effect_id,
                     "request_kind": "offline_action",
                     "obligation": "Choose whether this Idea should continue.",
-                    "business_purpose": "Resume this exact Idea root task.",
                     "condition": {
                         "impact": "Only this Idea task is paused.",
-                        "safe_response": "Defer without providing secrets.",
                     },
                     "acceptance_conditions": [
                         "The response is bound to this exact request."
@@ -330,15 +317,16 @@ class _NonzeroHumanRequestIdeaRunner:
         else:
             reconciled = self._tool_call(
                 token,
-                operation_id=ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-                arguments={"effect_id": self.effect_id},
+                operation_id="effects.reconcile",
+                arguments={
+                    "operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+                    "effect_id": self.effect_id,
+                },
                 request_id=2,
             )
             resolution = reconciled.get("resolution")
             assert isinstance(resolution, dict)
             self.resolution = resolution
-            question_ref = self._prompt_value(prompt, "question_ref")
-            context_pack_ref = self._prompt_value(prompt, "context_pack_ref")
             output_path = Path(
                 argv[argv.index("--output-last-message") + 1]
             )
@@ -348,31 +336,17 @@ class _NonzeroHumanRequestIdeaRunner:
                         "outcome": {
                             "kind": "IdeaSet",
                             "payload": {
-                                "question_ref": question_ref,
-                                "context_pack_ref": context_pack_ref,
+                                "notes": "",
                                 "candidates": [
                                     {
                                         "candidate_key": "human-response-continuation",
                                         "direction": "以跨增强拓扑一致性约束自监督去噪。",
                                         "rationale": "拓扑约束可能比像素重建更保留稀有结构。",
-                                        "assumptions": [
-                                            "受控增强下稀有形态拓扑稳定。"
-                                        ],
-                                        "risks": ["约束可能保留传感器伪影。"],
                                         "evidence_boundary": {
                                             "accepted_evidence_refs": [],
                                             "supported": "Question 限定了低照度形态保真。",
                                             "inferred": "拓扑一致性可能提高稀有结构保真。",
                                             "unknown": "跨设备稳健性仍未知。",
-                                        },
-                                        "falsification_hint": {
-                                            "test": "比较稀有形态召回率与伪影率。",
-                                            "would_refute": "召回未提高或伪影显著增加。",
-                                        },
-                                        "material_difference": {
-                                            "from_history": "不复用已接纳 Idea。",
-                                            "from_peers": "以拓扑而非像素误差组织机制。",
-                                            "plan_commitment_change": "Plan 比较拓扑干预轴与基线。",
                                         },
                                     }
                                 ],
@@ -402,12 +376,14 @@ class _NonzeroHumanRequestIdeaRunner:
             )
         )
         first_call = len(self.provider_calls) == 1
-        return subprocess.CompletedProcess(
+        completed = subprocess.CompletedProcess(
             argv,
             17 if first_call else 0,
             stream + "\n",
             "provider exited after opening HumanRequest" if first_call else "",
         )
+        completed.process_tree = closed_tree_fixture()
+        return completed
 
     def run_job(
         self,
@@ -481,10 +457,14 @@ class _PerRequestRejectingIdeaProvider(_IdeaProvider):
         outcome = dict(result.draft)
         candidates = list(outcome["candidates"])
         candidate = dict(candidates[0])
-        candidate["direction"] = str(request.accepted_question_content["title"])
+        boundary = dict(candidate["evidence_boundary"])
+        boundary["accepted_evidence_refs"] = [
+            "asset_version_unresolved_rejection_trigger"
+        ]
+        candidate["evidence_boundary"] = boundary
         candidate["rationale"] = (
-            "仍在复述 Question；纠错代次 "
-            f"{request.submission_revision} 尚未形成新机制。"
+            "引用尚未解析的证据版本；纠错代次 "
+            f"{request.submission_revision} 尚未修正。"
         )
         candidates[0] = candidate
         outcome["candidates"] = candidates
@@ -892,7 +872,10 @@ def test_real_idea_nonzero_after_human_request_resumes_same_session(
             note="Continue without optional human input.",
             idempotency_key="real-idea-human-request-deferred",
         )
-        assert runtime.idea_stage.process_once()
+        assert runtime.idea_stage.process_once(), (
+            runtime.idea_stage.transient_error,
+            runtime.owners.agent_runtime.query_managed_run(parked.run_ref),
+        )
 
         continued = runtime.owners.agent_runtime.query_idea_stage_run(
             request.request_ref
@@ -909,7 +892,8 @@ def test_real_idea_nonzero_after_human_request_resumes_same_session(
             runner.native_session_ref,
             "-",
         ]
-        assert "human_request.open.reconcile" in resumed_prompt
+        assert response["response_ref"] in resumed_prompt
+        assert "human_request.open.reconcile" not in resumed_prompt
         assert "agent_runtime.human_request.open.reconcile" not in resumed_prompt
         assert runner.resolution is not None
         assert runner.resolution["response_ref"] == response["response_ref"]

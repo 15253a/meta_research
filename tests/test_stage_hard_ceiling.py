@@ -980,9 +980,9 @@ def test_reasoning_post_result_contract_failure_creates_successor(
         assert successor["blocker"] is None
         assert successor["completion_rejection"]["reason"] == {
             "code": "reasoning_local_result_contract_invalid",
-            "detail": "scientific_outcome_authoritative_metadata_conflict",
+            "detail": "scientific_outcome_research_synthesis_invalid",
         }
-        assert "scientific_outcome.cycle_ref:supplied=None:expected=" in " ".join(
+        assert "scientific_outcome_research_synthesis_invalid" in " ".join(
             successor["completion_rejection"]["feedback"]
         )
         assert provider.review_calls == 1
@@ -1990,22 +1990,11 @@ def test_resume_after_production_ceiling_uses_a_new_physical_operation(
         "        'candidate_key': 'resumed-operation',\n"
         "        'direction': '以跨增强拓扑一致性约束自监督去噪。',\n"
         "        'rationale': '新物理操作可从永久封存的旧 ceiling 后继续。',\n"
-        "        'assumptions': ['受控增强不改变稀有形态拓扑。'],\n"
-        "        'risks': ['增强可能保留传感器伪影。'],\n"
         "        'evidence_boundary': {\n"
         "            'accepted_evidence_refs': [],\n"
         "            'supported': 'Question 固定了低照度形态保真范围。',\n"
         "            'inferred': '拓扑一致性可能提高稀有结构保真。',\n"
         "            'unknown': '跨设备稳健性仍未知。',\n"
-        "        },\n"
-        "        'falsification_hint': {\n"
-        "            'test': '比较稀有形态召回率与伪影率。',\n"
-        "            'would_refute': '召回率未提高或伪影显著增加。',\n"
-        "        },\n"
-        "        'material_difference': {\n"
-        "            'from_history': '不复用旧 ceiling 输出。',\n"
-        "            'from_peers': '以拓扑而非像素误差组织机制。',\n"
-        "            'plan_commitment_change': 'Plan 比较拓扑干预轴与基线。',\n"
         "        },\n"
         "    }],\n"
         "    'recommendation': None,\n"

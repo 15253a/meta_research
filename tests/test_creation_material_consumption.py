@@ -6,6 +6,7 @@ import pytest
 from meta_research.creation_inputs import CreationAnchor, require_identity
 from meta_research.owners.common import OwnerConflict
 from meta_research.semantic_mcp import SemanticMcpGateway
+from meta_research.semantic_owner_gateway import effects_reconcile_operation
 from meta_research.work_material_contract import WORK_MATERIAL_OPERATION_IDS
 from meta_research.work_materials import material_operations
 from meta_research.web import create_app
@@ -73,7 +74,10 @@ def test_current_operation_reads_have_exact_witnesses_and_exclude_browser_and_pr
             browser = client.get(path + "/read", params={key: value for key, value in args.items() if key != "reference_ref"})
             assert browser.status_code == 200
             inputs = human.creation_material_snapshot(anchor)
-            gateway = SemanticMcpGateway(material_operations(human))
+            gateway = SemanticMcpGateway((
+                *material_operations(human),
+                effects_reconcile_operation(human_collaboration=human),
+            ))
             prior = human.begin_creation_material_operation(inputs, binding, "understanding-prior")
             prior_connection = _channel(gateway, prior)
             assert _value(_call(gateway, prior_connection, WORK_MATERIAL_OPERATION_IDS[1], **args))["text"] == "The observed value is 17."
@@ -121,7 +125,10 @@ def test_append_during_active_operation_rejects_old_set_and_submission_replay_is
             human = runtime.owners.human_collaboration
             inputs = human.creation_material_snapshot(anchor)
             operation = human.begin_creation_material_operation(inputs, binding, "active-understanding")
-            gateway = SemanticMcpGateway(material_operations(human))
+            gateway = SemanticMcpGateway((
+                *material_operations(human),
+                effects_reconcile_operation(human_collaboration=human),
+            ))
             connection = _channel(gateway, operation)
             headers = {**_login(client, runtime), "Idempotency-Key": "material-append"}
             command = {"receiver": human.material_receiver("creation", anchor.ref),

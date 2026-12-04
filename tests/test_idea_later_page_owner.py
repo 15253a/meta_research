@@ -130,49 +130,28 @@ class _IdeaDiscoveryRunner(_SignedRunner):
             "capabilities": {}, "clientInfo": {"name": "idea-discovery-test", "version": "1"}})
         catalog = rpc("tools/list", {})["tools"]
         assert {item["name"] for item in catalog} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
-        reader = rpc("tools/call", {"name": "tools.contracts.read", "arguments": {
-            "operation_id": "research_memory.stage_context.read"}})["structuredContent"]
-        assert reader["name"] in ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"]
-        assert "evidence_index" in reader["inputSchema"]["properties"]["source"]["enum"]
+        assets_reader = rpc("tools/call", {"name": "tools.contracts.read", "arguments": {
+            "operation_id": "research_memory.assets.page"}})["structuredContent"]
+        assert assets_reader["name"] in ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"]
+        assert "offset" in assets_reader["inputSchema"]["properties"]
 
-        def read_index(index_offset):
-            chunks = []
-            offset = 0
-            expected_hash = None
-            while True:
-                result = rpc("tools/call", {"name": "tools.call", "arguments": {"operation_id": reader["name"], "arguments": {
-                    "context_pack_ref": request.context_pack_ref, "source": "evidence_index",
-                    "path": [], "offset": offset, "limit": 128, "index_offset": index_offset,
-                }}})
-                assert result["isError"] is False, result
-                page = result["structuredContent"]
-                assert page["context_pack_ref"] == request.context_pack_ref
-                assert page["context_pack_hash"] == request.context_pack_hash
-                assert page["source_ref"] == request.context_pack["accepted_question_binding"]["quest_ref"]
-                assert page["source"] == "evidence_index" and page["offset_unit"] == "utf8_bytes"
-                assert page["offset"] == offset
-                assert page["returned_bytes"] == len(page["text"].encode("utf-8"))
-                if expected_hash is None:
-                    expected_hash = page["content_hash"]
-                assert page["content_hash"] == expected_hash
-                chunks.append(page["text"])
-                self.pages.append({"index_offset": index_offset, **page})
-                if page["next_offset"] is None:
-                    break
-                assert page["next_offset"] > offset
-                offset = page["next_offset"]
-            encoded = "".join(chunks).encode("utf-8")
-            assert hashlib.sha256(encoded).hexdigest() == expected_hash
-            assert len(encoded) == page["total_bytes"]
-            return json.loads(encoded), page["index_page"], expected_hash
+        all_items = []
+        offset = 0
+        while True:
+            result = rpc("tools/call", {"name": "tools.call", "arguments": {"operation_id": "research_memory.assets.page", "arguments": {
+                "offset": offset, "limit": 20,
+            }}})
+            assert result["isError"] is False, result
+            page = result["structuredContent"]
+            self.pages.append(page)
+            all_items.extend(page["items"])
+            if page["next_offset"] is None:
+                break
+            assert page["next_offset"] > offset
+            offset = page["next_offset"]
 
-        first, first_index, _ = read_index(0)
-        assert len(first["items"]) == 32 and self.selected_ref not in first["items"]
-        assert first_index["next_offset"] == 32
-        later, later_index, later_hash = read_index(first_index["next_offset"])
-        assert later["items"] == [self.selected_ref]
-        assert later_index["total_count"] == 33 and later_index["next_offset"] is None
-        assert read_index(32) == (later, later_index, later_hash)
+        assert len(all_items) == 33
+        assert any(item["asset"]["version_ref"] == self.selected_ref for item in all_items)
         body = rpc("tools/call", {"name": "research_memory.content.read", "arguments": {
             "source_ref": self.selected_ref, "version_ref": self.selected_ref,
             "offset": 0, "limit": 128,
@@ -183,9 +162,9 @@ class _IdeaDiscoveryRunner(_SignedRunner):
         assert exact["text"] == '{"observation":0}'
         assert exact["entry_hash"] == hashlib.sha256(exact["text"].encode()).hexdigest()
         assert exact["complete"] is True
-        denied = rpc("tools/call", {"name": reader["name"], "arguments": {
-            "context_pack_ref": "unbound-context-pack", "source": "evidence_index",
-            "path": [], "offset": 0, "limit": 128, "index_offset": 32,
+        denied = rpc("tools/call", {"name": "research_memory.stage_context.read", "arguments": {
+            "context_pack_ref": "unbound-context-pack", "source": "context_pack",
+            "path": [], "offset": 0, "limit": 128,
         }})
         assert denied["isError"] is True
         assert denied["structuredContent"]["code"] == "stage_context_ref_unbound"
@@ -225,7 +204,7 @@ def test_idea_discovers_later_evidence_through_its_actual_resident_mcp_grant(tmp
         assert request.context_pack["evidence_page"] is None
         assert request.context_pack["accepted_evidence_refs"] == []
         assert any(page["next_offset"] is not None for page in runner.pages)
-        assert any(page["index_offset"] == 32 for page in runner.pages)
+        assert any(page["offset"] == 20 for page in runner.pages)
         submission = current["run"]["submission_ref"]
         graph = runtime.owners.research_graph
         memory = runtime.owners.research_memory
@@ -244,6 +223,7 @@ def test_idea_discovers_later_evidence_through_its_actual_resident_mcp_grant(tmp
         assert status == 401
         # The root can find the schema and call it, and its first packet must
         # also name the exact tool/argument rather than an unexplained alias.
-        assert 'research_memory.stage_context.read（source="evidence_index"' in runner.calls[0][1]
+        assert "research_memory.stage_context.read" in runner.calls[0][1]
+        assert "research_memory.content.read" in runner.calls[0][1]
     finally:
         runtime.close()

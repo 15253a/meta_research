@@ -160,9 +160,11 @@ def test_bundle_registers_one_original_for_dataset_and_environment_and_successor
             effect_id="fixture-use", environment_ref=environment["environment_ref"],
             question_ref=question_ref, research_ref=candidate["producers"][0]["subject_ref"],
             purpose=environment_candidate["purpose"]))["result"]
-        assert _accepted(_call(runtime, channel, "research_graph.datasets.register_version.reconcile",
+        assert _accepted(_call(runtime, channel, "effects.reconcile",
+            operation_id="research_graph.datasets.register_version",
             effect_id="observation-version"))["result"] == version
-        assert _accepted(_call(runtime, channel, "research_graph.environments.register.reconcile",
+        assert _accepted(_call(runtime, channel, "effects.reconcile",
+            operation_id="research_graph.environments.register",
             effect_id="fixture-environment"))["result"] == environment
         gateway = create_semantic_owner_gateway(research_graph=runtime.owners.research_graph,
             agent_runtime=runtime.owners.agent_runtime, advancement_engine=runtime.owners.advancement_engine,
@@ -207,10 +209,12 @@ def test_candidate_read_preserves_exact_content_and_current_corrected_producer(t
         candidate, = before["resource_candidates"]["dataset_candidates"]
         original, = candidate["producers"]
         second = next(item for item in before["items"] if item["run_key"] == "second")
-        adjustment = _accepted(_call(runtime, channel, "research_graph.artifact_roles.adjust",
+        graph = runtime.owners.research_graph.query_target_graph(
+            runtime.bundle_stage.query_current()["stage_run_request"]["request_ref"])
+        adjustment = runtime.owners.research_graph.adjust_experiment_artifact_role(
             role_ref=original["role_ref"], to_subject_kind="variant_run",
             to_subject_ref=second["variant_run_ref"], reason="Correct attribution after checking the work record.",
-            effect_id="correct-resource-producer"))["result"]
+            quest_ref=graph.quest_ref, idempotency_key="correct-resource-producer")
         after = _accepted(_call(runtime, channel, "research_graph.target_formal_results.read", target_ref=handle.target_ref))
         for kind in ("dataset_candidates", "environment_candidates"):
             corrected, = after["resource_candidates"][kind]
@@ -237,10 +241,14 @@ def test_candidate_read_rejects_unauthenticated_or_disconnected_attribution(corr
         producer, = candidate["producers"]
         second = next(item for item in facts["items"] if item["run_key"] == "second")
 
+        graph = runtime.owners.research_graph.query_target_graph(
+            runtime.bundle_stage.query_current()["stage_run_request"]["request_ref"])
+
         def correct(to_ref, effect_id):
-            return _accepted(_call(runtime, channel, "research_graph.artifact_roles.adjust",
+            return runtime.owners.research_graph.adjust_experiment_artifact_role(
                 role_ref=producer["role_ref"], to_subject_kind="variant_run", to_subject_ref=to_ref,
-                reason="Correct the retained observation attribution.", effect_id=effect_id))["result"]
+                reason="Correct the retained observation attribution.",
+                quest_ref=graph.quest_ref, idempotency_key=effect_id)
 
         first_adjustment = correct(second["variant_run_ref"], "integrity-correction-1")
         if corruption == "chain":

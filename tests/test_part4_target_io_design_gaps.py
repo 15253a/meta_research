@@ -129,7 +129,6 @@ from test_public_human_collaboration_web import _authenticated_client
 from test_public_human_reply_delivery import _login, _open
 from test_public_idea_stage import _DeterministicIdeaSkill
 from test_public_plan_stage import _DeterministicPlanSkill
-from test_root_material_processing import _feedback
 from test_root_workspace import (
     _accepted,
     _call,
@@ -253,7 +252,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r3 = _case("unknown-eval", _unknown_eval)
-    assert r3.pending_code == "target_formal_primary_definition_invalid"
+    assert r3.pending_code == "target_formal_evaluation_definition_invalid"
 
     def _missing_reused_primary(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
@@ -271,7 +270,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r5 = _case("primary-eval-mismatch", _primary_eval_mismatch)
-    assert r5.pending_code == "target_formal_primary_definition_invalid"
+    assert r5.pending_code == "target_formal_evaluation_definition_invalid"
 
     def _bad_ckpt_role(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
@@ -342,8 +341,9 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
             measurement_authority=rt_foreign.owners.research_graph,
             graph_authority=rt_foreign.owners.research_graph,
         )
-        with pytest.raises(OwnerConflict, match="target_formal_variant_scope_invalid"):
-            fin_foreign.finalize(handle=h_foreign, evidence=ev_foreign)
+        r_foreign = fin_foreign.finalize(handle=h_foreign, evidence=ev_foreign)
+        assert r_foreign.status == "revision_required"
+        assert r_foreign.pending_code == "target_formal_variant_scope_invalid"
     finally:
         rt_foreign.close()
 
@@ -808,7 +808,6 @@ def test_configurable_bounded_rejection_backoff_for_target_and_stage(
     finally:
         rt.close()
 
-    from test_plan_owner_acceptance import _QuestionRestatingPlanSkill
     from test_public_plan_stage import _DeterministicIdeaSkill, _runtime as _plan_runtime
 
     with monkeypatch.context() as mp:
@@ -817,7 +816,7 @@ def test_configurable_bounded_rejection_backoff_for_target_and_stage(
         rt_w = _plan_runtime(
             tmp_path / "stage-worker-rej",
             idea_skill=_DeterministicIdeaSkill(),
-            plan_skill=_QuestionRestatingPlanSkill(),
+            plan_skill=_DeterministicPlanSkill(no_gap=False, reject_once=True),
         )
         try:
             q_w = _confirm_direct_quest(rt_w)
@@ -1166,23 +1165,34 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
                     "source": {"kind": "workspace", "workspace_ref": workspace.workspace_ref, "path": "outputs/analysis/research-note.md"},
                 },
             )
-            assert note_err.get("isError") and "target_note_selector_required" in str(note_err), note_err
+            assert note_err.get("isError") and note_err["structuredContent"]["details"]["reason"] == "not_granted", note_err
 
-            bin_intake = _mcp(
-                invocation.mcp_token,
-                "research_memory.assets.intake",
-                effect_id="bin-ckpt-intake",
-                intake={
-                    "source_kind": "local_path",
-                    "custody_mode": "managed",
-                    "display_name": "model.bin",
-                    "media_type": "application/octet-stream",
-                    "source": {"kind": "workspace", "workspace_ref": workspace.workspace_ref, "path": "outputs/checkpoints/model.bin"},
-                },
+            bin_intake = runtime.owners.research_memory.submit_asset_intake(
+                AssetIntakeRequest(
+                    source_kind="local_path",
+                    custody_mode="managed",
+                    display_name="model.bin",
+                    media_type="application/octet-stream",
+                    source_locator=str(ckpt_dir / "model.bin"),
+                    origin_quest_ref=launch.quest_ref,
+                    provenance={
+                        "kind": "workspace_selection",
+                        "source": {
+                            "workspace_ref": workspace.workspace_ref,
+                            "relative_path": "outputs/checkpoints/model.bin",
+                        },
+                        "source_work": {
+                            "workspace_ref": workspace.workspace_ref,
+                            "target_ref": target.target_ref,
+                            "work_ref": invocation.run_ref,
+                        },
+                    },
+                ),
+                idempotency_key="bin-ckpt-intake",
             )
-            assert not bin_intake.get("isError"), bin_intake
-            bin_asset = bin_intake["structuredContent"]["asset"]
-            bin_binding = runtime.owners.research_memory.query_asset_version(bin_asset["version_ref"])
+            assert bin_intake.asset is not None
+            bin_binding = bin_intake.asset
+            bin_asset = bin_binding.as_public_dict()
             runtime.owners.research_graph.accept_asset_role(
                 binding=bin_binding.as_binding(),
                 role="quest_source_material",
@@ -1208,34 +1218,27 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
             decisions = [
                 {
                     "kind": "stop",
-                    "work": w,
+                    "work_ref": w["work_ref"],
                     "reason": "Retain binary checkpoint.",
                     "retention": {
                         "kind": "selected",
                         "assets": [{
-                            "asset_ref": bin_asset["asset_ref"],
                             "version_ref": bin_asset["version_ref"],
-                            "content_hash": bin_asset["content_hash"],
-                            "manifest_hash": bin_asset["manifest_hash"],
-                            "receipt": bin_asset["receipt"],
                             "meaning": "Binary checkpoint saved before stop.",
                         }],
                     },
                 }
                 if w["target_ref"] == target.target_ref
-                else {"kind": "continue", "work": w, "reason": "Continue."}
+                else {"kind": "continue", "work_ref": w["work_ref"], "reason": "Continue."}
                 for w in cut["work"]["items"]
             ]
             decision = {
                 "expected_revision": cut["goal"]["goal_revision_ref"],
-                "conditions_basis": cut["conditions"]["basis_ref"],
-                "work_basis": cut["work"]["basis_ref"],
-                "cause": {"kind": "human_guidance", "delivery_ref": delivery["delivery_ref"], "guide_ref": exact["guide_ref"]},
+                "cause": {"kind": "human_guidance", "delivery_ref": delivery["delivery_ref"]},
                 "replacement": {"goal": "Binary retained goal.", "completion_criteria": "Binary checkpoint preserved."},
                 "criteria_review": "Replaced.",
                 "judgment": "Retain binary artifact.",
                 "conditions": {
-                    "runtime_conditions_ref": cut["conditions"]["runtime_conditions"]["revision"],
                     "assessments": [{"condition_ref": c["condition_ref"], "disposition": "preserved", "explanation": "Keep."} for c in cut["conditions"]["enduring"]],
                     "newly_identified": [],
                 },
@@ -1247,6 +1250,7 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
             disk_io_in_fw.clear()
             evolved = _mcp(invocation.mcp_token, "research_graph.quest_goal.evolve", effect_id="evolve-bin-stop", decision=decision)
             assert not evolved.get("isError"), evolved
+            observed["cut"] = cut
             observed["decision"] = decision
             observed["evolved"] = evolved["structuredContent"]
             observed["evolve_lock_ms"] = list(fw_durations_ms)
@@ -1282,11 +1286,10 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
             quest_ref=launch.quest_ref,
             idempotency_key="unrelated-role",
         )
-        saved_decision = observed["decision"]
         target_work = next(
-            d["work"]
-            for d in saved_decision["arrangements"]["decisions"]
-            if d["work"].get("target_ref") == target.target_ref
+            w
+            for w in observed["cut"]["work"]["items"]
+            if w.get("target_ref") == target.target_ref
         )
         bad_stop = (
             WorkDecision(
@@ -2143,29 +2146,26 @@ def test_work_materials_single_file_cross_turn_and_native_read_feedback(
                 item["reference_ref"] for item in resp.json()["delivery"]["work_materials"]
             ]
 
-        acq = _accepted(_call(rt, ch1, "research_workspace.materials.acquire", effect_id="acq-1", absolute_path=str(src_acquired), description="Agent source."))
-        ref_acq = acq["references"][0]["reference_ref"]
-
-        adopted_native = _accepted(_call(rt, ch1, "research_workspace.materials.feedback", **_feedback(ref_native, effect_id="fb-native", disposition="adopted")))
-        assert adopted_native["disposition"] == "adopted"
-        assert rt.owners.human_collaboration.query_work_material(ref_native)["read_state"] == "not_read"
+        for removed_op in ("research_workspace.materials.acquire", "research_workspace.materials.feedback"):
+            assert _call(rt, ch1, removed_op)["structuredContent"]["code"] == "capability_unavailable"
+            assert _call(rt, ch1, "tools.contracts.read", operation_id=removed_op)["structuredContent"]["details"]["reason"] == "not_registered"
 
         successor = _external_context(_scope(rt, quest_ref=qref, run_ref="later-cycle-root", root_ref="later-cycle-session"))
         ch2 = _channel(rt, successor)
-        discovered = _accepted(_call(rt, ch2, "research_workspace.materials.discover"))
-        refs = {item["reference_ref"] for item in discovered["references"]}
+        discovered = _accepted(_call(rt, ch2, "human_interaction.read", entry_kind="materials"))
+        refs = {item["reference_ref"] for item in discovered["items"]}
         assert ref_human in refs
-        assert ref_acq in refs
-        page = _accepted(_call(rt, ch2, "research_workspace.materials.discover", reference_ref=ref_human))
+        assert ref_native in refs
         read_res = _accepted(_call(
-            rt, ch2, "research_workspace.materials.read",
-            reference_ref=ref_human, path="", observation_ref=page["entries"][0]["observation"]["observation_ref"],
+            rt, ch2, "human_interaction.read",
+            entry_kind="materials", reference_ref=ref_human, path="",
         ))
         assert read_res["text"] == "Human single file content.\n"
+        assert rt.owners.human_collaboration.query_work_material(ref_native)["read_state"] == "not_read"
 
         src_missing.unlink()
-        rej = _call(rt, ch1, "research_workspace.materials.feedback", **_feedback(ref_missing, effect_id="fb-missing", disposition="adopted"))
-        assert rej.get("isError") and "material_root_read_required" in str(rej)
+        rej = _call(rt, ch1, "human_interaction.read", entry_kind="materials", reference_ref=ref_missing, path="")
+        assert rej.get("isError") and "material_missing" in str(rej)
     finally:
         rt.close()
 

@@ -50,10 +50,6 @@ def test_compact_idea_is_accepted_and_notes_are_not_rewritten():
     assert validate_idea_outcome(old, question_ref="question:1", context_pack_ref="context-pack:1", accepted_evidence_refs={"asset:accepted-1"}) == old_hash
     compact = deepcopy(old)
     compact["notes"] = NOTE
-    for candidate in compact["candidates"]:
-        for key in ("assumptions", "risks", "falsification_hint", "material_difference"):
-            candidate.pop(key)
-        candidate["notes"] = NOTE
     assert validate_idea_outcome(compact, question_ref="question:1", context_pack_ref="context-pack:1", accepted_evidence_refs={"asset:accepted-1"}) == canonical_hash(compact)
     assert compact["notes"] == NOTE
     assert canonical_hash(old) == old_hash and "notes" not in old
@@ -64,16 +60,18 @@ def test_compact_idea_is_accepted_and_notes_are_not_rewritten():
 
 def test_idea_method_notes_distinguish_material_candidates_and_successors():
     outcome = idea_fixtures._idea_set()
+    outcome["notes"] = "方法备注：核对访谈样本与现场观察记录。"
     first = outcome["candidates"][0]
-    for key in ("assumptions", "risks", "falsification_hint", "material_difference"):
-        first.pop(key)
-    first["notes"] = "方法：用参与式观察检验口述材料与现场行为是否一致。"
-    second = {**deepcopy(first), "candidate_key": "archival-comparison", "notes": "方法：用历史档案比较检验回忆偏差；核对同期独立记录。"}
+    first["rationale"] = "用参与式观察检验口述材料与现场行为是否一致。"
+    second = {**deepcopy(first), "candidate_key": "archival-comparison", "rationale": "用历史档案比较检验回忆偏差；核对同期独立记录。"}
     outcome["candidates"].append(second)
     validate_idea_outcome(outcome, question_ref=None, context_pack_ref=None, accepted_evidence_refs=None)
     before = material_outcome_hash(outcome)
+    notes_only = deepcopy(outcome)
+    notes_only["notes"] = "仅改顶部备注：补充整理记录格式。"
+    assert material_outcome_hash(notes_only) == before
     successor = deepcopy(outcome)
-    successor["candidates"][0]["notes"] = "方法修订：加入盲法独立观察员，检验观察者效应。"
+    successor["candidates"][0]["rationale"] = "方法修订：加入盲法独立观察员，检验观察者效应。"
     assert material_outcome_hash(successor) != before
 
 

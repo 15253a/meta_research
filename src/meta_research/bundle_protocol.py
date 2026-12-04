@@ -1202,4 +1202,6 @@ def validate_bundle_report(report: BundleReport) -> str:
     digest = validate_closed_bundle_projection(report, "BundleReport")
     if report.disposition not in {"realized", "blocked", "replan_required"}:
         raise BundleProtocolError("Bundle report disposition is invalid")
+    if set(report.realized_experiment_keys) & set(report.remaining_experiment_keys):
+        raise BundleProtocolError("Bundle report ExperimentKey sets overlap")
     return digest

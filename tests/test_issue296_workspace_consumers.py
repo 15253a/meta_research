@@ -12,12 +12,12 @@ from meta_research.experiment_logs import TargetExperimentLogs
 from meta_research.harness import HarnessAdmissionError
 from meta_research.human_reply import ProvidedReply, ServerReference, Upload
 from meta_research.owners.common import OwnerConflict
+from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.semantic_mcp import SemanticMcpError
 from test_issue296_stable_workspace import (
     _SignedCeilingRunner, _runtime, _activate, _workspace, _second_target,
 )
 from test_root_human_request_lifecycle import _open_arguments
-from test_root_material_processing import _feedback
 from test_target_root_finalizer import _admit_independent_target_root
 
 
@@ -43,17 +43,17 @@ class _HumanRequestRunner(_SignedCeilingRunner):
 
         if "META_RESEARCH_PROVIDER_OPERATION_REF" in environment and len(self.calls) == 2:
             response = self.responses[0]
-            exact = call("human_request.read", request_ref=self.opened[0]["request_ref"],
-                response_ref=response["response_ref"], limit=16384)
+            exact = call("human_interaction.read", request_ref=self.opened[0]["request_ref"],
+                response_ref=response["response_ref"], byte_limit=16384)
             assert json.loads(exact["text"])["response"]["delivery"] == response["delivery"]
             reference = response["delivery"]["work_materials"][0]["reference_ref"]
-            page = call("research_workspace.materials.discover", reference_ref=reference)
-            observation = page["entries"][0]["observation"]["observation_ref"]
-            read = call("research_workspace.materials.read", reference_ref=reference,
+            page = call("human_interaction.read", entry_kind="materials", reference_ref=reference)
+            observation = (page["entries"][0] if "entries" in page else page)["observation"]["observation_ref"]
+            read = call("human_interaction.read", entry_kind="materials", reference_ref=reference,
                 path="", observation_ref=observation)
             assert read["text"] == "Calibration remains necessary.\n"
-            self.treatment = call("research_workspace.materials.feedback", **_feedback(reference,
-                effect_id="issue296-historical-response-consumed", selections=[]))
+            self.treatment = self.runtime.owners.human_collaboration.query_work_material(reference)
+            assert self.treatment["read_state"] == "read"
             assert self.treatment["receiver"]["request_ref"] == self.opened[0]["request_ref"]
             assert self.treatment["receiver"]["roots"][0]["root_session_ref"] == response["delivery"]["root_session_ref"]
         if "META_RESEARCH_PROVIDER_OPERATION_REF" in environment and self.open_next:
@@ -143,8 +143,8 @@ def test_historical_and_current_human_delivery_keep_original_binding_and_dedup(t
             runtime.harnesses.run_or_resume_target_root(admitted[3].run.request_ref,
                 prompt="Read the new response in the current root.", mcp_base_url="http://127.0.0.1:8999")
         assert len(runner.opened) == 2
-        assert runner.treatment["processed_by"]["root_session_ref"] == current.root_session_ref
-        assert runner.treatment["processed_by"]["work_ref"] == old.target_run_ref
+        assert runner.treatment["read_ranges"][-1]["actor"] == current.target_run_ref
+        assert runner.treatment["receiver"]["request_ref"] == historical["request_ref"]
         for opened, handle in ((historical, old), (runner.opened[1], current)):
             destination = runtime.root_workspaces.destination_for_human_request(
                 request_ref=opened["request_ref"], waiter_ref=opened["waiter"]["waiter_ref"])
@@ -244,26 +244,21 @@ class _LinkedOriginalRunner(_SignedCeilingRunner):
                 return result["structuredContent"]
 
             def read(retained):
-                reader = dict(retained["reader"])
-                return call("research_memory.content.read", **reader)
+                return call(
+                    "research_memory.content.read",
+                    source_ref=retained["version_ref"],
+                    version_ref=retained["version_ref"],
+                )
 
             directory = Path(environment["META_RESEARCH_HARNESS_WORKSPACE"])
             self.directories.append(directory)
             handle = self.runtime.target_run_authorities.agent_runtime.query_current_target_work_handle(
                 self.target_ref)
-            workspace_ref, _ = _workspace(self.runtime, handle)
+            _workspace(self.runtime, handle)
             if len(self.calls) == 0:
                 self.original = directory / "retained-source.txt"
                 self.original.write_text("Original accepted observation: 296.\n")
                 selected = self.original
-                acquired = accepted("research_workspace.materials.acquire",
-                    effect_id="issue296-acquire-original", absolute_path=str(self.original),
-                    description="Controlled observation for the original Target work.")
-                self.reference = acquired["references"][0]["reference_ref"]
-                page = accepted("research_workspace.materials.discover", reference_ref=self.reference)
-                observation = page["entries"][0]["observation"]["observation_ref"]
-                assert accepted("research_workspace.materials.read", reference_ref=self.reference,
-                    path="", observation_ref=observation)["text"] == self.original.read_text()
             else:
                 original = read(self.accepted[0])
                 assert not original["isError"], original
@@ -272,16 +267,29 @@ class _LinkedOriginalRunner(_SignedCeilingRunner):
                 selected.write_text("New analysis: verify calibration before comparison.\n")
                 (directory / "unselected-draft.txt").write_text("Rejected speculative draft.\n")
             if len(self.calls) < 2:
-                effect_id = f"issue296-select-{len(self.calls)}"
-                selection = {"source": {"kind": "workspace_file", "workspace_ref": workspace_ref,
-                    "path": selected.name, "expected_sha256": hashlib.sha256(selected.read_bytes()).hexdigest()},
-                    "custody": "linked_local", "purpose": "Retain the explicitly selected original or separate analysis."}
-                feedback = accepted("research_workspace.materials.feedback", **_feedback(self.reference,
-                    effect_id=effect_id, selections=[selection]))
-                assert accepted("research_workspace.materials.feedback.reconcile", effect_id=effect_id) == feedback
-                retained, = feedback["selections"]
-                assert retained["custody"] == "linked_local"
-                self.accepted.append(retained)
+                intake_denied = call("research_memory.assets.intake", effect_id="denied-target", intake={
+                    "source_kind": "local_path", "custody_mode": "linked_local",
+                    "display_name": selected.name, "text": selected.read_text(),
+                })
+                assert intake_denied["isError"] and intake_denied["structuredContent"]["details"]["reason"] == "not_granted"
+                intaked = self.runtime.owners.research_memory.submit_asset_intake(
+                    AssetIntakeRequest(
+                        source_kind="local_path",
+                        custody_mode="linked_local",
+                        display_name=selected.name,
+                        source_locator=str(selected),
+                    ),
+                    idempotency_key=f"issue296-select-{len(self.calls)}",
+                )
+                assert intaked.asset is not None
+                binding = intaked.asset.as_binding()
+                self.runtime.owners.research_graph.accept_asset_role(
+                    binding=binding,
+                    role="evidence",
+                    quest_ref=self.quest_ref,
+                    idempotency_key=f"issue296-role-{len(self.calls)}",
+                )
+                self.accepted.append(binding.as_dict())
             else:
                 analysis = read(self.accepted[1])
                 assert not analysis["isError"], analysis
@@ -301,6 +309,10 @@ def test_recovered_root_reads_linked_original_and_accepts_only_selected_new_file
         _activate(runtime, admitted, "issue296-linked-activate")
         handle = admitted[-1]
         runner.target_ref = handle.target_ref
+        bundle_request_ref = runtime.owners.research_graph.query_target_measurement_domain_authority(
+            handle.target_ref
+        ).stage_request_ref
+        runner.quest_ref = runtime.owners.research_graph.query_target_graph(bundle_request_ref).quest_ref
         _, original_directory = _workspace(runtime, handle)
         for generation in (1, 2):
             handle = _run_and_recover(runtime, admitted, handle, generation)

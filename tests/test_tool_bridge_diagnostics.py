@@ -3,9 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from meta_research.asset_lifecycle_operations import reconcile_asset_intake
 from meta_research.research_content import research_content_operations
 from meta_research.root_resident_mcp import RootResidentMcpChannels, RootResidentMcpError
-from meta_research.semantic_mcp import SemanticMcpGateway
+from meta_research.semantic_mcp import SemanticMcpGateway, SemanticOperation
 from test_public_bundle_stage import _bundle_runtime, _prepare_bundle_request
 from test_research_datasets import _asset
 from test_tool_contract_alignment import _channel, _call
@@ -40,29 +41,65 @@ def test_resident_preserves_owner_rejection_and_continues_original_scope(monkeyp
             idempotency_key="protected-origin")
         scope = {key: getattr(run, key) for key in (
             "run_ref", "attempt_ref", "root_session_ref", "fence_ref", "runtime_binding_hash")}
-        gateway = SemanticMcpGateway(research_content_operations(
-            research_graph=graph, research_memory=memory,
-            agent_runtime=runtime.owners.agent_runtime))
+        operations = (
+            *research_content_operations(
+                research_graph=graph,
+                research_memory=memory,
+                agent_runtime=runtime.owners.agent_runtime,
+                human_collaboration=runtime.owners.human_collaboration,
+            ),
+            SemanticOperation(
+                semantic_operation_id="effects.reconcile",
+                owning_module="harness",
+                description="Unified pure read-only effect reconciliation.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "operation_id": {"type": "string", "minLength": 1},
+                        "effect_id": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["operation_id", "effect_id"],
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object"},
+                access_mode="reconcile",
+                handler=lambda context, arguments: reconcile_asset_intake(
+                    memory,
+                    runtime.owners.agent_runtime,
+                    context=context,
+                    effect_id=str(arguments["effect_id"]),
+                ),
+            ),
+        )
+        gateway = SemanticMcpGateway(operations)
         channel = _channel(gateway, scope, root_kind="bundle")
         channels, credentials = _resident(monkeypatch, gateway, channel, scope,
-            "research_memory.assets.retire")
+            "research_memory.assets.intake")
         lifecycle = _call(gateway, channel, "research_memory.assets.lifecycle",
             {"version_ref": binding.version_ref})["structuredContent"]
-        arguments = {"version_ref": binding.version_ref, "expected_revision": lifecycle["revision"],
-            "expected_reference_revision": lifecycle["reference_revision"],
-            "explanation": "Retain research while testing diagnostics.",
-            "low_value": True, "obsolete": True, "incorrect": True,
-            "impact_understood": True, "has_explanation_value": False,
-            "effect_id": "original-retirement-effect"}
+        assert lifecycle["reference_revision"] >= 1
+        arguments = {
+            "effect_id": "original-intake-effect",
+            "intake": {
+                "source_kind": "local_path",
+                "custody_mode": "managed",
+                "display_name": "missing.txt",
+                "source": {
+                    "kind": "workspace",
+                    "workspace_ref": "wrong-workspace",
+                    "path": "missing.txt",
+                },
+            },
+        }
         with pytest.raises(RootResidentMcpError) as caught:
             channels.call_operation(**credentials, arguments=arguments)
-        assert caught.value.code == "asset_retirement_blocked"
-        assert caught.value.details["reasons"] == ["active_references"]
-        assert caught.value.details["active_reference_refs"]
-        assert caught.value.details["observed_reference_revision"] == lifecycle["reference_revision"]
-        credentials["operation_id"] = "research_memory.assets.retire.reconcile"
-        assert channels.call_operation(**credentials, arguments=arguments) == {
-            "status": "not_found", "result": None}
+        assert caught.value.code == "workspace_not_visible"
+        assert caught.value.details["correction"]
+        credentials["operation_id"] = "effects.reconcile"
+        assert channels.call_operation(**credentials, arguments={
+            "operation_id": "research_memory.assets.intake",
+            "effect_id": "original-intake-effect",
+        }) == {"status": "not_found", "result": None}
         credentials["operation_id"] = "research_memory.content.read"
         assert channels.call_operation(**credentials, arguments={
             "source_ref": binding.version_ref, "version_ref": binding.version_ref})["text"]

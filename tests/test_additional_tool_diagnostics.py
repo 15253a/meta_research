@@ -53,7 +53,8 @@ def test_environment_reference_diagnostic_corrects_in_original_grant(tmp_path, i
                           environment_ref=original["environment_ref"])
         assert not continued["isError"], continued
         assert continued["structuredContent"]["result"] == original
-        reconciled = _call(runtime, channel, "research_graph.environments.register.reconcile",
+        reconciled = _call(runtime, channel, "effects.reconcile",
+                           operation_id="research_graph.environments.register",
                            effect_id="retained-environment")
         assert reconciled["structuredContent"]["result"] == original
         assert _owner_revisions(runtime) == before
@@ -97,7 +98,7 @@ def test_recorder_offset_diagnostic_corrects_in_same_frozen_job(tmp_path):
         runtime.close()
 
 
-@pytest.mark.parametrize("reader", ["history", "relations", "human", "stage"])
+@pytest.mark.parametrize("reader", ["history", "relations", "questions", "datasets"])
 def test_owner_pagination_details_survive_actual_reader_and_grant(tmp_path, reader):
     runtime = _make(tmp_path)
     try:
@@ -105,17 +106,14 @@ def test_owner_pagination_details_survive_actual_reader_and_grant(tmp_path, read
         operation, arguments = {
             "history": ("research_graph.question_history.read", {"question_ref": quest["question_ref"]}),
             "relations": ("research_graph.question_relations.read", {"question_ref": quest["question_ref"]}),
-            "human": ("human_request.read", {"entry_kind": "guidance"}),
-            "stage": ("research_memory.stage_context.read", {
-                "context_pack_ref": request.context_pack_ref, "source": "question_history",
-                "path": [], "offset": 0, "limit": 8192}),
+            "questions": ("research_graph.questions.page", {}),
+            "datasets": ("research_graph.datasets.page", {}),
         }[reader]
         before = _owner_revisions(runtime)
         rejected = _call(runtime, channel, operation, **arguments, query_revision="0" * 64)
         failure = rejected["structuredContent"]
         assert rejected["isError"] and failure["code"] == "research_query_changed"
-        field = {"stage": "index_offset", "human": "guidance_offset"}.get(reader, "offset")
-        assert failure["details"]["path"] == [field]
+        assert failure["details"]["path"] == ["offset"]
         assert failure["details"]["recovery_owner"] == "agent"
         assert failure["details"]["next_action"] == "correct_input"
         assert failure["details"]["retry_allowed"] is False
@@ -123,17 +121,6 @@ def test_owner_pagination_details_survive_actual_reader_and_grant(tmp_path, read
         assert json.loads(rejected["content"][0]["text"]) == failure
         continued = _call(runtime, channel, operation, **arguments)
         assert not continued["isError"], continued
-        if reader == "stage":
-            required = _call(runtime, channel, operation, **arguments, index_offset=1)
-            detail = required["structuredContent"]["details"]
-            assert required["structuredContent"]["code"] == "research_query_revision_required"
-            assert detail["next_action"] == "correct_input"
-            assert detail["feedback_stage_agent"] is True
-            assert detail["path"] == ["query_revision"]
-            assert "index_offset=0" in detail["correction"] and "offset=0" in detail["correction"]
-            revision = continued["structuredContent"]["index_page"]["query_revision"]
-            next_page = _call(runtime, channel, operation, **arguments, index_offset=1, query_revision=revision)
-            assert not next_page["isError"], next_page
         assert _owner_revisions(runtime) == before
     finally:
         runtime.close()
@@ -252,11 +239,11 @@ def test_self_relation_rejected_then_original_effect_can_be_corrected(tmp_path):
         assert failure["details"]["fields"] == ["left_question_ref", "right_question_ref"]
         assert "different" in failure["details"]["message"]
         assert json.loads(rejected["content"][0]["text"]) == failure
-        absent = _call(runtime, channel, operation + ".reconcile", effect_id=arguments["effect_id"])
+        absent = _call(runtime, channel, "effects.reconcile", operation_id=operation, effect_id=arguments["effect_id"])
         assert absent["structuredContent"]["status"] == "not_found"
         corrected = _call(runtime, channel, operation, **{**arguments, "right_question_ref": other})
         assert not corrected["isError"], corrected
         original = corrected["structuredContent"]
-        assert _call(runtime, channel, operation + ".reconcile", effect_id=arguments["effect_id"])["structuredContent"]["relation"] == original
+        assert _call(runtime, channel, "effects.reconcile", operation_id=operation, effect_id=arguments["effect_id"])["structuredContent"]["relation"] == original
     finally:
         runtime.close()
