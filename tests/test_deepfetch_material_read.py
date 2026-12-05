@@ -96,7 +96,7 @@ def test_current_initialization_reads_and_delivers_only_frozen_materials(tmp_pat
                     with pytest.raises(HarnessAdmissionError, match="root_agent_human_request_scope_stale"):
                         _channel(runtime, bad)
                 denied = _call(runtime, channel, "research_graph.literature.page")
-                assert denied["structuredContent"]["code"] == "content_quest_scope_required"
+                assert denied["structuredContent"]["code"] == "capability_unavailable"
             else:
                 # Existing sessions may already have the original exact input
                 # document. Adding native inputs must preserve that evidence.

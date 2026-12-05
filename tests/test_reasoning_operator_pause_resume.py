@@ -45,6 +45,13 @@ class _SupervisedReasoning(CodexReasoningSkillAdapter):
     def generate_draft(self, request):
         self.requests.append(request)
         result = _DeterministicReasoningSkill().generate_draft(request).draft
+        result["next_cycle_proposal"].setdefault(
+            "research_time_basis",
+            {
+                "decision": "continue",
+                "decision_rationale": "The remaining budget supports the next bounded comparison.",
+            },
+        )
         (self.fixture_root / "next-output.json").write_text(json.dumps(result))
         return super().generate_draft(request)
 

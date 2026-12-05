@@ -137,7 +137,6 @@ def _formal_candidate(
         if cast(dict[str, object], row["brief"])["experiment_key"]
         == experiment_key
     )
-    implementation_ref = f"implementation:{label}"
     part_keys = [f"part:{label}:first", f"part:{label}:second"]
     return {
         "schema_ref": FORMAL_TARGET_CANDIDATE_SCHEMA_REF,
@@ -146,8 +145,8 @@ def _formal_candidate(
             "experiment_keys": [experiment_key],
             "measurement_unit_keys": [cell],
             "held_fixed_bindings": [],
-            "implementation_revision_ref": implementation_ref,
-            "code_changed": False,
+            "implementation_revision_ref": None,
+            "code_changed": True,
             "routes": [
                 {
                     "route_ref": f"route:{label}",

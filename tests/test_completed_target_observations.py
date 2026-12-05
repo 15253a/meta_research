@@ -3,7 +3,7 @@ import pytest
 from sqlalchemy import text
 from meta_research.owners.agent_runtime_harness import AgentRuntimeHarnessError
 from meta_research.owners.common import canonical_json, canonical_hash
-from test_harness_target_root_recovery import _owner_with_active_root, _replace_channel
+from test_harness_target_root_recovery import _owner_with_active_root, _replace_channel, _signed_fixture_receipt
 from test_target_root_observations import _event
 
 
@@ -16,7 +16,11 @@ def _recovered_history(tmp_path, monkeypatch):
     owner.start_operation(run_ref=run.run_ref, operation_ref=old_ref, generation=1, invocation_hash='a' * 64, resume=False)
     first = _event(1, 'original failed Provider output', scope=scope)
     owner.append_target_root_events(old_ref, (first,))
-    owner.record_operation_failure(old_ref, 'provider_stopped')
+    owner.record_operation_failure(
+        old_ref,
+        'provider_stopped',
+        transport_receipt=_signed_fixture_receipt(owner, old_ref, 'a' * 64),
+    )
     owner.reopen_failed_target_root(request.request_ref)
     _replace_channel(owner, request, suffix='recovered')
     new_ref = f'{run.run_ref}:harness_turn:2'

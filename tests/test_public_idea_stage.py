@@ -214,9 +214,19 @@ def _accept_soft_constraint(
     guidance: dict[str, object],
     key: str,
 ) -> dict[str, object]:
+    confirmed = {
+        "proposal_kind": "soft_constraint",
+        "assistant_understanding": "Confirmed soft constraint for Idea stage.",
+        "applies_to": ["idea"],
+        "semantic_scope": {"kind": "quest", "quest_ref": scope_ref.removeprefix("quest:")},
+        "strength": 3,
+        "preserve_conditions": [],
+        "work_materials": None,
+        **guidance,
+    }
     proposal = human.record_agent_proposal(
         scope_ref,
-        guidance,
+        confirmed,
         f"{key}-proposal",
     )
     return human.convert_agent_proposal_to_soft_constraint(

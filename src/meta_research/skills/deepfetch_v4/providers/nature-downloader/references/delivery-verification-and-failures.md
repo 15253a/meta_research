@@ -17,7 +17,7 @@ CAJ、单独补充材料、出版商落地页及错文不算正文。可疑文�
 | code | 真实含义 |
 | --- | --- |
 | `metadata_not_found` | 无法可靠解析 DOI／标题。 |
-| `oa_fulltext_not_found` | 适用合法 OA 查找后没有正文。 |
+| `oa_not_found` | 适用合法 OA 查找后没有正文。 |
 | `institutional_login_required` | 登录缺失或过期。 |
 | `library_no_permission` | 机构明确没有全文权限。 |
 | `anti_bot_or_security_challenge` | CAPTCHA、QR、OTP、机器人或安全验证阻塞。 |
@@ -31,4 +31,4 @@ CAJ、单独补充材料、出版商落地页及错文不算正文。可疑文�
 
 ## 简洁结果
 
-成功返回 `paper_id`、`status=obtained`、绝对私有路径、`format=pdf|html|xml`、`failure=null`；失败返回 `status=missing`、空文件字段和失败对象。具体用户待办用 `waiting_user` 并保留恢复线索。manifest 保持私有，DeepFetch 只记录对研究有影响的限制并经 `papers.py` 登记已核实正文。
+成功返回 `paper_id`、`status=obtained`、绝对私有路径、`format=pdf|html|xml`、`failure=null`；失败返回 `status=missing`、空文件字段（`path=null`、`format=null`）和失败对象（`failure={"code":"...","detail":"..."}`）。具体用户待办在逐项结果中使用 `status=waiting_user`（同样为 `path=null`、`format=null` 与结构化 `failure`）并保留恢复线索；逐项 `waiting_user` 不替代整会话停等所需的主流程 `human_request.open`。manifest 保持私有，DeepFetch 只记录对研究有影响的限制并经 `papers.py` 登记已核实正文。

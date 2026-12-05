@@ -1347,16 +1347,13 @@ def test_deterministic_rm_intake_failure_is_an_issuer_owned_rejection(
         evidence_reader=_EvidenceReader(evidence),
     )
     try:
-        rejected = finalizer.finalize(handle=handle, evidence=evidence)
-
-        assert rejected.status == "revision_required"
-        assert rejected.manifest_ref is None
-        assert rejected.pending_code == "asset_content_too_large"
-        assert rejected.rejection_issuer == "research_memory"
+        with pytest.raises(OwnerConflict, match="^asset_content_too_large$"):
+            finalizer.finalize(handle=handle, evidence=evidence)
         assert rejecting_memory.calls == 1
-        assert finalizer.finalize(handle=handle, evidence=evidence) == rejected
-        assert rejecting_memory.calls == 1
-        assert memory.query_for_completion(rejected.completion_ref) is None
+        pending = lifecycle.query_completion(handle.target_ref)
+        assert pending is not None
+        assert memory.query_for_completion(pending.completion_ref) is None
+        assert lifecycle.query_completion_rejection(pending.completion_ref) is None
     finally:
         runtime.close()
 
@@ -1664,25 +1661,29 @@ def test_finalizer_maps_invalid_implementation_shape_to_prefreeze_rejection(
         evidence_reader=_EvidenceReader(evidence),
     )
     try:
-        rejected = finalizer.finalize(handle=handle, evidence=evidence)
+        outcome = finalizer.finalize(handle=handle, evidence=evidence)
 
-        assert rejected.status == "revision_required"
-        assert rejected.manifest_ref is None
-        assert rejected.pending_code == (
-            "target_implementation_workspace_entry_unsupported"
-        )
-        assert rejected.rejection_issuer == "research_memory"
-        root_state = lifecycle.query(handle.target_ref)
-        assert root_state is not None
-        assert root_state.status == "running"
-        assert memory.query_for_completion(rejected.completion_ref) is None
-        with runtime._database.read() as connection:
-            assert connection.execute(
-                text("SELECT COUNT(*) FROM rm_target_root_completion_manifests")
-            ).scalar_one() == 0
-            assert connection.execute(
-                text("SELECT COUNT(*) FROM rg_target_commits")
-            ).scalar_one() == 0
+        if invalid_shape == "empty":
+            assert outcome.status == "rm_accepted"
+            assert outcome.manifest_ref is not None
+        else:
+            assert outcome.status == "revision_required"
+            assert outcome.manifest_ref is None
+            assert outcome.pending_code == (
+                "target_implementation_workspace_entry_unsupported"
+            )
+            assert outcome.rejection_issuer == "research_memory"
+            root_state = lifecycle.query(handle.target_ref)
+            assert root_state is not None
+            assert root_state.status == "running"
+            assert memory.query_for_completion(outcome.completion_ref) is None
+            with runtime._database.read() as connection:
+                assert connection.execute(
+                    text("SELECT COUNT(*) FROM rm_target_root_completion_manifests")
+                ).scalar_one() == 0
+                assert connection.execute(
+                    text("SELECT COUNT(*) FROM rg_target_commits")
+                ).scalar_one() == 0
     finally:
         runtime.close()
 

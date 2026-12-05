@@ -332,7 +332,7 @@ def test_quest_bound_acquisition_batch_uses_exact_resident_operation_tree(
         }
     ]
     assert "human_request.open" in runner.prompts[0]
-    assert "正式回执" in runner.prompts[0]
+    assert "逐篇交回实际状态" in runner.prompts[0]
 
 
 def test_unmanaged_acquisition_turn_remains_without_resident_channel(

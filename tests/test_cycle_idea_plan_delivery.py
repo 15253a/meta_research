@@ -40,7 +40,7 @@ class RoleReadingRunner:
 
 def test_plan_reads_role_contracts_on_demand_and_preserves_revision_input(tmp_path):
     runner = RoleReadingRunner(_SequenceRunner([{"plan": _plan()}, {"plan": _plan("Revised gap rationale")}]),
-        "plan_stage", ("references/contract.md", "references/owner-operations.md", "references/tool-contracts.md"))
+        "plan_stage", ("references/contract.md", "references/owner-operations.md"))
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     request = _request(runtime_binding=adapter.runtime_binding())
     first = adapter.generate_draft(request)

@@ -58,7 +58,7 @@ def test_catalog_filters_and_cursor_parameters_are_validated():
     gateway = SemanticMcpGateway((SemanticOperation("example.read", "example", "Read evidence.",
         lambda context, arguments: {}, {"type": "object"}, {"type": "object"}),))
     channel = make_channel(gateway, gateway.operation_ids)
-    page = call(gateway, channel, "tools.catalog.page", owning_module="example", query="EVIDENCE")["structuredContent"]
+    page = call(gateway, channel, "tools.catalog.page", view="operations", query="EVIDENCE")["structuredContent"]
     assert [item["operation_id"] for item in page["items"]] == ["example.read"]
     assert page["next_offset"] is None
     assert call(gateway, channel, "tools.catalog.page", offset=1)["structuredContent"]["code"] == "tool_catalog_changed"

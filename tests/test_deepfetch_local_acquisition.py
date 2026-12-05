@@ -139,7 +139,7 @@ def test_local_uri_is_not_an_owner_commit(tmp_path, monkeypatch):
 def test_local_source_uri_rejects_ambiguous_or_remote_paths(uri):
     effect = copy.deepcopy(CAPTURED_EFFECT)
     effect["targets"][0]["source_urls"] = [uri]
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_protocol_checkpoint_invalid"):
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_acquisition_source_url_invalid"):
         deepfetch_module._native_acquisition_effects(_native_event(effect))
 
 

@@ -5,26 +5,42 @@ description: 分析本轮工作，经 RG 六入口审视整体路线与关键关
 
 # Reasoning：分析本轮、审视整体并选择下一步
 
-依次分析本 Cycle 的实际工作、经 RG 放回整体路线作抽象综合、判断关键矛盾并选择下一步；这是同一根内的研究过程，阅读、思考、资源整理与独立审阅按需穿插。可以没有新发现或保持原认识，如实说明理由与投入含义；Cycle 收口不等于 Question 已回答。
+分析本 Cycle 实际工作、经 RG 放回整棵研究树作抽象综合、承接未整理资源并决定下一步或收口；一轮可以认识未变，Cycle 收口不等于 Question 已回答。
 
-输出与来源合同见[语义契约](references/contract.md)，权限与接纳见[Owner 操作](references/owner-operations.md)，检索与复用读[研究导航](../references/research-navigation.md)，投入、委派与长等待纪律读[研究指导](../references/research-guidance.md)，处理指导或求助读[人类协作](../references/human-guidance.md)。
+## 1. 角色、输入与输出 Union
 
-## 1. 视角定位：RG 六入口与两类工作区
+首轮必保区提供 Question、Goal 与条件、FormalPlan、BundleReport、最后非空 Bundle notes、各 Target 关键结果/限制/可引用叶（含 `implementation_revision_ref`）、`rg_overview` 六入口及跳过或 `SemanticBarrier` 原因。
 
-- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Reasoning 阶段综合全部六入口审视整棵研究树与跨周期资产，写入新的 `ScientificOutcome`（自动成为下一轮 `question_tree` 的最新一句话认识），并用 `research_graph.question_relations.record` 维护关键问题关系；若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包六入口按需继续；严禁因资产较早创建就忽视其价值。
-- **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读持久、不受 3 轮清理影响；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可用原生文件工具直接核对本轮 Target 原始输出、图与日志，但科学结论的正式依据须锚定 Owner 接纳链。跨轮保留材料须经 RM `intake` 入库；按共享生命周期安排后继读取与正式保管，工作区清理由系统执行（见[交接与工作区收尾](../references/materials-and-custody.md#交接与工作区收尾)）。
-- **轻量前台交接**：通过既有 `scientific_handoff` 与 `current_handoff_notes` 沉淀本轮核心认识、变化原因、关键未决处与下一步优先理由，保持精炼可读，避免重复堆砌历史细节。
+按路由输出封闭结构：
+- **常规闭合（`meta-research/reasoning-stage-output/v1`）**：`{"provider_output": {"schema_ref": ..., "scientific_outcome": ..., "next_cycle_proposal" | "candidate_completion"}}`（后两项互斥；`CandidateCompletion` 附 `rationale` 与 `deliverables`；已知预算填 `research_time_basis`）。
+- **自主建题检查点（`meta-research/reasoning-autonomous-checkpoint/v1`）**：`autonomous_scope`（`new | decompose`）→ DeepFetch 读回 `summary.md` → 同根决定 `create | retry | decline`（第三回合不重抄 `ScientificOutcome`）。
 
-## 2. 分析本轮、全局审视与资源整理
+## 2. 本阶段权限与负边界
 
-对照本轮完整 Question、当前 Goal、`cycle_focus`（见[Cycle 工作](../references/cycle-work.md)）、FormalPlan 与 Bundle 交接，分清计划义务、实际产出与证据缺口；比较历史结果时严格对应产生该结论的实际 Cycle/ScientificOutcome，区分“上一轮”与更早试点。按事实选择 `affirmed | denied | uncertain | insufficient_evidence`（后者保持 `claim=null`），不得把技术阻塞或未测量写成科学结论。
+| 边界 | 精确范围（与 Idea / Plan / Bundle 对称） |
+| :--- | :--- |
+| **可读** | RG 六入口、`research_memory.stage_context.read`（8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`human_interaction.read`、`research_memory.content.read`、挂载目录与 3 轮窗口工作区。 |
+| **可写** | 8 个 RG 资源写口、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`agent_runtime.acquisition.request`、`effects.reconcile`。 |
+| **严禁** | 严禁签发 Owner receipt、自建 Question/Cycle 或关闭 Quest；严禁把技术阻塞或未测量冒充 `insufficient_evidence`；严禁调用外部写作模型、立项复制接口或读写内部控制库。 |
 
-把本轮所得放回整棵研究树与同 Quest 相关问题中审视，抽象共同前提、矛盾与依赖关系（可并行委派 1 个子智能体独立审视路线与矛盾，再由根聚合判断）。若最后一个 Target 后 Bundle 未再运行，按[资源整理与正式登记](../references/materials-and-custody.md#资源整理与正式登记)承接已正式接纳 Target 的可复用 Dataset、Environment 与 Literature 登记并读回确认，不造空记录。
+## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
-## 3. 选择下一步、独立审阅与收口
+- **Agent 判断**：放回 RG 研究树比较竞争方向、抽象前提与矛盾；**反复碰壁或收益递减时，跳回全局从第一性原理重审是否解假问题或错前提**。仅对有实质更新的父题写 `parent_questions`（否则 `[]`），无可靠归因则 `causal_interpretation=null`。
+  `ScientificOutcome.disposition` 四档权威释义：
+  - `affirmed`：现有证据足以支持明确主张 → 必填非空 `claim` 与支持证据；
+  - `denied`：现有证据足以反驳明确主张 → 必填非空 `claim` 与反证；
+  - `uncertain`：已有明确 `claim` 但证据尚难定论 → 必填非空 `claim` 与非空 `uncertainty_basis`；
+  - `insufficient_evidence`：现有材料不足以形成明确主张 → 必须 `claim=null` 且填写非空 `missing_evidence`（技术失败不得冒充此项）。
+  若最后一个 Target 后 Bundle 未再运行，承接 Target 的 Dataset/Environment/Literature（含 `literature_candidates`）登记并读回，维护 `research_graph.question_relations.record`。选 `entry_stage = idea | plan | reasoning`（不进 Bundle；进 `plan` 仅传 `reuse_idea_set_ref`）与非空 `cycle_focus`，至多发起 0–1 个自主建题。提交前委派原生独立子智能体核验草稿、Target 原始输出与指标语义（纯格式/引用错直接重交）。
+- **系统判断**：自动注入历史 `outcome` 绑定与展开 `research_time_basis`；校验引用、转换及首页交付确认卡/`completion_committed` 互斥锁；执行 3 轮工作区清理。
 
-结合 Goal、研究风格、历史积累与现实资源，在竞争方向间比较优先价值，选择 `idea | plan | reasoning` 入口（下一 Cycle 不直接进入 Bundle；跳过 Idea 须指定准确已接纳 IdeaSet）及粗粒度 `cycle_focus`。若已有问题无法承载且确有独立追踪价值，优先采纳或综合筛选出最值得推进的一项建题候选，先走 DeepFetch 路径读回 `summary.md` 再决定 create 或 decline。
+## 4. 关键路由与输出合同直链
 
-提交前委派原生独立子智能体核验完整综合草稿、关键 Target 原始输出产物与指标语义，检验结论是否由原始证据支持、抽象关联是否误作因果、拟选下一步是否遗漏更有价值的竞争方向；根核实反馈后自主修订，同根自查不替代独立审阅。若后续仅因截断、引用格式或纯字段/纯格式错误被退回，在同一根会话直接修正重交即可，不重复触发科学审阅。
+Union 速查：`NextCycleProposal`（`idea | plan | reasoning` + `cycle_focus`）或 `CandidateCompletion`（含 `deliverables`）；自主建题 `autonomous_scope` → DeepFetch → `create | retry | decline`。
+D14 恢复、交付卡重评与 `gate-c` 正例见[语义契约](references/contract.md)；Target 文献承接与 Owner 分工见[Owner 操作](references/owner-operations.md)。
 
-最终 transition 恰为 `NextCycleProposal` 或 `CandidateCompletion` 之一：前者指定有效开放 Question 与非空 `cycle_focus`；后者须有 Quest 目标与里程碑依据——**需要人类审批 Quest 收口时，直接提交 `CandidateCompletion`（由系统自动触发人类完成确认与 Owner 接纳），切勿先调用 `human_request.open` 请求审批而将本会话挂起死锁**。
+## 5. 死锁红线与共享参考指针
+
+- **收口审批死锁红线**：**需要人类审批 Quest 收口时，直接提交 `CandidateCompletion`（系统自动呈现首页交付确认卡等待确认），切勿先调 `human_request.open` 询问审批而将本会话挂起死锁。** 其他求助调 `human_request.open` 后立即交回等待。
+- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；Reasoning 综合全部六入口审视研究树。
+- **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

@@ -84,7 +84,7 @@ def test_public_timeline_history_keeps_a_pruned_formal_question_without_a_cycle_
             assert client.post('/auth/bootstrap', headers={'Origin': 'http://testserver'},
                 json={'token': runtime.authentication.issue_bootstrap_token()}).status_code == 200
             first = client.get('/api/v1/research-library/questions', params={'quest_ref': root.quest_ref, 'limit': 1}).json()
-            second = client.get('/api/v1/research-library/questions', params={'quest_ref': root.quest_ref, 'limit': 1, 'offset': first['next_offset']}).json()
+            second = client.get('/api/v1/research-library/questions', params={'quest_ref': root.quest_ref, 'limit': 1, 'offset': first['next_offset'], 'query_revision': first['query_revision']}).json()
             pruned = next(item for item in first['items'] + second['items'] if item['question_ref'] == child.question_ref)
             assert pruned['status'] == 'pruned'
             assert second['next_offset'] is None

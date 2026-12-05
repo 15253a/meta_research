@@ -17104,6 +17104,65 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         ):
             raise OwnerConflict("target_root_commit_issuer_stale")
         accepted_at = time.time()
+        from meta_research.formal_entities import (
+            _declared_work as _rg_declared_work,
+            primary_reused_references as _rg_primary_reused_references,
+        )
+        _pre_content = result_document.as_dict()
+        _pre_work = _rg_declared_work(_pre_content)
+        _pre_reused = _rg_primary_reused_references(_pre_content, work=_pre_work)
+        _pre_primary_attempt = _pre_work[0][1]
+        _pre_eval_attempt_ref = _pre_reused.get("evaluation_attempt_ref")
+        _pre_eval_ref = (
+            _pre_primary_attempt.get("evaluation_ref")
+            if _pre_primary_attempt is not None
+            else None
+        )
+        _override_protocol_facts: dict[
+            str, tuple[tuple[ProtocolPart, ...], ProtocolAggregationProof | None]
+        ] = {}
+        if _pre_eval_attempt_ref is not None or isinstance(_pre_eval_ref, str):
+            _source_target_ref: str | None = None
+            _resolved_pv: str | None = None
+            with self._database.read() as _read_conn:
+                if _pre_eval_attempt_ref is not None:
+                    _resolved_pv = _read_conn.execute(
+                        text(
+                            "SELECT e.protocol_version_ref FROM rg_evaluation_attempts a "
+                            "JOIN rg_evaluations e USING (evaluation_ref) "
+                            "WHERE a.evaluation_attempt_ref = :ref"
+                        ),
+                        {"ref": _pre_eval_attempt_ref},
+                    ).scalar_one_or_none()
+                elif isinstance(_pre_eval_ref, str) and _pre_eval_ref:
+                    _resolved_pv = _read_conn.execute(
+                        text(
+                            "SELECT protocol_version_ref FROM rg_evaluations WHERE evaluation_ref = :ref"
+                        ),
+                        {"ref": _pre_eval_ref},
+                    ).scalar_one_or_none()
+                if (
+                    isinstance(_resolved_pv, str)
+                    and _resolved_pv != authority.identities.protocol_version_ref
+                ):
+                    _source_target_ref = _read_conn.execute(
+                        text(
+                            "SELECT target_ref FROM rg_target_measurement_domain_authorities "
+                            "WHERE protocol_version_ref = :pv ORDER BY rowid ASC LIMIT 1"
+                        ),
+                        {"pv": _resolved_pv},
+                    ).scalar_one_or_none()
+            if isinstance(_resolved_pv, str) and _resolved_pv != authority.identities.protocol_version_ref:
+                _src_auth = (
+                    self.query_target_measurement_domain_authority(str(_source_target_ref))
+                    if _source_target_ref is not None
+                    else None
+                )
+                _override_protocol_facts[_resolved_pv] = (
+                    (_src_auth.protocol_parts, _src_auth.protocol_aggregation_proof)
+                    if _src_auth is not None
+                    else ((), None)
+                )
         try:
             with self._database.fenced_write() as connection:
                 ar_row = connection.execute(
@@ -17143,17 +17202,15 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 ):
                     raise OwnerConflict("target_root_commit_issuer_stale")
                 from meta_research.formal_entities import (
-                    _declared_work,
                     _derive_variant_evaluations,
                     _resolve_declared_variants,
                     _root_work_items_from_declared,
                     primary_evaluation_status,
-                    primary_reused_references,
                     verify_formal_variant_scope,
                 )
-                result_content = result_document.as_dict()
-                work = _declared_work(result_content)
-                reused_refs = primary_reused_references(result_content, work=work)
+                result_content = _pre_content
+                work = _pre_work
+                reused_refs = _pre_reused
                 evaluation_status = primary_evaluation_status(result_content, work=work)
                 primary_run, primary_attempt = work[0]
                 reused_attempt_ref = reused_refs.get("evaluation_attempt_ref")
@@ -17332,6 +17389,14 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                             "this Quest or omit overrides to inherit the authority binding.",
                         )
                     actual_primary_protocol_version_ref = str(eval_row.protocol_version_ref)
+                if actual_primary_protocol_version_ref == authority.identities.protocol_version_ref:
+                    effective_parts = authority.protocol_parts
+                    effective_proof = authority.protocol_aggregation_proof
+                else:
+                    effective_parts, effective_proof = _override_protocol_facts.get(
+                        actual_primary_protocol_version_ref,
+                        ((), None),
+                    )
                 material = _target_root_commit_material(
                     target=target,
                     authority=authority,
@@ -17357,6 +17422,8 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                     resolved_items=items,
                     primary_evaluation_ref=actual_primary_evaluation_ref,
                     primary_protocol_version_ref=actual_primary_protocol_version_ref,
+                    protocol_parts=effective_parts,
+                    protocol_aggregation_proof=effective_proof,
                 )
                 receipt_bindings = {
                     "target_ref": target.target_ref,
@@ -21882,6 +21949,8 @@ def _target_root_commit_material(
     resolved_items: list[dict[str, object]] | None = None,
     primary_evaluation_ref: str | None = None,
     primary_protocol_version_ref: str | None = None,
+    protocol_parts: tuple[ProtocolPart, ...] | None = None,
+    protocol_aggregation_proof: ProtocolAggregationProof | None = None,
 ) -> _TargetRootCommitMaterial:
     """Build the root TargetCommit solely from freshly verified issuer facts."""
 
@@ -22107,8 +22176,14 @@ def _target_root_commit_material(
         currentness_known=True,
         current=True,
         root_completion_receipt=completion_proof,
-        protocol_internal_parts=authority.protocol_parts,
-        protocol_aggregation_proof=authority.protocol_aggregation_proof,
+        protocol_internal_parts=(
+            authority.protocol_parts if protocol_parts is None else protocol_parts
+        ),
+        protocol_aggregation_proof=(
+            authority.protocol_aggregation_proof
+            if protocol_parts is None and protocol_aggregation_proof is None
+            else protocol_aggregation_proof
+        ),
     )
     try:
         verify_accepted_closure(
@@ -22149,10 +22224,14 @@ def _target_root_commit_material(
             "evaluation_attempt": projection_plain_value(evaluation_binding),
         },
         "protocol": {
-            "protocol_version_ref": authority.identities.protocol_version_ref,
-            "internal_parts": projection_plain_value(authority.protocol_parts),
+            "protocol_version_ref": actual_protocol_version_ref,
+            "internal_parts": projection_plain_value(
+                authority.protocol_parts if protocol_parts is None else protocol_parts
+            ),
             "aggregation_proof": projection_plain_value(
                 authority.protocol_aggregation_proof
+                if protocol_parts is None and protocol_aggregation_proof is None
+                else protocol_aggregation_proof
             ),
         },
         "code_review": None,

@@ -766,7 +766,9 @@ class NativeCodexBridge:
         if closed.exists():
             read_transport_envelope(closed, self.key)
             return
-        valid_turn_ids = {tid for tid in (self.turn_id, *self._prior_turn_ids) if tid}
+        valid_turn_ids = {
+            tid for tid in (self.turn_id, *getattr(self, "_prior_turn_ids", ())) if tid
+        }
         commands = [(path, read_transport_envelope(path, self.key))
                     for path in (self.directory / "live-guidance").glob("*.json")]
         for path, command in sorted(commands,
@@ -805,7 +807,7 @@ class NativeCodexBridge:
                 if observed:
                     self._save_state(result_path, {**sent, "status": "accepted", "reconciled": True})
                     self._seen.add(command_id)
-                elif sent["turn_id"] in self._prior_turn_ids:
+                elif sent["turn_id"] in getattr(self, "_prior_turn_ids", ()):
                     self._save_state(
                         result_path,
                         {**sent, "status": "not_delivered", "reconciled": True},

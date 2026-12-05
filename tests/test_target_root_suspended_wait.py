@@ -124,7 +124,7 @@ def test_owner_released_target_uses_same_handle_and_existing_result():
     state.admission=SimpleNamespace(**{**vars(state.admission),"status":"executed"})
     assert runtime.process_once(state.handle.target_ref) is True
     assert runtime.query_status(state.handle.target_ref).phase == "completed"
-    assert state.events == ["input_binding","current_handle","materialize","finalize","publish"]
+    assert state.events == ["input_binding","current_handle","finalize","publish"]
     assert original_identity == (state.admission.target_run_ref,state.admission.root_session_ref,
         state.admission.execution_attempt_ref,state.admission.execution_fence_ref)
 

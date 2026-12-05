@@ -176,9 +176,12 @@ def test_formal_plan_cannot_adopt_an_asset_without_same_quest_origin(tmp_path, k
             _origin(runtime, source, foreign.quest_ref, "foreign-plan-origin")
         plan.source_ref = bundle.source_ref = source.version_ref
         fixtures._finish_idea_stage(runtime)
-        with pytest.raises(OwnerConflict, match="asset_quest_scope_invalid"):
-            for _ in range(16):
-                assert runtime.plan_stage.process_once()
+        for _ in range(16):
+            current = runtime.plan_stage.query_current()
+            if current["plan_acceptance"]["domain"]["status"] == "rejected":
+                break
+            if not runtime.plan_stage.process_once():
+                break
         current = runtime.plan_stage.query_current()
         assert current["stage_commit"] is None
         assert current["plan_acceptance"]["domain"]["status"] != "accepted"

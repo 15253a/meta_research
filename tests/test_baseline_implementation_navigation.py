@@ -8,7 +8,7 @@ import zipfile
 
 from meta_research.research_content import research_content_operations
 from meta_research.semantic_mcp import SemanticMcpGateway
-from meta_research.semantic_owner_gateway import _baseline_operations
+from meta_research.semantic_owner_gateway import _baseline_operations, effects_reconcile_operation
 from test_dataset_effect_scope_recovery import _scope
 from test_formal_run_snapshots import _scenario
 from test_root_formal_entities import _accept
@@ -19,9 +19,18 @@ def _channel(runtime, quest):
     graph, memory, agent = (runtime.owners.research_graph,
                             runtime.owners.research_memory, runtime.owners.agent_runtime)
     scope = _scope(runtime, quest_ref=quest, run_ref="navigation:" + quest, root_ref="root:" + quest)
-    operations = (*_baseline_operations(graph, agent), *research_content_operations(
+    base_operations = (*_baseline_operations(graph, agent), *research_content_operations(
         research_graph=graph, research_memory=memory, agent_runtime=agent,
         human_collaboration=runtime.owners.human_collaboration))
+    operations = (
+        *base_operations,
+        effects_reconcile_operation(
+            agent_runtime=agent,
+            research_graph=graph,
+            research_memory=memory,
+            human_collaboration=runtime.owners.human_collaboration,
+        ),
+    )
     gateway = SemanticMcpGateway(operations)
     channel, _ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
         root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
@@ -71,8 +80,10 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
         assert local_implementation.is_relative_to(tmp_path.resolve())
         shutil.rmtree(local_implementation)
         content = _accepted(call, reader["operation"], **reader["args"])
-        with zipfile.ZipFile(io.BytesIO(base64.b64decode(content["text"]))) as archive:
-            assert archive.read("train.py") == b"print('train')\n"
+        assert content["kind"] == "directory"
+        assert any(entry["path"] == "train.py" for entry in content["entries"])
+        file_content = _accepted(call, reader["operation"], **reader["args"], entry_path="train.py")
+        assert file_content["text"] == "print('train')\n"
 
         foreign_call = _channel(runtime, "foreign-quest")
         absent = _accepted(foreign_call, run["reader"]["operation"], **run["reader"]["args"])
@@ -125,8 +136,9 @@ def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
             for item in implementations:
                 content = _accepted(call, item["reader"]["operation"], **item["reader"]["args"])
                 assert content["content_hash"] == item["content_hash"]
-                with zipfile.ZipFile(io.BytesIO(base64.b64decode(content["text"]))) as archive:
-                    assert "calculate.py" in archive.namelist()
+                assert any(entry["path"] == "calculate.py" for entry in content["entries"])
+                file_content = _accepted(call, item["reader"]["operation"], **item["reader"]["args"], entry_path="calculate.py")
+                assert file_content["text"]
         assert len(set(revisions.values())) == 3
 
         target = _accepted(call, "research_graph.target_formal_results.read", target_ref=handle.target_ref)

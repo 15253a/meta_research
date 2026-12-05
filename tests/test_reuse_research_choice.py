@@ -12,14 +12,12 @@ from meta_research.bundle_target_contract import (
     formal_target_candidate_from_dict,
     formal_target_candidate_to_dict,
 )
-from test_bundle_target_contract import _candidate, _contract
+from test_bundle_target_contract import _candidate, _contract, _retired_reuse_trace
 
 
 def test_selected_exact_method_does_not_require_proving_every_search_tier() -> None:
     _, contract = _contract()
     document = _candidate(contract, "chosen", "cell-a")
-    # This shared historical fixture still carries the retired projection.
-    del document["candidate"]["reuse_trace"]
 
     result = formal_target_candidate_from_dict(document, completion_contract=contract)
     restored = formal_target_candidate_to_dict(result, completion_contract=contract)
@@ -34,6 +32,7 @@ def test_selected_exact_method_does_not_require_proving_every_search_tier() -> N
 def test_real_candidate_rejects_obsolete_search_tier_paperwork() -> None:
     _, contract = _contract()
     document = _candidate(contract, "chosen", "cell-a")
+    document["candidate"]["reuse_trace"] = _retired_reuse_trace("external", "mature-external")
 
     with pytest.raises(BundleTargetContractError, match="target_candidate_invalid"):
         formal_target_candidate_from_dict(document, completion_contract=contract)
@@ -45,7 +44,6 @@ def test_local_reuse_choice_still_requires_an_exact_implementation_revision(
 ) -> None:
     _, contract = _contract()
     document = _candidate(contract, "chosen", "cell-a")
-    del document["candidate"]["reuse_trace"]
     document["candidate"]["implementation_revision_ref"] = selected_revision
 
     with pytest.raises(BundleTargetContractError, match="ImplementationRevisionRef"):

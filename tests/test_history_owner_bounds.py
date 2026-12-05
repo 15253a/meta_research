@@ -63,9 +63,39 @@ def test_real_sql_history_loads_and_verifies_only_twelve_rows(monkeypatch,count)
     assert seen[0]==f'question_{count-1:06}'
     assert len(seen)==len(set(seen))==count
 
-def test_real_rm_history_source_checks_custody_without_replaying_assets(tmp_path):
-    snapshot=json.loads((Path(__file__).parent.parent/'trajectory-before.json').read_text())['tables']
-    row=snapshot['rm_reasoning_contents'][0]
+@pytest.fixture
+def reasoning_snapshot(tmp_path_factory):
+    from test_public_reasoning_stage import (
+        _DeterministicReasoningSkill, _confirm_deepfetch_quest, _finish_idea_stage,
+        _reasoning_runtime, _tick_reasoning,
+    )
+    runtime = _reasoning_runtime(tmp_path_factory.mktemp('reasoning'), reasoning_skill=_DeterministicReasoningSkill())
+    try:
+        _confirm_deepfetch_quest(runtime)
+        _finish_idea_stage(runtime)
+        for _ in range(5):
+            current = _tick_reasoning(runtime)
+        assert current['reasoning_acceptance']['status'] == 'awaiting_domain'
+        content = runtime.owners.research_memory.query_reasoning_content(current['run']['submission_ref'])
+        assert content is not None
+        decision = runtime.owners.research_graph.decide_reasoning_outcome(content=content)
+        assert decision.decision == 'accepted'
+        with runtime._database.read() as connection:
+            rm_row = dict(connection.execute(
+                text('SELECT * FROM rm_reasoning_contents WHERE submission_ref=:ref'),
+                {'ref': content.submission_ref},
+            ).mappings().one())
+            rg_row = dict(connection.execute(
+                text('SELECT * FROM rg_reasoning_outcome_decisions WHERE submission_ref=:ref'),
+                {'ref': content.submission_ref},
+            ).mappings().one())
+        return {'rm_reasoning_contents': [rm_row], 'rg_reasoning_outcome_decisions': [rg_row]}
+    finally:
+        runtime.close()
+
+
+def test_real_rm_history_source_checks_custody_without_replaying_assets(tmp_path, reasoning_snapshot):
+    row=reasoning_snapshot['rm_reasoning_contents'][0]
     db=ScratchDatabase();insert_rows(db,'rm_reasoning_contents',[row])
     owner=object.__new__(rm.SQLiteResearchMemoryReceiptVerifier)
     owner._database=db;owner._object_store=tmp_path
@@ -81,18 +111,16 @@ def test_real_rm_history_source_checks_custody_without_replaying_assets(tmp_path
     path.write_bytes(b'tampered immutable bytes')
     with pytest.raises(OwnerConflict,match='custody'):owner.query_reasoning_history_source(row['submission_ref'])
 
-def test_real_rm_history_source_rejects_receipt_tamper(tmp_path):
-    snapshot=json.loads((Path(__file__).parent.parent/'trajectory-before.json').read_text())['tables']
-    row=deepcopy(snapshot['rm_reasoning_contents'][0]);row['receipt_hash']='0'*64
+def test_real_rm_history_source_rejects_receipt_tamper(tmp_path, reasoning_snapshot):
+    row=deepcopy(reasoning_snapshot['rm_reasoning_contents'][0]);row['receipt_hash']='0'*64
     db=ScratchDatabase();insert_rows(db,'rm_reasoning_contents',[row])
     owner=object.__new__(rm.SQLiteResearchMemoryReceiptVerifier);owner._database=db;owner._object_store=tmp_path
     with pytest.raises(OwnerConflict,match='receipt'):owner.query_reasoning_history_source(row['submission_ref'])
 
 
-def test_real_rg_history_reader_binds_exact_acceptance_source_and_question(tmp_path):
-    snapshot=json.loads((Path(__file__).parent.parent/'trajectory-before.json').read_text())['tables']
-    source_row=snapshot['rm_reasoning_contents'][0]
-    decision=next(row for row in snapshot['rg_reasoning_outcome_decisions'] if row['submission_ref']==source_row['submission_ref'])
+def test_real_rg_history_reader_binds_exact_acceptance_source_and_question(tmp_path, reasoning_snapshot):
+    source_row=reasoning_snapshot['rm_reasoning_contents'][0]
+    decision=next(row for row in reasoning_snapshot['rg_reasoning_outcome_decisions'] if row['submission_ref']==source_row['submission_ref'])
     db=ScratchDatabase();insert_rows(db,'rm_reasoning_contents',[source_row]);insert_rows(db,'rg_reasoning_outcome_decisions',[decision])
     memory=object.__new__(rm.SQLiteResearchMemoryReceiptVerifier);memory._database=db;memory._object_store=tmp_path
     path=tmp_path/source_row['object_path'];path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(source_row['payload_json'].encode())

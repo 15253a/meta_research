@@ -66,7 +66,7 @@ def test_frozen_data_checkpoint_returns_revision_and_same_run_can_complete(tmp_p
         assert rejected.pending_code == 'target_root_commit_domain_invalid'
         assert rejected.rejection_issuer == 'research_graph'
         assert DATA in rejected.rejection_feedback and 'data' in rejected.rejection_feedback
-        assert 'outputs/checkpoints' in rejected.rejection_feedback
+        assert 'retained checkpoint assets' in rejected.rejection_feedback
         assert 'checkpoint_paths' in rejected.rejection_feedback
         assert _counts(runtime) == before
         assert memory.query(frozen.manifest_ref) == frozen

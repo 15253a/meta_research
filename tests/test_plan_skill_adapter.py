@@ -291,10 +291,10 @@ def test_packaged_plan_skill_is_the_runtime_authority(tmp_path) -> None:
     assert contract not in developer and operations not in developer
     assert "StageCommit" in contract and "Owner" in contract
     assert "AnswerContract" in contract
-    assert "每项义务有一个判断" in contract
+    assert "obligations" in contract
     assert "experiment_key" in contract and "Brief" in contract
     assert "TODO-IMPL" not in operations
-    assert "RM 保管内容，AE 推进阶段，AR 维护运行和根 Session" in operations
+    assert "Owner" in operations and "effects.reconcile" in operations
 
 
 def test_adapter_preserves_the_complete_adopted_set_and_derives_skip_from_empty_briefs():

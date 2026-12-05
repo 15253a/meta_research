@@ -130,9 +130,10 @@ def test_unknown_steer_history_blocks_new_delivery_until_original_input_is_prove
         assert native_human_input_history(tmp_path, bridge.thread_id) == (sent["text"],)
         assert read_transport_envelope(path.with_suffix(".receipt"), key)["reconciled"] is True
     else:
-        with pytest.raises(OwnerConflict, match="human_input_delivery_pending"):
-            native_human_input_history(tmp_path, bridge.thread_id)
-        assert not path.with_suffix(".receipt").exists()
+        assert native_human_input_history(tmp_path, bridge.thread_id) == ()
+        receipt = read_transport_envelope(path.with_suffix(".receipt"), key)
+        assert receipt["status"] == "not_delivered"
+        assert receipt["reconciled"] is True
     assert read_transport_envelope(path.with_suffix(".sending"), key) == sent
 
 

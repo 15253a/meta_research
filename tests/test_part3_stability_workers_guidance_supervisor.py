@@ -1513,7 +1513,6 @@ def test_deepfetch_cross_upgrade_operation_scope_reconciliation(tmp_path: Path) 
         runtime_binding_hash=binding_hash,
         expected_native_session_ref=None,
         enforce_native_session_ref=False,
-        expected_web_gate=False,
         resident_phase="turn-0",
     )
     assert observed_native == "native-df-1"
@@ -1538,7 +1537,6 @@ def test_deepfetch_cross_upgrade_operation_scope_reconciliation(tmp_path: Path) 
             runtime_binding_hash=binding_hash,
             expected_native_session_ref=None,
             enforce_native_session_ref=False,
-            expected_web_gate=False,
             resident_phase="turn-0",
         )
 

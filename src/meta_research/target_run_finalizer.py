@@ -2307,10 +2307,16 @@ def _reuse_frozen_artifact(root: Path, ordinal: int, role: str,
                 return None
             raise
         try:
-            return _freeze_streamed_artifact(
+            reused = _freeze_streamed_artifact(
                 descriptor, info, ordinal, role, relative_path, None,
                 retained_source=root / f"artifact-{ordinal:04d}",
             )
+            if metadata_path.exists() and (
+                reused.content_hash != metadata.get("content_hash")
+                or reused.tree_hash != metadata.get("tree_hash")
+            ):
+                raise OwnerConflict("target_root_artifact_integrity_invalid")
+            return reused
         finally:
             os.close(descriptor)
     finally:
@@ -2342,6 +2348,9 @@ def _publish_frozen_sources(frozen: _FrozenWorkspace, completion: AcceptedTarget
             raise OwnerConflict("target_root_artifact_storage_unavailable")
     artifacts = []
     for artifact in frozen.artifacts:
+        if artifact.declared_relative_path == FINAL_STATEMENT_PATH:
+            artifacts.append(artifact)
+            continue
         metadata = {**artifact.snapshot_value(), "inline": artifact.source_path is None}
         metadata_path = root / f"artifact-{artifact.ordinal:04d}.json"
         if artifact.source_path is None:

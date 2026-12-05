@@ -534,7 +534,6 @@ def test_lost_rm_custody_preserves_the_accepted_empty_quest_and_blocks_downstrea
             "experiment_asset_role_count": 0,
             "formal_measurement_count": 0,
             "formal_plan_content_acceptance_count": 0,
-            "reuse_eligibility_count": 0,
             "target_graph_count": 0,
             "target_graph_rejection_count": 0,
             "target_count": 0,
@@ -560,9 +559,10 @@ def test_damaged_completed_quest_is_unavailable_without_reentering_active_queue(
         assert hc.query_quest_creation(first["initialization_id"])["receipts"][
             "broad_research_authorization"
         ]["status"] == "accepted"
-        assert hc.reconcile_once()  # RM formal-question content receipt.
-        assert hc.reconcile_once()  # RG root-question receipt.
-        assert hc.reconcile_once()  # AE initial-cycle receipt and HC completion.
+        for _ in range(8):
+            if hc.query_quest_creation(first["initialization_id"])["status"] == "completed":
+                break
+            assert hc.reconcile_once()
         assert hc.query_quest_creation(first["initialization_id"])["status"] == (
             "completed"
         )
@@ -619,11 +619,11 @@ def test_public_receipt_projection_fails_closed_when_owner_evidence_is_tampered(
     hc = runtime.owners.human_collaboration
     try:
         created = _confirm_direct_quest(runtime, "tamper")
-        assert hc.reconcile_once()  # RG Quest receipt.
-        assert hc.reconcile_once()  # Independent HC broad-research authorization.
-        assert hc.reconcile_once()  # RM formal-question content receipt.
-        assert hc.reconcile_once()  # RG root-question receipt.
-        assert hc.reconcile_once()  # AE initial-cycle receipt and HC completion.
+        for _ in range(8):
+            if hc.query_quest_creation(created["initialization_id"])["status"] == "completed":
+                break
+            assert hc.reconcile_once()
+        assert hc.query_quest_creation(created["initialization_id"])["status"] == "completed"
         initialization_id = created["initialization_id"]
         cases = (
             (
@@ -835,7 +835,10 @@ def test_cycle_commit_is_not_publicly_complete_until_hc_completion_is_durable(
         with pytest.raises(OwnerConflict, match="quest_initialization_already_active"):
             hc.create_quest({**_draft(), "goal": "第二个 Quest"}, "second-too-soon")
 
-        assert hc.reconcile_once()
+        for _ in range(4):
+            if hc.query_quest_creation(created["initialization_id"])["status"] == "completed":
+                break
+            assert hc.reconcile_once()
         assert hc.query_quest_creation(created["initialization_id"])["status"] == (
             "completed"
         )

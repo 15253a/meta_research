@@ -178,7 +178,7 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     _, argv = _invoke_root_without_tool_activity(tmp_path, root_kind="target")
     developer = _developer(argv)
     assert skill.strip() in developer
-    assert "合同允许的未测量值为 `null`" in developer
+    assert "result.json" in developer and "null" in developer
     assert skill not in prompt
     assert context["execution_contract"]["target_spec_hash"] == SOURCE_SPEC_HASH
     assert context["target_spec_binding"]["content_hash_ref"] == request.target_spec_binding.content_hash_ref

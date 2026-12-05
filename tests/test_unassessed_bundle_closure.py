@@ -12,6 +12,7 @@ def _work_closure(label, *, attempted=False):
     closure = _closure(label, ('experiment',), label)
     return replace(closure, formal_measurement_accepted=False, metric_values=(),
         metric_result_ref=None, rg_formal_measurement_receipt=None,
+        evaluation_ref=closure.evaluation_ref if attempted else None,
         evaluation_attempt_ref=closure.evaluation_attempt_ref if attempted else None,
         evaluation_attempt_input_binding=closure.evaluation_attempt_input_binding if attempted else None,
         root_completion_receipt=closure.ar_execution_receipt,

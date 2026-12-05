@@ -236,13 +236,8 @@ class _MetricReuseReasoningSkill(ReasoningPrimaryGuidance):
                 "No evidence outside the frozen Plan catalog is considered."
             ],
             "causal_interpretation": {
-                **request.context_pack["research_context"]["causal_context"],
                 "attribution_basis_refs": [str(metric["ref"])],
-                "claim_scope": "The accepted Plan evidence-use boundary.",
                 "statement": "The reused metric supports a bounded association.",
-                "sufficiency_rationale": (
-                    "The FormalPlan selected an issuer-accepted MetricResult."
-                ),
                 "confounders": [
                     "The prior Target protocol limits generalization."
                 ],
@@ -359,12 +354,6 @@ class _ScientificContentOnlyReasoningSkill(_MetricReuseReasoningSkill):
         outcome = output["scientific_outcome"]
         # Only the metric is adopted; the other available assets remain available.
         outcome["evidence"] = outcome["evidence"][:1]
-        causal = outcome["causal_interpretation"]
-        for field in (
-            "target_commit_refs", "changed_axis_fact_refs",
-            "held_fixed_fact_refs", "provenance_refs",
-        ):
-            causal.pop(field)
         outcome["research_synthesis"]["current_question"].pop(
             "prior_accepted_outcome_refs"
         )
@@ -376,7 +365,7 @@ class _RepairConflictingSourceReasoningSkill(_ScientificContentOnlyReasoningSkil
         output = super()._output(request)
         if request.predecessor_candidate_ref is None:
             output["scientific_outcome"]["causal_interpretation"][
-                "target_commit_refs"
+                "attribution_basis_refs"
             ] = ["target-commit:wrong-version"]
         return output
 
@@ -397,7 +386,7 @@ def test_conflicting_system_source_is_rejected_with_feedback_then_repaired_on_sa
         rejected = runtime.reasoning_stage.query_current()
         rejection = rejected["run"]["completion_rejection"]
         assert rejection is not None
-        assert "target_commit_refs" in str(rejection["feedback"])
+        assert "attribution_basis_refs" in str(rejection["feedback"])
         assert "target-commit:wrong-version" in str(rejection["feedback"])
         assert rejected["reasoning_acceptance"]["status"] == "not_attempted"
         root_ref = rejected["run"]["root_session_ref"]
@@ -441,13 +430,11 @@ def test_scientific_content_only_is_bound_persisted_and_read_without_adopting_al
             outcome_ref=outcome_ref,
         )
         scientific = readback
-        for field in (
-            "target_commit_refs", "changed_axis_fact_refs",
-            "held_fixed_fact_refs", "provenance_refs",
-        ):
-            assert scientific["causal_interpretation"][field] == (
-                request.context_pack["research_context"]["causal_context"][field]
-            )
+        assert set(scientific["causal_interpretation"]) == {
+            "attribution_basis_refs",
+            "statement",
+            "confounders",
+        }
         assert scientific["evidence"] == [{
             "kind": "MetricResult", "ref": "metric_result_fixture", "finding": "supporting",
         }]

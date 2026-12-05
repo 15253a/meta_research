@@ -35,7 +35,12 @@ class _CorrectingWireRunner(_GuidanceRunner):
                     "question_ref": "question:other", "impact": "unknown", "statement": "This route remains uncertain.",
                 })
             else:
-                outcome["research_synthesis"]["parent_questions"] = []
+                parent_ref = outcome["research_synthesis"]["parent_questions"][0]["question_ref"]
+                outcome["research_synthesis"]["parent_questions"].append({
+                    "question_ref": parent_ref,
+                    "impact": "unknown",
+                    "statement": "Duplicate parent entry.",
+                })
         self.candidates.append(deepcopy(output))
         self.output = {"provider_output": output}
         return super().__call__(argv, prompt, timeout, environment)
@@ -82,12 +87,10 @@ def _check_resume_after_rejection(tmp_path, invalid_field):
         rejection = run.completion_rejection
         assert rejection is not None
         if invalid_field == "parent_questions":
-            assert rejection.detail_code == "scientific_outcome_research_synthesis_invalid"
+            assert rejection.detail_code == "scientific_outcome_authoritative_metadata_conflict"
             original_candidate = {"phase": "primary", "result": runner.candidates[0]}
             assert rejection.candidate == original_candidate
-            diagnostics = ["scientific_outcome_research_synthesis_invalid:"
-                           "research_synthesis.parent_questions:missing_impact_for:" + parents[0]]
-            assert len(diagnostics[0]) > 128
+            diagnostics = ["parent_questions[1].question_ref", "repeats a registered parent"]
         elif invalid_field == "non_parent":
             assert rejection.detail_code == "scientific_outcome_authoritative_metadata_conflict"
             assert rejection.candidate == {"phase": "primary", "result": runner.candidates[0]}

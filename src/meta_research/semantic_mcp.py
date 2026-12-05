@@ -622,6 +622,8 @@ class SemanticMcpGateway:
                 recovery = _post_handler_failure(operation, arguments, "handler")
                 for key in ("operation_id", "execution_stage", "effect_status",
                             "effect_id", "reconciliation_operation_id", "correction"):
+                    if key == "effect_status" and details.get("call_execution") == "not_started":
+                        continue
                     if key in recovery:
                         details.setdefault(key, recovery[key])
                 if _is_business_unauthorized_code(error.code):

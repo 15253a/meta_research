@@ -69,7 +69,7 @@ def test_content_acceptance_prepares_reused_evidence_before_fresh_write(tmp_path
         _finish_idea_stage(runtime)
         _finish_plan_and_skipped_bundle(runtime)
         memory, database = runtime.owners.research_memory, runtime._database
-        accept, verify, write = memory.accept_reasoning_content, module._verify_reasoning_plan_evidence_reuse_authority, database.write
+        accept, verify, write = memory.accept_reasoning_content, module._verify_reasoning_plan_evidence_reuse_authority, database.fenced_write
         accepting, cuts, writes = [], [], []
 
         def accept_content(**values):
@@ -105,7 +105,7 @@ def test_content_acceptance_prepares_reused_evidence_before_fresh_write(tmp_path
 
         monkeypatch.setattr(memory, 'accept_reasoning_content', accept_content)
         monkeypatch.setattr(module, '_verify_reasoning_plan_evidence_reuse_authority', inspect)
-        monkeypatch.setattr(database, 'write', fresh_write)
+        monkeypatch.setattr(database, 'fenced_write', fresh_write)
         for _ in range(9):
             current = runtime.reasoning_stage.query_current()
             if current['reasoning_acceptance']['status'] == 'accepted':

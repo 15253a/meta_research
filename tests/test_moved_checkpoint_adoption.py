@@ -106,8 +106,9 @@ def test_moved_state_old_evaluation_replays_but_new_evaluation_uses_current_owne
              'evaluations':[{'attempt_key':'new','metrics':doc2['metrics'],'checkpoint_role_refs':[role['role_ref']]}]}]
         path2.write_text(canonical_json(doc2))
         if new_owner=='A':
-            with pytest.raises(OwnerConflict,match='checkpoint_reference_not_bound'):
-                _finalizer(runtime,life2,mem2,evidence2).finalize(handle=handle2,evidence=evidence2)
+            rejected=_finalizer(runtime,life2,mem2,evidence2).finalize(handle=handle2,evidence=evidence2)
+            assert rejected.status=='revision_required'
+            assert rejected.pending_code=='target_formal_checkpoint_reference_not_bound'
         else:
             finalizer=_finalizer(runtime,life2,mem2,evidence2)
             result=finalizer.finalize(handle=handle2,evidence=evidence2)

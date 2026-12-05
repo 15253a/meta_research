@@ -95,7 +95,7 @@ def test_native_acquisition_is_reattested_and_replays_without_dispatch(tmp_path)
     result = adapter.execute(request)
     assert len(result.fulltexts) == 1
     assert len(authority.calls) == 1
-    assert ("turn-1", DEFAULT_ACQUISITION_EFFECT["effect_id"]) in authority.query_calls
+    assert ("turn-0", DEFAULT_ACQUISITION_EFFECT["effect_id"]) in authority.query_calls
     count = len(runner.calls)
     replay = adapter.execute(replace(request, reconcile_only=True,
                                     native_session_ref=result.native_session_ref))

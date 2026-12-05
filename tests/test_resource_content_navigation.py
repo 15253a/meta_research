@@ -8,19 +8,60 @@ from meta_research.environment_operations import environment_operations
 from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.research_content import research_content_operations
 from meta_research.semantic_mcp import SemanticMcpGateway
-from meta_research.semantic_owner_gateway import _dataset_operations
+from meta_research.semantic_owner_gateway import _dataset_operations, effects_reconcile_operation
 from test_dataset_effect_scope_recovery import _scope
 from test_public_plan_stage import _confirm_direct_quest
 from test_root_workspace import _make
 
 
 def _channel(runtime, quest):
+    del quest
     graph, memory, agent, human = (runtime.owners.research_graph, runtime.owners.research_memory,
                                   runtime.owners.agent_runtime, runtime.owners.human_collaboration)
-    scope = _scope(runtime, quest_ref=quest, run_ref="resources:" + quest, root_ref="resource-root:" + quest)
-    operations = (*_dataset_operations(graph, agent, human), *environment_operations(graph, agent, human),
+    admitted = runtime.idea_stage.start("resource-nav")
+    run = agent.query_idea_stage_run(admitted["stage_run_request"]["request_ref"])
+    assert run is not None
+    base_operations = (*_dataset_operations(graph, agent, human), *environment_operations(graph, agent, human),
         *research_content_operations(research_graph=graph, research_memory=memory,
             agent_runtime=agent, human_collaboration=human))
+    operations = (
+        *base_operations,
+        effects_reconcile_operation(
+            agent_runtime=agent,
+            research_graph=graph,
+            research_memory=memory,
+            human_collaboration=human,
+        ),
+    )
+    gateway = SemanticMcpGateway(operations)
+    channel, _ = gateway.issue_channel(run_ref=run.run_ref, attempt_ref=run.attempt_ref,
+        root_session_ref=run.root_session_ref, fence_ref=run.fence_ref,
+        capability_binding_hash=run.runtime_binding_hash, root_kind="idea", phase="primary",
+        operation_ids=tuple(item.semantic_operation_id for item in operations))
+
+    def call(operation, **arguments):
+        _, response = gateway.dispatch(channel.token, {"jsonrpc": "2.0", "id": 1,
+            "method": "tools/call", "params": {"name": operation, "arguments": arguments}})
+        return response["result"]
+    return call
+
+
+def _foreign_channel(runtime, quest):
+    graph, memory, agent, human = (runtime.owners.research_graph, runtime.owners.research_memory,
+                                  runtime.owners.agent_runtime, runtime.owners.human_collaboration)
+    scope = _scope(runtime, quest_ref=quest, run_ref="foreign:" + quest, root_ref="foreign-root:" + quest)
+    base_operations = (*_dataset_operations(graph, agent, human), *environment_operations(graph, agent, human),
+        *research_content_operations(research_graph=graph, research_memory=memory,
+            agent_runtime=agent, human_collaboration=human))
+    operations = (
+        *base_operations,
+        effects_reconcile_operation(
+            agent_runtime=agent,
+            research_graph=graph,
+            research_memory=memory,
+            human_collaboration=human,
+        ),
+    )
     gateway = SemanticMcpGateway(operations)
     channel, _ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
         root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
@@ -99,22 +140,33 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
             ref = version[ref_field]
             exact = _read(call, prefix + ".read", **{ref_field: ref})["result"]
             if resource == "datasets":
-                reader, = exact["asset_readers"]
-                assert reader["operation"] == "research_memory.content.read"
-                args = reader["args"]
+                item, = exact["selection_readers"]
+                args = item["reader"]
+                assert {k: v for k, v in args.items() if k != "selection_path"} == {"source_ref": ref, "version_ref": expected[ref][0]}
+                assert args.get("selection_path") is None
             else:
                 # The Environment page contract documents this exact binding route.
                 args = {"source_ref": exact["environment_ref"], "version_ref": exact["asset_bindings"][0]["version_ref"]}
-            assert args == {"source_ref": ref, "version_ref": expected[ref][0]}
+                assert args == {"source_ref": ref, "version_ref": expected[ref][0]}
             paths = []
-            offset = 0
-            while True:
-                page = _read(call, "research_memory.content.read", **args, offset=offset, limit=1)
-                assert page["kind"] == "directory" and page["offset_unit"] == "entries"
-                paths.extend(item["path"] for item in page["entries"])
-                if page["next_offset"] is None:
-                    break
-                offset = page["next_offset"]
+            pending_dirs = [None]
+            while pending_dirs:
+                current_dir = pending_dirs.pop(0)
+                offset = 0
+                while True:
+                    page_args = {**args, "offset": offset, "limit": 1}
+                    if current_dir is not None:
+                        page_args["entry_path"] = current_dir
+                    page = _read(call, "research_memory.content.read", **page_args)
+                    assert page["kind"] == "directory" and page["offset_unit"] == "entries"
+                    for item in page["entries"]:
+                        if item["kind"] == "directory":
+                            pending_dirs.append(item["path"])
+                        else:
+                            paths.append(item["path"])
+                    if page["next_offset"] is None:
+                        break
+                    offset = page["next_offset"]
             assert set(paths) == {"notes.txt", "nested/binary.bin"}
             for path in paths:
                 data = b""
@@ -126,7 +178,7 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
                         break
                     offset = page["next_offset"]
                 assert data == (expected[ref][1] if path == "notes.txt" else b"\x00\xff\x01\x80\x02")
-            foreign = _channel(runtime, "foreign-resources-quest")
+            foreign = _foreign_channel(runtime, "foreign-resources-quest")
             assert _read(foreign, prefix + ".read", **{ref_field: ref})["status"] == "not_found"
             assert foreign("research_memory.content.read", **args)["isError"]
     finally:

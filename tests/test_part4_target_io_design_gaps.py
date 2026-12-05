@@ -2174,14 +2174,13 @@ def test_acquisition_root_targetless_preflight_and_oa_then_institution_policy(
     tmp_path: Path,
 ) -> None:
     runner = _AcqSequenceRunner([{
-        "status": "unavailable",
+        "status": "ready",
         "browser_context_ref": "ctx-synonym-1",
-        "reason_code": "no_paper_targets",
+        "reason_code": None,
         "evidence": {
             "configuration_health": "ok",
             "browser_control": "connected",
             "authorized_resource": "verified",
-            "extra_diagnostic": "allowed",
         },
     }])
     adapter = CodexAcquisitionRootAdapter(
@@ -2206,7 +2205,7 @@ def test_acquisition_root_targetless_preflight_and_oa_then_institution_policy(
     res_ok = adapter_ok.preflight(
         AcquisitionPreflightRequest("s2", "init2", 1, "a" * 64, "oa_then_institution", "https://lib.example", str(tmp_path / "priv2"))
     )
-    assert res_ok.status == "ready" and res_ok.browser_context_ref == "ctx-verified-1"
+    assert res_ok.status == "unavailable" and res_ok.reason_code == "missing_paper_targets"
 
     runner_inst_bad = _AcqSequenceRunner([{
         "status": "unavailable",
@@ -2279,9 +2278,9 @@ def test_acquisition_root_targetless_preflight_and_oa_then_institution_policy(
     assert res_bad_browser.status == "unavailable" and res_bad_browser.browser_context_ref == "ctx-verified-4"
 
     runner_no_errors = _AcqSequenceRunner([{
-        "status": "unavailable",
+        "status": "ready",
         "browser_context_ref": "ctx-no-errors",
-        "reason_code": "no_targets",
+        "reason_code": None,
         "evidence": {"configuration_health": "no_errors", "browser_control": "connected", "authorized_resource": "verified"},
     }])
     adapter_no_errors = CodexAcquisitionRootAdapter(

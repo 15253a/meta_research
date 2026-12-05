@@ -42,11 +42,11 @@ def test_registered_parent_and_other_question_receive_different_corrections(extr
         assert "quest.impact" in diagnostic
 
 
-@pytest.mark.parametrize("invalid_content", ["missing_parent", "non_parent", "evidence_kind", "catalog_ref"])
+@pytest.mark.parametrize("invalid_content", ["duplicate_parent", "non_parent", "evidence_kind", "catalog_ref"])
 def test_sealed_diagnostic_replays_after_adapter_restart_without_provider_call(tmp_path, invalid_content):
     request = _request()
     output = _stage_output()
-    if invalid_content == "missing_parent":
+    if invalid_content == "duplicate_parent":
         parent = new_ref("question")
         graph = request.context_pack["research_context"]["graph_binding"]
         graph["active_question_refs"] = sorted([request.question_ref, parent])
@@ -54,11 +54,12 @@ def test_sealed_diagnostic_replays_after_adapter_restart_without_provider_call(t
             "question_ref": parent, "parent_question_ref": None,
             "question_receipt_ref": "parent-receipt:1",
         }]
-        expected_code = "scientific_outcome_research_synthesis_invalid"
-        expected_diagnostic = (
-            "scientific_outcome_research_synthesis_invalid:"
-            "research_synthesis.parent_questions:missing_impact_for:" + parent
-        )
+        output["scientific_outcome"]["research_synthesis"]["parent_questions"] = [
+            {"question_ref": parent, "impact": "unknown", "statement": "First statement."},
+            {"question_ref": parent, "impact": "unknown", "statement": "Duplicate statement."},
+        ]
+        expected_code = "scientific_outcome_authoritative_metadata_conflict"
+        expected_diagnostic = "repeats a registered parent"
     elif invalid_content == "non_parent":
         output["scientific_outcome"]["research_synthesis"]["parent_questions"] = [{
             "question_ref": "question:another-route", "impact": "unknown", "statement": "Its applicability is uncertain."

@@ -526,6 +526,7 @@ class DeepFetchProviderRequest:
     literature_access_mode: str | None = None
     # Exact predecessor authorized by the Owner for this same logical Run.
     previous_job_ref: str | None = None
+    binding_transitioned: bool = False
 
 
 @dataclass(frozen=True)
@@ -799,6 +800,9 @@ class CodexDeepFetchAdapter:
                 run_ref=request.run_ref, basis=basis,
                 runtime_binding_hash=canonical_hash(request.runtime_binding.as_dict()),
                 recovery=recovery,
+                allow_binding_transition=bool(
+                    request.binding_transitioned and not recovery
+                ),
             )
         except SearchSourceError as error:
             raise DeepFetchUnavailable(error.code) from error

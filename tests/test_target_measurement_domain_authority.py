@@ -474,10 +474,11 @@ def test_target_measurement_schema_and_pre_0027_target_fail_closed_contract(
     _upgrade_to_revision(database, "0026_bundle_inbox_runtime")
     upgrade_database(database)
     upgrade_database(database)
+    from migration_support import schema_head
     with sqlite3.connect(database) as connection:
         assert connection.execute(
             "SELECT version_num FROM alembic_version"
-        ).fetchone() == ("0043_human_request_contract",)
+        ).fetchone() == (schema_head(),)
         foreign_keys = {
             (row[2], row[3], row[4])
             for row in connection.execute(

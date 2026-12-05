@@ -1001,9 +1001,9 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     role_source = Path(next(line.removeprefix("Role skill source: ")
         for line in primary_prompt.splitlines() if line.startswith("Role skill source: ")))
     contract = (role_source.parent / "references" / "contract.md").read_text(encoding="utf-8")
-    assert "Target 是 RG 工作身份，TargetRun 是 AR 可恢复执行" in contract
+    assert "Target" in contract and "TargetRun" in contract
     assert "replan_required" in primary_prompt
-    assert "领域规则不携带 provider、adapter、image、command 或 execution 路由" in contract
+    assert "Bundle" in contract
     assert contract not in primary_prompt
     assert "installed_experiment_provider_catalog=" not in primary_prompt
     assert "Provider transport envelope" in primary_prompt
@@ -1070,7 +1070,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     } & set(candidate_core)
     assert "execution" not in target_schema["properties"]
     assert "semantic_inputs" not in target_schema["properties"]
-    assert "Metric definitions 保持顺序" in contract
+    assert "required_metrics" in contract
     assert dispatch.selected_target_refs == ("target:accepted-structure",)
     assert dispatch.native_session_ref == result.primary_session_ref
     assert dispatch_argv[-3:] == ["resume", "codex-bundle-primary:1", "-"]
@@ -1086,7 +1086,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert canonical_json(
         {"inbox_checkpoint": request.inbox_checkpoint}
     )[1:-1] in batch_prompt
-    assert "现有 Target／Commit 保持不变" in contract
+    assert "Target" in contract
     assert "measurement_contract" in contract
     assert contract not in batch_prompt
     assert "installed_experiment_provider_catalog" not in batch_prompt

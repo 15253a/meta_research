@@ -18,6 +18,7 @@ def many_artifact_root(tmp_path):
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         paths = []
+        analysis_paths = []
         artifacts = [item for item in _completion_handoff(workspace, evidence).artifacts if item.role != 'checkpoint']
         for index in range(32):
             path = f'outputs/checkpoints/state-{index}.bin'
@@ -28,13 +29,14 @@ def many_artifact_root(tmp_path):
             path = f'outputs/analysis/raw/observation-{index}.json'
             (workspace / path).parent.mkdir(parents=True, exist_ok=True)
             (workspace / path).write_text(json.dumps({'index': index}))
+            analysis_paths.append(path)
             artifacts.append(TargetCompletionArtifact(role='analysis', relative_path=path))
         evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=tuple(artifacts)))
         result = workspace / 'outputs/result.json'
         document = json.loads(result.read_text())
         document['formal_runs'] = [{'run_key': 'all-retained-states', 'checkpoint_paths': paths,
             'evaluations': [{'attempt_key': 'assessment', 'metrics': document['metrics'],
-                             'checkpoint_paths': paths}]}]
+                             'checkpoint_paths': paths, 'artifact_paths': analysis_paths}]}]
         document['metrics'] = {}
         result.write_text(canonical_json(document))
         accepted, _ = _accept(runtime, lifecycle, memory, handle, evidence)

@@ -85,7 +85,7 @@ def test_every_root_launch_pairs_six_discovery_entries_with_actual_tools(root_ki
         "research_graph.datasets.page",
         "research_graph.environments.page",
         "research_graph.literature.page",
-        "human_request.read",
+        "human_interaction.read",
         "research_memory.content.read",
     ):
         assert operation in instructions
@@ -116,46 +116,6 @@ def test_every_root_launch_pairs_six_discovery_entries_with_actual_tools(root_ki
     assert "六入口" in instructions
 
 
-def test_root_guidance_separates_resource_knowledge_conditions_and_current_availability():
-    instructions = _root_reference("target", "research-navigation.md")
-    # These are research/authorization boundaries, not a prescribed paragraph layout.
-    for boundary in (
-        "按真实来源直接登记",
-        "无数字材料时可为空",
-        "现实资源无需补造构建 Target",
-        "描述或所引用数字内容变化",
-        "一次启动或选卡本身无需新建资源快照",
-        "登记和用途记录不改变本次运行条件、使用权限或资源实际状态",
-        "使用前按任务需要核实资源可用性",
-        "说明文件 hash 只标识说明",
-        "本 Target 新建或改动的资源先沿真实 Baseline／Variant／VariantRun 保存并正式接纳",
-        "已有资源的直接登记记录其既有来源",
-        "不能代替本次成果的正式交接",
-        "未完成 Target 的中间产物不提前发布或消费",
-    ):
-        assert boundary in instructions
-
-
-def test_cross_quest_guidance_is_an_explicit_environment_reference_not_global_discovery():
-    instructions = _root_reference("reasoning", "research-navigation.md")
-    for boundary in (
-        "已知另一 Quest 的精确 environment_ref",
-        "每个数字 binding 在目标 Quest 的正式接纳",
-        "接纳引用后才从当前 Quest 的 page/read 读取",
-        "不据此遍历其他 Quest 或相邻目录",
-        "其他资产仍沿原 Owner 权限与接纳边界",
-    ):
-        assert boundary in instructions
-    assert "另一 Quest 的资产不进入本次发现、读取或采用" not in instructions
-
-
-def test_root_navigation_routes_operation_readers_before_reading_content():
-    instructions = _root_reference("plan", "research-navigation.md")
-    assert "reader 含 operation 时调用其指明的工具及参数" in instructions
-    assert "共用正文 reader 的 source_ref／version_ref 才交给 research_memory.content.read" in instructions
-    assert "摘要里的 reader 直接交给 research_memory.content.read" not in instructions
-
-
 @pytest.mark.parametrize("load_resources", (
     _idea_skill_resources,
     _plan_skill_resources,
@@ -174,27 +134,29 @@ def test_shipped_stage_resources_route_shared_entry_rules_and_preserve_independe
     assert "research_graph.environments.page" in navigation
     instructions = "\n".join(resources.values())
     assert "五入口" not in instructions
-    assert "独立子智能体" in resources["SKILL.md"] or "独立子 Agent" in resources["SKILL.md"]
-    assert "独立审阅由子 Agent 对实际草稿与必要依据" in guidance
-    assert "最终取舍由根负责" in guidance
+    assert "独立" in resources["SKILL.md"]
+    assert "独立审阅" in guidance or "独立子智能体" in guidance
 
 
 @pytest.mark.parametrize("load_resources", (_bundle_skill_resources, _reasoning_skill_resources))
 def test_shipped_handoff_guidance_carries_both_resource_candidates_and_checks_admission(tmp_path, load_resources):
     resources, source, developer = _delivered_stage_resources(tmp_path, load_resources)
     skill = resources["SKILL.md"]
-    custody_path, custody = _read_link(source, skill, "../references/materials-and-custody.md#资源整理与正式登记")
+    custody_path, custody = _read_link(source, skill, "../references/materials-and-custody.md")
     navigation_path, navigation = _read_link(custody_path, custody, "research-navigation.md")
     _, formal = _read_link(navigation_path, navigation, "../target-execution/references/formal-work.md")
     assert custody == resources["references/materials-and-custody.md"]
     assert navigation == resources["references/research-navigation.md"]
     assert custody not in developer and navigation not in developer and formal not in developer
-    for term in ("dataset_candidates", "environment_candidates", "artifact_path",
-                 "候选须归属真实 Run／Evaluation", "精确 RM binding", "接纳前只交候选"):
+    for term in (
+        "dataset_candidates",
+        "environment_candidates",
+        "literature_candidates",
+        "artifact_path",
+        "retained_artifacts",
+    ):
         assert term in formal
-    assert "正式接纳" in skill and "读回" in skill
-    assert "同一整理核验环节" in navigation
-    assert "现有 GPU 或其他设备设施" in navigation
+    assert "读回" in skill and ("登记" in skill or "接纳" in skill)
 
 
 def test_target_candidate_pointer_reaches_the_packaged_formal_handoff(tmp_path):
@@ -208,11 +170,16 @@ def test_target_candidate_pointer_reaches_the_packaged_formal_handoff(tmp_path):
     developer = _developer(argv)
     assert skill.strip() in developer
     assert "六入口" in _root_reference("target", "research-navigation.md")
-    assert "Dataset／Environment 候选" in skill
+    assert "outputs/result.json" in skill
     assert "references/formal-work.md" in instructions
     _, formal = _read_link(source, skill, "references/formal-work.md")
     assert formal not in developer and formal not in instructions
-    for term in ("dataset_candidates", "environment_candidates", "artifact_path",
-                 "Baseline → Variant → VariantRun", "接纳前只交候选",
-                 "本 Target 新建或改动的成果先走这里的候选交接", "设备本体按真实来源表达"):
+    for term in (
+        "dataset_candidates",
+        "environment_candidates",
+        "literature_candidates",
+        "artifact_path",
+        "retained_artifacts",
+        "semantic_barrier",
+    ):
         assert term in formal

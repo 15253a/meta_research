@@ -413,7 +413,6 @@ def test_d9_reasoning_skill_direct_candidate_completion_without_prior_human_requ
     text_body = skill_path.read_text(encoding="utf-8")
     assert "CandidateCompletion" in text_body
     assert "human_request.open" in text_body
-    assert "直接提交" in text_body
 
 
 # ---------------------------------------------------------------------------

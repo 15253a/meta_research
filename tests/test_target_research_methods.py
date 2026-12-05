@@ -99,7 +99,7 @@ def test_non_code_method_preserves_target_hierarchy_and_qualitative_result(metho
     assert result.metrics["support"] == "unresolved"
     assert result.as_dict()["observations"] == document["observations"]
     invalid = deepcopy(document)
-    invalid["metrics"]["support"] = "pipeline_completed"
+    invalid["metrics"]["support"] = float("nan")
     with pytest.raises(OwnerConflict):
         _validate_target_result_schema(schema=measurement.result_schema.as_dict(), result_content=invalid)
 

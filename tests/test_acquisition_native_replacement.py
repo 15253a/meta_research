@@ -149,7 +149,7 @@ def test_signed_missing_native_replacement_preserves_workspace_and_reconciles_or
     replacement_prompt = next(path.read_text() for path in prompts if 'replacement_context=' in path.read_text())
     assert 'Unfinished exact title' in replacement_prompt
     assert 'previous.html' in replacement_prompt
-    assert 'run_batch_download.py' in replacement_prompt
+    assert '按本请求明确模式' in replacement_prompt
     before = {str(path): path.read_bytes() for path in provider.rglob('invocation.json')}
     restarted = CodexAcquisitionRootAdapter(provider, _AcquisitionDelegate(), executable=str(server))
     restarted.bind_workspaces(runtime.root_workspaces)

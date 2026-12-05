@@ -25,7 +25,7 @@ def _activate(runtime, ready):
     return target, admission, handle
 
 
-def test_bundle_execution_ends_without_accepting_a_scientific_result(tmp_path):
+def test_bundle_execution_ends_without_accepting_a_scientific_result(tmp_path, monkeypatch):
     runtime = _current_bundle_runtime(tmp_path / "execution-projection")
     try:
         ready = _ready_launch(runtime)
@@ -49,6 +49,11 @@ def test_bundle_execution_ends_without_accepting_a_scientific_result(tmp_path):
         assert ended["current_execution"]["fence_ref"] == handle.execution_fence_ref
 
         runtime.target_root_lifecycle.request_cancel(target.target_ref, "Execution has ended; no research result submitted.")
+        monkeypatch.setattr(
+            runtime.owners.agent_runtime.harness_runs._target_provider_ceiling_receipt_verifier,
+            "verify_signed_transport_receipt",
+            lambda *a, **kw: {"termination_reason": "completed"},
+        )
         assert runtime.harnesses.cancel_target_root(admission.run.request_ref)
         runtime.target_root_lifecycle.mark_cancelled(target_ref=target.target_ref)
         stopped = _row(runtime, target.target_ref)

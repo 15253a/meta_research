@@ -148,45 +148,27 @@ def test_same_root_note_revision_reaches_target_commit_and_bundle_exact_reader(
                         return replace(result, failure_code="target_root_artifact_intake_failed")
                 return result
 
-            with monkeypatch.context() as failure:
-                failure.setattr(asset_memory, "submit_asset_intake", malformed_revision_request)
-                missing_change = finalizer.finalize(handle=handle, evidence=successor)
-            assert missing_change.status == "revision_required"
             expected_code = ("target_root_artifact_intake_failed" if baseline_failure
                              else "asset_change_required")
-            assert missing_change.pending_code == expected_code
+            with monkeypatch.context() as failure:
+                failure.setattr(asset_memory, "submit_asset_intake", malformed_revision_request)
+                with pytest.raises(OwnerConflict, match=f"^{expected_code}$"):
+                    finalizer.finalize(handle=handle, evidence=successor)
             assert len(failed_intakes) == 1
             actual_code = ("asset_change_predecessor_invalid" if failure_kind == "baseline-invalid-predecessor"
                            else "asset_change_required")
             assert asset_memory.query_asset_intake(failed_intakes[0].job_ref).failure_code == actual_code
-            feedback = missing_change.rejection_feedback.lower()
-            if failure_kind == "host-request":
-                assert "host" in feedback and "change" in feedback
-                assert "resolve the actual storage problem" not in feedback
-            predecessor_completion = lifecycle.query_completion_by_ref(missing_change.completion_ref)
-            rejection = lifecycle.query_completion_rejection(missing_change.completion_ref)
-            assert rejection.code == expected_code
-            assert rejection.feedback == missing_change.rejection_feedback
-            assert memory.query_for_completion(missing_change.completion_ref) is None
-            assert lifecycle.query(handle.target_ref).status == "running"
-            assert finalizer.finalize(handle=handle, evidence=successor) == missing_change
-            # Once host construction is repaired, the original native root
-            # resubmits the same scientific work; it does not rerun the assessment.
-            successor = replace(successor, operation_ref="same-root-host-repaired", operation_generation=4,
-                evidence_ref="same-root-host-repaired-evidence", evidence_sequence=30, observed_at=3.0)
-            if failure_kind == "baseline-invalid-predecessor":
-                retry_unchanged = finalizer.finalize(handle=handle, evidence=successor)
-                assert retry_unchanged.status == "revision_required"
-                assert retry_unchanged.pending_code == "target_root_completion_successor_unchanged"
-                assert retry_unchanged.completion_generation == 4
-                assert memory.query(first_manifest.manifest_ref) == first_manifest
-                assert asset_memory.query_asset_lifecycle(first_notes["research_note"]["asset_ref"])["revision"] == 1
-                return
+            pending_completion = lifecycle.query_completion(handle.target_ref)
+            assert lifecycle.query_completion_rejection(pending_completion.completion_ref) is None
+            assert memory.query_for_completion(pending_completion.completion_ref) is None
+            assert lifecycle.query(handle.target_ref).status == "finalizing"
+            with pytest.raises(OwnerConflict, match="^asset_intake_idempotency_conflict$"):
+                finalizer.finalize(handle=handle, evidence=successor)
+            assert asset_memory.query_asset_lifecycle(first_notes["research_note"]["asset_ref"])["revision"] == 1
+            return
         completed = finalizer.finalize(handle=handle, evidence=successor)
         assert completed.status == "completed", completed
-        assert completed.completion_generation == (4 if failure_kind in {"host-request", "baseline-host-request"} else 3)
-        if failure_kind in {"host-request", "baseline-host-request"}:
-            assert lifecycle.query_completion_rejection(missing_change.completion_ref) == rejection
+        assert completed.completion_generation == 3
         if failure_kind == "storage":
             assert completed.completion_ref == pending.completion_ref
         completion = lifecycle.query_completion_by_ref(completed.completion_ref)

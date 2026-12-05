@@ -196,10 +196,9 @@ def test_light_driver_resumes_one_root_until_one_final_publication() -> None:
         prompt = values["prompt"]
         source = Path(prompt.split("Skill source: ", 1)[1].splitlines()[0])
         method = source.read_text(encoding="utf-8")
-        assert "实施、观察和修订" in method
-        assert "最终交接前委派原生独立子智能体" in method
-        assert "将聚焦检索、比较、实施、评价或整理委派给原生子智能体" in method
-        assert "根负责最终研究判断" in method
+        assert "outputs/result.json" in method
+        assert "retained_artifacts" in method
+        assert "子智能体" in method or "子 Agent" in method
         assert method not in prompt  # Harness maintains the method; this is turn data.
         assert "/var/lib/meta-research/target-frozen-inputs/manifest.json" in prompt
     assert finalizer.calls == [(handle, harnesses.evidence)]

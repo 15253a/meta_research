@@ -100,11 +100,11 @@ def test_plan_document_and_formal_plan_are_separate_issuer_verified_facts(
         runtime.close()
 
 
-def test_rg_rejects_question_restatement_with_structured_feedback(
+def test_rg_accepts_formal_plan_without_heuristic_restatement_gate(
     tmp_path: Path,
 ) -> None:
     runtime = _runtime(
-        tmp_path / "rejected-plan",
+        tmp_path / "accepted-without-restatement-gate",
         idea_skill=_DeterministicIdeaSkill(),
         plan_skill=_QuestionRestatingPlanSkill(),
     )
@@ -117,22 +117,18 @@ def test_rg_rejects_question_restatement_with_structured_feedback(
 
         assert plan is not None
         assert current["plan_acceptance"]["content"]["status"] == "accepted"
-        assert current["plan_acceptance"]["domain"]["status"] == "rejected"
-        assert decision.decision == "rejected"
-        assert decision.formal_plan_ref is None
-        assert decision.reason_code == "question_obligation_restatement"
-        assert decision.feedback == (
-            "AnswerContract obligation merely restates an accepted Question field; "
-            "rewrite it as a concrete answer obligation with a distinct support "
-            "threshold.",
-        )
-        assert decision.receipt.kind == "formal_plan_rejected"
+        assert current["plan_acceptance"]["domain"]["status"] == "accepted"
+        assert decision.decision == "accepted"
+        assert decision.formal_plan_ref is not None
+        assert decision.reason_code is None
+        assert decision.feedback == ()
+        assert decision.receipt.kind == "formal_plan_accepted"
         assert runtime.owners.research_graph.query_snapshot().facts[
             "plan_rejection_count"
-        ] == 1
+        ] == 0
         assert runtime.owners.research_graph.query_snapshot().facts[
             "formal_plan_count"
-        ] == 0
+        ] == 1
     finally:
         runtime.close()
 

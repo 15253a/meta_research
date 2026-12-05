@@ -69,7 +69,7 @@ def test_busy_logs_do_not_starve_later_streams(tmp_path):
     paths = [put(root, f'logs/train-{index}.log', b'epoch 1\n') for index in range(20)]
     logs = TargetExperimentLogs(authority, tmp_path)
     cursor, refs = None, set()
-    for _ in range(3):
+    for _ in range(4):
         page = read_target_progress(logs, 'target-A', target_run_ref='run-A', cursor=cursor)
         refs.update(item['log_ref'] for item in page['fragments'])
         cursor = page['cursor']

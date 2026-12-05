@@ -44,7 +44,7 @@ def test_pillar1_host_direct_creation_without_chroot_or_runtime_config(tmp_path)
             roots._creation_runtime_configuration = None
             inputs = human.creation_material_snapshot(anchor)
             work = roots.protected_creation(binding, inputs, operation_ref="host-direct-op")
-            assert work.runtime is None
+            assert not hasattr(work, "runtime")
             assert work.execution_binding["runtime_contract"] == "host-direct-v1"
             assert work.work_directory.is_dir()
             assert work.execution_binding["work_directory"] == str(work.work_directory)

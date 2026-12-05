@@ -5,26 +5,35 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 
 # Bundle：组织实际研究
 
-负责本轮 FormalPlan 范围内的探索、依赖编排、滚动 Target 安排与资源整理；具体 Target 根 Session 按运行时注入的 `target-execution` 指南、`measurement_contract` 与 `result_schema` 实施并交接。本阶段保持 Plan 承诺与 `cycle_focus` 原文（见[Cycle 工作](../references/cycle-work.md)），有据调整写入 `StrategyUpdate.notes`。
+在已接纳 FormalPlan 内滚动组织 Target 派发与资源整理；Target 按 `target-execution`、`measurement_contract` 与 `result_schema` 实施并交由 `Owner` 接纳 `TargetRun` 与 `TargetCommit`。本阶段保持 Plan 承诺与 `cycle_focus` 原文，取舍写入 `notes`。
 
-粒度、风险与调度查[Bundle 契约](references/contract.md)，调用与反馈查[Owner 操作](references/owner-operations.md)，检索与复用读[研究导航](../references/research-navigation.md)，投入与委派纪律读[研究指导](../references/research-guidance.md)，处理指导或求助读[人类协作](../references/human-guidance.md)。
+## 1. 角色、输入与输出 Union
 
-## 1. 视角定位：RG 六入口与两类工作区
+首轮收 FormalPlan、`selected_evidence_bindings`、Question、Goal、inbox 与 `rg_overview`；后续收 frontier、在途状态与已结算结果。按回合输出：
+- **首轮 (`primary`)**：`{"provider_output": {"target_plan": {"initial_strategy_update": ...}}}` 或 `{"provider_output": {"replan_required": ...}}`。
+- **调度 (`dispatch`)**：`{"action": "dispatch" | "wait" | "replan_required" | "revise_strategy", "selected_target_refs": [...], "replan_basis": ... | null, "rationale": "..."}`。
+- **批次 (`target-batch`)**：`{"action": "propose_targets" | "replan_required", "strategy_update": ... | null, "replan_basis": ... | null, "rationale": "..."}`。全部 Target 结算后以 `propose_targets` + `candidates=[]` + `strategy_complete=true` 与非空 `notes` 封口；`BundleReport` 由 Daemon 确定性组装。
 
-- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮时间中立总览卡覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Bundle 阶段重点看 `datasets`、`environments`、`baselines`、`human_requests`，快速定位精确数据版本、可复用脚本、运行环境与人类补给；需要复核历史实现或参数时按 `query` 精准检索并精读原件，若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包上述六入口按需继续，严禁按创建时间忽略早期资产。
-- **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读持久、不受 3 轮清理影响，试跑或改写前须复制到当前工作区；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可直接用原生文件工具查看本轮及前两轮的探索脚本与 Target 输出，但工作台临时路径不等于 Target 正式输入——凡需供下游 Target 冻结消费或跨轮正式复用的材料，必须先经 RM `intake` 入库。
-- **轻量前台交接**：沿用既有 `current_handoff_notes` / `scientific_handoff` 与 `StrategyUpdate.notes` 传递关键认识、取舍与限制，不重复转抄整包 Plan 或冗长过程日志。
+## 2. 本阶段权限与负边界
 
-## 2. 探索、拆分粒度与滚动派发
+| 边界 | 精确范围（与 Idea / Plan / Reasoning 对称） |
+| :--- | :--- |
+| **可读** | RG 六入口、`research_memory.stage_context.read`（8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`human_interaction.read`、`research_memory.content.read`、挂载目录与 3 轮窗口工作区。 |
+| **可写** | 8 个 RG 资源写口、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`agent_runtime.acquisition.request`、`effects.reconcile`。 |
+| **严禁** | 严禁替未安排 gap 虚构 Target；严禁把工作区临时路径充当 Target 冻结输入（须先经 RM 入库或写入合同）；严禁有在途 Target 时封口；严禁篡改已接纳 Plan/Commit，或调用外部写作模型与立项复制接口。 |
 
-首轮完整理解已接纳 FormalPlan 的 obligations、coverage、gap Brief、notes 与完整采用来源（沿 `reuse_material_refs` 定位来源并按实际用途选用）。Bundle 为全部 Brief 推导 `required_measurement_unit_keys`（cells）与 `held_fixed_slots`，保留 Plan 原文承诺；未安排的 gap 不造虚假 Brief 或 Target。
+## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
-合理把握 Target 与 `cell` 粒度：严守 `1 Target = 1 cell` 硬契约（`measurement_unit_keys` 只填 1 个所需 cell 且须匹配 `measurement_contract.measurement_unit_key`，同一 cell 不可跨 Target 重复）。**`cell` 按独立执行/资源/复现边界切分，不要按单个指标或单条 run 切碎**：同脚本自然产出的多个指标直接放进同一 `cell` 的 `required_metrics`，同脚本对照/消融用同一 Target 内的多条 `formal_runs`，跨 Brief 共享的同一次实验在多份 Brief 中复用同一 `cell` 名称即可。`implementation_revision_ref` 可省略或填 `null`，由系统在执行后自动计算真实代码指纹；Baseline 草案保持合理方法信息，允许 Target 按真实实施细化或跨 Baseline 归属。按实际动作与 Quest 授权填写 `risk_class`；共享已接纳输入且无数据依赖的 Target 可并行派发。
+- **Agent 判断**：围绕 Brief 责任与独立执行/复现边界多对多拆分 Target（支持多 Run 对照），不按单指标或单条 run 切碎；填 `risk_class`（`normal | high`）与可选 `implementation_revision_ref: string | null`。Target 结算（含 `TargetCommit` 与零 Commit `SemanticBarrier`）后决定追加、重规划或封口：**工程排障、等人类答复、技术阻塞与真实负结果均如实处理；仅当科学依据要求改变冻结 Plan 承诺时走 `replan_required`**。Target 接纳后策展登记可复用 Dataset/Environment/Literature 并读回确认，推荐 0–1 个新 Question；封口前委派原生独立子智能体核验真实 Target 输出与指标语义（纯格式错直接重交）。
+- **系统判断**：仅守 3 底线（合法 Brief 映射、DAG 无环、封口无在途）；执行后计算代码指纹、协调派发并确定性建 `BundleReport`。
 
-采用滚动推进：派发一批 Target 时保持 `strategy_complete=false`，待已派发 Target 完成并经 Owner 正式接纳 `TargetCommit` 后，根据真实结果与 `research_notes` 决定追加下一批、声明 `replan_required`（涉及冻结科学承诺实质变化时交 Reasoning 与后继 Cycle），或在全部所需 cells 已被覆盖后以 `candidates=[]`、`strategy_complete=true` 封口并交出完整汇总 notes。已启动的 `TargetRun` 沿既有运行观察、wake 或对账，不重复创建。
+## 4. 关键路由与输出合同直链
 
-## 3. 资源整理、建题筛选与独立审阅收口
+Union 速查：`target_plan | replan_required` / `dispatch | wait | replan_required | revise_strategy` / `propose_targets | replan_required`。
+`risk_class`、`measurement_contract` 与 `gate-c` 正例见[Bundle 契约](references/contract.md)；滚动操作与冻结不兼容求助见[Owner 操作](references/owner-operations.md)。
 
-Target 正式接纳后，按[资源整理与正式登记](../references/materials-and-custody.md#资源整理与正式登记)核验真实产出，将值得跨轮复用的 Dataset、Environment 与过程中发现/阅读的 Literature 完成登记并读回确认；无保留价值或阻塞时如实说明，不造空记录。统一汇总并筛选各 Target 发现的新问题线索，交给 Reasoning 的建题推荐为零或一个（只选最值得独立追踪的一项，其余有价值线索留在 notes）。
+## 5. 死锁红线与共享参考指针
 
-重大候选与终态收口前，委派原生独立子智能体核验真实 Target 原始输出产物、关键日志与指标语义（而非审阅表单拼写），同根自查不替代独立审阅；根核实反馈后自主修订并封口。若仅需修正纯字段或纯格式错误（未改动科学设计与结果结论），直接修正重交，不重复触发科学审阅。正式完成以 Owner 接纳链可验证为准。
+- **求助红线**：单 Target 受阻由该 Target 原根求助，Bundle 继续 ready 工作；仅整体受阻才调 `human_request.open` 并**立即交回等待**；未知结果调 `effects.reconcile`。
+- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；Bundle 重点看 `Dataset`、`Environment`、`Baseline` 与 `Human Interact`。
+- **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

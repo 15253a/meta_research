@@ -2,38 +2,24 @@
 
 import json
 from pathlib import Path
+import shutil
 
-from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
-from meta_research.migration import upgrade_database
 from meta_research.owners.common import canonical_json
+from meta_research.paths import prepare_data_root
 from meta_research.target_run_finalizer import TargetRunFinalizer
+from migration_support import copy_shared_tables_to_revision
+from test_migration_recovery import _upgrade_to_revision
 from test_target_root_finalizer import _EvidenceReader, _root_finalizer_fixture
 
 
 def test_host_intake_retry_migration_preserves_populated_owner_records(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
 ) -> None:
-    upgrade = command.upgrade
-    with monkeypatch.context() as previous_schema:
-        previous_schema.setattr(
-            command, "upgrade", lambda config, _revision: upgrade(config, "0077_stage_model"),
-        )
-        # Construct genuine pre-0081 records through the existing Owner fixture.
-        # That historical Owner had no research-clock hooks. Disable only those
-        # newer hooks while seeding; restore them before exercising migrations.
-        previous_schema.setattr(
-            "meta_research.owners.advancement_engine.begin_quest_research_time",
-            lambda *_args, **_kwargs: None,
-        )
-        previous_schema.setattr(
-            "meta_research.quest_research_time.QuestResearchTimeMixin.query_research_time",
-            # Pre-0081 dispatch did not have an elapsed-time admission gate.
-            # This seed-only observation creates no budget or clock records.
-            lambda *_args: {"budget_kind": "unlimited", "budget_revision": "pre-0081-unmetered"},
-        )
-        runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
+    runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(
+        tmp_path / "seed"
+    )
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_text(encoding="utf-8"))
@@ -54,9 +40,16 @@ def test_host_intake_retry_migration_preserves_populated_owner_records(
         manifest = memory.query(rejected.manifest_ref)
         assert completion is not None and rejection is not None and manifest is not None
         assert rejection.completion_ref == manifest.completion_ref == completion.completion_ref
-        database = runtime._database.path
+        seed_db = runtime._database.path
+        seed_objects = runtime.data_root.objects
     finally:
         runtime.close()
+
+    legacy_root = prepare_data_root(tmp_path / "legacy")
+    shutil.copytree(seed_objects, legacy_root.objects, dirs_exist_ok=True)
+    _upgrade_to_revision(legacy_root.database, "0077_stage_model")
+    copy_shared_tables_to_revision(seed_db, legacy_root.database)
+    database = legacy_root.database
 
     tables = (
         "ar_target_root_completions", "ar_target_root_completion_rejections",
@@ -95,8 +88,8 @@ def test_host_intake_retry_migration_preserves_populated_owner_records(
     assert all(len(before["rows"][table]) == 1 for table in tables)
     assert ("artifact_snapshot_hash",) in before["unique"]["ar_target_root_completions"]
 
-    upgrade_database(database)
-    upgrade_database(database)
+    _upgrade_to_revision(database, "0082_stage_local_acceptance")
+    _upgrade_to_revision(database, "0082_stage_local_acceptance")
     after = snapshot()
 
     assert after["revision"] == "0082_stage_local_acceptance"

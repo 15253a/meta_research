@@ -150,11 +150,11 @@ def companion_reference_instructions(
             + "\nCreation role source: "
             + skills_location("first_creation", "SKILL.md", binding_identity_root=binding_identity_root)
             + "\n按本次业务分支读取并遵循相应主指导：日常交流及独立写作使用 Companion；"
-            "创建理解、重评、首题父子任务及 manual_question_creation 使用 first_creation 与相应上下文合同。"
+            "创建理解、重评、首题单会话生成及 manual_question_creation 使用 first_creation 与相应上下文合同。"
             "解释系统运行、阶段成果或时间线摘要时，先从 Companion role source 读取当前主指导，"
             "再按其中入口核对相关流程规则和研究事实。"
             "续轮或压缩后缺少适用规则时从这些准确入口恢复；始终使用本次实际提供的响应 schema，"
-            "manual 窗口仅起草六字段 Proposal，用户正式确认由原入口处理。\n")
+            "manual 窗口可生成或重写完整六字段 Proposal 供人编辑，用户正式确认由原入口处理。\n")
 
 
 def shared_reference_instructions(
@@ -169,10 +169,10 @@ def shared_reference_instructions(
     reference_root = skills_location(binding_identity_root=binding_identity_root)
     purposes = {
         "research-guidance.md": ("安排投入、持续会话或委派审阅", "判断研究价值、协作需要与连续工作"),
-        "human-guidance.md": ("主动求助、接收指导或处理人类材料", "把人的参与接入研究并保持协作连续性"),
+        "human-guidance.md": ("主动求助、接收指导或处理人类输入与材料", "把人的参与、指导与附带材料统一接入研究并保持协作连续性"),
         "research-navigation.md": ("发现积累、追溯依据或复用成果", "从六个研究视角理解过程、内容、用途与来源"),
         "cycle-work.md": ("阶段接续、建题、后继选题或正式目标演化", "处理问题发展、目标重审与实际工作衔接"),
-        "materials-and-custody.md": ("接收材料、加工文件、登记保管或清理工作区", "安排阅读、保存与生命周期"),
+        "materials-and-custody.md": ("读取挂载材料、加工副本、正式保管或了解工作区回收", "安排按需阅读、正式保管与生命周期"),
     }
     cycle_roles = {"idea", "plan", "bundle", "target", "reasoning"}
     names = SHARED_REFERENCE_NAMES

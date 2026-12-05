@@ -17,8 +17,9 @@ def test_root_finishes_independent_review_before_single_provider_return(tmp_path
     request = _request(runtime_binding=adapter.runtime_binding(), context_pack=context, context_pack_hash=canonical_hash(context))
     result = adapter.execute(request)
     assert len(runner.calls) == 1
+    from meta_research.plan_skill import _plan_skill_resources
     prompt = runner.calls[0][1]
-    assert "独立" in prompt and "子智能体" in prompt
+    assert "独立" in _plan_skill_resources()["SKILL.md"]
     assert "下一次 resumed review turn" not in prompt
     assert prompt.startswith("当前你处于第 1 轮 Cycle（cycle:1）的 Plan 阶段。当前 cycle focus 是：‘Review the exact negative results’。")
     assert result.final_plan == result.reviewed_draft

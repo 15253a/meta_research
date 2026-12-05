@@ -1036,7 +1036,6 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         operator_note: str | None = None,
     ) -> dict[str, object]: ...
 
-
     def acknowledge_provider_safe_point(
         self,
         *,
@@ -9194,6 +9193,18 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 ),
                 {"now": now, "unit_ref": unit_ref},
             )
+            protected_boundaries: list[
+                tuple[RuntimeEffectIdentity, str, str | None]
+            ] = []
+            if self._runtime_protection is not None:
+                protected_boundaries.append((effect, "permanent_fence", None))
+            self._settle_predecessor_provider_units(
+                connection,
+                run_ref=run_ref,
+                unit=unit,
+                now=now,
+                protected_boundaries=protected_boundaries,
+            )
             try:
                 record_runtime_boundary(
                     connection,
@@ -9244,13 +9255,15 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         assert effect is not None
         if self._runtime_protection is None:
             raise OwnerConflict("runtime_protection_unavailable")
-        try:
-            self._runtime_protection.finish(
-                effect.responsibility_ref,
-                boundary="permanent_fence",
-            )
-        except RuntimeProtectionUnavailable as error:
-            raise OwnerConflict(error.code) from error
+        for protected_effect, boundary, checkpoint_ref in protected_boundaries:
+            try:
+                self._runtime_protection.finish(
+                    protected_effect.responsibility_ref,
+                    boundary=boundary,  # type: ignore[arg-type]
+                    checkpoint_ref=checkpoint_ref,
+                )
+            except RuntimeProtectionUnavailable as error:
+                raise OwnerConflict(error.code) from error
 
     def _has_repeated_native_terminal_error(
         self, *, run_ref: str, provider_exit: dict[str, object]
@@ -10485,6 +10498,115 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         with self._database.read() as connection:
             return _provider_quiescence_requested(connection, run_ref)
 
+    def _settle_predecessor_provider_units(
+        self,
+        connection: Any,
+        *,
+        run_ref: str,
+        unit: Any,
+        now: float,
+        protected_boundaries: list[
+            tuple[RuntimeEffectIdentity, str, str | None]
+        ],
+    ) -> None:
+        """Revoke pre-restart pending units sharing an operation and finish their boundaries."""
+        predecessor_units = tuple(
+            connection.execute(
+                text(
+                    "SELECT * FROM ar_provider_units WHERE run_ref = "
+                    ":run_ref AND operation_ref = :operation_ref AND "
+                    "unit_ref != :unit_ref AND status IN "
+                    "('revocation_pending', 'revoked') ORDER BY "
+                    "started_at, unit_ref"
+                ),
+                {
+                    "run_ref": run_ref,
+                    "operation_ref": unit.operation_ref,
+                    "unit_ref": str(unit.unit_ref),
+                },
+            ).all()
+        )
+        if not predecessor_units:
+            return
+        # Reconciliation replacements and post-restart hard-ceiling detections
+        # reuse the external operation_ref; a verified terminal response also
+        # settles any pre-restart physical unit left revocation_pending.
+        connection.execute(
+            text(
+                "UPDATE ar_provider_units SET status = 'revoked', "
+                "completed_at = :now WHERE run_ref = :run_ref AND "
+                "operation_ref = :operation_ref AND unit_ref != "
+                ":unit_ref AND status = 'revocation_pending'"
+            ),
+            {
+                "now": now,
+                "run_ref": run_ref,
+                "operation_ref": unit.operation_ref,
+                "unit_ref": str(unit.unit_ref),
+            },
+        )
+        if self._runtime_protection is None:
+            return
+        for predecessor in predecessor_units:
+            predecessor_effect = _provider_runtime_effect(
+                unit_ref=str(predecessor.unit_ref),
+                operation_ref=str(predecessor.operation_ref),
+                run_ref=str(predecessor.run_ref),
+                attempt_ref=(
+                    None
+                    if predecessor.attempt_ref is None
+                    else str(predecessor.attempt_ref)
+                ),
+                fence_ref=(
+                    None
+                    if predecessor.fence_ref is None
+                    else str(predecessor.fence_ref)
+                ),
+                claim_started_at=float(predecessor.started_at),
+            )
+            existing_predecessor_receipt = connection.execute(
+                text(
+                    "SELECT boundary, checkpoint_ref FROM "
+                    "ar_runtime_boundary_receipts WHERE "
+                    "responsibility_ref = :responsibility_ref"
+                ),
+                {
+                    "responsibility_ref": (
+                        predecessor_effect.responsibility_ref
+                    )
+                },
+            ).first()
+            if existing_predecessor_receipt is not None:
+                protected_boundaries.append(
+                    (
+                        predecessor_effect,
+                        str(existing_predecessor_receipt.boundary),
+                        existing_predecessor_receipt.checkpoint_ref,
+                    )
+                )
+            else:
+                try:
+                    record_runtime_boundary(
+                        connection,
+                        identity=predecessor_effect,
+                        boundary="permanent_fence",
+                        owner_evidence_ref="provider_predecessor_fence_"
+                        + canonical_hash(
+                            {
+                                "unit_ref": predecessor.unit_ref,
+                                "operation_ref": predecessor.operation_ref,
+                                "replacement_unit_ref": unit.unit_ref,
+                            }
+                        ),
+                    )
+                except RuntimeProtectionUnavailable as error:
+                    if error.code != "runtime_responsibility_not_found":
+                        raise OwnerConflict(error.code) from error
+                else:
+                    protected_boundaries.append(
+                        (predecessor_effect, "permanent_fence", None)
+                    )
+
     def acknowledge_provider_safe_point(
         self,
         *,
@@ -10548,7 +10670,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 return
             now = time.time()
             transitioned = unit.status in {"active", "revocation_pending"}
-            predecessor_units: tuple[Row, ...] = ()
             if transitioned:
                 revoked = (
                     fence_ref is not None
@@ -10562,22 +10683,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     is not None
                 )
                 status = "revoked" if revoked else "completed"
-                predecessor_units = tuple(
-                    connection.execute(
-                        text(
-                            "SELECT * FROM ar_provider_units WHERE run_ref = "
-                            ":run_ref AND operation_ref = :operation_ref AND "
-                            "unit_ref != :unit_ref AND status IN "
-                            "('revocation_pending', 'revoked') ORDER BY "
-                            "started_at, unit_ref"
-                        ),
-                        {
-                            "run_ref": run_ref,
-                            "operation_ref": unit.operation_ref,
-                            "unit_ref": unit_ref,
-                        },
-                    ).all()
-                )
                 connection.execute(
                     text(
                         "UPDATE ar_provider_units SET status = :status, "
@@ -10586,23 +10691,12 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     ),
                     {"status": status, "now": now, "unit_ref": unit_ref},
                 )
-                # Reconciliation replacements may reuse the external
-                # operation_ref.  A
-                # verified terminal response is also the missing safe ACK for
-                # any pre-restart physical unit left revocation_pending.
-                connection.execute(
-                    text(
-                        "UPDATE ar_provider_units SET status = 'revoked', "
-                        "completed_at = :now WHERE run_ref = :run_ref AND "
-                        "operation_ref = :operation_ref AND unit_ref != "
-                        ":unit_ref AND status = 'revocation_pending'"
-                    ),
-                    {
-                        "now": now,
-                        "run_ref": run_ref,
-                        "operation_ref": unit.operation_ref,
-                        "unit_ref": unit_ref,
-                    },
+                self._settle_predecessor_provider_units(
+                    connection,
+                    run_ref=run_ref,
+                    unit=unit,
+                    now=now,
+                    protected_boundaries=protected_boundaries,
                 )
                 self._feed.record(
                     connection,
@@ -10708,65 +10802,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         protected_boundaries.append(
                             (effect, boundary, checkpoint_ref)
                         )
-                for predecessor in predecessor_units:
-                    predecessor_effect = _provider_runtime_effect(
-                        unit_ref=str(predecessor.unit_ref),
-                        operation_ref=str(predecessor.operation_ref),
-                        run_ref=str(predecessor.run_ref),
-                        attempt_ref=(
-                            None
-                            if predecessor.attempt_ref is None
-                            else str(predecessor.attempt_ref)
-                        ),
-                        fence_ref=(
-                            None
-                            if predecessor.fence_ref is None
-                            else str(predecessor.fence_ref)
-                        ),
-                        claim_started_at=float(predecessor.started_at),
-                    )
-                    existing_predecessor_receipt = connection.execute(
-                        text(
-                            "SELECT boundary, checkpoint_ref FROM "
-                            "ar_runtime_boundary_receipts WHERE "
-                            "responsibility_ref = :responsibility_ref"
-                        ),
-                        {
-                            "responsibility_ref": (
-                                predecessor_effect.responsibility_ref
-                            )
-                        },
-                    ).first()
-                    if existing_predecessor_receipt is not None:
-                        protected_boundaries.append(
-                            (
-                                predecessor_effect,
-                                str(existing_predecessor_receipt.boundary),
-                                existing_predecessor_receipt.checkpoint_ref,
-                            )
-                        )
-                    else:
-                        try:
-                            record_runtime_boundary(
-                                connection,
-                                identity=predecessor_effect,
-                                boundary="permanent_fence",
-                                owner_evidence_ref="provider_predecessor_fence_"
-                                + canonical_hash(
-                                    {
-                                        "unit_ref": predecessor.unit_ref,
-                                        "operation_ref": predecessor.operation_ref,
-                                        "replacement_unit_ref": unit.unit_ref,
-                                    }
-                                ),
-                            )
-                        except RuntimeProtectionUnavailable as error:
-                            if error.code != "runtime_responsibility_not_found":
-                                raise OwnerConflict(error.code) from error
-                        else:
-                            protected_boundaries.append(
-                                (predecessor_effect, "permanent_fence", None)
-                            )
         if self._runtime_protection is not None:
             for effect, boundary, checkpoint_ref in protected_boundaries:
                 try:
@@ -15738,6 +15773,11 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 and existing.provider_operation_ref != job_ref
                 and existing.runtime_binding_hash == runtime_binding_hash
                 else None
+            ),
+            binding_transitioned=(
+                existing is not None
+                and not reconcile_only
+                and existing.runtime_binding_hash != runtime_binding_hash
             ),
         )
         try:

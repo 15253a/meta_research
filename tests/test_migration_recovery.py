@@ -79,8 +79,8 @@ def test_0021_source_only_bundle_report_upgrades_but_cannot_advance(
         _prepare_bundle_request,
     )
 
-    data_root = prepare_data_root(tmp_path / "source-only-bundle-report")
-    _upgrade_to_revision(data_root.database, "0021_bundle_report_closure")
+    legacy_db = tmp_path / "source-only-bundle-report-0021.sqlite3"
+    _upgrade_to_revision(legacy_db, "0021_bundle_report_closure")
     empty_refs_json = canonical_json([])
     empty_refs_hash = canonical_hash([])
     legacy_report_json = canonical_json({})
@@ -88,11 +88,11 @@ def test_0021_source_only_bundle_report_upgrades_but_cannot_advance(
     source_receipt_hash = canonical_hash({"legacy": "source-receipt"})
     graph_receipt_hash = canonical_hash({"legacy": "graph-receipt"})
     report_receipt_hash = canonical_hash({"legacy": "report-receipt"})
-    with sqlite3.connect(data_root.database) as connection:
-        # Foreign-key enforcement is intentionally disabled on the migration
-        # connection.  This fixture freezes the report row itself; after the
-        # upgrade it is rebound to a real current Bundle Run before exercising
-        # the public Owner APIs below.
+    with sqlite3.connect(legacy_db) as connection:
+        # Foreign-key enforcement is intentionally disabled on the 0021 -> 0022
+        # migration fixture.  That historical row is verified after 0022 and
+        # rebound to a real current Bundle Run before exercising the public
+        # Owner APIs below.
         connection.execute("PRAGMA foreign_keys=OFF")
         connection.execute(
             "INSERT INTO ar_bundle_reports ("
@@ -146,8 +146,8 @@ def test_0021_source_only_bundle_report_upgrades_but_cannot_advance(
         )
         connection.commit()
 
-    _upgrade_to_revision(data_root.database, "0022_target_run_runtime")
-    with sqlite3.connect(data_root.database) as connection:
+    _upgrade_to_revision(legacy_db, "0022_target_run_runtime")
+    with sqlite3.connect(legacy_db) as connection:
         migrated = connection.execute(
             "SELECT formal_plan_projection_digest, "
             "formal_plan_projection_receipt_ref, "
@@ -155,11 +155,24 @@ def test_0021_source_only_bundle_report_upgrades_but_cannot_advance(
             "formal_plan_briefs_hash FROM ar_bundle_reports WHERE "
             "report_ref = 'bundle_report_source_only_0021'"
         ).fetchone()
+        migrated_row = dict(
+            zip(
+                (col[1] for col in connection.execute("PRAGMA table_info(ar_bundle_reports)")),
+                connection.execute(
+                    "SELECT * FROM ar_bundle_reports WHERE "
+                    "report_ref = 'bundle_report_source_only_0021'"
+                ).fetchone(),
+                strict=True,
+            )
+        )
     assert migrated == (None, None, None, None, None)
 
-    # Also prove the same database can continue through later independent
-    # migrations before a production runtime opens it.
+    data_root = prepare_data_root(tmp_path / "source-only-bundle-report")
+    _upgrade_to_revision(data_root.database, "0021_bundle_report_closure")
+    _upgrade_to_revision(data_root.database, "0022_target_run_runtime")
     upgrade_database(data_root.database)
+    with sqlite3.connect(data_root.database) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
     runtime = _bundle_runtime(data_root.root)
     try:
         _prepare_bundle_request(runtime)
@@ -175,18 +188,20 @@ def test_0021_source_only_bundle_report_upgrades_but_cannot_advance(
             request.request_ref
         )
         assert run is not None
+        rebound = {
+            **migrated_row,
+            "run_ref": run.run_ref,
+            "request_ref": request.request_ref,
+            "attempt_ref": run.attempt_ref,
+            "fence_ref": run.fence_ref,
+        }
         with sqlite3.connect(data_root.database) as connection:
             connection.execute("PRAGMA foreign_keys=OFF")
+            cols = list(rebound)
             connection.execute(
-                "UPDATE ar_bundle_reports SET run_ref = ?, request_ref = ?, "
-                "attempt_ref = ?, fence_ref = ? WHERE report_ref = "
-                "'bundle_report_source_only_0021'",
-                (
-                    run.run_ref,
-                    request.request_ref,
-                    run.attempt_ref,
-                    run.fence_ref,
-                ),
+                f"INSERT INTO ar_bundle_reports ({','.join(cols)}) "
+                f"VALUES ({','.join(':' + col for col in cols)})",
+                rebound,
             )
             before = connection.execute(
                 "SELECT completed_run_count FROM agent_runtime_state WHERE "
@@ -1366,13 +1381,13 @@ def test_0005_backfills_existing_rm_contents_without_changing_identity_or_receip
         )
         connection.commit()
 
-    upgrade_database(database)
-    upgrade_database(database)
+    _upgrade_to_revision(database, "0005_research_assets")
+    _upgrade_to_revision(database, "0005_research_assets")
 
     with sqlite3.connect(database) as connection:
         assert connection.execute(
             "SELECT version_num FROM alembic_version"
-        ).fetchone() == (schema_head(),)
+        ).fetchone() == ("0005_research_assets",)
         original_formal = connection.execute(
             "SELECT content_ref, content_hash, object_path, receipt_ref, "
             "receipt_hash FROM rm_formal_question_contents"
@@ -1451,7 +1466,42 @@ def test_0005_backfills_existing_rm_contents_without_changing_identity_or_receip
             "4" * 64,
         ),
     ]
-    assert counters == (2, 2, 2)
+    assert counters == (2, 2, 0)
+
+    clean_db = tmp_path / "upgrade-from-0004-head.sqlite3"
+    _upgrade_to_revision(clean_db, "0004_idea_stage")
+    with sqlite3.connect(clean_db) as connection:
+        connection.execute(
+            "INSERT INTO rm_formal_question_contents "
+            "(content_ref, initialization_id, quest_ref, quest_receipt_ref, "
+            "quest_receipt_hash, proposal_ref, proposal_hash, confirmation_ref, "
+            "confirmation_hash, content_hash, schema_ref, content_json, "
+            "object_path, receipt_ref, receipt_hash, accepted_at) VALUES "
+            "('question_content_kept', 'quest_init_kept', 'quest_kept', "
+            "'quest_receipt_kept', ?, 'proposal_kept', ?, 'confirmation_kept', "
+            "?, ?, 'meta-research/formal-question-content/v1', ?, "
+            "'formal-question-content/aa/kept.json', "
+            "'rm_question_receipt_kept', ?, 41.0)",
+            ("1" * 64, "2" * 64, "3" * 64, formal_hash, formal_json, "4" * 64),
+        )
+        connection.commit()
+    upgrade_database(clean_db)
+    upgrade_database(clean_db)
+    with sqlite3.connect(clean_db) as connection:
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == (schema_head(),)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert connection.execute(
+            "SELECT version_ref FROM rm_asset_versions WHERE version_ref = 'question_content_kept'"
+        ).fetchall() == [("question_content_kept",)]
+        assert connection.execute(
+            "SELECT version_ref FROM rm_asset_custodies WHERE version_ref = 'question_content_kept'"
+        ).fetchall() == [("question_content_kept",)]
+        assert connection.execute(
+            "SELECT asset_count, asset_version_count, object_count FROM research_memory_state WHERE singleton = 'owner'"
+        ).fetchone() == (1, 1, 1)
 
 
 def test_0006_upgrades_an_existing_0005_database_and_backfills_managed_registry(

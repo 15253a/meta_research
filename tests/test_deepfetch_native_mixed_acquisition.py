@@ -65,12 +65,12 @@ def test_duplicate_native_acquisitions_with_same_effect_id_reuse_one_owner_effec
     assert result.completion == "complete"
     assert len(result.fulltexts) == 1
     assert len(authority.calls) == 1
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
     checkpoint_path = next(workspace.glob("runs/*/private/protocol.json"))
     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
     assert len(checkpoint["acquisition_request_ids"]) == 1
     assert len(checkpoint["acquisition_item_proofs"]) == 1
-    assert checkpoint["acquisition_item_proofs"][0]["phase"] == "turn-1"
+    assert checkpoint["acquisition_item_proofs"][0]["phase"] == "turn-0"
     assert checkpoint["acquisition_item_proofs"][0]["effect_id"] == "acq-v4-1"
 
     replay = adapter.execute(
@@ -79,4 +79,4 @@ def test_duplicate_native_acquisitions_with_same_effect_id_reuse_one_owner_effec
 
     assert replay == result
     assert len(authority.calls) == 1
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1

@@ -1262,7 +1262,6 @@ class ManualQuestionCreation:
             and config.get("mode") == "oa_then_institution"
             and session.status == "probing"
             and session.reason_code == "acquisition_preflight_queued"
-            and not session.slot_held
         )
         if (
             session is None

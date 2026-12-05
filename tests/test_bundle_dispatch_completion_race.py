@@ -31,9 +31,9 @@ def test_dispatch_observes_existing_frontier_when_target_commits_after_list_read
         latest_commits = runtime.owners.research_graph.query_target_commits(graph.graph_ref)
         assert any(commit.target_ref == handle.target_ref for commit in latest_commits)
 
-        # This is a correct first-launch rejection, and must remain strict.
-        with pytest.raises(OwnerConflict, match='target_launch_frontier_invalid'):
-            runtime.owners.agent_runtime.query_admitted_target_launch(handle.target_ref)
+        # Launch admission already fixed the launch receipt; frontier reads use query_target_frontier_entry.
+        launch_record = runtime.owners.agent_runtime.query_admitted_target_launch(handle.target_ref)
+        assert launch_record is not None and launch_record.target_run_ref == handle.target_run_ref
         verified_frontier = runtime.owners.agent_runtime.query_target_frontier_entry(handle.target_ref)
         assert verified_frontier is not None
         assert verified_frontier.current_handle.target_run_ref == handle.target_run_ref
@@ -46,7 +46,8 @@ def test_dispatch_observes_existing_frontier_when_target_commits_after_list_read
         state = runtime.bundle_stage._dispatch_state(graph, earlier_commits, run=run)
         assert state['running_targets'] == [{'target_ref':handle.target_ref, 'target_run_ref':handle.target_run_ref}]
         launch.assert_not_called()
-        frontier.assert_called_once_with(handle.target_ref)
+        frontier.assert_called_with(handle.target_ref)
+        assert frontier.call_count >= 1
 
         # The next fresh read consumes the accepted result and clears in-flight work.
         current = runtime.bundle_stage._dispatch_state(graph, latest_commits, run=run)

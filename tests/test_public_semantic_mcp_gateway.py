@@ -891,6 +891,8 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
             },
         )
         prepared_response.raise_for_status()
+        if prepared_response.status_code == 202:
+            assert runtime.deepfetch.process_once()
         session_ref = prepared_response.json()["acquisition_session"]["session_ref"]
         queued_response = client.post(
             f"/api/v1/quest-initializations/{initialization_id}/proposal-generations",
@@ -927,13 +929,29 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
                 runtime.owners.agent_runtime.register_external_root_task_scope(
                     root_kind=root_kind, root_runtime_scope=scope,
                 )
+            from meta_research.root_capabilities import root_operation_catalog
+            from meta_research.semantic_owner_gateway import ROOT_AGENT_COMMON_OPERATION_IDS
+            managed = (
+                runtime.owners.agent_runtime.query_managed_run(scope["run_ref"])
+                if root_kind in {"deepfetch", "acquisition"}
+                else None
+            )
+            op_ids = (
+                root_operation_catalog(
+                    root_kind,
+                    common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+                    has_quest=bool(managed and managed.get("quest_ref")),
+                )
+                if root_kind in {"deepfetch", "acquisition"}
+                else ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind]
+            )
             return runtime.harnesses.issue_resident_mcp_channel(
                 run_ref=scope["run_ref"],
                 attempt_ref=scope["attempt_ref"],
                 root_session_ref=scope["root_session_ref"],
                 fence_ref=scope["fence_ref"],
                 capability_binding_hash=scope["runtime_binding_hash"],
-                operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind],
+                operation_ids=op_ids,
                 root_kind=root_kind,
                 phase="primary",
                 subject_policy="operation_tree",

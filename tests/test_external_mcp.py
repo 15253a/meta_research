@@ -199,8 +199,8 @@ def test_failed_service_discovery_reaches_root_without_stopping_unrelated_work(t
         assert recovery["items"] == [] and recovery["total"] == 0
         assert recovery["failure"] == problem["failure"]
         assert recovery["research_instructions"] == instructions
-        assert "human_request.open.reconcile" in recovery["recovery_guidance"]
-        assert "human_request.read" in recovery["recovery_guidance"]
+        assert "effects.reconcile" in recovery["recovery_guidance"]
+        assert "human_interaction.read" in recovery["recovery_guidance"]
         assert not (tmp_path / "calls.jsonl").exists()
         catalog = runtime.dispatch_http(access.token, request("tools/call", name="external_tools_catalog", arguments={"service_id": "other"}))[1]["result"]["structuredContent"]
         assert {tool["name"] for tool in catalog["items"]} == {exposed_tool_name("other", "read_temperature"), exposed_tool_name("other", "connectivity_action")}

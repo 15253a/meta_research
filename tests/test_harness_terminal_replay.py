@@ -219,7 +219,7 @@ def test_disappearing_terminal_receipt_cannot_fall_back_to_launch(
 
     def read_then_remove_receipt(path, key):
         request = read_supervisor_request(path, key)
-        path.with_name("supervisor-exit.json").unlink()
+        path.with_name("supervisor-exit.json").unlink(missing_ok=True)
         return request
 
     monkeypatch.setattr(

@@ -50,12 +50,12 @@ def test_upgrade_removes_copy_protocol_and_preserves_original_receipt_bytes(tmp_
         _insert(connection, _reservation())
         before = connection.execute("SELECT * FROM ar_target_run_workspaces").fetchall()
         owner = connection.execute("SELECT * FROM agent_runtime_state").fetchall()
-    upgrade_database(path)
-    upgrade_database(path)
+    _upgrade_to_revision(path, "0085_stable_target_workspaces")
+    _upgrade_to_revision(path, "0085_stable_target_workspaces")
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT * FROM ar_target_run_workspaces").fetchall() == before
         assert connection.execute("SELECT * FROM agent_runtime_state").fetchall() == owner
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (schema_head(),)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0085_stable_target_workspaces",)
         assert not connection.execute("SELECT name FROM sqlite_master WHERE name='ar_target_root_workspace_continuities'").fetchall()
         columns = {row[1] for row in connection.execute("PRAGMA table_info(ar_target_root_provider_recoveries)")}
         assert "retired_workspace_ref" not in columns
@@ -66,6 +66,17 @@ def test_upgrade_removes_copy_protocol_and_preserves_original_receipt_bytes(tmp_
         # Retained historical directory facts are still legal storage; they are
         # never selected as the new active execution directory.
         _insert(connection, _reservation(2, "retired"))
+
+    clean_path = tmp_path / "issue296-clean-head.sqlite3"
+    _upgrade_to_revision(clean_path, "0084_target_unknown_failure")
+    upgrade_database(clean_path)
+    upgrade_database(clean_path)
+    with sqlite3.connect(clean_path) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (schema_head(),)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert not connection.execute("SELECT name FROM sqlite_master WHERE name='ar_target_root_workspace_continuities'").fetchall()
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(ar_target_root_provider_recoveries)")}
+        assert "retired_workspace_ref" not in columns
 
 
 @pytest.mark.parametrize("rows", (

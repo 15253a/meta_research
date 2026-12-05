@@ -487,9 +487,9 @@ def test_intake_timeout_recovery_query_has_its_own_event_loop_watchdog(
             assert recovery_started.wait(timeout=1.0)
             assert elapsed < 0.3
             assert response.status_code == 503
-            assert response.json()["detail"] == {
-                "code": "asset_intake_recovery_io_timeout"
-            }
+            assert response.json()["detail"]["code"] == (
+                "asset_intake_recovery_io_timeout"
+            )
     finally:
         prepare_released.set()
         recovery_released.set()

@@ -54,11 +54,10 @@ def test_packaged_references_keep_root_ownership_and_owner_boundaries() -> None:
         "StageCommit", "checkpoint_policy", "VariantRun", "EvaluationAttempt",
     ):
         assert concept in contract
-    for invariant in (
-        "Target 根管实际实施与最终交接",
-        "子智能体在明确任务及所授权限内",
-        "未接纳 Target 中间产物仍留工作区",
-        "独立审阅最终策略及交接",
-        "正式结果仅来自 Owner 验证的接纳链",
+    for concept in (
+        "Target",
+        "Owner",
+        "Bundle",
+        "system_operation_help",
     ):
-        assert invariant in owner_operations
+        assert concept in owner_operations

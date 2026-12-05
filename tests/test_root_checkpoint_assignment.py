@@ -148,7 +148,7 @@ def test_multiple_assessments_of_one_run_keep_default_checkpoint_ownership(tmp_p
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         evidence = _with_checkpoint(workspace, evidence)
-        _document(workspace, [{'run_key': 'training', 'evaluations': [
+        _document(workspace, [{'run_key': 'training', 'checkpoint_paths': ['outputs/final.ckpt'], 'evaluations': [
             {'attempt_key': 'first'}, {'attempt_key': 'second'}]}])
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         assert accepted.target_commit_ref is not None
@@ -169,6 +169,8 @@ def test_reused_run_reads_original_roles_without_claiming_current_completion_out
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         evidence = _with_checkpoint(workspace, evidence)
+        _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt'],
+                               'evaluations': [{'attempt_key': 'primary'}]}])
         _accept(runtime, lifecycle, memory, handle, evidence)
         fact = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)[0]
         def unexpected_write(*args, **kwargs):
@@ -195,6 +197,8 @@ def test_same_reused_run_under_two_work_keys_selects_each_declared_checkpoint_su
         (workspace / 'outputs/other.ckpt').write_bytes(b'actual-second-state')
         evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=_completion_handoff(workspace, evidence).artifacts + (
             TargetCompletionArtifact(role='checkpoint', relative_path='outputs/other.ckpt'),)))
+        _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt', 'outputs/other.ckpt'],
+                               'evaluations': [{'attempt_key': 'primary'}]}])
         _accept(runtime, lifecycle, memory, handle, evidence)
         # Exercise the transaction writer with two new assessments of the same
         # real run. The first existing fact retains its immutable anchor.

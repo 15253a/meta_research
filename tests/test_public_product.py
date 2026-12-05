@@ -123,6 +123,7 @@ def test_clean_start_exposes_only_authenticated_production_snapshots(
             "research_asset_verification_worker",
             "quest_drafting_worker",
             "first_question_deepfetch_worker",
+            "goal_work_reconciler",
             "quest_reconciliation_worker",
         }
         assert "experiment" not in snapshot
@@ -148,6 +149,19 @@ def test_clean_start_exposes_only_authenticated_production_snapshots(
                 "draft_hash": None,
                 "goal": None,
                 "completion_criteria": None,
+                "origin": None,
+                "sequence": None,
+                "parent_ref": None,
+                "criteria_review": None,
+                "judgment": None,
+                "following_direction": None,
+                "author": None,
+                "cause": None,
+                "receipt": None,
+                "conditions": None,
+                "work": None,
+                "guidance_alignment": [],
+                "history": None,
                 "projection_digest": None,
                 "reason": {"code": "current_quest_not_bound"},
             },
@@ -182,7 +196,9 @@ def test_clean_start_exposes_only_authenticated_production_snapshots(
         assert "readiness" in client_bundle.text
         assert "/api/v1/experiments" not in client_bundle.text
         assert "启动微型真实实验" not in client_bundle.text
-        assert "localStorage" not in client_bundle.text
+        assert 'localStorage.setItem("token"' not in client_bundle.text
+        assert 'localStorage.setItem("csrf"' not in client_bundle.text
+        assert 'localStorage.setItem("auth"' not in client_bundle.text
         assert bootstrap_token not in client_bundle.text
 
     status_after_client_closed = run_cli_json(
@@ -339,11 +355,9 @@ def test_doctor_json_reports_locked_harness_versions_and_missing_reasons(
     assert doctor["gateway"]["transport"] == "streamable_http"
     assert [item["harness_family"] for item in doctor["adapters"]] == [
         "codex",
-        "claude",
     ]
     assert [item["locked_version"] for item in doctor["adapters"]] == [
-        "0.153.2",
-        "2.1.220",
+        "0.159.0",
     ]
     for item in doctor["adapters"]:
         if item["capability_profile"] is not None:

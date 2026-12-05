@@ -41,7 +41,8 @@ def _replay_fixture(tmp_path, monkeypatch):
         candidate_rejection_code=None, artifact_snapshot_hash="a" * 64,
     )
     manifest = SimpleNamespace(manifest_ref="accepted-manifest",
-        artifact_snapshot_hash="a" * 64, result_document=SimpleNamespace(metrics={"value": 1}))
+        artifact_snapshot_hash="a" * 64,
+        result_document=SimpleNamespace(metrics={"value": 1}, is_semantic_barrier=False))
     monkeypatch.setattr(lifecycle, "query_completion", lambda _target: completion)
     monkeypatch.setattr(lifecycle, "query_completion_rejection", lambda _ref: None, raising=False)
     monkeypatch.setattr(memory, "query_for_completion", lambda _ref: manifest)

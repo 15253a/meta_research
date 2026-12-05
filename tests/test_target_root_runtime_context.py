@@ -269,10 +269,9 @@ def capture_target_context(tmp_path: Path, retained_session: bool, *, verify=Fal
         assert source.is_absolute() and source == reference_root / "target-execution/SKILL.md"
         method = source.read_text(encoding="utf-8")
         assert method.strip() in developer and method not in prompt
-        assert "实施、观察和修订" in method
-        assert "最终交接前委派原生独立子智能体" in method
-        assert "将聚焦检索、比较、实施、评价或整理委派给原生子智能体" in method
-        assert "根负责最终研究判断" in method
+        assert "outputs/result.json" in method
+        assert "retained_artifacts" in method
+        assert "子智能体" in method or "子 Agent" in method
         assert "仅履行本角色及当前授权范围内的职责。" in developer
         assert "(../references/research-guidance.md)" in method
         guidance_path = (source.parent / "../references/research-guidance.md").resolve()
@@ -710,5 +709,6 @@ def _measurement_authority(target_ref, launch):
         target_ref=target_ref, graph_ref=launch.graph_ref,
         target_spec_hash=SOURCE_SPEC_HASH,
         authority_ref="authority-a", authority_hash="a" * 64,
+        identities=SimpleNamespace(protocol_version_ref="protocol-a"),
         measurement_contract=contract,
     )

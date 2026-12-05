@@ -541,7 +541,11 @@ def test_bundle_stage_crash_recovery_replays_sealed_spool_with_new_inbox_checkpo
         final_state = restarted.bundle_stage.query_current()
         assert final_state["stage_commit"] is not None
         assert final_state["stage_commit"]["stage"] == "Bundle"
-        assert final_state["stage_commit"]["disposition"] == "replan_required"
+        assert final_state["stage_commit"]["disposition"] == "completed"
+        committed_report = restarted.owners.agent_runtime.query_bundle_report(
+            final_state["stage_commit"]["outcome_ref"]
+        )
+        assert committed_report is not None and committed_report.report.disposition == "replan_required"
         assert len(runner.calls) == 1
     finally:
         restarted.close()

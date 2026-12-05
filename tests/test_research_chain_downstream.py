@@ -67,8 +67,9 @@ def test_bundle_preserves_brief_only_reuse_materials_in_plan_identity():
 
 
 def test_reasoning_consumes_generic_evidence_from_the_complete_adopted_binding():
-    source = {"kind": "HumanInput", "ref": "human_input_1", "input_ref": "human_input_1",
-              "content_hash": "c" * 64, "owner_acceptance_receipt_ref": "human-receipt-1"}
+    source = {"kind": "HumanInput", "ref": "human_input_1", "response_ref": "human_input_1",
+              "request_ref": "human_request_1", "content_hash": "c" * 64,
+              "owner_acceptance_receipt_ref": "human-receipt-1"}
     selected = {"evidence_ref": "human_input_1", "source_kind": "HumanInput", "source_ref": "human_input_1",
                 "source_binding": source,
                 "reader": {"operation": "research_memory.content.read",

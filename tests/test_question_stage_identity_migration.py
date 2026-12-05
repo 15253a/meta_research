@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+import shutil
 import sqlite3
 from pathlib import Path
 
-import meta_research.composition as composition
+from meta_research.migration import upgrade_database
 from meta_research.paths import prepare_data_root
+from migration_support import copy_shared_tables_to_revision, schema_head
 from test_migration_recovery import _upgrade_to_revision
 from test_public_plan_stage import (
     _DeterministicIdeaSkill,
@@ -116,15 +118,10 @@ def _drive_plan_to_commit(runtime) -> dict[str, object]:
 
 def test_0036_root_stage_rows_survive_polymorphic_question_upgrade(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
-    data_path = tmp_path / "question-stage-identity"
-    data_root = prepare_data_root(data_path)
-    _upgrade_to_revision(data_root.database, "0036_companion_view_context")
-    monkeypatch.setattr(composition, "upgrade_database", lambda _database: None)
-
+    seed_root = prepare_data_root(tmp_path / "seed")
     runtime = _runtime(
-        data_path,
+        seed_root.root,
         idea_skill=_DeterministicIdeaSkill(),
         plan_skill=_DeterministicPlanSkill(no_gap=False),
     )
@@ -139,6 +136,16 @@ def test_0036_root_stage_rows_survive_polymorphic_question_upgrade(
         cycle_ref = quest["cycle_ref"]
     finally:
         runtime.close()
+
+    data_path = tmp_path / "question-stage-identity"
+    data_root = prepare_data_root(data_path)
+    shutil.copytree(seed_root.objects, data_root.objects, dirs_exist_ok=True)
+    _upgrade_to_revision(data_root.database, "0036_companion_view_context")
+    copy_shared_tables_to_revision(
+        seed_root.database,
+        data_root.database,
+        objects_dir=seed_root.objects,
+    )
 
     with sqlite3.connect(data_root.database) as connection:
         before = {
@@ -187,8 +194,21 @@ def test_0036_root_stage_rows_survive_polymorphic_question_upgrade(
             - _REMOVED_QUESTION_FOREIGN_KEYS
         )
 
+    upgrade_database(data_root.database)
+    with sqlite3.connect(data_root.database) as connection:
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == (schema_head(),)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        for table_name in _TABLES:
+            assert (
+                connection.execute(f"SELECT count(*) FROM {table_name}").fetchone()
+                == (1,)
+            )
+
     restarted = _runtime(
-        data_path,
+        seed_root.root,
         idea_skill=_DeterministicIdeaSkill(),
         plan_skill=_DeterministicPlanSkill(no_gap=False),
     )
