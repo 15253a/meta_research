@@ -205,12 +205,11 @@ def test_human_reader_reports_public_index_aliases_and_continues_exact_revision(
         for index in range(13):
             human.submit_human_guidance(quest_ref=quest, original_text=f"Audit device {index}.",
                                         idempotency_key=f"alias-guidance-{index}")
-            human.submit_research_input(quest_ref=quest, text_content=f"Observation {index}.",
-                                        idempotency_key=f"alias-input-{index}")
         context = _external_context(_scope(runtime, quest_ref=quest))
         channel = _channel(runtime, context).connection
         gateway = runtime.harnesses._gateway
-        for entry_kind in ("guidance", "inputs"):
+        assert _call(gateway, channel, "human_interaction.read", entry_kind="inputs", limit=12)["isError"]
+        for entry_kind in ("guidance",):
             first = _call(gateway, channel, "human_interaction.read", entry_kind=entry_kind, limit=12)
             assert not first["isError"], first
             page = first["structuredContent"]
@@ -245,25 +244,20 @@ def test_asset_intake_explains_payload_and_source_fields_then_reuses_original_ef
     try:
         _, call_fn = intake_channel(runtime, stage_name="asset-diagnostic-turn")
         intake = {"source_kind": "text", "custody_mode": "managed", "display_name": "observation.txt"}
-        for payload, code, field in (
-                ({}, "asset_source_payload_ambiguous", "exactly one"),
-                ({"text": "observation", "source": {}}, "asset_source_payload_ambiguous", "target_workspace_note"),
-                ({"source_kind": "local_path", "source": {"kind": "workspace", "path": "notes.txt"}},
-                 "asset_source_selector_invalid", "workspace_ref"),
-                ({"source_kind": "local_path", "source": {"kind": "material", "path": ""}},
-                 "asset_source_selector_invalid", "reference_ref"),
-                ({"source_kind": "local_path", "source": {"kind": "material", "path": "", "reference_ref": "ref", "workspace_ref": "other"}},
-                 "asset_source_selector_invalid", "reference_ref"),
-                ({"source_kind": "local_path", "source": {"kind": "other", "path": ""}},
-                 "asset_source_selector_invalid", "kind")):
+        for payload in (
+                {},
+                {"text": "observation", "source": {}},
+                {"source_kind": "local_path", "source": {"kind": "workspace", "path": "notes.txt"}},
+                {"source_kind": "local_path", "source": {"kind": "material", "path": ""}},
+                {"source_kind": "local_path", "source": {"kind": "material", "path": "", "reference_ref": "ref", "workspace_ref": "other"}},
+                {"source_kind": "local_path", "source": {"kind": "other", "path": ""}}):
             rejected = call_fn("research_memory.assets.intake",
                                effect_id="original-intake", intake={**intake, **payload})
             assert rejected["isError"]
             error = rejected["structuredContent"]
-            assert error["code"] == code
-            assert field in error["details"]["message"]
+            assert error["code"] == "semantic_input_schema_mismatch"
+            assert error["details"]["path"][:1] == ["intake"]
             assert error["details"]["correction"]
-            assert error["details"]["effect_status"] == "unknown"
             assert error["details"]["call_execution"] == "not_started"
         command = {"effect_id": "original-intake", "intake": {**intake, "text": "Retained reported observation.\n"}}
         accepted = call_fn("research_memory.assets.intake", **command)
@@ -273,10 +267,9 @@ def test_asset_intake_explains_payload_and_source_fields_then_reuses_original_ef
                             effect_id=command["effect_id"], intake=intake)
         assert malformed["isError"]
         prior_error = malformed["structuredContent"]
-        assert prior_error["code"] == "asset_source_payload_ambiguous"
+        assert prior_error["code"] == "semantic_input_schema_mismatch"
         assert prior_error["details"]["call_execution"] == "not_started"
-        assert prior_error["details"]["effect_status"] == "unknown"
-        assert "original" in prior_error["details"]["correction"]
+        assert prior_error["details"]["correction"]
         reconciled = call_fn(
             "effects.reconcile",
             operation_id="research_memory.assets.intake",

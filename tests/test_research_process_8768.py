@@ -38,11 +38,15 @@ def test_human_reply_reaches_any_entry_with_exact_content_and_scope(stage):
                query_research_help_request=Mock(return_value=request),
                query_research_help_response=exact_response,
                query_research_help_page=Mock(return_value={"items": [request], "next_cursor": None}),
-               query_research_inputs=Mock(return_value=inputs_page))
+               query_research_guidance=Mock(return_value=inputs_page),
+               query_quest_work_materials=Mock(return_value=[]))
     runtime = NS(verify_root_agent_runtime_scope=Mock(return_value={"quest_ref": "quest"}))
     preview = read_human_research_context(runtime, owner, _context(stage), {})
-    assert json.loads(preview["text"])["research_inputs"] == inputs_page
-    owner.query_research_inputs.assert_called_once_with(quest_ref="quest", offset=0, limit=12, query="")
+    assert json.loads(preview["text"])["formal_guidance_reader"] == {
+        "operation": "human_interaction.read",
+        "entry_kind": "guidance",
+    }
+    owner.query_research_guidance.assert_not_called()
     summary = json.loads(preview["text"])["items"][0]
     assert summary["latest_response"]["note"]["truncated"]
     args = {key: value for key, value in summary["latest_response"]["reader"].items() if key != "operation"}

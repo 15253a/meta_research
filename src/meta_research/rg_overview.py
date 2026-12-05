@@ -960,7 +960,7 @@ def _build_materials(
             "SELECT r.reference_ref, r.selection_json, s.command_json "
             "FROM hc_work_material_references r "
             "JOIN hc_work_material_submissions s USING(submission_ref) "
-            "WHERE s.state='ready' AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+            "WHERE s.state='ready' AND r.visible_to_agents=1 AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
             "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') "
             f"AND ({' OR '.join(quest_clauses)}) "
             "ORDER BY s.created_at DESC, r.ordinal ASC, r.reference_ref ASC"

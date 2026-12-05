@@ -1,4 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  decideQuestCompletion,
+  fetchCurrentQuestCompletion,
+  ProductError,
+  startQuestCompletion,
+  type QuestCompletionView,
+} from "./api";
 import { ResearchIcon, SpectrumStages, spectrumStage } from "./Spectrum";
 import { fetchRootSessions, type RootSessions } from "./rootSessionsApi";
 import { canObserveActiveTarget, observedActiveTarget, TARGET_OBSERVATION_INTERVAL_MS } from "./activeTargetStatus";
@@ -28,6 +35,13 @@ export type RuntimeStatus = {
     acquisition_status: string | null;
     started_at: string | null;
     updated_at: string | null;
+  } | null;
+  pending_quest_completion?: {
+    quest_ref: string;
+    source_outcome_ref: string;
+    candidate_completion_ref: string;
+    context_ref: string | null;
+    decision: string | null;
   } | null;
   health: Health;
 };
@@ -99,6 +113,10 @@ export function StatusHome() {
   const [loading, setLoading] = useState(true);
   const refresh = useRef<() => void>(() => undefined);
   const refreshRoots = useRef<() => void>(() => undefined);
+  const [completionView, setCompletionView] = useState<QuestCompletionView | null>(null);
+  const [completionBusy, setCompletionBusy] = useState<"confirmed" | "rejected" | null>(null);
+  const [completionError, setCompletionError] = useState<string | null>(null);
+  const completionStartedRef = useRef<string | null>(null);
   useEffect(() => {
     let stopped = false;
     let running = false;
@@ -174,6 +192,72 @@ export function StatusHome() {
   const status = targetObservation?.status ?? rawStatus;
   const executing = !error && status?.state === "running"
     && Boolean(status.current_task && ["active", "executing", "running"].includes(status.current_task.status));
+  const pendingCompletion = status?.pending_quest_completion ?? null;
+  const pendingCandidateRef = pendingCompletion?.candidate_completion_ref ?? null;
+  const pendingOutcomeRef = pendingCompletion?.source_outcome_ref ?? null;
+  const pendingDecision = pendingCompletion?.decision ?? null;
+  useEffect(() => {
+    if (!pendingCandidateRef || !pendingOutcomeRef || pendingDecision === "rejected") {
+      setCompletionView(null);
+      setCompletionError(null);
+      return;
+    }
+    let stopped = false;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const existing = await fetchCurrentQuestCompletion(controller.signal);
+        if (stopped) return;
+        if (existing && existing.candidate_completion_ref === pendingCandidateRef) {
+          setCompletionView(existing);
+          setCompletionError(null);
+          return;
+        }
+        if (completionStartedRef.current !== pendingCandidateRef) {
+          completionStartedRef.current = pendingCandidateRef;
+          const started = await startQuestCompletion({
+            source_outcome_ref: pendingOutcomeRef,
+            candidate_completion_ref: pendingCandidateRef,
+          });
+          if (!stopped) {
+            setCompletionView(started);
+            setCompletionError(null);
+          }
+        }
+      } catch (caught) {
+        if (!stopped && !controller.signal.aborted) {
+          setCompletionError(caught instanceof ProductError ? caught.code : "quest_completion_unavailable");
+        }
+      }
+    })();
+    return () => {
+      stopped = true;
+      controller.abort();
+    };
+  }, [pendingCandidateRef, pendingOutcomeRef, pendingDecision]);
+  const handleDeliveryDecision = async (
+    decision: "confirmed" | "rejected",
+    acknowledgePendingGuidance = false,
+  ) => {
+    const preview = completionView?.human_confirmation.preview;
+    if (!completionView || !preview || preview.status !== "current") return;
+    setCompletionBusy(decision);
+    setCompletionError(null);
+    try {
+      const updated = await decideQuestCompletion(completionView.context_ref, {
+        preview_ref: preview.ref,
+        preview_hash: preview.hash,
+        decision,
+        ...(acknowledgePendingGuidance ? { acknowledge_pending_guidance: true } : {}),
+      });
+      setCompletionView(updated);
+      refresh.current();
+    } catch (caught) {
+      setCompletionError(caught instanceof ProductError ? caught.code : "quest_completion_decision_unavailable");
+    } finally {
+      setCompletionBusy(null);
+    }
+  };
   const unhealthy = status?.health.checks.filter(check => check.status !== "ready") ?? [];
   return <div className="status-home">
     <header className="status-home-header">
@@ -230,6 +314,104 @@ export function StatusHome() {
         </div>
         </div>
       </section>
+      {pendingCompletion && completionView ? (
+        <section
+          className="status-home-delivery-card"
+          data-testid="delivery-confirmation-card"
+          aria-labelledby="delivery-confirmation-title"
+        >
+          <div className="home-task-panel">
+            <div className="home-task-copy">
+              <div className="status-home-topline">
+                <p className="status-home-caption">研究交付物与结题确认</p>
+                <span className="status-state" data-state={completionView.status === "ended" ? "completed" : "pending"}>
+                  <i />{completionView.status === "ended" ? "已确认结题" : "等待你的决定"}
+                </span>
+              </div>
+              <h2 id="delivery-confirmation-title">
+                {typeof completionView.candidate_completion.title === "string"
+                  ? completionView.candidate_completion.title
+                  : completionView.goal_revision.goal ?? "研究成果已整理完成，请核对后决定是否结束项目"}
+              </h2>
+              {completionView.goal_revision.completion_criteria ? (
+                <p>完成标准：{completionView.goal_revision.completion_criteria}</p>
+              ) : null}
+              {Array.isArray(completionView.candidate_completion.deliverables) && completionView.candidate_completion.deliverables.length > 0 ? (
+                <div className="delivery-card-files">
+                  <b>交付文件下载</b>
+                  <ul>
+                    {completionView.candidate_completion.deliverables.map((item, idx) => {
+                      const query = item.path ? `?path=${encodeURIComponent(item.path)}` : "";
+                      const href = `/api/v1/research-assets/${encodeURIComponent(item.version_ref)}/content${query}`;
+                      return (
+                        <li key={`${item.version_ref}:${item.path ?? idx}`}>
+                          <a href={href} target="_blank" rel="noreferrer">{item.title}</a>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ) : null}
+              {completionView.pending_guidance?.has_pending ? (
+                <div className="delivery-card-pending-guidance" role="alert">
+                  <b>待审批期间收到新的研究指导或材料（{completionView.pending_guidance.pending_count} 项）</b>
+                  <p>你可以让研究据此继续重新评估，也可以仍按当前候选结果直接确认结束。</p>
+                </div>
+              ) : null}
+              {completionView.human_confirmation.preview?.status === "current" && !completionView.human_confirmation.decision ? (
+                <div className="status-home-primary">
+                  {completionView.pending_guidance?.has_pending ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={completionBusy !== null}
+                        onClick={() => void handleDeliveryDecision("rejected", false)}
+                      >
+                        {completionBusy === "rejected" ? "正在退回研究…" : "继续研究，重新评估"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={completionBusy !== null}
+                        onClick={() => void handleDeliveryDecision("confirmed", true)}
+                      >
+                        {completionBusy === "confirmed" ? "正在确认…" : "仍按当前候选确认结束"}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={completionBusy !== null}
+                        onClick={() => void handleDeliveryDecision("confirmed", false)}
+                      >
+                        {completionBusy === "confirmed" ? "正在确认…" : "确认交付并结束研究"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={completionBusy !== null}
+                        onClick={() => void handleDeliveryDecision("rejected", false)}
+                      >
+                        {completionBusy === "rejected" ? "正在退回研究…" : "继续研究，重新评估"}
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : null}
+              {completionError ? <p role="alert">{completionError}</p> : null}
+              <details>
+                <summary>查看技术详情与里程碑依据</summary>
+                <dl className="status-home-facts">
+                  <div><dt>结题上下文</dt><dd>{completionView.context_ref}</dd></div>
+                  <div><dt>候选交付</dt><dd>{completionView.candidate_completion_ref}</dd></div>
+                  {completionView.human_confirmation.preview ? (
+                    <div><dt>预览校验</dt><dd>{completionView.human_confirmation.preview.ref}</dd></div>
+                  ) : null}
+                </dl>
+              </details>
+            </div>
+          </div>
+        </section>
+      ) : null}
       <nav className="status-home-links" aria-label="按需查看研究详情">
         <a href="/?panel=question-tree&inspector=history"><ResearchIcon glyph="↺" /><div><b>研究历史 <MetaTrace variant="entry" /></b><p>回看问题、轮次与研究发现</p></div></a>
         <a href="/?panel=research-assets"><ResearchIcon glyph="▤" /><div><b>研究资料 <MetaTrace variant="entry" /></b><p>整理数据、文献与证据</p></div></a>

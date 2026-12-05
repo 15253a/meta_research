@@ -34,7 +34,7 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
     def _invoke(self, **arguments):
         assert arguments["invocation_runner"] is None
         work = self._creation_calls[arguments["job_ref"]]
-        assert work.runtime is None
+        assert not hasattr(work, "runtime")
         assert work.execution_binding["runtime_contract"] == "host-direct-v1"
         self.calls.append((arguments, work))
         marker = "Protected creation binding and explicit guidance file locations:\n"
@@ -164,7 +164,7 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
         if arguments["operation_name"] == "companion-turn":
             return {"reply": "The bounded notes and accepted evidence support an editable calibration comparison.",
                 **({} if revision is None else {"revision": revision})}, "native-parent", ""
-        return {"proposal_fork_native_session_ref": "native-child", "result": {"content": QUESTION, "revision": revision}}, "native-parent", ""
+        return {"content": QUESTION, "revision": revision}, "native-parent", ""
 
 
 class ReadableGuidanceFixture(ProtectedCreationFixture):
@@ -229,14 +229,14 @@ def test_actual_adapter_methods_share_current_protected_gateway_and_readers(tmp_
                 basis, context, None))
             assert synthesis.content == QUESTION
             assert synthesis.input_identity.consumed == ()
-            assert synthesis.work.runtime is None
+            assert not hasattr(synthesis.work, "runtime")
             assert synthesis.work.binding.directory == result.work.binding.directory
             marker = "Protected creation binding and explicit guidance file locations:\n"
             synth_binding = json.JSONDecoder().raw_decode(adapter.calls[1][0]["prompt"].split(marker, 1)[1])[0]
             assert {Path(path).name for path in synth_binding["context_files"].values()} >= {"sources.json", "basis.json"}
             from meta_research.semantic_mcp import TOOL_DISCOVERY_OPERATION_IDS
             assert adapter.calls[1][0]["authorized_operation_ids"] == (
-                *TOOL_DISCOVERY_OPERATION_IDS, *CREATION_MATERIAL_OPERATION_IDS,
+                *TOOL_DISCOVERY_OPERATION_IDS, *CREATION_MATERIAL_OPERATION_IDS, "effects.reconcile",
                 "research_memory.creation_basis.read", "research_memory.content.read")
             assert not adapter._creation_calls
             assert adapter.cancel_job("adapter-synthesis") is True

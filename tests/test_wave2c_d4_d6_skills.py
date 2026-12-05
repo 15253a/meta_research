@@ -315,16 +315,28 @@ def test_d6_end_to_end_plan_stage_auto_backfills_all_source_kinds_and_rejects_fo
             )
             plan_skill.target_evidence_ref = asset.version_ref
         elif kind == "HumanInput":
-            submitted = runtime.owners.human_collaboration.submit_research_input(
+            opened = runtime.owners.agent_runtime.open_human_request(
+                request_kind="offline_action",
+                obligation="Provide D6 human observation",
+                business_purpose="D6 ref-only backfill",
+                target_assertion={"quest_ref": quest_ref},
+                acceptance_conditions=("Provide observation.",),
+                direct_waiter={"waiter_ref": "d6-waiter", "generation": 1, "target_assertion": {"quest_ref": quest_ref}, "wait_scope": "local", "other_blockers": []},
                 quest_ref=quest_ref,
-                question_ref=str(quest["question_ref"]),
-                text_content="D6 human observation for ref-only backfill.",
+                idempotency_key="d6-human-req",
+            )
+            replied = runtime.owners.human_collaboration.respond_to_human_request(
+                opened["request_ref"],
+                decision="provided",
+                facts={"observation": "D6 human observation for ref-only backfill."},
+                note="D6 human note.",
                 idempotency_key="d6-human-input",
             )
-            plan_skill.target_evidence_ref = str(submitted["input_ref"])
+            plan_skill.target_evidence_ref = str(replied["response_ref"])
         elif kind == "LiteratureSnapshot":
             page = discover_literature(runtime.owners.research_graph, runtime.owners.research_memory, quest_ref=quest_ref)
-            rev_ref = page["items"][0]["reader"].get("arguments", page["items"][0]["reader"])["version_ref"]
+            reader = page["items"][0].get("deepfetch_reader") or page["items"][0]["reader"]
+            rev_ref = reader.get("arguments", reader)["version_ref"]
             revision = runtime.owners.research_memory.query_question_literature_revision_ref(
                 question_ref=page["items"][0]["question_ref"],
                 revision_ref=rev_ref,
@@ -898,7 +910,8 @@ def test_patch_complete_five_field_binding_outside_catalog_verified_live_and_cat
             memory = runtime.owners.research_memory
             quest = request.context_pack["accepted_question_binding"]["quest_ref"]
             page = discover_literature(graph, memory, quest_ref=quest)
-            rev_ref = page["items"][0]["reader"]["arguments"]["version_ref"]
+            reader = page["items"][0].get("deepfetch_reader") or page["items"][0]["reader"]
+            rev_ref = reader["arguments"]["version_ref"]
             revision = memory.query_question_literature_revision_ref(
                 question_ref=page["items"][0]["question_ref"], revision_ref=rev_ref
             )

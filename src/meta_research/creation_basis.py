@@ -71,7 +71,7 @@ class FirstQuestionSynthesisResult:
     content: dict[str, str]
     adapter_kind: str
     companion_native_session_ref: str | None
-    proposal_fork_native_session_ref: str | None
+    proposal_fork_native_session_ref: str | None = None
     revision: dict[str, object] | None = None
     input_identity: object | None = None
     work: object | None = None
@@ -621,7 +621,7 @@ class CreationBasisMemory:
         except Exception as error:
             raise OwnerConflict("creation_reassessment_invalid") from error
 
-    def require_current(self, basis):
+    def require_current(self, basis, *, allow_draft_change: bool = False):
         from meta_research.creation_inputs import CreationInputIdentity, require_identity
         if basis.get("input_identity") is not None:
             identity = CreationInputIdentity.from_dict(basis["input_identity"])
@@ -633,7 +633,11 @@ class CreationBasisMemory:
                     raise OwnerConflict("creation_input_stale")
             from meta_research.creation_inputs import ReadWitness
             live = tuple(ReadWitness(**item["witness"]) for item in basis.get("inherited_evidence", []) if item["kind"] == "live_source")
-            inputs = require_identity(self.workspaces._hc, CreationInputIdentity(identity.anchor, identity.material_set_hash, identity.consumed + live))
+            inputs = require_identity(
+                self.workspaces._hc,
+                CreationInputIdentity(identity.anchor, identity.material_set_hash, identity.consumed + live),
+                allow_draft_change=allow_draft_change,
+            )
             for item in basis.get("inherited_evidence", []):
                 if item["kind"] == "managed_history":
                     source = self._historical_witness(basis, item["witness"], item["selected_material_key"])

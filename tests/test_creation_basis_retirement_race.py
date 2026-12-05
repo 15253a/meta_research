@@ -24,44 +24,48 @@ class SourceIntakingUnderstandingProvider(ExistingWorkAdapter):
     """An external provider can finish while an independent caller retires a source."""
 
     def __init__(self, before_return):
+        super().__init__()
         self.before_return = before_return
 
     def understand_initialization(self, request):
         result = super().understand_initialization(request)
-        selected = {
-            item["material_key"] for item in result.understanding["selection"]
-        }
         self.accepted_sources = []
-        for entry in request.manifest["entries"]:
-            if entry["material_key"] not in selected:
-                continue
-            binding = self.workspaces.bind_initialization(request.initialization_id, request.root_session_ref)
-            content = (binding.directory / entry["path"]).read_bytes()
-            assert hashlib.sha256(content).hexdigest() == entry["sha256"]
-            accepted = self.memory.submit_asset_intake(
-                AssetIntakeRequest(
-                    source_kind="file",
-                    custody_mode="managed",
-                    display_name=Path(entry["relative_path"]).name,
-                    media_type=mimetypes.guess_type(entry["relative_path"])[0]
-                    or "application/octet-stream",
-                    content=content,
-                    provenance={
-                        "kind": "external_existing_work",
-                        "origin": entry["origin"],
-                        "initialization_id": request.initialization_id,
-                        "material_key": entry["material_key"],
-                    },
-                    origin_quest_ref=None,
-                ),
-                idempotency_key="creation-source:"
-                + canonical_hash(
-                    {"id": request.initialization_id, "key": entry["material_key"]}
-                ),
-            )
-            assert accepted.status == "accepted", accepted.failure_code
-            assert accepted.asset is not None
-            self.accepted_sources.append(accepted.asset)
+        selected = next(
+            item for item in result.understanding["selection"]
+            if item["source"]["reference_ref"] == self.notes_ref
+        )
+        source = selected["source"]
+        retained = result.work.retain_source(source)
+        relative_path = source["path"] or Path(retained["locator"]).name
+        accepted = self.memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="local_path",
+                custody_mode=selected["custody"],
+                display_name=Path(relative_path).name,
+                media_type=mimetypes.guess_type(relative_path)[0]
+                or "application/octet-stream",
+                source_locator=retained["locator"],
+                provenance={
+                    "kind": "external_existing_work",
+                    "creation_anchor": request.inputs.anchor.as_dict(),
+                    "operation_ref": result.work.operation.operation_ref,
+                    "source": source,
+                    "input_identity_hash": result.input_identity.digest,
+                    "custody_ref": retained["custody_ref"],
+                },
+                origin_quest_ref=None,
+                asynchronous=True,
+            ),
+            idempotency_key="creation-selected:"
+            + canonical_hash({"custody": retained["custody_ref"], "selection": selected}),
+            effect_scope=lambda: None,
+        )
+        if accepted.status == "queued":
+            self.memory._process_asset_job(accepted.job_ref, effect_scope=lambda: None)
+            accepted = self.memory.query_asset_intake(accepted.job_ref)
+        assert accepted.status == "accepted", accepted.failure_code
+        assert accepted.asset is not None
+        self.accepted_sources.append(accepted.asset)
         self.before_return(self.accepted_sources)
         return result
 
@@ -75,24 +79,25 @@ def _queue_existing_work(client, headers):
     assert response.status_code == 201, response.json()
     opened = response.json()
     endpoint = f"/api/v1/quest-initializations/{opened['initialization_id']}"
+    receiver = client.get(endpoint + "/material-receiver").json()
     response = client.post(
-        endpoint + "/material-deliveries",
+        endpoint + "/material-references",
         headers=_write_headers(headers, "deliver-race"),
         json={
-            "expected_draft_revision": opened["quest_draft"]["revision"],
-            "expected_draft_hash": opened["quest_draft"]["hash"],
-            "submission_ref": "existing-work",
-            "folder": True,
-            "complete": True,
-            "files": [
+            "receiver": receiver,
+            "selections": [],
+            "description": "existing work",
+            "uploads": [
                 {
                     "relative_path": "project/notes.md",
+                    "media_type": "text/markdown",
                     "content_base64": base64.b64encode(
                         b"Room improves; cold worsens. More field work remains.\n"
                     ).decode(),
                 },
                 {
                     "relative_path": "project/data/results.csv",
+                    "media_type": "text/csv",
                     "content_base64": base64.b64encode(
                         b"condition,mae\nroom,0.3\ncold,1.85\n"
                     ).decode(),
@@ -100,7 +105,7 @@ def _queue_existing_work(client, headers):
             ],
         },
     )
-    assert response.status_code == 200, response.json()
+    assert response.status_code == 201, response.json()
     response = client.post(
         endpoint + "/compute-probe",
         headers=_write_headers(headers, "compute-race"),
@@ -278,9 +283,7 @@ def test_creation_basis_protects_its_exact_version_without_retaining_an_unused_s
         ready = client.get(endpoint).json()
         assert ready["proposal_generation"]["status"] == "succeeded"
         basis = ready["creation_basis"]
-        original = next(
-            asset for asset in provider.accepted_sources if asset.display_name == "notes.md"
-        )
+        original = provider.accepted_sources[0]
         memory = runtime.owners.research_memory
         successor = memory.submit_asset_intake(
             AssetIntakeRequest(
@@ -321,7 +324,8 @@ def test_creation_basis_protects_its_exact_version_without_retaining_an_unused_s
         assert unchanged["basis_hash"] == basis["basis_hash"]
         retained = next(
             source for source in unchanged["sources"]
-            if source["relative_path"] == "project/notes.md"
+            if source.get("binding") is not None
+            and source["binding"]["version_ref"] == original.version_ref
         )
         assert retained["binding"]["version_ref"] == original.version_ref
         exact = memory.creation_bases.query(basis["basis_ref"], basis["basis_hash"])

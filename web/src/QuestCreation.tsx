@@ -23,7 +23,6 @@ import {
   startNewIntentSession,
   type IntentSessionTurn,
   type DeepFetchActivityEvent,
-  type LegacyQuestDraft,
   type QuestionContent,
   type QuestReceiptState,
   type ResearchAssetItem,
@@ -287,6 +286,7 @@ export function QuestCreationWorkbench({
   const [pendingIntent, setPendingIntent] = useState<PendingIntentMessage | null>(null);
   const [intentSwitching, setIntentSwitching] = useState(false);
   const intentSendingRef = useRef(false);
+  const autoProbeRef = useRef<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const intentIdentity = useRef(current?.initialization_id ?? null);
   useEffect(() => {
@@ -511,6 +511,44 @@ export function QuestCreationWorkbench({
         draftWriteBasisRef.current = draftDirtyRef.current ? draftBasisOf(next) : null;
         setDraft(openingDraft);
         setDraftSaveState(draftDirtyRef.current ? "unsaved" : "restored");
+        if (
+          !creationIsLocked(next) &&
+          !next.resource_envelope &&
+          !next.compute &&
+          autoProbeRef.current !== next.initialization_id
+        ) {
+          autoProbeRef.current = next.initialization_id;
+          void observeHostCompute(next, [])
+            .then((probed) => {
+              if (!active) return null;
+              applyView(probed, {
+                syncDraft: true,
+                syncProposal: !proposalDirtyRef.current,
+                adoptDirtyDraftBasis: true,
+              });
+              if (
+                probed.compute?.status === "ready" &&
+                probed.compute.devices.length > 0 &&
+                !probed.resource_envelope
+              ) {
+                return observeHostCompute(
+                  probed,
+                  probed.compute.devices.map((device) => device.uuid),
+                );
+              }
+              return null;
+            })
+            .then((selected) => {
+              if (active && selected) {
+                applyView(selected, {
+                  syncDraft: true,
+                  syncProposal: !proposalDirtyRef.current,
+                  adoptDirtyDraftBasis: true,
+                });
+              }
+            })
+            .catch(() => undefined);
+        }
       })
       .catch((caught) => {
         if (!active) return;
@@ -706,24 +744,28 @@ export function QuestCreationWorkbench({
     };
   }, [applyView, creation?.initialization_id, creation?.status]);
 
-  const settleCurrentPreview = useCallback(async (
-    recorded: QuestCreationView,
-  ): Promise<QuestCreationView> => {
-    const targetProposalHash = recorded.proposal?.hash;
-    if (!targetProposalHash || recorded.proposal?.status !== "current" || confirmationIsCurrent(recorded)) {
-      return recorded;
-    }
-    try {
-      const settled = await pollCreation(recorded.initialization_id, (view) => (
-        view.proposal?.hash !== targetProposalHash || confirmationIsCurrent(view)
-      ));
-      if (mountedRef.current) applyView(settled);
-      return settled;
-    } catch (caught) {
-      if (mountedRef.current) showError(caught);
-      return creationRef.current ?? recorded;
-    }
-  }, [applyView, pollCreation, showError]);
+  useEffect(() => {
+    const basis = creation;
+    if (!basis || creationIsLocked(basis)) return;
+    const hasPendingIntentReply = Boolean(
+      basis.intent_session?.turns.some((turn) =>
+        ["queued", "running"].includes(turn.assistant_status)),
+    );
+    if (!hasPendingIntentReply) return;
+    let active = true;
+    const timer = setInterval(() => {
+      void fetchQuestCreation(basis.initialization_id)
+        .then((received) => {
+          if (!active || !mountedRef.current) return;
+          applyView(received, { notify: false });
+        })
+        .catch(() => undefined);
+    }, 1_500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [applyView, creation]);
 
   const persistDraft = useCallback(async function persist(): Promise<QuestCreationView | null> {
     if (!validTimeBudget(draftRef.current.time_budget)) return null;
@@ -846,7 +888,12 @@ export function QuestCreationWorkbench({
     setError(null);
     const task = (async () => {
       try {
-        const next = await saveQuestionProposal(savedBasis, captured, false, expectedBasis);
+        const next = await saveQuestionProposal(
+          savedBasis,
+          captured,
+          savedBasis.proposal?.status === "stale",
+          expectedBasis,
+        );
         if (!mountedRef.current) return next;
         const unchanged = sameQuestion(proposalRef.current, captured);
         applyView(next, {
@@ -861,7 +908,6 @@ export function QuestCreationWorkbench({
         } else {
           setProposalSaveState("unsaved");
         }
-        void settleCurrentPreview(next);
         return next;
       } catch (caught) {
         if (mountedRef.current) {
@@ -880,7 +926,7 @@ export function QuestCreationWorkbench({
     if (proposalSavePromiseRef.current === task) proposalSavePromiseRef.current = null;
     if (result && mountedRef.current && proposalDirtyRef.current) return persistQuestion();
     return result;
-  }, [applyView, persistDraft, settleCurrentPreview, showError]);
+  }, [applyView, persistDraft, showError]);
 
   useEffect(() => {
     const basis = creation;
@@ -1186,21 +1232,6 @@ export function QuestCreationWorkbench({
       if (!operationIsCurrent("intent", token)) return;
       applyView(queued);
       setPendingIntent(null);
-      const turnRef = queued.intent_session?.turns.at(-1)?.ref;
-      const next = await pollCreation(
-        queued.initialization_id,
-        (view) => {
-          const turn = view.intent_session?.turns.find((item) => item.ref === turnRef);
-          if (!turn || ["queued", "running"].includes(turn.assistant_status)) return false;
-          return view.proposal?.status === "current"
-            ? confirmationIsCurrent(view)
-            : true;
-        },
-        // This is observation of the accepted turn, not a deadline for its work.
-        null,
-      );
-      if (!operationIsCurrent("intent", token)) return;
-      applyView(next);
     } catch (caught) {
       if (operationIsCurrent("intent", token)) showError(caught);
     } finally {
@@ -1274,27 +1305,6 @@ export function QuestCreationWorkbench({
     finalizeClose();
   };
 
-  const explicitlyReviewProposal = async () => {
-    if (!proposalRef.current) return;
-    const token = beginOperation("reviewing");
-    setError(null);
-    try {
-      const basis = await persistProposal();
-      if (!basis?.proposal || !operationIsCurrent("reviewing", token)) return;
-      const content = proposalRef.current;
-      if (!content) return;
-      let next = await saveQuestionProposal(basis, content, true);
-      if (!operationIsCurrent("reviewing", token)) return;
-      applyView(next, { syncProposal: true });
-      setProposalSaveState("saved");
-      next = await settleCurrentPreview(next);
-    } catch (caught) {
-      if (operationIsCurrent("reviewing", token)) showError(caught);
-    } finally {
-      finishOperation("reviewing", token);
-    }
-  };
-
   const explicitCancel = async () => {
     const basis = creationRef.current;
     if (!basis || creationIsLocked(basis)) return;
@@ -1324,13 +1334,9 @@ export function QuestCreationWorkbench({
   const acquisitionPresentation = creation ? acquisitionStatusCopy(acquisitionSession, draft, acquisitionConfigPending)
     : { state: "not-checked", label: "正在读取设置…", detail: "草稿就绪后可选择全文获取方式。" };
   const deepfetch = creation ? currentDeepFetch(creation) : null;
-  const durableIntentActive = Boolean(
-    creation?.intent_session?.turns.some((turn) =>
-      ["queued", "running"].includes(turn.assistant_status)),
-  );
   const terminalMutationActive = inFlight.confirming || inFlight.cancelling || inFlight.closing;
   const draftInteractionLocked = terminal || inFlight.acquisition || inFlight.reviewing || terminalMutationActive;
-  const sessionInteractionLocked = terminal || durableIntentActive || inFlight.intent || inFlight.acquisition ||
+  const sessionInteractionLocked = terminal || inFlight.intent || inFlight.acquisition ||
     inFlight.reviewing || terminalMutationActive;
   const proposalInteractionLocked = terminal || proposalGenerationActive || inFlight.generating || inFlight.acquisition ||
     inFlight.reviewing || terminalMutationActive;
@@ -1896,16 +1902,6 @@ export function QuestCreationWorkbench({
                             : "仍需补齐四个必填字段"}
                         </span>
                         <div className="quest-proposal-action-group">
-                          {creation?.proposal?.status === "stale" ? (
-                            <button
-                              className="quest-inline-button"
-                              type="button"
-                              disabled={proposalActionLocked || !draftComplete || !resourceEnvelopeCurrent}
-                              onClick={() => void explicitlyReviewProposal()}
-                            >
-                              {inFlight.reviewing ? "正在复核…" : "按当前依据明确复核"}
-                            </button>
-                          ) : null}
                           <button
                             ref={proposalActionRef}
                             className="quest-proposal-action"
@@ -2169,22 +2165,25 @@ function IntentReplyContent({ initializationId, turn, onSettled }: {
 function ImpactSummary({ creation }: { creation: QuestCreationView | null }) {
   const preview = creation?.confirmation_preview;
   const current = Boolean(
-    preview?.status === "current" && creation?.proposal?.status === "current",
+    creation?.proposal?.status === "current" &&
+    creation.creation_basis?.freshness !== "stale",
   );
   if (!creation?.proposal) return null;
   return (
     <section className={`quest-impact-summary${current ? "" : " waiting"}`} aria-label="确认影响摘要">
-      <b>{current ? "创建前请核对以下影响" : "正在根据当前草稿更新创建预览"}</b>
-      <div className="quest-impact-columns">
-        <div>
-          <small>将发生</small>
-          <p>{preview?.will_happen?.join("；") || "正在读取创建预览。"}</p>
+      <b>{current ? "已就绪，可直接确认并开始研究" : "修改目标或材料后，保存首问题草案即可确认"}</b>
+      {preview?.will_happen?.length || preview?.will_not_happen?.length ? (
+        <div className="quest-impact-columns">
+          <div>
+            <small>将发生</small>
+            <p>{preview.will_happen.join("；")}</p>
+          </div>
+          <div>
+            <small>不会发生</small>
+            <p>{preview.will_not_happen.join("；")}</p>
+          </div>
         </div>
-        <div>
-          <small>不会发生</small>
-          <p>{preview?.will_not_happen?.join("；") || "正在核对创建后的影响。"}</p>
-        </div>
-      </div>
+      ) : null}
     </section>
   );
 }
@@ -2298,57 +2297,9 @@ function cloneDraft(value: QuestDraft): QuestDraft {
 function normalizeQuestCreationView(
   view: QuestCreationView,
 ): NormalizedQuestCreationView {
-  const value = view.quest_draft.value;
-  if (isQuestDraftV2(value)) {
-    return { ...view, quest_draft: { ...view.quest_draft, value: cloneDraft(value) } };
-  }
   return {
     ...view,
-    route: "direct",
-    quest_draft: {
-      ...view.quest_draft,
-      value: legacyDraftForWorkbench(value),
-    },
-  };
-}
-
-function isQuestDraftV2(
-  value: QuestCreationView["quest_draft"]["value"],
-): value is QuestDraft {
-  return "literature" in value && typeof value.literature === "object" &&
-    value.literature !== null && Array.isArray(value.literature.accepted_material_bindings);
-}
-
-function legacyDraftForWorkbench(value: LegacyQuestDraft): QuestDraft {
-  const literatureMode: Record<LegacyQuestDraft["literature_scope"], QuestDraft["literature"]["mode"]> = {
-    comprehensive: "oa_then_institution",
-    open_access: "oa_only",
-    provided_materials: "provided_only",
-  };
-  const background = [
-    value.key_configuration
-      ? `Legacy key configuration：${value.key_configuration}`
-      : "",
-    value.initial_question_direction
-      ? `Legacy initial question direction：${value.initial_question_direction}`
-      : "",
-  ].filter(Boolean).join("\n\n");
-  return {
-    goal: value.goal,
-    completion_criteria: value.completion_criteria,
-    time_budget: "open",
-    research_style: "balanced",
-    route: "direct",
-    resource_envelope_ref: null,
-    resource_envelope_hash: null,
-    literature: {
-      mode: literatureMode[value.literature_scope] ?? "oa_only",
-      library_entry_url: "",
-      institution_required: false,
-      scope_exclusions: "",
-      accepted_material_bindings: [],
-    },
-    background_and_initial_direction: background,
+    quest_draft: { ...view.quest_draft, value: cloneDraft(view.quest_draft.value) },
   };
 }
 
@@ -2500,19 +2451,12 @@ function questionIsComplete(value: QuestionContent | null): boolean {
 
 function confirmationIsCurrent(creation: QuestCreationView): boolean {
   const proposal = creation.proposal;
-  const preview = creation.confirmation_preview;
   return Boolean(
     proposal &&
     creation.creation_basis?.freshness !== "stale" &&
     proposal.status === "current" &&
     proposal.basis_revision === creation.quest_draft.revision &&
-    proposal.basis_hash === creation.quest_draft.hash &&
-    preview &&
-    preview.status === "current" &&
-    preview.basis_revision === creation.quest_draft.revision &&
-    preview.basis_hash === creation.quest_draft.hash &&
-    preview.proposal_ref === proposal.ref &&
-    preview.proposal_hash === proposal.hash,
+    proposal.basis_hash === creation.quest_draft.hash,
   );
 }
 

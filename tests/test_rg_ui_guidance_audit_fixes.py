@@ -941,7 +941,8 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         card = merged["items"][0]
         assert set(card["question_refs"]) == {q1_ref, q2_ref}
         assert card["deepfetch_reader"]["arguments"]["source_ref"] == "doi:10.1000/example.one"
-        assert len(card["readers"]) == 1
+        assert len(card["readers"]) == 2
+        assert any(r["arguments"]["version_ref"] == pdf.version_ref for r in card["readers"])
         assert any(
             j.get("reference_ref") and "Manual judgment" in j["summary"]
             for j in card["judgments"]
@@ -1394,23 +1395,23 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
         )
         assert [item["request_ref"] for item in by_facts["items"]] == [req_ref]
 
-        # Seed inputs & guidance for the 4 focused paging tools.
-        human.submit_research_input(
-            quest_ref=quest_ref, text_content="Focused input alpha", idempotency_key="in-1"
-        )
-        human.submit_research_input(
-            quest_ref=quest_ref, text_content="Focused input beta", idempotency_key="in-2"
-        )
+        # Seed materials & guidance for the 4 focused paging tools.
+        m1 = tmp_path / "mat1.txt"; m1.write_text("Focused material one")
+        m2 = tmp_path / "mat2.txt"; m2.write_text("Focused material two")
+        sel1 = hc_runtime.root_workspaces.server_files.inspect(str(m1), description="Focused mat 1")
+        sel2 = hc_runtime.root_workspaces.server_files.inspect(str(m2), description="Focused mat 2")
         guide = human.submit_human_guidance(
             quest_ref=quest_ref,
             original_text="Focused guidance constraint one",
             strength=3,
+            work_materials={"receiver": {"kind": "quest", "quest_ref": quest_ref}, "selections": [sel1], "description": "Mat 1"},
             idempotency_key="gd-1",
         )
         human.submit_human_guidance(
             quest_ref=quest_ref,
             original_text="Focused guidance constraint two",
             strength=4,
+            work_materials={"receiver": {"kind": "quest", "quest_ref": quest_ref}, "selections": [sel2], "description": "Mat 2"},
             idempotency_key="gd-2",
         )
 
@@ -1426,24 +1427,14 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
         assert not resp_page.get("isError"), resp_page
         assert len(resp_page["structuredContent"]["items"]) == 1
 
-        in_p1 = _mcp_call(
+        mat_page = _mcp_call(
             hc_runtime,
             chan,
             "human_interaction.read",
-            entry_kind="inputs",
-            query="Focused input",
-            limit=1,
+            entry_kind="materials",
+            limit=10,
         )["structuredContent"]
-        in_p2 = _mcp_call(
-            hc_runtime,
-            chan,
-            "human_interaction.read",
-            entry_kind="inputs",
-            query="Focused input",
-            limit=1,
-            cursor=in_p1["next_cursor"],
-        )["structuredContent"]
-        assert len(in_p1["items"]) == 1 and len(in_p2["items"]) == 1
+        assert len(mat_page["items"]) == 2
 
         gd_p1 = _mcp_call(
             hc_runtime,

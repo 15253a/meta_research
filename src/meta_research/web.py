@@ -349,37 +349,21 @@ class WorkMaterialSubmissionRequest(BaseModel):
     selections: list[ServerSelectionRequest] = Field(default_factory=list, max_length=100)
     description: str = Field(default="", max_length=4000)
     uploads: list[WorkMaterialUploadRequest] = Field(default_factory=list, max_length=20)
+    visible_to_agents: StrictBool = True
 
     @model_serializer(mode="wrap")
     def serialize_submission(self, handler):
         value = handler(self)
         if 'uploads' not in self.model_fields_set:
             value.pop("uploads", None)
+        if 'visible_to_agents' not in self.model_fields_set and value.get("visible_to_agents") is True:
+            value.pop("visible_to_agents", None)
         return value
 
 
-class CreationMaterialFileRequest(BaseModel):
+class WorkMaterialVisibilityRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    relative_path: str = Field(min_length=1, max_length=4096)
-    content_base64: str
-
-
-class CreationMaterialDeliveryRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    expected_draft_revision: int = Field(ge=1)
-    expected_draft_hash: str = Field(min_length=64, max_length=64)
-    submission_ref: str = Field(min_length=1, max_length=128)
-    folder: bool = False
-    complete: bool = True
-    files: list[CreationMaterialFileRequest] = Field(min_length=1, max_length=10000)
-
-
-class CreationMaterialPathRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    expected_draft_revision: int = Field(ge=1)
-    expected_draft_hash: str = Field(min_length=64, max_length=64)
-    submission_ref: str = Field(min_length=1, max_length=128)
-    locator: str = Field(min_length=1, max_length=4096)
+    visible_to_agents: StrictBool
 
 
 class ReviseQuestDraftV2Request(BaseModel):
@@ -464,8 +448,8 @@ class ConfirmQuestRequest(BaseModel):
     quest_draft_hash: str = Field(min_length=64, max_length=64)
     proposal_ref: str = Field(min_length=1, max_length=64)
     proposal_hash: str = Field(min_length=64, max_length=64)
-    preview_ref: str = Field(min_length=1, max_length=64)
-    preview_hash: str = Field(min_length=64, max_length=64)
+    preview_ref: str | None = Field(default=None, min_length=1, max_length=64)
+    preview_hash: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class OpenManualQuestionCreationRequest(BaseModel):
@@ -502,8 +486,16 @@ class ManualResearchPathRequest(BaseModel):
 class ManualDraftingMessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    expected_basis_hash: str = Field(min_length=64, max_length=64)
+    expected_basis_hash: str | None = Field(default=None, min_length=64, max_length=64)
     message: str = Field(min_length=1, max_length=INTENT_MESSAGE_MAX_LENGTH)
+
+
+class ManualAiDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fields: dict[str, str] = Field(default_factory=dict)
+    intent: str | None = Field(default=None, max_length=12000)
+    use_deepfetch: StrictBool = False
 
 
 class SaveManualQuestionProposalRequest(BaseModel):
@@ -521,8 +513,10 @@ class SaveManualQuestionProposalRequest(BaseModel):
 class ConfirmManualQuestionProposalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    proposal_ref: str = Field(min_length=1, max_length=64)
-    proposal_hash: str = Field(min_length=64, max_length=64)
+    proposal_ref: str | None = Field(default=None, min_length=1, max_length=64)
+    proposal_hash: str | None = Field(default=None, min_length=64, max_length=64)
+    content: QuestionContentRequest | None = None
+    intent: str | None = Field(default=None, max_length=12000)
 
 
 class AssetIntakeWebRequest(BaseModel):
@@ -743,6 +737,7 @@ class HumanGuidanceSubmissionRequest(BaseModel):
     text: str = Field(min_length=1, max_length=65536)
     strength: int = Field(default=3, ge=1, le=5, strict=True)
     work_materials: WorkMaterialSubmissionRequest | None = None
+    semantic_scope: dict[str, object] | None = None
     proposal_ref: str | None = Field(default=None, min_length=1, max_length=64)
     expected_proposal_hash: str | None = Field(default=None, min_length=64, max_length=64)
 
@@ -848,15 +843,6 @@ class QuestCompletionDecisionRequest(BaseModel):
 
 
 
-
-
-class ResearchInputRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    quest_ref: str = Field(min_length=1,max_length=128)
-    question_ref: str | None = Field(default=None,min_length=1,max_length=128)
-    text: str = Field(min_length=1,max_length=65536)
-    asset_bindings: list[dict[str,object]] = Field(default_factory=list,max_length=256)
-    work_materials: WorkMaterialSubmissionRequest | None = None
 
 
 class UserPreferencesRequest(BaseModel):
@@ -1264,6 +1250,15 @@ def create_app(
         is_asset_intake = (
             request.method == "POST" and path == "/api/v1/research-assets/intakes"
         )
+        is_large_upload_route = is_asset_intake or (
+            request.method == "POST"
+            and (
+                (path.startswith("/api/v1/human-requests/") and path.endswith("/responses"))
+                or path == "/api/v1/human-collaboration/guidance"
+                or (path.startswith("/api/v1/manual-question-creations/") and path.endswith("/material-references"))
+                or (path.startswith("/api/v1/quest-initializations/") and path.endswith("/material-references"))
+            )
+        )
         if json_auth_route or unsafe_api_route:
             content_type = (
                 request.headers.get("content-type", "").split(";", 1)[0].strip()
@@ -1300,8 +1295,7 @@ def create_app(
             if json_auth_route or unsafe_api_route or mcp_route:
                 request_body_limit = (
                     MAX_ASSET_INTAKE_REQUEST_BODY_BYTES
-                    if is_asset_intake or (request.method == "POST"
-                        and path.startswith("/api/v1/human-requests/") and path.endswith("/responses"))
+                    if is_large_upload_route
                     else (
                         MAX_MCP_REQUEST_BODY_BYTES
                         if mcp_route
@@ -1357,9 +1351,12 @@ def create_app(
             in {
                 "asset_intake_not_found",
                 "asset_not_found",
+                "asset_export_entry_not_found",
                 "manual_question_creation_not_found",
                 "quest_initialization_not_found",
             }
+            else 400
+            if error.code == "asset_download_path_invalid"
             else 409
         )
         detail: dict[str, object] = {"code": error.code}
@@ -2028,14 +2025,18 @@ def create_app(
         scope = submission.scope_ref
         if not scope.startswith("quest:") or len(scope) <= len("quest:"):
             raise OwnerConflict("guidance_quest_required")
-        if submission.proposal_ref is None or submission.expected_proposal_hash is None:
-            raise OwnerConflict("guidance_confirmation_required")
+        quest_ref = scope.removeprefix("quest:")
+        semantic_scope = submission.semantic_scope
+        if submission.proposal_ref is None and submission.expected_proposal_hash is None:
+            if semantic_scope is None:
+                semantic_scope = {"kind": "quest", "quest_ref": quest_ref}
         return runtime.owners.human_collaboration.submit_human_guidance(
-            quest_ref=scope.removeprefix("quest:"), original_text=submission.text,
+            quest_ref=quest_ref, original_text=submission.text,
             strength=submission.strength, idempotency_key=_idempotency_key(request),
             work_materials=submission.work_materials.model_dump() if submission.work_materials is not None else None,
             proposal_ref=submission.proposal_ref,
             expected_proposal_hash=submission.expected_proposal_hash,
+            semantic_scope=semantic_scope,
         )
 
     @app.post("/api/v1/human-collaboration/agent-proposals", status_code=201)
@@ -2298,12 +2299,6 @@ def create_app(
             timeout_code="quest_material_io_timeout",
         )
 
-    @app.post("/api/v1/quest-initializations/{initialization_id}/material-deliveries")
-    async def deliver_creation_materials(initialization_id: str, request: Request, delivery: CreationMaterialDeliveryRequest):
-        return await _await_bounded_asset_io(
-            lambda: runtime.owners.human_collaboration.deliver_initialization_materials(initialization_id, delivery.model_dump(), _idempotency_key(request)),
-            slots=asset_io_slots, timeout_code="quest_material_io_timeout")
-
     @app.post("/api/v1/quest-initializations/{initialization_id}/material-references", status_code=201)
     def register_creation_materials(initialization_id: str, request: Request, submission: WorkMaterialSubmissionRequest):
         return runtime.owners.human_collaboration.register_work_materials(anchor_kind="creation", anchor_ref=initialization_id,
@@ -2330,6 +2325,12 @@ def create_app(
     def query_work_material(reference_ref: str):
         return runtime.owners.human_collaboration.query_work_material(reference_ref)
 
+    @app.patch("/api/v1/work-materials/{reference_ref}/visibility")
+    def update_work_material_visibility(reference_ref: str, body: WorkMaterialVisibilityRequest):
+        return runtime.owners.human_collaboration.set_work_material_visibility(
+            reference_ref, visible_to_agents=body.visible_to_agents,
+        )
+
     @app.get("/api/v1/work-materials/{reference_ref}/discover")
     def discover_work_material(reference_ref: str, request: Request, path: str = "", cursor: str | None = None, limit: int = 50):
         return runtime.owners.human_collaboration.discover_work_materials(reference_ref=reference_ref, actor=request.state.session_token,
@@ -2339,12 +2340,6 @@ def create_app(
     def read_work_material(reference_ref: str, request: Request, observation_ref: str, path: str = "", offset: int = 0, max_bytes: int = 65536):
         return runtime.owners.human_collaboration.read_work_material(reference_ref=reference_ref, actor=request.state.session_token,
             path=path, observation_ref=observation_ref, offset=offset, max_bytes=max_bytes)
-
-    @app.post("/api/v1/quest-initializations/{initialization_id}/material-paths")
-    async def deliver_creation_path(initialization_id: str, request: Request, delivery: CreationMaterialPathRequest):
-        return await _await_bounded_asset_io(
-            lambda: runtime.owners.human_collaboration.deliver_initialization_materials(initialization_id, delivery.model_dump(), _idempotency_key(request)),
-            slots=asset_io_slots, timeout_code="quest_material_io_timeout")
 
     @app.post(
         "/api/v1/quest-initializations/{initialization_id}/proposal",
@@ -2650,12 +2645,33 @@ def create_app(
         request: Request,
         selection: ManualResearchPathRequest,
     ) -> dict[str, object]:
-        return runtime.owners.human_collaboration.start_manual_creation_deepfetch(
+        result = runtime.owners.human_collaboration.start_manual_creation_deepfetch(
             context_ref,
             expected_seed_ref=selection.expected_seed_ref,
             expected_seed_hash=selection.expected_seed_hash,
             idempotency_key=_idempotency_key(request),
         )
+        unpark_workers()
+        return result
+
+    @app.post(
+        "/api/v1/manual-question-creations/{context_ref}/ai-draft",
+        status_code=202,
+    )
+    def request_manual_ai_draft(
+        context_ref: str,
+        request: Request,
+        draft: ManualAiDraftRequest,
+    ) -> dict[str, object]:
+        result = runtime.owners.human_collaboration.request_manual_ai_draft(
+            context_ref,
+            fields=draft.fields,
+            intent=draft.intent,
+            use_deepfetch=draft.use_deepfetch,
+            idempotency_key=_idempotency_key(request),
+        )
+        unpark_workers()
+        return result
 
     @app.post(
         "/api/v1/manual-question-creations/{context_ref}/deepfetch-waiver",
@@ -2681,12 +2697,14 @@ def create_app(
         request: Request,
         turn: ManualDraftingMessageRequest,
     ) -> dict[str, object]:
-        return runtime.owners.human_collaboration.send_manual_drafting_message(
+        result = runtime.owners.human_collaboration.send_manual_drafting_message(
             context_ref,
             expected_basis_hash=turn.expected_basis_hash,
             message=turn.message,
             idempotency_key=_idempotency_key(request),
         )
+        unpark_workers()
+        return result
 
     @app.put("/api/v1/manual-question-creations/{context_ref}/proposal")
     async def save_manual_question_proposal(
@@ -2717,12 +2735,16 @@ def create_app(
         request: Request,
         confirmation: ConfirmManualQuestionProposalRequest,
     ) -> dict[str, object]:
-        return runtime.owners.human_collaboration.confirm_manual_question_proposal(
+        result = runtime.owners.human_collaboration.confirm_manual_question_proposal(
             context_ref,
             proposal_ref=confirmation.proposal_ref,
             proposal_hash=confirmation.proposal_hash,
+            content=None if confirmation.content is None else confirmation.content.model_dump(),
+            intent=confirmation.intent,
             idempotency_key=_idempotency_key(request),
         )
+        unpark_workers()
+        return result
 
     @app.post("/api/v1/manual-question-creations/{context_ref}/cancel")
     def cancel_manual_question_creation(
@@ -2824,24 +2846,6 @@ def create_app(
                 if os.path.exists(name):
                     os.unlink(name)
             return payload
-
-    @app.post("/api/v1/research-inputs",status_code=201)
-    def submit_research_input(request: Request, research_input: ResearchInputRequest) -> dict[str, object]:
-        payload = research_input.model_dump()
-        if set(payload)-{"quest_ref","question_ref","text","asset_bindings","work_materials"}:
-            raise OwnerConflict("human_input_invalid")
-        return runtime.owners.human_collaboration.submit_research_input(
-            quest_ref=payload.get("quest_ref"),question_ref=payload.get("question_ref"),
-            text_content=payload.get("text"),asset_bindings=payload.get("asset_bindings",[]),
-            work_materials=payload.get("work_materials"),
-            idempotency_key=_idempotency_key(request))
-
-    @app.get("/api/v1/research-inputs/{input_ref}")
-    def query_research_input(input_ref: str, quest_ref: str):
-        value = runtime.owners.human_collaboration.query_research_input(input_ref, quest_ref=quest_ref)
-        if value is None:
-            raise OwnerConflict("human_input_not_found")
-        return value
 
     @app.get("/api/v1/research-formal")
     def read_research_formal(quest_ref: str,ref: str) -> dict[str,object]:
@@ -3115,7 +3119,16 @@ def create_app(
                     "reader":{"source_ref":response["response_ref"],"version_ref":canonical_hash(response)}}
                     for response in responses["items"]]
                 return responses
-            page=hc.query_research_inputs(**args) if request_cursor is None else {"items":[],"next_offset":None}
+            page = {
+                "items": [],
+                "offset": offset,
+                "next_offset": None,
+                "work_materials": (
+                    hc.query_quest_work_materials(quest_ref)
+                    if offset == 0 and request_cursor is None
+                    else []
+                ),
+            }
             if offset==0 and request_cursor is None:
                 guidance=hc.query_research_guidance(quest_ref=quest_ref,query=query,limit=limit)
                 page["items"].extend({**item,"ref":item["constraint_ref"],
@@ -3140,6 +3153,8 @@ def create_app(
                     page["result_state"]="matches"
                 elif not page["scan_complete"]:
                     page["result_state"]="page_pending"
+                else:
+                    page["result_state"]="no_match" if query else "no_records"
             return page
         raise OwnerConflict("research_library_entry_invalid")
 
@@ -3362,10 +3377,11 @@ def create_app(
         )
 
     @app.get("/api/v1/research-assets/{memory_ref}/content")
-    async def materialize_research_asset(memory_ref: str) -> Response:
+    async def materialize_research_asset(memory_ref: str, path: str | None = Query(default=None)) -> Response:
         return AssetDownloadResponse(
             memory=runtime.owners.research_memory, memory_ref=memory_ref,
             root=runtime.data_root.run / "asset-downloads", slots=asset_io_slots,
+            entry_path=path,
         )
 
     @app.post("/api/v1/research-assets/{memory_ref}/custody/managed")
@@ -3614,11 +3630,13 @@ def create_app(
         request: Request,
         command: StartQuestCompletionRequest,
     ) -> dict[str, object]:
-        return runtime.quest_completion.start(
+        result = runtime.quest_completion.start(
             source_outcome_ref=command.source_outcome_ref,
             candidate_completion_ref=command.candidate_completion_ref,
             idempotency_key=_idempotency_key(request),
         )
+        unpark_workers()
+        return result
 
     @app.post(
         "/api/v1/quest-completions/{context_ref}/decision"
@@ -3641,14 +3659,27 @@ def create_app(
             or preview.get("hash") != command.preview_hash
         ):
             raise OwnerConflict("quest_completion_preview_stale")
-        runtime.owners.human_collaboration.decide_quest_completion(
-            preview_ref=command.preview_ref,
-            preview_hash=command.preview_hash,
-            decision=command.decision,
-            reason=command.reason,
-            acknowledge_pending_guidance=command.acknowledge_pending_guidance,
-            idempotency_key=_idempotency_key(request),
-        )
+        if command.decision == "confirmed" and not command.acknowledge_pending_guidance:
+            quest_info = current.get("quest")
+            quest_ref = quest_info.get("quest_ref") if isinstance(quest_info, dict) else None
+            query_goal_view = getattr(runtime.owners.research_graph, "query_quest_goal_view", None)
+            if isinstance(quest_ref, str) and quest_ref and callable(query_goal_view):
+                goal_view = query_goal_view(quest_ref)
+                alignment = goal_view.get("guidance_alignment", []) if isinstance(goal_view, dict) else []
+                if any(isinstance(item, dict) and item.get("status") == "pending" for item in alignment):
+                    raise OwnerConflict("quest_completion_goal_alignment_pending")
+        decision_kwargs: dict[str, object] = {
+            "preview_ref": command.preview_ref,
+            "preview_hash": command.preview_hash,
+            "decision": command.decision,
+            "idempotency_key": _idempotency_key(request),
+        }
+        if command.reason is not None:
+            decision_kwargs["reason"] = command.reason
+        if command.acknowledge_pending_guidance:
+            decision_kwargs["acknowledge_pending_guidance"] = True
+        runtime.owners.human_collaboration.decide_quest_completion(**decision_kwargs)
+        unpark_workers()
         refreshed = runtime.quest_completion.query(context_ref)
         if refreshed is None:
             raise OwnerConflict("quest_completion_context_unavailable")

@@ -703,6 +703,18 @@ class ManualQuestionCreation:
                     {"session": new_ref("manual_drafting_session"), "ref": context_ref, "now": time.time()})
         return self.query(context_ref)
 
+    def _current_quest_goal(self, quest) -> tuple[str | None, str | None, str | None]:
+        query_goal = getattr(self._research_graph, "query_current_quest_goal_revision", None)
+        rev = query_goal(quest.quest_ref) if callable(query_goal) else None
+        draft = getattr(quest, "draft", None) or {}
+        goal_doc = rev.get("goal") if isinstance(rev, dict) and isinstance(rev.get("goal"), dict) else draft
+        goal_revision_ref = rev.get("goal_revision_ref") if isinstance(rev, dict) else None
+        return (
+            goal_doc.get("goal"),
+            goal_doc.get("completion_criteria"),
+            None if not isinstance(goal_revision_ref, str) else goal_revision_ref,
+        )
+
     def _material_inputs(self, row):
         from meta_research.creation_inputs import CreationAnchor
         anchor = CreationAnchor("manual_question_creation", str(row.context_ref), int(row.generation), int(row.generation),
@@ -1003,6 +1015,161 @@ class ManualQuestionCreation:
                 )
         return self.query(context_ref)
 
+    def _ensure_internal_seed_in_tx(
+        self,
+        connection: Connection,
+        row: Row,
+        *,
+        content: dict[str, object] | None = None,
+        intent: str | None = None,
+        deepfetch_preference: str = "later",
+    ) -> Row:
+        if row.seed_ref is not None:
+            return row
+        if row.status != "draft" or row.terminal_decision is not None:
+            raise OwnerConflict("manual_creation_seed_not_confirmable")
+        raw_fields = content or {}
+        seed_intent = (
+            intent.strip()
+            if isinstance(intent, str) and intent.strip()
+            else str(raw_fields.get("title") or raw_fields.get("unknown_statement") or "研究问题草稿").strip()
+        )[:MAX_SEED_INTENT_LENGTH]
+        normalized = _validate_seed(
+            {
+                "intent": seed_intent,
+                "fields": {key: str(raw_fields.get(key) or "") for key in QUESTION_FIELDS},
+                "accepted_material_bindings": [],
+                "deepfetch_preference": deepfetch_preference if deepfetch_preference in {"use", "skip", "later"} else "later",
+            }
+        )
+        seed_hash = canonical_hash(normalized)
+        seed_ref = new_ref("manual_seed")
+        receipt_ref = new_ref("hc_manual_seed_receipt")
+        now = time.time()
+        bindings = {
+            "context_ref": row.context_ref,
+            "quest_ref": row.quest_ref,
+            "parent_question_ref": row.parent_question_ref,
+            "generation": int(row.generation),
+            "seed_hash": seed_hash,
+        }
+        receipt_hash = _receipt_hash(SEED_RECEIPT_KIND, seed_ref, bindings)
+        connection.execute(
+            text(
+                "UPDATE hc_manual_question_creations SET status = "
+                "'seed_confirmed', seed_ref = :seed_ref, seed_json = "
+                ":seed_json, seed_hash = :seed_hash, seed_receipt_ref = "
+                ":receipt_ref, seed_receipt_hash = :receipt_hash, "
+                "updated_at = :now WHERE context_ref = :context_ref AND "
+                "status = 'draft' AND terminal_decision IS NULL"
+            ),
+            {
+                "context_ref": row.context_ref,
+                "seed_ref": seed_ref,
+                "seed_json": canonical_json(normalized),
+                "seed_hash": seed_hash,
+                "receipt_ref": receipt_ref,
+                "receipt_hash": receipt_hash,
+                "now": now,
+            },
+        )
+        connection.execute(
+            text(
+                "UPDATE human_collaboration_state SET revision = "
+                "revision + 1, confirmed_manual_seed_count = "
+                "confirmed_manual_seed_count + 1 WHERE singleton = 'owner'"
+            )
+        )
+        self._feed.record(
+            connection,
+            "human_collaboration.manual_creation_seed_confirmed",
+            {
+                "context_ref": row.context_ref,
+                "seed_ref": seed_ref,
+                "seed_hash": seed_hash,
+            },
+        )
+        return self._require_context(connection, str(row.context_ref))
+
+    def _ensure_internal_waiver_in_tx(self, connection: Connection, row: Row) -> Row:
+        if row.status == "research_ready" and row.research_basis_hash is not None:
+            return row
+        if row.terminal_decision is not None:
+            raise OwnerConflict("manual_question_creation_is_terminal")
+        if row.research_choice == "deepfetch":
+            raise OwnerConflict("manual_research_path_already_selected")
+        if row.status != "seed_confirmed" or row.seed_ref is None:
+            raise OwnerConflict("manual_research_path_not_selectable")
+        waiver_ref = new_ref("manual_deepfetch_waiver")
+        waiver_value = {
+            "schema_ref": "meta-research/manual-deepfetch-waiver/v1",
+            "decision": "explicitly_waive_deepfetch",
+            "context_ref": row.context_ref,
+            "seed_ref": row.seed_ref,
+            "seed_hash": row.seed_hash,
+        }
+        waiver_hash = canonical_hash(waiver_value)
+        receipt_ref = new_ref("hc_manual_waiver_receipt")
+        bindings = {
+            "context_ref": row.context_ref,
+            "quest_ref": row.quest_ref,
+            "parent_question_ref": row.parent_question_ref,
+            "generation": int(row.generation),
+            "seed_ref": row.seed_ref,
+            "seed_hash": row.seed_hash,
+            "waiver_hash": waiver_hash,
+        }
+        receipt_hash = _receipt_hash(WAIVER_RECEIPT_KIND, waiver_ref, bindings)
+        basis_hash = canonical_hash(
+            {
+                "schema_ref": MANUAL_RESEARCH_BASIS_SCHEMA,
+                "context_ref": row.context_ref,
+                "generation": int(row.generation),
+                "seed_ref": row.seed_ref,
+                "seed_hash": row.seed_hash,
+                "research_path": "waiver",
+                "waiver_ref": waiver_ref,
+                "waiver_hash": waiver_hash,
+            }
+        )
+        now = time.time()
+        connection.execute(
+            text(
+                "UPDATE hc_manual_question_creations SET status = "
+                "'research_ready', research_choice = 'waiver', waiver_ref "
+                "= :waiver_ref, waiver_hash = :waiver_hash, "
+                "waiver_receipt_ref = :receipt_ref, waiver_receipt_hash = "
+                ":receipt_hash, research_basis_hash = :basis_hash, "
+                "updated_at = :now WHERE context_ref = :context_ref AND "
+                "terminal_decision IS NULL"
+            ),
+            {
+                "context_ref": row.context_ref,
+                "waiver_ref": waiver_ref,
+                "waiver_hash": waiver_hash,
+                "receipt_ref": receipt_ref,
+                "receipt_hash": receipt_hash,
+                "basis_hash": basis_hash,
+                "now": now,
+            },
+        )
+        connection.execute(
+            text(
+                "UPDATE human_collaboration_state SET revision = "
+                "revision + 1 WHERE singleton = 'owner'"
+            )
+        )
+        self._feed.record(
+            connection,
+            "human_collaboration.manual_deepfetch_waived",
+            {
+                "context_ref": row.context_ref,
+                "waiver_ref": waiver_ref,
+                "basis_hash": basis_hash,
+            },
+        )
+        return self._require_context(connection, str(row.context_ref))
+
     def start_deepfetch(
         self,
         context_ref: str,
@@ -1010,6 +1177,7 @@ class ManualQuestionCreation:
         expected_seed_ref: str,
         expected_seed_hash: str,
         idempotency_key: str,
+        extra_scope: dict[str, object] | None = None,
     ) -> dict[str, object]:
         _validate_idempotency_key(idempotency_key)
         with self._database.read() as connection:
@@ -1123,6 +1291,14 @@ class ManualQuestionCreation:
         materials = [
             binding.as_dict() for binding in _accepted_material_bindings(seed)
         ]
+        if frozen_scope is not None:
+            quest_goal_text = frozen_scope.get("quest_goal")
+            quest_criteria_text = frozen_scope.get("quest_completion_criteria")
+            quest_goal_revision_ref = frozen_scope.get("quest_goal_revision_ref")
+            has_frozen_goal_rev = "quest_goal_revision_ref" in frozen_scope
+        else:
+            quest_goal_text, quest_criteria_text, quest_goal_revision_ref = self._current_quest_goal(quest)
+            has_frozen_goal_rev = quest_goal_revision_ref is not None
         scope = {
             "schema_ref": "meta-research/manual-question-deepfetch-scope/v1",
             "quest_ref": quest.quest_ref,
@@ -1131,11 +1307,13 @@ class ManualQuestionCreation:
             "creation_seed_hash": initial.seed_hash,
             "intent": seed["intent"],
             "seed_fields": seed["fields"],
-            "quest_goal": draft.get("goal"),
-            "quest_completion_criteria": draft.get("completion_criteria"),
+            "quest_goal": quest_goal_text,
+            "quest_completion_criteria": quest_criteria_text,
+            **({"quest_goal_revision_ref": quest_goal_revision_ref} if has_frozen_goal_rev else {}),
             "literature_mode": config["mode"],
             "library_entry_url": config["library_entry_url"],
             "scope_exclusions": literature.get("scope_exclusions"),
+            **(extra_scope or {}),
         }
         if frozen_scope is None or "institution_required" in frozen_scope:
             scope["institution_required"] = config.get("institution_required", False)
@@ -1796,6 +1974,20 @@ class ManualQuestionCreation:
                     "basis_current": basis_current,
                 },
             )
+        decoded_scope = _decoded_dict(row.scope_json, "manual_deepfetch_request_invalid")
+        if basis_current and decoded_scope.get("auto_draft_after_deepfetch"):
+            self.send_drafting_message(
+                str(context.context_ref),
+                expected_basis_hash=research_basis_hash,
+                message=str(decoded_scope.get("intent") or "请结合文献检索结果生成完整的六字段研究问题草稿。"),
+                idempotency_key="auto-draft:" + request_ref,
+                draft_fields=(
+                    decoded_scope.get("draft_fields")
+                    if isinstance(decoded_scope.get("draft_fields"), dict)
+                    else None
+                ),
+                generate_proposal=True,
+            )
 
     def record_deepfetch_failed(
         self,
@@ -1863,31 +2055,87 @@ class ManualQuestionCreation:
                 },
             )
 
+    def request_ai_draft(
+        self,
+        context_ref: str,
+        *,
+        fields: dict[str, str] | None = None,
+        intent: str | None = None,
+        use_deepfetch: bool = False,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        _validate_idempotency_key(idempotency_key)
+        normalized_fields = {
+            key: str((fields or {}).get(key) or "") for key in QUESTION_FIELDS
+        }
+        cleaned_intent = (
+            intent.strip()
+            if isinstance(intent, str) and intent.strip()
+            else (
+                normalized_fields["title"].strip()
+                or normalized_fields["unknown_statement"].strip()
+                or "请根据当前研究目标、已有材料和草稿生成或重写完整的六字段研究问题草稿。"
+            )
+        )
+        if use_deepfetch:
+            with self._database.fenced_write() as connection:
+                row = self._require_context(connection, context_ref)
+                row = self._ensure_internal_seed_in_tx(
+                    connection,
+                    row,
+                    content=normalized_fields,
+                    intent=cleaned_intent,
+                    deepfetch_preference="use",
+                )
+                seed_ref = str(row.seed_ref)
+                seed_hash = str(row.seed_hash)
+            return self.start_deepfetch(
+                context_ref,
+                expected_seed_ref=seed_ref,
+                expected_seed_hash=seed_hash,
+                idempotency_key=idempotency_key,
+                extra_scope={
+                    "auto_draft_after_deepfetch": True,
+                    "draft_fields": normalized_fields,
+                },
+            )
+        return self.send_drafting_message(
+            context_ref,
+            expected_basis_hash=None,
+            message=cleaned_intent,
+            idempotency_key=idempotency_key,
+            draft_fields=normalized_fields,
+            generate_proposal=True,
+        )
+
     def send_drafting_message(
         self,
         context_ref: str,
         *,
-        expected_basis_hash: str,
+        expected_basis_hash: str | None = None,
         message: str,
         idempotency_key: str,
+        draft_fields: dict[str, str] | None = None,
+        generate_proposal: bool = False,
     ) -> dict[str, object]:
         _validate_idempotency_key(idempotency_key)
-        self.prepare_material_basis(context_ref, idempotency_key="drafting:" + idempotency_key)
         if not isinstance(message, str) or not message.strip():
             raise OwnerConflict("manual_drafting_message_required")
         if len(message) > INTENT_MESSAGE_MAX_LENGTH:
             raise OwnerConflict("manual_drafting_message_too_long")
-        request_hash = canonical_hash(
+        idempotency_request_hash = canonical_hash(
             {
                 "command": "send_manual_drafting_message",
                 "context_ref": context_ref,
                 "expected_basis_hash": expected_basis_hash,
                 "message": message,
+                **({"draft_fields": draft_fields} if draft_fields is not None else {}),
+                **({"generate_proposal": True} if generate_proposal else {}),
             }
         )
         with self._database.write() as connection:
             replay = self._query_command(
-                connection, idempotency_key, "drafting_message", request_hash
+                connection, idempotency_key, "drafting_message", idempotency_request_hash
             )
             if replay is None:
                 row = self._require_context(connection, context_ref)
@@ -1901,14 +2149,21 @@ class ManualQuestionCreation:
                 if (
                     session is None
                     or session.status != "open"
-                    or row.seed_ref is None
                     or row.terminal_decision is not None
                 ):
                     raise OwnerConflict("manual_drafting_session_not_open")
-                basis_hash = row.research_basis_hash or row.seed_hash
-                if basis_hash != expected_basis_hash:
+                if row.seed_ref is None:
+                    row = self._ensure_internal_seed_in_tx(
+                        connection,
+                        row,
+                        content=draft_fields,
+                        intent=message,
+                    )
+                basis_hash = str(row.research_basis_hash or row.seed_hash)
+                if expected_basis_hash is not None and basis_hash != expected_basis_hash:
                     raise OwnerConflict("manual_drafting_basis_stale")
-                self._require_row_target_current(row)
+                quest, _parent = self._require_row_target_current(row)
+                quest_goal_text, quest_criteria_text, quest_goal_revision_ref = self._current_quest_goal(quest)
                 seed = _decoded_dict(
                     row.seed_json, "manual_creation_seed_invalid"
                 )
@@ -1918,6 +2173,14 @@ class ManualQuestionCreation:
                     else _decoded_dict(
                         row.proposal_json, "manual_proposal_invalid"
                     )
+                )
+                request_hash = canonical_hash(
+                    {
+                        "command": "send_manual_drafting_message",
+                        "context_ref": context_ref,
+                        "expected_basis_hash": basis_hash,
+                        "message": message,
+                    }
                 )
                 drafting_context = {
                     "schema_ref": (
@@ -1929,6 +2192,9 @@ class ManualQuestionCreation:
                     "quest_ref": row.quest_ref,
                     "quest_initialization_id": row.quest_initialization_id,
                     "parent_question_ref": row.parent_question_ref,
+                    "quest_goal": quest_goal_text,
+                    "quest_completion_criteria": quest_criteria_text,
+                    "quest_goal_revision_ref": quest_goal_revision_ref,
                     "proposal_revision": int(row.proposal_revision),
                     "proposal_ref": row.proposal_ref,
                     "proposal_hash": row.proposal_hash,
@@ -1938,12 +2204,25 @@ class ManualQuestionCreation:
                     "research_basis_hash": row.research_basis_hash,
                     "current_submitted_proposal": proposal,
                     "instruction": (
-                        "The confirmed Seed is immutable. Discuss and suggest "
-                        "changes to the six-field Proposal only; never claim to "
-                        "edit or confirm it."
+                        "Discuss and suggest changes to the six-field Question draft; "
+                        "never claim to edit or confirm it directly."
+                    ),
+                    **({"draft_fields": draft_fields} if draft_fields is not None else {}),
+                    **(
+                        {
+                            "generate_proposal": True,
+                            "output_format": (
+                                "Return a complete JSON object containing keys "
+                                "title, unknown_statement, answer_shape, "
+                                "applicability_scope, background_context, "
+                                "requirements_constraints (all strings)."
+                            ),
+                        }
+                        if generate_proposal
+                        else {}
                     ),
                 }
-                material_basis = self._material_basis(row)
+                material_basis = self._material_basis(row, require_current=False)
                 if material_basis is not None:
                     drafting_context["creation_basis"] = self._research_memory.creation_bases.reference(material_basis)
                     drafting_context["input_identity_hash"] = canonical_hash(material_basis["input_identity"])
@@ -2023,7 +2302,7 @@ class ManualQuestionCreation:
                     idempotency_key,
                     context_ref,
                     "drafting_message",
-                    request_hash,
+                    idempotency_request_hash,
                     turn_ref,
                 )
         return self.query(context_ref)
@@ -2288,11 +2567,31 @@ class ManualQuestionCreation:
             )
 
         try:
-            basis = self._material_basis(creation)
-            if basis is not None and (drafting_context.get("creation_basis") != self._research_memory.creation_bases.reference(basis)
-                or drafting_context.get("input_identity_hash") != canonical_hash(basis["input_identity"])):
-                raise DraftingUnavailable("creation_input_stale")
             inputs = self._material_inputs(creation)
+            basis = self._material_basis(creation, require_current=False)
+            if inputs.references:
+                needs_prepare = basis is None
+                if not needs_prepare:
+                    try:
+                        self._research_memory.creation_bases.require_current(basis)
+                    except OwnerConflict:
+                        needs_prepare = True
+                if needs_prepare:
+                    basis = self.prepare_material_basis(
+                        str(creation.context_ref),
+                        idempotency_key="drafting:" + str(turn.turn_ref),
+                    )
+                    with self._database.read() as connection:
+                        creation = self._require_context(connection, str(creation.context_ref))
+            if (
+                basis is not None
+                and drafting_context.get("creation_basis") is not None
+                and (
+                    drafting_context.get("creation_basis") != self._research_memory.creation_bases.reference(basis)
+                    or drafting_context.get("input_identity_hash") != canonical_hash(basis["input_identity"])
+                )
+            ):
+                raise DraftingUnavailable("creation_input_stale")
             literature = None if creation.literature_snapshot_ref is None else self._research_memory.read_literature_proposal_evidence(str(creation.literature_snapshot_ref))
             projection = None
             if basis is not None:
@@ -2843,20 +3142,36 @@ class ManualQuestionCreation:
         self,
         context_ref: str,
         *,
-        proposal_ref: str,
-        proposal_hash: str,
+        proposal_ref: str | None = None,
+        proposal_hash: str | None = None,
+        content: dict[str, object] | None = None,
+        intent: str | None = None,
         idempotency_key: str,
     ) -> dict[str, object]:
         _validate_idempotency_key(idempotency_key)
+        direct_content = None
+        if content is not None and proposal_ref is None and proposal_hash is None:
+            direct_content = _validate_question_content(content)
+            request_hash = canonical_hash(
+                {
+                    "command": "confirm_manual_question_proposal",
+                    "context_ref": context_ref,
+                    "content": direct_content,
+                    **({"intent": intent} if intent is not None else {}),
+                }
+            )
+        elif proposal_ref is not None and proposal_hash is not None and content is None:
+            request_hash = canonical_hash(
+                {
+                    "command": "confirm_manual_question_proposal",
+                    "context_ref": context_ref,
+                    "proposal_ref": proposal_ref,
+                    "proposal_hash": proposal_hash,
+                }
+            )
+        else:
+            raise OwnerConflict("manual_proposal_confirmation_stale")
         drafting_claims: tuple[_ManualDraftingClaim, ...] = ()
-        request_hash = canonical_hash(
-            {
-                "command": "confirm_manual_question_proposal",
-                "context_ref": context_ref,
-                "proposal_ref": proposal_ref,
-                "proposal_hash": proposal_hash,
-            }
-        )
         with self._database.read() as connection:
             initial = self._require_context(connection, context_ref)
         self._require_row_target_current(initial)
@@ -2869,40 +3184,64 @@ class ManualQuestionCreation:
                 if row.terminal_decision == "cancel":
                     raise OwnerConflict("manual_question_creation_cancelled")
                 if row.confirmation_ref is not None:
-                    if (
+                    if direct_content is not None:
+                        if _decoded_dict(row.proposal_json, "manual_proposal_invalid") != direct_content:
+                            raise OwnerConflict("manual_proposal_confirmation_conflict")
+                    elif (
                         row.proposal_ref != proposal_ref
                         or row.proposal_hash != proposal_hash
                     ):
                         raise OwnerConflict("manual_proposal_confirmation_conflict")
                     confirmation_ref = str(row.confirmation_ref)
                 else:
-                    basis = self._material_basis(row)
-                    if row.proposal_input_identity_hash != (None if basis is None else canonical_hash(basis["input_identity"])):
-                        raise OwnerConflict("creation_input_stale")
-                    if (
-                        row.status != "research_ready"
-                        or row.proposal_ref != proposal_ref
-                        or row.proposal_hash != proposal_hash
-                        or row.research_basis_hash is None
-                        or row.terminal_decision is not None
-                    ):
-                        raise OwnerConflict("manual_proposal_confirmation_stale")
-                    content = _validate_question_content(
-                        _decoded_dict(row.proposal_json, "manual_proposal_invalid")
-                    )
-                    expected_hash = canonical_hash(
-                        _proposal_binding(
-                            context_ref=context_ref,
-                            quest_ref=row.quest_ref,
-                            parent_question_ref=row.parent_question_ref,
-                            basis_hash=row.research_basis_hash,
-                            revision=int(row.proposal_revision),
-                            content=content,
-                            input_identity_hash=row.proposal_input_identity_hash,
+                    if direct_content is not None:
+                        row = self._ensure_internal_seed_in_tx(
+                            connection,
+                            row,
+                            content=direct_content,
+                            intent=intent,
+                            deepfetch_preference="skip",
                         )
-                    )
-                    if expected_hash != proposal_hash:
-                        raise OwnerConflict("manual_proposal_hash_mismatch")
+                        if row.status == "seed_confirmed":
+                            row = self._ensure_internal_waiver_in_tx(connection, row)
+                        if row.status != "research_ready" or row.research_basis_hash is None:
+                            raise OwnerConflict("manual_proposal_confirmation_stale")
+                        resolved_proposal_ref = self._replace_proposal(
+                            connection, row, direct_content, require_basis=False
+                        )
+                        row = self._require_context(connection, context_ref)
+                        resolved_proposal_hash = str(row.proposal_hash)
+                        content_to_confirm = direct_content
+                    else:
+                        basis = self._material_basis(row)
+                        if row.proposal_input_identity_hash != (None if basis is None else canonical_hash(basis["input_identity"])):
+                            raise OwnerConflict("creation_input_stale")
+                        if (
+                            row.status != "research_ready"
+                            or row.proposal_ref != proposal_ref
+                            or row.proposal_hash != proposal_hash
+                            or row.research_basis_hash is None
+                            or row.terminal_decision is not None
+                        ):
+                            raise OwnerConflict("manual_proposal_confirmation_stale")
+                        content_to_confirm = _validate_question_content(
+                            _decoded_dict(row.proposal_json, "manual_proposal_invalid")
+                        )
+                        expected_hash = canonical_hash(
+                            _proposal_binding(
+                                context_ref=context_ref,
+                                quest_ref=row.quest_ref,
+                                parent_question_ref=row.parent_question_ref,
+                                basis_hash=row.research_basis_hash,
+                                revision=int(row.proposal_revision),
+                                content=content_to_confirm,
+                                input_identity_hash=row.proposal_input_identity_hash,
+                            )
+                        )
+                        if expected_hash != proposal_hash:
+                            raise OwnerConflict("manual_proposal_hash_mismatch")
+                        resolved_proposal_ref = str(proposal_ref)
+                        resolved_proposal_hash = str(proposal_hash)
                     confirmation_ref = new_ref("hc_manual_confirmation")
                     bindings = {
                         "context_ref": context_ref,
@@ -2911,13 +3250,13 @@ class ManualQuestionCreation:
                         "generation": int(row.generation),
                         "research_basis_hash": row.research_basis_hash,
                         "proposal_revision": int(row.proposal_revision),
-                        "proposal_ref": proposal_ref,
-                        "proposal_hash": proposal_hash,
-                        "content_hash": canonical_hash(content),
+                        "proposal_ref": resolved_proposal_ref,
+                        "proposal_hash": resolved_proposal_hash,
+                        "content_hash": canonical_hash(content_to_confirm),
                     }
                     confirmation_hash = _receipt_hash(
                         PROPOSAL_CONFIRMATION_KIND,
-                        proposal_ref,
+                        resolved_proposal_ref,
                         bindings,
                     )
                     now = time.time()
@@ -2957,8 +3296,8 @@ class ManualQuestionCreation:
                         "human_collaboration.manual_question_proposal_confirmed",
                         {
                             "context_ref": context_ref,
-                            "proposal_ref": proposal_ref,
-                            "proposal_hash": proposal_hash,
+                            "proposal_ref": resolved_proposal_ref,
+                            "proposal_hash": resolved_proposal_hash,
                             "confirmation_ref": confirmation_ref,
                         },
                     )
@@ -3120,36 +3459,6 @@ class ManualQuestionCreation:
             content = observe(self._drafting_job_ref(
                 turn_ref, int(turn.assistant_attempt_count)
             ))
-        deepfetch_run = (
-            None
-            if deepfetch is None
-            else self._agent_runtime.query_deepfetch_run(str(deepfetch.request_ref))
-        )
-        deepfetch_live_status = (
-            None
-            if deepfetch is None
-            else (
-                "running"
-                if deepfetch.status == "queued"
-                and deepfetch_run is not None
-                and deepfetch_run.status == "running"
-                else "accepting"
-                if deepfetch.status == "queued"
-                and deepfetch_run is not None
-                and deepfetch_run.status == "executed"
-                else deepfetch.status
-            )
-        )
-        deepfetch_started_at = (
-            None
-            if deepfetch is None
-            else (
-                deepfetch_run.attempt_started_at
-                if deepfetch_run is not None
-                and deepfetch_run.attempt_started_at is not None
-                else float(deepfetch.created_at)
-            )
-        )
         return {"turn_ref": turn_ref, "status": status, "text": content or ""}
 
     def query_current(
@@ -3435,11 +3744,11 @@ class ManualQuestionCreation:
             raise OwnerConflict("manual_drafting_turn_invalid") from error
 
     def _replace_proposal(
-        self, connection: Connection, row: Row, content: dict[str, object]
+        self, connection: Connection, row: Row, content: dict[str, object], *, require_basis: bool = True
     ) -> str:
         revision = int(row.proposal_revision) + 1
         proposal_ref = new_ref("manual_question_proposal")
-        basis = self._material_basis(row)
+        basis = self._material_basis(row, require_current=require_basis)
         input_hash = None if basis is None else canonical_hash(basis["input_identity"])
         proposal_hash = canonical_hash(
             _proposal_binding(
@@ -4203,6 +4512,21 @@ class ManualQuestionCreation:
                 else float(deepfetch.created_at)
             )
         )
+        query_quest = getattr(self._research_graph, "query_quest_by_ref", None)
+        quest_obj = query_quest(str(row.quest_ref)) if callable(query_quest) else None
+        quest_goal_text, quest_criteria_text, quest_goal_revision_ref = (
+            self._current_quest_goal(quest_obj) if quest_obj is not None else (None, None, None)
+        )
+        suggested_proposal = None
+        if proposal is not None:
+            suggested_proposal = proposal["content"]
+        else:
+            for turn in reversed(turns):
+                if turn.assistant_status == "completed" and isinstance(turn.assistant_content, str):
+                    parsed = _extract_suggested_proposal(turn.assistant_content)
+                    if parsed is not None:
+                        suggested_proposal = parsed
+                        break
         return {
             "schema_ref": MANUAL_CREATION_SCHEMA,
             "context_ref": row.context_ref,
@@ -4212,6 +4536,12 @@ class ManualQuestionCreation:
             "quest_initialization_id": row.quest_initialization_id,
             "parent_question_ref": row.parent_question_ref,
             "status": row.status,
+            "quest_goal": {
+                "goal": quest_goal_text,
+                "completion_criteria": quest_criteria_text,
+                "goal_revision_ref": quest_goal_revision_ref,
+            },
+            "suggested_proposal": suggested_proposal,
             "seed": seed,
             "creation_basis": (None if material_basis is None else {**material_basis,
                 "sources": self._research_memory.creation_bases.source_views(material_basis),
@@ -4335,6 +4665,34 @@ class ManualQuestionCreation:
                 "explicit_waiver": {"status": "ready"},
             },
         }
+
+
+def _extract_suggested_proposal(text_value: str) -> dict[str, str] | None:
+    stripped = text_value.strip()
+    candidates = [stripped]
+    if "```" in stripped:
+        import re as _re
+        for block in _re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, flags=_re.DOTALL):
+            candidates.insert(0, block)
+    for raw in candidates:
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(decoded, dict) and isinstance(decoded.get("proposal"), dict):
+            decoded = decoded["proposal"]
+        if not isinstance(decoded, dict):
+            continue
+        if not set(QUESTION_FIELDS).issubset(decoded):
+            continue
+        try:
+            return _validate_question_content(
+                {key: decoded[key] for key in QUESTION_FIELDS},
+                require_complete=False,
+            )
+        except OwnerConflict:
+            continue
+    return None
 
 
 def _validate_idempotency_key(value: str) -> None:

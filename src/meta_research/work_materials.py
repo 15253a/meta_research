@@ -22,20 +22,23 @@ class MaterialSubmission:
     selections: tuple[dict[str, object], ...]
     description: str
     uploads: tuple[dict[str, object], ...] = ()
+    visible_to_agents: bool = True
 
     @classmethod
     def parse(cls, value):
-        if (not isinstance(value, dict) or set(value) - {"receiver", "selections", "description", "uploads"}
+        if (not isinstance(value, dict) or set(value) - {"receiver", "selections", "description", "uploads", "visible_to_agents"}
                 or not {"receiver", "selections", "description"} <= set(value)):
             raise OwnerConflict("material_submission_invalid")
         receiver, selections, description = value["receiver"], value["selections"], value["description"]
-        if (not isinstance(receiver, dict) or receiver.get("kind") not in {"creation", "manual", "current", "request", "acquired"}
+        visible_to_agents = value.get("visible_to_agents", True)
+        if (not isinstance(receiver, dict) or receiver.get("kind") not in {"creation", "manual", "current", "quest", "request", "acquired"}
             or not isinstance(selections, list) or not 0 <= len(selections) <= 100
-            or not isinstance(description, str) or len(description) > 4000):
+            or not isinstance(description, str) or len(description) > 4000
+            or type(visible_to_agents) is not bool):
             raise OwnerConflict("material_submission_invalid")
         uploads = value.get("uploads", [])
         if (not isinstance(uploads, list) or len(uploads) > 20 or not (selections or uploads)
-                or uploads and receiver.get("kind") != "current"):
+                or (uploads and receiver.get("kind") not in {"creation", "manual", "current", "quest"})):
             raise OwnerConflict("material_submission_invalid")
         names = set()
         total = 0
@@ -58,11 +61,16 @@ class MaterialSubmission:
             total += len(content)
             if total > 8 * 1024 * 1024:
                 raise OwnerConflict("material_upload_too_large")
-        return cls(receiver, tuple(selections), description, tuple(uploads))
+        return cls(receiver, tuple(selections), description, tuple(uploads), visible_to_agents)
 
     def as_dict(self):
-        return {"receiver": self.receiver, "selections": list(self.selections), "description": self.description,
-                **({"uploads": list(self.uploads)} if self.uploads else {})}
+        return {
+            "receiver": self.receiver,
+            "selections": list(self.selections),
+            "description": self.description,
+            **({"uploads": list(self.uploads)} if self.uploads else {}),
+            **({"visible_to_agents": False} if not self.visible_to_agents else {}),
+        }
 
 
 def material_reference(database, reference_ref):
@@ -101,6 +109,7 @@ def material_reference(database, reference_ref):
     ranges = [fact for fact in facts if fact["operation"] == "read" and "error" not in fact]
     return {"reference_ref": row.reference_ref, "submission_ref": row.submission_ref, "receiver": receiver,
             "source": selection, "description": command["description"], "registered_at": row.created_at,
+            "visible_to_agents": bool(getattr(row, "visible_to_agents", 1)),
             "availability": facts[-1].get("availability", "available") if facts else "available",
             "read_state": "read" if ranges else "not_read", "read_ranges": ranges,
             "failures": [fact for fact in facts if "error" in fact], "unexpanded": selection["kind"] == "directory",
@@ -165,6 +174,10 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             view = self.query_manual_question_creation(anchor_ref)
             return {"kind": kind, "context_ref": anchor_ref, "quest_ref": view["quest_ref"],
                     "parent_question_ref": view["parent_question_ref"], "generation": view["generation"]}
+        if kind == "quest":
+            if not isinstance(anchor_ref, str) or not anchor_ref or self._research_graph.query_quest_by_ref(anchor_ref) is None:
+                raise OwnerConflict("material_receiver_invalid")
+            return {"kind": "quest", "quest_ref": anchor_ref}
         raise OwnerConflict("material_receiver_invalid")
 
     def current_material_receiver(self, quest_ref, question_ref=None):
@@ -184,6 +197,8 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             current = self.material_receiver(kind, receiver["context_ref"])
         elif kind == "current":
             current = self.current_material_receiver(receiver.get("quest_ref"), receiver.get("question_ref"))
+        elif kind == "quest":
+            current = self.material_receiver("quest", receiver.get("quest_ref"))
         else:
             raise OwnerConflict("material_receiver_invalid")
         if receiver != current:
@@ -228,16 +243,108 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             "VALUES (:ref,:key,:hash,:command,:receiver,:kind,:anchor,:state,:now)"),
             {"ref": reference, "key": key, "hash": canonical_hash(command), "command": canonical_json(command),
              "receiver": canonical_json(submission.receiver), "kind": anchor_kind, "anchor": anchor_ref, "state": state, "now": time.time()})
+        visible_flag = 1 if submission.visible_to_agents else 0
         for ordinal, selection in enumerate(submission.selections):
             ref = "material:" + canonical_hash({"submission": reference, "ordinal": ordinal})
-            connection.execute(text("INSERT INTO hc_work_material_references (reference_ref,submission_ref,ordinal,selection_json,selection_hash) VALUES (:ref,:submission,:ordinal,:selection,:hash)"),
-                {"ref": ref, "submission": reference, "ordinal": ordinal, "selection": canonical_json(selection), "hash": canonical_hash(selection)})
+            connection.execute(text("INSERT INTO hc_work_material_references (reference_ref,submission_ref,ordinal,selection_json,selection_hash,visible_to_agents) VALUES (:ref,:submission,:ordinal,:selection,:hash,:visible)"),
+                {"ref": ref, "submission": reference, "ordinal": ordinal, "selection": canonical_json(selection), "hash": canonical_hash(selection), "visible": visible_flag})
         for root in submission.receiver.get("roots", []):
             connection.execute(text("INSERT INTO hc_work_material_roots (submission_ref,workspace_ref) VALUES (:ref,:workspace)"),
                 {"ref": reference, "workspace": root["workspace_ref"]})
         if state == 'ready':
             self._feed.record(connection, "human_collaboration.work_materials_submitted", {"submission_ref": reference, "anchor_kind": anchor_kind, "anchor_ref": anchor_ref})
         return reference
+
+    def _data_root_dir(self) -> Path:
+        return Path(self._database.path).resolve().parent
+
+    def _persist_uploaded_materials(self, *, base_dir: Path, uploads: tuple[dict[str, object], ...], description: str) -> list[dict[str, object]]:
+        from meta_research.root_workspace import _relative_parts
+        import secrets
+        resolved_base = base_dir.resolve()
+        resolved_base.mkdir(parents=True, exist_ok=True)
+        selections = []
+        for upload in uploads:
+            parts = _relative_parts(str(upload["relative_path"]))
+            if not parts:
+                raise OwnerConflict("material_upload_invalid")
+            target = resolved_base.joinpath(*parts)
+            parent = resolved_base
+            for part in parts[:-1]:
+                parent = parent / part
+                if parent.is_symlink():
+                    raise OwnerConflict("material_unsafe")
+                parent.mkdir(exist_ok=True)
+            if target.is_symlink():
+                raise OwnerConflict("material_unsafe")
+            content = base64.b64decode(str(upload["content_base64"]), validate=True)
+            digest = hashlib.sha256(content).hexdigest()
+            reuse = False
+            if target.exists():
+                if not target.is_file():
+                    raise OwnerConflict("material_unsafe")
+                if hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+                    reuse = True
+            if not reuse:
+                tmp_path = target.parent / (".upload-" + secrets.token_hex(8))
+                with open(tmp_path, "wb") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp_path, target)
+            selection = self._root_workspaces.server_files.inspect(
+                str(target.resolve()),
+                description=description or str(upload["relative_path"]),
+            )
+            selections.append(selection)
+        return selections
+
+    def _materialize_work_material_command(self, *, command: dict[str, object], key: str, anchor_kind: str, anchor_ref: str, quest_ref: str | None = None) -> dict[str, object]:
+        submission = MaterialSubmission.parse(command)
+        if not submission.uploads:
+            return command
+        submission_dir = "material_submission_" + canonical_hash({"key": key})
+        if anchor_kind == "creation":
+            base_dir = self._data_root_dir() / "initializations" / str(anchor_ref) / "uploaded-materials" / submission_dir
+        else:
+            qref = quest_ref or submission.receiver.get("quest_ref")
+            if not isinstance(qref, str) or not qref:
+                raise OwnerConflict("material_receiver_invalid")
+            base_dir = self._data_root_dir() / "quests" / qref / "uploaded-materials" / submission_dir
+        with self._database.read() as connection:
+            existing = connection.execute(text("SELECT * FROM hc_work_material_submissions WHERE idempotency_key=:key"), {"key": key}).first()
+        if existing is not None and existing.state == "ready":
+            saved_cmd = json.loads(existing.command_json)
+            if (saved_cmd.get("receiver") != submission.receiver
+                    or saved_cmd.get("description") != submission.description
+                    or bool(saved_cmd.get("visible_to_agents", True)) != submission.visible_to_agents):
+                raise OwnerConflict("material_idempotency_conflict")
+            saved_selections = list(saved_cmd.get("selections") or [])
+            if len(saved_selections) != len(submission.selections) + len(submission.uploads):
+                raise OwnerConflict("material_idempotency_conflict")
+            if saved_selections[:len(submission.selections)] != list(submission.selections):
+                raise OwnerConflict("material_idempotency_conflict")
+            resolved_base = base_dir.resolve()
+            for sel, upload in zip(saved_selections[len(submission.selections):], submission.uploads):
+                expected_path = str((resolved_base / str(upload["relative_path"])).resolve())
+                if sel.get("absolute_path") != expected_path:
+                    raise OwnerConflict("material_idempotency_conflict")
+                target_file = Path(expected_path)
+                content = base64.b64decode(str(upload["content_base64"]), validate=True)
+                if not target_file.is_file() or hashlib.sha256(target_file.read_bytes()).digest() != hashlib.sha256(content).digest():
+                    raise OwnerConflict("material_idempotency_conflict")
+            return saved_cmd
+        upload_selections = self._persist_uploaded_materials(
+            base_dir=base_dir,
+            uploads=submission.uploads,
+            description=submission.description,
+        )
+        return {
+            "receiver": submission.receiver,
+            "selections": [*submission.selections, *upload_selections],
+            "description": submission.description,
+            **({"visible_to_agents": False} if not submission.visible_to_agents else {}),
+        }
 
     def _prepare_material_upload_delivery(self, command, key, anchor_kind):
         """Persist the exact pending command before any inbox publication.
@@ -268,6 +375,19 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         receiver_anchor = submission.receiver.get("initialization_id" if anchor_kind == "creation" else "context_ref")
         if submission.receiver["kind"] != anchor_kind or receiver_anchor != anchor_ref:
             raise OwnerConflict("material_receiver_invalid")
+        if submission.uploads:
+            quest_ref = None
+            if anchor_kind == "manual":
+                quest_ref = submission.receiver.get("quest_ref")
+                if not isinstance(quest_ref, str) or not quest_ref:
+                    quest_ref = self.query_manual_question_creation(anchor_ref)["quest_ref"]
+            command = self._materialize_work_material_command(
+                command=command,
+                key=idempotency_key,
+                anchor_kind=anchor_kind,
+                anchor_ref=anchor_ref,
+                quest_ref=quest_ref,
+            )
         with self._database.read() as connection:
             replay = self._material_replay(connection, idempotency_key, command)
         if replay is not None:
@@ -277,6 +397,60 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             ref = self._insert_material_submission(connection, command=command, key=idempotency_key,
                 anchor_kind=anchor_kind, anchor_ref=anchor_ref)
         return self.query_material_submission(ref)
+
+    def set_work_material_visibility(self, reference_ref: str, *, visible_to_agents: bool) -> dict[str, object]:
+        if not isinstance(reference_ref, str) or not reference_ref or type(visible_to_agents) is not bool:
+            raise OwnerConflict("material_visibility_invalid")
+        with self._database.fenced_write() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT r.reference_ref, s.state FROM hc_work_material_references r "
+                    "JOIN hc_work_material_submissions s USING (submission_ref) WHERE r.reference_ref = :ref"
+                ),
+                {"ref": reference_ref},
+            ).first()
+            if row is None or row.state != "ready":
+                raise OwnerConflict("material_reference_not_found")
+            connection.execute(
+                text("UPDATE hc_work_material_references SET visible_to_agents = :visible WHERE reference_ref = :ref"),
+                {"visible": 1 if visible_to_agents else 0, "ref": reference_ref},
+            )
+            self._feed.record(
+                connection,
+                "human_collaboration.work_material_visibility_updated",
+                {"reference_ref": reference_ref, "visible_to_agents": visible_to_agents},
+            )
+        return self.query_work_material(reference_ref)
+
+    def query_quest_work_materials(self, quest_ref: str, *, limit: int = 100) -> list[dict[str, object]]:
+        if not isinstance(quest_ref, str) or not quest_ref:
+            return []
+        with self._database.read() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT r.reference_ref FROM hc_work_material_references r "
+                    "JOIN hc_work_material_submissions s USING(submission_ref) "
+                    "WHERE s.state='ready' AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+                    "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') AND ("
+                    "json_extract(s.receiver_json,'$.quest_ref')=:quest OR "
+                    "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root "
+                    "WHERE json_extract(root.value,'$.quest_ref')=:quest) OR "
+                    "(s.anchor_kind='creation' AND EXISTS (SELECT 1 FROM rg_quests q "
+                    "WHERE q.initialization_id=s.anchor_ref AND q.quest_ref=:quest)) OR "
+                    "(s.anchor_kind IN ('request','acquired') AND ("
+                    "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root "
+                    "JOIN rg_quests q ON q.initialization_id=json_extract(root.value,'$.initialization_id') "
+                    "WHERE q.quest_ref=:quest) OR "
+                    "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root "
+                    "JOIN ar_deepfetch_runs dr ON dr.run_ref=json_extract(root.value,'$.work_ref') "
+                    "JOIN hc_deepfetch_requests d ON d.request_ref=dr.request_ref "
+                    "JOIN rg_quests q ON q.initialization_id=d.initialization_id "
+                    "WHERE q.quest_ref=:quest)))) "
+                    "ORDER BY s.created_at DESC, r.ordinal ASC, r.reference_ref ASC LIMIT :limit"
+                ),
+                {"quest": quest_ref, "limit": limit},
+            ).all()
+        return [self.query_work_material(row.reference_ref) for row in rows]
 
     def query_material_submission(self, submission_ref):
         return material_submission(self._database, submission_ref)
@@ -314,6 +488,8 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
     def _authorize_material(self, reference, context):
         if context is None:
             return
+        if not reference.get("visible_to_agents", True):
+            raise OwnerConflict("material_not_visible")
         if context.phase == "creation_materials":
             self._creation_material_operation(context).authorize(context, reference["reference_ref"])
             return
@@ -335,7 +511,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             rows = connection.execute(text(
                 "SELECT r.reference_ref FROM hc_work_material_references r "
                 "JOIN hc_work_material_submissions s USING(submission_ref) "
-                "WHERE s.state='ready' AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+                "WHERE s.state='ready' AND r.visible_to_agents=1 AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
                 "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') AND ("
                 "json_extract(s.receiver_json,'$.quest_ref')=:quest OR "
                 "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root "
@@ -379,7 +555,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                 query = "SELECT r.reference_ref FROM hc_work_material_references r JOIN hc_work_material_submissions s USING(submission_ref) WHERE s.state='ready'"
                 params = {"offset": offset, "limit": limit + 1}
                 if visible is not None:
-                    query += " AND (EXISTS (SELECT 1 FROM hc_work_material_roots w WHERE w.submission_ref=s.submission_ref AND w.workspace_ref IN (SELECT value FROM json_each(:visible))) OR r.reference_ref IN (SELECT value FROM json_each(:directories)))"
+                    query += " AND r.visible_to_agents=1 AND (EXISTS (SELECT 1 FROM hc_work_material_roots w WHERE w.submission_ref=s.submission_ref AND w.workspace_ref IN (SELECT value FROM json_each(:visible))) OR r.reference_ref IN (SELECT value FROM json_each(:directories)))"
                     params["visible"] = json.dumps(visible)
                     params["directories"] = json.dumps(directories)
                 rows = connection.execute(

@@ -594,7 +594,7 @@ class RootWorkspaces:
         where_clause = (
             "FROM hc_work_material_references r "
             "JOIN hc_work_material_submissions s USING(submission_ref) "
-            "WHERE s.state='ready' AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+            "WHERE s.state='ready' AND r.visible_to_agents=1 AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
             "AND ("
             "(:quest IS NOT NULL AND ("
             "json_extract(s.receiver_json,'$.quest_ref')=:quest OR "

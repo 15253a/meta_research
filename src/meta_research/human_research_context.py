@@ -92,11 +92,7 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
             page = human_collaboration.query_research_help_page(
                 quest_ref=quest_ref, cursor=arguments.get("cursor"),
                 **({"query": arguments["query"]} if arguments.get("query") else {}))
-            page_fields = ("input_offset", "input_query_revision")
-            inputs = human_collaboration.query_research_inputs(quest_ref=quest_ref,
-                offset=arguments.get("input_offset",0),limit=12,query=arguments.get("query",""),
-                **({"query_revision": arguments["input_query_revision"]} if "input_query_revision" in arguments else {}))
-            value = {"research_inputs":inputs,"schema_ref": "meta-research/human-research-context/v1",
+            value = {"schema_ref": "meta-research/human-research-context/v1",
                      "summary_only": True, "items": [_request_summary(item) for item in page["items"]],
                      "formal_guidance_reader": {"operation": HUMAN_RESEARCH_READ_OPERATION,
                                                 "entry_kind": "guidance"},
@@ -149,11 +145,9 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
                 value["used_by_owner_evaluation"] = response_ref in evaluation.get("response_refs", [])
                 value["owner_disposition"] = (response_context.get("disposition") or {}).get("decision")
             source_ref = response_ref or request_ref
-        if quest_ref and ((constraint_ref is not None and treatment_ref is None
-                and arguments.get("entry_kind") != "treatments") or response_ref is not None):
+        if quest_ref and response_ref is not None:
             from meta_research.human_upload_content import human_upload_readers
-            upload_version = (value["guidance_hash"] if constraint_ref is not None
-                              else value["response_content_hash"])
+            upload_version = value["response_content_hash"]
             uploads = human_upload_readers(human_collaboration,
                 quest_ref=quest_ref, source_ref=source_ref, version_ref=upload_version,
                 source_quest_ref=arguments.get("source_quest_ref"))
@@ -162,7 +156,7 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
         if arguments.get("source_quest_ref") is not None:
             # Only generated navigation descriptors gain the selector. Exact
             # human text, response facts and delivery workspace bindings stay intact.
-            entries = [value, *value.get("items", []), *value.get("research_inputs", {}).get("items", [])]
+            entries = [value, *value.get("items", [])]
             for item in entries:
                 for key in ("reader", "responses_reader", "formal_guidance_reader", "treatments_reader", "content_reader"):
                     if key in item:

@@ -1,10 +1,11 @@
-import { useWorkMaterialDraft, WorkMaterialFields, ResearchInputMaterialReferences } from "./WorkMaterialForm";
-import { currentMaterialReceiverPath } from "./workMaterialApi";
+import { useWorkMaterialDraft, WorkMaterialFields, WorkMaterialReferences } from "./WorkMaterialForm";
+import { questMaterialReceiver, setWorkMaterialVisibility } from "./workMaterialApi";
+import { submitDirectGuidance } from "./guidanceApi";
 import { useEffect, useRef, useState } from "react";
 import {
-  fetchResearchContent, fetchResearchLibrary, submitResearchInput,
-  type ResearchContentPage, type ResearchContentReader, type ResearchLibraryEntry, type ResearchLibraryItem,
-  type ResearchLibraryPage,
+  fetchResearchContent, fetchResearchLibrary,
+  type GuidanceStrength, type ResearchContentPage, type ResearchContentReader, type ResearchLibraryEntry,
+  type ResearchLibraryItem, type ResearchLibraryPage,
 } from "./api";
 import { useOutputLanguage } from "./OutputLanguage";
 
@@ -51,11 +52,14 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
   const [bodyError, setBodyError] = useState<string | null>(null);
   const bodyRequest = useRef<AbortController | null>(null);
   const [guidance, setGuidance] = useState("");
+  const [guidanceStrength, setGuidanceStrength] = useState<GuidanceStrength>(3);
   const [questionScope, setQuestionScope] = useState(false);
-  const materials = useWorkMaterialDraft(`input:${questRef}:${questionScope ? questionRef : "quest"}`, currentMaterialReceiverPath(questRef ?? "", questionScope ? questionRef : null));
+  const [hideNewFromAgents, setHideNewFromAgents] = useState(false);
+  const materials = useWorkMaterialDraft(`input:${questRef ?? "none"}`, questMaterialReceiver(questRef ?? ""));
   const [inputBusy, setInputBusy] = useState(false);
   const [inputSaved, setInputSaved] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
+  const [visibilityError, setVisibilityError] = useState<string | null>(null);
   const history = offsets[entry] ?? [0];
   const offset = history[history.length - 1];
   const pageNext = page?.next_offset ?? null;
@@ -139,16 +143,32 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
     } finally { if (!controller.signal.aborted) setBodyBusy(false); }
   }
   async function saveInput() {
-    if (!questRef || !guidance.trim()) return;
+    if (!questRef || (!guidance.trim() && !materials.hasMaterials)) return;
     setInputBusy(true); setInputError(null); setInputSaved(false);
     try {
-      if (materials.selection) {
-        const result = await materials.submit("/api/v1/research-inputs", { quest_ref: questRef, question_ref: questionScope ? questionRef : null, text: guidance.trim(), asset_bindings: [], work_materials: materials.materialCommand() });
-        if (!result) return;
-      } else await submitResearchInput(questRef, questionScope ? questionRef : null, guidance.trim());
-      setGuidance(""); setInputSaved(true); setRevision(value => value + 1);
+      const workMaterials = materials.materialCommand(hideNewFromAgents ? { visibleToAgents: false } : undefined);
+      await submitDirectGuidance({
+        scope_ref: `quest:${questRef}`,
+        text: guidance.trim() || workMaterials?.description || "补充研究材料",
+        strength: guidanceStrength,
+        semantic_scope: questionScope && questionRef
+          ? { kind: "question", quest_ref: questRef, question_ref: questionRef }
+          : { kind: "quest", quest_ref: questRef },
+        work_materials: workMaterials,
+      });
+      materials.clear();
+      setGuidance(""); setHideNewFromAgents(false); setInputSaved(true); setRevision(value => value + 1);
     } catch (caught) { setInputError(String(caught instanceof Error ? caught.message : caught)); }
     finally { setInputBusy(false); }
+  }
+  async function toggleMaterialVisibility(referenceRef: string, visibleToAgents: boolean) {
+    setVisibilityError(null);
+    try {
+      await setWorkMaterialVisibility(referenceRef, visibleToAgents);
+      setRevision(value => value + 1);
+    } catch (caught) {
+      setVisibilityError(String(caught instanceof Error ? caught.message : caught));
+    }
   }
   return <section className="research-library" aria-label={t("六大研究入口", "Research library")}>
     <div className="library-intro"><h3>{t("找到材料，继续研究", "Find material and continue research")}</h3>
@@ -165,15 +185,33 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
       </form>
       {scope.length ? <nav className="library-breadcrumb" aria-label={t("材料层级", "Material hierarchy")}><button onClick={() => { setScopes(value => ({ ...value, [entry]: scope.slice(0, -1) })); setOffsets(value => ({ ...value, [entry]: [0] })); }}>{t("返回上一级", "Back")}</button><span>{scope.map(value => value.name).join(" / ")}</span></nav> : null}
       {entry === "human" ? <form className="library-guidance" onSubmit={event => { event.preventDefault(); void saveInput(); }}>
-        <h4>{t("补充研究指导", "Add research guidance")}</h4>
-        <p>{t("保存你的意见、背景或材料说明，供研究代理查找和采用。一般聊天不会自动存入这里。", "Save your guidance, background, or material notes for research agents to find and use. Ordinary chat is not saved here automatically.")}</p>
-        <label>{t("研究指导", "Research guidance")}<textarea rows={3} value={guidance} onChange={event => { setGuidance(event.target.value); setInputSaved(false); }} required /></label>
+        <h4>{t("发送指导与材料", "Send guidance and materials")}</h4>
+        <p>{t("直接向研究下发指导与材料（可附文件或服务器路径，可选作用范围与力度 1–5）。普通聊天消息不会自动附加路径或进入这里。", "Send guidance and materials directly to research (with uploaded files or server paths, scope, and strength 1–5). Ordinary chat messages do not attach paths automatically.")}</p>
+        <label>{t("研究指导", "Research guidance")}<textarea rows={3} value={guidance} onChange={event => { setGuidance(event.target.value); setInputSaved(false); }} /></label>
+        <label>{t("指导力度", "Strength")}
+          <select value={guidanceStrength} disabled={inputBusy} onChange={event => setGuidanceStrength(Number(event.target.value) as GuidanceStrength)}>
+            <option value={1}>1 · {t("供参考", "Reference")}</option>
+            <option value={2}>2 · {t("有所倾向", "Preference")}</option>
+            <option value={3}>3 · {t("优先考虑", "Prioritize")}</option>
+            <option value={4}>4 · {t("强烈要求", "Strong request")}</option>
+            <option value={5}>5 · {t("按我设定", "Strict")}</option>
+          </select>
+        </label>
         {questionRef ? <label className="library-scope"><input type="checkbox" checked={questionScope} onChange={event => setQuestionScope(event.target.checked)} />{t("仅适用于当前问题", "Applies only to the current question")}</label> : null}
-        <WorkMaterialFields draft={materials} disabled={inputBusy} onRetried={() => { setGuidance(""); setInputSaved(true); setRevision(value => value + 1); }} />
-        <button disabled={inputBusy || materials.busy || !!materials.pending || (!!materials.selection && !materials.receiver) || !guidance.trim()}>{inputBusy ? t("正在保存…", "Saving…") : t("保存指导", "Save guidance")}</button>
-        {inputSaved ? <p role="status">{t("已保存，后续研究可以发现这条指导。", "Saved. Future research can discover this guidance.")}</p> : null}
+        <WorkMaterialFields draft={materials} disabled={inputBusy} allowUpload multiSelect showReceipts={false} />
+        {materials.hasMaterials ? <label className="library-scope"><input type="checkbox" checked={hideNewFromAgents} onChange={event => setHideNewFromAgents(event.target.checked)} />{t("暂对研究隐藏新附材料（仅人类留存）", "Hide newly attached materials from agents initially")}</label> : null}
+        <button disabled={inputBusy || materials.busy || !!materials.pending || (!guidance.trim() && !materials.hasMaterials)}>{inputBusy ? t("正在发送…", "Sending…") : t("确认并发送给研究", "Confirm and send to research")}</button>
+        {inputSaved ? <p role="status">{t("已保存，后续研究可以发现这条指导与材料。", "Saved. Future research can discover this guidance and material.")}</p> : null}
         {inputError ? <div role="alert">{t("未能保存。请重试。", "Could not save. Please retry.")}<details><summary>{t("技术详情", "Technical details")}</summary><code>{inputError}</code></details></div> : null}
       </form> : null}
+      {entry === "human" && Array.isArray(page?.work_materials) && page.work_materials.length > 0 ? <section className="library-work-materials" aria-label={t("已登记的工作材料", "Registered work materials")}>
+        <h4>{t("工作材料可见性管理", "Work material visibility")}</h4>
+        {visibilityError ? <p role="alert">{visibilityError}</p> : null}
+        <WorkMaterialReferences
+          receipts={page.work_materials.map(ref => ({ submission_ref: ref.submission_ref, receiver: ref.receiver, references: [ref] }))}
+          onToggleVisibility={toggleMaterialVisibility}
+        />
+      </section> : null}
       <div className="library-columns">
         <div className="library-results" aria-busy={busy}>
           {busy ? <p role="status">{t("正在查找材料…", "Finding material…")}</p> : null}
@@ -187,7 +225,6 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
             const judgments = Array.isArray(item.judgments) ? item.judgments as ResearchLibraryItem[] : [];
             return <article className="library-card" key={text(item.ref) || text(item.question_ref) || text(item.record_ref) || String(index)}>
               <h4>{name}</h4>
-              {entry === "human" && (text(item.input_ref) || (text(item.ref).startsWith("research_input:") ? text(item.ref) : "")) ? <ResearchInputMaterialReferences inputRef={text(item.input_ref) || text(item.ref)} questRef={questRef} refreshRevision={refreshRevision} /> : null}
               {entry === "questions" && item.stage ? <p className="library-muted">{humanLabel(text(item.stage), language)} · {humanLabel(text(item.disposition), language)}</p> : null}
               {entry === "questions" && item.relation_kind ? <p className="library-muted">{humanLabel(text(item.relation_kind), language)} · {text(item.left_question_ref)} → {text(item.right_question_ref)}</p> : null}
               {text(item.summary) ? <p>{text(item.summary)}</p> : null}

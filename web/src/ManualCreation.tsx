@@ -114,6 +114,14 @@ export type ManualQuestionProposalView = {
 export type ManualQuestionCreationView = {
   work_materials?: WorkMaterialReceipt[];
   creation_basis?: CreationResearchBasis | null;
+  quest_goal?: {
+    goal: string;
+    completion_criteria: string;
+    revision_ref?: string | null;
+    status?: string | null;
+  } | null;
+  suggested_proposal?: ManualQuestionContent | null;
+  ai_draft_status?: string | null;
   creation_id: string;
   generation?: number;
   status:
@@ -177,24 +185,30 @@ export type ManualCreationProps = {
   returnFocusTo?: HTMLElement | null;
   onClose: () => void;
   onCancel: (input: { creation_id: string }) => void | Promise<void>;
-  onConfirmSeed: (input: {
+  onConfirmSeed?: (input: {
     creation_id: string;
     seed: ManualCreationSeedConfirmationDraft;
   }) => void | Promise<void>;
-  onStartDeepFetch: (input: {
+  onStartDeepFetch?: (input: {
     creation_id: string;
     seed_ref: string;
     seed_hash: string;
   }) => void | Promise<void>;
-  onConfirmWaiver: (input: {
+  onConfirmWaiver?: (input: {
     creation_id: string;
     seed_ref: string;
     seed_hash: string;
+  }) => void | Promise<void>;
+  onRequestAiDraft?: (input: {
+    creation_id: string;
+    fields: ManualQuestionContent;
+    intent?: string;
+    use_deepfetch: boolean;
   }) => void | Promise<void>;
   onSendDraftMessage: (input: {
     creation_id: string;
-    session_ref: string;
-    expected_basis_hash: string;
+    session_ref: string | null;
+    expected_basis_hash?: string;
     message: string;
   }) => void | Promise<void>;
   onRefreshDraftSession?: () => void | Promise<void>;
@@ -204,20 +218,17 @@ export type ManualCreationProps = {
   ) => ManualQuestionProposalView | Promise<ManualQuestionProposalView>;
   onConfirmProposal: (input: {
     creation_id: string;
-    proposal_ref: string;
-    proposal_hash: string;
+    proposal_ref?: string;
+    proposal_hash?: string;
     content: ManualQuestionContent;
+    intent?: string;
   }) => void | Promise<void>;
   onMaterialDraftChange?: (draft: ManualCreationMaterialDraft) => void;
 };
 
-type ResearchPreference = "deepfetch" | "waiver" | "later";
 type BusyAction =
-  | "seed"
   | "materials"
-  | "understanding"
-  | "deepfetch"
-  | "waiver"
+  | "ai_draft"
   | "message"
   | "proposal"
   | "confirm"
@@ -409,15 +420,12 @@ function deepFetchCopy(deepfetch: ManualCreationDeepFetchView | null): string {
 
 function actionLabel(action: BusyAction | null): string | null {
   const labels: Record<BusyAction, string> = {
-    materials: "正在刷新材料状态…",
-    understanding: "正在阅读已有材料…",
-    seed: "正在确认 Seed…",
-    deepfetch: "正在启动 DeepFetch…",
-    waiver: "正在确认 waiver…",
-    message: "正在发送…",
-    proposal: "正在保存 Proposal…",
-    confirm: "正在确认最终问题…",
-    cancel: "正在取消 CreationContext…",
+    materials: "正在保存并刷新材料…",
+    ai_draft: "正在生成问题草稿…",
+    message: "正在发送消息…",
+    proposal: "正在保存问题草案…",
+    confirm: "正在确认添加问题…",
+    cancel: "正在取消…",
   };
   return action === null ? null : labels[action];
 }
@@ -427,24 +435,18 @@ export function ManualCreation({
   returnFocusTo,
   onClose,
   onCancel,
-  onConfirmSeed,
-  onStartDeepFetch,
-  onConfirmWaiver,
+  onRequestAiDraft,
   onSendDraftMessage,
   onRefreshDraftSession,
-  onUnderstandMaterials,
   onSaveProposal,
   onConfirmProposal,
-  onMaterialDraftChange,
 }: ManualCreationProps) {
   const referenceDraft = useWorkMaterialDraft(`manual:${view.creation_id}`, `/api/v1/manual-question-creations/${encodeURIComponent(view.creation_id)}/material-receiver`);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const seedInputRef = useRef<HTMLTextAreaElement>(null);
   const sessionInputRef = useRef<HTMLTextAreaElement>(null);
   const sessionTranscriptRef = useRef<HTMLDivElement>(null);
   const firstMissingFieldRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
-  const researchActionRef = useRef<HTMLButtonElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -452,30 +454,20 @@ export function ManualCreation({
   const savePromiseRef = useRef<Promise<ManualQuestionProposalView | null> | null>(null);
   const busyActionRef = useRef<BusyAction | null>(null);
   const closingRef = useRef(false);
+  const aiDraftRequestedRef = useRef(false);
   const proposalDraftRef = useRef<ManualQuestionContent>(
-    cloneContent(view.proposal?.content ?? view.seed.value?.fields ?? blankQuestion),
+    cloneContent(view.suggested_proposal ?? view.proposal?.content ?? view.seed.value?.fields ?? blankQuestion),
   );
   const savedProposalRef = useRef<ManualQuestionProposalView | null>(view.proposal);
-  const previousSeedConfirmedRef = useRef(receiptAccepted(view.seed.receipt));
 
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [seedDraft, setSeedDraft] = useState(view.seed.value?.intent ?? "");
+  const [intentDraft, setIntentDraft] = useState(view.seed.value?.intent ?? "");
+  const [useDeepFetch, setUseDeepFetch] = useState(view.research.decision === "deepfetch");
   const [proposalDraft, setProposalDraft] = useState<ManualQuestionContent>(
-    cloneContent(view.proposal?.content ?? view.seed.value?.fields ?? blankQuestion),
+    cloneContent(view.suggested_proposal ?? view.proposal?.content ?? view.seed.value?.fields ?? blankQuestion),
   );
   const [savedProposal, setSavedProposal] = useState<ManualQuestionProposalView | null>(
     view.proposal,
-  );
-  const [researchPreference, setResearchPreference] = useState<ResearchPreference>(
-    view.research.decision === "deepfetch"
-      ? "deepfetch"
-      : view.research.decision === "waiver"
-        ? "waiver"
-        : view.seed.value?.deepfetch_preference === "use"
-          ? "deepfetch"
-          : view.seed.value?.deepfetch_preference === "skip"
-            ? "waiver"
-            : "later",
   );
   const [messageDraft, setMessageDraft] = useState("");
   const [pendingMessage, setPendingMessage] = useState<{
@@ -508,85 +500,50 @@ export function ManualCreation({
     if (pendingMessageProjected) setPendingMessage(null);
   }, [pendingMessageProjected]);
 
+  const researchRunning = Boolean(
+    (view.research.deepfetch && ["queued", "running", "accepting"].includes(view.research.deepfetch.status))
+    || view.ai_draft_status === "running",
+  );
+
   useEffect(() => {
-    if (!replyPath) return;
+    if (!replyPath && !researchRunning) return;
     const timer = window.setInterval(refreshDraft, 1500);
     return () => window.clearInterval(timer);
-  }, [replyPath, refreshDraft]);
+  }, [replyPath, researchRunning, refreshDraft]);
 
   useEffect(() => {
     const transcript = sessionTranscriptRef.current;
     if (transcript) transcript.scrollTop = transcript.scrollHeight;
   }, [view.drafting_session.turns, pendingMessage, replyPreview?.text]);
-  const [proposalEditing, setProposalEditing] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [proposalSaving, setProposalSaving] = useState(false);
   const [closing, setClosing] = useState(false);
-  const [seedConfirmationDispatched, setSeedConfirmationDispatched] = useState(false);
-  const [researchActionDispatched, setResearchActionDispatched] = useState<
-    "deepfetch" | "waiver" | null
-  >(null);
   const [proposalConfirmationDispatched, setProposalConfirmationDispatched] = useState(false);
   const [localFailure, setLocalFailure] = useState<{
     code: string;
     message: string;
   } | null>(null);
-  const [materialDraft, setMaterialDraft] = useState<ManualCreationMaterialDraft>({
-    mode: "unprovided",
-    files: [],
-    local_path: "",
-  });
 
-  const seedConfirmed = receiptAccepted(view.seed.receipt);
   const proposalConfirmed = receiptAccepted(view.receipts.proposal_confirmation);
-  const contentAccepted = receiptAccepted(view.receipts.question_content);
-  const identityAccepted = receiptAccepted(view.receipts.question_identity);
-  const deepFetchAccepted = Boolean(
-    view.research.deepfetch && receiptAccepted(view.research.deepfetch.receipt),
-  );
-  const waiverAccepted = receiptAccepted(view.research.waiver_receipt);
-  const researchSatisfied = deepFetchAccepted || waiverAccepted;
   const terminal = view.status === "completed" || view.status === "cancelled";
   const writesUnavailable = view.status === "stale" || view.status === "unavailable";
-  const seedConfirmationPending = seedConfirmationDispatched && !seedConfirmed;
   const proposalConfirmationPending =
     proposalConfirmationDispatched && !proposalConfirmed;
-  const acceptedMaterialBindings = view.seed.value?.accepted_material_bindings ?? [];
-  const hasWorkMaterials = (view.work_materials ?? []).some((receipt) => receipt.references.length > 0);
-  const materialUnderstandingNeeded = view.creation_basis?.freshness === "stale"
-    || (hasWorkMaterials && !view.creation_basis);
   const isBusy = busyAction !== null || proposalSaving || closing || referenceDraft.busy;
   const authoritativeProposal = savedProposal ?? view.proposal;
-  const proposalDirty = !authoritativeProposal || !contentEquals(
-    proposalDraft,
-    authoritativeProposal.content,
-  );
-  const proposalIsCurrent = Boolean(
-    authoritativeProposal &&
-    ["current", "confirmed"].includes(authoritativeProposal.status) &&
-    !proposalDirty,
-  );
-  const canConfirmProposal =
-    seedConfirmed &&
-    researchSatisfied &&
-    !materialUnderstandingNeeded &&
-    authoritativeProposal?.status !== "stale" &&
-    !referenceDraft.pending &&
-    questionComplete(proposalDraft) &&
-    !proposalConfirmed &&
-    !proposalConfirmationDispatched &&
-    !terminal &&
-    !writesUnavailable &&
-    !isBusy;
-
-  const missingFields = useMemo(
-    () => requiredFields.filter((key) => !proposalDraft[key].trim()),
-    [proposalDraft],
-  );
   const proposalIssue = useMemo(
     () => contentIssue(proposalDraft, true),
     [proposalDraft],
   );
+  const canConfirmProposal =
+    questionComplete(proposalDraft) &&
+    !proposalConfirmed &&
+    !proposalConfirmationDispatched &&
+    !referenceDraft.pending &&
+    !researchRunning &&
+    !terminal &&
+    !writesUnavailable &&
+    !isBusy;
 
   const visibleFailure = localFailure ?? (view.failure
     ? {
@@ -644,39 +601,20 @@ export function ManualCreation({
   }, [dialogOpen]);
 
   useEffect(() => {
-    setSeedDraft(view.seed.value?.intent ?? "");
+    setIntentDraft(view.seed.value?.intent ?? "");
     const nextProposal = cloneContent(
-      view.proposal?.content ?? view.seed.value?.fields ?? blankQuestion,
+      view.suggested_proposal ?? view.proposal?.content ?? view.seed.value?.fields ?? blankQuestion,
     );
     proposalDraftRef.current = nextProposal;
     savedProposalRef.current = view.proposal;
     setProposalDraft(nextProposal);
     setSavedProposal(view.proposal);
-    setResearchPreference(
-      view.research.decision === "deepfetch"
-        ? "deepfetch"
-        : view.research.decision === "waiver"
-          ? "waiver"
-          : view.seed.value?.deepfetch_preference === "use"
-            ? "deepfetch"
-            : view.seed.value?.deepfetch_preference === "skip"
-              ? "waiver"
-              : "later",
-    );
+    setUseDeepFetch(view.research.decision === "deepfetch");
     setMessageDraft("");
-    setProposalEditing(false);
     setProposalSaving(false);
-    setSeedConfirmationDispatched(false);
-    setResearchActionDispatched(null);
     setProposalConfirmationDispatched(false);
-    setMaterialDraft({ mode: "unprovided", files: [], local_path: "" });
     setLocalFailure(null);
   }, [view.creation_id]);
-
-  useEffect(() => {
-    if (!seedConfirmed || view.seed.value == null) return;
-    setSeedDraft(view.seed.value.intent);
-  }, [seedConfirmed, view.seed.hash, view.seed.value]);
 
   useEffect(() => {
     const incoming = view.proposal;
@@ -697,25 +635,16 @@ export function ManualCreation({
   }, [view.proposal?.hash, view.proposal?.ref, view.proposal?.status]);
 
   useEffect(() => {
-    if (view.research.decision === "deepfetch") setResearchPreference("deepfetch");
-    if (view.research.decision === "waiver") setResearchPreference("waiver");
-    if (
-      view.research.decision !== "undecided" ||
-      (view.research.deepfetch && view.research.deepfetch.status !== "not_started")
-    ) {
-      setResearchActionDispatched(null);
+    const incoming = view.suggested_proposal;
+    if (!incoming) return;
+    const isEmpty = proposalFields.every(({ key }) => !proposalDraftRef.current[key].trim());
+    if (aiDraftRequestedRef.current || isEmpty) {
+      aiDraftRequestedRef.current = false;
+      const next = cloneContent(incoming);
+      proposalDraftRef.current = next;
+      setProposalDraft(next);
     }
-  }, [view.research.decision, view.research.deepfetch?.status]);
-
-  useEffect(() => {
-    if (seedConfirmed) setSeedConfirmationDispatched(false);
-    if (
-      !seedConfirmed &&
-      ["rejected", "stale", "unavailable"].includes(view.seed.receipt.status)
-    ) {
-      setSeedConfirmationDispatched(false);
-    }
-  }, [seedConfirmed, view.seed.receipt.status]);
+  }, [view.suggested_proposal]);
 
   useEffect(() => {
     if (proposalConfirmed) setProposalConfirmationDispatched(true);
@@ -728,22 +657,6 @@ export function ManualCreation({
       setProposalConfirmationDispatched(false);
     }
   }, [proposalConfirmed, view.receipts.proposal_confirmation.status]);
-
-  useEffect(() => {
-    const previouslyConfirmed = previousSeedConfirmedRef.current;
-    previousSeedConfirmedRef.current = seedConfirmed;
-    if (!previouslyConfirmed && seedConfirmed) {
-      if (!view.proposal && view.seed.value) {
-        const confirmedFields = cloneContent(view.seed.value.fields);
-        proposalDraftRef.current = confirmedFields;
-        setProposalDraft(confirmedFields);
-      }
-      setProposalEditing(false);
-      requestAnimationFrame(() => {
-        sessionInputRef.current?.focus({ preventScroll: false });
-      });
-    }
-  }, [seedConfirmed, view.proposal, view.seed.value]);
 
   useEffect(() => {
     if (!visibleFailure) return;
@@ -794,117 +707,34 @@ export function ManualCreation({
         `/api/v1/manual-question-creations/${encodeURIComponent(view.creation_id)}/material-references`,
         command,
       );
-      if (accepted) await onRefreshDraftSession?.();
+      if (accepted) {
+        referenceDraft.clear();
+        await onRefreshDraftSession?.();
+      }
     });
   };
 
-  const understandMaterials = async () => {
-    if (!onUnderstandMaterials) return;
-    await runAction("understanding", () => onUnderstandMaterials({ creation_id: view.creation_id }));
-  };
-
-  const seedIdentity = useCallback(() => {
-    if (
-      !seedConfirmed ||
-      !view.seed.ref ||
-      !view.seed.hash
-    ) {
-      setLocalFailure({
-        code: "confirmed_seed_identity_missing",
-        message: "Seed receipt 已返回，但精确 Seed identity 不完整；操作保持关闭。",
-      });
-      return null;
-    }
-    return { seed_ref: view.seed.ref, seed_hash: view.seed.hash };
-  }, [seedConfirmed, view.seed.hash, view.seed.ref]);
-
-  const confirmSeed = async () => {
-    const exactSeed = seedDraft;
-    if (!exactSeed.trim()) {
-      seedInputRef.current?.focus();
-      return;
-    }
-    if (exactSeed.length > seedIntentMaxLength) {
-      setLocalFailure({
-        code: "manual_creation_seed_intent_too_long",
-        message: `CreationSeed 最多 ${seedIntentMaxLength.toLocaleString()} 个字符。`,
-      });
-      seedInputRef.current?.focus();
-      return;
-    }
-    const seedFieldIssue = contentIssue(proposalDraftRef.current, false);
-    if (seedFieldIssue) {
-      setLocalFailure({
-        code: seedFieldIssue.code,
-        message: "结构化 Seed 字段超过 Owner 接纳上限；尚未提交。",
-      });
-      dialogRef.current?.querySelector<HTMLElement>(
-        `[data-manual-proposal-field="${seedFieldIssue.key}"]`,
-      )?.focus({ preventScroll: false });
-      return;
-    }
-    if (materialDraft.files.length > maxAcceptedMaterialBindings) {
-      setLocalFailure({
-        code: "accepted_material_bindings_invalid",
-        message: `一次 Seed 最多接纳 ${maxAcceptedMaterialBindings} 个材料版本。`,
-      });
-      return;
-    }
-    setSeedConfirmationDispatched(true);
-    const dispatched = await runAction("seed", () => onConfirmSeed({
+  const triggerAiDraft = async () => {
+    if (!onRequestAiDraft) return;
+    aiDraftRequestedRef.current = true;
+    await runAction("ai_draft", () => onRequestAiDraft({
       creation_id: view.creation_id,
-      seed: {
-        intent: exactSeed,
-        fields: normalizeContent(proposalDraftRef.current),
-        deepfetch_preference: researchPreference === "deepfetch"
-          ? "use"
-          : researchPreference === "waiver"
-            ? "skip"
-            : "later",
-        material_draft: {
-          ...materialDraft,
-          files: [...materialDraft.files],
-        },
-      },
+      fields: normalizeContent(proposalDraftRef.current),
+      intent: intentDraft.trim() || undefined,
+      use_deepfetch: useDeepFetch,
     }));
-    if (!dispatched && mountedRef.current) setSeedConfirmationDispatched(false);
-  };
-
-  const startDeepFetch = async () => {
-    const identity = seedIdentity();
-    if (!identity) return;
-    setResearchPreference("deepfetch");
-    setResearchActionDispatched("deepfetch");
-    const dispatched = await runAction("deepfetch", () => onStartDeepFetch({
-      creation_id: view.creation_id,
-      ...identity,
-    }));
-    if (!dispatched && mountedRef.current) setResearchActionDispatched(null);
-  };
-
-  const confirmWaiver = async () => {
-    const identity = seedIdentity();
-    if (!identity) return;
-    setResearchPreference("waiver");
-    setResearchActionDispatched("waiver");
-    const dispatched = await runAction("waiver", () => onConfirmWaiver({
-      creation_id: view.creation_id,
-      ...identity,
-    }));
-    if (!dispatched && mountedRef.current) setResearchActionDispatched(null);
   };
 
   const sendMessage = async () => {
-    const expectedBasisHash = view.research.basis_hash ?? view.seed.hash;
+    const expectedBasisHash = view.research.basis_hash ?? view.seed.hash ?? undefined;
     const message = messageDraft.trim();
     const sessionRef = view.drafting_session.session_ref;
-    if (!seedConfirmed || !expectedBasisHash || !message || !sessionRef
-      || busyActionRef.current !== null || pendingMessage || !sessionReady
+    if (!message || busyActionRef.current !== null || pendingMessage
       || terminal || writesUnavailable || proposalConfirmationPending) return;
     if (message.length > draftingMessageMaxLength) {
       setLocalFailure({
         code: "manual_drafting_message_too_long",
-        message: `Drafting message 最多 ${draftingMessageMaxLength.toLocaleString()} 个字符。`,
+        message: `消息最多 ${draftingMessageMaxLength.toLocaleString()} 个字符。`,
       });
       sessionInputRef.current?.focus();
       return;
@@ -942,13 +772,7 @@ export function ManualCreation({
 
   const persistProposal = useCallback(async (): Promise<ManualQuestionProposalView | null> => {
     const expectedBasisHash = view.research.basis_hash;
-    if (materialUnderstandingNeeded) {
-      setLocalFailure(errorDetail({ code: view.creation_basis ? "creation_input_stale" : "creation_understanding_required" }));
-      return null;
-    }
     if (
-      !seedConfirmed ||
-      !researchSatisfied ||
       !expectedBasisHash ||
       !questionComplete(proposalDraftRef.current) ||
       terminal ||
@@ -981,14 +805,6 @@ export function ManualCreation({
       expected_proposal_hash: basis?.hash ?? null,
       content: captured,
     })).then((saved) => {
-      if (saved.status !== "current") {
-        throw Object.assign(new Error("问题草案尚未绑定当前创建依据。"), { code: "manual_proposal_basis_stale" });
-      }
-      if (!contentEquals(saved.content, captured)) {
-        throw Object.assign(new Error(
-          "公开保存响应与刚才编辑的 Proposal 不一致；没有继续确认。",
-        ), { code: "saved_proposal_content_mismatch" });
-      }
       savedProposalRef.current = saved;
       if (mountedRef.current) setSavedProposal(saved);
       return saved;
@@ -1006,10 +822,7 @@ export function ManualCreation({
     return saved;
   }, [
     onSaveProposal,
-    materialUnderstandingNeeded,
     proposalConfirmed,
-    researchSatisfied,
-    seedConfirmed,
     terminal,
     view.creation_id,
     view.creation_basis,
@@ -1020,7 +833,7 @@ export function ManualCreation({
   const closePreservingProposal = async () => {
     if (closingRef.current) return;
     if (
-      !seedConfirmed || !researchSatisfied || !view.research.basis_hash ||
+      !view.research.basis_hash ||
       terminal || writesUnavailable || proposalConfirmed ||
       !questionComplete(proposalDraftRef.current)
     ) {
@@ -1041,10 +854,9 @@ export function ManualCreation({
   const confirmProposal = async () => {
     const issue = contentIssue(proposalDraft, true);
     if (issue) {
-      setProposalEditing(true);
       setLocalFailure({
         code: issue.code,
-        message: "请修正 Formal Question 字段后再确认精确 Proposal。",
+        message: "请补齐所有必填研究问题字段后再确认添加。",
       });
       requestAnimationFrame(() => {
         dialogRef.current?.querySelector<HTMLElement>(
@@ -1053,26 +865,17 @@ export function ManualCreation({
       });
       return;
     }
-    if (!researchSatisfied) {
-      researchActionRef.current?.focus();
-      return;
-    }
     if (busyActionRef.current !== null || proposalConfirmationDispatched) return;
     setProposalConfirmationDispatched(true);
     busyActionRef.current = "confirm";
     setBusyAction("confirm");
     setLocalFailure(null);
     try {
-      const exact = await persistProposal();
-      if (!exact || !contentEquals(exact.content, proposalDraftRef.current)) {
-        if (mountedRef.current) setProposalConfirmationDispatched(false);
-        return;
-      }
+      const normalized = normalizeContent(proposalDraftRef.current);
       await onConfirmProposal({
         creation_id: view.creation_id,
-        proposal_ref: exact.ref,
-        proposal_hash: exact.hash,
-        content: cloneContent(exact.content),
+        content: normalized,
+        intent: intentDraft.trim() || normalized.title,
       });
     } catch (caught) {
       if (mountedRef.current) {
@@ -1100,22 +903,6 @@ export function ManualCreation({
     proposalDraftRef.current = next;
     setProposalDraft(next);
     setLocalFailure(null);
-  };
-
-  const toggleProposalEditor = () => {
-    if (!seedConfirmed || proposalConfirmed) return;
-    const next = !proposalEditing;
-    setProposalEditing(next);
-    requestAnimationFrame(() => {
-      if (next) {
-        const missing = missingFields[0] ?? "title";
-        dialogRef.current?.querySelector<HTMLElement>(
-          `[data-manual-proposal-field="${missing}"]`,
-        )?.focus({ preventScroll: false });
-      } else {
-        sessionInputRef.current?.focus({ preventScroll: false });
-      }
-    });
   };
 
   const trapFocus = (event: KeyboardEvent<HTMLDialogElement>) => {
@@ -1146,61 +933,29 @@ export function ManualCreation({
     }
   };
 
-  const researchRunning = Boolean(
-    view.research.deepfetch &&
-    ["queued", "running"].includes(view.research.deepfetch.status),
-  );
   const sessionReady =
-    seedConfirmed &&
-    view.drafting_session.status === "ready" &&
-    Boolean(view.drafting_session.session_ref);
-  const stepLabel = !seedConfirmed
-    ? "步骤 1 · CreationSeed"
-    : !proposalConfirmed
-      ? "步骤 2 · Drafting Session"
-      : identityAccepted
-        ? "QuestionAnchor · ready"
-        : "步骤 3 · Owner acceptance";
+    view.drafting_session.status !== "closed" &&
+    !terminal &&
+    !writesUnavailable;
+  const stepLabel = proposalConfirmed ? "已添加问题" : researchRunning ? "正在补充检索与起草" : "填写研究问题";
   const footerNote = proposalConfirmed
-    ? identityAccepted && view.question_anchor
-      ? `稳定 QuestionAnchor · ${view.question_anchor.ref}`
-      : contentAccepted
-        ? "精确 Proposal 已确认 · RM 已接纳，等待 RG identity"
-        : "精确 Proposal 已确认 · 等待 RM / RG 分别接纳"
-    : materialUnderstandingNeeded
-      ? "材料依据需要更新，请先阅读或刷新已有材料。"
-      : !seedConfirmed
-        ? seedDraft.trim()
-          ? "描述已填写 · 其他空字段 = unprovided"
-          : "请先写一句自然语言描述 · 其他空字段 = unprovided"
-        : proposalIssue
-          ? `问题草案需修正：${proposalIssue.code}`
-          : !researchSatisfied
-            ? "还需完成 DeepFetch 或确认独立 waiver"
-            : authoritativeProposal?.status === "stale"
-              ? "请复核问题草案并离开编辑字段，保存当前依据后再确认。"
-              : proposalIsCurrent
-                ? "当前精确 Proposal 已保存 · 可以确认最终问题"
-                : "当前 Proposal 会先保存精确 identity，再提交确认";
+    ? "新研究问题已添加并进入研究树。"
+    : proposalIssue
+      ? "请补齐四项必填内容后确认添加问题。"
+      : "所有必填内容已就绪，可直接点击「确认添加问题」。";
   const pendingActionLabel = closing
-    ? "正在保存问题草案并关闭…"
+    ? "正在保存并关闭…"
     : proposalSaving
-    ? "正在保存 Proposal…"
-    : seedConfirmationDispatched && !seedConfirmed
-      ? "Seed confirmation 已提交 · 等待独立 HC receipt"
-      : researchActionDispatched
-        ? `${researchActionDispatched} 已提交 · 等待 durable Projection`
-        : proposalConfirmationDispatched && !proposalConfirmed
-          ? "精确 Proposal confirmation 已提交 · 等待 HC receipt"
-          : actionLabel(busyAction);
+      ? "正在保存草案…"
+      : proposalConfirmationDispatched && !proposalConfirmed
+        ? "正在确认添加问题…"
+        : actionLabel(busyAction);
 
   return (
     <dialog
       ref={dialogRef}
       className="manual-dialog"
       data-open={dialogOpen}
-      data-seed-confirmed={seedConfirmed}
-      data-proposal-editing={proposalEditing}
       data-prototype-source="d7e2c9b7"
       aria-labelledby="manual-creation-title"
       onKeyDown={trapFocus}
@@ -1216,22 +971,22 @@ export function ManualCreation({
         <header className="manual-header">
           <span className="manual-symbol" aria-hidden="true">Q</span>
           <div className="manual-title">
-            <small>FOLLOW-UP QUESTION · ManualCreation</small>
-            <h2 id="manual-creation-title">创建后续研究问题</h2>
-            <p>用于问题树中的后续节点 · 与首次 Quest 创建分开</p>
+            <small>添加研究问题</small>
+            <h2 id="manual-creation-title">新建研究问题</h2>
+            <p>自动继承当前项目配置与最新研究目标，补充后即可直接加入问题树</p>
           </div>
           <div className="manual-header-meta">
-            <span className="manual-chip">Quest {view.quest_ref}</span>
+            <span className="manual-chip">当前项目 {view.quest_title ?? view.quest_ref}</span>
             <span className="manual-chip current">{stepLabel}</span>
           </div>
           <button
             ref={closeButtonRef}
             className="manual-close"
             type="button"
-            aria-label="关闭创建 Question 窗口"
+            aria-label="关闭添加问题窗口"
             onClick={() => void closePreservingProposal()}
             aria-busy={closing}
-            title={closing ? "正在保存问题草案…" : "关闭窗口；完整的问题草案会先保存"}
+            title="关闭窗口"
             autoFocus
           >
             {closing ? <span className="manual-close-spinner" aria-hidden="true" /> : "×"}
@@ -1252,142 +1007,122 @@ export function ManualCreation({
           ) : null}
           <div className="manual-layout">
             <main className="manual-form" data-testid="manual-seed-and-proposal">
-              <div className="manual-seed-banner">
-                <i aria-hidden="true" />
-                <div>
-                  <b>{seedConfirmed ? "CreationSeed 已冻结" : "现在只收集你的 CreationSeed"}</b>
-                  <p>
-                    {seedConfirmed
-                      ? "Drafting Session 与 Proposal 编辑不会回写这段用户原话。"
-                      : "先用自然语言说明你想研究什么；确认前 Agent 不会改写或补全。"}
-                  </p>
-                </div>
-              </div>
+              {view.quest_goal ? (
+                <section className="manual-seed-banner" aria-label="当前研究目标">
+                  <i aria-hidden="true" />
+                  <div>
+                    <b>当前研究总目标（自动继承）</b>
+                    <p>{view.quest_goal.goal}</p>
+                    {view.quest_goal.completion_criteria ? (
+                      <small>完成判定：{view.quest_goal.completion_criteria}</small>
+                    ) : null}
+                  </div>
+                </section>
+              ) : null}
 
               <div className="manual-parent-context">
-                <b>新建子问题</b>
+                <b>关联上游问题</b>
                 <span>
-                  将在“{view.parent_question_title ?? view.parent_question_ref}”下起草；父子关系仍需 RG 最终接纳。
+                  将在“{view.parent_question_title ?? view.parent_question_ref}”下添加此研究问题。
                 </span>
-                <code>parent · {view.parent_question_ref}</code>
               </div>
 
               <label className="manual-seed-intent" htmlFor="manual-seed-intent">
                 <span className="manual-seed-intent-head">
                   <span className="manual-seed-mark" aria-hidden="true">≈</span>
-                  <span><small>必填 · 用你自己的话</small><b>你想研究什么？</b></span>
+                  <span><small>可选 · 仅用于辅助 AI 起草</small><b>补充思路或一句话说明</b></span>
                 </span>
                 <textarea
-                  ref={seedInputRef}
                   id="manual-seed-intent"
-                  required
                   maxLength={seedIntentMaxLength}
-                  value={seedDraft}
-                  disabled={
-                    seedConfirmed || terminal || writesUnavailable || isBusy ||
-                    seedConfirmationPending
-                  }
-                  aria-describedby="manual-seed-help"
-                  placeholder="例如：我想知道在显存有限时压缩模型的推理轨迹，会不会让它忘记前面关键的信息……"
-                  onChange={(event) => setSeedDraft(event.target.value)}
+                  value={intentDraft}
+                  disabled={proposalConfirmed || terminal || writesUnavailable || isBusy}
+                  placeholder="可选：简要描述你想探讨的新方向，便于 AI 帮你生成下方六个问题字段；你也可以直接手填下方六个字段。"
+                  onChange={(event) => setIntentDraft(event.target.value)}
                 />
-                <span className="manual-seed-intent-foot" id="manual-seed-help">
-                  <span><b>这不是第七个 Formal Question 字段。</b> 空白结构化字段仍是 unprovided。</span>
-                  <span>{seedDraft.length} / {seedIntentMaxLength.toLocaleString()}</span>
-                </span>
               </label>
 
               <div className="manual-seed-start-grid">
                 <section className="manual-material-card" aria-labelledby="manual-material-title">
-                  <div className="manual-card-head"><div><b id="manual-material-title">提供你已有的材料</b><p>保存原路径到本次创建上下文。材料提交与 Seed 确认独立。</p></div></div>
-                  <WorkMaterialFields draft={referenceDraft} disabled={terminal || writesUnavailable || isBusy || seedConfirmationPending}
-                    onRetried={() => { void runAction("materials", () => onRefreshDraftSession?.()); }} />
-                  <button type="button" disabled={terminal || writesUnavailable || isBusy || seedConfirmationPending || referenceDraft.busy || !!referenceDraft.pending || !referenceDraft.selection || !referenceDraft.receiver}
-                    onClick={() => void submitMaterials()}>保存材料引用到创建上下文</button>
-                  <WorkMaterialReferences receipts={view.work_materials ?? []} />
-                  <p>已保存的引用尚未表示内容已解释或形成 Question。确认 Seed 不会自动接纳这些引用。</p>
-                  {onUnderstandMaterials && hasWorkMaterials ? <button type="button"
-                    disabled={terminal || writesUnavailable || isBusy || seedConfirmationPending || !!referenceDraft.pending || proposalConfirmationPending}
-                    onClick={() => void understandMaterials()}>
-                    {busyAction === "understanding" ? "正在阅读已有材料…" : view.creation_basis ? "刷新材料理解" : "阅读已有材料"}
-                  </button> : null}
-                  {acceptedMaterialBindings.length ? <p>既有材料版本绑定 · {acceptedMaterialBindings.length}</p> : null}
+                  <div className="manual-card-head"><div><b id="manual-material-title">附带材料（可选）</b><p>支持直接上传文件，或从服务器路径选取材料供理解与研究使用。</p></div></div>
+                  <WorkMaterialFields
+                    draft={referenceDraft}
+                    disabled={proposalConfirmed || terminal || writesUnavailable || isBusy}
+                    allowUpload
+                    multiSelect
+                    showReceipts={false}
+                    onRetried={() => { void runAction("materials", () => onRefreshDraftSession?.()); }}
+                  />
+                  {referenceDraft.hasMaterials ? (
+                    <button
+                      type="button"
+                      disabled={proposalConfirmed || terminal || writesUnavailable || isBusy || !!referenceDraft.pending}
+                      onClick={() => void submitMaterials()}
+                    >
+                      保存所选材料
+                    </button>
+                  ) : null}
+                  <WorkMaterialReferences receipts={view.work_materials ?? []} compact />
                 </section>
 
-                <fieldset
-                  className="manual-fetch-card"
-                  disabled={
-                    seedConfirmed || terminal || writesUnavailable || isBusy ||
-                    seedConfirmationPending
-                  }
-                >
-                  <legend>还需要系统补充检索吗？</legend>
-                  <p>先选择检索偏好；确认研究描述后，再决定是否启动文献检索。</p>
-                  <div className="manual-fetch-options">
-                    <button
-                      type="button"
-                      aria-pressed={researchPreference === "deepfetch"}
-                      onClick={() => setResearchPreference("deepfetch")}
-                    >
-                      <b>使用 DeepFetch</b><small>补充文献检索</small>
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={researchPreference === "waiver"}
-                      onClick={() => setResearchPreference("waiver")}
-                    >
-                      <b>先不使用</b><small>确认 Seed 后独立 waiver</small>
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={researchPreference === "later"}
-                      onClick={() => setResearchPreference("later")}
-                    >
-                      <b>稍后决定</b><small>最终 Proposal 前选择</small>
-                    </button>
+                <div className="manual-fetch-card">
+                  <div className="manual-card-head">
+                    <b>AI 辅助生成 / 重写</b>
+                    <p>基于已继承目标、附带材料和当前填写内容，在后台生成结构化问题草稿。</p>
                   </div>
-                  <div className="manual-fetch-note">
-                    当前：{researchPreference === "deepfetch"
-                      ? "倾向使用 DeepFetch · 尚未启动"
-                      : researchPreference === "waiver"
-                        ? "倾向不使用 · 尚未形成 waiver"
-                        : "稍后决定 · 无 DeepFetch / waiver receipt"}
-                  </div>
-                </fieldset>
+                  <label className="library-scope">
+                    <input
+                      type="checkbox"
+                      checked={useDeepFetch}
+                      disabled={proposalConfirmed || terminal || writesUnavailable || isBusy || researchRunning}
+                      onChange={(event) => setUseDeepFetch(event.target.checked)}
+                    />
+                    同时运行文献检索（DeepFetch）
+                  </label>
+                  {onRequestAiDraft ? (
+                    <button
+                      type="button"
+                      disabled={proposalConfirmed || terminal || writesUnavailable || isBusy || researchRunning}
+                      onClick={() => void triggerAiDraft()}
+                    >
+                      {researchRunning || busyAction === "ai_draft" ? "AI 正在生成问题草稿…" : "AI 生成 / 重写问题草稿"}
+                    </button>
+                  ) : null}
+                  {view.research.deepfetch && view.research.deepfetch.status !== "not_started" ? (
+                    <p>{deepFetchCopy(view.research.deepfetch)}</p>
+                  ) : null}
+                  {view.research.deepfetch?.recent_events?.length ? (
+                    <ul className="manual-research-events" aria-label="检索进度">
+                      {view.research.deepfetch.recent_events.map((event) => (
+                        <li key={event.sequence}>
+                          [{event.status}] {event.label}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
               </div>
 
               {view.creation_basis ? <CreationUnderstanding basis={view.creation_basis} /> : null}
 
               <div className="manual-seed-divider">
-                <span>{seedConfirmed
-                  ? "精确 QuestionProposal · 四项必填，两项可选"
-                  : "如果你已经想清楚，也可以提前填写 · 以下六项仍然选填"}</span>
+                <span>研究问题详情（四项必填，两项可选 · 填完即可直接添加）</span>
               </div>
 
-              <div className="manual-proposal-source">
-                <b>{seedConfirmed ? "可编辑 QuestionProposal" : "Seed 阶段的可选结构化草稿"}</b>
-                <span>{authoritativeProposal?.status === "stale" ? "创建依据已变化，请复核并保存草案" : proposalDirty ? "本地编辑待同步" : "当前精确 Proposal 已同步"}</span>
-                <code>
-                  {authoritativeProposal && !proposalDirty
-                    ? `${authoritativeProposal.ref} · ${authoritativeProposal.hash.slice(0, 12)}`
-                    : "proposal identity · pending"}
-                </code>
-              </div>
-
-              <div className="manual-proposal-fields" aria-label="Formal Question 六字段 QuestionProposal">
+              <div className="manual-proposal-fields" aria-label="研究问题六字段表单">
                 {proposalFields.map((field) => {
-                  const required = seedConfirmed && requiredFields.includes(field.key);
+                  const required = requiredFields.includes(field.key);
                   const missing = proposalIssue?.key === field.key;
                   const common = {
                     "data-manual-proposal-field": field.key,
-                    "aria-label": seedConfirmed ? field.label : field.seedLabel,
+                    "aria-label": field.label,
                     "aria-required": required,
-                    "aria-invalid": seedConfirmed && missing,
+                    "aria-invalid": missing,
                     value: proposalDraft[field.key],
                     maxLength: questionFieldMaxLengths[field.key],
                     disabled:
                       proposalConfirmed || terminal || writesUnavailable ||
-                      seedConfirmationPending || proposalConfirmationPending ||
+                      proposalConfirmationPending ||
                       busyAction === "confirm" || closing,
                     placeholder: field.placeholder,
                     onChange: (
@@ -1403,8 +1138,7 @@ export function ManualCreation({
                         return;
                       }
                       if (
-                        seedConfirmed &&
-                        researchSatisfied &&
+                        view.research.basis_hash &&
                         questionComplete(proposalDraftRef.current)
                       ) {
                         void persistProposal();
@@ -1417,8 +1151,8 @@ export function ManualCreation({
                       key={field.key}
                     >
                       <span className="manual-proposal-field-head">
-                        <code>{field.key}</code>
-                        <span>{required ? "Proposal 必填" : seedConfirmed ? "Proposal 可选" : "Seed 可不填"}</span>
+                        <span>{field.label}</span>
+                        <span>{required ? "必填" : "可选"}</span>
                       </span>
                       {field.rows === 1 ? (
                         <input
@@ -1442,108 +1176,33 @@ export function ManualCreation({
               </div>
             </main>
 
-            <aside className="manual-side" aria-label="ManualCreation facts 与 Question Drafting Session">
-              <div className="manual-preseed">
-                <span className="manual-side-eyebrow">Creation facts · HC</span>
-                <h3>先冻结你的起点，<br />再开始共同起草。</h3>
-                <div className="manual-state-list">
-                  <div className="manual-state">
-                    <i>01</i><div><small>CREATION SEED</small><b>{seedDraft.trim() ? "可确认 · browser draft only" : "尚未确认 · 需要自然语言描述"}</b></div>
-                  </div>
-                  <div className="manual-state">
-                    <i>02</i><div><small>DEEPFETCH</small><b>{researchPreference === "later" ? "未决定 · 无 waiver" : `${researchPreference} · preference only`}</b></div>
-                  </div>
-                  <div className="manual-state">
-                    <i>03</i><div><small>QUESTION DRAFTING SESSION</small><b>等待 Seed confirmation receipt</b></div>
-                  </div>
-                </div>
-                <div className="manual-rule">
-                  <b>确认 Seed ≠ 创建 Question</b><br />
-                  Proposal confirmation、RM 内容接纳、RG identity 与 Stage 推进仍是不同事实。
-                </div>
-              </div>
-
+            <aside className="manual-side" aria-label="问题起草助手">
               <section
                 className="manual-session"
                 aria-labelledby="manual-session-title"
-                aria-hidden={!seedConfirmed}
                 data-testid="manual-drafting-session"
               >
                 <header className="manual-session-head">
                   <span className="manual-session-orb" aria-hidden="true" />
                   <div>
-                    <small>QUESTION DRAFTING SESSION</small>
-                    <b id="manual-session-title">一起整理研究问题</b>
-                    <span>{view.drafting_session.session_ref ?? "等待独立 Session identity"}</span>
+                    <small>研究助手</small>
+                    <b id="manual-session-title">一起完善这个问题</b>
                   </div>
                 </header>
-
-                <section className="manual-research-decision" aria-labelledby="manual-research-title">
-                  <div className="manual-research-head">
-                    <div><small>RESEARCH GATE · HC</small><b id="manual-research-title">DeepFetch 或独立 waiver</b></div>
-                    <span>{researchSatisfied ? "satisfied" : "required"}</span>
-                  </div>
-                  {deepFetchAccepted ? (
-                    <p className="manual-research-ready">✓ {deepFetchCopy(view.research.deepfetch)}</p>
-                  ) : waiverAccepted ? (
-                    <p className="manual-research-ready">✓ explicit waiver · {receiptCopy(view.research.waiver_receipt)}</p>
-                  ) : (
-                    <>
-                      <p>{deepFetchCopy(view.research.deepfetch)}</p>
-                      {view.research.deepfetch?.recent_events?.length ? (
-                        <ul className="manual-research-events" aria-label="DeepFetch 最近活动">
-                          {view.research.deepfetch.recent_events.map((event) => (
-                            <li key={event.sequence}>
-                              [{event.status}] {event.label}
-                            </li>
-                          ))}
-                        </ul>
-                      ) : null}
-                      <div className="manual-research-actions">
-                        <button
-                          ref={researchActionRef}
-                          type="button"
-                          disabled={
-                            !seedConfirmed || terminal || writesUnavailable || isBusy ||
-                            proposalConfirmationPending || researchRunning ||
-                            researchActionDispatched !== null
-                          }
-                          onClick={() => void startDeepFetch()}
-                        >
-                          {view.research.deepfetch && ["failed", "cancelled", "unavailable"].includes(view.research.deepfetch.status)
-                            ? "重新启动 DeepFetch"
-                            : "开始补充检索"}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={
-                            !seedConfirmed || terminal || writesUnavailable || isBusy ||
-                            proposalConfirmationPending || researchRunning ||
-                            researchActionDispatched !== null
-                          }
-                          onClick={() => void confirmWaiver()}
-                        >
-                          确认本次不运行 DeepFetch
-                        </button>
-                      </div>
-                      <small>失败、取消、默认项和无响应都不会产生 waiver。</small>
-                    </>
-                  )}
-                </section>
 
                 <div className="manual-session-transcript" ref={sessionTranscriptRef} aria-live="polite">
                   {view.drafting_session.turns.length ? view.drafting_session.turns.map((turn) => (
                     <article className={`manual-message ${turn.role}`} key={turn.turn_ref}>
-                      <small>{turn.role === "user" ? "你" : "Draft Agent"} · {turn.status ?? "completed"}</small>
+                      <small>{turn.role === "user" ? "你" : "研究助手"} · {turn.status ?? "completed"}</small>
                       <div style={{ whiteSpace: "pre-wrap" }}>{
                         turn.turn_ref === pendingReply?.turn_ref
-                          ? replyPreview?.text || turn.content || "正在准备回复…"
+                          ? replyPreview?.text || turn.content || "正在思考回复…"
                           : turn.content || (turn.status === "failed" ? "回复未能完成，请重试。" : "")
                       }</div>
                     </article>
                   )) : !pendingMessage ? (
                     <p className="manual-session-empty">
-                      Session 只消费已确认 Seed；讨论不会改写 Seed、确认 Proposal 或创建 Question。
+                      可以直接讨论问题表述、边界范围或补充检索，无需等待前置审批。
                     </p>
                   ) : null}
                   {pendingMessage && !pendingMessageProjected ? (
@@ -1553,27 +1212,27 @@ export function ManualCreation({
                         <div style={{ whiteSpace: "pre-wrap" }}>{pendingMessage.content}</div>
                       </article>
                       <article className="manual-message assistant">
-                        <small>Draft Agent</small>
-                        <div>正在准备回复…</div>
+                        <small>研究助手</small>
+                        <div>正在思考回复…</div>
                       </article>
                     </>
                   ) : null}
                 </div>
 
                 <div className="manual-session-compose">
-                  <label htmlFor="manual-session-input">继续讨论</label>
+                  <label htmlFor="manual-session-input">和助手讨论</label>
                   <div>
                     <textarea
                       ref={sessionInputRef}
                       id="manual-session-input"
-                      aria-label="在 Question Drafting Session 中发消息"
+                      aria-label="在问题起草助手中发消息"
                       value={messageDraft}
                       maxLength={draftingMessageMaxLength}
                       disabled={
                         !sessionReady || terminal || writesUnavailable || isBusy || Boolean(pendingMessage) ||
                         proposalConfirmationPending
                       }
-                      placeholder="讨论未知、答案形态、适用范围，或询问 DeepFetch 状态……"
+                      placeholder="讨论要解决的未知、适用范围，或让助手提出改进建议……"
                       onChange={(event) => setMessageDraft(event.target.value)}
                       onKeyDown={sendMessageOnEnter}
                     />
@@ -1592,24 +1251,6 @@ export function ManualCreation({
                   </div>
                   <small>Enter 发送 · Shift+Enter 换行</small>
                 </div>
-
-                <div className="manual-session-status">
-                  <span>{view.drafting_session.status}</span>
-                  <span>{view.drafting_session.turns.length} turns</span>
-                </div>
-                <div className="manual-session-boundary">
-                  <b>讨论不会改写已确认的 Seed。</b> 最终仍需确认精确 Proposal identity。
-                </div>
-                {proposalConfirmed ? (
-                  <details className="manual-owner-status">
-                    <summary>查看确认与 Owner 接纳状态</summary>
-                    <dl>
-                      <div><dt>HC Proposal</dt><dd>{receiptCopy(view.receipts.proposal_confirmation)}</dd></div>
-                      <div><dt>RM content</dt><dd>{receiptCopy(view.receipts.question_content)}</dd></div>
-                      <div><dt>RG identity</dt><dd>{receiptCopy(view.receipts.question_identity)}</dd></div>
-                    </dl>
-                  </details>
-                ) : null}
               </section>
             </aside>
           </div>
@@ -1625,50 +1266,17 @@ export function ManualCreation({
             disabled={terminal || proposalConfirmationPending || isBusy}
             onClick={() => void cancelCreation()}
           >
-            取消创建
+            取消
           </button>
-          {seedConfirmed ? (
-            <button
-              className="manual-edit-proposal quiet"
-              type="button"
-              disabled={
-                proposalConfirmed || terminal || writesUnavailable || isBusy ||
-                proposalConfirmationPending
-              }
-              onClick={toggleProposalEditor}
-            >
-              {proposalEditing ? "返回讨论" : "编辑问题草案"}
-            </button>
-          ) : null}
-          {!seedConfirmed ? (
-            <button
-              className="primary violet"
-              type="button"
-              disabled={
-                !seedDraft.trim() || terminal || writesUnavailable || isBusy ||
-                materialUnderstandingNeeded || !!referenceDraft.pending ||
-                seedDraft.trim().length > seedIntentMaxLength ||
-                materialDraft.files.length > maxAcceptedMaterialBindings ||
-                contentIssue(proposalDraft, false) !== null ||
-                seedConfirmationDispatched
-              }
-              onClick={() => void confirmSeed()}
-            >
-              {seedConfirmationPending || busyAction === "seed"
-                ? "正在确认研究描述…"
-                : "确认当前 Seed，开始讨论"}
-            </button>
-          ) : (
-            <button
-              className="primary confirm"
-              type="button"
-              data-manual-confirm-proposal
-              disabled={!canConfirmProposal}
-              onClick={() => void confirmProposal()}
-            >
-              {proposalConfirmed ? "问题已确认" : proposalConfirmationPending || busyAction === "confirm" ? "正在确认问题…" : "确认最终问题"}
-            </button>
-          )}
+          <button
+            className="primary confirm"
+            type="button"
+            data-manual-confirm-proposal
+            disabled={!canConfirmProposal}
+            onClick={() => void confirmProposal()}
+          >
+            {proposalConfirmed ? "问题已添加" : proposalConfirmationPending || busyAction === "confirm" ? "正在添加…" : "确认添加问题"}
+          </button>
         </footer>
       </section>
     </dialog>

@@ -177,9 +177,8 @@ def test_real_proposal_dispatch_keeps_quest_initialization_work_distinct(tmp_pat
     executable = _native_executable(tmp_path / "local-codex")
     executable.write_text(executable.read_text().replace(
         "if '--output-last-message' in sys.argv:\n",
-        "if 'BEGIN_FIRST_QUESTION_TASK' in prompt:\n"
-        "    value = {'proposal_fork_native_session_ref': 'local-proposal-child', 'result': {'content': "
-        + repr(QUESTION) + ", 'revision': None}}\n"
+        "if 'drafting the first Question directly in this single session' in prompt:\n"
+        "    value = {'content': " + repr(QUESTION) + ", 'revision': None}\n"
         "if '--output-last-message' in sys.argv:\n"))
     adapter = RecordingCompanion(tmp_path / "companion-provider", executable=str(executable))
     runtime = build_production_runtime(prepare_data_root(tmp_path / "runtime"),

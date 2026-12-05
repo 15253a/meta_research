@@ -60,9 +60,22 @@ class _AutonomousTransport(_ReasoningTransport):
 
     def generate_draft(self, request):
         native = self.call(request, "primary")
-        return replace(self.delegate.generate_draft(request), primary_session_ref=native)
+        draft = self.delegate.generate_draft(request)
+        scope = draft.draft.get("autonomous_scope")
+        if (
+            request.research_time_budget_revision not in (None, "unknown")
+            and isinstance(scope, dict)
+            and "research_time_basis" not in scope
+        ):
+            scope["research_time_basis"] = {
+                "decision": "continue",
+                "decision_rationale": "Remaining budget supports the autonomous creation checkpoint.",
+            }
+        return replace(draft, primary_session_ref=native)
 
     def finalize_draft(self, request, draft):
+        if self.delegate.checkpoints:
+            self.delegate.checkpoints[-1] = draft.draft
         return self.delegate.finalize_draft(request, draft)
 
     def decide_after_deepfetch(self, request, checkpoint, facts, summary):
@@ -71,7 +84,20 @@ class _AutonomousTransport(_ReasoningTransport):
 
     def resume_after_autonomous_creation(self, request, checkpoint, creation_result):
         self.call(request, "autonomous-resume")
-        return self.delegate.resume_after_autonomous_creation(request, checkpoint, creation_result)
+        result = self.delegate.resume_after_autonomous_creation(
+            request, checkpoint, creation_result
+        )
+        transition = result.next_cycle_proposal
+        if (
+            request.research_time_budget_revision not in (None, "unknown")
+            and isinstance(transition, dict)
+            and "research_time_basis" not in transition
+        ):
+            transition["research_time_basis"] = {
+                "decision": "continue",
+                "decision_rationale": "Remaining budget supports the next bounded cycle.",
+            }
+        return result
 
 
 def test_actual_reasoning_summary_and_creation_resumes_keep_distinct_exact_jobs(tmp_path):

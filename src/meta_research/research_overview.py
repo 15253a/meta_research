@@ -282,7 +282,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
                 ctx = connection.execute(
                     text(
                         "SELECT context_ref, decision, decided_at FROM hc_quest_completion_contexts "
-                        "WHERE json_extract(source_json, '$.outcome_ref')=:ref ORDER BY decided_at DESC LIMIT 1"
+                        "WHERE json_extract(source_json, '$.scientific_outcome_ref')=:ref ORDER BY decided_at DESC LIMIT 1"
                     ),
                     {"ref": outcome_ref},
                 ).first()

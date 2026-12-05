@@ -176,11 +176,10 @@ class CodexCompanionAdapter(
                           / kwargs["operation_name"] / "invocation.json")
             if not invocation.exists():
                 from meta_research.companion_native_handoff import ensure_companion_native_handoff
-                from meta_research.protected_creation_runtime import ProtectedCreationError
                 from meta_research.semantic_mcp import SemanticMcpError
                 try:
                     ensure_companion_native_handoff(self, binding, native)
-                except (OwnerConflict, ProtectedCreationError, SemanticMcpError) as error:
+                except (OwnerConflict, SemanticMcpError) as error:
                     raise IdeaSkillUnavailable(error.code) from error
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     raise IdeaSkillUnavailable("companion_native_handoff_invalid") from error
@@ -192,10 +191,11 @@ class CodexCompanionAdapter(
             self._request_durable_job_stop(target_ref)
         except IdeaSkillUnavailable:
             ok = False
+        cancel_result: object = None
         cancel_runner = getattr(self._runner, "cancel_job", None)
         if callable(cancel_runner):
             try:
-                cancel_runner(target_ref)
+                cancel_result = cancel_runner(target_ref)
             except IdeaSkillUnavailable:
                 ok = False
         if is_durable:
@@ -203,6 +203,14 @@ class CodexCompanionAdapter(
                 if not self._reconcile_cancelled_job_spools(target_ref):
                     ok = False
             except IdeaSkillUnavailable:
+                ok = False
+        else:
+            operation_root = (
+                self._workspace
+                / "provider-operations"
+                / canonical_hash({"job_ref": target_ref})
+            )
+            if operation_root.exists() and cancel_result is not True:
                 ok = False
         return ok
 
@@ -507,13 +515,11 @@ class CodexCompanionAdapter(
 
     def synthesize_first_question(self, request: FirstQuestionSynthesisRequest) -> FirstQuestionSynthesisResult:
         instructions = first_creation_instructions()
-        child_schema = {"type": "object", "additionalProperties": False, "properties": {
+        schema = {"type": "object", "additionalProperties": False, "properties": {
             "content": _proposal_schema(), "revision": revision_schema(references=request.basis.get("input_identity") is not None) if request.literature_snapshot is not None else {"type": "null"}},
             "required": ["content", "revision"]}
-        schema = {"type": "object", "additionalProperties": False, "properties": {
-            "proposal_fork_native_session_ref": {"type": "string", "minLength": 1},
-            "result": child_schema}, "required": ["proposal_fork_native_session_ref", "result"]}
-        child_prompt = (
+        prompt = (
+            "You are the persistent Companion drafting the first Question directly in this single session. "
             "Read the small exact context projection through context_files (real host paths). "
             "Mounted server material_references remain directly accessible read-only on the host and through the granted MCP material tools and scoped Readers. "
             "Preserve the prepared basis and source selection. "
@@ -526,15 +532,7 @@ class CodexCompanionAdapter(
             "No Owner writes, receipts, human confirmation, or invented Quest Run.\n"
             + _canonical_json({"instruction_bundle": instructions, "draft": request.draft,
                 "prepared_basis": {key: request.basis[key] for key in ("basis_ref", "basis_hash", "kind")},
-                "sealed_context": request.context, "output_schema": child_schema})
-        )
-        prompt = (
-            "You are the persistent Companion. Call spawn_agent exactly once with fork_context=true for a fresh short-lived first Question drafter. "
-            "Its short message points to BEGIN_FIRST_QUESTION_TASK through END_FIRST_QUESTION_TASK in inherited context. "
-            "Save the actual child identifier returned by spawn, wait for its final result, validate it against the schema, "
-            "and return {proposal_fork_native_session_ref,result}. Do not reuse an old proposal child. "
-            "Keep the current parent session. The child owns content only.\nBEGIN_FIRST_QUESTION_TASK\n"
-            + child_prompt + "\nEND_FIRST_QUESTION_TASK"
+                "sealed_context": request.context, "output_schema": schema})
         )
         try:
             identity, work = None, None
@@ -551,10 +549,10 @@ class CodexCompanionAdapter(
                     workspace_binding=self._creation_workspace(request))
             from jsonschema import Draft202012Validator
             Draft202012Validator(schema).validate(raw)
-            if native_ref is None or raw["proposal_fork_native_session_ref"] == native_ref:
+            if not isinstance(native_ref, str) or not native_ref:
                 raise DraftingUnavailable("companion_proposal_fork_invalid")
-            return FirstQuestionSynthesisResult(_validated_question(raw["result"]["content"]), "codex_companion_fork",
-                native_ref, raw["proposal_fork_native_session_ref"], raw["result"]["revision"], identity, work)
+            return FirstQuestionSynthesisResult(_validated_question(raw["content"]), "codex_companion_root",
+                native_ref, None, raw["revision"], identity, work)
         except IdeaSkillUnavailable as error:
             raise DraftingUnavailable(error.code) from error
 

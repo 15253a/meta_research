@@ -2902,6 +2902,8 @@ class CodexIdeaSkillAdapter:
         else:
             argv.extend(["resume", native_session_ref, "-"])
         try:
+            if isinstance(runner, _CancellableProcessRunner) and shutil.which(self._executable) is None:
+                raise IdeaSkillUnavailable("codex_cli_unavailable")
             try:
                 argv = live_native_argv(
                     argv,

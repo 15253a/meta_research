@@ -44,18 +44,17 @@ def test_baseline_and_stage_history_return_directly_callable_cross_quest_readers
     follow(runtime, channel, json.loads(envelope["text"])["content_reader"])
 
 
-def test_human_input_and_guidance_readers_preserve_source_quest(tmp_path):
+def test_human_guidance_readers_preserve_source_quest_and_materials_reject_foreign(tmp_path):
     runtime = _build_runtime(tmp_path / "runtime")
     try:
         current, _ = _accept_root_question(runtime, "current")
         other, _ = _accept_root_question(runtime, "other")
         human = runtime.owners.human_collaboration
-        human.submit_research_input(quest_ref=other, text_content="A specific negative observation.", idempotency_key="input")
         human.submit_human_guidance(quest_ref=other, original_text="Retain the negative result.", idempotency_key="guide")
         channel = _channel(runtime, _external_context(_scope(runtime, quest_ref=current)))
-        inputs_page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="inputs", source_quest_ref=other))
-        original = follow(runtime, channel, inputs_page["items"][0]["reader"])
-        assert json.loads(original["text"])["text"] == "A specific negative observation."
+        foreign_materials = _call(runtime, channel, "human_interaction.read", entry_kind="materials", source_quest_ref=other)
+        assert foreign_materials["isError"]
+        assert foreign_materials["structuredContent"]["code"] == "content_quest_not_authorized"
         guidance = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="guidance", source_quest_ref=other))
         exact = follow(runtime, channel, guidance["items"][0]["reader"])
         assert "Retain the negative result." in exact["text"]

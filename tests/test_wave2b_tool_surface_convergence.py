@@ -237,13 +237,12 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
     try:
         hc = runtime.owners.human_collaboration
         ar = runtime.owners.agent_runtime
-        # Seed 2 proactive inputs
-        for idx in range(2):
-            hc.submit_research_input(
-                quest_ref=quest,
-                text_content=f"Proactive human observation {idx} on biosignal calibration.",
-                idempotency_key=f"hi-input-{idx}",
-            )
+        # Seed additional guidance so guidance cursor has 2+ items
+        extra_guide = hc.submit_human_guidance(
+            quest_ref=quest,
+            original_text="Proactive guidance observation on biosignal calibration.",
+            idempotency_key="hi-extra-guide",
+        )
         # Seed 2 human requests with 2 responses on req-1 so we can paginate every kind with limit=1
         idea_scope = _scope(runtime, quest_ref=quest, run_ref="hi-idea-run", root_ref="hi-idea-sess")
         channel = _channel(runtime, _external_context(idea_scope))
@@ -314,18 +313,9 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         assert exact_resp["offset_unit"] == "utf8_bytes"
         assert json.loads(exact_resp["text"])["response"]["response_ref"] == resp_p1["items"][0]["response_ref"]
 
-        # 3. entry_kind="inputs" paginated via opaque cursor
-        inp_p1 = _accepted(
-            _call(gw, channel.connection.token, "human_interaction.read", {"entry_kind": "inputs", "limit": 1})
-        )
-        assert len(inp_p1["items"]) == 1 and inp_p1["next_cursor"] is not None
-        inp_p2 = _accepted(
-            _call(gw, channel.connection.token, "human_interaction.read", {
-                "entry_kind": "inputs", "limit": 1, "cursor": inp_p1["next_cursor"],
-            })
-        )
-        assert len(inp_p2["items"]) == 1
-        assert inp_p2["items"][0]["input_ref"] != inp_p1["items"][0]["input_ref"]
+        # 3. Removed entry_kind="inputs" fails closed with schema/parameter error
+        inp_removed = _call(gw, channel.connection.token, "human_interaction.read", {"entry_kind": "inputs", "limit": 1})
+        assert inp_removed["isError"] is True
 
         # 4. entry_kind="guidance" + exact guidance read
         guide_p1 = _accepted(
@@ -335,7 +325,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         exact_guide = _accepted(_call(gw, channel.connection.token, "tools.call", guide_p1["items"][0]["reader"]))
         assert exact_guide["offset_unit"] == "utf8_bytes"
         guide_doc = json.loads(exact_guide["text"])
-        assert guide_doc["constraint_ref"] == guide["constraint_ref"]
+        assert guide_doc["constraint_ref"] == extra_guide["constraint_ref"]
 
         # 5. entry_kind="treatments" paginated via opaque cursor + exact treatment read
         tr_p1 = _accepted(
@@ -362,9 +352,13 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         assert json.loads(exact_tr["text"]) in observed_treatments
 
         # Stale cursor detection after Owner mutation
-        hc.submit_research_input(quest_ref=quest, text_content="Late input invalidates cursor.", idempotency_key="late")
+        gd_p1_cursor = _accepted(
+            _call(gw, channel.connection.token, "human_interaction.read", {"entry_kind": "guidance", "limit": 1})
+        )["next_cursor"]
+        assert gd_p1_cursor is not None
+        hc.submit_human_guidance(quest_ref=quest, original_text="Late guidance invalidates cursor.", idempotency_key="late")
         stale = _call(gw, channel.connection.token, "human_interaction.read", {
-            "entry_kind": "inputs", "limit": 1, "cursor": inp_p1["next_cursor"],
+            "entry_kind": "guidance", "limit": 1, "cursor": gd_p1_cursor,
         })
         assert stale["isError"] is True
         assert stale["structuredContent"]["code"] == "research_query_changed"
@@ -1207,30 +1201,31 @@ def test_7_cursor_hardening_staleness_and_contradictory_human_selectors(tmp_path
                 idempotency_key=f"m2-req-{idx}",
             )
             req_ref = opened["request_ref"]
-            hc.submit_research_input(
-                quest_ref=quest_ref,
-                text_content=f"M2 input {idx}",
-                idempotency_key=f"m2-inp-{idx}",
-            )
         guide = hc.submit_human_guidance(
             quest_ref=quest_ref,
             original_text="M2 guidance",
             strength=3,
             idempotency_key="m2-guide-1",
         )
+        hc.submit_human_guidance(
+            quest_ref=quest_ref,
+            original_text="M2 guidance 2",
+            strength=3,
+            idempotency_key="m2-guide-2",
+        )
 
         # (a) Oversized offset=10**20 cursor returns clean research_cursor_invalid (NEVER semantic_operation_failed!)
         huge_err = _call(gw, channel.connection.token, "human_interaction.read", {
-            "entry_kind": "inputs",
-            "cursor": _raw_cur({"v": 1, "offset": 10**20, "query_revision": "r", "entry_kind": "inputs"}),
+            "entry_kind": "guidance",
+            "cursor": _raw_cur({"v": 1, "offset": 10**20, "query_revision": "r", "entry_kind": "guidance"}),
         })
         assert huge_err["isError"] is True
         assert huge_err["structuredContent"]["code"] == "research_cursor_invalid"
 
         # (b) Revision-less tampered cur1_ cursor is rejected (cannot bypass staleness!)
         no_rev_err = _call(gw, channel.connection.token, "human_interaction.read", {
-            "entry_kind": "inputs",
-            "cursor": _raw_cur({"v": 1, "offset": 1, "entry_kind": "inputs"}),
+            "entry_kind": "guidance",
+            "cursor": _raw_cur({"v": 1, "offset": 1, "entry_kind": "guidance"}),
         })
         assert no_rev_err["isError"] is True
         assert no_rev_err["structuredContent"]["code"] == "research_help_cursor_invalid"
@@ -1258,8 +1253,8 @@ def test_7_cursor_hardening_staleness_and_contradictory_human_selectors(tmp_path
         }))["items"][0]
         guide_version_ref = guide_item["reader"]["arguments"]["version_ref"]
         for bad_combo in (
-            {"entry_kind": "inputs", "request_ref": req_ref},
-            {"entry_kind": "inputs", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
+            {"entry_kind": "materials", "request_ref": req_ref},
+            {"entry_kind": "materials", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
             {"entry_kind": "requests", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
             {"entry_kind": "guidance", "request_ref": req_ref},
             {"entry_kind": "treatments", "request_ref": req_ref},

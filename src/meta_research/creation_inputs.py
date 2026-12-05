@@ -126,11 +126,12 @@ def material_snapshot(human, anchor):
          "source": item["source"], "description": item["description"]}
         for submission in human.query_work_materials(anchor.receiver_kind, anchor.ref)
         for item in submission["references"]
+        if item.get("visible_to_agents", True)
     ]
     return MaterialSet(anchor, tuple(sorted(references, key=lambda item: item["reference_ref"])))
 
 
-def require_anchor(human, anchor, *, require_open=False):
+def require_anchor(human, anchor, *, require_open=False, allow_draft_change=False):
     with human._database.read() as connection:
         if anchor.kind == "quest_initialization":
             row = human._require_initialization(connection, anchor.ref)
@@ -141,15 +142,15 @@ def require_anchor(human, anchor, *, require_open=False):
             row = human._manual_creation._require_context(connection, anchor.ref)
             current, expected = row.generation, anchor.generation
             closed = row.terminal_decision is not None
-    if current != expected:
+    if current != expected and not (anchor.kind == "quest_initialization" and allow_draft_change):
         raise OwnerConflict("creation_input_stale")
     if require_open and closed:
         raise OwnerConflict("material_receiver_closed")
 
 
-def require_identity(human, identity):
+def require_identity(human, identity, *, allow_draft_change=False):
     anchor = identity.anchor
-    require_anchor(human, anchor)
+    require_anchor(human, anchor, allow_draft_change=allow_draft_change)
     inputs = material_snapshot(human, anchor)
     if inputs.set_hash != identity.material_set_hash:
         raise OwnerConflict("creation_input_stale")

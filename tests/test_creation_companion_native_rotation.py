@@ -175,6 +175,8 @@ def test_actual_creation_late_result_after_rebuild_cannot_replace_current_native
 
 
 def test_actual_codex_creation_prompt_has_only_prior_history_paths_after_new(tmp_path):
+    from provider_supervisor_support import closed_tree_fixture
+
     calls = []
 
     class CreationRunner:
@@ -182,8 +184,10 @@ def test_actual_codex_creation_prompt_has_only_prior_history_paths_after_new(tmp
             native = argv[argv.index("resume") + 1] if "resume" in argv else f"codex-creation-{len(calls) + 1}"
             calls.append((job_ref, argv, input_text))
             Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps({"reply": "Creation reply."}), encoding="utf-8")
-            return subprocess.CompletedProcess(argv, 0,
+            completed = subprocess.CompletedProcess(argv, 0,
                 stdout=json.dumps({"type": "thread.started", "thread_id": native}), stderr="")
+            completed.process_tree = closed_tree_fixture()
+            return completed
 
     adapter = CodexCompanionAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=CreationRunner())
     runtime = _runtime_with_companion_adapter(tmp_path / "runtime", adapter)
@@ -191,12 +195,15 @@ def test_actual_codex_creation_prompt_has_only_prior_history_paths_after_new(tmp
     try:
         human = runtime.owners.human_collaboration
         opened = human.create_quest({}, "actual-codex-open")
-        opened = human.deliver_initialization_materials(opened["initialization_id"], {
-            "expected_draft_revision": opened["quest_draft"]["revision"],
-            "expected_draft_hash": opened["quest_draft"]["hash"], "submission_ref": "actual-codex-material",
-            "complete": True, "folder": False, "locator": None,
-            "files": [{"relative_path": "original.txt", "content_base64": base64.b64encode(b"Preserve the actual creation material.").decode()}],
-        }, "actual-codex-material")
+        receiver = human.material_receiver("creation", opened["initialization_id"])
+        uploaded_cmd = {
+            "receiver": receiver,
+            "selections": [],
+            "uploads": [{"relative_path": "original.txt", "media_type": "text/plain", "content_base64": base64.b64encode(b"Preserve the actual creation material.").decode()}],
+            "description": "actual-codex-material",
+        }
+        human.register_work_materials(anchor_kind="creation", anchor_ref=opened["initialization_id"], command=uploaded_cmd, idempotency_key="actual-codex-material")
+        opened = human.query_quest_creation(opened["initialization_id"])
         _send(human, opened, "Old conversation omitted from fresh prompt.", "actual-codex-old")
         assert human.process_drafting_once()
         first_turn = human.query_quest_creation(opened["initialization_id"])["intent_session"]["turns"][-1]
@@ -219,10 +226,8 @@ def test_actual_codex_creation_prompt_has_only_prior_history_paths_after_new(tmp
         assert descriptor["workspace_ref"] == view["intent_session"]["workspace_ref"]
         assert draft["companion_context"]["native_session_generation"] == 2
         assert view["quest_draft"] == opened["quest_draft"]
-        assert {key: value for key, value in draft.items() if key != "companion_context"} == opened["quest_draft"]["value"]
-        assert f"current_draft_hash={opened['quest_draft']['hash']}" in prompt
-        material, = draft["material_manifest"]["entries"]
-        assert material["workspace_ref"] == descriptor["workspace_ref"]
-        assert (binding.directory / material["path"]).read_bytes() == b"Preserve the actual creation material."
+        assert len(view["work_materials"]) == 1
+        uploaded_path = Path(view["work_materials"][0]["references"][0]["source"]["absolute_path"])
+        assert uploaded_path.read_bytes() == b"Preserve the actual creation material."
     finally:
         runtime.close()

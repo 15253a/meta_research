@@ -477,13 +477,33 @@ def test_legacy_asset_page_labels_unselected_without_inferring_current(tmp_path)
     )
     database = runtime.data_root.database
     runtime.close()
+    from alembic import command
+    from alembic.config import Config
+    from importlib.resources import files
+    from sqlalchemy import URL, create_engine, event
+    from meta_research.migration import _begin_migration_transaction, _configure_migration_sqlite
+
     with sqlite3.connect(database) as connection:
+        head_rev = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
         connection.execute("DROP TABLE rm_asset_changes")
         connection.execute("DROP TABLE rm_asset_version_lifecycle")
         connection.execute("DROP TABLE rm_asset_lifecycle")
         connection.execute(
             "UPDATE alembic_version SET version_num='0059_research_environments'"
         )
+    engine = create_engine(URL.create("sqlite+pysqlite", database=str(database)), future=True)
+    event.listen(engine, "connect", _configure_migration_sqlite)
+    event.listen(engine, "begin", _begin_migration_transaction)
+    config = Config()
+    config.set_main_option("script_location", str(files("meta_research.migrations")))
+    try:
+        with engine.connect() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "0060_asset_lifecycle")
+    finally:
+        engine.dispose()
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE alembic_version SET version_num = ?", (head_rev,))
     migrated = _runtime(path)
     try:
         call = channel(migrated, question, generation=2)
@@ -494,7 +514,9 @@ def test_legacy_asset_page_labels_unselected_without_inferring_current(tmp_path)
         assert item["asset"]["receipt"] == asset.as_public_dict()["receipt"]
         assert item["asset"]["lifecycle_state"] == "unselected"
         assert item["lifecycle"]["current_version_ref"] is None
-        assert item["lifecycle"]["versions"][0]["state"] == "unselected"
+        assert item["lifecycle"]["state"] == "unselected"
+        lifecycle_detail = call("research_memory.assets.lifecycle", version_ref=asset.version_ref)["structuredContent"]
+        assert lifecycle_detail["versions"][0]["state"] == "unselected"
         assert (
             call(
                 "research_memory.content.read", source_ref=asset.version_ref,
@@ -511,7 +533,7 @@ def test_current_full_conformance_accepts_the_expanded_asset_operation_catalog(
     from test_harness_full_conformance import _runtime, _full_request
     from meta_research.harness import FULL_CONFORMANCE_V2
 
-    runtime, _, _ = _runtime(tmp_path / "asset-catalog-conformance")
+    runtime, _ = _runtime(tmp_path / "asset-catalog-conformance")
     try:
         admitted = runtime.harnesses.start_full_conformance(_full_request())
         assert admitted.contract_ref == FULL_CONFORMANCE_V2

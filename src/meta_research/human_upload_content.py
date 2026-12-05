@@ -21,45 +21,6 @@ def _document(value, code):
     return result
 
 
-def _guidance_uploads(human, connection, quest_ref, source_ref, version_ref):
-    from meta_research.owners.human_collaboration_ladder import guidance_binding_from_row
-
-    row = connection.execute(text(
-        "SELECT * FROM hc_soft_constraints WHERE constraint_ref=:ref AND scope_ref=:scope"),
-        {"ref": source_ref, "scope": "quest:" + quest_ref}).first()
-    if row is None:
-        raise OwnerConflict("content_source_unbound")
-    binding = guidance_binding_from_row(row)
-    if binding["guidance_hash"] != version_ref:
-        raise OwnerConflict("content_version_unbound")
-    rows = connection.execute(text(
-        "SELECT s.command_json,s.command_hash,s.receiver_json,s.idempotency_key,"
-        "c.command_kind,c.request_hash,c.result_ref FROM hc_work_material_submissions s "
-        "LEFT JOIN hc_collaboration_commands c ON c.idempotency_key=s.idempotency_key "
-        "WHERE s.anchor_kind='guidance' AND s.anchor_ref=:ref AND s.state='ready' "
-        "ORDER BY s.created_at,s.submission_ref"), {"ref": source_ref}).all()
-    uploads = []
-    for saved in rows:
-        command = _document(saved.command_json, "material_receipt_invalid")
-        receiver = _document(saved.receiver_json, "material_receipt_invalid")
-        if (canonical_hash(command) != saved.command_hash or command.get("receiver") != receiver
-                or receiver.get("quest_ref") != quest_ref
-                or saved.idempotency_key != row.idempotency_key or saved.result_ref != source_ref):
-            raise OwnerConflict("material_receipt_invalid")
-        if row.source_proposal_ref is None:
-            expected = canonical_hash({"scope_ref": row.scope_ref, "guidance": binding["guidance"],
-                "work_materials": command})
-            if saved.command_kind != "guidance_submit" or saved.request_hash != expected:
-                raise OwnerConflict("material_receipt_invalid")
-        elif (saved.command_kind != "proposal_to_constraint"
-                or binding["guidance"].get("work_materials") != command):
-            # Converted guidance already binds the whole confirmed material
-            # command in the verified guidance hash, including its uploads.
-            raise OwnerConflict("material_receipt_invalid")
-        uploads.extend(command.get("uploads", []))
-    return uploads, "material_receipt_invalid"
-
-
 def _response_uploads(human, connection, quest_ref, source_ref, version_ref):
     response_row = connection.execute(text(
         "SELECT request_ref,command_hash FROM hc_human_request_responses WHERE response_ref=:ref"),
@@ -101,13 +62,9 @@ def _response_uploads(human, connection, quest_ref, source_ref, version_ref):
 def _uploads(human, *, quest_ref, source_ref, version_ref):
     database = getattr(human, "_database", None)
     if database is None:
-        code = "material_receipt_invalid" if source_ref.startswith("soft_constraint_") else "human_response_spool_invalid"
-        return [], code
+        return [], "human_response_spool_invalid"
     with database.read_snapshot() as connection:
-        if source_ref.startswith("soft_constraint_"):
-            uploads, code = _guidance_uploads(human, connection, quest_ref, source_ref, version_ref)
-        else:
-            uploads, code = _response_uploads(human, connection, quest_ref, source_ref, version_ref)
+        uploads, code = _response_uploads(human, connection, quest_ref, source_ref, version_ref)
     paths = set()
     for item in uploads:
         if (not isinstance(item, dict) or not isinstance(item.get("relative_path"), str)

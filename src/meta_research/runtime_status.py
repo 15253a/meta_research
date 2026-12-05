@@ -173,6 +173,59 @@ class RuntimeStatusReader:
                     reason = '当前实验任务等待人机协作条件，可在「需要你」中查看并回应'
                 elif state == 'waiting':
                     reason = '等待当前任务的继续条件；详情中可查看具体原因'
+            pending_quest_completion = None
+            if foreground is not None and foreground['stage'] == 'reasoning':
+                with query_section('pending_quest_completion'):
+                    existing_tables = {
+                        row[0]
+                        for row in c.execute(
+                            text(
+                                "SELECT name FROM sqlite_master WHERE type='table' "
+                                "AND name IN ('rg_quest_goal_heads','rg_reasoning_outcome_decisions','hc_quest_completion_contexts')"
+                            )
+                        ).all()
+                    }
+                    if {
+                        'rg_quest_goal_heads',
+                        'rg_reasoning_outcome_decisions',
+                        'hc_quest_completion_contexts',
+                    } <= existing_tables:
+                        head_status = c.execute(
+                            text("SELECT status FROM rg_quest_goal_heads WHERE quest_ref=:q"),
+                            {'q': foreground['quest_ref']},
+                        ).scalar_one_or_none()
+                        if head_status == 'open':
+                            cand = c.execute(
+                                text('''
+                                    SELECT d.outcome_ref, d.transition_ref, d.request_ref
+                                    FROM rg_reasoning_outcome_decisions d
+                                    JOIN ae_stage_run_requests q ON q.request_ref = d.request_ref
+                                    WHERE q.quest_ref = :quest_ref AND q.cycle_ref = :cycle_ref
+                                      AND q.epoch = :epoch AND q.stage = 'reasoning'
+                                      AND d.transition_kind = 'candidate_completion'
+                                      AND d.decision = 'accepted'
+                                    ORDER BY d.decided_at DESC, d.decision_ref DESC LIMIT 1
+                                '''),
+                                scope,
+                            ).mappings().first()
+                            if cand is not None:
+                                ctx = c.execute(
+                                    text('''
+                                        SELECT context_ref, decision
+                                        FROM hc_quest_completion_contexts
+                                        WHERE candidate_completion_ref=:cand_ref
+                                        ORDER BY created_at DESC LIMIT 1
+                                    '''),
+                                    {'cand_ref': cand['transition_ref']},
+                                ).mappings().first()
+                                if ctx is None or ctx['decision'] != 'rejected':
+                                    pending_quest_completion = {
+                                        'quest_ref': foreground['quest_ref'],
+                                        'source_outcome_ref': cand['outcome_ref'],
+                                        'candidate_completion_ref': cand['transition_ref'],
+                                        'context_ref': None if ctx is None else ctx['context_ref'],
+                                        'decision': None if ctx is None else ctx['decision'],
+                                    }
             observed_at = datetime.now(timezone.utc).isoformat()
             result = {
                 'schema_ref': 'meta-research/runtime-status/v1',
@@ -184,6 +237,7 @@ class RuntimeStatusReader:
                 'pending_requests': pending_requests,
                 'foreground': None if foreground is None else dict(foreground),
                 'autonomous_deepfetch': autonomous_deepfetch,
+                'pending_quest_completion': pending_quest_completion,
             }
             result['query_diagnostics'] = timing.public()
             return result

@@ -43,7 +43,7 @@ def test_requested_copy_is_independent_bounded_and_replay_preserves_edits(tmp_pa
             human, roots = runtime.owners.human_collaboration, runtime.root_workspaces
             gateway = runtime.harnesses._gateway
             work = roots.protected_creation(binding, human.creation_material_snapshot(anchor), operation_ref="native-copy")
-            assert work.runtime is None
+            assert not hasattr(work, "runtime")
             assert work.execution_binding["runtime_contract"] == "host-direct-v1"
             with pytest.raises(OwnerConflict, match="protected_creation_unknown_outcome"):
                 work.seal()
@@ -58,6 +58,7 @@ def test_requested_copy_is_independent_bounded_and_replay_preserves_edits(tmp_pa
             default_ops = {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, access.token)}
             assert {op for op in CREATION_MATERIAL_OPERATION_IDS if not op.endswith(".reconcile")} <= default_ops
             assert set(CREATION_MATERIAL_OPERATION_IDS) <= {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, access.token, include_reconcile=True)}
+            assert "effects.reconcile" in {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, access.token, include_reconcile=True)}
             class Connection:
                 token = access.token
             connection = Connection()
@@ -77,7 +78,7 @@ def test_requested_copy_is_independent_bounded_and_replay_preserves_edits(tmp_pa
             assert completed.stdout.strip() == "25"
             assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **args)) == receipt
             assert copied.read_bytes() == b"print(5 * 5)\n"
-            assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[3], effect_id="copy-trial")) == receipt
+            assert _value(_call(gateway, connection, "effects.reconcile", effect_id="copy-trial", operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == receipt
             large = next(item for item in listing["entries"] if item["name"] == "large.bin")
             denied = _call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **{**args,
                 "effect_id": "large", "path": "large.bin", "observation_ref": large["observation"]["observation_ref"]})
@@ -115,7 +116,7 @@ def test_native_symlink_cannot_redirect_trusted_copy_to_original(tmp_path):
                 path="", observation_ref=listing["entries"][0]["observation"]["observation_ref"])
             assert copied["isError"]
             assert "creation_work_unsafe" in str(copied)
-            assert _value(_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[3], effect_id="unsafe"))["state"] == "failed"
+            assert _value(_call(gateway, Connection(), "effects.reconcile", effect_id="unsafe", operation_id=CREATION_MATERIAL_OPERATION_IDS[2]))["state"] == "failed"
             assert source.read_text() == "protected"
             work.fail()
     finally:

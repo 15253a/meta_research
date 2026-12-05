@@ -91,21 +91,30 @@ def test_literature_directory_original_and_reading_bindings_are_navigable(tmp_pa
         runtime.close()
 
 
-def test_human_input_directory_asset_is_reachable_from_history(tmp_path):
+def test_human_guidance_work_material_is_reachable_from_history(tmp_path):
+    from pathlib import Path
     runtime = _make(tmp_path / "runtime")
     try:
         q = SimpleNamespace(**_confirm_direct_quest(runtime))
-        binding = _directory_asset(runtime, tmp_path, q.quest_ref, "human-observations")
-        accepted = runtime.owners.human_collaboration.submit_research_input(quest_ref=q.quest_ref,
-            text_content="Keep the original and appendix.", asset_bindings=[binding.as_dict()], idempotency_key="input")
+        original_dir = tmp_path / "human-observations"
+        original_dir.mkdir()
+        (original_dir / "raw.txt").write_text("Keep the original and appendix.")
+        selection = runtime.root_workspaces.server_files.inspect(str(original_dir), description="Appendix notes")
+        accepted = runtime.owners.human_collaboration.submit_human_guidance(
+            quest_ref=q.quest_ref,
+            original_text="Keep the original and appendix.",
+            work_materials={"receiver": {"kind": "quest", "quest_ref": q.quest_ref}, "selections": [selection], "description": "Appendix notes"},
+            idempotency_key="guidance-with-dir",
+        )
         channel = _channel(runtime, _external_context(_scope(runtime, quest_ref=q.quest_ref)))
-        listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="inputs"))
-        reader = listing["items"][0]["reader"]
-        exact = json.loads(_accepted(_call(runtime, channel, reader["operation_id"], **reader["arguments"]))["text"])
-        assert exact["input_ref"] == accepted["input_ref"]
-        returned = exact["asset_bindings"][0]
-        assert returned["version_ref"] == binding.version_ref
-        _assert_directory_content(runtime, channel, {"source_ref": returned["version_ref"], "version_ref": returned["version_ref"]})
+        listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials"))
+        ref = listing["items"][0]["reference_ref"]
+        assert ref == accepted["work_materials"][0]["references"][0]["reference_ref"]
+        directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=ref))
+        assert [entry["path"] for entry in directory["entries"]] == ["raw.txt"]
+        read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=ref,
+            path="raw.txt", observation_ref=directory["entries"][0]["observation"]["observation_ref"], byte_limit=1000))
+        assert read["text"] == "Keep the original and appendix."
     finally:
         runtime.close()
 
@@ -169,7 +178,7 @@ def test_human_request_uploaded_reply_is_readable_by_a_later_history_reader(tmp_
         runtime.close()
 
 
-@pytest.mark.parametrize("kind", ["guidance", "input"])
+@pytest.mark.parametrize("kind", ["guidance", "quest_guidance"])
 def test_human_guidance_and_input_original_directories_are_reachable_from_history(tmp_path, kind):
     runtime = _make(tmp_path / "runtime")
     try:
@@ -180,51 +189,36 @@ def test_human_guidance_and_input_original_directories_are_reachable_from_histor
         source.mkdir()
         (source / "raw.txt").write_text("An original human observation.")
         (source / "notes.txt").write_text("A limitation supplied by the human.")
-        command = {"receiver": human.current_material_receiver(q.quest_ref),
+        receiver = human.current_material_receiver(q.quest_ref) if kind == "guidance" else {"kind": "quest", "quest_ref": q.quest_ref}
+        command = {"receiver": receiver,
             "selections": [runtime.root_workspaces.server_files.inspect(str(source))],
             "description": "Keep both files accessible for this Quest.",
             "uploads": [{"relative_path": "measurement.bin", "media_type": "application/octet-stream",
                 "content_base64": base64.b64encode(b"\xffhuman measurement\x80").decode()}]}
-        if kind == "guidance":
-            human.submit_human_guidance(quest_ref=q.quest_ref, original_text="Use these observations.",
-                work_materials=command, idempotency_key="guidance")
-        else:
-            human.submit_research_input(quest_ref=q.quest_ref, text_content="Use these observations.",
-                work_materials=command, idempotency_key="input")
+        human.submit_human_guidance(quest_ref=q.quest_ref, original_text="Use these observations.",
+            work_materials=command, idempotency_key=f"guidance-{kind}")
         context = _external_context(_scope(runtime, quest_ref=q.quest_ref))
         channel = _channel(runtime, context)
-        if kind == "guidance":
-            listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="guidance"))
-            reader = listing["items"][0]["reader"]
-            exact = _json_call(runtime, channel, reader["operation_id"], **reader["arguments"])
-        else:
-            listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="inputs"))
-            reader = listing["items"][0]["reader"]
-            exact = _json_call(runtime, channel, reader["operation_id"], **reader["arguments"])
-        upload = exact["work_materials"][0]["uploads"][0]["file"]
-        if kind == "guidance":
-            visible = {item["workspace_ref"] for item in _directories(runtime, context)}
-            assert upload["workspace_ref"] not in visible
-            descriptor, = exact["upload_readers"]
-            literal = _uploaded_bytes(runtime, channel, descriptor["reader"])
-        else:
-            # Unlike formal guidance, a proactive input retains its exact
-            # original material command, including the uploaded bytes.
-            literal = base64.b64decode(exact["material_command"]["uploads"][0]["content_base64"], validate=True)
-        assert literal == b"\xffhuman measurement\x80"
-        assert hashlib.sha256(literal).hexdigest() == upload["sha256"]
-        reference = exact["work_materials"][0]["references"][0]["reference_ref"]
-        directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference))
+        listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="guidance"))
+        reader = listing["items"][0]["reader"]
+        exact = _json_call(runtime, channel, reader["operation_id"], **reader["arguments"])
+        refs = exact["work_materials"][0]["references"]
+        dir_ref = refs[0]["reference_ref"]
+        upload_ref = refs[1]["reference_ref"]
+        directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=dir_ref))
         assert {entry["path"] for entry in directory["entries"]} == {"raw.txt", "notes.txt"}
         for entry in directory["entries"]:
-            read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference,
+            read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=dir_ref,
                 path=entry["path"], observation_ref=entry["observation"]["observation_ref"], byte_limit=1000))
             assert read["text"] == (source / entry["path"]).read_text()
+        upload_page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=upload_ref, byte_limit=1000))
+        literal = base64.b64decode(upload_page["base64"]) if upload_page["encoding"] == "base64" else upload_page["text"].encode()
+        assert literal == b"\xffhuman measurement\x80"
     finally:
         runtime.close()
 
 
-@pytest.mark.parametrize("kind", ["guidance", "reply"])
+@pytest.mark.parametrize("kind", ["reply"])
 def test_human_upload_reader_rejects_wrong_identity_path_and_corrupt_command(tmp_path, kind):
     from sqlalchemy import text
     from meta_research.human_upload_content import human_upload_readers, read_human_upload
@@ -276,17 +270,16 @@ def test_human_upload_reader_rejects_wrong_identity_path_and_corrupt_command(tmp
 
 
 @pytest.mark.parametrize("confirmed", [False, True])
-def test_guidance_uploads_keep_their_accepted_source_even_if_a_material_anchor_is_changed(tmp_path, confirmed):
-    from sqlalchemy import text
+def test_guidance_uploads_persist_as_standard_file_references_under_quest(tmp_path, confirmed):
+    from pathlib import Path
     from guidance_confirmation_helpers import prepare_guidance_submission
-    from meta_research.human_upload_content import human_upload_readers, read_human_upload
+    from meta_research.human_upload_content import human_upload_readers
     from meta_research.owners.common import OwnerConflict, canonical_hash
     runtime = _make(tmp_path / "runtime")
     try:
         human = runtime.owners.human_collaboration
         quest = _confirm_direct_quest(runtime)["quest_ref"]
-        runtime.idea_stage.start("guidance-receiver")
-        command = {"receiver": human.current_material_receiver(quest), "selections": [],
+        command = {"receiver": {"kind": "quest", "quest_ref": quest}, "selections": [],
             "description": "Exact upload.", "uploads": [{"relative_path": "measurement.bin",
                 "media_type": "application/octet-stream", "content_base64": base64.b64encode(b"\xffmeasurement\x80").decode()}]}
         if confirmed:
@@ -301,17 +294,10 @@ def test_guidance_uploads_keep_their_accepted_source_even_if_a_material_anchor_i
                 work_materials=command, idempotency_key="guidance")
         arguments = {"quest_ref": quest, "source_ref": original["constraint_ref"],
             "version_ref": canonical_hash(original["guidance"])}
-        descriptor, = human_upload_readers(human, **arguments)
-        upload = original["work_materials"][0]["uploads"][0]
-        location = runtime.root_workspaces._runtime_location(upload["work_ref"])
-        (location.directory / upload["file"]["path"]).unlink()
-        assert base64.b64decode(read_human_upload(human, **arguments, entry_path=descriptor["path"])["text"]) == b"\xffmeasurement\x80"
-        other = human.submit_human_guidance(quest_ref=quest, original_text="A separate instruction.", idempotency_key="other")
-        with runtime._database.write() as connection:
-            connection.execute(text("UPDATE hc_work_material_submissions SET anchor_ref=:other WHERE anchor_ref=:original"),
-                {"other": other["constraint_ref"], "original": original["constraint_ref"]})
-        with pytest.raises(OwnerConflict, match="material_receipt_invalid"):
-            human_upload_readers(human, quest_ref=quest, source_ref=other["constraint_ref"],
-                version_ref=canonical_hash(other["guidance"]))
+        with pytest.raises(OwnerConflict, match="content_source_unbound"):
+            human_upload_readers(human, **arguments)
+        ref = original["work_materials"][0]["references"][0]
+        assert ref["source"]["kind"] == "file"
+        assert Path(ref["source"]["absolute_path"]).read_bytes() == b"\xffmeasurement\x80"
     finally:
         runtime.close()

@@ -97,9 +97,6 @@ def read_content(graph, memory, *, quest_ref, source_ref, version_ref, **argumen
         # as though it described the content just read. Resource registration
         # supplies the exact selection_ref used by execution inputs.
         return page
-    if source_ref.startswith("human_input_"):
-        # Its adoption binding was projected from the same verified read.
-        return page
     # Return the Owner's exact adoption identity once the source is read. A
     # discovery title or a work-folder path never creates this authority.
     leaf = graph.resolve_reasoning_historical_evidence_leaf(quest_ref=quest_ref, ref=source_ref)
@@ -186,37 +183,16 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref, entry_pa
             "inherited_literature": basis.get("inherited_literature", []),
         }
         return {**exact_page(value), "source_ref": source_ref, "version_ref": version_ref}
-    if source_ref.startswith("human_input_"):
-        from meta_research.human_research_input import read_research_input, research_input_leaf
-        value=read_research_input(memory._database,source_ref,quest_ref=quest_ref)
-        if value is None or value["content_hash"]!=version_ref:raise OwnerConflict("content_version_unbound")
-        # The verified body hash does not cover the live material projection.
-        # Receipt identity covers the remaining envelope (including created_at).
-        identity = (quest_ref, source_ref, version_ref, 'canonical-json',
-                    value["receipt"]["payload_hash"], canonical_hash(value["work_materials"]))
-        page = context_read_page(value, path=[], offset=offset, limit=min(limit,16384),
-                                 cache=page_cache, identity=identity)
-        return {**page, "source_ref": source_ref, "version_ref": version_ref,
-                "selected_evidence_binding": adopted_source_binding(graph, quest_ref=quest_ref,
-                    source_ref=source_ref, leaf=research_input_leaf(value))}
     if human_collaboration is not None:
         if source_ref.startswith("soft_constraint_"):
             value = human_collaboration.read_research_guidance(source_ref,
                 quest_ref=quest_ref, version_ref=version_ref)
-            from meta_research.human_upload_content import human_upload_readers, read_human_upload
-            if entry_path is not None:
-                return read_human_upload(human_collaboration, quest_ref=quest_ref,
-                    source_ref=source_ref, version_ref=version_ref, entry_path=entry_path,
-                    offset=offset, limit=limit)
             if reader_source_quest_ref is not None:
                 value["treatments_reader"] = {**value["treatments_reader"], "source_quest_ref": reader_source_quest_ref}
             # Current status and treatment count can change without changing the
             # immutable guidance version. Do not cache that live projection by it.
             page = context_read_page(value, path=[], offset=offset, limit=min(limit, 16384))
-            return {**page, "source_ref": source_ref, "version_ref": version_ref,
-                    "upload_readers": human_upload_readers(human_collaboration, quest_ref=quest_ref,
-                        source_ref=source_ref, version_ref=version_ref,
-                        source_quest_ref=reader_source_quest_ref)}
+            return {**page, "source_ref": source_ref, "version_ref": version_ref}
         if source_ref.startswith("guidance_effect_"):
             value = human_collaboration.read_research_guidance_treatment(source_ref,
                 quest_ref=quest_ref, version_ref=version_ref)
@@ -350,8 +326,10 @@ def read_stage_content(memory, *, quest_ref, source_ref, version_ref, reader_sou
 
 def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0, limit=12, query_revision=None):
     """Page the existing HC authority; no assistant-owned permission records."""
+    from meta_research.owners.quest_goals import query_goal_revision_in_transaction
+    normalized_query = query.lower()
     with graph._database.read_snapshot() as connection:
-        rows = connection.execute(text(
+        all_rows = connection.execute(text(
             "SELECT a.quest_ref,a.authorization_ref,a.revision,a.decision,q.goal_json, "
             "o.authorization_ref AS override_ref,o.revision AS override_revision "
             "FROM hc_capability_authorizations a JOIN rg_quests q ON q.quest_ref=a.quest_ref "
@@ -361,20 +339,39 @@ def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0
             "ORDER BY latest.revision DESC LIMIT 1) "
             "WHERE a.authorization_kind='broad_research' AND a.is_current=1 "
             "AND COALESCE(o.decision,a.decision)='granted' "
-            "AND (:query='' OR instr(lower(q.goal_json),lower(:query))>0) "
-            "ORDER BY a.quest_ref"), {"query": query}).all()
+            "ORDER BY a.quest_ref")).all()
+        matched = []
+        for row in all_rows:
+            goal_revision = query_goal_revision_in_transaction(connection, quest_ref=row.quest_ref)
+            goal_doc = (
+                goal_revision.get("goal")
+                if isinstance(goal_revision, dict) and isinstance(goal_revision.get("goal"), dict)
+                else json.loads(row.goal_json)
+            )
+            goal_revision_ref = (
+                goal_revision.get("goal_revision_ref")
+                if isinstance(goal_revision, dict)
+                else None
+            )
+            if not normalized_query or normalized_query in json.dumps(goal_doc, ensure_ascii=False).lower():
+                matched.append((row, goal_doc, goal_revision_ref))
         revision = bind_page({"entry": "authorized_quests", "query": query, "limit": limit},
-            [[row.quest_ref, row.authorization_ref, row.revision, row.override_ref, row.override_revision] for row in rows],
+            [[row.quest_ref, row.authorization_ref, row.revision, row.override_ref, row.override_revision, goal_revision_ref]
+             for row, _goal_doc, goal_revision_ref in matched],
             offset=offset, query_revision=query_revision)
         items = []
-        for row in rows[offset:offset + limit]:
+        for row, goal_doc, goal_revision_ref in matched[offset:offset + limit]:
             authority = human_collaboration.query_broad_research_authorization(row.quest_ref)
             if (authority is None or authority["authorization_ref"] != row.authorization_ref or not authority["is_current"]
                     or authority.get("effective_decision") != "granted"):
                 raise OwnerConflict("research_query_changed")
-            items.append({"quest_ref": row.quest_ref, "goal": json.loads(row.goal_json).get("goal", ""),
-                "reader": _canonical_reader("research_graph.questions.page", {"source_quest_ref": row.quest_ref})})
-    next_offset = offset + limit if offset + limit < len(rows) else None
+            items.append({
+                "quest_ref": row.quest_ref,
+                "goal": goal_doc.get("goal", ""),
+                "goal_revision_ref": goal_revision_ref,
+                "reader": _canonical_reader("research_graph.questions.page", {"source_quest_ref": row.quest_ref}),
+            })
+    next_offset = offset + limit if offset + limit < len(matched) else None
     return {"items": items, "offset": offset, "next_offset": next_offset, "query_revision": revision,
         **page_state(items, next_offset, offset=offset, query=query)}
 

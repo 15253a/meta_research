@@ -1,4 +1,4 @@
-import type { ServerMaterialSelection, WorkMaterialReceipt } from "./workMaterialApi";
+import type { ServerMaterialSelection, WorkMaterialReceipt, WorkMaterialReference } from "./workMaterialApi";
 import type {
   ManualCreationAcceptedMaterialBindingView,
   ManualCreationDraftingTurn,
@@ -367,16 +367,7 @@ export type CreationResearchBasis = {
   search_assessment: { assessment: string; completion: string; limitations: string[] } | null;
 };
 
-export type LegacyQuestDraft = {
-  goal: string;
-  completion_criteria: string;
-  key_configuration: string;
-  literature_scope: "comprehensive" | "open_access" | "provided_materials";
-  initial_question_direction: string;
-  material_receipts: string[];
-};
-
-export type QuestDraftValue = QuestDraft | LegacyQuestDraft;
+export type QuestDraftValue = QuestDraft;
 
 export type QuestDraftWriteBasis = {
   revision: number;
@@ -889,6 +880,14 @@ export type ManualRawReceiptState =
 export type ManualQuestionCreationRawView = {
   work_materials?: WorkMaterialReceipt[];
   creation_basis?: CreationResearchBasis | null;
+  quest_goal?: {
+    goal: string;
+    completion_criteria: string;
+    revision_ref?: string | null;
+    status?: string | null;
+  } | null;
+  suggested_proposal?: QuestionContent | null;
+  ai_draft_status?: string | null;
   schema_ref: "meta-research/manual-question-creation/v1";
   context_ref: string;
   creation_mode: "ManualCreation";
@@ -1587,6 +1586,11 @@ export type AutonomousCreationView = {
   literature_revision: Record<string, unknown> | null;
   next_cycle_proposal: null;
   successor_cycle: null;
+  pending_guidance?: {
+    has_pending: boolean;
+    pending_count: number;
+    items: Array<{ kind: string; ref?: string | null; reason?: string; created_at?: number }>;
+  };
   [key: string]: unknown;
 };
 
@@ -1604,6 +1608,11 @@ export type QuestCompletionView = {
   candidate_completion_hash: string;
   candidate_completion: {
     completion_milestone_basis_refs?: string[];
+    deliverables?: Array<{
+      version_ref: string;
+      title: string;
+      path: string | null;
+    }>;
     [key: string]: unknown;
   };
   source: {
@@ -1654,6 +1663,11 @@ export type QuestCompletionView = {
     [key: string]: unknown;
   };
   successor_cycle: null;
+  pending_guidance?: {
+    has_pending: boolean;
+    pending_count: number;
+    items: Array<{ kind: string; ref?: string | null; reason?: string; created_at?: number }>;
+  };
   [key: string]: unknown;
 };
 
@@ -2056,6 +2070,9 @@ export function adaptManualQuestionCreation(
     generation: raw.generation,
     work_materials: raw.work_materials ?? [],
     creation_basis: raw.creation_basis ?? null,
+    quest_goal: raw.quest_goal ?? null,
+    suggested_proposal: raw.suggested_proposal ? adaptManualContent(raw.suggested_proposal) : null,
+    ai_draft_status: raw.ai_draft_status ?? null,
     status: adaptManualStatus(raw.status),
     quest_ref: raw.quest_ref,
     quest_title: labels.quest_title ?? null,
@@ -2785,6 +2802,8 @@ export function decideQuestCompletion(
     preview_ref: string;
     preview_hash: string;
     decision: "confirmed" | "rejected";
+    reason?: string;
+    acknowledge_pending_guidance?: boolean;
   },
 ): Promise<QuestCompletionView> {
   return writeJson(
@@ -3037,13 +3056,31 @@ export function confirmManualDeepFetchWaiver(
 
 export function sendManualDraftingMessage(
   contextRef: string,
-  expectedBasisHash: string,
+  expectedBasisHash: string | null | undefined,
   message: string,
 ): Promise<ManualQuestionCreationRawView> {
   return writeJson(
     `/api/v1/manual-question-creations/${encodeURIComponent(contextRef)}/drafting-session/messages`,
     "POST",
-    { expected_basis_hash: expectedBasisHash, message },
+    {
+      ...(expectedBasisHash ? { expected_basis_hash: expectedBasisHash } : {}),
+      message,
+    },
+  );
+}
+
+export function requestManualAiDraft(
+  contextRef: string,
+  input: {
+    fields: ManualQuestionContent;
+    intent?: string;
+    use_deepfetch: boolean;
+  },
+): Promise<ManualQuestionCreationRawView> {
+  return writeJson(
+    `/api/v1/manual-question-creations/${encodeURIComponent(contextRef)}/ai-draft`,
+    "POST",
+    input,
   );
 }
 
@@ -3066,13 +3103,19 @@ export function saveManualQuestionProposal(
 
 export function confirmManualQuestionProposal(
   contextRef: string,
-  proposalRef: string,
-  proposalHash: string,
+  input:
+    | { proposal_ref: string; proposal_hash: string }
+    | { content: ManualQuestionContent; intent?: string }
+    | string,
+  proposalHash?: string,
 ): Promise<ManualQuestionCreationRawView> {
+  const body = typeof input === "string"
+    ? { proposal_ref: input, proposal_hash: proposalHash }
+    : input;
   return writeJson(
     `/api/v1/manual-question-creations/${encodeURIComponent(contextRef)}/proposal-confirmation`,
     "POST",
-    { proposal_ref: proposalRef, proposal_hash: proposalHash },
+    body,
   );
 }
 
@@ -3998,9 +4041,6 @@ export function confirmQuest(
   creation: QuestCreationView,
 ): Promise<QuestCreationView> {
   if (!creation.proposal) throw new ProductError("question_proposal_missing");
-  if (!creation.confirmation_preview) {
-    throw new ProductError("confirmation_preview_required");
-  }
   return writeJson(
     `/api/v1/quest-initializations/${creation.initialization_id}/confirmation`,
     "POST",
@@ -4009,8 +4049,6 @@ export function confirmQuest(
       quest_draft_hash: creation.quest_draft.hash,
       proposal_ref: creation.proposal.ref,
       proposal_hash: creation.proposal.hash,
-      preview_ref: creation.confirmation_preview.ref,
-      preview_hash: creation.confirmation_preview.hash,
     },
   );
 }
@@ -4037,7 +4075,7 @@ async function readJson<T>(path: string, signal?: AbortSignal): Promise<T> {
 
 export async function writeJson<T>(
   path: string,
-  method: "POST" | "PUT",
+  method: "POST" | "PUT" | "PATCH",
   body: object,
   options?: {
     signal?: AbortSignal;
@@ -5901,7 +5939,7 @@ export type ResearchLibraryItem = Record<string, unknown> & {
   creation_basis_reader?: ResearchContentReader | null;
   relation_count?: number;
 };
-export type ResearchLibraryPage = { items: ResearchLibraryItem[]; next_offset: number | null; query_revision?: string; result_state?: string; total_count?: number; request_next_cursor?: string | null; guidance_next_offset?: number | null; guidance_query_revision?: string; creation_basis_reader?: ResearchContentReader | null };
+export type ResearchLibraryPage = { items: ResearchLibraryItem[]; next_offset: number | null; query_revision?: string; result_state?: string; total_count?: number; request_next_cursor?: string | null; guidance_next_offset?: number | null; guidance_query_revision?: string; creation_basis_reader?: ResearchContentReader | null; work_materials?: WorkMaterialReference[] };
 export type ResearchContentPage = {
   text?: string; content?: unknown; next_offset: number | null; status?: string;
   [key: string]: unknown;
@@ -5948,8 +5986,6 @@ export function fetchResearchContent(questRef: string, reader: ResearchContentRe
   }
   return readResearchJson<ResearchContentPage>(`/api/v1/research-content?${parameters}`, signal);
 }
-export const submitResearchInput = (quest_ref: string, question_ref: string | null, text: string) =>
-  writeJson<Record<string, unknown>>("/api/v1/research-inputs", "POST", { quest_ref, question_ref, text, asset_bindings: [] });
 
 export type ExternalMcpConnection = {
   transport: "stdio"; command: string; arguments: string[]; environment: Record<string, string>; working_directory?: string;

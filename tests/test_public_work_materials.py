@@ -51,17 +51,21 @@ def test_current_guidance_and_input_save_exact_receivers_atomically_and_replay_a
                 assert accepted.json()["guidance"]["text"] == guide["text"]
                 assert accepted.json()["guidance"]["work_materials"] == command
                 assert accepted.json()["work_materials"][0]["receiver"] == receiver
-                input_body = {"quest_ref": self.quest, "question_ref": request.question_ref, "text": "Original proactive input.", "work_materials": command}
-                accepted_input = client.post("/api/v1/research-inputs", json=input_body, headers={**headers, "Idempotency-Key": "current-input"})
-                assert accepted_input.status_code == 201, accepted_input.text
-                input_value = accepted_input.json()
-                readback = client.get(f"/api/v1/research-inputs/{input_value['input_ref']}", params={"quest_ref": self.quest})
-                assert readback.status_code == 200, readback.text
-                assert readback.json()["work_materials"][0]["receiver"] == receiver
-                assert readback.json()["text"] == input_body["text"]
+                quest_guide_body = {
+                    "scope_ref": f"quest:{self.quest}",
+                    "text": "Original proactive guidance.",
+                    "strength": 3,
+                    "semantic_scope": {"kind": "quest", "quest_ref": self.quest},
+                    "work_materials": {**command, "receiver": {"kind": "quest", "quest_ref": self.quest}},
+                }
+                direct_guide = client.post("/api/v1/human-collaboration/guidance", json=quest_guide_body, headers={**headers, "Idempotency-Key": "current-direct-guide"})
+                assert direct_guide.status_code == 201, direct_guide.text
+                direct_value = direct_guide.json()
+                assert direct_value["work_materials"][0]["receiver"] == {"kind": "quest", "quest_ref": self.quest}
+                assert direct_value["guidance"]["text"] == quest_guide_body["text"]
                 source.unlink()
                 assert client.post("/api/v1/human-collaboration/guidance", json=guide, headers={**headers, "Idempotency-Key": "current-guide"}).json() == accepted.json()
-                assert client.post("/api/v1/research-inputs", json=input_body, headers={**headers, "Idempotency-Key": "current-input"}).json() == input_value
+                assert client.post("/api/v1/human-collaboration/guidance", json=quest_guide_body, headers={**headers, "Idempotency-Key": "current-direct-guide"}).json() == direct_value
                 observed["receiver"] = receiver
             finally:
                 client.close()

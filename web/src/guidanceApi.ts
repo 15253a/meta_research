@@ -38,6 +38,16 @@ export function confirmGuidanceProposal(proposal: CompanionAgentProposal, streng
   });
 }
 
+export function submitDirectGuidance(input: {
+  scope_ref: string;
+  text: string;
+  strength: GuidanceStrength;
+  semantic_scope: GuidanceScope;
+  work_materials: WorkMaterialSubmission | null;
+}) {
+  return writeJson<{ soft_constraint: CompanionSoftConstraint }>("/api/v1/human-collaboration/guidance", "POST", input);
+}
+
 export function reviewedGuidance(value: Record<string, unknown> | undefined): ReviewedGuidance | null {
   if (!value || value.proposal_kind !== "soft_constraint" || typeof value.text !== "string"
     || typeof value.assistant_understanding !== "string" || !Array.isArray(value.applies_to) || value.applies_to.some(item => typeof item !== "string")
@@ -47,7 +57,9 @@ export function reviewedGuidance(value: Record<string, unknown> | undefined): Re
     const materials = value.work_materials;
     if (typeof materials !== "object" || !materials || Array.isArray(materials)) return null;
     const submission = materials as Record<string, unknown>;
-    if (!Array.isArray(submission.selections) || !submission.selections.length || typeof submission.receiver !== "object" || !submission.receiver) return null;
+    const hasSelections = Array.isArray(submission.selections) && submission.selections.length > 0;
+    const hasUploads = Array.isArray(submission.uploads) && submission.uploads.length > 0;
+    if ((!hasSelections && !hasUploads) || typeof submission.receiver !== "object" || !submission.receiver) return null;
   }
   return value as ReviewedGuidance;
 }

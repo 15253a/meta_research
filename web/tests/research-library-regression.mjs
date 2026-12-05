@@ -86,10 +86,10 @@ const server=createServer(async(req,res)=>{
       if(u.searchParams.has("entry_path")) return send({text:scientificOriginal,next_offset:null,complete:true});
       return send({text:Number(u.searchParams.get("offset"))===0?"Exact original paragraph. ":"Continuation of the original.",next_offset:Number(u.searchParams.get("offset"))===0?26:null});
     }
-    if(u.pathname==="/api/v1/research-inputs"){
+    if(u.pathname==="/api/v1/human-collaboration/guidance"){
       let body="";for await(const chunk of req) body+=chunk;input=JSON.parse(body);
       assert.equal(req.headers["x-csrf-token"],"fixture");assert.ok(req.headers["idempotency-key"]);
-      return send({status:"accepted",input_ref:"test-human-input"});
+      return send({soft_constraint:{constraint_ref:"test-human-guidance",status:"active"}},201);
     }
     if(u.pathname==="/api/v1/snapshot")return send(snapshot);
     if(u.pathname==="/api/v1/research-assets")return send(snapshot.research_assets);
@@ -211,10 +211,10 @@ try{
   await dialog.getByRole("button",{name:"More request responses",exact:true}).click();
   await expect(dialog.getByText("Later request response",{exact:true})).toBeVisible();
   await dialog.getByLabel("Research guidance").fill("Test user guidance: compare uncertainty before choosing a method.");
-  await dialog.getByRole("button",{name:"Save guidance",exact:true}).click();
-  await expect(dialog.getByText("Saved. Future research can discover this guidance.",{exact:true})).toBeVisible();
+  await dialog.getByRole("button",{name:"Confirm and send to research",exact:true}).click();
+  await expect(dialog.getByText("Saved. Future research can discover this guidance and material.",{exact:true})).toBeVisible();
   assert.equal(input.text,"Test user guidance: compare uncertainty before choosing a method.");
-  assert.ok(input.quest_ref);assert.equal(language,"en");
+  assert.ok(input.scope_ref&&input.scope_ref.startsWith("quest:"));assert.equal(language,"en");
   await page.screenshot({path:evidence+"/library-desktop.png"});
   await page.setViewportSize({width:390,height:844});
   await expect(dialog).toBeVisible();

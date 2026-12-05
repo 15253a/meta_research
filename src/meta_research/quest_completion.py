@@ -258,6 +258,73 @@ class QuestCompletionService:
             # Quest completion has no implicit successor Cycle.  A future
             # cycle is authorized only by the independent NextCycle route.
             "successor_cycle": None,
+            "pending_guidance": self._pending_guidance_summary(facts),
+        }
+
+    def _pending_guidance_summary(self, facts: _CompletionFacts) -> dict[str, object]:
+        quest_ref = str(facts.source["quest_ref"])
+        items: list[dict[str, object]] = []
+        seen_refs: set[str] = set()
+        query_goal_view = getattr(self._research_graph, "query_quest_goal_view", None)
+        if callable(query_goal_view) and not facts.quest_is_ended:
+            try:
+                goal_view = query_goal_view(quest_ref)
+                for align in goal_view.get("guidance_alignment", []) if isinstance(goal_view, dict) else []:
+                    if isinstance(align, dict) and align.get("status") == "pending":
+                        guide = align.get("guide_ref") if isinstance(align.get("guide_ref"), dict) else {}
+                        ref = str(guide.get("constraint_ref") or "")
+                        if ref:
+                            seen_refs.add(ref)
+                        items.append({
+                            "kind": "guidance",
+                            "ref": ref or None,
+                            "reason": align.get("reason") or "awaiting_goal_impact_assessment",
+                        })
+            except OwnerConflict:
+                pass
+        hc_db = getattr(self._human_collaboration, "_database", None)
+        since = facts.context.get("created_at")
+        if hc_db is not None and isinstance(since, (int, float)) and not facts.quest_is_ended:
+            from sqlalchemy import text as _sql_text
+            with hc_db.read() as connection:
+                guide_rows = connection.execute(
+                    _sql_text(
+                        "SELECT constraint_ref, guidance_json, created_at FROM hc_soft_constraints "
+                        "WHERE scope_ref = :scope AND status = 'active' AND created_at >= :since "
+                        "ORDER BY created_at DESC LIMIT 20"
+                    ),
+                    {"scope": f"quest:{quest_ref}", "since": float(since)},
+                ).all()
+                for row in guide_rows:
+                    if row.constraint_ref in seen_refs:
+                        continue
+                    seen_refs.add(row.constraint_ref)
+                    items.append({
+                        "kind": "guidance",
+                        "ref": row.constraint_ref,
+                        "reason": "new_guidance_during_approval",
+                        "created_at": row.created_at,
+                    })
+                mat_rows = connection.execute(
+                    _sql_text(
+                        "SELECT submission_ref, anchor_kind, created_at FROM hc_work_material_submissions "
+                        "WHERE state = 'ready' AND anchor_kind IN ('guidance', 'manual') "
+                        "AND json_extract(receiver_json, '$.quest_ref') = :quest AND created_at >= :since "
+                        "ORDER BY created_at DESC LIMIT 20"
+                    ),
+                    {"quest": quest_ref, "since": float(since)},
+                ).all()
+                for row in mat_rows:
+                    items.append({
+                        "kind": "material",
+                        "ref": row.submission_ref,
+                        "reason": "new_material_during_approval",
+                        "created_at": row.created_at,
+                    })
+        return {
+            "has_pending": bool(items),
+            "pending_count": len(items),
+            "items": items,
         }
 
     def process_once(self) -> bool:

@@ -17,6 +17,7 @@ def channel(runtime, question):
             research_graph=runtime.owners.research_graph,
             research_memory=runtime.owners.research_memory,
             agent_runtime=runtime.owners.agent_runtime,
+            human_collaboration=runtime.owners.human_collaboration,
         ),
         effects_reconcile_operation(
             agent_runtime=runtime.owners.agent_runtime,

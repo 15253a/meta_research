@@ -18,7 +18,7 @@ from meta_research.research_pagination import decode_page_cursor, encode_page_cu
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
 HUMAN_INTERACTION_READ_OPERATION = "human_interaction.read"
-_ENTRY_KINDS = ("requests", "responses", "inputs", "guidance", "treatments", "materials")
+_ENTRY_KINDS = ("requests", "responses", "guidance", "treatments", "materials")
 
 
 def _human_reader(arguments: dict[str, object], source_quest_ref: str | None) -> dict[str, object]:
@@ -190,8 +190,7 @@ def read_human_interaction(
             )
         if explicit_entry_kind:
             contradictory = (
-                (entry_kind == "inputs" and (has_req_selectors or has_guidance_selectors or has_material_selectors or version_ref is not None))
-                or (entry_kind == "requests" and (response_ref is not None or has_guidance_selectors or has_material_selectors))
+                (entry_kind == "requests" and (response_ref is not None or has_guidance_selectors or has_material_selectors))
                 or (entry_kind == "responses" and (has_guidance_selectors or has_material_selectors or (version_ref is not None and response_ref is None)))
                 or (entry_kind == "guidance" and (has_req_selectors or has_material_selectors or treatment_ref is not None))
                 or (entry_kind == "treatments" and (has_req_selectors or has_material_selectors))
@@ -267,17 +266,6 @@ def read_human_interaction(
                 },
                 carry_quest,
             )
-            from meta_research.human_upload_content import human_upload_readers
-
-            uploads = human_upload_readers(
-                human_collaboration,
-                quest_ref=quest_ref,
-                source_ref=constraint_ref,
-                version_ref=value["guidance_hash"],
-                source_quest_ref=selected_quest,
-            )
-            if uploads:
-                value["upload_readers"] = uploads
             chunk = context_read_page(value, path=[], offset=byte_offset, limit=byte_limit)
             return {
                 **chunk,
@@ -519,40 +507,6 @@ def read_human_interaction(
                 "entry_kind": "responses",
                 "quest_ref": quest_ref,
                 "request_ref": request_ref,
-                "items": items,
-                "next_cursor": next_cursor,
-                "query_revision": page["query_revision"],
-                "result_state": page["result_state"],
-                "scan_complete": page["scan_complete"],
-            }
-
-        if entry_kind == "inputs":
-            page = human_collaboration.query_research_inputs(
-                quest_ref=quest_ref,
-                query=query,
-                offset=int(decoded_cursor["offset"]) if decoded_cursor else 0,
-                limit=limit,
-                query_revision=decoded_cursor.get("query_revision") if decoded_cursor else None,
-            )
-            items = [
-                {
-                    **item,
-                    "reader": _content_reader(item["reader"], carry_quest),
-                }
-                for item in page["items"]
-            ]
-            next_cursor = (
-                encode_page_cursor(
-                    offset=int(page["next_offset"]),
-                    query_revision=str(page["query_revision"]),
-                    extra={"entry_kind": "inputs"},
-                )
-                if page["next_offset"] is not None
-                else None
-            )
-            return {
-                "entry_kind": "inputs",
-                "quest_ref": quest_ref,
                 "items": items,
                 "next_cursor": next_cursor,
                 "query_revision": page["query_revision"],
@@ -824,7 +778,7 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
             semantic_operation_id=HUMAN_INTERACTION_READ_OPERATION,
             owning_module="human_collaboration",
             description=(
-                "Read Quest human interaction history across requests, responses, proactive inputs, "
+                "Read Quest human interaction history across requests, responses, "
                 "formal guidance, guidance treatments, and Quest work materials using one unified entry_kind and opaque cursor. "
                 "Pass exact selectors (request_ref, response_ref, constraint_ref, treatment_ref, version_ref, reference_ref) "
                 "to read full records or expand/read Quest-scoped work materials without creating a guidance read receipt. "
@@ -851,7 +805,7 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                         "type": "string",
                         "enum": list(_ENTRY_KINDS),
                         "default": "requests",
-                        "description": "Which human interaction view to list or read: requests, responses, inputs, guidance, treatments, or materials.",
+                        "description": "Which human interaction view to list or read: requests, responses, guidance, treatments, or materials.",
                     },
                     "status": {
                         "type": "string",
@@ -866,7 +820,7 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                     "query": {
                         "type": "string",
                         "maxLength": 1024,
-                        "description": "Case-insensitive search text for requests, inputs, or guidance.",
+                        "description": "Case-insensitive search text for requests or guidance.",
                     },
                     "limit": {
                         "type": "integer",

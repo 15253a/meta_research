@@ -285,7 +285,7 @@ def test_question_drafting_allows_empty_optional_background_and_constraints(
 
     question = {**QUESTION, "background_context": "", "requirements_constraints": ""}
     output = (
-        {"proposal_fork_native_session_ref": "proposal-child:1", "result": {"content": question, "revision": None}}
+        {"content": question, "revision": None}
         if companion_fork else question
     )
     runner = RecordingRunner(output, thread_id="companion-native-1")
@@ -315,8 +315,8 @@ def test_companion_proposal_fork_returns_public_content_without_replacing_root_s
 ) -> None:
     runner = RecordingRunner(
         {
-            "proposal_fork_native_session_ref": "proposal-drafter-native-1",
-            "result": {"content": QUESTION, "revision": None},
+            "content": QUESTION,
+            "revision": None,
         },
         thread_id="companion-native-1",
     )
@@ -336,9 +336,9 @@ def test_companion_proposal_fork_returns_public_content_without_replacing_root_s
     )
 
     assert result.content == QUESTION
-    assert result.adapter_kind == "codex_companion_fork"
+    assert result.adapter_kind == "codex_companion_root"
     assert result.companion_native_session_ref == "companion-native-1"
-    assert result.proposal_fork_native_session_ref == "proposal-drafter-native-1"
+    assert result.proposal_fork_native_session_ref is None
 
 
 @pytest.mark.parametrize(
@@ -1523,7 +1523,11 @@ def test_codex_adapter_fails_typed_instead_of_fabricating_a_reply(
     ) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError("codex")
 
-    adapter = CodexDraftingAdapter(tmp_path / "drafting", process_runner=unavailable)
+    adapter = CodexDraftingAdapter(
+        tmp_path / "drafting",
+        executable=str(tmp_path / "missing-codex"),
+        process_runner=unavailable,
+    )
     with pytest.raises(DraftingUnavailable, match="codex_cli_unavailable"):
         _question_transport(adapter,
             TransportRequest(

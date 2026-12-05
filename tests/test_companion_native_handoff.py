@@ -112,7 +112,7 @@ def accepted_creation(tmp_path):
         accepted = human.query_quest_creation(anchor.ref)
         assert accepted['status'] == 'completed'
         # Host-direct creation writes its rollout directly into data_root.codex_home.
-        assert adapter.native_calls[-1][1].runtime is None
+        assert not hasattr(adapter.native_calls[-1][1], "runtime")
         rollout = data_root.codex_home / RELATIVE
         assert rollout.is_file()
         (data_root.codex_home / 'auth.json').write_text('{"account":"current-account"}')
@@ -166,36 +166,3 @@ def test_native_handoff_rejects_foreign_scope_and_is_noop_for_host_direct(accept
     foreign_binding = replace(binding, location=replace(binding.location, quest_ref='quest:foreign'))
     with pytest.raises((OwnerConflict, SemanticMcpError)):
         ensure_companion_native_handoff(adapter, foreign_binding, NATIVE)
-
-
-def test_legacy_protected_jail_handoff_guard_still_streams_and_rejects_collision(accepted_creation):
-    from meta_research.companion_native_handoff import ensure_companion_native_handoff
-    from meta_research.protected_creation_runtime import ProtectedCreationError
-    from meta_research.semantic_mcp import SemanticMcpError
-
-    runtime, adapter, data_root, accepted, rollout = accepted_creation
-    human = runtime.owners.human_collaboration
-    scope = 'quest:' + accepted['quest_ref']
-    root = human.query_companion(scope)['session_ref']
-    binding = runtime.root_workspaces.bind_companion_session(scope, root)
-
-    # Simulate a legacy `.protected/<identity>` jail on disk (from pre-host-direct data)
-    # and verify missing process seal / collision rejection still protects codex_home.
-    prep_session = accepted['intent_session']['ref']
-    prepared = runtime.root_workspaces._initialization_location(accepted['initialization_id'], prep_session)
-    identity = canonical_hash({'workspace_ref': prepared.workspace_ref, 'root_session_ref': prep_session})
-    runtime.root_workspaces.configure_creation_runtime(
-        executable=adapter._executable,
-        credentials_home=data_root.codex_home,
-    )
-    legacy_root = runtime.root_workspaces._bases['companion'] / '.protected' / identity
-    legacy_codex = legacy_root / 'home' / 'creation' / '.codex'
-    legacy_file = legacy_codex / RELATIVE
-    legacy_file.parent.mkdir(parents=True, exist_ok=True)
-    legacy_file.write_bytes(b'legacy-jail-rollout-bytes\n')
-    control_dir = legacy_root.parent / f'.{identity}-control'
-    control_dir.mkdir(parents=True, exist_ok=True)
-    control_dir.chmod(0o700)
-    (control_dir / 'active.json').write_text(json.dumps({'receipt': 'missing-receipt.json'}))
-    with pytest.raises((OwnerConflict, ProtectedCreationError, SemanticMcpError)):
-        ensure_companion_native_handoff(adapter, binding, NATIVE)

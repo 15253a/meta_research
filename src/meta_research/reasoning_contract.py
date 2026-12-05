@@ -1242,10 +1242,6 @@ def _validated_closure_leaf(value: dict[str, object]) -> str:
             _require_text(
                 value.get(field), "reasoning_evidence_closure_invalid"
             )
-    elif kind == "HumanInput" and "input_ref" in value:
-        _exact_keys(value,{"kind","ref","input_ref","content_hash","owner_acceptance_receipt_ref"},"reasoning_evidence_closure_invalid")
-        for field in ("ref","input_ref","content_hash","owner_acceptance_receipt_ref"):
-            _require_text(value.get(field),"reasoning_evidence_closure_invalid")
     elif kind == "HumanInput":
         # An answered HumanRequest response is adoptable professional
         # opinion: the citation identity is the response itself, bound to

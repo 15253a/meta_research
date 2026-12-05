@@ -12384,6 +12384,8 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             goal_revision_ref=goal_revision_ref,
             decision="confirmed",
             receipt=human_receipt,
+            acknowledge_pending_guidance=bool(human_confirmation.get("acknowledge_pending_guidance", False)),
+            **({"reason": human_confirmation["reason"]} if "reason" in human_confirmation else {}),
         )
         with self._database.read() as connection:
             reasoning = connection.execute(
@@ -17972,11 +17974,6 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
         ``None`` so a Reasoning citation of them still fails its public
         contract.
         """
-        if ref.startswith("human_input_"):
-            from meta_research.human_research_input import read_research_input, research_input_leaf
-            record=read_research_input(self._database,ref,quest_ref=quest_ref)
-            if record is None:return None
-            return research_input_leaf(record)
         row = connection.execute(
             text(
                 "SELECT request_ref FROM hc_human_request_responses WHERE "
