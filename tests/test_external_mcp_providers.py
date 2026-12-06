@@ -11,7 +11,7 @@ import pytest
 from meta_research.acquisition_root import _AcquisitionCodexAdapter
 from meta_research.bundle_skill import CodexBundleSkillAdapter
 from meta_research.companion import CodexCompanionAdapter
-from meta_research.deepfetch import CodexDeepFetchAdapter
+from meta_research.deepfetch import CodexDeepFetchAdapter, _deepfetch_output_schema
 from meta_research.external_mcp import ExternalMcpRuntime, parse_services
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.common import canonical_hash
@@ -19,7 +19,7 @@ from meta_research.plan_skill import CodexPlanSkillAdapter
 from meta_research.reasoning_skill import CodexReasoningSkillAdapter
 from test_external_mcp import service
 from test_runtime_conditions_provider_prompts import _SignedRunner, _idea_call
-from test_deepfetch_adapter import DurableSegmentSequenceRunner, _request, _deepfetch_web_evidence_gate_output_schema
+from test_deepfetch_adapter import DurableSegmentSequenceRunner, _request
 
 
 @contextmanager
@@ -133,7 +133,7 @@ def test_deepfetch_freezes_external_tools_above_resume_segments(tmp_path):
     request = replace(_request(), job_ref="deepfetch:external", runtime_binding=adapter.runtime_binding())
     with gateway(runtime):
         result = adapter._invoke_with_access(request, "web_evidence_gate=v1\nRead the evidence.",
-            output_schema=_deepfetch_web_evidence_gate_output_schema(), timeout_seconds=None, access=None)
+            output_schema=_deepfetch_output_schema(), timeout_seconds=None, access=None)
         paths = sorted(workspace.glob("provider-operations/*/deepfetch-*/invocation.json"))
         bindings = [json.loads(path.read_text())["payload"]["external_mcp"] for path in paths]
         assert len(bindings) == 2 and bindings[0] == bindings[1]
@@ -141,5 +141,5 @@ def test_deepfetch_freezes_external_tools_above_resume_segments(tmp_path):
         reconstructed = CodexDeepFetchAdapter(workspace, process_runner=runner)
         reconstructed.bind_external_mcp(runtime)
         assert reconstructed._invoke_with_access(request, "web_evidence_gate=v1\nRead the evidence.",
-            output_schema=_deepfetch_web_evidence_gate_output_schema(), timeout_seconds=None, access=None) == result
+            output_schema=_deepfetch_output_schema(), timeout_seconds=None, access=None) == result
         assert len(runner.calls) == 2

@@ -13,7 +13,7 @@ from meta_research.context_presentation import (
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.plan_contract import validate_plan_context_pack
 from meta_research.semantic_mcp import SemanticMcpError
-from meta_research.stage_context_access import read_stage_context
+from meta_research.stage_context_access import _read_stage_research_notes, read_stage_context
 from test_public_reasoning_stage import (
     _DeterministicReasoningSkill,
     _MultiRunExhaustionBundleSkill,
@@ -73,6 +73,11 @@ def _start_stage(runtime, stage, cycle_ref):
 
 
 def _read(runtime, context, arguments):
+    if arguments.get("source") in {"research_notes", "research_note_body"}:
+        return _read_stage_research_notes(
+            runtime.owners.advancement_engine, runtime.owners.agent_runtime,
+            runtime.owners.research_memory, context, arguments,
+        )
     return read_stage_context(
         runtime.owners.advancement_engine, runtime.owners.agent_runtime,
         runtime.owners.research_graph, runtime.owners.research_memory,

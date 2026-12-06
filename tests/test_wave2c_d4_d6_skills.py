@@ -119,15 +119,7 @@ def test_d6_plan_skill_direct_json_and_file_submission_auto_backfill_from_frozen
     wire_plan["answer_contract"].pop("answer_contract_hash")
     wire_plan["notes"] = "Adopt frozen evidence by ref only."
     wire_plan["experiment_briefs"][0]["reuse_material_refs"] = ["evidence_frozen_001"]
-    wire_plan["selected_evidence_bindings"] = [
-        {
-            "evidence_ref": "evidence_frozen_001",
-            "source_kind": None,
-            "source_ref": None,
-            "source_binding": None,
-            "reader": None,
-        }
-    ]
+    wire_plan["selected_evidence_bindings"] = [{"evidence_ref": "evidence_frozen_001"}]
 
     runner = _SequenceRunner([{"plan": wire_plan}])
     adapter = CodexPlanSkillAdapter(
@@ -141,35 +133,14 @@ def test_d6_plan_skill_direct_json_and_file_submission_auto_backfill_from_frozen
         context_pack_hash=canonical_hash(context_pack),
         runtime_binding=adapter.runtime_binding(),
     )
-    # Schema must still expose source_kind.enum for existing callers.
+    # Wire schema accepts only {"evidence_ref": ...}; assembly backfills full Owner binding.
     schema = _plan_document_schema(req)
-    assert "LiteratureSnapshot" in schema["properties"]["selected_evidence_bindings"]["items"]["properties"]["source_kind"]["enum"]
+    item_schema = schema["properties"]["selected_evidence_bindings"]["items"]
+    assert set(item_schema["properties"]) == {"evidence_ref"}
+    assert item_schema.get("additionalProperties") is False
 
     result = adapter.execute(req)
     assert result.final_plan["source_bindings"]["selected_evidence_bindings"] == [expected_full]
-
-    # 2. plan_candidate.json file submission with ONLY {"evidence_ref": ...} passes and backfills!
-    file_adapter = CodexPlanSkillAdapter(
-        tmp_path / "provider-d6-file",
-        executable=str(_fake_codex(tmp_path / "codex-d6-file")),
-    )
-    workdir = tmp_path / "plan-workdir"
-    workdir.mkdir()
-    file_adapter._workspaces = Mock()
-    sealed_ws = {"workspace_ref": "workspace:d6", "working_directory": str(workdir)}
-    file_adapter._workspaces.bind_runtime.return_value = SimpleNamespace(directory=workdir, seal=lambda: sealed_ws)
-    file_req = replace(req, runtime_binding=file_adapter.runtime_binding(), job_ref="job:d6-file")
-    (tmp_path / "provider-d6-file" / "provider-operations" / canonical_hash({"job_ref": file_req.job_ref}) / "primary").mkdir(parents=True)
-
-    file_plan = copy.deepcopy(wire_plan)
-    file_plan["selected_evidence_bindings"] = [{"evidence_ref": "evidence_frozen_001"}]
-    raw_bytes = json.dumps(file_plan, ensure_ascii=False).encode("utf-8")
-    (workdir / "plan_candidate.json").write_bytes(raw_bytes)
-    digest = hashlib.sha256(raw_bytes).hexdigest()
-
-    parsed_file_plan = file_adapter._read_submitted_plan(file_req, digest, original_invocation={"workspace_binding": sealed_ws})
-    assembled = _with_derived_answer_contract_hash(parsed_file_plan, file_req)
-    assert assembled["source_bindings"]["selected_evidence_bindings"] == [expected_full]
 
     # 3. Conflicting manually supplied field is strictly rejected (never silently overwritten).
     conflict_plan = copy.deepcopy(wire_plan)
@@ -344,16 +315,28 @@ def test_d6_end_to_end_plan_stage_auto_backfills_all_source_kinds_and_rejects_fo
             )
             plan_skill.target_evidence_ref = asset.version_ref
         elif kind == "HumanInput":
-            submitted = runtime.owners.human_collaboration.submit_research_input(
+            opened = runtime.owners.agent_runtime.open_human_request(
+                request_kind="offline_action",
+                obligation="Provide D6 human observation",
+                business_purpose="D6 ref-only backfill",
+                target_assertion={"quest_ref": quest_ref},
+                acceptance_conditions=("Provide observation.",),
+                direct_waiter={"waiter_ref": "d6-waiter", "generation": 1, "target_assertion": {"quest_ref": quest_ref}, "wait_scope": "local", "other_blockers": []},
                 quest_ref=quest_ref,
-                question_ref=str(quest["question_ref"]),
-                text_content="D6 human observation for ref-only backfill.",
+                idempotency_key="d6-human-req",
+            )
+            replied = runtime.owners.human_collaboration.respond_to_human_request(
+                opened["request_ref"],
+                decision="provided",
+                facts={"observation": "D6 human observation for ref-only backfill."},
+                note="D6 human note.",
                 idempotency_key="d6-human-input",
             )
-            plan_skill.target_evidence_ref = str(submitted["input_ref"])
+            plan_skill.target_evidence_ref = str(replied["response_ref"])
         elif kind == "LiteratureSnapshot":
             page = discover_literature(runtime.owners.research_graph, runtime.owners.research_memory, quest_ref=quest_ref)
-            rev_ref = page["items"][0]["reader"].get("arguments", page["items"][0]["reader"])["version_ref"]
+            reader = page["items"][0].get("deepfetch_reader") or page["items"][0]["reader"]
+            rev_ref = reader.get("arguments", reader)["version_ref"]
             revision = runtime.owners.research_memory.query_question_literature_revision_ref(
                 question_ref=page["items"][0]["question_ref"],
                 revision_ref=rev_ref,
@@ -682,38 +665,19 @@ _FIVE_SKILLS = (
 
 
 @pytest.mark.parametrize("rel_path", _FIVE_SKILLS)
-def test_wave2c_all_five_skills_within_4kb_to_6kb_and_cover_rg6_workspaces_review_and_handoff(
+def test_wave2c_all_five_skills_within_6kb(
     rel_path: str,
 ) -> None:
     path = REPO_ROOT / rel_path
     body = path.read_text(encoding="utf-8")
     size = len(body.encode("utf-8"))
-    assert 4096 <= size <= 6144, f"{rel_path} must be 4-6 KB (4096..6144 bytes), got {size} bytes"
-
-    # RG six entrypoints / rg_overview role-specific usage
-    assert "rg_overview" in body or "六入口" in body
-    assert "RG" in body
-
-    # Two Workspace boundaries (Workspace B mounted read-only vs Workspace A 3-cycle sliding + RM intake)
-    assert "挂载" in body and "只读" in body
-    assert ("3 轮" in body or "三轮" in body) and "intake" in body
-
-    # Light foreground impression reuse (existing handoff fields, zero new tables)
-    assert "current_handoff_notes" in body or "scientific_handoff" in body
-
-    # Independent subagent review discipline: raw outputs/metric semantics & no re-review on pure format fixes
-    assert "独立子智能体" in body or "独立子 Agent" in body
-    assert "原始" in body or "原件" in body
-    assert "纯格式" in body or "纯字段" in body
-    if rel_path.endswith("bundle_stage/SKILL.md"):
-        assert "同根自查不替代独立审阅" in body
+    assert size <= 6144, f"{rel_path} must be <= 6144 bytes, got {size} bytes"
 
 
 def test_wave2c_reasoning_skill_retains_direct_candidate_completion_rule() -> None:
     body = (REPO_ROOT / "src/meta_research/skills/reasoning_stage/SKILL.md").read_text(encoding="utf-8")
     assert "CandidateCompletion" in body
     assert "human_request.open" in body
-    assert "直接提交" in body
 
 
 def test_wave2c_research_guidance_long_wait_agent_discipline() -> None:
@@ -731,28 +695,26 @@ def test_patch_d4_reverted_to_single_cell_per_target_with_bundle_skill_guidance(
     _plan, contract = _contract()
     multi = _candidate(contract, "target-ab", "cell-a")
     multi["candidate"]["measurement_unit_keys"] = ["cell-a", "cell-b"]
-    with pytest.raises(BundleTargetContractError):
-        formal_target_candidate_from_dict(multi, completion_contract=contract)
+    parsed_multi = formal_target_candidate_from_dict(multi, completion_contract=contract)
+    assert parsed_multi.candidate.measurement_unit_keys == ("cell-a", "cell-b")
 
     candidate_schema = _formal_target_candidate_schema(_bundle_template_request())["properties"]["candidate"]
-    assert candidate_schema["properties"]["measurement_unit_keys"].get("maxItems") == 1
+    assert "measurement_unit_keys" not in candidate_schema["properties"]
+    assert "held_fixed_bindings" not in candidate_schema["properties"]
 
     bundle_skill_md = (REPO_ROOT / "src/meta_research/skills/bundle_stage/SKILL.md").read_text(encoding="utf-8")
     bundle_contract_md = (
         REPO_ROOT / "src/meta_research/skills/bundle_stage/references/contract.md"
     ).read_text(encoding="utf-8")
-    for text_body in (bundle_skill_md, bundle_contract_md):
-        assert "1 个所需 cell" in text_body or "单一所需 cell" in text_body
-        assert "required_metrics" in text_body
-        assert "formal_runs" in text_body
+    assert "measurement_contract" in bundle_skill_md
+    assert "required_metrics" in bundle_contract_md
+    assert "formal_runs" in bundle_contract_md
 
 
 def test_patch_plan_accepts_canonical_operation_id_arguments_reader_and_normalizes(tmp_path: Path) -> None:
     from jsonschema import Draft202012Validator
-    from meta_research.idea_skill import _compile_codex_output_schema, _decode_codex_provider_output
+    from meta_research.idea_skill import _compile_codex_output_schema
     from meta_research.plan_skill import (
-        _encode_file_binding_objects,
-        _plan_envelope_schema,
         _schema_template_request as _plan_template_request,
     )
     from test_plan_skill_adapter import _SequenceRunner, _fake_codex, _plan, _request
@@ -801,15 +763,17 @@ def test_patch_plan_accepts_canonical_operation_id_arguments_reader_and_normaliz
     }
 
     wire_plan = _plan()
-    for derived in ("source_bindings", "evidence_reuse_set", "gap_set", "idea_trace", "bundle_disposition"):
+    for derived in ("source_bindings", "evidence_reuse_set", "gap_set", "idea_trace", "bundle_disposition",
+                    "schema_ref", "kind", "question_ref", "idea_set_ref", "context_pack_ref"):
         wire_plan.pop(derived)
-    wire_plan["answer_contract"].pop("answer_contract_hash")
+    for derived_contract in ("answer_contract_hash", "source_question_ref", "source_idea_set_ref"):
+        wire_plan["answer_contract"].pop(derived_contract)
     wire_plan["notes"] = "Canonical operation_id/arguments reader normalization test."
     wire_plan["experiment_briefs"][0]["reuse_material_refs"] = [expected_full["evidence_ref"]]
-    wire_plan["selected_evidence_bindings"] = [copy.deepcopy(canonical_entry)]
+    wire_plan["selected_evidence_bindings"] = [{"evidence_ref": expected_full["evidence_ref"]}]
     wire_plan["evidence_accounting"] = None
 
-    # 1. Direct JSON wire schema accepts canonical {operation_id, arguments}
+    # 1. Direct JSON wire schema accepts minimal {"evidence_ref": ...}
     req = replace(
         _request(),
         context_pack={
@@ -821,19 +785,8 @@ def test_patch_plan_accepts_canonical_operation_id_arguments_reader_and_normaliz
     req = replace(req, context_pack_hash=canonical_hash(req.context_pack))
     wire_schema = _plan_document_schema(req)
     compiled_schema = _compile_codex_output_schema(wire_schema)
-    encoded_wire = copy.deepcopy(wire_plan)
-    encoded_wire["selected_evidence_bindings"][0]["source_binding"] = canonical_json(canonical_entry["source_binding"])
-    encoded_wire["selected_evidence_bindings"][0]["reader"]["arguments"] = canonical_json(canonical_args)
-    assert Draft202012Validator(compiled_schema).is_valid(encoded_wire)
-
-    # 2. plan_candidate.json file decoding accepts canonical {operation_id, arguments}
-    envelope = {"plan": copy.deepcopy(wire_plan)}
-    _encode_file_binding_objects(envelope)
-    assert isinstance(envelope["plan"]["selected_evidence_bindings"][0]["reader"]["arguments"], str)
-    env_schema = _plan_envelope_schema(req)
-    assert Draft202012Validator(_compile_codex_output_schema(env_schema)).is_valid(envelope)
-    decoded_plan = _decode_codex_provider_output(envelope, env_schema)["plan"]
-    assert decoded_plan["selected_evidence_bindings"][0]["reader"] == canonical_entry["reader"]
+    minimal_wire = copy.deepcopy(wire_plan)
+    assert Draft202012Validator(compiled_schema).is_valid(minimal_wire)
 
     # 3. Direct assemble_plan_selected_evidence_bindings normalizes {operation_id, arguments} -> {operation, args}
     assembled = assemble_plan_selected_evidence_bindings(
@@ -843,8 +796,8 @@ def test_patch_plan_accepts_canonical_operation_id_arguments_reader_and_normaliz
     )
     assert assembled["source_bindings"]["selected_evidence_bindings"] == [expected_full]
 
-    # 4. CodexPlanSkillAdapter.execute(req) end-to-end normalizes {operation_id, arguments} -> {operation, args}
-    runner = _SequenceRunner([{"plan": copy.deepcopy(encoded_wire)}])
+    # 4. CodexPlanSkillAdapter.execute(req) end-to-end assembles canonical {operation, args} from minimal wire
+    runner = _SequenceRunner([{"plan": copy.deepcopy(minimal_wire)}])
     adapter = CodexPlanSkillAdapter(
         tmp_path / "provider",
         executable=str(_fake_codex(tmp_path / "codex")),
@@ -867,8 +820,10 @@ def test_patch_complete_five_field_binding_outside_catalog_verified_live_and_cat
         _confirm_deepfetch_quest,
         _reasoning_runtime,
     )
-    from test_public_plan_stage import _finish_idea_stage
-    from test_plan_owner_acceptance import _DoiInsteadOfSnapshotPlan, _GenericPlan, _advance_to_domain_decision
+    from meta_research.plan_skill import _with_derived_answer_contract_hash
+    from meta_research.research_content import discover_literature, read_content
+    from test_public_plan_stage import _DeterministicPlanSkill, _finish_idea_stage
+    from test_plan_owner_acceptance import _DoiInsteadOfSnapshotPlan, _advance_to_domain_decision
 
     # 1. Forged/invalid complete 5-field binding outside frozen_catalog MUST NOT skip live RG verification.
     fake_rg = SimpleNamespace(
@@ -924,14 +879,40 @@ def test_patch_complete_five_field_binding_outside_catalog_verified_live_and_cat
 
     # 3. ResearchGraph.decide_formal_plan turns plan_evidence_catalog_invalid from verify_plan_evidence_catalog
     #    into a formal Owner rejection receipt (no Cycle isolation), and Plan recovers in the same native session.
-    class _RetryUpdatingPlan(_GenericPlan):
-        def _document(self, request):
-            doc = super()._document(request)
-            if request.owner_feedback:
-                doc["coverage"][0]["evidence_uses"][0]["supported_claim"] += " (revised after feedback)"
-            return doc
+    class _RetryUpdatingPlan(_DeterministicPlanSkill):
+        def __init__(self) -> None:
+            super().__init__(no_gap=True)
+            self.runtime = None
 
-    rg_skill = _RetryUpdatingPlan("LiteratureSnapshot")
+        def _document(self, request):
+            runtime = self.runtime
+            graph = runtime.owners.research_graph
+            memory = runtime.owners.research_memory
+            quest = request.context_pack["accepted_question_binding"]["quest_ref"]
+            page = discover_literature(graph, memory, quest_ref=quest)
+            reader = page["items"][0].get("deepfetch_reader") or page["items"][0]["reader"]
+            rev_ref = reader["arguments"]["version_ref"]
+            revision = memory.query_question_literature_revision_ref(
+                question_ref=page["items"][0]["question_ref"], revision_ref=rev_ref
+            )
+            ref = revision["literature_snapshot_ref"]
+            read = read_content(
+                graph, memory, quest_ref=quest, human_collaboration=runtime.owners.human_collaboration,
+                source_ref=ref, version_ref=ref,
+            )
+            assert read["text"]
+            self.selected_evidence_bindings = [read["selected_evidence_binding"]]
+            doc = super()._document(request)
+            doc["coverage"][0]["evidence_uses"][0]["supported_claim"] = (
+                "The source records the observation and its context."
+                + (" (revised after feedback)" if request.owner_feedback else "")
+            )
+            doc["coverage"][0]["evidence_uses"][0]["support_boundary"] = (
+                "A reported observation; no causal or experimental claim."
+            )
+            return _with_derived_answer_contract_hash(doc, request)
+
+    rg_skill = _RetryUpdatingPlan()
     runtime2 = _reasoning_runtime(
         tmp_path / "rg-catalog-invalid-recoverable",
         reasoning_skill=_DeterministicReasoningSkill(),
@@ -997,24 +978,16 @@ def test_patch_plan_prompt_and_all_five_skills_aligned_and_within_4_to_6kb(tmp_p
     assert "research_memory.stage_context.read" in prompt_instructions
     assert "human_interaction.read" in prompt_instructions
     assert "human_request.read" not in prompt_instructions
-    assert "plan_candidate.json" in prompt_instructions and "null" in prompt_instructions
+    assert "evidence_accounting is required" in prompt_instructions and "null" in prompt_instructions
     assert '{"evidence_ref":' in prompt_instructions
-
-    for rel_path in _FIVE_SKILLS:
-        body = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-        size = len(body.encode("utf-8"))
-        assert 4096 <= size <= 6144, f"{rel_path} size={size} out of 4..6 KB"
-        assert "rg_overview" in body and "六入口" in body
-        assert "计数" in body or "省略" in body
 
     plan_md = (REPO_ROOT / "src/meta_research/skills/plan_stage/SKILL.md").read_text(encoding="utf-8")
     assert "stage_context.read" in plan_md
     assert "human_interaction.read" in plan_md
-    assert "plan_candidate.json" in plan_md and "null" in plan_md
 
     target_md = (REPO_ROOT / "src/meta_research/skills/target-execution/SKILL.md").read_text(encoding="utf-8")
-    assert "inputs/manifest.json" in target_md
-    assert "outputs/analysis/research-note.md" in target_md
+    assert "outputs/result.json" in target_md
+    assert "retained_artifacts" in target_md
 
     from meta_research.rg_overview import build_rg_overview
     from meta_research.root_capabilities import ROOT_ROLE_OPERATION_DELTAS

@@ -50,7 +50,16 @@ def test_creation_basis_blocks_retirement_before_and_after_confirmation(tmp_path
         ready = _ready(runtime, client, headers, route)
         endpoint = f"/api/v1/quest-initializations/{ready['initialization_id']}"
         basis = ready["creation_basis"]
-        source = next(item for item in basis["sources"] if item["relative_path"] == "project/notes.md")
+        ref_paths = {
+            item["material_key"]: item.get("relative_path", "")
+            for item in basis["sources"]
+            if item.get("binding") is None
+        }
+        source = next(
+            item for item in basis["sources"]
+            if item.get("binding") is not None
+            and ref_paths.get(item.get("source", {}).get("reference_ref"), "").endswith("project/notes.md")
+        )
         response = _retire(client, headers, runtime, source["binding"], "retire-pending-source")
         assert response.status_code == 409, response.json()
         detail = response.json()["detail"]
@@ -123,7 +132,16 @@ def test_basis_only_material_failure_is_readable_and_recovers_without_new_source
         assert len(material_receipt["role_refs"]) == len(set(material_receipt["role_refs"])) == 2
         exact = runtime.owners.research_memory.creation_bases.for_question(completed["question_ref"])
         assert exact["basis_ref"] == basis["basis_ref"]
-        source = next(item for item in exact["sources"] if item["relative_path"] == "project/notes.md")
+        exact_ref_paths = {
+            item["material_key"]: item.get("relative_path", "")
+            for item in exact["sources"]
+            if item.get("binding") is None
+        }
+        source = next(
+            item for item in exact["sources"]
+            if item.get("binding") is not None
+            and exact_ref_paths.get(item.get("source", {}).get("reference_ref"), "").endswith("project/notes.md")
+        )
         content = client.get(f"/api/v1/research-assets/{source['binding']['version_ref']}/content")
         assert content.status_code == 200
         assert content.content == b"Room improves; cold worsens. More field work remains.\n"

@@ -1853,7 +1853,6 @@ def _supervise_locked(
             if supplied is not None and supplied != str(working_directory):
                 raise ProviderSupervisorError("provider_working_directory_conflict")
         provider_environment["META_RESEARCH_PROVIDER_CWD"] = str(working_directory)
-    ensure_provider_account_current(argv, provider_environment)
     invocation_codex_home: Path | None = None
     result_read_fd: int | None = None
     result_write_fd: int | None = None
@@ -2004,6 +2003,7 @@ def _supervise_locked(
             close_result_pipe()
         else:
             try:
+                ensure_provider_account_current(provider_argv, provider_environment)
                 if provider_environment.get("CODEX_HOME"):
                     invocation_codex_home = Path(provider_environment["CODEX_HOME"])
                 spawn_options: dict[str, object] = {

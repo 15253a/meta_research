@@ -86,7 +86,7 @@ def test_target_context_pins_real_read_cut_while_another_owner_accepts_new_gener
         def pause_after_first_read(_connection, _cursor, statement, _parameters, _context, _many):
             if threading.get_ident() == reader_thread and entered.is_set() and any(
                     table in statement for table in ("rg_target_input_asset_role_proofs",
-                        "rm_target_research_notes", "rm_target_root_completion_manifests")):
+                        "rm_target_root_completion_manifests")):
                 generation = _connection.execute(text(
                     "SELECT MAX(generation) FROM rg_target_graph_appends WHERE graph_ref=:ref"
                 ), {"ref": graph.graph_ref}).scalar_one()
@@ -109,7 +109,7 @@ def test_target_context_pins_real_read_cut_while_another_owner_accepts_new_gener
             event.remove(database._engine, "after_cursor_execute", pause_after_first_read)
         assert observed_cut and new_head.generation == 2
         assert all(any(table in statement for statement, _, _ in nested_reads) for table in (
-            "rg_target_input_asset_role_proofs", "rm_target_research_notes", "rm_target_root_completion_manifests"))
+            "rg_target_input_asset_role_proofs", "rm_target_root_completion_manifests"))
         assert all(connection is observed_cut[0] and generation == 1
                    for _, connection, generation in nested_reads)
         assert rg.query_target_graph(request_ref).head_generation == 2

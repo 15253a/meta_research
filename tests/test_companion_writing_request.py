@@ -62,15 +62,17 @@ def test_selected_model_receives_only_explicit_material_and_never_falls_back(tmp
     assert len(calls) == 2
 
 
-def test_assistant_catalog_exposes_research_write_contracts_without_granting_execution():
+def test_assistant_catalog_exposes_only_companion_grants_and_excludes_removed_ops():
     catalog = root_operation_catalog("companion", common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS)
     assert "research_memory.content.read" in catalog
-    assert "research_workspace.materials.read" in catalog
-    assert "research_graph.datasets.register" in catalog
-    assert "research_memory.assets.intake" in catalog
-    assert "research_memory.assets.retire" in catalog
-    assert "research_graph.artifact_roles.adjust" in catalog
-    assert "agent_runtime.acquisition.request" in catalog
+    assert "assistant.content.generate" in catalog
+    assert "research_graph.datasets.read" in catalog
+    assert "research_workspace.materials.read" not in catalog
+    assert "research_graph.datasets.register" not in catalog
+    assert "research_memory.assets.intake" not in catalog
+    assert "research_memory.assets.retire" not in catalog
+    assert "research_graph.artifact_roles.adjust" not in catalog
+    assert "agent_runtime.acquisition.request" not in catalog
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])

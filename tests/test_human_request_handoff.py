@@ -32,7 +32,6 @@ HELP_FACTS = {
     "problem": "缺少遮挡图像的判定规则。",
     "requested_delivery": "请提供遮挡情形的判定意见及理由。",
     "impact": "规则明确后才继续比较标注一致性。",
-    "safe_response": "请在此求助页面附意见文件，并填写处理说明。",
 }
 
 

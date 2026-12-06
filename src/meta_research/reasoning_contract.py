@@ -166,25 +166,153 @@ _NEXT_CYCLE_PROPOSAL_FIELDS = _REASONING_SOURCE_FIELDS | {
     "is_authoritative",
     "research_time_basis",
 }
-_CANDIDATE_COMPLETION_FIELDS = _REASONING_SOURCE_FIELDS | {
-    "schema_ref",
-    "kind",
-    "current_quest_ref",
-    "current_goal_revision_ref",
-    "completion_milestone_basis_refs",
-    "rationale",
-    "is_authoritative",
-    "research_time_basis",
-}
+CANDIDATE_COMPLETION_BASE_FIELDS = frozenset(
+    _REASONING_SOURCE_FIELDS
+    | {
+        "schema_ref",
+        "kind",
+        "current_quest_ref",
+        "current_goal_revision_ref",
+        "completion_milestone_basis_refs",
+        "rationale",
+        "is_authoritative",
+    }
+)
+CANDIDATE_COMPLETION_OPTIONAL_FIELDS = frozenset(
+    {"research_time_basis", "deliverables"}
+)
+CANDIDATE_COMPLETION_FIELDS = (
+    CANDIDATE_COMPLETION_BASE_FIELDS | CANDIDATE_COMPLETION_OPTIONAL_FIELDS
+)
+_CANDIDATE_COMPLETION_FIELDS = set(CANDIDATE_COMPLETION_FIELDS)
 _LEGACY_NEXT_CYCLE_PROPOSAL_FIELDS = _NEXT_CYCLE_PROPOSAL_FIELDS - {
-    "research_time_basis"
-}
-_LEGACY_CANDIDATE_COMPLETION_FIELDS = _CANDIDATE_COMPLETION_FIELDS - {
     "research_time_basis"
 }
 _AUTONOMOUS_SCOPE_FIELDS_WITH_TIME = _AUTONOMOUS_SCOPE_FIELDS | {
     "research_time_basis"
 }
+_VOLATILE_RESEARCH_TIME_FIELDS = frozenset(
+    {
+        "schema_ref",
+        "quest_ref",
+        "budget_revision",
+        "observed_at",
+        "status",
+        "accuracy",
+        "used_seconds",
+        "remaining_seconds",
+        "overrun_seconds",
+        "unknown_intervals",
+    }
+)
+_DELIVERABLE_ITEM_FIELDS = frozenset({"version_ref", "title", "path"})
+
+
+def validate_candidate_completion_deliverables(
+    deliverables: object,
+    *,
+    code: str = "candidate_completion_deliverables_invalid",
+) -> list[dict[str, object]]:
+    """Validate optional CandidateCompletion deliverable bindings."""
+
+    if not isinstance(deliverables, list) or len(deliverables) > 64:
+        raise ReasoningContractError(code)
+    seen: set[tuple[str, str | None]] = set()
+    validated: list[dict[str, object]] = []
+    for item in deliverables:
+        if not isinstance(item, dict) or set(item) != _DELIVERABLE_ITEM_FIELDS:
+            raise ReasoningContractError(code)
+        version_ref = _require_text(item.get("version_ref"), code)
+        title = _require_text(item.get("title"), code)
+        path = item.get("path")
+        if path is not None:
+            if (
+                not isinstance(path, str)
+                or not path.strip()
+                or path.startswith("/")
+                or "\\" in path
+                or "\x00" in path
+                or any(seg in {"", ".", ".."} for seg in path.split("/"))
+            ):
+                raise ReasoningContractError(code)
+        pair = (version_ref, path)
+        if pair in seen:
+            raise ReasoningContractError(code)
+        seen.add(pair)
+        validated.append({"version_ref": version_ref, "title": title, "path": path})
+    return validated
+
+
+def validate_candidate_completion_fields(
+    candidate: object,
+    *,
+    quest_ref: str | None = None,
+    code: str = "candidate_completion_invalid",
+) -> None:
+    """Validate CandidateCompletion key bounds and optional fields."""
+
+    if not isinstance(candidate, dict):
+        raise ReasoningContractError(code)
+    keys = set(candidate)
+    if not (
+        CANDIDATE_COMPLETION_BASE_FIELDS <= keys
+        and keys <= CANDIDATE_COMPLETION_FIELDS
+    ):
+        raise ReasoningContractError(code)
+    if "deliverables" in candidate:
+        validate_candidate_completion_deliverables(
+            candidate["deliverables"], code=code
+        )
+    if "research_time_basis" in candidate and quest_ref is not None:
+        _validate_research_time_basis(
+            candidate["research_time_basis"], quest_ref=quest_ref
+        )
+
+
+def material_reasoning_outcome_hash(output: dict[str, object]) -> str:
+    """Hash Reasoning output stripping system-injected volatile clock fields."""
+
+    normalized = deepcopy(output)
+    for key in ("next_cycle_proposal", "candidate_completion", "autonomous_scope"):
+        transition = normalized.get(key)
+        if isinstance(transition, dict):
+            basis = transition.get("research_time_basis")
+            if isinstance(basis, dict):
+                transition["research_time_basis"] = {
+                    field: value
+                    for field, value in basis.items()
+                    if field not in _VOLATILE_RESEARCH_TIME_FIELDS
+                }
+    return canonical_hash(normalized)
+
+
+def bind_autonomous_checkpoint_outcome_ref(
+    output: dict[str, object],
+    checkpoint: dict[str, object],
+) -> dict[str, object]:
+    """Bind action='create' outcome_ref back to the original checkpoint outcome_ref."""
+
+    checkpoint_outcome = checkpoint.get("scientific_outcome")
+    expected_ref = (
+        checkpoint_outcome.get("outcome_ref")
+        if isinstance(checkpoint_outcome, dict)
+        else None
+    )
+    if not isinstance(expected_ref, str) or not expected_ref:
+        return output
+    bound = deepcopy(output)
+    outcome = bound.get("scientific_outcome")
+    if isinstance(outcome, dict):
+        outcome["outcome_ref"] = expected_ref
+    scope = bound.get("autonomous_scope")
+    if isinstance(scope, dict):
+        scope["source_scientific_outcome_ref"] = expected_ref
+        skip_basis = scope.get("typed_skip_basis_refs_by_stage")
+        if isinstance(skip_basis, dict):
+            scope["typed_skip_basis_refs_by_stage"] = {
+                stage: [expected_ref] for stage in skip_basis
+            }
+    return bound
 
 
 class ReasoningContractError(ValueError):
@@ -556,9 +684,11 @@ def plan_evidence_reuse_leaves(
                     "kind": role,
                     "ref": item_ref,
                     "source_subject_ref": source_subject_ref,
-                    "owner_acceptance_receipt_ref": role_receipt[
-                        "receipt_ref"
-                    ],
+                    "owner_acceptance_receipt_ref": (
+                        target_receipt["receipt_ref"]
+                        if role == "WorkProduct"
+                        else role_receipt["receipt_ref"]
+                    ),
                 }
             )
         # Both receipt layers are deliberately consumed above.  The normalized
@@ -846,8 +976,7 @@ def validate_autonomous_question_scope(
         or scope.get("creation_mode") != "AutonomousCreation"
         or scope.get("is_authoritative") is not False
         or scope.get("mode") not in {"new", "decompose"}
-        or scope.get("entry_stage")
-        not in {"idea", "plan", "bundle", "reasoning"}
+        or scope.get("entry_stage") not in REASONING_SUCCESSOR_ENTRY_STAGES
     ):
         raise ReasoningContractError("autonomous_question_scope_invalid")
     _validate_reasoning_source_bindings(scope, source_outcome)
@@ -898,9 +1027,9 @@ def validate_autonomous_question_scope(
             raise ReasoningContractError(
                 "autonomous_question_skip_basis_invalid",
                 feedback=(
-                    "autonomous_scope.typed_skip_basis_refs_by_stage creates a new Question "
-                    "that owns no prior IdeaSet or FormalPlan; every skipped stage must "
-                    f"reference the checkpoint outcome [{expected_outcome!r}]."
+                    "autonomous_scope creates a new Question that owns no prior "
+                    "IdeaSet or FormalPlan; every skipped stage must reference "
+                    f"the checkpoint outcome [{expected_outcome!r}]."
                 ),
             )
     return canonical_hash(scope)
@@ -951,11 +1080,16 @@ def validate_reasoning_transition(
     _validate_reasoning_source_bindings(chosen, source_outcome)
 
     if next_cycle is not None:
-        _exact_keys(
-            next_cycle,
+        expected_keys = (
             _NEXT_CYCLE_PROPOSAL_FIELDS
             if "research_time_basis" in next_cycle
-            else _LEGACY_NEXT_CYCLE_PROPOSAL_FIELDS,
+            else _LEGACY_NEXT_CYCLE_PROPOSAL_FIELDS
+        )
+        if "target_question_anchor_ref" not in next_cycle:
+            expected_keys = expected_keys - {"target_question_anchor_ref"}
+        _exact_keys(
+            next_cycle,
+            expected_keys,
             "next_cycle_proposal_invalid",
         )
         if (
@@ -968,10 +1102,9 @@ def validate_reasoning_transition(
         _require_text(
             next_cycle.get("target_question_ref"), "next_cycle_proposal_invalid"
         )
-        _require_text(
-            next_cycle.get("target_question_anchor_ref"),
-            "next_cycle_proposal_invalid",
-        )
+        anchor_ref = next_cycle.get("target_question_anchor_ref")
+        if anchor_ref is not None:
+            _require_text(anchor_ref, "next_cycle_proposal_invalid")
         _validate_successor_route(
             next_cycle,
             invalid_code="next_cycle_proposal_invalid",
@@ -986,13 +1119,7 @@ def validate_reasoning_transition(
         return canonical_hash(next_cycle)
 
     completion = cast(dict[str, object], candidate_completion)
-    _exact_keys(
-        completion,
-        _CANDIDATE_COMPLETION_FIELDS
-        if "research_time_basis" in completion
-        else _LEGACY_CANDIDATE_COMPLETION_FIELDS,
-        "candidate_completion_invalid",
-    )
+    validate_candidate_completion_fields(completion, code="candidate_completion_invalid")
     if (
         completion.get("schema_ref") != CANDIDATE_COMPLETION_SCHEMA_REF
         or completion.get("kind") != "CandidateCompletion"
@@ -1115,10 +1242,6 @@ def _validated_closure_leaf(value: dict[str, object]) -> str:
             _require_text(
                 value.get(field), "reasoning_evidence_closure_invalid"
             )
-    elif kind == "HumanInput" and "input_ref" in value:
-        _exact_keys(value,{"kind","ref","input_ref","content_hash","owner_acceptance_receipt_ref"},"reasoning_evidence_closure_invalid")
-        for field in ("ref","input_ref","content_hash","owner_acceptance_receipt_ref"):
-            _require_text(value.get(field),"reasoning_evidence_closure_invalid")
     elif kind == "HumanInput":
         # An answered HumanRequest response is adoptable professional
         # opinion: the citation identity is the response itself, bound to
@@ -1181,10 +1304,140 @@ def _validate_supplied_authoritative_refs(
         raise ReasoningContractError(f"{conflict_code}:{','.join(conflicts)}")
 
 
+def _bind_or_verify_identity(
+    target: dict[str, object],
+    field: str,
+    expected: object,
+    *,
+    prefix: str,
+) -> None:
+    if field in target:
+        if target[field] != expected:
+            raise ReasoningContractError(
+                "scientific_outcome_authoritative_metadata_conflict:"
+                f"{prefix}.{field}:supplied={target[field]}:expected={expected}"
+            )
+    else:
+        target[field] = expected
+
+
+def _assemble_transition_metadata(
+    assembled: dict[str, object],
+    *,
+    outcome: dict[str, object],
+    frozen_research_context: dict[str, object],
+    completion_milestone_basis_refs: tuple[str, ...] | None,
+    research_time_snapshot: dict[str, object] | None,
+) -> None:
+    outcome_ref = outcome.get("outcome_ref")
+    source_defaults = {
+        "source_quest_ref": outcome.get("quest_ref"),
+        "source_cycle_ref": outcome.get("cycle_ref"),
+        "source_reasoning_stage_run_request_ref": outcome.get("stage_run_request_ref"),
+        "source_scientific_outcome_ref": outcome_ref,
+        "source_question_ref": outcome.get("question_ref"),
+        "source_foreground_epoch": outcome.get("foreground_epoch"),
+        "is_authoritative": False,
+    }
+    for key in ("next_cycle_proposal", "candidate_completion", "autonomous_scope"):
+        transition = assembled.get(key)
+        if not isinstance(transition, dict):
+            continue
+        for field, value in source_defaults.items():
+            if value is not None:
+                transition.setdefault(field, value)
+        basis = transition.get("research_time_basis")
+        if (
+            isinstance(basis, dict)
+            and research_time_snapshot is not None
+            and not (_RESEARCH_TIME_BASIS_FIELDS <= set(basis))
+        ):
+            transition["research_time_basis"] = {
+                "schema_ref": "meta-research/research-time-basis/v1",
+                "quest_ref": research_time_snapshot["quest_ref"],
+                "budget_revision": research_time_snapshot["budget_revision"],
+                "observed_at": research_time_snapshot["observed_at"],
+                "status": research_time_snapshot["status"],
+                "accuracy": research_time_snapshot["accuracy"],
+                "used_seconds": research_time_snapshot.get("used_seconds"),
+                "remaining_seconds": research_time_snapshot.get("remaining_seconds"),
+                "overrun_seconds": research_time_snapshot.get("overrun_seconds"),
+                "unknown_intervals": list(
+                    cast(list[object], research_time_snapshot.get("unknown_intervals") or [])
+                ),
+                "decision": basis.get("decision"),
+                "decision_rationale": basis.get("decision_rationale"),
+            }
+
+    next_cycle = assembled.get("next_cycle_proposal")
+    if isinstance(next_cycle, dict):
+        next_cycle.setdefault("schema_ref", NEXT_CYCLE_PROPOSAL_SCHEMA_REF)
+        next_cycle.setdefault("kind", "NextCycleProposal")
+        if "typed_skip_basis_refs_by_stage" not in next_cycle:
+            entry_stage = next_cycle.get("entry_stage")
+            if entry_stage == "idea":
+                next_cycle["typed_skip_basis_refs_by_stage"] = {}
+            elif entry_stage == "plan":
+                reuse_ref = next_cycle.pop("reuse_idea_set_ref", None)
+                if not isinstance(reuse_ref, str) or not reuse_ref.strip():
+                    raise ReasoningContractError("next_cycle_proposal_skip_basis_invalid")
+                next_cycle["typed_skip_basis_refs_by_stage"] = {"idea": [reuse_ref]}
+            elif entry_stage == "reasoning":
+                if not isinstance(outcome_ref, str) or not outcome_ref.strip():
+                    raise ReasoningContractError("next_cycle_proposal_invalid")
+                next_cycle["typed_skip_basis_refs_by_stage"] = {
+                    "idea": [outcome_ref],
+                    "plan": [outcome_ref],
+                    "bundle": [outcome_ref],
+                }
+
+    completion = assembled.get("candidate_completion")
+    if isinstance(completion, dict):
+        completion.setdefault("schema_ref", CANDIDATE_COMPLETION_SCHEMA_REF)
+        completion.setdefault("kind", "CandidateCompletion")
+        completion.setdefault("current_quest_ref", outcome.get("quest_ref"))
+        completion.setdefault(
+            "current_goal_revision_ref", outcome.get("goal_revision_ref")
+        )
+        if "completion_milestone_basis_refs" not in completion:
+            basis_list = (
+                list(completion_milestone_basis_refs)
+                if completion_milestone_basis_refs is not None
+                else frozen_research_context.get("upstream_stage_commit_refs")
+            )
+            if isinstance(basis_list, list) and basis_list:
+                completion["completion_milestone_basis_refs"] = list(basis_list)
+
+    scope = assembled.get("autonomous_scope")
+    if isinstance(scope, dict):
+        scope.setdefault("schema_ref", AUTONOMOUS_QUESTION_SCOPE_SCHEMA_REF)
+        scope.setdefault("kind", "AutonomousQuestionScope")
+        scope.setdefault("creation_mode", "AutonomousCreation")
+        if scope.get("mode") == "new":
+            scope.setdefault("parent_question_ref", None)
+            scope.setdefault("decomposition_basis_refs", [])
+        if "typed_skip_basis_refs_by_stage" not in scope:
+            stage_order = ("idea", "plan", "bundle", "reasoning")
+            entry_stage = scope.get("entry_stage")
+            if (
+                entry_stage in stage_order
+                and isinstance(outcome_ref, str)
+                and outcome_ref.strip()
+            ):
+                skipped = stage_order[: stage_order.index(cast(str, entry_stage))]
+                scope["typed_skip_basis_refs_by_stage"] = {
+                    stage: [outcome_ref] for stage in skipped
+                }
+
+
 def assemble_reasoning_authoritative_metadata(
     output: dict[str, object],
     *,
     frozen_research_context: dict[str, object],
+    stage_run_request_ref: str | None = None,
+    foreground_epoch: int | None = None,
+    completion_milestone_basis_refs: tuple[str, ...] | None = None,
+    research_time_snapshot: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Bind new model output to system-owned metadata before it is hashed.
 
@@ -1199,17 +1452,38 @@ def assemble_reasoning_authoritative_metadata(
         != REASONING_AUTHORITATIVE_RESEARCH_CONTEXT_SCHEMA_REF
     ):
         return assembled
+    if (
+        "autonomous_scope" in assembled
+        and "next_cycle_proposal" not in assembled
+        and "candidate_completion" not in assembled
+    ):
+        assembled.setdefault("schema_ref", REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF)
+    elif "next_cycle_proposal" in assembled or "candidate_completion" in assembled:
+        assembled.setdefault("schema_ref", REASONING_STAGE_OUTPUT_SCHEMA_REF)
     outcome = assembled.get("scientific_outcome")
     if not isinstance(outcome, dict):
         raise ReasoningContractError("reasoning_stage_output_invalid")
+    _bind_or_verify_identity(
+        outcome, "schema_ref", SCIENTIFIC_OUTCOME_SCHEMA_REF, prefix="scientific_outcome"
+    )
+    _bind_or_verify_identity(
+        outcome, "kind", "ScientificOutcomeCandidate", prefix="scientific_outcome"
+    )
+    _bind_or_verify_identity(
+        outcome, "is_authoritative", False, prefix="scientific_outcome"
+    )
     for field in ("cycle_ref", "question_ref", "quest_ref", "goal_revision_ref"):
-        supplied = outcome.get(field)
-        frozen_identity = frozen_research_context.get(field)
-        if supplied != frozen_identity:
-            raise ReasoningContractError(
-                "scientific_outcome_authoritative_metadata_conflict:"
-                f"scientific_outcome.{field}:supplied={supplied}:expected={frozen_identity}"
-            )
+        _bind_or_verify_identity(
+            outcome, field, frozen_research_context.get(field), prefix="scientific_outcome"
+        )
+    if stage_run_request_ref is not None:
+        _bind_or_verify_identity(
+            outcome, "stage_run_request_ref", stage_run_request_ref, prefix="scientific_outcome"
+        )
+    if foreground_epoch is not None:
+        _bind_or_verify_identity(
+            outcome, "foreground_epoch", foreground_epoch, prefix="scientific_outcome"
+        )
     expected = _validate_frozen_research_context(
         frozen_research_context,
         cycle_ref=cast(str, outcome.get("cycle_ref")),
@@ -1218,34 +1492,35 @@ def assemble_reasoning_authoritative_metadata(
         goal_revision_ref=cast(str, outcome.get("goal_revision_ref")),
     )
     causal = outcome.get("causal_interpretation")
-    if not isinstance(causal, dict):
+    if causal is not None and not isinstance(causal, dict):
         raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
-    frozen_causal = cast(dict[str, list[str]], expected["causal_context"])
-    for field, refs in frozen_causal.items():
-        if field in causal:
-            conflict_code = (
-                "scientific_outcome_authoritative_metadata_conflict:"
-                f"causal_interpretation.{field}"
-            )
-            _validate_supplied_authoritative_refs(
-                causal[field], refs, conflict_code=conflict_code,
-            )
-        causal[field] = list(refs)
     synthesis = outcome.get("research_synthesis")
+    cycle_syn = synthesis.get("cycle") if isinstance(synthesis, dict) else None
     current = synthesis.get("current_question") if isinstance(synthesis, dict) else None
-    if not isinstance(current, dict):
+    quest_syn = synthesis.get("quest") if isinstance(synthesis, dict) else None
+    if (
+        not isinstance(cycle_syn, dict)
+        or not isinstance(current, dict)
+        or not isinstance(quest_syn, dict)
+    ):
         raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
+    _bind_or_verify_identity(
+        cycle_syn, "cycle_ref", outcome.get("cycle_ref"), prefix="research_synthesis.cycle"
+    )
+    _bind_or_verify_identity(
+        current, "question_ref", outcome.get("question_ref"), prefix="research_synthesis.current_question"
+    )
     prior_refs = cast(list[str], expected["prior_outcome_refs"])
-    if "prior_accepted_outcome_refs" in current:
-        conflict_code = (
-            "scientific_outcome_authoritative_metadata_conflict:"
-            "research_synthesis.current_question.prior_accepted_outcome_refs"
-        )
-        _validate_supplied_authoritative_refs(
-            current["prior_accepted_outcome_refs"], prior_refs,
-            conflict_code=conflict_code,
-        )
     current["prior_accepted_outcome_refs"] = list(prior_refs)
+    _bind_or_verify_identity(
+        quest_syn, "quest_ref", outcome.get("quest_ref"), prefix="research_synthesis.quest"
+    )
+    _bind_or_verify_identity(
+        quest_syn, "goal_revision_ref", outcome.get("goal_revision_ref"), prefix="research_synthesis.quest"
+    )
+    _bind_or_verify_identity(
+        quest_syn, "graph_revision_ref", expected["graph_revision_ref"], prefix="research_synthesis.quest"
+    )
     assert isinstance(synthesis, dict)
     parents = synthesis.get("parent_questions")
     if not isinstance(parents, list):
@@ -1264,7 +1539,7 @@ def assemble_reasoning_authoritative_metadata(
                 feedback = f"{location} repeats a registered parent. Keep one impact statement for that parent."
             else:
                 expected_parents = (
-                    "Use one entry per parent listed in graph_binding.parent_question_bindings."
+                    "Use entries from graph_binding.parent_question_bindings (or [] if none apply)."
                     if parent_refs else "The frozen parent list is empty. Use parent_questions=[] for this submission."
                 )
                 feedback = (
@@ -1278,13 +1553,16 @@ def assemble_reasoning_authoritative_metadata(
                 feedback=feedback,
             )
         by_parent_ref[parent_ref] = parent
-    if set(by_parent_ref) != set(parent_refs):
-        missing = [ref for ref in parent_refs if ref not in by_parent_ref]
-        raise ReasoningContractError(
-            "scientific_outcome_research_synthesis_invalid:"
-            f"research_synthesis.parent_questions:missing_impact_for:{','.join(missing)}"
-        )
-    synthesis["parent_questions"] = [by_parent_ref[ref] for ref in parent_refs]
+    synthesis["parent_questions"] = [
+        by_parent_ref[ref] for ref in parent_refs if ref in by_parent_ref
+    ]
+    _assemble_transition_metadata(
+        assembled,
+        outcome=outcome,
+        frozen_research_context=frozen_research_context,
+        completion_milestone_basis_refs=completion_milestone_basis_refs,
+        research_time_snapshot=research_time_snapshot,
+    )
     return assembled
 
 
@@ -1597,6 +1875,9 @@ def _validate_frozen_research_context(
     }
 
 
+validate_frozen_research_context = _validate_frozen_research_context
+
+
 def _validate_outcome_scope_and_synthesis(
     outcome: dict[str, object],
     *,
@@ -1612,41 +1893,33 @@ def _validate_outcome_scope_and_synthesis(
     if not support_scope or len(support_scope) != len(set(support_scope)) or len(limitations) != len(set(limitations)):
         raise ReasoningContractError("scientific_outcome_support_scope_invalid")
     causal = outcome.get("causal_interpretation")
-    if not isinstance(causal, dict):
-        raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
-    _exact_keys(
-        causal,
-        {
-            "target_commit_refs", "changed_axis_fact_refs", "held_fixed_fact_refs",
-            "provenance_refs", "attribution_basis_refs", "claim_scope", "statement",
-            "sufficiency_rationale", "confounders",
-        },
-        "scientific_outcome_causal_interpretation_invalid",
-    )
-    for field in ("target_commit_refs", "changed_axis_fact_refs", "held_fixed_fact_refs", "provenance_refs", "attribution_basis_refs", "confounders"):
-        values = _require_text_list(causal.get(field), "scientific_outcome_causal_interpretation_invalid")
-        if len(values) != len(set(values)):
+    if causal is not None:
+        if not isinstance(causal, dict):
             raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
-    for field in ("claim_scope", "statement", "sufficiency_rationale"):
-        _require_text(causal.get(field), "scientific_outcome_causal_interpretation_invalid")
-    attribution_refs = cast(list[str], causal["attribution_basis_refs"])
-    uncited_refs = [ref for ref in attribution_refs if ref not in cited_refs]
-    if uncited_refs:
-        raise ReasoningContractError(
+        _exact_keys(
+            causal,
+            {"statement", "attribution_basis_refs", "confounders"},
             "scientific_outcome_causal_interpretation_invalid",
-            feedback=(
-                "scientific_outcome.causal_interpretation.attribution_basis_refs "
-                "must reference selected evidence refs. "
-                f"Unselected refs: {uncited_refs!r}. "
-                f"Selected evidence refs: {sorted(cited_refs)!r}. "
-                "Add each attribution ref to scientific_outcome.evidence[].ref with "
-                "its exact authorized kind and ref, or remove it."
-            ),
         )
-    frozen_causal = cast(dict[str, list[str]], expected_context["causal_context"])
-    for field in ("target_commit_refs", "changed_axis_fact_refs", "held_fixed_fact_refs", "provenance_refs"):
-        if causal[field] != frozen_causal[field]:
-            raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
+        for field in ("attribution_basis_refs", "confounders"):
+            values = _require_text_list(causal.get(field), "scientific_outcome_causal_interpretation_invalid")
+            if len(values) != len(set(values)):
+                raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
+        _require_text(causal.get("statement"), "scientific_outcome_causal_interpretation_invalid")
+        attribution_refs = cast(list[str], causal["attribution_basis_refs"])
+        uncited_refs = [ref for ref in attribution_refs if ref not in cited_refs]
+        if uncited_refs:
+            raise ReasoningContractError(
+                "scientific_outcome_causal_interpretation_invalid",
+                feedback=(
+                    "scientific_outcome.causal_interpretation.attribution_basis_refs "
+                    "must reference selected evidence refs. "
+                    f"Unselected refs: {uncited_refs!r}. "
+                    f"Selected evidence refs: {sorted(cited_refs)!r}. "
+                    "Add each attribution ref to scientific_outcome.evidence[].ref with "
+                    "its exact authorized kind and ref, or remove it."
+                ),
+            )
 
     synthesis = outcome.get("research_synthesis")
     if not isinstance(synthesis, dict):
@@ -1660,15 +1933,22 @@ def _validate_outcome_scope_and_synthesis(
         raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
     assert isinstance(cycle, dict) and isinstance(current, dict) and isinstance(quest, dict)
     _exact_keys(cycle, {"cycle_ref", "impact"}, "scientific_outcome_research_synthesis_invalid")
-    _exact_keys(current, {"question_ref", "prior_accepted_outcome_refs", "progress"}, "scientific_outcome_research_synthesis_invalid")
+    current_keys = set(current)
+    if not (
+        {"question_ref", "progress"}
+        <= current_keys
+        <= {"question_ref", "prior_accepted_outcome_refs", "progress"}
+    ):
+        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
     _exact_keys(quest, {"quest_ref", "goal_revision_ref", "graph_revision_ref", "impact"}, "scientific_outcome_research_synthesis_invalid")
     if cycle.get("cycle_ref") != outcome.get("cycle_ref") or current.get("question_ref") != outcome.get("question_ref") or quest.get("quest_ref") != outcome.get("quest_ref") or quest.get("goal_revision_ref") != outcome.get("goal_revision_ref") or quest.get("graph_revision_ref") != expected_context["graph_revision_ref"]:
         raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
     for value in (cycle.get("impact"), current.get("progress"), quest.get("impact")):
         _require_text(value, "scientific_outcome_research_synthesis_invalid")
-    prior_refs = _require_text_list(current.get("prior_accepted_outcome_refs"), "scientific_outcome_research_synthesis_invalid")
-    if prior_refs != expected_context["prior_outcome_refs"]:
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
+    if "prior_accepted_outcome_refs" in current:
+        prior_refs = _require_text_list(current.get("prior_accepted_outcome_refs"), "scientific_outcome_research_synthesis_invalid")
+        if prior_refs != expected_context["prior_outcome_refs"]:
+            raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
     actual_parent_refs: list[str] = []
     for value in parents:
         if not isinstance(value, dict):
@@ -1678,7 +1958,10 @@ def _validate_outcome_scope_and_synthesis(
         if value.get("impact") not in {"material", "no_material", "unknown"}:
             raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
         _require_text(value.get("statement"), "scientific_outcome_research_synthesis_invalid")
-    if actual_parent_refs != expected_context["parent_question_refs"]:
+    expected_parents = cast(list[str], expected_context["parent_question_refs"])
+    if len(actual_parent_refs) != len(set(actual_parent_refs)) or any(
+        ref not in expected_parents for ref in actual_parent_refs
+    ):
         raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
 
 
@@ -1701,7 +1984,7 @@ def _validate_successor_route(
     stage_order = ("idea", "plan", "bundle", "reasoning")
     entry_stage = value.get("entry_stage")
     skip_basis = value.get("typed_skip_basis_refs_by_stage")
-    if entry_stage not in stage_order or not isinstance(skip_basis, dict):
+    if entry_stage not in REASONING_SUCCESSOR_ENTRY_STAGES or not isinstance(skip_basis, dict):
         raise ReasoningContractError(invalid_code)
     expected_stages = set(stage_order[: stage_order.index(cast(str, entry_stage))])
     if set(skip_basis) != expected_stages:
@@ -1717,12 +2000,17 @@ def _validate_successor_route(
         ):
             expected_prefix = "idea_outcome_" if stage == "idea" else "formal_plan_"
             if any(not ref.startswith(expected_prefix) for ref in normalized):
+                field_desc = (
+                    "next_cycle_proposal.reuse_idea_set_ref"
+                    if entry_stage == "plan" and stage == "idea"
+                    else f"next_cycle_proposal successor basis for {stage!r}"
+                )
                 raise ReasoningContractError(
                     skip_code,
                     feedback=(
-                        f"next_cycle_proposal.typed_skip_basis_refs_by_stage[{stage!r}] "
-                        f"must contain typed {expected_prefix}* references for entry_stage={entry_stage!r}, "
-                        "not stage_commit_* or reasoning_outcome_* references."
+                        f"{field_desc} must contain typed {expected_prefix}* references "
+                        f"for entry_stage={entry_stage!r}, not stage_commit_* or "
+                        "reasoning_outcome_* references."
                     ),
                 )
 

@@ -14,7 +14,7 @@ from meta_research.quest_goal import (
     GOAL_OPERATION_IDS,
     ResearchRoot,
     evolution_input_schema,
-    parse_evolution_decision,
+    parse_evolution_submission,
 )
 from meta_research.runtime_conditions import read_runtime_conditions
 from meta_research.semantic_owner_gateway import ROOT_AGENT_SEMANTIC_OPERATION_IDS
@@ -71,10 +71,8 @@ def _goal_arguments(runtime, quest_ref):
         "effect_id": "helper-must-not-change-goal",
         "decision": {
             "expected_revision": cut["goal"]["goal_revision_ref"],
-            "conditions_basis": conditions["basis_ref"],
-            "work_basis": cut["work"]["basis_ref"],
             "cause": {"kind": "evidence", "evidence": [{
-                "source_ref": evidence.asset_ref, "version_ref": evidence.version_ref,
+                "version_ref": evidence.version_ref,
             }]},
             "replacement": {
                 "goal": "Reassess the accepted observation.",
@@ -83,7 +81,6 @@ def _goal_arguments(runtime, quest_ref):
             "criteria_review": "Review the whole Quest criteria with the observation.",
             "judgment": "The accepted observation suggests a revised comparison.",
             "conditions": {
-                "runtime_conditions_ref": conditions["runtime_conditions"]["revision"],
                 "assessments": [{
                     "condition_ref": item["condition_ref"],
                     "disposition": "preserved",
@@ -92,14 +89,14 @@ def _goal_arguments(runtime, quest_ref):
                 "newly_identified": [],
             },
             "arrangements": {"decisions": [{
-                "kind": "continue", "work": item,
+                "kind": "continue", "work_ref": item["work_ref"],
                 "reason": "The admitted work retains its frozen contract.",
             } for item in cut["work"]["items"]]},
             "following_direction": "Continue the useful comparison under the revised goal.",
         },
     }
     Draft202012Validator(evolution_input_schema()).validate(arguments)
-    assert parse_evolution_decision(arguments["decision"]).as_dict() == arguments["decision"]
+    assert parse_evolution_submission(arguments["decision"]).expected_revision == cut["goal"]["goal_revision_ref"]
     return arguments
 
 
@@ -126,7 +123,10 @@ def _assert_role_denies_goal_writes(runtime, root_kind, scope, arguments):
     try:
         tools = dispatch("tools/list")["tools"]
         assert {tool["name"] for tool in tools} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
-        names = {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, token)}
+        names = {
+            item["operation_id"]
+            for item in catalog_operations(runtime.harnesses.dispatch_mcp, token, view="all_contracts")
+        }
         assert names == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind])
         assert "research_graph.questions.page" in names
         # The operation exists in this production gateway; its absence from the
@@ -138,7 +138,7 @@ def _assert_role_denies_goal_writes(runtime, root_kind, scope, arguments):
         assert readable["isError"] is False, readable
         assert readable["structuredContent"]["items"]
         for operation in GOAL_OPERATION_IDS[1:]:
-            assert operation in names
+            assert operation not in names
             denied = dispatch("tools/call", {
                 "name": "tools.call", "arguments": {"operation_id": operation, "arguments": arguments},
             })
@@ -146,7 +146,7 @@ def _assert_role_denies_goal_writes(runtime, root_kind, scope, arguments):
             assert denied["structuredContent"]["code"] == "capability_unavailable"
             details = denied["structuredContent"].get("details", {})
             if details:
-                assert details["reason"] == "root_kind_not_owner"
+                assert details["reason"] == "not_granted"
     finally:
         runtime.harnesses.revoke_resident_mcp_channel(channel)
 

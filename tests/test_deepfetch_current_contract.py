@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -8,7 +9,7 @@ import pytest
 
 from meta_research.deepfetch import CodexDeepFetchAdapter, DeepFetchUnavailable
 from test_deepfetch_adapter import (
-    PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL, PROTOTYPE_EMPTY_FINAL,
+    DEFAULT_ACQUISITION_EFFECT, PROTOTYPE_FINAL, PROTOTYPE_EMPTY_FINAL, PROTOTYPE_PAPER_ID,
     DurableSegmentSequenceRunner, RecordingAcquisitionClient, RecordingRunner, SequencedPrototypeRunner,
     _bind_acquisition, _execute, _request,
 )
@@ -41,10 +42,10 @@ def test_provided_materials_finalize_without_fabricating_external_search(tmp_pat
     assert result.web_evidence["fetch_event_count"] == 0
     assert result.papers_ledger["run"]["dimensions_used"] == []
     argv, prompt, _ = runner.calls[0]
-    assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+    assert argv[argv.index("--sandbox") + 1] != "workspace-write"
     assert "--ignore-user-config" in argv and "--ignore-rules" in argv
     assert 'web_search="disabled"' in argv
-    assert "sandbox_workspace_write.network_access=false" in argv
+    assert "sandbox_workspace_write.network_access=false" not in argv
     assert not any(value.startswith('shell_environment_policy') for value in argv)
     assert "literature_access_mode=provided_only" in prompt
 
@@ -65,15 +66,14 @@ def test_gate_gets_exact_scientific_input_and_substantive_turn_reuses_it(tmp_pat
         "creation_basis": {"basis_ref": "basis_exact", "expected_basis_hash": "a" * 64}}
     _execute(adapter, replace(_request(), scope=scope, quest_ref="quest-existing",
         creation_context_kind="manual_question_creation", literature_access_mode="oa_only"))
-    first, second = [call[1] for call in runner.calls]
+    assert len(runner.calls) == 1
+    first = runner.calls[0][1]
     assert "basis_exact" in first and scope["conditions"] in first
     assert "accepted_material_bindings=" in first
     assert "quest_ref=quest-existing" in first
-    assert "This initialization has no Quest" not in first + second
-    assert "scope=" not in second
-    assert "# DeepFetch v4：文献证据梳理" in second
-    assert "不得探测或评价机构访问可用性" in second
-    assert runner.calls[1][0][-3:] == ["resume", "native-web-research-1", "-"]
+    assert "This initialization has no Quest" not in first
+    assert "# DeepFetch v4：文献证据梳理" in first
+    assert "不得探测或评价机构访问可用性" in first
 
 
 def test_provided_materials_reject_claimed_external_web_success(tmp_path):
@@ -97,19 +97,22 @@ def test_provided_fulltext_reader_result_keeps_exact_acquired_bytes(tmp_path):
             path.write_text(json.dumps(ledger), encoding="utf-8")
             return result
 
-    runner = ProvidedSequenceRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = ProvidedSequenceRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     runner.emit_web_evidence = False
     acquisition = RecordingAcquisitionClient(tmp_path / "acquired")
     adapter = _bind_acquisition(CodexDeepFetchAdapter(tmp_path / "provider", process_runner=runner), acquisition)
     result = _execute(adapter, replace(_request(), literature_access_mode="provided_only"))
     assert result.completion == "complete"
     assert len(result.fulltexts) == 1
-    assert result.papers_ledger["papers"]["doi:10.1000/example"]["reading"]["status"] == "complete"
+    assert result.papers_ledger["papers"][PROTOTYPE_PAPER_ID]["reading"]["status"] == "complete"
     assert result.web_evidence["search_event_count"] == 0
     assert len(acquisition.calls) == 1
-    assert len(runner.calls) == 2
-    assert "scope=" not in runner.calls[1][1]
-    assert "literature_access_mode=provided_only" in runner.calls[1][1]
+    assert len(runner.calls) == 1
+    assert "scope=" in runner.calls[0][1]
+    assert "literature_access_mode=provided_only" in runner.calls[0][1]
 
 
 def test_human_response_on_same_native_is_incremental(tmp_path):
@@ -122,9 +125,10 @@ def test_human_response_on_same_native_is_incremental(tmp_path):
     assert len(runner.calls) == 1
     prompt = runner.calls[0][1]
     assert "human_request_effect_id=help-original" in prompt
-    assert "human_request.open.reconcile" in prompt
+    assert "effects.reconcile" in prompt
+    assert "human_request.open" in prompt
     assert "scope=" not in prompt
-    assert "# DeepFetch v4：文献证据梳理" in prompt
+    assert "# DeepFetch v4：文献证据梳理" not in prompt
     context = Path(next(line.removeprefix("exact_scientific_input_path=")
         for line in prompt.splitlines() if line.startswith("exact_scientific_input_path=")))
     assert json.loads(context.read_text())["scope"] == _request().scope
@@ -134,19 +138,38 @@ def test_human_response_on_same_native_is_incremental(tmp_path):
 def test_resume_preserves_original_fulltext_and_acquisition_without_redo(tmp_path, same_native):
     class InterruptedReaderRunner(SequencedPrototypeRunner):
         def __init__(self):
-            super().__init__([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+            super().__init__(
+                [PROTOTYPE_FINAL],
+                acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+            )
             self.interrupted = False
 
         def __call__(self, argv, prompt, timeout):
             if "existing_papers_path=" in prompt:
-                self.emit_web_evidence = False  # Existing successful Gate remains evidence.
                 self.output = PROTOTYPE_FINAL
                 result = RecordingRunner.__call__(self, argv, prompt, timeout)
                 if not same_native:
                     result.stdout = result.stdout.replace("native-web-research-1", "native-fresh-recovery")
-                return result
+                extra_event = {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "native-acq-resumed-1",
+                        "type": "mcp_tool_call",
+                        "server": "meta_research",
+                        "tool": "tools.call",
+                        "arguments": {
+                            "operation_id": "agent_runtime.acquisition.request",
+                            "arguments": copy.deepcopy(DEFAULT_ACQUISITION_EFFECT),
+                        },
+                        "result": {},
+                        "error": None,
+                        "status": "completed",
+                    },
+                }
+                stdout = f"{result.stdout}\n{json.dumps(extra_event)}" if result.stdout else json.dumps(extra_event)
+                return result.__class__(argv, result.returncode, stdout=stdout, stderr=result.stderr)
             result = super().__call__(argv, prompt, timeout)
-            if "phase=acquisition_result" in prompt and not self.interrupted:
+            if "web_evidence_gate=v1" not in prompt and not self.interrupted:
                 self.interrupted = True
                 self.original_output = Path(next(line.removeprefix("public_output_root=")
                     for line in prompt.splitlines() if line.startswith("public_output_root=")))
@@ -169,7 +192,7 @@ def test_resume_preserves_original_fulltext_and_acquisition_without_redo(tmp_pat
         native_session_ref="native-web-research-1" if same_native else None,
         previous_job_ref=original.job_ref,
         human_request_resume={"effect_id": "original-help", "request_ref": "original-hr",
-            "phase": "turn-2"} if same_native else None)
+            "phase": "turn-0"} if same_native else None)
     result = _execute(adapter, resumed)
     assert result.completion == "complete"
     assert len(acquisition.calls) == 1
@@ -214,7 +237,7 @@ def test_signed_resume_reconciles_prior_resident_mcp_phases(tmp_path, same_nativ
 
     class InterruptedDurableRunner(DurableSegmentSequenceRunner):
         def run_durable_job(self, *args, **kwargs):
-            if len(self.calls) == 1 and not getattr(self, "interrupted", False):
+            if len(self.calls) == 0 and not getattr(self, "interrupted", False):
                 self.interrupted = True
                 raise DeepFetchUnavailable("deepfetch_human_request_wait", durable_outcome="pending",
                     native_session_ref="native-many-durable-segments")
@@ -231,13 +254,13 @@ def test_signed_resume_reconciles_prior_resident_mcp_phases(tmp_path, same_nativ
     resumed = replace(original, job_ref="after-hr",
         native_session_ref="native-many-durable-segments" if same_native else None,
         previous_job_ref=original.job_ref,
-        human_request_resume={"phase": "turn-1", "effect_id": "help", "request_ref": "hr"} if same_native else None)
+        human_request_resume={"phase": "turn-0", "effect_id": "help", "request_ref": "hr"} if same_native else None)
     first = adapter.execute(resumed)
     if not same_native:
         checkpoint_path = next(path for path in (workspace / "runs").glob("*/private/protocol.json")
             if json.loads(path.read_text())["phase"] == "finalized")
         checkpoint = json.loads(checkpoint_path.read_text())
-        checkpoint.update(phase="ready_for_turn", next_turn_number=1,
+        checkpoint.update(phase="ready_for_turn", next_turn_number=0,
             evidence_parts=checkpoint["evidence_parts"][:-1], turn_sources=checkpoint["turn_sources"][:-1],
             final_envelope=None, next_prompt="Continue exact prior work")
         checkpoint_path.write_text(json.dumps(checkpoint))
@@ -248,5 +271,6 @@ def test_signed_resume_reconciles_prior_resident_mcp_phases(tmp_path, same_nativ
     again = adapter.execute(replace(resumed, reconcile_only=True))
     assert recovered.summary == again.summary == first.summary
     assert tuple(runner.calls) == before
-    assert {scope["phase"] for scope in authority.issued} == {"turn-0", "turn-1"}
+    assert {scope["phase"] for scope in authority.issued} <= {"turn-0", "human_response"}
+    assert "turn-0" in {scope["phase"] for scope in authority.issued}
     assert len(authority.revoked) - revoked_before == len(authority.issued) - issued_before

@@ -29,7 +29,11 @@ def _accept_unmeasured(tmp_path):
     runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     path = workspace / "outputs/result.json"
     document = json.loads(path.read_text())
-    document["formal_runs"] = [{"run_key": "analysis-work", "evaluations": []}]
+    document["formal_runs"] = [{
+        "run_key": "analysis-work",
+        "artifact_paths": ["logs/train.log"],
+        "evaluations": [],
+    }]
     document["metrics"] = {}
     document["result_disposition"] = "uncertain"
     path.write_text(canonical_json(document))
@@ -158,14 +162,8 @@ def _outcome_with_work_product() -> dict[str, object]:
         "support_scope": ["The audit covers the frozen sample metadata."],
         "limitations": ["Descriptive only; no causal attribution."],
         "causal_interpretation": {
-            "target_commit_refs": [],
-            "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [],
-            "provenance_refs": [],
             "attribution_basis_refs": ["target-commit:work:1"],
-            "claim_scope": "A bounded observational statement.",
             "statement": "The audit observes imbalance without intervention.",
-            "sufficiency_rationale": "The work product is the direct audit record.",
             "confounders": ["Device and season remain confounded."],
         },
         "research_synthesis": {

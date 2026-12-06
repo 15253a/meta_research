@@ -24,10 +24,7 @@ from meta_research.error_contract import (
     error_contract_from_legacy,
 )
 from meta_research.error_audit import ErrorAuditStore
-from meta_research.work_material_contract import (
-    CREATION_MATERIAL_OPERATION_IDS,
-    RUNTIME_MATERIAL_OPERATION_IDS,
-)
+from meta_research.work_material_contract import CREATION_MATERIAL_OPERATION_IDS
 from meta_research.tool_navigation import (
     PURPOSES,
     call_tool,
@@ -42,37 +39,27 @@ from meta_research.tool_navigation import (
 MCP_PROTOCOL_VERSION = "2025-06-18"
 ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS = (
     "human_request.open",
-    "human_request.open.reconcile",
 )
 ROOT_AGENT_ACQUISITION_OPERATION_IDS = (
     "agent_runtime.acquisition.request",
-    "agent_runtime.acquisition.request.reconcile",
 )
 ROOT_AGENT_DATASET_OPERATION_IDS = (
     "research_graph.datasets.page",
     "research_graph.datasets.read",
     "research_graph.datasets.register",
-    "research_graph.datasets.register.reconcile",
     "research_graph.datasets.register_version",
-    "research_graph.datasets.register_version.reconcile",
     "research_graph.datasets.reference",
-    "research_graph.datasets.reference.reconcile",
     "research_graph.datasets.derive",
-    "research_graph.datasets.derive.reconcile",
 )
 ROOT_AGENT_ENVIRONMENT_OPERATION_IDS = (
     "research_graph.environments.page",
     "research_graph.environments.read",
     "research_graph.environments.register",
-    "research_graph.environments.register.reconcile",
     "research_graph.environments.reference",
-    "research_graph.environments.reference.reconcile",
 )
 ROOT_AGENT_LITERATURE_OPERATION_IDS = (
     "research_graph.literature.register",
-    "research_graph.literature.register.reconcile",
     "research_graph.literature.reference",
-    "research_graph.literature.reference.reconcile",
     "research_graph.literature.read",
 )
 TOOL_DISCOVERY_OPERATION_IDS = (
@@ -81,16 +68,8 @@ TOOL_DISCOVERY_OPERATION_IDS = (
 )
 ROOT_AGENT_COMMON_OPERATION_IDS = (
     *TOOL_DISCOVERY_OPERATION_IDS,
-    *RUNTIME_MATERIAL_OPERATION_IDS,
-    "research_memory.content.read",
-    "research_memory.creation_basis.read",
     "human_interaction.read",
-    "human_request.read",
-    "human_request.responses.page",
-    "human_collaboration.inputs.page",
-    "human_collaboration.guidance.page",
-    "human_collaboration.guidance.treatments.page",
-    *ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS,
+    "research_memory.content.read",
 )
 
 _ROLE_ONLY_OPERATION_OWNERS: dict[str, frozenset[RootAgentKind]] = {
@@ -100,33 +79,9 @@ _ROLE_ONLY_OPERATION_OWNERS: dict[str, frozenset[RootAgentKind]] = {
         if operation_id in role_operations
     )
     for operation_id in ALL_ROOT_ROLE_OPERATION_IDS
-    if operation_id not in ROOT_AGENT_COMMON_OPERATION_IDS
+    if operation_id not in (*ROOT_AGENT_COMMON_OPERATION_IDS, "effects.reconcile")
 }
 
-_HUMAN_INTERACTION_CONVERGED_LEGACY_IDS: frozenset[str] = frozenset(
-    {
-        "human_request.read",
-        "human_request.responses.page",
-        "human_collaboration.inputs.page",
-        "human_collaboration.guidance.page",
-        "human_collaboration.guidance.treatments.page",
-    }
-)
-
-_STAGE_CONTEXT_CONVERGED_LEGACY_IDS: frozenset[str] = frozenset(
-    {
-        "research_memory.creation_basis.read",
-        "research_memory.research_notes.read",
-        "research_graph.plan_evidence.page",
-        "research_memory.plan_evidence.read",
-        "research_memory.reasoning_evidence.read",
-        "research_graph.reasoning_context.read",
-    }
-)
-
-# Verified reader-driven exact readers: hidden in default catalog ONLY when
-# their parent `.page` operation (which emits exact readers to them) is visible
-# in the current session. All remain registered, callable, and in view="all_contracts".
 _READER_DRIVEN_EXACT_READERS: dict[str, str] = {
     "research_graph.literature.read": "research_graph.literature.page",
     "research_graph.formal_results.read": "research_graph.baselines.page",
@@ -136,17 +91,7 @@ _READER_DRIVEN_EXACT_READERS: dict[str, str] = {
 
 _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
     {
-        # Legacy zero-production-call Bundle plumbing (backend registration stays intact)
-        "advancement_engine.bundle_stage_run.observe",
-        "agent_runtime.bundle_run_binding.observe",
-        "research_graph.target_launch_request.read",
-        "agent_runtime.target_frontier.read",
-        "agent_runtime.bundle_inbox.read",
-        "agent_runtime.target_work.request",
-        "advancement_engine.bundle_exhaustion.submit",
-        "research_memory.implementation_content.accept",
-        "research_memory.implementation_content.read",
-        # Harness conformance snapshot & host-probe tools
+        # Harness conformance snapshot & host-probe tools (never granted to business roles)
         "advancement_engine.snapshot.read",
         "agent_runtime.snapshot.read",
         "human_collaboration.snapshot.read",
@@ -178,6 +123,7 @@ class SemanticCallContext:
     guidance_binding: FrozenGuidanceBinding | None = None
     authorized_operation_ids: tuple[str, ...] = ()
     channel_grant_ref: str = ""
+    grant_operation_ids: tuple[str, ...] = ()
 
     def effect_key(self, effect_id: str) -> str:
         if not effect_id or len(effect_id) > 128:
@@ -231,8 +177,8 @@ class SemanticCallContext:
     def _research_index_effect_key(self, effect_id: str, family_name: str, operations: tuple[str, ...]) -> str:
         if not isinstance(effect_id, str) or not effect_id or len(effect_id) > 128:
             raise SemanticMcpError("semantic_effect_id_invalid")
-        family = self.operation_id.removesuffix(".reconcile")
-        if family + ".reconcile" not in operations:
+        family = self.operation_id
+        if family not in operations:
             prefix = "dataset" if family_name == "datasets" else "environment"
             raise SemanticMcpError(prefix + "_effect_operation_invalid")
         return "mcp-effect:" + canonical_hash({
@@ -539,7 +485,8 @@ class SemanticMcpGateway:
             root_session_ref=grant.root_session_ref, fence_ref=grant.fence_ref,
             capability_binding_hash=grant.capability_binding_hash, root_kind=grant.root_kind,
             phase=grant.phase, operation_id="", guidance_binding=grant.guidance_binding,
-            authorized_operation_ids=operation_ids, channel_grant_ref=grant.grant_ref)
+            authorized_operation_ids=operation_ids, channel_grant_ref=grant.grant_ref,
+            grant_operation_ids=grant.operation_ids)
         if method == "notifications/initialized":
             return 202, None
         if method == "initialize":
@@ -648,9 +595,7 @@ class SemanticMcpGateway:
             return 200, {"jsonrpc": "2.0", "id": request_id,
                          "result": _tool_error("capability_unavailable", {"reason": unavailable})}
         problem = _schema_problem(arguments, operation.input_schema)
-        if problem is not None and not _matches_bound_target_human_request(
-            operation_id, arguments
-        ):
+        if problem is not None:
             return 200, {
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -659,7 +604,7 @@ class SemanticMcpGateway:
                     "category": "arguments", "execution_stage": "input_validation",
                     "call_execution": "not_started",
                     "message": "Input violates this field constraint; this call did not run.",
-                    "correction": "Fix the indicated field using expected. Reconcile any earlier uncertain effect unchanged before modifying its submission.",
+                    "correction": "Fix the indicated field using expected. If reconciling an earlier uncertain effect, call effects.reconcile with its original operation_id and effect_id.",
                 }, context=replace(context, operation_id=operation_id),
                    operation=operation, phase="input_validation",
                    error_audit_store=self._error_audit_store),
@@ -677,17 +622,11 @@ class SemanticMcpGateway:
                 recovery = _post_handler_failure(operation, arguments, "handler")
                 for key in ("operation_id", "execution_stage", "effect_status",
                             "effect_id", "reconciliation_operation_id", "correction"):
+                    if key == "effect_status" and details.get("call_execution") == "not_started":
+                        continue
                     if key in recovery:
                         details.setdefault(key, recovery[key])
-                if (
-                    operation.semantic_operation_id
-                    == "agent_runtime.target_work.request"
-                    and error.code
-                    in {"target_work_request_invalid", "target_launch_authorization_invalid"}
-                ):
-                    details["effect_status"] = "not_started"
-                    details.setdefault("call_execution", "not_started")
-                elif _is_business_unauthorized_code(error.code):
+                if _is_business_unauthorized_code(error.code):
                     details["effect_status"] = "rejected"
                     details.setdefault("call_execution", "not_started")
                     details["correction"] = (
@@ -762,7 +701,7 @@ class SemanticMcpGateway:
         creation_material_exception = (
             context.root_kind == "companion"
             and context.phase == "creation_materials"
-            and operation_id in CREATION_MATERIAL_OPERATION_IDS
+            and operation_id in (*CREATION_MATERIAL_OPERATION_IDS, "effects.reconcile")
         )
         owners = _ROLE_ONLY_OPERATION_OWNERS.get(operation_id)
         if (
@@ -796,11 +735,9 @@ class SemanticMcpGateway:
                     "purpose": {"type": "string", "enum": list(PURPOSES), "description": "Research purpose from the overview; expands only this purpose's registered operations."},
                     "topic": {"type": "string", "minLength": 1, "description": "Exact topic from a purpose page, e.g. Human Interact or Literature."},
                     "view": {"type": "string", "enum": ["overview", "operations", "all_contracts"],
-                             "description": "Default overview without filters; operations enumerates callable non-reconcile operations; all_contracts inspects all granted contracts including cross-role and reconcile twins."},
-                    "callable_only": {"type": "boolean", "default": True,
-                                      "description": "Default true: list only operations callable in the current session. Pass false (or view=all_contracts) to inspect cross-role contracts."},
+                             "description": "Default overview without filters; operations enumerates callable non-reconcile operations; all_contracts inspects all granted contracts including effects.reconcile and reader-driven exact readers."},
                     "include_reconcile": {"type": "boolean", "default": False,
-                                          "description": "Default false: hide .reconcile recovery twins and internal plumbing from default discovery. Pass true (or view=all_contracts) to include them."},
+                                          "description": "Default false: hide effects.reconcile recovery from default discovery. Pass true (or view=all_contracts) to include it."},
                     "detail": {"type": "boolean", "default": False,
                                "description": "Default false: return concise summaries. Pass true to include compact input_schema and returns summary inline on each item so callers can skip tools.contracts.read."},
                     "offset": {"type": "integer", "minimum": 0, "default": 0,
@@ -809,8 +746,6 @@ class SemanticMcpGateway:
                               "description": "Maximum operations returned per page."},
                     "query": {"type": "string", "maxLength": 1024, "default": "",
                               "description": "Case-insensitive substring of operation id, owner or description."},
-                    "owning_module": {"type": "string", "minLength": 1, "maxLength": 256,
-                                      "description": "Exact registered owning_module; omitted means all granted owners."},
                     "catalog_hash": {"type": "string", "minLength": 64, "maxLength": 64,
                                      "description": "Hash from the preceding page, bound to this grant, filters and available contracts; never an authorization."},
                 }},
@@ -903,10 +838,6 @@ class SemanticMcpGateway:
         if not include_internal:
             visible_ids = {op.semantic_operation_id for op in operations}
             hidden = set(_CATALOG_DEFAULT_HIDDEN_OPERATION_IDS)
-            if "human_interaction.read" in visible_ids:
-                hidden.update(_HUMAN_INTERACTION_CONVERGED_LEGACY_IDS)
-            if "research_memory.stage_context.read" in visible_ids:
-                hidden.update(_STAGE_CONTEXT_CONVERGED_LEGACY_IDS)
             for exact_reader_id, parent_page_id in _READER_DRIVEN_EXACT_READERS.items():
                 if parent_page_id in visible_ids:
                     hidden.add(exact_reader_id)
@@ -948,11 +879,10 @@ class SemanticMcpGateway:
 
     def _catalog_page(self, context: SemanticCallContext, arguments: dict[str, object]) -> dict[str, object]:
         query = str(arguments.get("query", "")).casefold()
-        module = arguments.get("owning_module")
         purpose, topic = arguments.get("purpose"), arguments.get("topic")
         raw_view = arguments.get("view")
         all_contracts = raw_view == "all_contracts"
-        callable_only = bool(arguments.get("callable_only", not all_contracts))
+        callable_only = not all_contracts
         raw_include_reconcile = arguments.get("include_reconcile")
         if raw_include_reconcile is None:
             include_reconcile: bool | None = (
@@ -962,11 +892,7 @@ class SemanticMcpGateway:
             )
         else:
             include_reconcile = bool(raw_include_reconcile)
-        include_internal = (
-            all_contracts
-            or raw_include_reconcile is True
-            or arguments.get("callable_only") is False
-        )
+        include_internal = all_contracts or raw_include_reconcile is True
         available = self._filtered_catalog_operations(
             context,
             callable_only=callable_only,
@@ -977,11 +903,10 @@ class SemanticMcpGateway:
                       if (purpose is None or any(p == purpose for p, _ in purpose_paths(operation.semantic_operation_id, operation.owning_module, operation.access_mode)))
                       and (topic is None or any(t == topic and (purpose is None or p == purpose)
                            for p, t in purpose_paths(operation.semantic_operation_id, operation.owning_module, operation.access_mode)))
-                      and (module is None or operation.owning_module == module)
                       and query in (operation.semantic_operation_id + " " + operation.owning_module + " " + operation.description).casefold()]
-        view = "operations" if all_contracts else (raw_view or ("operations" if purpose or topic or query or module else "overview"))
+        view = "operations" if all_contracts else (raw_view or ("operations" if purpose or topic or query else "overview"))
         detail = bool(arguments.get("detail", False))
-        catalog_hash = canonical_hash({"grant": context.channel_grant_ref, "query": query, "owning_module": module,
+        catalog_hash = canonical_hash({"grant": context.channel_grant_ref, "query": query,
             "purpose": purpose, "topic": topic, "view": raw_view or view,
             "callable_only": callable_only, "include_reconcile": include_reconcile,
             "include_internal": include_internal, "detail": detail,
@@ -1079,7 +1004,7 @@ class SemanticMcpGateway:
                            "Owner codes/details remain intact; normal Owner status is business state, not a transport failure. "
                            "A revoked or stale channel returns HTTP 401 mcp_channel_authentication_required. "
                            "Input diagnostics identify path, requirement and expected without echoing submitted values. "
-                           "For an uncertain effect result, use reconciliation_operation_id with the original unchanged submission and effect identity before any new write. "
+                           "For an uncertain effect result, use reconciliation_operation_id (effects.reconcile) with the original operation_id and effect_id before any new write. "
                            "Handler failures do not establish whether an effect committed. Host/tool contract defects require host repair, not changing research conclusions.",
                            "operation_codes": dict(operation.error_descriptions),
                            "gateway_codes": ["capability_unavailable", "semantic_input_schema_mismatch",
@@ -1112,7 +1037,10 @@ class SemanticMcpGateway:
                 if (
                     reconciliation is None
                     or reconciliation.access_mode != "reconcile"
-                    or reconciliation.owning_module != operation.owning_module
+                    or (
+                        reconciliation_id != "effects.reconcile"
+                        and reconciliation.owning_module != operation.owning_module
+                    )
                 ):
                     raise SemanticMcpError(
                         "semantic_effect_reconciliation_required"
@@ -1509,33 +1437,16 @@ def _post_handler_failure(
         details.update({
             "effect_status": "unknown",
             "reconciliation_operation_id": operation.reconciliation_operation_id,
-            "correction": "Reconcile the original unchanged submission and effect first. Preserve accepted work; do not resubmit while the outcome is unknown.",
+            "correction": "Reconcile via effects.reconcile with the original operation_id and effect_id first. Preserve accepted work; do not resubmit while the outcome is unknown.",
         })
         if isinstance(arguments.get("effect_id"), str):
             details["effect_id"] = arguments["effect_id"]
     elif operation.access_mode == "reconcile":
         details.update({"effect_status": "unknown",
-                        "correction": "Restore reconciliation first. Keep the original identity and submission; the outcome is still unknown."})
+                        "correction": "Restore reconciliation first. Keep the original operation_id and effect_id; the outcome is still unknown."})
         if isinstance(arguments.get("effect_id"), str):
             details["effect_id"] = arguments["effect_id"]
     return details
-
-
-def _matches_bound_target_human_request(
-    operation_id: str, arguments: dict[str, object]
-) -> bool:
-    """Admit the exact Bundle extension while preserving the frozen catalog."""
-
-    condition = arguments.get("condition")
-    authorization = arguments.get("required_authorization")
-    return (
-        operation_id in ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS
-        and isinstance(condition, dict)
-        and condition.get("schema_ref")
-        == "meta-research/root-agent-human-request-target/v1"
-        and isinstance(authorization, dict)
-        and authorization.get("capability") == "execute_high_risk_target"
-    )
 
 
 def _jsonrpc_error(
@@ -1597,10 +1508,6 @@ def _contract_tool_error(
         and legacy_effect_status not in {
             "not_started", "applied", "waiting", "rejected", "unknown", "stale", "cancelled",
         }
-        and not (
-            operation is not None
-            and operation.semantic_operation_id.startswith("agent_runtime.target_work.")
-        )
     ):
         projected["normalized_effect_status"] = projected["effect_status"]
         projected["effect_status"] = legacy_effect_status

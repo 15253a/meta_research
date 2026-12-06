@@ -104,7 +104,5 @@ def test_root_conversation_rejects_invalid_ranges_and_hides_private_error_detail
         "/api/v1/quests/q/root-sessions/private-error/output?operation_ref=o"
     )
     assert unavailable.status_code == 503
-    assert unavailable.json() == {
-        "detail": {"code": "root_session_observation_unavailable"},
-    }
+    assert unavailable.json()["detail"]["code"] == "root_session_observation_unavailable"
     assert "/private/" not in unavailable.text

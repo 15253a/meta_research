@@ -21,7 +21,7 @@ def test_provided_material_receipt_is_not_a_supplemental_discovery_receipt(tmp_p
     """The actual final CLI must explain the same boundary as the host importer."""
     paper_id = "doi:10.1000/example@" + hashlib.sha256(b"published").hexdigest()[:12]
     ledger = copy.deepcopy(PROTOTYPE_LEDGER)
-    paper = ledger["papers"].pop("doi:10.1000/example")
+    paper = ledger["papers"].pop(next(iter(ledger["papers"])))
     paper["identity"]["paper_id"] = paper_id
     paper.update(paper_version="published", discovery_origins=origins, fulltext_path=None)
     paper["reading"] = _empty_reading()

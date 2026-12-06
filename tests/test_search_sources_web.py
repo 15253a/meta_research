@@ -110,7 +110,9 @@ def test_optional_institution_mode_is_resolved_before_hash_and_preflight(tmp_pat
         draft = saved.json()["quest_draft"]
         prepared = client.post(f"/api/v1/quest-initializations/{initialization_id}/acquisition-session", headers=_write_headers(headers, "optional-preflight"),
             json={"expected_draft_revision": draft["revision"], "expected_draft_hash": draft["hash"]})
-        assert prepared.status_code == 200
+        assert prepared.status_code in {200, 202}
+        if prepared.status_code == 202:
+            assert runtime.deepfetch.process_once()
         session = runtime.owners.agent_runtime.query_acquisition_session(initialization_id=initialization_id)
         assert session.mode == mode
         assert session.status == status

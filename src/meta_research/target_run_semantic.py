@@ -27,7 +27,6 @@ _REF_MAX_BYTES = 512
 
 
 TARGET_RUN_SEMANTIC_OPERATION_IDS = (
-    "agent_runtime.target_run.observe",
     "agent_runtime.target_run.progress",
 )
 
@@ -49,7 +48,7 @@ def target_run_semantic_operations(
 ) -> tuple[SemanticOperation, ...]:
     """Build the exact, observation-only Target root catalog."""
 
-    operations = (_observe_operation(agent_runtime, target_agent), _progress_operation(target_agent))
+    operations = (_progress_operation(agent_runtime, target_agent),)
     if tuple(item.semantic_operation_id for item in operations) != (
         TARGET_RUN_SEMANTIC_OPERATION_IDS
     ):
@@ -57,11 +56,14 @@ def target_run_semantic_operations(
     return operations
 
 
-def _progress_operation(target_agent) -> SemanticOperation:
+def _progress_operation(
+    agent_runtime: AgentRuntimeInterface,
+    target_agent: SQLiteTargetRunAgentAuthority,
+) -> SemanticOperation:
     def read(context, arguments):
         from meta_research.experiment_logs import ExperimentLogError
         target_ref = _ref(arguments['target_ref'], 96)
-        _verify_target_context(target_agent, context, target_ref)
+        candidate = _verify_target_context(target_agent, context, target_ref)
         raw = arguments.get('mode', 'progress') == 'raw'
         if raw:
             if 'cursor' in arguments or not all(key in arguments for key in ('log_ref', 'stream_ref', 'before')):
@@ -82,11 +84,30 @@ def _progress_operation(target_agent) -> SemanticOperation:
         except ExperimentLogError as error:
             raise SemanticMcpError(error.code) from error
         _verify_target_context(target_agent, context, target_ref)
+        if not raw and isinstance(result, dict):
+            entry = agent_runtime.query_target_frontier_entry(target_ref)
+            work_summary: dict[str, Any] = {
+                'target_ref': target_ref,
+                'target_run_ref': context.run_ref,
+                'execution_attempt_ref': context.attempt_ref,
+            }
+            if entry is not None:
+                handle = entry.current_handle
+                _verify_handle(target_agent, context, target_ref, handle)
+                work_summary['currentness_known'] = bool(entry.currentness_known)
+                work_summary['current'] = bool(entry.current)
+                work_summary['handle'] = projection_plain_value(handle)
+            if isinstance(candidate, dict):
+                if 'question_ref' in candidate:
+                    work_summary['question_ref'] = candidate['question_ref']
+            elif hasattr(candidate, 'question_ref'):
+                work_summary['question_ref'] = candidate.question_ref
+            result = {**result, 'work_summary': work_summary}
         return result
 
     return SemanticOperation(
         semantic_operation_id='agent_runtime.target_run.progress', owning_module='agent_runtime',
-        description='Read new training/evaluation log fragments and observed Target status with a cursor. '
+        description='Read structured Target work status (work_summary), new training/evaluation log fragments, and observed Target status with a cursor. '
                     'Reuse the returned cursor and choose the next observation time for the experiment; '
                     'the suggested interval is optional. Unchanged polls return no old text. '
                     'Initial read gives bounded tails. For earlier raw bytes use mode=raw with exact log_ref, '
@@ -95,58 +116,6 @@ def _progress_operation(target_agent) -> SemanticOperation:
             'mode': _string(enum=('progress', 'raw')), 'log_ref': _string(128), 'stream_ref': _string(128),
             'before': {'type': 'integer', 'minimum': 0}}, required=('target_ref',)),
         output_schema={'type': 'object'}, handler=read)
-
-
-def _observe_operation(
-    agent_runtime: AgentRuntimeInterface,
-    target_agent: SQLiteTargetRunAgentAuthority,
-) -> SemanticOperation:
-    return SemanticOperation(
-        semantic_operation_id="agent_runtime.target_run.observe",
-        owning_module="agent_runtime",
-        description=(
-            "Read the exact current TargetWorkHandle and canonical Target "
-            "candidate for this long-lived root Session."
-        ),
-        input_schema=_closed({"target_ref": _string(96)}),
-        output_schema=_closed(
-            {
-                "status": _string(enum=("current",)),
-                "target_ref": _string(96),
-                "handle_json": _string(_RECORD_JSON_MAX_BYTES),
-                "candidate_json": _string(_RECORD_JSON_MAX_BYTES),
-                "frontier_json": _string(_RECORD_JSON_MAX_BYTES),
-            }
-        ),
-        handler=lambda context, arguments: _observe_target_run(
-            agent_runtime, target_agent, context, arguments
-        ),
-    )
-
-
-def _observe_target_run(
-    agent_runtime: AgentRuntimeInterface,
-    target_agent: SQLiteTargetRunAgentAuthority,
-    context: SemanticCallContext,
-    arguments: dict[str, object],
-) -> dict[str, object]:
-    _exact_arguments(arguments, ("target_ref",))
-    target_ref = _ref(arguments["target_ref"], 96)
-    candidate = _verify_target_context(target_agent, context, target_ref)
-    entry = agent_runtime.query_target_frontier_entry(target_ref)
-    if entry is None:
-        raise SemanticMcpError("target_run_unavailable")
-    handle = entry.current_handle
-    _verify_handle(target_agent, context, target_ref, handle)
-    if entry.currentness_known is not True or entry.current is not True:
-        raise SemanticMcpError("semantic_call_scope_stale")
-    return {
-        "status": "current",
-        "target_ref": target_ref,
-        "handle_json": _record_json(handle),
-        "candidate_json": _record_json(candidate),
-        "frontier_json": _record_json(entry),
-    }
 
 
 def _verify_target_context(

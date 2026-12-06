@@ -26,4 +26,4 @@ SSO、CAS、CARSI／Shibboleth、OpenAthens、机构选择、数据库登录或 
 
 CAPTCHA、QR、SMS／OTP、推送批准、密码重置、安全告警、机器人验证或不明确同意时立即暂停。身份秘密由用户自行输入，Agent 不读取、复制或提交。明确无凭据的机构选择，只在用户已授权该选择时操作。
 
-终态按事实返回：`obtained` 为身份匹配且核实正文；`institutional_login_required` 需恢复登录；`library_no_permission` 为明确无机构权限；`anti_bot_or_security_challenge` 需手动处理；`institutional_transfer_failed` 为已到授权页但一次聚焦重试后仍未取得有效正文。及时返回受影响项，不阻塞独立研究。
+终态按事实返回：`obtained` 为身份匹配且核实正文；需恢复登录、无机构权限、反爬/安全验证或已到授权页但一次聚焦重试后仍未取得有效正文（`transfer_failed`）等逐项失败/待办按约定状态码与 `path=null`、`format=null`、结构化 `failure` 返回，及时回报受影响项而不阻塞独立研究；仅当需要挂起整会话等用户处理（如确认已恢复登录或反爬验证）时，在主流程调用 `human_request.open` 并立即让出控制权。

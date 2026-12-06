@@ -119,22 +119,11 @@ class _DeterministicIdeaSkill:
                         "candidate_key": "rare-morphology-consistency",
                         "direction": "以跨增强一致性约束自监督去噪。",
                         "rationale": "结构一致性与像素重建具有不同偏置。",
-                        "assumptions": ["稀有形态在受控增强下保持拓扑稳定。"],
-                        "risks": ["一致性约束可能同时保留传感器伪影。"],
                         "evidence_boundary": {
                             "accepted_evidence_refs": [],
                             "supported": "Question 固定了低照度形态保真范围。",
                             "inferred": "结构一致性可能改善稀有形态保真。",
                             "unknown": "跨设备稳健性未知。",
-                        },
-                        "falsification_hint": {
-                            "test": "比较稀有形态召回率与伪影率。",
-                            "would_refute": "召回率未改善或伪影显著增加。",
-                        },
-                        "material_difference": {
-                            "from_history": "当前 ContextPack 没有同一机制。",
-                            "from_peers": "干预轴是结构一致性而非像素误差。",
-                            "plan_commitment_change": "Plan 需比较一致性与像素基线。",
                         },
                     }
                 ],
@@ -185,8 +174,6 @@ class _DeterministicPlanSkill:
     def _document(self, request: PlanSkillRequest) -> dict[str, object]:
         idea_ref = request.accepted_idea_set["candidates"][0]["candidate_key"]
         statement = "比较去噪条件对稀有形态保真的差异并报告反例边界。"
-        if self.reject_once and not request.owner_feedback:
-            statement = request.accepted_question_content["answer_shape"]
         obligation = {
             "obligation_key": "rare-morphology-comparison",
             "statement": statement,
@@ -249,7 +236,18 @@ class _DeterministicPlanSkill:
             "idea_set_ref": request.idea_set_ref,
             "context_pack_ref": request.context_pack_ref,
             "answer_contract": contract,
-            "evidence_accounting": [],
+            "evidence_accounting": (
+                [
+                    {
+                        "evidence_ref": "missing-evidence",
+                        "target_commit_ref": "missing-commit",
+                        "status": "not_used",
+                        "reason": "Trigger genuine RG domain rejection.",
+                    }
+                ]
+                if self.reject_once and not request.owner_feedback
+                else []
+            ),
             "evidence_reuse_set": evidence_reuse_set,
             "coverage": [coverage],
             "gap_set": [] if self.no_gap else ["rare-morphology-comparison"],

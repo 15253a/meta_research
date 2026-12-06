@@ -1,6 +1,6 @@
 # 台账工具
 
-示例中 `DEEPFETCH_ROOT` 为 `deepfetch-v4/` 的绝对目录，`OUTPUT_DIR` 为本次运行的绝对目录。具体参数以各子命令 `--help` 为准。
+示例中 `DEEPFETCH_ROOT` 为 `deepfetch_v4/` 的绝对目录，`OUTPUT_DIR` 为本次运行的绝对目录。具体参数以各子命令 `--help` 为准。
 
 ## 初始化与发现登记
 
@@ -12,7 +12,7 @@ python3 "$DEEPFETCH_ROOT/scripts/papers.py" init \
   --intensity medium
 ```
 
-`upsert` 接受一项发现记录、数组、`{"papers": [...], "limitations": [...]}` 或完整 `deepfetch.openalex.v4` search／get 信封。新台账保留 `paper_version` 与 `discovery_origins`，相同已核实标识与确认版本跨源合并时累积[台账契约](papers-json.md)所定义的补充发现回执。版本未知不能自动合并，更新时指定返回的现有 `paper_id`；完整 ID 由工具生成，不手写版本后缀。工具移除雷达专属字段并写入元数据；主智能体仍须筛选实际保留条目，按台账契约填写 `summary`、`evidence_level`、`basis`、`why_included`、`uncertainty`。`update-run` 保存单调递增的主动检索秒数、实际维度和停止理由。
+`upsert` 接受一项发现记录、数组、`{"papers": [...], "limitations": [...]}` 或完整 `deepfetch.openalex.v4` search／get 信封。新台账保留 `paper_version` 与 `discovery_origins`，相同已核实标识与相同 `paper_version`（含同为 `unverified`）再次录入自动匹配更新并累积[台账契约](papers-json.md)所定义的补充发现回执；不同版本（含 `unverified` 与已确认版本）不自动合并，也可显式指定现有 `paper_id`；完整 ID 由工具生成，不手写版本后缀。工具移除雷达专属字段并写入元数据；主智能体仍须筛选实际保留条目，按台账契约填写 `summary`、`evidence_level`、`basis`、`why_included`、`uncertainty`。`update-run` 保存单调递增的主动检索秒数、实际维度和停止理由。
 
 ## 全文与 Reader
 

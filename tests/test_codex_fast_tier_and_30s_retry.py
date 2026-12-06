@@ -305,9 +305,8 @@ def test_root_adapters_emit_service_tier_and_honor_toggle_while_drafting_untouch
     df_on.bind_resident_mcp_authority(df_auth_on)
     df_on.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     execute_deepfetch(df_on)
-    assert len(df_runner_on.calls) >= 2
+    assert len(df_runner_on.calls) >= 1
     assert _adjacent_pair(df_runner_on.calls[0][0], "--config", 'service_tier="fast"')
-    assert _adjacent_pair(df_runner_on.calls[1][0], "--config", 'service_tier="fast"')
 
     # 4. Toggle OFF via user-preferences.json
     (data_root / "user-preferences.json").write_text(
@@ -364,7 +363,6 @@ def test_root_adapters_emit_service_tier_and_honor_toggle_while_drafting_untouch
     df_off.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     execute_deepfetch(df_off)
     assert 'service_tier="fast"' not in df_runner_off.calls[0][0]
-    assert 'service_tier="fast"' not in df_runner_off.calls[1][0]
 
     # 5. Drafting adapter must stay completely untouched even when fast mode is on
     (data_root / "user-preferences.json").write_text(

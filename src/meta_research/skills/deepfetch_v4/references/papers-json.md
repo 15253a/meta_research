@@ -35,7 +35,7 @@
 
 每个新 `papers[paper_id]` 恰含 `identity`、`metadata`、`pre_understanding`、`fulltext_path`、`reading`、`paper_version`、`discovery_origins`。`paper_version` 是已核实的明确版本，如 `published`、`v2`；未知时为 `unverified`。`discovery_origins` 仅填写 `deepfetch_source_action` 实际返回的补充发现回执；宿主验证同一论文身份与版本后在 RM 中保留来源证明。`provided_only` 的该字段为 `[]`。材料接纳回执保留在宿主提供的准确输入文件及 accepted binding 中；Acquisition 获取回执用于全文证明，两者均不属于补充发现回执。
 
-新记录由工具按最强已核实 DOI、arXiv 或 OpenAlex 标识及版本生成 `paper_id`，后续补全更强标识保留原 ID。跨源只按相同稳定身份与相同确认版本合并，并保留全部回执。相似标题不合并；标题级或网页线索在论文身份核实前保留在研究笔记。arXiv 标识保存基础 ID，vN 保存在 `paper_version`；与正式版分开。版本未知不能自动合并，再次更新须明确指定现有 `paper_id`。DOI 不带 URL 前缀，OpenAlex token 为 `W...`，标题保持已核实原文。
+新记录由工具按最强已核实 DOI、arXiv 或 OpenAlex 标识及版本生成 `paper_id`，后续补全更强标识保留原 ID。跨源按相同稳定身份与相同 `paper_version`（含同为 `unverified`）匹配合并并保留全部回执；相似标题不合并，标题级或网页线索在论文身份核实前保留在研究笔记。arXiv 标识保存基础 ID，vN 保存在 `paper_version`；与正式版分开。不同版本（含 `unverified` 与已确认版本）不自动合并，再次更新也可明确指定现有 `paper_id`。DOI 不带 URL 前缀，OpenAlex token 为 `W...`，标题保持已核实原文。
 
 `metadata` 只保存书目事实。`authors`、`institutions` 为名称数组；`citation_count_observed_at` 与 `cited_by_count` 配对，使用 RFC 3339 时间，缺时间的计数视为未知。`source_urls` 是元数据位置，不证明已取得全文。
 
@@ -119,4 +119,4 @@
 
 主智能体拥有任务、运行、排序、身份、元数据、预理解、全文选择和运行限制；Acquisition 返回文件和简短状态，确定性工具登记路径；Reader patch 只拥有所分配论文的 `reading`，错文隔离及清路径由合并工具完成。
 
-运行内最多 10 个不同 `paper_id` 首次分配 Reader，同文重试不新增，首次分配后的失败仍占名额。无全文论文终态为 `not_read`，有路径论文终态为 `complete` 或 `failed`。元数据预理解可贡献文献图景，不能建立全文实验细节、材料事实、内部支持或可信度。
+运行内最多 10 个不同 `paper_id` 首次分配 Reader，同文重试不新增，首次分配后的失败仍占名额。无全文论文终态必为 `not_read`；有路径论文正常终态为 `complete` 或 `failed`，若因超时或未完结而保持 `not_read`（含 `pending` Reader），须如实保留并在导入时柔和降级为 `limited`、写明缺口。元数据预理解可贡献文献图景，不能建立全文实验细节、材料事实、内部支持或可信度。

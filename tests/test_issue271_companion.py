@@ -124,6 +124,7 @@ def test_companion_can_select_an_authorized_other_quest_for_exact_read_only(tmp_
     from test_research_datasets import _asset
     from meta_research.research_content import research_content_operations
     from meta_research.semantic_mcp import SemanticMcpGateway
+    from meta_research.semantic_owner_gateway import effects_reconcile_operation
     runtime = _build_runtime(tmp_path / "runtime")
     try:
         first, root = _accept_root_question(runtime, "selected")
@@ -131,9 +132,20 @@ def test_companion_can_select_an_authorized_other_quest_for_exact_read_only(tmp_
         asset = _asset(runtime, content=b"Evidence from the other authorized Quest.")
         runtime.owners.research_graph.accept_asset_role(binding=asset, role="evidence", quest_ref=other, idempotency_key="source")
         scope = _scope(runtime, quest_ref=first, run_ref=first, root_ref=root)
-        gateway = SemanticMcpGateway(research_content_operations(research_graph=runtime.owners.research_graph,
-            research_memory=runtime.owners.research_memory, agent_runtime=runtime.owners.agent_runtime,
-            human_collaboration=runtime.owners.human_collaboration))
+        gateway = SemanticMcpGateway((
+            *research_content_operations(
+                research_graph=runtime.owners.research_graph,
+                research_memory=runtime.owners.research_memory,
+                agent_runtime=runtime.owners.agent_runtime,
+                human_collaboration=runtime.owners.human_collaboration,
+            ),
+            effects_reconcile_operation(
+                agent_runtime=runtime.owners.agent_runtime,
+                research_graph=runtime.owners.research_graph,
+                research_memory=runtime.owners.research_memory,
+                human_collaboration=runtime.owners.human_collaboration,
+            ),
+        ))
         token, _ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"], root_session_ref=scope["root_session_ref"],
             fence_ref=scope["fence_ref"], capability_binding_hash=scope["runtime_binding_hash"], root_kind="companion", phase="primary",
             operation_ids=("research_memory.content.read", "research_graph.questions.page", "research_memory.assets.page"))
@@ -154,7 +166,9 @@ def test_companion_can_select_an_authorized_other_quest_for_exact_read_only(tmp_
         assert assets["structuredContent"]["items"][0]["asset"]["version_ref"] == asset.version_ref
         denied = call("research_memory.content.read", source_ref=asset.version_ref, version_ref=asset.version_ref, source_quest_ref="unconfirmed-quest")
         assert denied.get("isError") and "content_quest_not_authorized" in str(denied)
-        assert call("research_memory.assets.retire", effect_id="unauthorized-write", version_ref=asset.version_ref).get("isError")
+        assert call("research_memory.assets.intake", effect_id="unauthorized-write", intake={
+            "source_kind": "text", "custody_mode": "managed", "display_name": "denied.txt", "text": "no",
+        }).get("isError")
     finally:
         runtime.close()
 
@@ -213,7 +227,7 @@ def test_all_asset_entry_readers_share_authorized_quest_selection(tmp_path):
             ("research_graph.formal_results.read", {"ref": "variant_run_not_created"}),
             ("research_graph.question_history.read", {"question_ref": other_question}),
             ("research_graph.question_relations.read", {"question_ref": other_question}),
-            ("human_request.read", {}),
+            ("human_interaction.read", {}),
         )
         for operation, arguments in cases:
             value = _accepted(_call(runtime, channel, operation, source_quest_ref=other, **arguments))

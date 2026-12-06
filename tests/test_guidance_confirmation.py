@@ -115,11 +115,11 @@ def test_guidance_web_requires_a_complete_confirmed_proposal(tmp_path: Path) -> 
     client, auth = _authenticated_client(runtime)
     try:
         with client:
-            response = client.post("/api/v1/human-collaboration/guidance",
-                headers=_write_headers(auth, "unconfirmed-guidance"),
+            direct = client.post("/api/v1/human-collaboration/guidance",
+                headers=_write_headers(auth, "direct-guidance"),
                 json={"scope_ref": scope_ref, "text": "改变研究方向", "strength": 5})
-            assert response.status_code == 409
-            assert response.json()["detail"]["code"] == "guidance_confirmation_required"
+            assert direct.status_code == 201, direct.text
+            assert direct.json()["guidance"]["semantic_scope"] == {"kind": "quest", "quest_ref": quest["quest_ref"]}
             incomplete = runtime.owners.human_collaboration.record_agent_proposal(
                 scope_ref, {"proposal_kind": "soft_constraint", "text": "只改学习率"},
                 "incomplete-guidance-proposal")
@@ -130,8 +130,8 @@ def test_guidance_web_requires_a_complete_confirmed_proposal(tmp_path: Path) -> 
                       "expected_proposal_hash": incomplete["proposal_hash"], "strength": 5})
             assert response.status_code == 409
             assert response.json()["detail"]["code"] == "guidance_confirmation_required"
-            assert runtime.owners.human_collaboration.query_collaboration_projection(
-                (scope_ref,))["soft_constraints"] == []
+            assert len(runtime.owners.human_collaboration.query_collaboration_projection(
+                (scope_ref,))["soft_constraints"]) == 1
     finally:
         runtime.close()
 

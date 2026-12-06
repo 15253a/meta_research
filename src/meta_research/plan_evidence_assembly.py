@@ -13,13 +13,16 @@ from collections.abc import Sequence
 from copy import deepcopy
 from typing import cast
 
-from meta_research.owners.common import OwnerConflict
+from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.plan_contract import (
     GENERIC_EVIDENCE_KINDS,
     PlanContractError,
     adoption_binding_with_reader_quest,
 )
-from meta_research.target_commit_evidence import target_adoption_binding
+from meta_research.target_commit_evidence import (
+    target_adoption_binding,
+    target_commit_metric_result,
+)
 
 
 _ALLOWED_BINDING_KEYS = frozenset(
@@ -31,7 +34,6 @@ _TARGET_COMMIT_LOOKUP_CONFLICT_CODES = frozenset(
     {
         "target_commit_evidence_query_invalid",
         "target_commit_query_invalid",
-        "target_commit_evidence_authority_unavailable",
         "plan_evidence_catalog_pagination_required",
         "plan_evidence_catalog_invalid",
         "plan_evidence_source_invalid",
@@ -339,6 +341,213 @@ def assemble_selected_evidence_binding_list(
     return assembled
 
 
+def _deduplicate_metric_result_bindings(
+    document: dict[str, object],
+    bindings: list[dict[str, object]],
+    *,
+    research_graph: object | None,
+    quest_ref: str | None,
+) -> list[dict[str, object]]:
+    if research_graph is None or not quest_ref:
+        return bindings
+    tc_query = getattr(research_graph, "query_target_commits_for_quest", None)
+    if not callable(tc_query):
+        return bindings
+    selected_commit_refs = tuple(
+        dict.fromkeys(
+            cast(str, entry["source_ref"])
+            for entry in bindings
+            if entry.get("source_kind") == "TargetCommit"
+            and _nonempty_str(entry.get("source_ref"))
+        )
+    )
+    if not selected_commit_refs:
+        return bindings
+    commits: list[object] = []
+    for offset in range(0, len(selected_commit_refs), 256):
+        batch = selected_commit_refs[offset : offset + 256]
+        try:
+            commits.extend(tc_query(quest_ref, target_commit_refs=batch))
+        except TypeError:
+            commits.extend(tc_query(quest_ref))
+            break
+    metric_by_commit: dict[str, str] = {}
+    for commit in commits:
+        metric = target_commit_metric_result(commit)
+        if isinstance(metric, dict) and _nonempty_str(metric.get("metric_result_ref")):
+            metric_by_commit[commit.commit_ref] = cast(str, metric["metric_result_ref"])
+    if not metric_by_commit:
+        return bindings
+
+    seen_metric: dict[str, str] = {}
+    remap: dict[str, str] = {}
+    deduped: list[dict[str, object]] = []
+    for entry in bindings:
+        ev_ref = cast(str, entry["evidence_ref"])
+        if entry.get("source_kind") == "TargetCommit":
+            tc_ref = entry.get("source_ref")
+            m_ref = metric_by_commit.get(cast(str, tc_ref)) if isinstance(tc_ref, str) else None
+            if m_ref is not None:
+                if m_ref in seen_metric:
+                    remap[ev_ref] = seen_metric[m_ref]
+                    continue
+                seen_metric[m_ref] = ev_ref
+        deduped.append(entry)
+
+    if not remap:
+        return bindings
+
+    coverage = document.get("coverage")
+    if isinstance(coverage, list):
+        reused: list[dict[str, object]] = []
+        for item in coverage:
+            if not isinstance(item, dict):
+                continue
+            uses = item.get("evidence_uses")
+            if not isinstance(uses, list):
+                continue
+            seen_uses: set[str] = set()
+            rewritten_uses: list[dict[str, object]] = []
+            for use in uses:
+                if not isinstance(use, dict):
+                    continue
+                new_use = deepcopy(use)
+                ref = new_use.get("evidence_ref")
+                if isinstance(ref, str):
+                    new_use["evidence_ref"] = remap.get(ref, ref)
+                use_key = canonical_hash(new_use)
+                if use_key in seen_uses:
+                    continue
+                seen_uses.add(use_key)
+                rewritten_uses.append(new_use)
+            item["evidence_uses"] = rewritten_uses
+            reused.extend(deepcopy(rewritten_uses))
+        if "evidence_reuse_set" in document:
+            document["evidence_reuse_set"] = reused
+
+    briefs = document.get("experiment_briefs")
+    if isinstance(briefs, list):
+        for brief in briefs:
+            if not isinstance(brief, dict):
+                continue
+            refs = brief.get("reuse_material_refs")
+            if isinstance(refs, list):
+                brief["reuse_material_refs"] = list(
+                    dict.fromkeys(remap.get(r, r) if isinstance(r, str) else r for r in refs)
+                )
+
+    accounting = document.get("evidence_accounting")
+    if isinstance(accounting, list):
+        kept_by_ev = {
+            cast(str, entry["evidence_ref"]): entry
+            for entry in deduped
+            if entry.get("source_kind") == "TargetCommit"
+        }
+        rewritten_acc: list[object] = []
+        seen_acc_ev: set[str] = set()
+        for row in accounting:
+            if not isinstance(row, dict):
+                rewritten_acc.append(row)
+                continue
+            new_row = dict(row)
+            ev = new_row.get("evidence_ref")
+            if isinstance(ev, str) and ev in remap:
+                mapped_ev = remap[ev]
+                new_row["evidence_ref"] = mapped_ev
+                if mapped_ev in kept_by_ev and _nonempty_str(kept_by_ev[mapped_ev].get("source_ref")):
+                    new_row["target_commit_ref"] = kept_by_ev[mapped_ev]["source_ref"]
+            ev_key = new_row.get("evidence_ref")
+            if isinstance(ev_key, str):
+                if ev_key in seen_acc_ev:
+                    continue
+                seen_acc_ev.add(ev_key)
+            rewritten_acc.append(new_row)
+        document["evidence_accounting"] = rewritten_acc
+    return deduped
+
+
+def _align_evidence_accounting(
+    document: dict[str, object],
+    bindings: Sequence[dict[str, object]],
+    *,
+    frozen_catalog: Sequence[dict[str, object]],
+    research_graph: object | None,
+    quest_ref: str | None,
+) -> None:
+    accounting = document.get("evidence_accounting")
+    if not isinstance(accounting, list):
+        return
+    tc_by_ev: dict[str, str] = {}
+    for item in frozen_catalog:
+        if (
+            isinstance(item, dict)
+            and _nonempty_str(item.get("evidence_ref"))
+            and _nonempty_str(item.get("target_commit_root_ref"))
+        ):
+            tc_by_ev[cast(str, item["evidence_ref"])] = cast(
+                str, item["target_commit_root_ref"]
+            )
+    selected_tcs: list[tuple[str, str]] = []
+    for entry in bindings:
+        if (
+            entry.get("source_kind") == "TargetCommit"
+            and _nonempty_str(entry.get("evidence_ref"))
+            and _nonempty_str(entry.get("source_ref"))
+        ):
+            ev = cast(str, entry["evidence_ref"])
+            tc = cast(str, entry["source_ref"])
+            tc_by_ev[ev] = tc
+            selected_tcs.append((ev, tc))
+
+    missing_lookup: set[str] = set()
+    for row in accounting:
+        if isinstance(row, dict) and _nonempty_str(row.get("evidence_ref")):
+            ev = cast(str, row["evidence_ref"])
+            if not _nonempty_str(row.get("target_commit_ref")) and ev not in tc_by_ev:
+                missing_lookup.add(ev)
+    if missing_lookup and research_graph is not None and quest_ref:
+        resolved = _resolve_target_commit_bindings(
+            research_graph,
+            quest_ref=quest_ref,
+            wanted_refs=missing_lookup,
+            source_ref_hints={},
+        )
+        for ev, binding in resolved.items():
+            if _nonempty_str(binding.get("source_ref")):
+                tc_by_ev[ev] = cast(str, binding["source_ref"])
+
+    selected_tc_by_ev = dict(selected_tcs)
+    aligned: list[object] = []
+    seen_ev: set[str] = set()
+    for row in accounting:
+        if not isinstance(row, dict):
+            aligned.append(row)
+            continue
+        new_row = dict(row)
+        ev = new_row.get("evidence_ref")
+        if isinstance(ev, str):
+            if ev in selected_tc_by_ev:
+                new_row["target_commit_ref"] = selected_tc_by_ev[ev]
+                new_row["status"] = "adopted"
+            elif not _nonempty_str(new_row.get("target_commit_ref")) and ev in tc_by_ev:
+                new_row["target_commit_ref"] = tc_by_ev[ev]
+            seen_ev.add(ev)
+        aligned.append(new_row)
+
+    for ev, tc in selected_tcs:
+        if ev not in seen_ev:
+            aligned.append(
+                {
+                    "evidence_ref": ev,
+                    "target_commit_ref": tc,
+                    "status": "adopted",
+                    "reason": "Adopted in Plan selected_evidence_bindings.",
+                }
+            )
+            seen_ev.add(ev)
+    document["evidence_accounting"] = aligned
+
+
 def assemble_plan_selected_evidence_bindings(
     plan: dict[str, object],
     *,
@@ -353,20 +562,40 @@ def assemble_plan_selected_evidence_bindings(
     result = deepcopy(plan)
     source_bindings = result.get("source_bindings")
     if isinstance(source_bindings, dict) and "selected_evidence_bindings" in source_bindings:
-        source_bindings["selected_evidence_bindings"] = (
-            assemble_selected_evidence_binding_list(
-                source_bindings["selected_evidence_bindings"],
-                frozen_catalog=frozen_catalog,
-                research_graph=research_graph,
-                quest_ref=quest_ref,
-            )
+        assembled = assemble_selected_evidence_binding_list(
+            source_bindings["selected_evidence_bindings"],
+            frozen_catalog=frozen_catalog,
+            research_graph=research_graph,
+            quest_ref=quest_ref,
         )
+        assembled = _deduplicate_metric_result_bindings(
+            result, assembled, research_graph=research_graph, quest_ref=quest_ref
+        )
+        _align_evidence_accounting(
+            result,
+            assembled,
+            frozen_catalog=frozen_catalog,
+            research_graph=research_graph,
+            quest_ref=quest_ref,
+        )
+        source_bindings["selected_evidence_bindings"] = assembled
         return result
     if "selected_evidence_bindings" in result:
-        result["selected_evidence_bindings"] = assemble_selected_evidence_binding_list(
+        assembled = assemble_selected_evidence_binding_list(
             result["selected_evidence_bindings"],
             frozen_catalog=frozen_catalog,
             research_graph=research_graph,
             quest_ref=quest_ref,
         )
+        assembled = _deduplicate_metric_result_bindings(
+            result, assembled, research_graph=research_graph, quest_ref=quest_ref
+        )
+        _align_evidence_accounting(
+            result,
+            assembled,
+            frozen_catalog=frozen_catalog,
+            research_graph=research_graph,
+            quest_ref=quest_ref,
+        )
+        result["selected_evidence_bindings"] = assembled
     return result

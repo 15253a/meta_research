@@ -84,12 +84,9 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
             )
             decision = {
                 "expected_revision": cut["goal"]["goal_revision_ref"],
-                "conditions_basis": cut["conditions"]["basis_ref"],
-                "work_basis": cut["work"]["basis_ref"],
                 "cause": {
                     "kind": "human_guidance",
                     "delivery_ref": delivery["delivery_ref"],
-                    "guide_ref": exact["guide_ref"],
                 },
                 "replacement": {
                     "goal": "Compare calibration using the current human direction.",
@@ -100,9 +97,6 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                 "criteria_review": "Review the criteria together with the changed condition.",
                 "judgment": exact["original_text"],
                 "conditions": {
-                    "runtime_conditions_ref": cut["conditions"][
-                        "runtime_conditions"
-                    ]["revision"],
                     "assessments": assessments,
                     "newly_identified": clauses,
                 },
@@ -110,7 +104,7 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                     "decisions": [
                         {
                             "kind": "continue",
-                            "work": item,
+                            "work_ref": item["work_ref"],
                             "reason": "The accepted work remains useful under its frozen contract.",
                         }
                         for item in cut["work"]["items"]
@@ -197,7 +191,10 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
         assert condition["source"]["delivery_ref"] == observed[0]["decision"][
             "cause"
         ]["delivery_ref"]
-        assert earlier["conditions_review"] == observed[0]["decision"]["conditions"]
+        assert earlier["conditions_review"] == {
+            "runtime_conditions_ref": initial_runtime["revision"],
+            **observed[0]["decision"]["conditions"],
+        }
         with runtime._database.read() as connection:
             stored_runtime = read_runtime_conditions_in_transaction(
                 connection, quest_ref, revision=updated_runtime["revision"]
@@ -226,7 +223,10 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
         }
         assert superseding_source["created_at"] > condition["source"]["created_at"]
         assert graph.query_quest_goal_view(quest_ref)["conditions"]["enduring"] == []
-        assert current["conditions_review"] == observed[1]["decision"]["conditions"]
+        assert current["conditions_review"] == {
+            "runtime_conditions_ref": updated_runtime["revision"],
+            **observed[1]["decision"]["conditions"],
+        }
         assessment, = current["conditions_review"]["assessments"]
         assert assessment["condition_ref"] == condition["condition_ref"]
         assert assessment["disposition"] == "human_superseded"

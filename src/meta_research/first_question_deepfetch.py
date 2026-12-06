@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from meta_research.acquisition import AcquisitionProvider
 from meta_research.deepfetch import DeepFetchProvider, DeepFetchUnavailable
 from meta_research.owners.agent_runtime import AgentRuntimeInterface
 from meta_research.owners.common import OwnerConflict
@@ -37,16 +38,26 @@ class FirstQuestionDeepFetchWorker:
         agent_runtime: AgentRuntimeInterface,
         research_memory: ResearchMemoryInterface,
         provider: DeepFetchProvider,
+        *,
+        acquisition_provider: AcquisitionProvider | None = None,
     ) -> None:
         self._request_authority = request_authority
         self._agent_runtime = agent_runtime
         self._research_memory = research_memory
         self._provider = provider
+        self._acquisition_provider = acquisition_provider
 
     def process_once(self) -> bool:
         if self._agent_runtime.reconcile_pending_provider_cleanup(
             self._provider,
             unit_kinds=("deepfetch",),
+        ):
+            return True
+        if (
+            self._acquisition_provider is not None
+            and self._agent_runtime.process_next_queued_acquisition_preflight(
+                self._acquisition_provider
+            )
         ):
             return True
         blocked_request_refs: set[str] = set()
@@ -100,7 +111,7 @@ class FirstQuestionDeepFetchWorker:
                     session = self._agent_runtime.query_acquisition_session(
                         session_ref=request.acquisition_session_ref
                     )
-                    if session is not None and session.status == "waiting_user":
+                    if session is not None and session.status in {"waiting_user", "probing"}:
                         blocked_request_refs.add(request.request_ref)
                         continue
                 if error.code in {

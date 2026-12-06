@@ -16,9 +16,9 @@ def test_provider_starts_with_purposes_and_loads_only_the_selected_contract():
     gateway = SemanticMcpGateway((
         reader("research_graph.questions.page", "research_graph"),
         reader("research_memory.content.read", "research_memory"),
-        reader("human_request.read", "human_control"),
-        reader("agent_runtime.target_run.observe", "agent_runtime"),
-        reader("advancement_engine.bundle_report.read", "advancement_engine"),
+        reader("human_interaction.read", "human_control"),
+        reader("agent_runtime.target_run.progress", "agent_runtime"),
+        reader("advancement_engine.sample_report.read", "advancement_engine"),
     ))
     channel = make_channel(gateway, gateway.operation_ids)
     _, initialized = gateway.dispatch(channel.token, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
@@ -35,22 +35,22 @@ def test_provider_starts_with_purposes_and_loads_only_the_selected_contract():
     assert len(overview["items"]) <= 3
     wf = call(gateway, channel, "tools.catalog.page", purpose="WF")["structuredContent"]
     assert {item["operation_id"] for item in wf["items"]} == {
-        "advancement_engine.bundle_report.read"}
-    wf_all = call(gateway, channel, "tools.catalog.page", purpose="WF", callable_only=False)["structuredContent"]
+        "advancement_engine.sample_report.read"}
+    wf_all = call(gateway, channel, "tools.catalog.page", purpose="WF", view="all_contracts")["structuredContent"]
     assert {item["operation_id"] for item in wf_all["items"]} == {
-        "agent_runtime.target_run.observe", "advancement_engine.bundle_report.read"}
+        "agent_runtime.target_run.progress", "advancement_engine.sample_report.read"}
     history = call(gateway, channel, "tools.catalog.page", purpose="RG", topic="Human Interact")["structuredContent"]
-    assert [item["operation_id"] for item in history["items"]] == ["human_request.read"]
+    assert [item["operation_id"] for item in history["items"]] == ["human_interaction.read"]
     contract = call(gateway, channel, "tools.contracts.read", operation_id="research_memory.content.read")["structuredContent"]
     assert contract["inputSchema"]["required"] == ["ref"]
     # No preceding discovery or contract read is necessary for this exact operation.
-    result = call(gateway, channel, "tools.call", operation_id="human_request.read", arguments={"ref": "reply"})
-    assert result["structuredContent"] == {"operation": "human_request.read", "value": "reply"}
+    result = call(gateway, channel, "tools.call", operation_id="human_interaction.read", arguments={"ref": "reply"})
+    assert result["structuredContent"] == {"operation": "human_interaction.read", "value": "reply"}
     assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
-    failed = call(gateway, channel, "tools.call", operation_id="human_request.read", arguments={})
+    failed = call(gateway, channel, "tools.call", operation_id="human_interaction.read", arguments={})
     assert failed["isError"] is True
     assert failed["structuredContent"]["code"] == "semantic_input_schema_mismatch"
-    assert failed["structuredContent"]["details"]["operation_id"] == "human_request.read"
+    assert failed["structuredContent"]["details"]["operation_id"] == "human_interaction.read"
     assert json.loads(failed["content"][0]["text"]) == failed["structuredContent"]
 
 
@@ -89,14 +89,12 @@ def test_purpose_pages_and_direct_dispatch_follow_current_authority():
 def test_workflow_reaches_the_original_cross_owner_reconciliation():
     from dataclasses import replace
 
-    name = "research_memory.assets.intake.reconcile"
-    gateway = SemanticMcpGateway((replace(reader(name, "research_memory"), access_mode="reconcile"),))
+    name = "effects.reconcile"
+    gateway = SemanticMcpGateway((replace(reader(name, "harness"), access_mode="reconcile"),))
     channel = make_channel(gateway, gateway.operation_ids, root_kind="plan")
     workflow = call(gateway, channel, "tools.catalog.page", purpose="WF",
-                    topic="Unknown outcomes and recovery")["structuredContent"]
-    custody = call(gateway, channel, "tools.catalog.page", purpose="RM")["structuredContent"]
+                    topic="Unknown outcomes and recovery", include_reconcile=True)["structuredContent"]
     assert [item["operation_id"] for item in workflow["items"]] == [name]
-    assert workflow["items"] == custody["items"]
     result = call(gateway, channel, "tools.call", operation_id=workflow["items"][0]["operation_id"],
                   arguments={"ref": "original-effect"})
     assert result["structuredContent"] == {"operation": name, "value": "original-effect"}

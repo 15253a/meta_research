@@ -2,7 +2,7 @@ import { CompanionFiles } from "./CompanionFiles";
 import { QuestResearchTime, durationLabel } from "./QuestResearchTime";
 import { ServerMaterialPicker } from "./ServerMaterialPicker";
 import { useWorkMaterialDraft, WorkMaterialFields, WorkMaterialReferences, HumanRequestMaterialReferences } from "./WorkMaterialForm";
-import { currentMaterialReceiverPath, type ServerMaterialSelection } from "./workMaterialApi";
+import { questMaterialReceiver, setWorkMaterialVisibility, type ServerMaterialSelection } from "./workMaterialApi";
 import {
   useEffect,
   useMemo,
@@ -16,7 +16,7 @@ import { useReplyStream } from "./chatReplyStream";
 import { MetaTrace } from "./MetaTrace";
 import { usePageDraft, usePageReadingPosition } from "./pageDraft";
 import { GuidanceConfirmation } from "./GuidanceConfirmation";
-import { sendGuidanceConversation } from "./guidanceApi";
+import { sendGuidanceConversation, submitDirectGuidance, type GuidanceScope } from "./guidanceApi";
 import "./assistant-readability.css";
 import {
   authorizeHumanCommand,
@@ -500,7 +500,7 @@ function humanRequestReceiptPresentation(
   }
 }
 
-type CompanionComposerDraft = { text: string; strength: GuidanceStrength; selection: ServerMaterialSelection | null };
+type CompanionComposerDraft = { text: string; strength: GuidanceStrength };
 let companionComposerDrafts: Record<string, CompanionComposerDraft> = {};
 
 export function QuestCompanion({
@@ -531,16 +531,18 @@ export function QuestCompanion({
   const scopeRef = companion?.scope_ref ?? null;
   const draftKey = `${scopeRef}:${questionContext?.question_ref ?? "quest"}`;
   const [composerDrafts, setComposerDrafts] = useState(companionComposerDrafts);
-  const composerDraft = composerDrafts[draftKey] ?? { text: "", strength: 3 as GuidanceStrength, selection: null };
+  const composerDraft = composerDrafts[draftKey] ?? { text: "", strength: 3 as GuidanceStrength };
+  const [directScopeKind, setDirectScopeKind] = useState<"quest" | "question">(questionContext ? "question" : "quest");
+  const [directSubmitting, setDirectSubmitting] = useState(false);
   const updateComposer = (patch: Partial<CompanionComposerDraft>) => setComposerDrafts(current => {
-    const next = { ...current, [draftKey]: { ...(current[draftKey] ?? { text: "", strength: 3 as GuidanceStrength, selection: null }), ...patch } };
+    const next = { ...current, [draftKey]: { ...(current[draftKey] ?? { text: "", strength: 3 as GuidanceStrength }), ...patch } };
     companionComposerDrafts = next;
     return next;
   });
   const draft = composerDraft.text;
   const strength = composerDraft.strength;
   const setDraft = (value: string | ((current: string) => string)) => setComposerDrafts(current => {
-    const prior = current[draftKey] ?? { text: "", strength: 3 as GuidanceStrength, selection: null };
+    const prior = current[draftKey] ?? { text: "", strength: 3 as GuidanceStrength };
     const next = { ...current, [draftKey]: { ...prior, text: typeof value === "string" ? value : value(prior.text) } };
     companionComposerDrafts = next;
     return next;
@@ -556,11 +558,7 @@ export function QuestCompanion({
     COMPANION_MESSAGE_PAGE_SIZE,
   );
   const chatRef = useRef<HTMLDivElement>(null);
-  const materials = useWorkMaterialDraft(`companion-guidance:${scopeRef}:${questionContext?.question_ref ?? "quest"}`, currentMaterialReceiverPath(questIdentity(scopeRef ?? ""), questionContext?.question_ref));
-  useEffect(() => { if (composerDraft.selection) void materials.select(composerDraft.selection); }, [draftKey]);
-  const materialFields = { ...materials, select: async (selection: ServerMaterialSelection | null) => {
-    updateComposer({ selection }); await materials.select(selection);
-  } };
+  const materials = useWorkMaterialDraft(`companion-guidance:${scopeRef ?? "none"}`, questMaterialReceiver(questIdentity(scopeRef ?? "")));
   const requests = scopeRef
     ? openRequests(collaboration).filter((request) => Boolean(request.quest_ref)
       && questIdentity(request.quest_ref!) === questIdentity(scopeRef))
@@ -655,8 +653,7 @@ export function QuestCompanion({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     const message = draft;
-    if (!canSend || !scopeRef || !message.trim() || sendingRef.current
-      || materials.busy || materials.pending || (materials.selection && !materials.receiver)) return;
+    if (!canSend || !scopeRef || !message.trim() || sendingRef.current) return;
     if (message.trim() === "/new") {
       sendingRef.current = true;
       setError(null);
@@ -699,7 +696,7 @@ export function QuestCompanion({
           lifecycle_revision: questionContext.lifecycle_revision,
         } : null,
         strength,
-        materials.materialCommand(),
+        null,
       );
       setOptimisticMessages((current) => current.map((item) =>
         item.localRef === localRef
@@ -722,6 +719,35 @@ export function QuestCompanion({
     } finally {
       sendingRef.current = false;
       setSending(false);
+    }
+  };
+
+  const sendDirect = async () => {
+    if (!canSend || !scopeRef || sendingRef.current || directSubmitting || materials.busy || materials.pending) return;
+    const rawText = draft.trim();
+    const command = materials.materialCommand();
+    if (!rawText && !command) return;
+    const questRef = questIdentity(scopeRef);
+    const semanticScope: GuidanceScope = directScopeKind === "question" && questionContext?.question_ref
+      ? { kind: "question", quest_ref: questRef, question_ref: questionContext.question_ref }
+      : { kind: "quest", quest_ref: questRef };
+    setDirectSubmitting(true);
+    setError(null);
+    try {
+      await submitDirectGuidance({
+        scope_ref: scopeRef,
+        text: rawText || command?.description || "补充研究材料",
+        strength,
+        semantic_scope: semanticScope,
+        work_materials: command,
+      });
+      materials.clear();
+      setDraft("");
+      onChanged();
+    } catch (caught) {
+      setError(reasonCode(caught));
+    } finally {
+      setDirectSubmitting(false);
     }
   };
 
@@ -957,8 +983,26 @@ export function QuestCompanion({
       <form className="lumen-compose" onSubmit={(event) => void submit(event)}>
         <details className="guidance-options">
           <summary>指导与材料</summary>
-          <GuidanceStrengthSelect value={strength} onChange={value => updateComposer({ strength: value })} disabled={!canSend || sending} />
-          <WorkMaterialFields draft={materialFields} disabled={!canSend || sending} />
+          <label>作用范围
+            <select
+              aria-label="作用范围"
+              value={directScopeKind === "question" && questionContext ? "question" : "quest"}
+              disabled={!canSend || sending || directSubmitting}
+              onChange={(event) => setDirectScopeKind(event.target.value as "quest" | "question")}
+            >
+              <option value="quest">整个研究项目</option>
+              {questionContext ? <option value="question">当前研究问题</option> : null}
+            </select>
+          </label>
+          <GuidanceStrengthSelect value={strength} onChange={value => updateComposer({ strength: value })} disabled={!canSend || sending || directSubmitting} />
+          <WorkMaterialFields draft={materials} disabled={!canSend || sending || directSubmitting} allowUpload multiSelect showReceipts={false} />
+          <button
+            type="button"
+            disabled={!canSend || sending || directSubmitting || materials.busy || !!materials.pending || (!draft.trim() && !materials.hasMaterials)}
+            onClick={() => void sendDirect()}
+          >
+            {directSubmitting ? "正在发送…" : "确认并发送给研究"}
+          </button>
         </details>
         <div className="lumen-compose-input">
           <textarea
@@ -976,7 +1020,7 @@ export function QuestCompanion({
           />
           <button
             type="submit"
-            disabled={!canSend || sending || sessionSwitch.switching || materials.busy || !!materials.pending || (!!materials.selection && !materials.receiver) || !draft.trim()}
+            disabled={!canSend || sending || sessionSwitch.switching || !draft.trim()}
             aria-label="发送消息"
           >
             ↑
@@ -2159,14 +2203,11 @@ function GuidanceStrengthSelect({ value, onChange, disabled, label = "指导力�
 function GuidanceDeliveryCard({ delivery }: { delivery: GuidanceDelivery }) {
   const treatment = delivery.treatment;
   const scopeFeedback = delivery as GuidanceDelivery & { background_only?: boolean; scope_confirmation?: string };
+  const stateLabel = treatment ? "已处理" : delivery.read_at ? "已读" : "已保存 / 推送中";
   return (
     <li className="lumen-guidance-delivery">
-      <b>{delivery.root_kind.toUpperCase()} · {treatment
-        ? "Agent 已声明处理"
-        : delivery.read_at ? "已完整读取"
-        : delivery.received_at ? "已确认收到" : "已准备送达"}</b>
-      <p>已准备送达{delivery.received_at ? " · 已确认收到" : ""}
-        {delivery.read_at ? " · 已完整读取" : ""}</p>
+      <b>{delivery.root_kind.toUpperCase()} · {stateLabel}</b>
+      <p>状态：{stateLabel}{delivery.received_at && !delivery.read_at && !treatment ? "（等待读取）" : ""}</p>
       {scopeFeedback.background_only ? <p>这项工作仅将指导作为背景阅读，未在确认范围内应用。</p> : null}
       {scopeFeedback.scope_confirmation === "legacy_unconfirmed" ? <p>历史指导缺少范围确认记录。</p> : null}
       {!delivery.needs_treatment ? <p>本工作继续履行既有指导。</p> : null}
@@ -2226,7 +2267,13 @@ function SoftConstraintCard({
           <p>{text}</p>
           {documentText(constraint.guidance, "assistant_understanding") ? <p>确认时的理解 · {documentText(constraint.guidance, "assistant_understanding")}</p> : null}
           {isRecord(constraint.guidance?.semantic_scope) ? <p>确认范围 · {Object.values(constraint.guidance.semantic_scope).join(" · ")}</p> : <p>历史指导 · 未记录范围确认</p>}
-          <WorkMaterialReferences receipts={constraint.work_materials ?? []} />
+          <WorkMaterialReferences
+            receipts={constraint.work_materials ?? []}
+            onToggleVisibility={async (referenceRef, visible) => {
+              await setWorkMaterialVisibility(referenceRef, visible);
+              onChanged();
+            }}
+          />
           {alignment ? (
             alignment?.status === "aligned"
               ? <p>Quest 已在 {alignment.aligned_revision} 对齐；当前版本 {alignment.current_revision}。</p>

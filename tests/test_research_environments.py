@@ -9,7 +9,11 @@ from sqlalchemy import text
 from meta_research.environment_operations import environment_operations
 from meta_research.owners.common import OwnerConflict
 from meta_research.semantic_mcp import ROOT_AGENT_ENVIRONMENT_OPERATION_IDS, SemanticMcpGateway
-from test_dataset_effect_scope_recovery import _scope
+from meta_research.semantic_owner_gateway import (
+    create_semantic_owner_gateway,
+    effects_reconcile_operation,
+)
+from test_dataset_effect_scope_recovery import _retire_scope, _scope
 from test_research_datasets import _asset, _quest, _runtime
 from test_dataset_research_ref_scope import accepted_research
 
@@ -33,14 +37,15 @@ def _environment(graph, *, key="equipment", **values):
 def _channel(gateway, scope):
     channel, _ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
         root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
-        capability_binding_hash=scope["runtime_binding_hash"], root_kind="companion", phase="primary",
-        operation_ids=ROOT_AGENT_ENVIRONMENT_OPERATION_IDS)
+        capability_binding_hash=scope["runtime_binding_hash"], root_kind="idea", phase="primary",
+        operation_ids=(*ROOT_AGENT_ENVIRONMENT_OPERATION_IDS, "effects.reconcile"))
     return channel
 
 
 def _call(gateway, channel, operation, **arguments):
+    name = operation if operation == "effects.reconcile" else "research_graph.environments." + operation
     _, response = gateway.dispatch(channel.token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "research_graph.environments." + operation, "arguments": arguments}})
+        "params": {"name": name, "arguments": arguments}})
     return response["result"]
 
 
@@ -162,7 +167,7 @@ def test_environment_binding_itself_retains_shared_rm_content(runtime):
 def test_retired_real_root_cannot_commit_environment_effect(runtime, monkeypatch, action):
     graph, agent = runtime.owners.research_graph, runtime.owners.agent_runtime
     question = _quest(runtime, "retired")
-    scope = _scope(runtime, quest_ref=question.quest_ref)
+    scope = _scope(runtime, quest_ref=question.quest_ref, root_kind="idea")
     resource = _environment(graph, quest_ref=question.quest_ref)
     arguments = {
         "register": dict(semantic_key="late", name="Late resource", meaning="Reject retired writer", source="Lab B"),
@@ -172,12 +177,15 @@ def test_retired_real_root_cannot_commit_environment_effect(runtime, monkeypatch
     original = getattr(graph, method)
 
     def retire_before_owner_write(**kwargs):
-        agent.complete_external_root_task_scope(root_kind="companion", root_runtime_scope=scope)
+        _retire_scope(agent, scope, root_kind="idea")
         assert agent.query_managed_run(scope["run_ref"])["status"] == "completed"
         return original(**kwargs)
 
     monkeypatch.setattr(graph, method, retire_before_owner_write)
-    gateway = SemanticMcpGateway(environment_operations(graph, agent))
+    gateway = SemanticMcpGateway((
+        *environment_operations(graph, agent),
+        effects_reconcile_operation(agent_runtime=agent, research_graph=graph),
+    ))
     with runtime._database.read() as connection:
         before = connection.execute(text("SELECT count(*) FROM rg_environment_commands")).scalar_one()
     response = _call(gateway, _channel(gateway, scope), action, effect_id="retired", **arguments)
@@ -193,8 +201,11 @@ def test_real_root_mcp_blocks_foreign_resources_content_and_question_writes(runt
     foreign_asset = _asset(runtime)
     graph.accept_asset_role(binding=foreign_asset, role="evidence", quest_ref=two.quest_ref, idempotency_key="foreign-origin")
     foreign = _environment(graph, key="foreign", quest_ref=two.quest_ref, selections=[{"asset_binding": foreign_asset.as_dict(), "path": None}])
-    gateway = SemanticMcpGateway(environment_operations(graph, agent))
-    channel = _channel(gateway, _scope(runtime, quest_ref=one.quest_ref))
+    gateway = SemanticMcpGateway((
+        *environment_operations(graph, agent),
+        effects_reconcile_operation(agent_runtime=agent, research_graph=graph),
+    ))
+    channel = _channel(gateway, _scope(runtime, quest_ref=one.quest_ref, root_kind="idea"))
     assert _accepted(_call(gateway, channel, "read", environment_ref=own["environment_ref"])) == own
     assert _call(gateway, channel, "read", environment_ref=foreign["environment_ref"])["structuredContent"]["status"] == "not_found"
     assert _call(gateway, channel, "page")["structuredContent"]["items"] == [own]
@@ -220,8 +231,11 @@ def test_real_root_can_adopt_exact_equipment_from_another_quest_without_new_asse
     origin, destination = _quest(runtime, "equipment-origin"), _quest(runtime, "equipment-adopter")
     equipment = _environment(graph, quest_ref=origin.quest_ref)
     assets_before = {item.version_ref for item in runtime.owners.research_memory.query_asset_inventory()}
-    gateway = SemanticMcpGateway(environment_operations(graph, agent))
-    channel = _channel(gateway, _scope(runtime, quest_ref=destination.quest_ref))
+    gateway = SemanticMcpGateway((
+        *environment_operations(graph, agent),
+        effects_reconcile_operation(agent_runtime=agent, research_graph=graph),
+    ))
+    channel = _channel(gateway, _scope(runtime, quest_ref=destination.quest_ref, root_kind="idea"))
 
     assert _call(gateway, channel, "page")["structuredContent"]["items"] == []
     assert _call(gateway, channel, "read", environment_ref=equipment["environment_ref"])["structuredContent"]["status"] == "not_found"
@@ -249,8 +263,11 @@ def test_cross_quest_digital_adoption_needs_every_binding_and_keeps_exact_shared
             idempotency_key=f"digital-origin-{index}")
     environment = _environment(graph, quest_ref=origin.quest_ref, selections=[{"asset_binding": item.as_dict(), "path": None} for item in bindings])
     assets_before = {item.version_ref for item in memory.query_asset_inventory()}
-    gateway = SemanticMcpGateway(environment_operations(graph, agent))
-    channel = _channel(gateway, _scope(runtime, quest_ref=destination.quest_ref))
+    gateway = SemanticMcpGateway((
+        *environment_operations(graph, agent),
+        effects_reconcile_operation(agent_runtime=agent, research_graph=graph),
+    ))
+    channel = _channel(gateway, _scope(runtime, quest_ref=destination.quest_ref, root_kind="idea"))
     payload = dict(effect_id="adopt-digital", environment_ref=environment["environment_ref"],
         question_ref=destination.question_ref, purpose="Use the accepted original simulator and configuration")
     graph.accept_asset_role(binding=bindings[0], role="evidence", quest_ref=destination.quest_ref,
@@ -299,8 +316,14 @@ def test_damaged_reference_cannot_make_another_quests_resource_visible(runtime):
 def test_recovered_real_root_reconciles_both_effect_families_without_duplicate_snapshots(runtime):
     graph, agent = runtime.owners.research_graph, runtime.owners.agent_runtime
     question = _quest(runtime, "recovery")
-    gateway = SemanticMcpGateway(environment_operations(graph, agent))
-    first_scope = _scope(runtime, quest_ref=question.quest_ref)
+    gateway = create_semantic_owner_gateway(
+        research_graph=graph,
+        agent_runtime=agent,
+        advancement_engine_snapshot=lambda: {},
+        research_memory_snapshot=lambda: {},
+        human_collaboration_snapshot=lambda: {},
+    )
+    first_scope = _scope(runtime, quest_ref=question.quest_ref, root_kind="idea")
     old = _channel(gateway, first_scope)
     arguments = dict(effect_id="lost-response", semantic_key="recovery:eeg", name="EEG equipment",
         meaning="Existing equipment available by booking", source="Laboratory B, EEG-7")
@@ -310,11 +333,11 @@ def test_recovered_real_root_reconciles_both_effect_families_without_duplicate_s
         question_ref=question.question_ref, purpose="Future observational study")
     used = _call(gateway, old, "reference", **reference_arguments)
     usage = _accepted(used)
-    next_scope = _scope(runtime, quest_ref=question.quest_ref, generation=2)
+    next_scope = _scope(runtime, quest_ref=question.quest_ref, generation=2, root_kind="idea")
     current = _channel(gateway, next_scope)
-    assert _call(gateway, old, "register.reconcile", effect_id="lost-response").get("isError")
+    assert _call(gateway, old, "effects.reconcile", operation_id="research_graph.environments.register", effect_id="lost-response").get("isError")
     for action, original, payload in (("register", created, arguments), ("reference", used, reference_arguments)):
-        reconciled = _call(gateway, current, action + ".reconcile", effect_id="lost-response")
+        reconciled = _call(gateway, current, "effects.reconcile", operation_id="research_graph.environments." + action, effect_id="lost-response")
         assert reconciled["structuredContent"] == original["structuredContent"]
         assert _call(gateway, current, action, **payload)["structuredContent"] == original["structuredContent"]
     assert _accepted(_call(gateway, current, "read", environment_reference_ref=usage["environment_reference_ref"])) == usage
@@ -322,8 +345,8 @@ def test_recovered_real_root_reconciles_both_effect_families_without_duplicate_s
     assert graph.query_environments(semantic_key="recovery:eeg")["total"] == 1
     changed = _call(gateway, current, "register", **{**arguments, "meaning": "A different request"})
     assert changed.get("isError") and "environment_idempotency_conflict" in str(changed)
-    other_scope = _scope(runtime, quest_ref=question.quest_ref, run_ref="other-companion", root_ref="other-root")
-    unrelated = _call(gateway, _channel(gateway, other_scope), "register.reconcile", effect_id="lost-response")
+    other_scope = _scope(runtime, quest_ref=question.quest_ref, run_ref="other-companion", root_ref="other-root", root_kind="idea")
+    unrelated = _call(gateway, _channel(gateway, other_scope), "effects.reconcile", operation_id="research_graph.environments.register", effect_id="lost-response")
     assert unrelated["structuredContent"]["status"] == "not_found"
 
 

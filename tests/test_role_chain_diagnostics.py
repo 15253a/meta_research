@@ -8,7 +8,6 @@ from fastapi.testclient import TestClient
 import pytest
 
 from meta_research.owners.common import OwnerConflict
-from meta_research.protected_creation_runtime import NativeCreationCall
 from meta_research.recorder_sources import READ_SOURCE
 from meta_research.semantic_mcp import TOOL_DISCOVERY_OPERATION_IDS
 from meta_research.web import create_app
@@ -105,8 +104,8 @@ def test_creation_grant_corrects_copy_limit_and_reconciles_without_overwriting_w
             assert failure["details"]["expected"] == 1
             assert failure["details"]["call_execution"] == "not_started"
             assert json.loads(rejected["content"][0]["text"]) == failure
-            assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[3],
-                effect_id=arguments["effect_id"])) == {"state": "absent"}
+            assert _value(_call(gateway, connection, "effects.reconcile",
+                effect_id=arguments["effect_id"], operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {"state": "absent"}
 
             arguments["max_bytes"] = len(original)
             accepted = _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **arguments))
@@ -121,8 +120,8 @@ def test_creation_grant_corrects_copy_limit_and_reconciles_without_overwriting_w
             assert size_details["path"] == ["max_bytes"]
             assert size_details["required_bytes"] == len(original)
             assert "Reconcile" in size_details["correction"]
-            assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[3],
-                effect_id="size-check")) == {"state": "failed"}
+            assert _value(_call(gateway, connection, "effects.reconcile",
+                effect_id="size-check", operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {"state": "failed"}
             # Only after the original copy is confirmed failed is a new copy
             # identity used for a changed size limit.
             resized = _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2],
@@ -136,10 +135,10 @@ def test_creation_grant_corrects_copy_limit_and_reconciles_without_overwriting_w
             assert conflict["structuredContent"]["code"] == "creation_copy_identity_conflict"
             details = conflict["structuredContent"]["details"]
             assert details["effect_id"] == arguments["effect_id"]
-            assert details["reconciliation_operation_id"] == CREATION_MATERIAL_OPERATION_IDS[3]
+            assert details["reconciliation_operation_id"] == "effects.reconcile"
             assert json.loads(conflict["content"][0]["text"]) == conflict["structuredContent"]
-            assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[3],
-                effect_id=arguments["effect_id"])) == accepted
+            assert _value(_call(gateway, connection, "effects.reconcile",
+                effect_id=arguments["effect_id"], operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == accepted
             assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **arguments)) == accepted
             assert copied.read_bytes() == b"Retained analysis using the original observation.\n"
             assert source.read_bytes() == original

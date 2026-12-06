@@ -11,7 +11,14 @@ from test_bundle_no_action_coordination import _rejected_batch, _system_help_rou
 
 def _changed_provider(provider, monkeypatch):
     binding = provider.runtime_binding()
-    updated = replace(binding, packaged_skill_bundle_hash=canonical_hash("new planning guidance"))
+    updated = replace(
+        binding,
+        packaged_skill_bundle_hash=canonical_hash("new planning guidance"),
+        resource_bindings=(
+            "output-schema:target-dispatch@sha256:" + canonical_hash("new dispatch schema"),
+            *binding.resource_bindings,
+        ),
+    )
     monkeypatch.setattr(provider, "runtime_binding", lambda: updated)
     return updated
 

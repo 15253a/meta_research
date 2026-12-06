@@ -5,12 +5,12 @@ import pytest
 
 from meta_research.acquisition_root import CodexAcquisitionRootAdapter
 from meta_research.companion import CodexCompanionAdapter
-from meta_research.deepfetch import CodexDeepFetchAdapter
+from meta_research.deepfetch import CodexDeepFetchAdapter, _deepfetch_output_schema
 from meta_research.external_mcp import ExternalMcpRuntime, parse_services
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.common import canonical_hash
 from meta_research.quest_drafting import IntentTurnRequest
-from test_deepfetch_adapter import RecordingRunner, _request, _deepfetch_web_evidence_gate_output_schema
+from test_deepfetch_adapter import RecordingRunner, _request
 from test_external_mcp import service
 from test_external_root_resident_mcp import _AcquisitionDelegate, _SequenceRunner, _fake_codex
 from test_runtime_conditions_provider_prompts import _SignedRunner, _idea_call
@@ -74,7 +74,7 @@ def test_unbound_standalone_deepfetch_preserves_native_mcp_configuration(tmp_pat
     runner = RecordingRunner({"status": "web_evidence_ready"})
     adapter = CodexDeepFetchAdapter(tmp_path / "standalone", process_runner=runner)
     adapter._invoke_with_access(_request(), "web_evidence_gate=v1\nRead the evidence.",
-        output_schema=_deepfetch_web_evidence_gate_output_schema(), timeout_seconds=None, access=None)
+        output_schema=_deepfetch_output_schema(), timeout_seconds=None, access=None)
     argv = runner.calls[0][0]
     assert "--strict-config" in argv
     assert "mcp_servers={}" not in argv

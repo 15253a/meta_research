@@ -300,7 +300,7 @@ def test_local_guidance_cannot_authorize_global_change_but_accepted_evidence_rem
                     "guidance_goal_scope_confirmation_required", effect_id="reject-local-authorization", decision=decision)
                 decision_local_delivery = decision["cause"]["delivery_ref"]
                 decision["cause"] = {"kind": "evidence", "evidence": [
-                    {"source_ref": asset.asset_ref, "version_ref": asset.version_ref}]}
+                    {"version_ref": asset.version_ref}]}
                 local_condition = deepcopy(decision)
                 original = "本次实验严格只换学习率，总目标不变。"
                 clause = "总目标不变"

@@ -768,7 +768,7 @@ def test_lost_effect_response_reconciles_before_replay_without_duplication(
                 auth_profile_ref="harness-profile:codex-default",
                 required_operation_ids=(
                     "agent_runtime.host_compute.observe",
-                    "agent_runtime.host_compute.reconcile",
+                    "effects.reconcile",
                 ),
                 required_capabilities=("semantic_mcp",),
             ),
@@ -781,7 +781,7 @@ def test_lost_effect_response_reconciles_before_replay_without_duplication(
             "MCP-Protocol-Version": "2025-06-18",
         }
 
-        def call(client, request_id: int, name: str):
+        def call(client, request_id: int, name: str, arguments=None):
             return client.post(
                 "/mcp",
                 headers=headers,
@@ -791,7 +791,7 @@ def test_lost_effect_response_reconciles_before_replay_without_duplication(
                     "method": "tools/call",
                     "params": {
                         "name": name,
-                        "arguments": {"effect_id": "host-probe-1"},
+                        "arguments": arguments or {"effect_id": "host-probe-1"},
                     },
                 },
             ).json()["result"]["structuredContent"]
@@ -800,7 +800,13 @@ def test_lost_effect_response_reconciles_before_replay_without_duplication(
             # Treat the first returned response as lost at the transport boundary.
             call(client, 1, "agent_runtime.host_compute.observe")
             reconciled = call(
-                client, 2, "agent_runtime.host_compute.reconcile"
+                client,
+                2,
+                "effects.reconcile",
+                {
+                    "operation_id": "agent_runtime.host_compute.observe",
+                    "effect_id": "host-probe-1",
+                },
             )
             replayed = call(client, 3, "agent_runtime.host_compute.observe")
 
@@ -885,6 +891,8 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
             },
         )
         prepared_response.raise_for_status()
+        if prepared_response.status_code == 202:
+            assert runtime.deepfetch.process_once()
         session_ref = prepared_response.json()["acquisition_session"]["session_ref"]
         queued_response = client.post(
             f"/api/v1/quest-initializations/{initialization_id}/proposal-generations",
@@ -921,13 +929,29 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
                 runtime.owners.agent_runtime.register_external_root_task_scope(
                     root_kind=root_kind, root_runtime_scope=scope,
                 )
+            from meta_research.root_capabilities import root_operation_catalog
+            from meta_research.semantic_owner_gateway import ROOT_AGENT_COMMON_OPERATION_IDS
+            managed = (
+                runtime.owners.agent_runtime.query_managed_run(scope["run_ref"])
+                if root_kind in {"deepfetch", "acquisition"}
+                else None
+            )
+            op_ids = (
+                root_operation_catalog(
+                    root_kind,
+                    common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+                    has_quest=bool(managed and managed.get("quest_ref")),
+                )
+                if root_kind in {"deepfetch", "acquisition"}
+                else ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind]
+            )
             return runtime.harnesses.issue_resident_mcp_channel(
                 run_ref=scope["run_ref"],
                 attempt_ref=scope["attempt_ref"],
                 root_session_ref=scope["root_session_ref"],
                 fence_ref=scope["fence_ref"],
                 capability_binding_hash=scope["runtime_binding_hash"],
-                operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind],
+                operation_ids=op_ids,
                 root_kind=root_kind,
                 phase="primary",
                 subject_policy="operation_tree",
@@ -988,8 +1012,8 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
         reconciled = call(
             idea.connection.token,
             2,
-            ROOT_AGENT_ACQUISITION_OPERATION_IDS[1],
-            {"effect_id": "idea-fulltext-1"},
+            "effects.reconcile",
+            {"operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0], "effect_id": "idea-fulltext-1"},
         )
         assert reconciled["structuredContent"] == first_value
         assert len(provider.batches) == 1
@@ -1013,7 +1037,7 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
         )
         assert acquisition_denied["isError"] is True
         assert acquisition_denied["structuredContent"]["code"] == "capability_unavailable"
-        assert acquisition_denied["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+        assert acquisition_denied["structuredContent"]["details"]["reason"] == "not_granted"
         assert len(provider.batches) == 1
 
         # DeepFetch is a second authorized root kind sharing the exact same Acquisition Session.
@@ -1159,8 +1183,8 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
         drifted = call(
             idea.connection.token,
             5,
-            ROOT_AGENT_ACQUISITION_OPERATION_IDS[1],
-            {"effect_id": "idea-fulltext-1"},
+            "effects.reconcile",
+            {"operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0], "effect_id": "idea-fulltext-1"},
         )
         assert drifted["isError"] is False
         assert drifted["structuredContent"]["status"] == "missing"
@@ -1285,8 +1309,8 @@ def test_common_acquisition_effect_resumes_only_after_its_human_waiter(
         assert len(provider.reconciliations) == 1
         assert call(
             4,
-            ROOT_AGENT_ACQUISITION_OPERATION_IDS[1],
-            {"effect_id": "human-resume-fulltext"},
+            "effects.reconcile",
+            {"operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0], "effect_id": "human-resume-fulltext"},
         ) == settled
         assert len(provider.reconciliations) == 1
     finally:

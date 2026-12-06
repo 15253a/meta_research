@@ -52,6 +52,20 @@ BUNDLE_PROJECTION_MAX_TUPLE_ITEMS = 1024
 BUNDLE_CANONICAL_INTEGER_MAX_ABS = (1 << 63) - 1
 
 
+def compact_notice_reason(reason: str) -> str:
+    """Collapse whitespace/newlines and bound UTF-8/char length for TargetWorkNotice."""
+    collapsed = " ".join(reason.split())
+    if not collapsed:
+        return "semantic barrier"
+    if len(collapsed) > BUNDLE_NOTICE_REASON_MAX_CHARS:
+        collapsed = collapsed[:BUNDLE_NOTICE_REASON_MAX_CHARS]
+    encoded = collapsed.encode("utf-8")
+    if len(encoded) > BUNDLE_NOTICE_REASON_MAX_UTF8_BYTES:
+        collapsed = encoded[:BUNDLE_NOTICE_REASON_MAX_UTF8_BYTES].decode("utf-8", errors="ignore")
+    collapsed = collapsed.strip()
+    return collapsed or "semantic barrier"
+
+
 TARGET_METRIC_MAX_DEPTH = 64
 TargetMetricValue: TypeAlias = (
     int | float | str | bool | None
@@ -499,7 +513,7 @@ class AcceptedMeasurementClosure:
     experiment_keys: Tuple[str, ...]
     measurement_unit_key: str
     variant_run_ref: str
-    evaluation_ref: str
+    evaluation_ref: Optional[str]
     protocol_version_ref: str
     evaluation_attempt_ref: Optional[str]
     metric_result_ref: Optional[str]
@@ -554,6 +568,11 @@ class SemanticBarrier:
     experiment_keys: Tuple[str, ...]
     reason: str
     route_dispositions: Tuple[RouteDisposition, ...]
+    attempted_work: Optional[str] = None
+    evidence_refs: Tuple[str, ...] = ()
+    required_changes: Tuple[str, ...] = ()
+    asset_manifest_ref: Optional[str] = None
+    asset_manifest_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -630,6 +649,30 @@ class BundlePause:
 
 
 @dataclass(frozen=True, slots=True)
+class BundleReplanBasis:
+    work_summary: str
+    limitations: Tuple[str, ...] = ()
+    unfinished_work: Tuple[str, ...] = ()
+    next_focus: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BundleReportTargetOutcome:
+    target_ref: str
+    local_label: str
+    status: str
+    target_commit_ref: Optional[str] = None
+    handoff_manifest_ref: Optional[str] = None
+    summary: str = ""
+    experiment_keys: Tuple[str, ...] = ()
+    execution_status: Optional[str] = None
+    evaluation_status: Optional[str] = None
+    variant_run_ref: Optional[str] = None
+    evaluation_attempt_ref: Optional[str] = None
+    metric_result_ref: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
 class BundleReport:
     disposition: str
     stage_request_ref: str
@@ -657,6 +700,8 @@ class BundleReport:
     reviewer_session_refs: Tuple[str, ...] = ()
     reviewer_spawn_evidence_refs: Tuple[str, ...] = ()
     provenance: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
+    target_outcomes: Tuple[BundleReportTargetOutcome, ...] = ()
+    replan_synthesis: Optional[BundleReplanBasis] = None
 
 
 _CANONICAL_TYPES = frozenset(
@@ -698,6 +743,8 @@ _CANONICAL_TYPES = frozenset(
         TargetWorkNotice,
         BundleInboxBatch,
         BundlePause,
+        BundleReplanBasis,
+        BundleReportTargetOutcome,
         BundleReport,
     }
 )
@@ -785,17 +832,6 @@ def canonical_projection_bytes(value: object, name: str = "Bundle projection") -
         raise BundleProtocolError(name + " is not canonical UTF-8 JSON") from error
 
 
-def _is_canonical_root_synthesis(value: str, accepted_commit_refs: tuple[str, ...]) -> bool:
-    """Recognize the exact already-validated root document, never generic prose."""
-    from meta_research.bundle_batch_replan import validate_replan_basis
-
-    try:
-        basis = validate_replan_basis(json.loads(value), accepted_commit_refs)
-        return canonical_projection_bytes(basis).decode("utf-8") == value
-    except (ValueError, TypeError, UnicodeError, BundleProtocolError):
-        return False
-
-
 def validate_closed_bundle_projection(
     value: object,
     name: str = "Bundle projection",
@@ -847,26 +883,21 @@ def validate_closed_bundle_projection(
                     raise BundleProtocolError(
                         f"{name} field {item.name} has a non-canonical schema type"
                     )
-                # These fields copy accepted Plan prose verbatim.  They retain
-                # its character budget while references keep the byte budget.
+                # These fields copy accepted Plan prose or bounded replan synthesis.
                 inherited_plan_text = (
                     type(item_value) is ExperimentBrief and item.name == "semantic_delta"
                 ) or (
                     type(item_value) is CodeReviewScope and item.name == "semantic_deltas"
+                ) or (
+                    type(item_value) is BundleReplanBasis
+                ) or (
+                    type(item_value) is BundleReport and item.name == "semantic_change_required"
+                ) or (
+                    type(item_value) is BundleReportTargetOutcome and item.name == "summary"
+                ) or (
+                    type(item_value) is SemanticBarrier and item.name in {"reason", "attempted_work"}
                 )
-                # A typed batch root has already supplied a bounded, closed
-                # synthesis document. Retain that complete document in the
-                # report under its own field contract and the root envelope;
-                # it is not a 4 KiB reference or arbitrary long prose.
-                synthesis_refs = (
-                    item_value.accepted_target_commit_refs
-                    if type(item_value) is BundleReport
-                    and item_value.disposition == "replan_required"
-                    and item.name == "semantic_change_required"
-                    else None
-                )
-                visit(field_value, plan_text=inherited_plan_text,
-                      synthesis_commit_refs=synthesis_refs)
+                visit(field_value, plan_text=inherited_plan_text)
             return
         if type(item_value) is tuple:
             if len(item_value) > BUNDLE_PROJECTION_MAX_TUPLE_ITEMS:
@@ -889,11 +920,7 @@ def validate_closed_bundle_projection(
                 len(item_value) > PLAN_TEXT_MAX_CHARS if plan_text
                 else len(encoded) > BUNDLE_PROJECTION_STRING_MAX_UTF8_BYTES
             )
-            if oversized and not (
-                synthesis_commit_refs is not None
-                and len(encoded) <= max_serialized_bytes
-                and _is_canonical_root_synthesis(item_value, synthesis_commit_refs)
-            ):
+            if oversized:
                 raise BundleProtocolError(name + " contains oversized text")
             add_scalar_bytes(len(canonical_projection_bytes(item_value, name + " text")))
             return
@@ -1103,7 +1130,25 @@ def validate_target_run_handoff(handoff: TargetRunHandoff) -> str:
         type(terminal) is AcceptedMeasurementClosure
         and terminal.root_completion_receipt is not None
     )
-    if is_root_completion:
+    is_root_semantic_barrier = (
+        type(terminal) is SemanticBarrier
+        and terminal.asset_manifest_ref is not None
+    )
+    if is_root_semantic_barrier:
+        handle = handoff.handle_history[-1] if handoff.handle_history else None
+        if (
+            handle is None
+            or handoff.code_review_preflights
+            or handoff.stop_decisions
+            or len(handoff.recovered_blockers) != len(handoff.handle_history) - 1
+            or handoff.recovery_evidence_refs != tuple(sorted(set(handoff.recovery_evidence_refs)))
+            or handle.target_ref != terminal.target_ref
+            or handle.target_run_ref != terminal.target_run_ref
+            or handle.execution_attempt_ref != terminal.execution_attempt_ref
+            or handle.execution_fence_ref != terminal.execution_fence_ref
+        ):
+            raise BundleProtocolError("TargetRun root semantic barrier handoff is incomplete")
+    elif is_root_completion:
         handle = handoff.handle_history[-1] if handoff.handle_history else None
         if (
             handle is None
@@ -1181,6 +1226,4 @@ def validate_bundle_report(report: BundleReport) -> str:
         raise BundleProtocolError("Bundle report disposition is invalid")
     if set(report.realized_experiment_keys) & set(report.remaining_experiment_keys):
         raise BundleProtocolError("Bundle report ExperimentKey sets overlap")
-    if report.disposition == "realized" and report.remaining_experiment_keys:
-        raise BundleProtocolError("realized Bundle report retains remaining work")
     return digest

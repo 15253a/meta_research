@@ -190,7 +190,7 @@ def validate_plan_context_pack(
                     or not _text(projection.get("question_ref"))
                     or not _text(projection.get("cycle_ref"))
                     or not _valid_evidence_discovery_projection(projection)
-                    or projection.get("exact_content_reader") != "research_memory.plan_evidence.read"):
+                    or projection.get("exact_content_reader") != "research_memory.content.read"):
                 raise PlanContractError("plan_evidence_page_invalid")
     return evidence_by_ref
 
@@ -268,7 +268,7 @@ def _validate_evidence_accounting(
 
     At Skill/RM validation (`require_known=False`), the frozen catalog in
     StageRunRequest is often empty because later TargetCommits are discovered
-    via `plan_evidence.page`. Skill/RM verifies shape, uniqueness, identity
+    via `baselines.page` / `formal_results.read` / `target_formal_results.read`. Skill/RM verifies shape, uniqueness, identity
     consistency against `frozen_catalog` / `selected_catalog`, and `adopted`
     parity with `selected_evidence_bindings`, leaving full live-catalog
     completeness and unknown-ref checks (`require_known=True`) to RG.

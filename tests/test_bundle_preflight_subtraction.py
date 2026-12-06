@@ -64,9 +64,15 @@ def test_probe_still_checks_whole_content_after_same_first_byte(committed_target
 
 
 def test_full_correction_packet_does_not_probe_unused_readers(tmp_path, monkeypatch):
+    from test_bundle_native_replacement import _replacement_context
     adapter, runner = _adapter(tmp_path, _output("batch"), durable=True)
     request, *_ = _bind(adapter)
-    request = replace(request, provider_feedback={"reason": "owner rejection"})
+    request = replace(
+        request,
+        native_session_ref=None,
+        native_replacement_context=_replacement_context(request),
+        provider_feedback={"reason": "owner rejection"},
+    )
     adapter.bind_batch_plan_reader(lambda _: pytest.fail("full mode used Plan reader"))
     adapter.bind_batch_source_readers(lambda _: pytest.fail("full mode used source readers"))
     adapter.propose_target_batch(request)

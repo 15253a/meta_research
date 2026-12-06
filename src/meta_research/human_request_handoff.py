@@ -54,16 +54,18 @@ def build_human_request_handoff(request: dict[str, Any]) -> dict[str, Any]:
         ]
     else:
         return_instructions = [
-            recorded_text("safe_response", "请在 Meta Research 的本求助页面填写处理说明，并按需附上材料。"),
             f"本材料绑定请求 {request['request_ref']}（修订 {request['revision']}）。",
-            "请回到本求助页面确认当前修订，选择实际要交回的说明、事实或材料后正式提交；也可以明确拒绝或暂缓。",
+            "请回到本求助页面确认当前修订，填写处理说明，并选择实际要交回的说明、事实或材料后正式提交；也可以明确拒绝或暂缓。",
             "生成、预览和下载材料不会提交答复；无需启动研究助手，助手产物也须由人选择后正式提交。",
         ]
     if not request["current"]:
         return_instructions.insert(0, "这是历史请求修订，请查看当前请求后再重试。" if system_help else "这是历史请求修订，请查看当前请求后再决定正式回应。")
 
+    background_paragraphs = [recorded_text("background", "发起时未单独记录背景。")]
+    if isinstance(request.get("business_purpose"), str) and request["business_purpose"].strip():
+        background_paragraphs.append("研究目的：" + request["business_purpose"])
     sections = [
-        ("background", "背景与研究目的", [recorded_text("background", "发起时未单独记录背景。"), "研究目的：" + request["business_purpose"]]),
+        ("background", "背景与研究目的", background_paragraphs),
         ("attempted_work", "已尝试工作及结果", attempted_work),
         ("problem", "当前困难或缺少条件", [recorded_text("problem", "发起时未单独记录当前困难或缺少条件。")]),
         ("requested_delivery", "需要您提供什么", [recorded_text("requested_delivery", request["obligation"]), "验收条件：", *request["acceptance_conditions"]]),

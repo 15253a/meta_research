@@ -130,6 +130,7 @@ def test_protocol_tool_schema_accepts_150_metric_definitions():
 
     _, contract = _contract()
     protocol = _candidate(contract, "target-a", "cell-a")["measurement_contract"]["protocol_version"]
+    protocol.pop("schema_ref", None)
     for category in ("required_metrics", "optional_metrics"):
         protocol[category] = [
             {"metric_key": f"{category}:{index}", "definition": {"meaning": "observation"}}

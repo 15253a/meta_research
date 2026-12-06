@@ -70,7 +70,12 @@ class _CorrectingParentSkill:
         output = final_output(_checkpoint(stage_request, question_title="A bounded continuation"))
         output["next_cycle_proposal"].update(entry_stage="idea", typed_skip_basis_refs_by_stage={})
         if self.malformed_phase == "primary" and self.malformed is None:
-            output["scientific_outcome"]["research_synthesis"]["parent_questions"] = []
+            parent_ref = output["scientific_outcome"]["research_synthesis"]["parent_questions"][0]["question_ref"]
+            output["scientific_outcome"]["research_synthesis"]["parent_questions"].append({
+                "question_ref": parent_ref,
+                "impact": "unknown",
+                "statement": "Duplicate parent entry.",
+            })
             self.malformed = deepcopy(output)
         return ReasoningSkillDraft(
             draft=output, primary_session_ref=request.native_session_ref or "native:diagnostic",
@@ -81,7 +86,12 @@ class _CorrectingParentSkill:
         self.calls.append(("local", request))
         output = deepcopy(draft.draft)
         if self.malformed_phase == "local" and self.malformed is None:
-            output["scientific_outcome"]["research_synthesis"]["parent_questions"] = []
+            parent_ref = output["scientific_outcome"]["research_synthesis"]["parent_questions"][0]["question_ref"]
+            output["scientific_outcome"]["research_synthesis"]["parent_questions"].append({
+                "question_ref": parent_ref,
+                "impact": "unknown",
+                "statement": "Duplicate parent entry.",
+            })
             self.malformed = deepcopy(output)
         return ReasoningSkillResult(
             reviewed_draft=draft.draft, scientific_outcome=output["scientific_outcome"],
@@ -107,10 +117,10 @@ def test_missing_parent_feedback_survives_real_rejection_restart_and_delivery(tm
                 break
         rejection = original.completion_rejection
         assert rejection is not None
-        assert rejection.detail_code == "scientific_outcome_research_synthesis_invalid"
+        assert rejection.detail_code == "scientific_outcome_authoritative_metadata_conflict"
         feedback = " ".join(rejection.feedback)
-        assert "missing_impact_for" in feedback
-        assert all(parent in feedback for parent in parents)
+        assert "repeats a registered parent" in feedback
+        assert "parent_questions[" in feedback
         assert rejection.candidate_hash == canonical_hash(rejection.candidate)
         stored_candidate = rejection.candidate["result"]
         rejected_outcome = stored_candidate["draft"]["scientific_outcome"] if phase == "primary" else stored_candidate["scientific_outcome"]
@@ -157,7 +167,12 @@ class _CorrectingContinuationSkill(SummarySkill):
         result = super().decide_after_deepfetch(request, checkpoint, facts, summary)
         if self.phase == "summary-decision" and self.invalid_returned < self.invalid_limit:
             self.invalid_returned += 1
-            result["final_output"]["scientific_outcome"]["research_synthesis"]["parent_questions"] = []
+            parents = result["final_output"]["scientific_outcome"]["research_synthesis"]["parent_questions"]
+            parents.append({
+                "question_ref": parents[0]["question_ref"],
+                "impact": "unknown",
+                "statement": "Duplicate parent entry.",
+            })
         return result
 
     def resume_after_autonomous_creation(self, request, checkpoint, creation_result):
@@ -166,7 +181,12 @@ class _CorrectingContinuationSkill(SummarySkill):
         if self.phase == "creation-final" and self.invalid_returned < self.invalid_limit:
             self.invalid_returned += 1
             outcome = deepcopy(result.scientific_outcome)
-            outcome["research_synthesis"]["parent_questions"] = []
+            parents = outcome["research_synthesis"]["parent_questions"]
+            parents.append({
+                "question_ref": parents[0]["question_ref"],
+                "impact": "unknown",
+                "statement": "Duplicate parent entry.",
+            })
             return replace(result, scientific_outcome=outcome)
         return result
 
@@ -208,8 +228,10 @@ def test_continuation_diagnostic_is_durable_and_delivered_after_restart(tmp_path
                 break
         assert len(records) == rejection_count, runtime.reasoning_stage.transient_error
         rejection = records[-1]
-        assert rejection["detail_code"] == "scientific_outcome_research_synthesis_invalid"
-        assert all(parent in " ".join(rejection["feedback"]) for parent in parents)
+        assert rejection["detail_code"] == "scientific_outcome_authoritative_metadata_conflict"
+        feedback = " ".join(rejection["feedback"])
+        assert "repeats a registered parent" in feedback
+        assert "parent_questions[" in feedback
         assert rejection["native_session_ref"] == "native:summary"
         assert rejection["candidate_hash"] == canonical_hash(rejection["candidate"])
         runtime.close()

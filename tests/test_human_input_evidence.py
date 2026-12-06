@@ -381,16 +381,8 @@ def _outcome_with_human_input():
             "Professional judgement; no causal attribution by itself."
         ],
         "causal_interpretation": {
-            "target_commit_refs": [],
-            "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [],
-            "provenance_refs": [],
             "attribution_basis_refs": ["human_response_1"],
-            "claim_scope": "A bounded expert-informed statement.",
             "statement": "The expert observes a seasonal intake risk.",
-            "sufficiency_rationale": (
-                "The verified response is the direct expert record."
-            ),
             "confounders": ["Device and season remain confounded."],
         },
         "research_synthesis": {

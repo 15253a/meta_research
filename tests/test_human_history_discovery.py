@@ -37,7 +37,7 @@ def test_history_discovers_only_submitted_guidance_and_reads_exact_semantics(tmp
         item = listed["items"][0]
         assert item["constraint_ref"] == accepted["constraint_ref"]
         assert "guidance" not in item
-        args = {k: v for k, v in item["reader"].items() if k != "operation"}
+        args = item["reader"]["arguments"]
         exact = json.loads(_read(runtime, quest, args)["text"])
         assert exact["guidance"]["text"] == "Preserve the negative result."
         assert exact["guidance"]["strength"] == 4
@@ -53,27 +53,28 @@ def test_history_discovers_only_submitted_guidance_and_reads_exact_semantics(tmp
         runtime.close()
 
 
-def test_input_pages_bind_query_scope_and_detect_changed_records(tmp_path):
+def test_guidance_pages_bind_query_scope_and_detect_changed_records(tmp_path):
+    from meta_research.owners.common import canonical_hash
     runtime = _runtime(tmp_path / "runtime")
     try:
         quest = _accepted_quest(runtime).quest_ref
         hc = runtime.owners.human_collaboration
         for i in range(3):
-            hc.submit_research_input(quest_ref=quest, text_content=f"negative finding {i}",
-                                    idempotency_key=f"input-{i}")
-        first = hc.query_research_inputs(quest_ref=quest, query="negative", limit=1)
+            hc.submit_human_guidance(quest_ref=quest, original_text=f"negative finding {i}",
+                                     idempotency_key=f"guide-{i}")
+        first = hc.query_research_guidance(quest_ref=quest, query="negative", limit=1)
         assert first["result_state"] == "matches"
         with pytest.raises(OwnerConflict, match="research_query_revision_required"):
-            hc.query_research_inputs(quest_ref=quest, query="negative", limit=1, offset=first["next_offset"])
-        second = hc.query_research_inputs(quest_ref=quest, query="negative", limit=1,
+            hc.query_research_guidance(quest_ref=quest, query="negative", limit=1, offset=first["next_offset"])
+        second = hc.query_research_guidance(quest_ref=quest, query="negative", limit=1,
             offset=first["next_offset"], query_revision=first["query_revision"])
-        assert first["items"][0]["input_ref"] != second["items"][0]["input_ref"]
+        assert first["items"][0]["constraint_ref"] != second["items"][0]["constraint_ref"]
         with pytest.raises(OwnerConflict, match="research_query_changed"):
-            hc.query_research_inputs(quest_ref=quest, query="other", limit=1,
+            hc.query_research_guidance(quest_ref=quest, query="other", limit=1,
                 offset=first["next_offset"], query_revision=first["query_revision"])
-        hc.submit_research_input(quest_ref=quest, text_content="another finding", idempotency_key="late")
+        hc.submit_human_guidance(quest_ref=quest, original_text="another finding", idempotency_key="late")
         with pytest.raises(OwnerConflict, match="research_query_changed"):
-            hc.query_research_inputs(quest_ref=quest, query="negative", limit=1,
+            hc.query_research_guidance(quest_ref=quest, query="negative", limit=1,
                 offset=first["next_offset"], query_revision=first["query_revision"])
     finally:
         runtime.close()
@@ -132,7 +133,7 @@ def test_guidance_pages_keep_withdrawn_meaning_without_delivery_side_effects(tmp
                 query_revision=first["query_revision"])
         withdrawn = hc.query_research_guidance(quest_ref=quest, query="control")["items"][0]
         exact = hc.read_research_guidance(withdrawn["constraint_ref"], quest_ref=quest,
-            version_ref=withdrawn["reader"]["version_ref"])
+            version_ref=withdrawn["reader"]["arguments"]["version_ref"])
         assert exact["status"] == "withdrawn"
         assert exact["guidance"]["text"] == "Keep the control."
         assert hc.query_guidance_deliveries(accepted["constraint_ref"]) == []
@@ -143,7 +144,7 @@ def test_guidance_pages_keep_withdrawn_meaning_without_delivery_side_effects(tmp
 
 
 def test_real_channel_reads_input_material_and_rechecks_retired_root(tmp_path):
-    from meta_research.human_research_context import human_research_context_operation
+    from meta_research.human_interaction_operations import human_interaction_operations
     from meta_research.research_content import research_content_operations
     from meta_research.semantic_mcp import SemanticMcpGateway
     from test_dataset_effect_scope_recovery import _scope
@@ -155,13 +156,9 @@ def test_real_channel_reads_input_material_and_rechecks_retired_root(tmp_path):
         graph, memory, agent = (runtime.owners.research_graph, runtime.owners.research_memory,
                                 runtime.owners.agent_runtime)
         hc = runtime.owners.human_collaboration
-        asset = _asset(runtime, content=b"Original negative observation.\n")
-        graph.accept_asset_role(binding=asset, role="evidence", quest_ref=quest, idempotency_key="origin")
-        accepted = hc.submit_research_input(quest_ref=quest, text_content="Consider this negative observation.",
-            asset_bindings=[asset.as_dict()], idempotency_key="input")
-        hc.submit_human_guidance(quest_ref=quest, original_text="Retain uncertainty.", idempotency_key="guide")
+        guide = hc.submit_human_guidance(quest_ref=quest, original_text="Retain uncertainty.", idempotency_key="guide")
         scope = _scope(runtime, quest_ref=quest)
-        human_op = human_research_context_operation(agent_runtime=agent, human_collaboration=hc)
+        (human_op,) = human_interaction_operations(agent_runtime=agent, human_collaboration=hc)
         content_op = next(op for op in research_content_operations(research_graph=graph,
             research_memory=memory, agent_runtime=agent, human_collaboration=hc)
             if op.semantic_operation_id == "research_memory.content.read")
@@ -176,27 +173,18 @@ def test_real_channel_reads_input_material_and_rechecks_retired_root(tmp_path):
                 "method": "tools/call", "params": {"name": operation, "arguments": arguments}})
             return response["result"]
 
-        directory = call("human_request.read", {})
-        assert not directory.get("isError"), directory
-        summary = json.loads(directory["structuredContent"]["text"])
-        reader = summary["research_inputs"]["items"][0]["reader"]
-        body = call("research_memory.content.read", reader)
-        assert not body.get("isError"), body
-        original = json.loads(body["structuredContent"]["text"])
-        assert original["input_ref"] == accepted["input_ref"]
-        assert original["text"] == "Consider this negative observation."
-        binding = original["asset_bindings"][0]
-        material_args = {"source_ref": binding["version_ref"], "version_ref": binding["version_ref"]}
+        guidance_page = call("human_interaction.read", {"entry_kind": "guidance"})
+        guide_reader = guidance_page["structuredContent"]["items"][0]["reader"]
+        assert not call(guide_reader["operation_id"], guide_reader["arguments"]).get("isError")
+        asset = _asset(runtime, content=b"Original negative observation.\n")
+        graph.accept_asset_role(binding=asset, role="evidence", quest_ref=quest, idempotency_key="origin")
+        material_args = {"source_ref": asset.version_ref, "version_ref": asset.version_ref}
         material = call("research_memory.content.read", material_args)
         assert not material.get("isError"), material
         assert material["structuredContent"]["text"] == "Original negative observation.\n"
-        guidance_page = call("human_request.read", {"entry_kind": "guidance"})
-        guide_reader = json.loads(guidance_page["structuredContent"]["text"])["items"][0]["reader"]
-        guide_args = {k: v for k, v in guide_reader.items() if k != "operation"}
-        assert not call("human_request.read", guide_args).get("isError")
         agent.complete_external_root_task_scope(root_kind="companion", root_runtime_scope=scope)
-        for operation, args in (("human_request.read", {}), ("human_request.read", guide_args),
-                                ("research_memory.content.read", reader),
+        for operation, args in (("human_interaction.read", {}),
+                                (guide_reader["operation_id"], guide_reader["arguments"]),
                                 ("research_memory.content.read", material_args)):
             rejected = call(operation, args)
             assert rejected.get("isError") and "scope_stale" in str(rejected), rejected

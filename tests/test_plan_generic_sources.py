@@ -2,7 +2,7 @@
 from dataclasses import replace
 import pytest
 
-from meta_research.owners.common import OwnerConflict
+from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.plan_skill import _with_derived_answer_contract_hash, _plan_document_schema
 from meta_research.reasoning_contract import plan_evidence_reuse_leaves
@@ -36,15 +36,16 @@ class _GenericPlan(_DeterministicPlanSkill):
         runtime=self.runtime;graph=runtime.owners.research_graph;memory=runtime.owners.research_memory
         quest=request.context_pack['accepted_question_binding']['quest_ref']
         if self.kind=='HumanInput':
-            page=runtime.owners.human_collaboration.query_research_inputs(quest_ref=quest,query='Test user')
-            item=page['items'][0];ref=item['input_ref'];reader=item['reader']
+            page=runtime.owners.human_collaboration.query_research_help_page(quest_ref=quest)
+            latest=page['items'][0]['responses'][-1]
+            ref=latest['response_ref'];reader={'source_ref':ref,'version_ref':canonical_hash(latest)}
         elif self.kind=='LiteratureSnapshot':
             page=discover_literature(graph,memory,quest_ref=quest)
-            ref=page['items'][0]['reader']['arguments']['version_ref']
+            df_reader=page['items'][0].get('deepfetch_reader',page['items'][0]['reader'])
+            ref=df_reader['arguments']['version_ref']
             revision=memory.query_question_literature_revision_ref(question_ref=page['items'][0]['question_ref'],revision_ref=ref)
             ref=revision['literature_snapshot_ref']
-            allowed=_plan_document_schema(request)['properties']['selected_evidence_bindings']['items']['properties']['source_kind']['enum']
-            assert self.kind in allowed
+            assert 'evidence_ref' in _plan_document_schema(request)['properties']['selected_evidence_bindings']['items']['properties']
             reader={'source_ref':ref,'version_ref':ref}
         else:
             candidates=[memory.query_asset_version(role.version_ref) for role in graph.query_asset_roles(quest_ref=quest)]
@@ -73,9 +74,20 @@ def test_generic_source_discovery_read_formal_plan_and_rebuilt_reasoning_closure
     try:
         quest=(_confirm_deepfetch_quest(runtime) if kind=='LiteratureSnapshot' else _confirm_direct_quest(runtime))
         if kind=='HumanInput':
-            # Explicit test-user submission exercises the same HC Owner as the authenticated UI.
-            runtime.owners.human_collaboration.submit_research_input(quest_ref=quest['quest_ref'],
-                question_ref=quest['question_ref'],text_content='Test user: observation was made only under the stated lighting; interpretation outside it is unknown.',
+            opened=runtime.owners.agent_runtime.open_human_request(
+                request_kind='offline_action',
+                obligation='Provide lighting observation for test user plan input',
+                business_purpose='Record exact lighting condition.',
+                target_assertion={'quest_ref':quest['quest_ref']},
+                acceptance_conditions=('Provide observation.',),
+                direct_waiter={'waiter_ref':'generic-plan-waiter','generation':1,'target_assertion':{'quest_ref':quest['quest_ref']},'wait_scope':'local','other_blockers':[]},
+                quest_ref=quest['quest_ref'],
+                idempotency_key='test-user-plan-req')
+            runtime.owners.human_collaboration.respond_to_human_request(
+                opened['request_ref'],
+                decision='provided',
+                facts={'observation':'Test user: observation was made only under the stated lighting; interpretation outside it is unknown.'},
+                note='Test user observation.',
                 idempotency_key='test-user-plan-input')
         elif kind=='AssetVersion':
             asset=runtime.owners.research_memory.submit_asset_intake(AssetIntakeRequest(
@@ -121,7 +133,8 @@ def test_initial_snapshot_requires_verified_question_adoption(tmp_path):
         quest=_confirm_deepfetch_quest(runtime)
         memory=runtime.owners.research_memory;graph=runtime.owners.research_graph
         record=discover_literature(graph,memory,quest_ref=quest['quest_ref'])['items'][0]
-        revision=memory.query_question_literature_revision_ref(question_ref=record['question_ref'],revision_ref=record['reader']['arguments']['version_ref'])
+        df_reader=record.get('deepfetch_reader',record['reader'])
+        revision=memory.query_question_literature_revision_ref(question_ref=record['question_ref'],revision_ref=df_reader['arguments']['version_ref'])
         ref=revision['literature_snapshot_ref']
         assert memory.query_literature_snapshot(ref).quest_ref is None
         assert graph.resolve_reasoning_historical_evidence_leaf(quest_ref=quest['quest_ref'],ref=ref)['kind']=='LiteratureSnapshot'

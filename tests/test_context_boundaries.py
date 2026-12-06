@@ -13,21 +13,60 @@ from meta_research.context_presentation import (
 from meta_research.idea_contract import validate_idea_context_pack, IdeaContractError
 from meta_research.owners.common import canonical_hash, canonical_json, OwnerConflict
 from meta_research.semantic_mcp import SemanticMcpError, SemanticMcpGateway
-from meta_research.stage_context_access import read_stage_context, stage_context_operations
+from meta_research.stage_context_access import _read_stage_research_notes, read_stage_context, stage_context_operations
 
-SNAPSHOT=Path(__file__).parent.parent/'trajectory-before.json'
-
-@pytest.fixture(scope='module')
-def snapshot():
-    return json.loads(SNAPSHOT.read_text())['tables']
-
-def packs(snapshot):
-    return [json.loads(r['context_pack_json']) for r in snapshot['ae_stage_run_requests']]
+def packs():
+    return [
+        {
+            'schema_ref': 'meta-research/reasoning-context-pack/v2',
+            'cycle_ref': 'cycle_001',
+            'research_context': {
+                'graph_binding': {
+                    'prior_current_question_outcomes': [],
+                    'active_question_refs': [],
+                },
+            },
+            'question_literature_input': {
+                'binding': {
+                    'records': [],
+                },
+            },
+        },
+        {
+            'schema_ref': 'meta-research/idea-context-pack/v3',
+            'cycle_ref': 'cycle_001',
+            'accepted_question_binding': {
+                'quest_ref': 'quest_001',
+                'question_ref': 'question_001',
+            },
+            'accepted_evidence_refs': [],
+            'evidence_reference_revision': 0,
+            'literature_binding': {
+                'kind': 'QuestionLiteratureRevision',
+                'revision_ref': 'lit_rev_001',
+                'question_ref': 'question_001',
+                'literature_snapshot_ref': 'lit_snap_001',
+                'records': [],
+                'rm_acceptance_receipt_ref': 'rm_lit_rcpt_001',
+                'rg_question_association_receipt_ref': 'rg_lit_rcpt_001',
+                'receipt': {
+                    'status': 'accepted',
+                    'issuer': 'research_memory',
+                    'kind': 'question_literature_revision_acceptance',
+                    'subject_ref': 'lit_rev_001',
+                    'receipt_ref': 'rm_lit_rcpt_001',
+                    'payload_hash': '0' * 64,
+                },
+            },
+            'prior_accepted_bindings': [],
+            'active_guidance_bindings': [],
+        },
+    ]
 
 
 @pytest.mark.parametrize('count',[100,1000])
-def test_history_growth_does_not_expand_provider_view(snapshot,count):
-    pack=deepcopy(next(p for p in packs(snapshot) if 'research_context' in p))
+def test_history_growth_does_not_expand_provider_view(count):
+    pack=deepcopy(next(p for p in packs() if 'research_context' in p))
     graph=pack['research_context']['graph_binding']
     graph['prior_current_question_outcomes']=[{'cycle_ref':f'cycle_{i:06}',
         'outcome_ref':f'outcome_{i:06}','disposition':'uncertain'} for i in range(count)]
@@ -46,9 +85,9 @@ def test_history_growth_does_not_expand_provider_view(snapshot,count):
     assert history['shown_count']<=12 and history['truncated']
 
 
-def test_100_to_1000_changes_only_total_metadata(snapshot):
+def test_100_to_1000_changes_only_total_metadata():
     sizes=[]
-    base=next(p for p in packs(snapshot) if 'research_context' in p)
+    base=next(p for p in packs() if 'research_context' in p)
     for count in (100,1000):
         pack=deepcopy(base)
         pack['research_context']['graph_binding']['prior_current_question_outcomes']=[{'outcome_ref':f'outcome_{i:06}'} for i in range(count)]
@@ -57,8 +96,8 @@ def test_100_to_1000_changes_only_total_metadata(snapshot):
 
 
 @pytest.mark.parametrize('count',[100,1000])
-def test_v4_frozen_literature_is_bounded_and_not_falsely_complete(snapshot,count):
-    old=next(p for p in packs(snapshot) if p.get('schema_ref','').endswith('idea-context-pack/v3'))
+def test_v4_frozen_literature_is_bounded_and_not_falsely_complete(count):
+    old=next(p for p in packs() if p.get('schema_ref','').endswith('idea-context-pack/v3'))
     full=deepcopy(old['literature_binding'])
     full['records']=[{'ref':f'paper_{i:06}','evidence_basis':'title_lead','evidence_basis_ref':f'paper_{i:06}'} for i in range(count)]
     reference=literature_reference(full)
@@ -116,7 +155,7 @@ def test_reader_pages_reconstruct_exact_unicode_bytes_and_hash():
     assert out['content_hash']==canonical_hash(pack['rows'][0])
 
 
-@pytest.mark.parametrize('mutation',[{'context_pack_ref':'other'}, {'path':['..','secrets']}, {'offset':-1}, {'limit':16385}, {'path':['rows','999999']}])
+@pytest.mark.parametrize('mutation',[{'context_pack_ref':'other'}, {'path':['..','secrets']}, {'offset':-1}, {'limit':0}, {'path':['rows','999999']}])
 def test_reader_rejects_unbound_scope_path_and_page(mutation):
     ctx,ar,ae=auth_objects({'rows':[]})
     args={'context_pack_ref':'ctx','source':'context_pack','path':[],'offset':0,'limit':1024,**mutation}
@@ -181,29 +220,29 @@ def test_research_notes_follow_only_authenticated_frozen_predecessor_question():
     pointer=view['predecessor_research_notes_readers'][0]
     assert pointer['predecessor_ref']=='old_commit'
     args={key:value for key,value in pointer.items() if key != 'operation'}
-    result=read_stage_context(ae,ar,None,memory,ctx,args)
+    result=_read_stage_research_notes(ae,ar,memory,ctx,args)
     assert json.loads(result['text'])==page
     memory.query_question_research_notes.assert_called_once_with(
         quest_ref='quest',question_ref='old_question',offset=0)
     body_args={**args,'source':'research_note_body','source_ref':'original_note_v1'}
-    result=read_stage_context(ae,ar,None,memory,ctx,body_args)
+    result=_read_stage_research_notes(ae,ar,memory,ctx,body_args)
     assert json.loads(result['text'])==body
     memory.read_question_research_note.assert_called_once_with(
         quest_ref='quest',question_ref='old_question',version_ref='original_note_v1')
     # Other notes must still pass RM's exact-version membership check.
     memory.read_question_research_note.side_effect=OwnerConflict('research_note_source_unbound')
     with pytest.raises(SemanticMcpError,match='research_note_source_unbound'):
-        read_stage_context(ae,ar,None,memory,ctx,{**body_args,'source_ref':'foreign_note'})
+        _read_stage_research_notes(ae,ar,memory,ctx,{**body_args,'source_ref':'foreign_note'})
     calls=memory.read_question_research_note.call_count
     with pytest.raises(SemanticMcpError,match='research_note_predecessor_unbound'):
-        read_stage_context(ae,ar,None,memory,ctx,{**body_args,'predecessor_ref':'unfrozen_commit'})
+        _read_stage_research_notes(ae,ar,memory,ctx,{**body_args,'predecessor_ref':'unfrozen_commit'})
     exact['closure']['transition']['source_question_ref']='tampered_question'
     with pytest.raises(SemanticMcpError,match='stage_predecessor_source_unbound'):
-        read_stage_context(ae,ar,None,memory,ctx,body_args)
+        _read_stage_research_notes(ae,ar,memory,ctx,body_args)
     exact['closure']['transition'].update(source_question_ref='old_question',source_quest_ref='another_quest')
     pack['prior_accepted_bindings']=[reasoning_handoff_reference(exact)]
     with pytest.raises(SemanticMcpError,match='stage_predecessor_source_unbound'):
-        read_stage_context(ae,ar,None,memory,ctx,body_args)
+        _read_stage_research_notes(ae,ar,memory,ctx,body_args)
     assert memory.read_question_research_note.call_count==calls
 
 

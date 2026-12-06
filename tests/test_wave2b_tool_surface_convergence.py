@@ -237,13 +237,12 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
     try:
         hc = runtime.owners.human_collaboration
         ar = runtime.owners.agent_runtime
-        # Seed 2 proactive inputs
-        for idx in range(2):
-            hc.submit_research_input(
-                quest_ref=quest,
-                text_content=f"Proactive human observation {idx} on biosignal calibration.",
-                idempotency_key=f"hi-input-{idx}",
-            )
+        # Seed additional guidance so guidance cursor has 2+ items
+        extra_guide = hc.submit_human_guidance(
+            quest_ref=quest,
+            original_text="Proactive guidance observation on biosignal calibration.",
+            idempotency_key="hi-extra-guide",
+        )
         # Seed 2 human requests with 2 responses on req-1 so we can paginate every kind with limit=1
         idea_scope = _scope(runtime, quest_ref=quest, run_ref="hi-idea-run", root_ref="hi-idea-sess")
         channel = _channel(runtime, _external_context(idea_scope))
@@ -314,18 +313,9 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         assert exact_resp["offset_unit"] == "utf8_bytes"
         assert json.loads(exact_resp["text"])["response"]["response_ref"] == resp_p1["items"][0]["response_ref"]
 
-        # 3. entry_kind="inputs" paginated via opaque cursor
-        inp_p1 = _accepted(
-            _call(gw, channel.connection.token, "human_interaction.read", {"entry_kind": "inputs", "limit": 1})
-        )
-        assert len(inp_p1["items"]) == 1 and inp_p1["next_cursor"] is not None
-        inp_p2 = _accepted(
-            _call(gw, channel.connection.token, "human_interaction.read", {
-                "entry_kind": "inputs", "limit": 1, "cursor": inp_p1["next_cursor"],
-            })
-        )
-        assert len(inp_p2["items"]) == 1
-        assert inp_p2["items"][0]["input_ref"] != inp_p1["items"][0]["input_ref"]
+        # 3. Removed entry_kind="inputs" fails closed with schema/parameter error
+        inp_removed = _call(gw, channel.connection.token, "human_interaction.read", {"entry_kind": "inputs", "limit": 1})
+        assert inp_removed["isError"] is True
 
         # 4. entry_kind="guidance" + exact guidance read
         guide_p1 = _accepted(
@@ -335,7 +325,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         exact_guide = _accepted(_call(gw, channel.connection.token, "tools.call", guide_p1["items"][0]["reader"]))
         assert exact_guide["offset_unit"] == "utf8_bytes"
         guide_doc = json.loads(exact_guide["text"])
-        assert guide_doc["constraint_ref"] == guide["constraint_ref"]
+        assert guide_doc["constraint_ref"] == extra_guide["constraint_ref"]
 
         # 5. entry_kind="treatments" paginated via opaque cursor + exact treatment read
         tr_p1 = _accepted(
@@ -362,24 +352,44 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         assert json.loads(exact_tr["text"]) in observed_treatments
 
         # Stale cursor detection after Owner mutation
-        hc.submit_research_input(quest_ref=quest, text_content="Late input invalidates cursor.", idempotency_key="late")
+        gd_p1_cursor = _accepted(
+            _call(gw, channel.connection.token, "human_interaction.read", {"entry_kind": "guidance", "limit": 1})
+        )["next_cursor"]
+        assert gd_p1_cursor is not None
+        hc.submit_human_guidance(quest_ref=quest, original_text="Late guidance invalidates cursor.", idempotency_key="late")
         stale = _call(gw, channel.connection.token, "human_interaction.read", {
-            "entry_kind": "inputs", "limit": 1, "cursor": inp_p1["next_cursor"],
+            "entry_kind": "guidance", "limit": 1, "cursor": gd_p1_cursor,
         })
         assert stale["isError"] is True
         assert stale["structuredContent"]["code"] == "research_query_changed"
 
-        # Legacy 5 IDs remain registered & callable on backend while hidden from default catalog.
-        for legacy_op, legacy_args in (
-            ("human_request.read", {}),
-            ("human_request.responses.page", {"request_ref": req_refs[0]}),
-            ("human_collaboration.inputs.page", {}),
-            ("human_collaboration.guidance.page", {}),
-            ("human_collaboration.guidance.treatments.page", {
-                "constraint_ref": guide["constraint_ref"], "version_ref": guide["guidance_hash"],
-            }),
+        # Deleted legacy 5 HC ops are no longer registered in the live gateway.
+        for legacy_op in (
+            "human_request.read",
+            "human_request.responses.page",
+            "human_collaboration.inputs.page",
+            "human_collaboration.guidance.page",
+            "human_collaboration.guidance.treatments.page",
         ):
-            assert _call(gw, channel.connection.token, legacy_op, legacy_args)["isError"] is False
+            assert legacy_op not in gw._operations
+            denied = _call(gw, channel.connection.token, legacy_op, {})
+            assert denied["isError"] is True
+            assert denied["structuredContent"]["code"] == "capability_unavailable"
+
+        # 6. entry_kind="requests" status="open"|"closed" filter and entry_kind="materials" listing.
+        open_reqs = _accepted(_call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "requests", "status": "open", "limit": 10,
+        }))
+        assert len(open_reqs["items"]) == 2
+        closed_reqs = _accepted(_call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "requests", "status": "closed", "limit": 10,
+        }))
+        assert closed_reqs["items"] == []
+        mats = _accepted(_call(gw, channel.connection.token, "human_interaction.read", {
+            "entry_kind": "materials", "limit": 10,
+        }))
+        assert mats["entry_kind"] == "materials"
+        assert mats["quest_ref"] == quest
     finally:
         runtime.close()
 
@@ -521,72 +531,40 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
             assert reply.status_code == 201, reply.text
             ref = reply.json()["delivery"]["work_materials"][0]["reference_ref"]
 
-            # 1. materials.read WITHOUT observation_ref computes observation_ref on-the-fly & returns it!
-            read_auto = ws_accepted(ws_call(runtime, channel, "research_workspace.materials.read", reference_ref=ref, path=""))
+            # Research roots do NOT receive research_workspace.materials.{discover,read,copy};
+            # reading goes through human_interaction.read(entry_kind="materials").
+            for removed_op in (
+                "research_workspace.materials.discover",
+                "research_workspace.materials.read",
+                "research_workspace.materials.copy",
+            ):
+                denied = ws_call(runtime, channel, removed_op)
+                assert denied["isError"] is True
+                assert denied["structuredContent"]["code"] == "capability_unavailable"
+                if removed_op == "research_workspace.materials.copy":
+                    assert denied["structuredContent"]["details"]["reason"] == "not_granted"
+
+            # 1. human_interaction.read(entry_kind="materials") WITHOUT observation_ref computes observation_ref on-the-fly!
+            read_auto = ws_accepted(ws_call(
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path="",
+            ))
             assert read_auto["text"] == "Initial reported measurement: 42.0\n"
             computed_obs = read_auto["observation"]["observation_ref"]
             assert isinstance(computed_obs, str) and len(computed_obs) == 64
 
-            # 2. materials.read WITH wrong observation_ref STILL rejects with material_source_changed!
+            # 2. human_interaction.read(entry_kind="materials") WITH wrong observation_ref rejects with material_source_changed!
             bad_read = ws_call(
-                runtime, channel, "research_workspace.materials.read",
-                reference_ref=ref, path="", observation_ref="0" * 64,
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path="", observation_ref="0" * 64,
             )
             assert bad_read["isError"] is True
             assert bad_read["structuredContent"]["code"] == "material_source_changed"
 
-            # 3. materials.copy MUST STILL strictly require observation_ref (missing -> schema mismatch)!
-            missing_obs_copy = ws_call(
-                runtime, channel, "research_workspace.materials.copy",
-                effect_id="copy-no-obs", reference_ref=ref, path="",
-            )
-            assert missing_obs_copy["isError"] is True
-            assert missing_obs_copy["structuredContent"]["code"] == "semantic_input_schema_mismatch"
-
-            # Modify file on disk -> stale observation_ref MUST STILL fail TOCTOU fence on materials.copy!
-            source.write_text("Mutated measurement after read: 99.0\n", encoding="utf-8")
-            stale_copy = ws_call(
-                runtime, channel, "research_workspace.materials.copy",
-                effect_id="copy-stale", reference_ref=ref, path="", observation_ref=computed_obs,
-            )
-            assert stale_copy["isError"] is True
-            assert stale_copy["structuredContent"]["code"] == "material_source_changed"
-
-            # Fresh read yields updated observation_ref which materials.copy accepts!
-            fresh_read = ws_accepted(ws_call(runtime, channel, "research_workspace.materials.read", reference_ref=ref))
-            fresh_obs = fresh_read["observation"]["observation_ref"]
-            assert fresh_obs != computed_obs
-            copied = ws_accepted(ws_call(
-                runtime, channel, "research_workspace.materials.copy",
-                effect_id="copy-fresh", reference_ref=ref, path="", observation_ref=fresh_obs,
-            ))
-            assert copied["state"] == "ready"
-
-            # 4. materials.feedback accepts minimal {effect_id, reference_ref, understanding, disposition}!
-            minimal_fb = ws_accepted(ws_call(
-                runtime, channel, "research_workspace.materials.feedback",
-                effect_id="fb-minimal",
-                reference_ref=ref,
-                understanding="Recorded reported measurement after verifying update.",
-                disposition="considered",
-            ))
-            assert minimal_fb["understanding"] == "Recorded reported measurement after verifying update."
-            assert minimal_fb["disposition"] == "considered"
-            assert minimal_fb["selections"] == []
-            assert minimal_fb["changes"] == ""
-            assert minimal_fb["reasons"] == ""
-            # Idempotent replay matches exact receipt
-            assert ws_accepted(ws_call(
-                runtime, channel, "research_workspace.materials.feedback",
-                effect_id="fb-minimal",
-                reference_ref=ref,
-                understanding="Recorded reported measurement after verifying update.",
-                disposition="considered",
-            )) == minimal_fb
-
-            # 5. Creation vs Manual dual authorization split MUST remain strictly isolated!
+            # 3. Creation vs Manual dual authorization split + creation materials.copy TOCTOU & effects.reconcile!
             split_runtime = _make(tmp_path / "mat-split")
             try:
+                split_runtime.root_workspaces.configure_creation_endpoint("http://testserver")
                 with TestClient(create_app_for_test(split_runtime)) as split_client:
                     split_headers = _login(split_client, split_runtime)
                     confirmed = _confirm_direct_quest(split_runtime)
@@ -608,6 +586,63 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
                     assert creation_sub.status_code == 201
                     creation_ref = creation_sub.json()["references"][0]["reference_ref"]
 
+                    # Creation-only channel exercises materials.copy TOCTOU & effects.reconcile.
+                    from meta_research.creation_inputs import CreationAnchor
+                    init_view = human.query_quest_creation(init_id)
+                    anchor = CreationAnchor(
+                        "quest_initialization",
+                        init_id,
+                        None,
+                        init_view["quest_draft"]["revision"],
+                        init_view["quest_draft"]["hash"],
+                    )
+                    inputs = human.creation_material_snapshot(anchor)
+                    ws_binding = split_runtime.root_workspaces.bind_initialization(
+                        init_id, init_view["intent_session"]["ref"]
+                    )
+                    creation_access = split_runtime.root_workspaces.protected_creation(
+                        ws_binding, inputs, operation_ref="op:wave2b-copy-toctou"
+                    ).channel()
+                    creation_channel = SimpleNamespace(connection=SimpleNamespace(token=creation_access.token))
+
+                    # materials.copy MUST strictly require observation_ref (missing -> schema mismatch)!
+                    missing_obs_copy = ws_call(
+                        split_runtime, creation_channel, "research_workspace.materials.copy",
+                        effect_id="copy-no-obs", reference_ref=creation_ref, path="",
+                    )
+                    assert missing_obs_copy["isError"] is True
+                    assert missing_obs_copy["structuredContent"]["code"] == "semantic_input_schema_mismatch"
+
+                    first_read = ws_accepted(ws_call(
+                        split_runtime, creation_channel, "research_workspace.materials.read",
+                        reference_ref=creation_ref, path="",
+                    ))
+                    first_obs = first_read["observation"]["observation_ref"]
+                    creation_src.write_text("Mutated creation source: 99.0", encoding="utf-8")
+                    stale_copy = ws_call(
+                        split_runtime, creation_channel, "research_workspace.materials.copy",
+                        effect_id="copy-stale", reference_ref=creation_ref, path="", observation_ref=first_obs,
+                    )
+                    assert stale_copy["isError"] is True
+                    assert stale_copy["structuredContent"]["code"] == "material_source_changed"
+
+                    fresh_read = ws_accepted(ws_call(
+                        split_runtime, creation_channel, "research_workspace.materials.read",
+                        reference_ref=creation_ref, path="",
+                    ))
+                    fresh_obs = fresh_read["observation"]["observation_ref"]
+                    assert fresh_obs != first_obs
+                    copied = ws_accepted(ws_call(
+                        split_runtime, creation_channel, "research_workspace.materials.copy",
+                        effect_id="copy-fresh", reference_ref=creation_ref, path="", observation_ref=fresh_obs,
+                    ))
+                    assert copied["state"] == "ready"
+                    reconciled_copy = ws_accepted(ws_call(
+                        split_runtime, creation_channel, "effects.reconcile",
+                        operation_id="research_workspace.materials.copy", effect_id="copy-fresh",
+                    ))
+                    assert reconciled_copy == copied
+
                     manual_resp = split_client.post(
                         "/api/v1/manual-question-creations",
                         json={"quest_ref": quest_ref, "parent_question_ref": question_ref},
@@ -625,7 +660,7 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
                     manual_ref = manual_sub.json()["references"][0]["reference_ref"]
 
                     # Own anchor succeeds (even without observation_ref), cross-anchor fails with material_not_visible!
-                    assert human.read_creation_material(initialization_id=init_id, reference_ref=creation_ref, path="")["text"] == "Creation phase source."
+                    assert human.read_creation_material(initialization_id=init_id, reference_ref=creation_ref, path="")["text"] == "Mutated creation source: 99.0"
                     assert human.read_creation_material(context_ref=manual_ctx, reference_ref=manual_ref, path="")["text"] == "Manual phase source."
                     with pytest.raises(OwnerConflict, match="material_not_visible"):
                         human.read_creation_material(initialization_id=init_id, reference_ref=manual_ref, path="")
@@ -652,37 +687,12 @@ def create_app_for_test(runtime):
 
 
 def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forwarding():
-    from meta_research.semantic_owner_gateway import _plan_evidence_operations, _reasoning_operations
     from meta_research.stage_context_access import stage_context_operations
 
-    # Multi-byte Chinese UTF-8 payload (each Chinese char = 3 UTF-8 bytes!)
-    chinese_evidence = "生理信号实验记录：心电图与皮电反应在四次刺激事件后显著上升。完整数据验证通过。"
-    chinese_bytes = chinese_evidence.encode("utf-8")
-    assert len(chinese_bytes) > len(chinese_evidence) * 2
-    evidence_hash = hashlib.sha256(chinese_bytes).hexdigest()
-
-    evidence_binding = {
-        "evidence_ref": "ev:1",
-        "target_commit_root_ref": "tc:1",
-        "target_commit_ref": "tc:1",
-        "asset_ref": "asset:1",
-        "asset_version_ref": "ver:1",
-        "content_hash": evidence_hash,
-        "role_ref": "role:1",
-        "target_ref": "target:1",
-        "target_run_ref": "trun:1",
-        "commit_receipt_ref": "rcpt:tc1",
-        "role_receipt_ref": "rcpt:role1",
-        "rm_receipt_ref": "rcpt:rm1",
-    }
     plan_pack = {
-        "question": "中文研究问题：四次刺激事件特征提取",
-        "evidence_catalog": [evidence_binding],
-        "question_literature_input": {"kind": "none"},
-        "plan_evidence_input": {"kind": "accepted"},
-        "accepted_target_commit_closures": [{"target_commit_ref": "tc:1", "summary": "中文结论摘要"}],
-        "accepted_question_binding": {"question_ref": "q:1"},
-        "upstream_stage_closure": [],
+        "question": "中文研究问题：四次刺激事件特征提取与心电图皮电分析",
+        "literature_binding": {"kind": "QuestionLiteratureReference", "revision_ref": "lit-rev:1"},
+        "prior_accepted_bindings": [],
         "research_context": {"notes": "中文推理上下文"},
     }
     pack_hash = canonical_hash(plan_pack)
@@ -738,19 +748,16 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
         query_target_root_handle_history=Mock(return_value=SimpleNamespace(handle_history=(target_handle,))),
     )
     rg = SimpleNamespace(
-        query_plan_evidence_page=Mock(return_value=({"offset": 0, "limit": 32, "next_offset": None}, (evidence_binding,))),
-        query_plan_evidence_catalog=Mock(return_value=(1, (evidence_binding,))),
+        read_question_scientific_outcome=Mock(return_value={"kind": "ScientificOutcome", "summary": "中文结论"}),
     )
     rm = SimpleNamespace(
-        materialize_asset=Mock(return_value=SimpleNamespace(content=chinese_bytes)),
+        read_question_content=Mock(return_value={"question": "中文问题正文"}),
         query_question_research_notes=Mock(return_value={"items": [{"note": "中文笔记"}], "offset": 0, "limit": 12, "next_offset": None}),
         query_target_input_research_notes=Mock(return_value={"items": [{"note": "目标中文笔记"}], "offset": 0, "limit": 12, "next_offset": None}),
     )
 
-    ops = (
-        *_plan_evidence_operations(advancement_engine=ae, agent_runtime=ar, research_graph=rg, research_memory=rm),
-        *_reasoning_operations(advancement_engine=ae, agent_runtime=ar),
-        *stage_context_operations(advancement_engine=ae, agent_runtime=ar, research_graph=rg, research_memory=rm),
+    ops = stage_context_operations(
+        advancement_engine=ae, agent_runtime=ar, research_graph=rg, research_memory=rm
     )
     gateway = SemanticMcpGateway(ops)
 
@@ -770,36 +777,18 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
         root_kind="target", phase="primary",
     )
 
-    # 1. plan_evidence via stage_context.read uses CHARACTER offsets (offset_unit="chars") with ZERO overlap/misalignment!
-    chunks_chars = []
-    char_offset = 0
-    while True:
-        page = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
-            "source": "plan_evidence",
-            "target_commit_ref": "tc:1",
-            "asset_version_ref": "ver:1",
-            "content_hash": evidence_hash,
-            "role_ref": "role:1",
-            "offset": char_offset,
-            "limit": 7,  # 7 Chinese chars per page (= 21 UTF-8 bytes!)
-        }))
-        assert page["offset_unit"] == "chars"
-        assert page["offset"] == char_offset
-        assert len(page["text"]) <= 7
-        chunks_chars.append(page["text"])
-        if page["next_offset"] is None:
-            break
-        assert page["next_offset"] == char_offset + len(page["text"])
-        char_offset = page["next_offset"]
-    assert "".join(chunks_chars) == chinese_evidence
-
-    # Legacy research_memory.plan_evidence.read also explicitly returns offset_unit="chars"!
-    legacy_pe = _accepted(_call(gateway, conn_p.token, "research_memory.plan_evidence.read", {
-        "target_commit_ref": "tc:1", "asset_version_ref": "ver:1",
-        "content_hash": evidence_hash, "role_ref": "role:1", "offset": 0, "limit": 7,
-    }))
-    assert legacy_pe["offset_unit"] == "chars"
-    assert legacy_pe["text"] == chinese_evidence[:7]
+    # 1. stage_context.read exposes only the 8 utf8_bytes aspects (ZERO offset_unit="chars"!).
+    sc_op = next(op for op in ops if op.semantic_operation_id == "research_memory.stage_context.read")
+    assert set(sc_op.input_schema["properties"]["source"]["enum"]) == {
+        "context_pack",
+        "question",
+        "literature_records",
+        "scientific_outcome",
+        "predecessor_closure",
+        "bundle_initial_target_plan",
+        "bundle_target",
+        "bundle_target_commit",
+    }
 
     # 2. Byte-offset reader (context_pack) uses UTF-8 BYTE offsets (offset_unit="utf8_bytes") with ZERO misalignment!
     chunks_bytes = []
@@ -821,101 +810,69 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
         byte_offset = bpage["next_offset"]
     assert json.loads(b"".join(chunks_bytes).decode("utf-8")) == plan_pack["question"]
 
-    # 3. plan_evidence_page via stage_context.read
-    pe_page = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
-        "source": "plan_evidence_page",
+    # 3. Shared stage sources: question & scientific_outcome work in utf8_bytes.
+    q_page = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "context_pack_ref": "ctx:p1", "source": "question",
     }))
-    assert pe_page["context_pack_ref"] == "ctx:p1"
-    assert len(pe_page["evidence_catalog"]) == 1
+    assert q_page["offset_unit"] == "utf8_bytes"
+    assert json.loads(q_page["text"])["question"] == "中文问题正文"
 
-    # 4. research_notes via stage_context.read for BOTH Stage (with context_pack_ref) and Target (without context_pack_ref)!
-    stage_notes = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
+    so_page = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
+        "context_pack_ref": "ctx:r1", "source": "scientific_outcome", "source_ref": "outcome:1",
+    }))
+    assert so_page["offset_unit"] == "utf8_bytes"
+    assert json.loads(so_page["text"])["summary"] == "中文结论"
+
+    # 4. Independent research_memory.research_notes.read handles BOTH Stage (with context_pack_ref) and Target (without)!
+    stage_notes = _accepted(_call(gateway, conn_p.token, "research_memory.research_notes.read", {
         "context_pack_ref": "ctx:p1", "source": "research_notes",
     }))
     assert stage_notes["offset_unit"] == "utf8_bytes"
     assert json.loads(stage_notes["text"])["items"][0]["note"] == "中文笔记"
 
-    target_notes = _accepted(_call(gateway, conn_t.token, "research_memory.stage_context.read", {
+    target_notes = _accepted(_call(gateway, conn_t.token, "research_memory.research_notes.read", {
         "source": "research_notes",
     }))
     assert target_notes["offset_unit"] == "utf8_bytes"
     assert json.loads(target_notes["text"])["items"][0]["note"] == "目标中文笔记"
 
-    # 5. reasoning_evidence and reasoning_context via stage_context.read
-    r_ev = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
-        "source": "reasoning_evidence",
-    }))
-    assert r_ev["request_ref"] == "req:r1"
-    assert r_ev["total_target_commits"] == 1
-    assert r_ev["offset_unit"] == "items"
+    # 5. Removed aspects fail closed on stage_context.read.
+    for removed_source in (
+        "plan_evidence", "plan_evidence_page", "research_notes",
+        "reasoning_evidence", "reasoning_context", "creation_basis", "question_history",
+    ):
+        err = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
+            "context_pack_ref": "ctx:p1", "source": removed_source,
+        })
+        assert err["isError"] is True
+        assert err["structuredContent"]["code"] == "semantic_input_schema_mismatch"
 
-    r_ctx = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
-        "source": "reasoning_context",
-    }))
-    assert r_ctx["offset_unit"] == "utf8_bytes"
-    r_ctx_decoded = json.loads(r_ctx["text"])
-    assert r_ctx_decoded["request_ref"] == "req:r1"
-    assert r_ctx_decoded["research_context"] == {"notes": "中文推理上下文"}
-    # Verify reasoning_context actually paginates with path/offset/limit!
-    r_ctx_sub = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
-        "source": "reasoning_context",
-        "path": ["research_context"],
-        "offset": 0,
-        "limit": 12,
-    }))
-    assert r_ctx_sub["offset_unit"] == "utf8_bytes"
-    assert r_ctx_sub["next_offset"] is not None
-
-    # M3: Server-side per-source limit clamping — advertised default=8192 and max=65536 NEVER fail!
-    r_ev_big = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
-        "source": "reasoning_evidence", "limit": 8192,
-    }))
-    assert r_ev_big["offset_unit"] == "items"
-    pe_page_big = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
-        "source": "plan_evidence_page", "limit": 8192,
-    }))
-    assert pe_page_big["offset_unit"] == "items"
-    pe_big = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
-        "source": "plan_evidence",
-        "target_commit_ref": "tc:1",
-        "asset_version_ref": "ver:1",
-        "content_hash": evidence_hash,
-        "role_ref": "role:1",
-        "limit": 65536,
-    }))
-    assert pe_big["offset_unit"] == "chars"
-    assert pe_big["text"] == chinese_evidence
-    cp_big = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
-        "context_pack_ref": "ctx:p1", "source": "context_pack", "limit": 65536,
-    }))
-    assert cp_big["offset_unit"] == "utf8_bytes"
-    tn_big = _accepted(_call(gateway, conn_t.token, "research_memory.stage_context.read", {
-        "source": "research_notes", "limit": 65536,
-    }))
-    assert tn_big["offset_unit"] == "utf8_bytes"
-
-    # Minor 4: stage root passing mismatched context_pack_ref on source=creation_basis fails closed!
-    bad_cb = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
-        "context_pack_ref": "ctx:wrong",
-        "source": "creation_basis",
-        "basis_ref": "cb:1",
-        "expected_basis_hash": "a" * 64,
-    })
-    assert bad_cb["isError"] is True
-    assert bad_cb["structuredContent"]["code"] == "stage_context_ref_unbound"
-
-    # P1-3 fix: omitting context_pack_ref on sources that require it raises recoverable schema mismatch with path.
+    # 6. Omitting context_pack_ref raises recoverable schema mismatch with path; wrong context_pack_ref fails closed.
     missing_cp = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
-        "source": "question_history",
+        "source": "question",
     })
     assert missing_cp["isError"] is True
     assert missing_cp["structuredContent"]["code"] == "semantic_input_schema_mismatch"
     assert missing_cp["structuredContent"]["details"]["path"] == ["context_pack_ref"]
     assert missing_cp["structuredContent"]["details"]["correction"]
 
-    # Cross-role security: plan CANNOT read reasoning_context, target CANNOT read context_pack!
-    assert _call(gateway, conn_p.token, "research_memory.stage_context.read", {"source": "reasoning_context"})["isError"] is True
-    assert _call(gateway, conn_t.token, "research_memory.stage_context.read", {"context_pack_ref": "ctx:p1", "source": "context_pack"})["isError"] is True
+    wrong_cp = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "context_pack_ref": "ctx:wrong", "source": "question",
+    })
+    assert wrong_cp["isError"] is True
+    assert wrong_cp["structuredContent"]["code"] == "stage_context_ref_unbound"
+
+    # 7. Cross-role security: Plan CANNOT read bundle_target; Target is NOT granted stage_context.read in live role catalog!
+    bundle_err = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
+        "context_pack_ref": "ctx:p1", "source": "bundle_target", "source_ref": "target:1",
+    })
+    assert bundle_err["isError"] is True
+    assert bundle_err["structuredContent"]["code"] == "stage_bundle_source_unbound"
+    assert "research_memory.stage_context.read" not in ROOT_AGENT_SEMANTIC_OPERATION_IDS["target"]
+    assert "research_memory.stage_context.read" not in ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"]
+    assert _call(gateway, conn_t.token, "research_memory.stage_context.read", {
+        "context_pack_ref": "ctx:p1", "source": "context_pack",
+    })["isError"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -951,25 +908,31 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_graph.literature.page",
             "human_interaction.read",
         }
-        hc_converged_legacy = {
+        deleted_legacy_ops = {
             "human_request.read",
             "human_request.responses.page",
             "human_collaboration.inputs.page",
             "human_collaboration.guidance.page",
             "human_collaboration.guidance.treatments.page",
-        }
-        stage_converged_legacy = {
-            "research_memory.creation_basis.read",
-            "research_memory.research_notes.read",
             "research_graph.plan_evidence.page",
             "research_memory.plan_evidence.read",
             "research_memory.reasoning_evidence.read",
             "research_graph.reasoning_context.read",
-        }
-        standalone_stage_tools_must_be_visible = {
-            "assistant.content.generate",
             "research_memory.assets.retire",
             "research_memory.assets.current",
+            "research_graph.artifact_roles.adjust",
+            "advancement_engine.reasoning_stage_run.observe",
+            "agent_runtime.target_run.observe",
+            "agent_runtime.host_compute.reconcile",
+            "research_workspace.materials.feedback",
+            "research_workspace.materials.acquire",
+        }
+        assert not ({op.semantic_operation_id for op in all_ops} & deleted_legacy_ops)
+
+        upstream_stage_tools_must_be_visible = {
+            "research_memory.creation_basis.read",
+            "research_memory.research_notes.read",
+            "research_memory.stage_context.read",
             "research_graph.datasets.read",
             "research_graph.datasets.register_version",
             "research_graph.datasets.reference",
@@ -978,7 +941,16 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_graph.environments.reference",
             "research_graph.literature.reference",
             "research_graph.question_relations.read",
-            "research_graph.artifact_roles.adjust",
+            "research_graph.question_relations.record",
+        }
+        target_tools_must_be_visible = {
+            "assistant.content.generate",
+            "agent_runtime.target_run.progress",
+            "research_memory.creation_basis.read",
+            "research_memory.research_notes.read",
+            "research_graph.datasets.read",
+            "research_graph.environments.read",
+            "research_graph.question_relations.read",
         }
         unrelated_writes_denied = (
             "research_graph.datasets.register",
@@ -990,8 +962,6 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_graph.literature.register",
             "research_graph.literature.reference",
             "research_memory.assets.intake",
-            "research_memory.assets.retire",
-            "research_graph.artifact_roles.adjust",
         )
 
         counts = {}
@@ -1015,22 +985,25 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                 # Universal invariants on default catalog
                 assert all(item["callable_in_current_session"] is True for item in items), role
                 assert all(item["access_mode"] != "reconcile" for item in items), role
-                assert not (ids & hc_converged_legacy), (role, ids & hc_converged_legacy)
+                assert not (ids & deleted_legacy_ops), (role, ids & deleted_legacy_ops)
 
                 if role in ("idea", "plan", "bundle", "target", "reasoning"):
-                    # Honest convergence: converged legacy wrappers hidden, ZERO standalone tools hidden!
-                    assert not (ids & stage_converged_legacy), (role, ids & stage_converged_legacy)
                     assert rg_six <= ids, (role, rg_six - ids)
-                    assert standalone_stage_tools_must_be_visible <= ids, (
-                        role,
-                        standalone_stage_tools_must_be_visible - ids,
-                    )
-                    if role != "target":
-                        assert "research_graph.question_relations.record" in ids
-                    if role == "reasoning":
-                        assert "advancement_engine.reasoning_stage_run.observe" in ids
                     if role == "target":
-                        assert "agent_runtime.target_run.observe" in ids
+                        assert target_tools_must_be_visible <= ids, (
+                            role,
+                            target_tools_must_be_visible - ids,
+                        )
+                        assert "research_memory.stage_context.read" not in ids
+                        assert "research_graph.question_relations.record" not in ids
+                        for forbidden in unrelated_writes_denied:
+                            assert forbidden not in ids
+                    else:
+                        assert upstream_stage_tools_must_be_visible <= ids, (
+                            role,
+                            upstream_stage_tools_must_be_visible - ids,
+                        )
+                        assert "assistant.content.generate" not in ids
                     # Human interaction converges cleanly to 4 intuitive tools in default catalog!
                     hc_ops = {op_id for op_id in ids if op_id.startswith(("human_request.", "human_interaction.", "human_guidance.", "human_collaboration."))}
                     assert hc_ops == {
@@ -1046,19 +1019,16 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                     assert rg_six <= common_ids, (role, rg_six - common_ids)
 
                 elif role == "acquisition":
-                    assert len(items) <= 12, f"acquisition default visible={len(items)} ops={sorted(ids)}"
-                    # M1: acquisition does NOT have stage_context.read, so creation_basis.read stays visible!
-                    assert "research_memory.creation_basis.read" in ids
-                    # Unrelated write operations + acquisition.request are Owner-gated (root_kind_not_owner)!
+                    assert len(items) <= 6, f"acquisition default visible={len(items)} ops={sorted(ids)}"
+                    # Unrelated write operations + acquisition.request are not granted to acquisition!
                     for forbidden in (*unrelated_writes_denied, "agent_runtime.acquisition.request"):
                         assert forbidden not in ids
                         denied = _call(gateway, conn.token, forbidden, {})
                         assert denied["isError"] is True
                         assert denied["structuredContent"]["code"] == "capability_unavailable"
-                        assert denied["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+                        assert denied["structuredContent"]["details"]["reason"] == "not_granted"
 
                 elif role == "deepfetch":
-                    # M1: deepfetch does NOT have stage_context.read, so creation_basis.read MUST stay visible!
                     assert "research_memory.creation_basis.read" in ids
                     # DeepFetch gets ZERO unrelated RG/RM write operations!
                     for forbidden in unrelated_writes_denied:
@@ -1066,34 +1036,33 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                         denied = _call(gateway, conn.token, forbidden, {})
                         assert denied["isError"] is True
                         assert denied["structuredContent"]["code"] == "capability_unavailable"
-                        assert denied["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+                        assert denied["structuredContent"]["details"]["reason"] == "not_granted"
 
                 elif role == "companion":
-                    # M4: Companion MUST see assistant.content.generate and standalone read tools in default catalog!
                     assert "assistant.content.generate" in ids
+                    assert "research_memory.creation_basis.read" in ids
                     assert "research_graph.datasets.read" in ids
                     assert "research_graph.environments.read" in ids
                     assert "research_graph.question_relations.read" in ids
-                    assert "research_memory.assets.current" in ids
-                    assert not (ids & stage_converged_legacy), (role, ids & stage_converged_legacy)
-                    # Companion view="all_contracts" STILL returns ALL granted contracts (including reconcile & cross-role)!
+                    assert "research_memory.assets.page" in ids
+                    assert "research_memory.stage_context.read" not in ids
+                    assert "research_memory.research_notes.read" not in ids
                     all_page = _accepted(
                         _call(gateway, conn.token, "tools.catalog.page", {"view": "all_contracts", "limit": 100})
                     )
                     all_ids = {item["operation_id"] for item in all_page["items"]}
                     assert all_ids == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
-                    assert any(item["access_mode"] == "reconcile" for item in all_page["items"])
-                    assert (hc_converged_legacy | stage_converged_legacy) <= all_ids
-                    # Companion effects remain Owner-gated!
+                    assert all(item["access_mode"] != "reconcile" for item in all_page["items"])
+                    # Companion effects remain denied!
                     denied = _call(gateway, conn.token, "human_request.open", {})
                     assert denied["isError"] is True
-                    assert denied["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+                    assert denied["structuredContent"]["details"]["reason"] == "not_granted"
 
                 print(f"WAVE2B_GATEWAY_METRIC role={role} default_visible={len(items)}")
             finally:
                 gateway.revoke_channel(conn.token)
 
-        # M1: Protected Creation narrow channel (no stage_context.read) MUST keep creation_basis.read visible!
+        # Protected Creation narrow channel (no stage_context.read) keeps creation_basis.read visible!
         pc_conn, _ = gateway.issue_channel(
             run_ref="run-protected-creation",
             attempt_ref="att-pc",
@@ -1106,7 +1075,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                 "research_memory.creation_basis.read",
                 "research_memory.content.read",
             ),
-            root_kind=None,
+            root_kind="companion",
             phase="creation_materials",
         )
         try:
@@ -1117,7 +1086,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
         finally:
             gateway.revoke_channel(pc_conn.token)
 
-        # M1: Narrow channel with legacy human_request.read (and NO human_interaction.read) keeps it visible!
+        # Narrow channel keeps granted standalone readers visible!
         narrow_hc, _ = gateway.issue_channel(
             run_ref="run-narrow-hc",
             attempt_ref="att-hc",
@@ -1127,7 +1096,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             operation_ids=(
                 "tools.catalog.page",
                 "tools.contracts.read",
-                "human_request.read",
+                "human_interaction.read",
             ),
             root_kind="idea",
             phase="primary",
@@ -1135,7 +1104,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
         try:
             nhc_page = _accepted(_call(gateway, narrow_hc.token, "tools.catalog.page", {"view": "operations", "limit": 50}))
             nhc_ids = {item["operation_id"] for item in nhc_page["items"]}
-            assert "human_request.read" in nhc_ids
+            assert "human_interaction.read" in nhc_ids
         finally:
             gateway.revoke_channel(narrow_hc.token)
 
@@ -1232,30 +1201,31 @@ def test_7_cursor_hardening_staleness_and_contradictory_human_selectors(tmp_path
                 idempotency_key=f"m2-req-{idx}",
             )
             req_ref = opened["request_ref"]
-            hc.submit_research_input(
-                quest_ref=quest_ref,
-                text_content=f"M2 input {idx}",
-                idempotency_key=f"m2-inp-{idx}",
-            )
         guide = hc.submit_human_guidance(
             quest_ref=quest_ref,
             original_text="M2 guidance",
             strength=3,
             idempotency_key="m2-guide-1",
         )
+        hc.submit_human_guidance(
+            quest_ref=quest_ref,
+            original_text="M2 guidance 2",
+            strength=3,
+            idempotency_key="m2-guide-2",
+        )
 
         # (a) Oversized offset=10**20 cursor returns clean research_cursor_invalid (NEVER semantic_operation_failed!)
         huge_err = _call(gw, channel.connection.token, "human_interaction.read", {
-            "entry_kind": "inputs",
-            "cursor": _raw_cur({"v": 1, "offset": 10**20, "query_revision": "r", "entry_kind": "inputs"}),
+            "entry_kind": "guidance",
+            "cursor": _raw_cur({"v": 1, "offset": 10**20, "query_revision": "r", "entry_kind": "guidance"}),
         })
         assert huge_err["isError"] is True
         assert huge_err["structuredContent"]["code"] == "research_cursor_invalid"
 
         # (b) Revision-less tampered cur1_ cursor is rejected (cannot bypass staleness!)
         no_rev_err = _call(gw, channel.connection.token, "human_interaction.read", {
-            "entry_kind": "inputs",
-            "cursor": _raw_cur({"v": 1, "offset": 1, "entry_kind": "inputs"}),
+            "entry_kind": "guidance",
+            "cursor": _raw_cur({"v": 1, "offset": 1, "entry_kind": "guidance"}),
         })
         assert no_rev_err["isError"] is True
         assert no_rev_err["structuredContent"]["code"] == "research_help_cursor_invalid"
@@ -1283,8 +1253,8 @@ def test_7_cursor_hardening_staleness_and_contradictory_human_selectors(tmp_path
         }))["items"][0]
         guide_version_ref = guide_item["reader"]["arguments"]["version_ref"]
         for bad_combo in (
-            {"entry_kind": "inputs", "request_ref": req_ref},
-            {"entry_kind": "inputs", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
+            {"entry_kind": "materials", "request_ref": req_ref},
+            {"entry_kind": "materials", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
             {"entry_kind": "requests", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
             {"entry_kind": "guidance", "request_ref": req_ref},
             {"entry_kind": "treatments", "request_ref": req_ref},
@@ -1343,7 +1313,7 @@ def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
         query=lambda ref, h: fake_basis,
         reference=lambda b: {"basis_ref": b["basis_ref"], "basis_hash": b["basis_hash"], "kind": b["kind"]},
         understanding_view=lambda b: b["understanding"],
-        source_views=lambda b: [],
+        source_views=lambda b, **_kw: [],
         read_source=lambda b, key, off, lim: (
             {"offset_unit": "entries", "entries": ["a.py"], "content": None}
             if key == "dir_key"
@@ -1376,3 +1346,62 @@ def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
         {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "understanding"},
     )
     assert und_res["offset_unit"] == "utf8_bytes"
+
+
+def test_rg6_materials_deep_multibyte_path_pagination(tmp_path):
+    from test_public_human_reply_delivery import _login, _open
+    from test_root_workspace import _make, _channel, _call as ws_call, _accepted as ws_accepted
+
+    root_dir = tmp_path / "materials_root"
+    # Build an 8-level Chinese directory (~1440 UTF-8 bytes, well within 4096-char path limit)
+    # whose raw path would exceed the 2048-char cursor limit if embedded unhashed.
+    segment = "实验原始数据与多字节目录名称_" + ("数据" * 20)
+    deep_parts = [f"{segment}_{idx}" for idx in range(8)]
+    deep_rel_path = "/".join(deep_parts)
+    assert len(deep_rel_path.encode("utf-8")) > 1300
+    deep_dir = root_dir.joinpath(*deep_parts)
+    deep_dir.mkdir(parents=True)
+    for i in range(5):
+        (deep_dir / f"sample_{i}.txt").write_text(f"payload-{i}\n", encoding="utf-8")
+
+    runtime = _make(tmp_path / "mat-deep-page")
+    try:
+        _, context, opened = _open(runtime)
+        channel = _channel(runtime, context)
+        with TestClient(create_app_for_test(runtime)) as client:
+            headers = _login(client, runtime)
+            selection = client.get("/api/v1/server-materials/inspect", params={"path": str(root_dir)}).json()
+            reply = client.post(
+                f"/api/v1/human-requests/{opened['request_ref']}/responses",
+                headers=headers,
+                json={"decision": "provided", "note": "Deep Chinese directory.", "facts": {},
+                      "materials": [{"kind": "server_reference", "selection": selection}]},
+            )
+            assert reply.status_code == 201, reply.text
+            ref = reply.json()["delivery"]["work_materials"][0]["reference_ref"]
+
+            page1 = ws_accepted(ws_call(
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path=deep_rel_path, limit=2,
+            ))
+            cursor1 = page1["next_cursor"]
+            assert isinstance(cursor1, str) and len(cursor1) <= 2048
+            assert len(page1["entries"]) == 2
+
+            page2 = ws_accepted(ws_call(
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path=deep_rel_path, cursor=cursor1, limit=2,
+            ))
+            assert len(page2["entries"]) == 2
+            names1 = {entry["name"] for entry in page1["entries"]}
+            names2 = {entry["name"] for entry in page2["entries"]}
+            assert names1.isdisjoint(names2)
+
+            mismatch = ws_call(
+                runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=ref, path="", cursor=cursor1, limit=2,
+            )
+            assert mismatch["isError"] is True
+            assert mismatch["structuredContent"]["code"] == "research_help_cursor_invalid"
+    finally:
+        runtime.close()

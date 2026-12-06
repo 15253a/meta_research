@@ -18,7 +18,6 @@ from meta_research.acquisition import (
 from meta_research.auth import Authentication
 from meta_research.acquisition_root import CodexAcquisitionRootAdapter
 from meta_research.autonomous_creation import AutonomousCreationService
-from meta_research.bundle_exhaustion import BundleExhaustionOwnerProofVerifier
 from meta_research.bundle_stage import BundleStageWorker
 from meta_research.bundle_skill import CodexBundleSkillAdapter, BundleSkillProvider
 from meta_research.bundle_reuse_owner_proofs import (
@@ -195,6 +194,15 @@ class _DeepFetchRequestVerifierRouter:
             raise RuntimeError("autonomous deepfetch verifier is not bound")
         return self._advancement_engine.query_autonomous_deepfetch_request_by_ref(request_ref)
 
+    def query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None:
+        if self._advancement_engine is None:
+            raise RuntimeError("autonomous deepfetch verifier is not bound")
+        return self._advancement_engine.query_autonomous_deepfetch_request_state(
+            request_ref
+        )
+
     def verify_deepfetch_run_request(self, **values: object) -> None:
         if values.get("creation_context_kind") == "autonomous_question_creation":
             if self._advancement_engine is None:
@@ -218,6 +226,13 @@ class _DeepFetchRequestAuthorityRouter:
 
     def prepare_deepfetch_creation_basis(self, request):
         return self._human_collaboration.prepare_deepfetch_creation_basis(request)
+
+    def query_autonomous_deepfetch_request_state(
+        self, request_ref: str
+    ) -> dict[str, object] | None:
+        return self._advancement_engine.query_autonomous_deepfetch_request_state(
+            request_ref
+        )
 
     def query_next_deepfetch_request(
         self, excluded_request_refs: tuple[str, ...] = ()
@@ -847,7 +862,6 @@ def build_production_runtime(
     )
     if callable(bind_dispatch_verifier):
         bind_dispatch_verifier(advancement_engine)
-    agent_runtime.bind_bundle_exhaustion_verifier(advancement_engine)
     agent_runtime.bind_bundle_report_disposition_verifier(advancement_engine)
     human_collaboration = create_human_collaboration_interface(
         database=database,
@@ -860,15 +874,6 @@ def build_production_runtime(
         intent_drafting_provider=intent_drafting_provider,
         acquisition_provider=acquisition_provider,
         runtime_protection=runtime_protection,
-    )
-    bundle_exhaustion_owner_proofs = BundleExhaustionOwnerProofVerifier(
-        agent_runtime,
-        research_graph,
-        research_memory,
-        human_collaboration,
-    )
-    advancement_engine.bind_bundle_exhaustion_evidence_verifier(
-        bundle_exhaustion_owner_proofs
     )
     owners = OwnerInterfaces(
         research_graph=research_graph,
@@ -938,6 +943,9 @@ def build_production_runtime(
     research_memory.bind_asset_intake_recovery_reader(target_root_memory)
     owners.agent_runtime.bind_target_root_completion_reader(
         target_root_lifecycle
+    )
+    owners.agent_runtime.bind_target_completion_manifest_verifier(
+        target_root_memory
     )
     owners.research_graph.bind_target_root_completion_readers(
         completion_reader=target_root_lifecycle,
@@ -1098,15 +1106,6 @@ def build_production_runtime(
         if callable(bind_resident_mcp):
             bind_resident_mcp(harnesses)
             resident_mcp_providers.append(provider)
-    verify_bundle_exhaustion_trace = getattr(
-        bundle_skill_provider,
-        "verify_bundle_exhaustion_review_trace",
-        None,
-    )
-    if callable(verify_bundle_exhaustion_trace):
-        owners.agent_runtime.bind_bundle_exhaustion_review_trace_verifier(
-            bundle_skill_provider
-        )
     idea_stage = IdeaStageWorker(
         feed,
         owners.advancement_engine,
@@ -1142,6 +1141,7 @@ def build_production_runtime(
         agent_runtime,
         research_memory,
         deepfetch_provider,
+        acquisition_provider=acquisition_provider,
     )
     from meta_research.native_session_cleanup import NativeSessionCleanup
     target_run_runtime = TargetRunRuntime(

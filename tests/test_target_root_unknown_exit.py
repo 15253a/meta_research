@@ -1,6 +1,8 @@
 from pathlib import Path
 import asyncio
 import json
+import shutil
+import sqlite3
 import sys
 
 import pytest
@@ -12,9 +14,13 @@ from meta_research.migration import upgrade_database
 from meta_research.owners.common import OwnerConflict
 from meta_research.owners.common import canonical_hash
 from meta_research.owners.agent_runtime_harness import AgentRuntimeHarnessError
+from meta_research.paths import prepare_data_root
 from meta_research.quest_goal import ResearchRoot
 from meta_research.native_session_cleanup import _cycle_dependencies
+from migration_support import copy_shared_tables_to_revision
+from test_migration_recovery import _upgrade_to_revision
 from test_target_root_cancel import _running_root
+from test_target_root_finalizer import _current_bundle_runtime
 
 
 def test_stop_without_terminal_proof_publishes_failure_and_preserves_operation(tmp_path: Path):
@@ -181,25 +187,65 @@ def test_unknown_failure_requires_cancel_intent_and_original_operation_diagnosti
         runtime.close()
 
 
-def test_unknown_failure_migration_preserves_existing_root_records(tmp_path: Path, monkeypatch):
-    upgrade = command.upgrade
-    with monkeypatch.context() as old_schema:
-        old_schema.setattr(command, "upgrade", lambda config, _revision:
-                           upgrade(config, "0083_reasoning_primary_source"))
-        runtime, handle, before = _running_root(tmp_path)
+def test_unknown_failure_migration_preserves_existing_root_records(tmp_path: Path):
+    seed_runtime, handle, before = _running_root(tmp_path / "seed")
+    seed_db = seed_runtime.data_root.database
+    seed_root_path = seed_runtime.data_root.root
+    seed_objects = seed_runtime.data_root.objects
+    seed_runtime.close()
+
+    legacy_root = prepare_data_root(tmp_path / "legacy")
+    shutil.copytree(seed_objects, legacy_root.objects, dirs_exist_ok=True)
+    _upgrade_to_revision(legacy_root.database, "0083_reasoning_primary_source")
+    copy_shared_tables_to_revision(seed_db, legacy_root.database)
+
+    with sqlite3.connect(legacy_root.database) as connection:
+        before_history = connection.execute(
+            "SELECT * FROM ar_target_root_handle_history WHERE target_ref=?",
+            (handle.target_ref,),
+        ).fetchall()
+        before_lifecycle = connection.execute(
+            "SELECT * FROM ar_target_root_lifecycles WHERE target_ref=?",
+            (handle.target_ref,),
+        ).fetchall()
+
+    _upgrade_to_revision(legacy_root.database, "0084_target_unknown_failure")
+    _upgrade_to_revision(legacy_root.database, "0084_target_unknown_failure")
+    with sqlite3.connect(legacy_root.database) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "0084_target_unknown_failure",
+        )
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute(
+            "SELECT * FROM ar_target_root_handle_history WHERE target_ref=?",
+            (handle.target_ref,),
+        ).fetchall() == before_history
+        assert connection.execute(
+            "SELECT * FROM ar_target_root_lifecycles WHERE target_ref=?",
+            (handle.target_ref,),
+        ).fetchall() == before_lifecycle
+        ddl = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='ar_target_root_lifecycles'"
+        ).fetchone()[0]
+        assert "'failed'" in ddl
+
+    _upgrade_to_revision(legacy_root.database, "0088_resource_selection_index")
+    with sqlite3.connect(legacy_root.database) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute(
+            "SELECT * FROM ar_target_root_handle_history WHERE target_ref=?",
+            (handle.target_ref,),
+        ).fetchall() == before_history
+        assert connection.execute(
+            "SELECT * FROM ar_target_root_lifecycles WHERE target_ref=?",
+            (handle.target_ref,),
+        ).fetchall() == before_lifecycle
+    with pytest.raises(RuntimeError, match="bundle_dispatch_batch_requires_new_data_root"):
+        upgrade_database(legacy_root.database)
+
+    runtime = _current_bundle_runtime(seed_root_path)
     try:
-        database = runtime.data_root.database
-        with runtime._database.read() as connection:
-            history = connection.execute(text(
-                "SELECT * FROM ar_target_root_handle_history WHERE target_ref=:target"
-            ), {"target": handle.target_ref}).all()
-        upgrade_database(database)
         assert runtime.target_root_lifecycle.query(handle.target_ref) == before
-        with runtime._database.read() as connection:
-            assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
-            assert connection.execute(text(
-                "SELECT * FROM ar_target_root_handle_history WHERE target_ref=:target"
-            ), {"target": handle.target_ref}).all() == history
         runtime.target_root_lifecycle.request_cancel(handle.target_ref)
         owner = runtime.owners.agent_runtime.harness_runs
         owner.start_operation(run_ref=handle.target_run_ref, operation_ref="issue-296-upgraded-operation",

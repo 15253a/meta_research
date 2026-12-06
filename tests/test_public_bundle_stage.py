@@ -21,7 +21,10 @@ from meta_research.bundle_skill import (
     BundleTargetBatchResult,
     bind_bundle_runtime_to_full_conformance,
 )
-from meta_research.bundle_stage import _public_target_graph_rejection
+from meta_research.bundle_stage import (
+    _TARGET_AUTHORIZATION_PURPOSE,
+    _public_target_graph_rejection,
+)
 from meta_research.bundle_target_contract import (
     FORMAL_STRATEGY_UPDATE_SCHEMA_REF,
     FORMAL_TARGET_CANDIDATE_SCHEMA_REF,
@@ -134,7 +137,6 @@ def _formal_candidate(
         if cast(dict[str, object], row["brief"])["experiment_key"]
         == experiment_key
     )
-    implementation_ref = f"implementation:{label}"
     part_keys = [f"part:{label}:first", f"part:{label}:second"]
     return {
         "schema_ref": FORMAL_TARGET_CANDIDATE_SCHEMA_REF,
@@ -143,8 +145,8 @@ def _formal_candidate(
             "experiment_keys": [experiment_key],
             "measurement_unit_keys": [cell],
             "held_fixed_bindings": [],
-            "implementation_revision_ref": implementation_ref,
-            "code_changed": False,
+            "implementation_revision_ref": None,
+            "code_changed": True,
             "routes": [
                 {
                     "route_ref": f"route:{label}",
@@ -427,6 +429,65 @@ class _DeterministicBundleSkill:
             native_session_ref=request.native_session_ref,
             adapter_kind="test_deterministic",
         )
+
+
+class _ReplanBundleSkill(_DeterministicBundleSkill):
+    def _replan_payload(self, request: BundleSkillRequest) -> dict[str, object]:
+        del request
+        return {
+            "rationale": "The frozen experiments require successor replanning before execution.",
+            "replan_basis": {
+                "work_summary": "Audited the frozen Plan experiments and determined a replan is needed.",
+                "limitations": ["No execution targets can satisfy the current frozen Plan directly."],
+                "unfinished_work": ["Re-scope the frozen experiments in the successor Plan."],
+                "next_focus": "Revise the Plan with adjusted experimental commitments.",
+            },
+        }
+
+    def generate_draft(self, request: BundleSkillRequest) -> BundleSkillDraft:
+        return BundleSkillDraft(
+            draft=self._replan_payload(request),
+            primary_session_ref=request.native_session_ref or "bundle-primary-1",
+            adapter_kind="test_deterministic",
+            output_kind="replan_required",
+        )
+
+    def finalize_draft(
+        self, request: BundleSkillRequest, draft: BundleSkillDraft
+    ) -> BundleSkillResult:
+        del request
+        return BundleSkillResult(
+            reviewed_draft=draft.draft,
+            final_target_plan=draft.draft,
+            findings=(),
+            dispositions=(),
+            primary_session_ref=draft.primary_session_ref,
+            review_mode="advisory_unobserved",
+            reviewer_agent_ref=None,
+            adapter_kind=draft.adapter_kind,
+            output_kind=draft.output_kind,
+        )
+
+
+def _advance_to_rg_rejection(runtime):
+    _confirm_direct_quest(runtime)
+    _finish_idea_stage(runtime)
+    _finish_plan_stage(runtime)
+    for _step in range(12):
+        runtime.bundle_stage.process_once()
+        current = runtime.bundle_stage.query_current()
+        req = current["stage_run_request"]
+        if req is None:
+            continue
+        run = runtime.owners.agent_runtime.query_bundle_stage_run(req["request_ref"])
+        if run is not None and run.predecessor_execution is not None:
+            request = runtime.owners.advancement_engine.query_bundle_stage_request(req["cycle_ref"])
+            rejection = runtime.owners.research_graph.query_target_graph_rejection(
+                run.predecessor_execution.submission_ref
+            )
+            if rejection is not None:
+                return request, run, rejection
+    raise AssertionError("Bundle Stage did not record a TargetGraph RG rejection")
 
 
 class _TwoTargetBundleSkill(_DeterministicBundleSkill):
@@ -1385,7 +1446,9 @@ def _open_legacy_target_authorization_request(
     return runtime.owners.agent_runtime.open_human_request(
         request_kind=str(arguments["request_kind"]),
         obligation=str(arguments["obligation"]),
-        business_purpose=str(arguments["business_purpose"]),
+        business_purpose=str(
+            arguments.get("business_purpose") or _TARGET_AUTHORIZATION_PURPOSE
+        ),
         target_assertion=condition,
         acceptance_conditions=tuple(arguments["acceptance_conditions"]),
         direct_waiter={
@@ -1723,34 +1786,42 @@ def test_rolling_target_heads_are_append_only_current_and_sealed_before_commit(
                 idempotency_key=key,
             )
 
-        incomplete_seal = propose(
-            key="bundle-rolling-incomplete-seal",
-            base_graph=graph,
-            candidates=(),
-            complete=True,
-        )
-        with pytest.raises(
-            OwnerConflict,
-            match="completed_strategy_cell_coverage_invalid",
-        ):
-            runtime.owners.research_graph.append_target_batch(
-                graph_ref=graph.graph_ref,
-                proposal_ref=incomplete_seal.proposal_ref,
-                proposal=incomplete_seal.proposal,
-                proposal_hash=incomplete_seal.proposal_hash,
-                proposal_receipt=incomplete_seal.receipt,
-            )
-        assert (
-            runtime.owners.advancement_engine.query_bundle_stage_commit(request_ref)
-            is None
-        )
-
         accepted_plan = current["stage_run_request"]["accepted_formal_plan_binding"][
             "plan_document"
         ]
         second_brief = accepted_plan["experiment_briefs"][1]
         assert isinstance(second_brief, dict)
         second_key = cast(str, second_brief["experiment_key"])
+        invalid_dep_spec = _formal_candidate(
+            completion_document=cast(
+                dict[str, object], graph.target_plan["completion_contract"]
+            ),
+            label="invalid-dependency-followup",
+            experiment_key=second_key,
+            cell=f"measurement:{second_key}",
+            depends_on=("missing-dependency-target",),
+        )
+        invalid_dep = propose(
+            key="bundle-rolling-invalid-dep",
+            base_graph=graph,
+            candidates=(invalid_dep_spec,),
+            complete=True,
+        )
+        with pytest.raises(
+            OwnerConflict,
+            match="strategy_dependency_unknown",
+        ):
+            runtime.owners.research_graph.append_target_batch(
+                graph_ref=graph.graph_ref,
+                proposal_ref=invalid_dep.proposal_ref,
+                proposal=invalid_dep.proposal,
+                proposal_hash=invalid_dep.proposal_hash,
+                proposal_receipt=invalid_dep.receipt,
+            )
+        assert (
+            runtime.owners.advancement_engine.query_bundle_stage_commit(request_ref)
+            is None
+        )
         second_spec = _formal_candidate(
             completion_document=cast(
                 dict[str, object], graph.target_plan["completion_contract"]

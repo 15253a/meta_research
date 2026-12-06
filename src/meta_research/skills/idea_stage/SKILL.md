@@ -5,28 +5,35 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 
 # Idea：形成研究构想
 
-结合当前 Question、研究交接与有效目标，围绕本轮 `cycle_focus` 原文及实际来源提出值得投入的研究构想，供 Plan 细化执行方案；若在当前探索范围内确无可行方向，则形成有依据的 NoViableCandidate 交 Reasoning 综合。候选可以针对广泛缺口或具体假设，重点让 Plan 看清为什么此刻值得研究、成立条件是什么、哪些观察会改变判断；数量服从实质区别与研究需要，不为凑数重造同义项。
+围绕 Question、有效 Goal、前驱交接与 `cycle_focus` 原文提出实质不同的构想；仅冻结范围内确无可行方向时提交 `NoViableCandidate` 交 Reasoning 综合。
 
-开始工作时，按[输入与交接](references/io-contract.md)取得当前科学输入并辨明来源；构造候选、处理拒绝或提出 ExhaustionProposal 时读[候选与闭包契约](references/contract.md)。已有完整且仍有效的正文直接使用，不重复拉取。
+## 1. 角色、输入与输出 Union
 
-## 1. 视角定位：RG 六入口与两类工作区
+首轮收 Question 六字段、前驱 Reasoning 交接、`cycle_focus` 原文、`rg_overview` 六入口及挂载/工作区入口；有 `creation_basis` 时按需调 `research_memory.creation_basis.read`。已有正文直接使用。
 
-- **RG 六入口（`rg_overview`）在本阶段的用法**：首轮总览卡严格时间中立，覆盖 Question、Baseline、Dataset、Environment、Literature、HumanRequest 六个永久视角。Idea 阶段重点看 `question_tree`（研究树脉络与最新认识）、`literature`（领域方向与文献判断）以及 `baselines` / `datasets`（已有基础，避免凭空构想），按需再沿[研究导航](../references/research-navigation.md)分页检索与精读精确原文；若 `rg_overview` 因预算仅剩计数或被省略，仍直接从首包六入口按需继续；本阶段只读不写 RG。
-- **两类工作区边界**：持久挂载原料库（Workspace B）全 Quest 只读且不受 3 轮清理影响，试跑或改写须先复制到当前工作区；Stage / Target 工作目录（Workspace A）按 3 轮滑动窗口保留，窗口内可用原生文件工具直接核对近期草稿或产出，需跨轮正式复用或长期保存的材料必须经 RM `intake` 入库，细节见[材料与保管](../references/materials-and-custody.md)。
-- **轻量前台交接**：延续前序认识与取舍时直接复用既有 `current_handoff_notes` 与 `scientific_handoff`，保留关键印象与证据边界，不堆砌冗长历史流水账。
+输出闭合信封二选一：
+- **`IdeaSet`**：`{"outcome": {"kind": "IdeaSet", "payload": {"candidates": [...], "recommendation": string | null, "notes": "..."}}}`（每项含唯一 `candidate_key`、`direction`、`rationale`、`evidence_boundary`）。
+- **`NoViableCandidate`**：`{"outcome": {"kind": "NoViableCandidate", "payload": {"exploration_scope": "...", "candidate_families_considered": [...], "evidence_boundary": {...}, "overturn_conditions": [...], "why_plan_cannot_proceed": "...", "notes": "..."}}}`。
 
-## 2. 调查、构思与形成候选
+## 2. 本阶段权限与负边界
 
-从当前科学交接继续，结合 Quest 目标、完成标准、有效持续条件与研究风格评估构想价值；有据调整投入时在 notes 中说明理由并保留收到的 `cycle_focus` 原文（含义见[Cycle 工作](../references/cycle-work.md)）。检索、取得、精读与比较文献可以是本阶段的主要工作。收到正式指导、人类答复或需要人工协作时，读[人类协作](../references/human-guidance.md)，区分正式证据、研究观察、推断与未知。
+| 边界 | 精确范围（与 Plan / Bundle / Reasoning 对称） |
+| :--- | :--- |
+| **可读** | RG 六入口、`research_memory.stage_context.read`（本阶段 5 切面，Bundle 共 8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`human_interaction.read`、`research_memory.content.read`、`effects.reconcile`、挂载只读目录与 3 轮窗口工作区。 |
+| **可写** | 8 个 RG 资源写口、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
+| **严禁** | 严禁创建 Question、Plan、Run、正式 selected Idea 或 StageCommit；严禁调用外部写作模型或立项复制接口；严禁改写挂载原件、读写内部库，或以技术故障冒充 `NoViableCandidate`。 |
 
-形成构想时，从具体现象中抽象问题结构，审视概念、前提与解释框架，辨析不同问题间的内在联系与关键差异；合并语义重复，写清适用条件、关键假设、风险及可推翻判断的观察。已有构想仍适用时说明延续理由，正式复用由后继跳过路径处理。发现新问题线索或需重审整体目标时，在本阶段职责内判断并保留依据供 Reasoning 综合。技术失败或单次受阻不代替研究不可行判断。
+## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
-## 3. 独立审阅、修订与交接
+- **Agent 判断**：从现象抽象底层问题结构；沿旧路线反复撞墙时跳回全局从第一性原理重审前提与约束。写清成立条件、风险、可证伪观察及已知/推断/未知边界，合并同义项；`recommendation` 不绑死 Plan，已有构想仍适用时说明延续理由。检索精读文献可作主工作，按需登记资源；草稿后委派原生独立子智能体审阅科学价值与原件语义（纯格式错直接重交）。
+- **系统判断**：自动回填 `question_ref`、`context_pack_ref` 与哈希；硬校验权限、100 条去重引用上限与 `Owner` 接纳；执行 3 轮工作区清理。
 
-安排投入、委派或长等待纪律见[研究指导](../references/research-guidance.md)。根 Session 连续完成草稿后，自主委派原生独立子智能体审阅完整草稿与原始关键依据，重点检验科学价值、前提漏洞、文献/数据原件与指标语义是否准确，而非纠缠表单拼写；根核实反馈并自主修订后提交最终结果。若后续仅需处理纯字段或纯格式修正，直接修正后重交即可，不重复触发科学审阅。
+## 4. 关键路由与输出合同直链
 
-独立反馈已处理且最终内容满足本阶段职责时，按[正式交接](references/io-contract.md#输出与交接)提交，保留实际分歧与未决事项。已接纳 IdeaSet 交 Plan 选择，已接纳 NoViableCandidate 交 Reasoning 综合；正式接纳以真实 Owner 结果为准，续轮时仅处理新增增量输入。
+Union 速查：`outcome.kind = IdeaSet | NoViableCandidate`。详规见[输入与交接](references/io-contract.md)与[候选与闭包契约](references/contract.md)（含 `gate-c` 正例）。
 
-## 权限边界
+## 5. 死锁红线与共享参考指针
 
-在授权工作空间与材料范围内自主研究。正式身份、内容保管与领域接纳由系统处理；仅经公开 Owner 接口操作，不读写研究 SQLite 或内部控制文件。Idea 不创建 Question、Plan、Run、正式 selected Idea 或 StageCommit。
+- **求助红线**：仅无独立可做工作时调用 `human_request.open` 并**立即结束本回合交回等待**；未知效果调 `effects.reconcile`。
+- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；本阶段重点看 `Question`、`Literature` 与 `Baseline`/`Dataset`（总览裁剪或不可用时仍沿六入口分页）。
+- **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

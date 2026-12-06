@@ -702,7 +702,7 @@ def test_stage_dispositions_distinguish_skipped_from_execution_backed_exhausted(
             payload_hash=canonical_hash({"basis": "idea-exhausted-basis"}),
         )
         with pytest.raises(
-            OwnerConflict, match="stage_disposition_execution_required"
+            OwnerConflict, match="stage_commit_disposition_invalid"
         ):
             engine.commit_stage_disposition(
                 cycle_ref=foreground["cycle_ref"],
@@ -745,21 +745,20 @@ def test_stage_dispositions_distinguish_skipped_from_execution_backed_exhausted(
                 }
 
         engine._run_completion_verifier = _RunCompletionVerifier()
-        committed = engine.commit_stage_disposition(
-            request_ref=request.request_ref,
-            run_ref=run.run_ref,
-            run_completion_receipt=completion_receipt,
-            disposition="exhausted",
-            basis_kind="test_verified_exhaustion",
-            basis_ref="idea-exhausted-basis",
-            basis_receipt=basis_receipt,
-            idempotency_key="stage-disposition-idea-exhausted",
-        )
-        assert committed.request_ref == request.request_ref
-        assert committed.run_ref == run.run_ref
-        assert committed.run_completion_receipt == completion_receipt
-        assert committed.disposition == "exhausted"
-        assert engine.query_foreground(exhausted["quest_ref"])["stage"] == "reasoning"
+        with pytest.raises(
+            OwnerConflict, match="stage_commit_disposition_invalid"
+        ):
+            engine.commit_stage_disposition(
+                request_ref=request.request_ref,
+                run_ref=run.run_ref,
+                run_completion_receipt=completion_receipt,
+                disposition="exhausted",
+                basis_kind="test_verified_exhaustion",
+                basis_ref="idea-exhausted-basis",
+                basis_receipt=basis_receipt,
+                idempotency_key="stage-disposition-idea-exhausted",
+            )
+        assert engine.query_foreground(exhausted["quest_ref"])["stage"] == "idea"
     finally:
         exhausted_runtime.close()
 
@@ -1051,7 +1050,7 @@ def test_provider_unit_kind_spoof_fails_before_any_owner_write(
             ).scalar_one()
         with pytest.raises(
             OwnerConflict,
-            match="runtime_provider_unit_kind_mismatch",
+            match="runtime_provider_unit_invalid",
         ):
             runtime.owners.agent_runtime.begin_provider_unit(
                 unit_ref=run.primary_invocation.invocation_ref,

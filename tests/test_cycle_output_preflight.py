@@ -20,7 +20,7 @@ def test_implementation_file_declaration_rejects_before_copy_with_exact_field(tm
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         document = json.loads((workspace / "outputs/result.json").read_bytes())
-        document["formal_runs"][0]["implementation_paths"] = ["implementation/train.py"]
+        document["formal_runs"][0]["implementation_paths"] = ["outputs/train.py"]
         (workspace / "outputs/result.json").write_text(canonical_json(document))
         workspace_ref, _ = runtime.target_run_authorities.agent_runtime.resolve_target_workspace(
             target_ref=handle.target_ref, target_run_ref=handle.target_run_ref,
@@ -37,11 +37,9 @@ def test_implementation_file_declaration_rejects_before_copy_with_exact_field(tm
             graph_authority=runtime.owners.research_graph,
             evidence_reader=_SystemEvidenceReader()).finalize(handle=handle, evidence=evidence)
         assert result.status == "revision_required"
-        assert result.pending_code == "target_implementation_workspace_invalid"
-        assert "$.artifacts[0].relative_path" in result.rejection_feedback
-        assert "formal_runs[].implementation_paths" in result.rejection_feedback
-        assert "implementation/train.py" in result.rejection_feedback
-        assert "directory" in result.rejection_feedback
+        assert result.pending_code == "target_formal_implementation_paths_invalid"
+        assert "$.formal_runs[].implementation_paths" in result.rejection_feedback
+        assert "outputs/train.py" in result.rejection_feedback
         freeze.assert_not_called()
         assert result.manifest_ref is None
         assert (workspace / "implementation/train.py").read_text() == "print('train')\n"

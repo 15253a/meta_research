@@ -44,7 +44,9 @@ for guidance in bound['guidance_files'].values():
 previous = len(list(work.parent.glob('*/native-marker.txt')))
 (work / 'native-marker.txt').write_text(json.dumps({'cwd': os.getcwd(), 'previous_operations': previous}))
 schema = json.loads(Path(sys.argv[sys.argv.index('--output-schema')+1]).read_text())
-if 'proposal_fork_native_session_ref' in schema['properties']:
+if 'content' in schema['properties'] and 'title' in schema['properties'].get('content', {}).get('properties', {}):
+    value = {'content': QUESTION, 'revision': None}
+elif 'proposal_fork_native_session_ref' in schema['properties']:
     value = {'proposal_fork_native_session_ref': 'native-child-' + work.name, 'result': {'content': QUESTION, 'revision': None}}
 elif 'coverage' in schema['properties']:
     value = {key: [] for key in schema['properties']}

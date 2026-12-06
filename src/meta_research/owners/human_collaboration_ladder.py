@@ -770,16 +770,6 @@ class SQLiteHumanCollaborationLadder:
                 "native_session_generation": int(row.native_session_generation),
                 "selected_guidance": _turn_guidance_options(row) or {"strength": 3, "work_materials": None},
             }
-            if continuation_control_revision is not None:
-                draft["human_request_resume"] = {
-                    "status": "response_committed",
-                    "control_revision": continuation_control_revision,
-                    "instruction": (
-                        "Reconcile the prior HumanRequest effect in this Session, "
-                        "read its resolution, then decide whether the response is "
-                        "sufficient before continuing."
-                    ),
-                }
             request = IntentTurnRequest(
                 initialization_id=row.scope_ref,
                 draft_revision=0,
@@ -826,8 +816,21 @@ class SQLiteHumanCollaborationLadder:
                     # confirmation can adopt that draft as research guidance.
                     agent_proposal = {**agent_proposal, **selected}
                 _reject_secret_content(agent_proposal)
-            with self._database.fenced_write() as connection:
-                self._checkpoint_companion_native(connection, row, native_session_ref)
+            with self._database.read() as connection:
+                reused = connection.execute(
+                    text(
+                        "SELECT generation FROM hc_companion_native_sessions "
+                        "WHERE session_ref=:session_ref AND native_session_ref=:native_session_ref "
+                        "AND generation!=:generation"
+                    ),
+                    {
+                        "session_ref": row.session_ref,
+                        "generation": int(row.native_session_generation),
+                        "native_session_ref": native_session_ref,
+                    },
+                ).first()
+                if reused is not None:
+                    raise OwnerConflict("companion_native_session_reused")
             if root_runtime_scope is not None:
                 assert self._agent_runtime is not None
                 registered = self._agent_runtime.register_external_root_task_scope(
@@ -835,6 +838,8 @@ class SQLiteHumanCollaborationLadder:
                     root_runtime_scope=root_runtime_scope,
                 )
                 if registered.get("status") == "suspended":
+                    with self._database.fenced_write() as connection:
+                        self._checkpoint_companion_native(connection, row, native_session_ref)
                     finish_job = getattr(
                         self._drafting_provider, "finish_job", None
                     )
@@ -1611,9 +1616,25 @@ class SQLiteHumanCollaborationLadder:
     def submit_human_guidance(
         self, *, quest_ref: str, original_text: str, strength: int = 3,
         idempotency_key: str, work_materials=None, material_committer=None,
+        semantic_scope: dict[str, object] | None = None,
     ) -> dict[str, object]:
         _idempotency_key(idempotency_key)
-        guidance = _formal_guidance({"text": original_text}, strength)
+        raw_guidance: dict[str, object] = {"text": original_text}
+        if semantic_scope is not None:
+            from meta_research.human_guidance import normalize_guidance_scope
+            raw_guidance["semantic_scope"] = normalize_guidance_scope(semantic_scope, quest_ref=quest_ref)
+        if work_materials is not None and semantic_scope is not None:
+            submission_ref = "material_submission:" + canonical_hash({"key": idempotency_key})
+            raw_guidance["work_material_refs"] = [
+                {
+                    "reference_ref": "material:" + canonical_hash({"submission": submission_ref, "ordinal": ordinal}),
+                    "kind": selection.get("kind"),
+                    "path": selection.get("absolute_path"),
+                    "description": selection.get("description") or work_materials.get("description", ""),
+                }
+                for ordinal, selection in enumerate(work_materials.get("selections", []))
+            ]
+        guidance = _formal_guidance(raw_guidance, strength)
         scope_ref = "quest:" + _scope_ref(quest_ref, "guidance_quest_required")
         command_hash = canonical_hash({"scope_ref": scope_ref, "guidance": guidance,
             **({"work_materials": work_materials} if work_materials is not None else {})})
@@ -1628,6 +1649,9 @@ class SQLiteHumanCollaborationLadder:
                     "SELECT quest_ref FROM rg_quests WHERE quest_ref=:quest_ref"
                 ), {"quest_ref": quest_ref}).first() is None:
                     raise OwnerConflict("guidance_quest_not_found")
+                if semantic_scope is not None:
+                    from meta_research.owners.human_guidance import validate_guidance_scope
+                    validate_guidance_scope(connection, quest_ref, semantic_scope)
                 constraint_ref = _create_formal_guidance(
                     connection, scope_ref=scope_ref, guidance=guidance,
                     strength=strength, source_proposal_ref=None,
@@ -1656,6 +1680,7 @@ class SQLiteHumanCollaborationLadder:
         idempotency_key: str,
         strength: int = 3,
         material_committer=None,
+        materialized_work_materials=None,
     ) -> dict[str, object]:
         _guidance_strength(strength)
         proposal_ref = _text(proposal_ref, "agent_proposal_stale", 64)
@@ -1689,6 +1714,8 @@ class SQLiteHumanCollaborationLadder:
                     expected_scope_ref=expected_scope_ref,
                     expected_proposal_hash=expected_proposal_hash,
                 )
+                if materialized_work_materials is not None and guidance.get("work_materials") is not None:
+                    guidance = {**guidance, "work_materials": materialized_work_materials}
                 _confirmed_guidance(connection, expected_scope_ref, guidance, strength)
                 if guidance.get("work_materials") is not None and material_committer is None:
                     raise OwnerConflict("guidance_material_confirmation_required")
@@ -3599,8 +3626,8 @@ def _confirmed_guidance(connection, scope_ref, guidance, strength) -> None:
     if materials is not None:
         from meta_research.work_materials import MaterialSubmission
         receiver = MaterialSubmission.parse(materials).receiver
-        if (receiver.get("kind") != "current" or receiver.get("quest_ref") != quest_ref
-                or (scope.get("question_ref") is not None
+        if (receiver.get("kind") not in {"current", "quest"} or receiver.get("quest_ref") != quest_ref
+                or (receiver.get("kind") == "current" and scope.get("question_ref") is not None
                     and receiver.get("question_ref") != scope["question_ref"])):
             raise OwnerConflict("material_receiver_invalid")
     _formal_guidance(guidance, strength)

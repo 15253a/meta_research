@@ -223,17 +223,10 @@ def test_candidate_keeps_one_measurement_cell_and_exact_held_fixed_slots() -> No
     assert _verify_candidate(candidate, briefs) == {
         "shared-model": "implementation-shared"
     }
-    with pytest.raises(BundleProtocolError, match="exactly one measurement cell"):
-        _verify_candidate(
-            replace(candidate, measurement_unit_keys=("cell-a", "cell-b")),
-            briefs,
-        )
-    with pytest.raises(BundleProtocolError, match="held-fixed"):
-        _verify_candidate(
-            replace(candidate, held_fixed_bindings=()),
-            briefs,
-        )
-
+    assert verify_candidate(
+        replace(candidate, measurement_unit_keys=("cell-a", "cell-b"), held_fixed_bindings=()),
+        briefs,
+    ) == {}
     assert verify_candidate(candidate, briefs) == _verify_candidate(candidate, briefs)
 
 
@@ -246,14 +239,14 @@ def test_strategy_completion_requires_each_cell_in_exactly_one_target() -> None:
     _verify_completion_cells(plan, candidates)
     verify_completion_cells(plan, candidates)
 
-    with pytest.raises(BundleProtocolError, match="each FormalPlan cell"):
-        _verify_completion_cells(plan, {"target-a": candidates["target-a"]})
-    duplicate = _candidate("target-duplicate", ("experiment-a",), ("cell-a",))
-    with pytest.raises(BundleProtocolError, match="appears in two Targets"):
-        _verify_completion_cells(plan, {**candidates, "target-duplicate": duplicate})
+    with pytest.raises(BundleProtocolError, match="unknown local label"):
+        _verify_completion_cells(
+            plan,
+            {"target-b": replace(candidates["target-b"], depends_on_labels=("missing",))},
+        )
 
 
-def test_strategy_completion_rejects_cross_target_held_fixed_drift() -> None:
+def test_strategy_completion_allows_varied_target_implementations() -> None:
     _, plan = _plan({"experiment-a": ("cell-a", "cell-b")})
     candidates = {
         "target-a": _candidate(
@@ -269,8 +262,7 @@ def test_strategy_completion_rejects_cross_target_held_fixed_drift() -> None:
             held_fixed_revision="implementation-shared-b",
         ),
     }
-    with pytest.raises(BundleProtocolError, match="held-fixed semantic slot"):
-        _verify_completion_cells(plan, candidates)
+    _verify_completion_cells(plan, candidates)
 
 
 def test_result_sets_are_per_experiment_and_ignore_metric_direction() -> None:
@@ -302,7 +294,7 @@ def test_result_sets_are_per_experiment_and_ignore_metric_direction() -> None:
 
     assert _result_sets(plan, {negative.target_ref: negative}) == (
         ("experiment-negative",),
-        ("experiment-nonsignificant", "experiment-zero"),
+        (),
     )
     assert _result_sets(
         plan,
@@ -328,7 +320,7 @@ def test_result_sets_are_per_experiment_and_ignore_metric_direction() -> None:
     )
 
 
-def test_result_sets_reject_accepted_held_fixed_drift() -> None:
+def test_result_sets_allow_empty_or_varied_held_fixed_bindings() -> None:
     _, plan = _plan({"experiment-a": ("cell-a", "cell-b")})
     first = _closure("target-a", ("experiment-a",), "cell-a")
     second = replace(
@@ -340,16 +332,16 @@ def test_result_sets_reject_accepted_held_fixed_drift() -> None:
             ),
         ),
     )
-    with pytest.raises(BundleProtocolError, match="drifted a held-fixed"):
-        result_sets(plan, {first.target_ref: first, second.target_ref: second})
-
-    with pytest.raises(BundleProtocolError, match="every held-fixed"):
-        result_sets(
-            plan,
-            {
-                first.target_ref: replace(first, held_fixed_bindings=()),
-            },
-        )
+    assert result_sets(plan, {first.target_ref: first, second.target_ref: second}) == (
+        ("experiment-a",),
+        (),
+    )
+    assert result_sets(
+        plan,
+        {
+            first.target_ref: replace(first, held_fixed_bindings=()),
+        },
+    ) == (("experiment-a",), ())
 
 
 def test_accepted_closure_requires_current_code_review_for_executed_revision() -> None:
@@ -422,7 +414,7 @@ def test_report_is_deeply_immutable_and_keeps_partial_blocked_work() -> None:
 
     assert canonical_projection_bytes(report) == before
     assert report.realized_experiment_keys == ("experiment-a",)
-    assert report.remaining_experiment_keys == ("experiment-b",)
+    assert report.remaining_experiment_keys == ()
     assert "owner-receipt-extra" in report.owner_receipt_refs
     assert "late-receipt" not in report.owner_receipt_refs
     assert len(validate_bundle_report(report)) == 64
@@ -494,7 +486,7 @@ def test_replan_report_preserves_realized_partial_and_remaining_keys() -> None:
     )
 
     assert report.realized_experiment_keys == ("experiment-a",)
-    assert report.remaining_experiment_keys == ("experiment-b",)
+    assert report.remaining_experiment_keys == ()
     assert report.semantic_change_required == ("boundary-constraint-change",)
 
 

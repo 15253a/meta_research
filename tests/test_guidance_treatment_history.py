@@ -29,8 +29,7 @@ def test_history_reads_original_feedback_without_consuming_delivery(tmp_path):
         human = runtime.owners.human_collaboration
         guide = human.submit_human_guidance(quest_ref=quest,
             original_text='Preserve the negative result.', strength=4, idempotency_key='guide')
-        args = {k: v for k, v in human.query_research_guidance(quest_ref=quest)['items'][0]['reader'].items()
-                if k != 'operation'}
+        args = human.query_research_guidance(quest_ref=quest)['items'][0]['reader']['arguments']
         pending = json.loads(_read(runtime, quest, args)['text'])
         assert pending['treatment_state'] == 'not_processed'
         _finish(runtime)
@@ -39,11 +38,11 @@ def test_history_reads_original_feedback_without_consuming_delivery(tmp_path):
         assert exact['guidance']['text'] == 'Preserve the negative result.'
         assert exact['treatment_count'] == 1
         reader = exact['treatments_reader']
-        page = json.loads(_read(runtime, quest, {k: v for k, v in reader.items() if k != 'operation'})['text'])
+        page = json.loads(_read(runtime, quest, reader['arguments'])['text'])
         item, = page['items']
         assert item['root_kind'] == 'idea'
         assert item['run_ref'] == observed['feedback']['binding']['identity']['run_ref']
-        selected = {k: v for k, v in item['reader'].items() if k != 'operation'}
+        selected = item['reader']['arguments']
         body = json.loads(_read(runtime, quest, selected)['text'])
         assert body == observed['feedback']
         assert body['reasons'] == 'Pooling hides the failed replication.'
@@ -52,7 +51,7 @@ def test_history_reads_original_feedback_without_consuming_delivery(tmp_path):
             human.read_research_guidance_treatment(item['treatment_ref'], quest_ref=quest, version_ref='wrong')
         with pytest.raises(OwnerConflict, match='content_source_unbound'):
             human.read_research_guidance_treatment(item['treatment_ref'], quest_ref='foreign',
-                version_ref=item['reader']['version_ref'])
+                version_ref=item['reader']['arguments']['version_ref'])
     finally:
         runtime.close()
 
@@ -132,7 +131,7 @@ def test_history_retains_superseded_assessments_and_actual_multiple_roots(tmp_pa
         assert len(seen) == 3
         assert len({item['run_ref'] for item in seen}) == 2
         exact = [human.read_research_guidance_treatment(item['treatment_ref'], quest_ref=quest,
-            version_ref=item['reader']['version_ref']) for item in seen]
+            version_ref=item['reader']['arguments']['version_ref']) for item in seen]
         assert {item['receipt']['receipt_ref'] for item in exact} == {item['receipt']['receipt_ref'] for item in observed}
         resolved = next(item for item in exact if item.get('resolves_receipts'))
         assert resolved['resolves_receipts'] == [observed[0]['receipt']['receipt_ref']]
@@ -174,32 +173,30 @@ def _assert_progressive_readers_and_revocation(runtime, quest, observed):
     contract_reader = selected['contract_reader']
     contract = _accepted(_call(runtime, channel, contract_reader['operation_id'], **contract_reader['arguments']))
     assert 'treatment_ref' in contract['inputSchema']['properties']
-    directory = _accepted(_call(runtime, channel, 'tools.call', operation_id='human_request.read',
+    directory = _accepted(_call(runtime, channel, 'tools.call', operation_id='human_interaction.read',
         arguments={'entry_kind': 'guidance', 'source_quest_ref': quest}))
-    guide_reader = json.loads(directory['text'])['items'][0]['reader']
+    guide_reader = directory['items'][0]['reader']
 
     def follow(reader):
-        return _accepted(_call(runtime, channel, 'tools.call', operation_id=reader['operation'],
-            arguments={k: v for k, v in reader.items() if k != 'operation'}))
+        return _accepted(_call(runtime, channel, 'tools.call', operation_id=reader['operation_id'],
+            arguments=reader['arguments']))
 
     guide = json.loads(follow(guide_reader)['text'])
     treatments_reader = guide['treatments_reader']
-    assert treatments_reader['source_quest_ref'] == quest
-    treatments = json.loads(follow(treatments_reader)['text'])
+    assert treatments_reader['arguments']['source_quest_ref'] == quest
+    treatments = follow(treatments_reader)
     treatment_reader = treatments['items'][0]['reader']
-    assert treatment_reader['source_quest_ref'] == quest
+    assert treatment_reader['arguments']['source_quest_ref'] == quest
     assert json.loads(follow(treatment_reader)['text']) in observed
     content_reader = treatments['items'][0]['content_reader']
-    content = _accepted(_call(runtime, channel, 'research_memory.content.read', **content_reader))
+    content = _accepted(_call(runtime, channel, content_reader['operation_id'], **content_reader['arguments']))
     assert json.loads(content['text']) in observed
     revoke_quest_authority(runtime.owners.human_collaboration, quest)
-    for reader in (guide_reader, treatments_reader, treatment_reader):
-        denied = _call(runtime, channel, reader['operation'], **{k: v for k, v in reader.items() if k != 'operation'})
+    for reader in (guide_reader, treatments_reader, treatment_reader, content_reader):
+        denied = _call(runtime, channel, reader['operation_id'], **reader['arguments'])
         assert denied['isError'] and denied['structuredContent']['code'] == 'content_quest_not_authorized'
-    denied = _call(runtime, channel, 'research_memory.content.read', **content_reader)
-    assert denied['isError'] and denied['structuredContent']['code'] == 'content_quest_not_authorized'
     runtime.owners.agent_runtime.complete_external_root_task_scope(root_kind='companion', root_runtime_scope=scope)
     status, denied, _ = runtime.harnesses.dispatch_mcp_http(channel.connection.token,
         {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-         'params': {'name': 'human_request.read', 'arguments': {}}}, mcp_session_id=None)
+         'params': {'name': 'human_interaction.read', 'arguments': {}}}, mcp_session_id=None)
     assert status == 401 and denied['error']['code'] == 'mcp_channel_authentication_required'

@@ -24,6 +24,7 @@ from meta_research.semantic_mcp import (
 from meta_research.semantic_owner_gateway import (
     ROOT_AGENT_SEMANTIC_OPERATION_IDS,
     _dataset_operations,
+    effects_reconcile_operation,
 )
 from meta_research.tool_navigation import purpose_paths
 from meta_research.web import create_app
@@ -285,7 +286,10 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             idempotency_key="origin-b",
         )
 
-        gateway = SemanticMcpGateway(_dataset_operations(graph, agent))
+        gateway = SemanticMcpGateway((
+            *_dataset_operations(graph, agent),
+            effects_reconcile_operation(agent_runtime=agent, research_graph=graph),
+        ))
         chan_a, _ = gateway.issue_channel(
             run_ref=run_a.run_ref,
             attempt_ref=run_a.attempt_ref,
@@ -294,7 +298,7 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             capability_binding_hash=run_a.runtime_binding_hash,
             root_kind="idea",
             phase="primary",
-            operation_ids=ROOT_AGENT_DATASET_OPERATION_IDS,
+            operation_ids=(*ROOT_AGENT_DATASET_OPERATION_IDS, "effects.reconcile"),
         )
         chan_b, _ = gateway.issue_channel(
             run_ref=run_b.run_ref,
@@ -304,7 +308,7 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             capability_binding_hash=run_b.runtime_binding_hash,
             root_kind="idea",
             phase="primary",
-            operation_ids=ROOT_AGENT_DATASET_OPERATION_IDS,
+            operation_ids=(*ROOT_AGENT_DATASET_OPERATION_IDS, "effects.reconcile"),
         )
 
         reg_a = _gateway_call(
@@ -937,7 +941,8 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         card = merged["items"][0]
         assert set(card["question_refs"]) == {q1_ref, q2_ref}
         assert card["deepfetch_reader"]["arguments"]["source_ref"] == "doi:10.1000/example.one"
-        assert len(card["readers"]) == 1
+        assert len(card["readers"]) == 2
+        assert any(r["arguments"]["version_ref"] == pdf.version_ref for r in card["readers"])
         assert any(
             j.get("reference_ref") and "Manual judgment" in j["summary"]
             for j in card["judgments"]
@@ -947,13 +952,11 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         expected_ids = {
             "research_graph.literature.page",
             "research_graph.literature.register",
-            "research_graph.literature.register.reconcile",
             "research_graph.literature.reference",
-            "research_graph.literature.reference.reconcile",
             "research_graph.literature.read",
         }
         assert set(ROOT_AGENT_LITERATURE_OPERATION_IDS) <= expected_ids
-        assert expected_ids <= set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
+        assert {"research_graph.literature.page", "research_graph.literature.read"} <= set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
         for op_id in expected_ids:
             op = runtime.harnesses._gateway._operations[op_id]
             assert op.owning_module == "research_graph"
@@ -1079,7 +1082,7 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
         assert denied_comp.get("isError")
         assert (
             denied_comp["structuredContent"]["details"]["reason"]
-            == "root_kind_not_owner"
+            == "not_granted"
         )
 
         # Companion cross-Quest reads: questions.page, question_history.read, creation_basis.read.
@@ -1298,13 +1301,9 @@ def test_question_relation_writers_include_plan_bundle_and_reasoning_not_target(
         assert not bundle_rel.get("isError"), bundle_rel
         assert bundle_rel["structuredContent"]["kind"] == "refines"
 
-        for op_id in (
-            "research_graph.question_relations.record",
-            "research_graph.question_relations.record.reconcile",
-        ):
-            assert _ROLE_ONLY_OPERATION_OWNERS[op_id] == frozenset(
-                {"idea", "plan", "bundle", "reasoning"}
-            )
+        assert _ROLE_ONLY_OPERATION_OWNERS["research_graph.question_relations.record"] == frozenset(
+            {"idea", "plan", "bundle", "reasoning"}
+        )
         target_chan, _ = runtime.harnesses._gateway.issue_channel(
             run_ref="target-rel-denied",
             attempt_ref="a1",
@@ -1327,7 +1326,7 @@ def test_question_relation_writers_include_plan_bundle_and_reasoning_not_target(
         assert denied_target.get("isError")
         assert (
             denied_target["structuredContent"]["details"]["reason"]
-            == "root_kind_not_owner"
+            == "not_granted"
         )
         with pytest.raises(OwnerConflict, match="question_relation_source_invalid"):
             graph.record_question_relation(
@@ -1396,23 +1395,23 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
         )
         assert [item["request_ref"] for item in by_facts["items"]] == [req_ref]
 
-        # Seed inputs & guidance for the 4 focused paging tools.
-        human.submit_research_input(
-            quest_ref=quest_ref, text_content="Focused input alpha", idempotency_key="in-1"
-        )
-        human.submit_research_input(
-            quest_ref=quest_ref, text_content="Focused input beta", idempotency_key="in-2"
-        )
+        # Seed materials & guidance for the 4 focused paging tools.
+        m1 = tmp_path / "mat1.txt"; m1.write_text("Focused material one")
+        m2 = tmp_path / "mat2.txt"; m2.write_text("Focused material two")
+        sel1 = hc_runtime.root_workspaces.server_files.inspect(str(m1), description="Focused mat 1")
+        sel2 = hc_runtime.root_workspaces.server_files.inspect(str(m2), description="Focused mat 2")
         guide = human.submit_human_guidance(
             quest_ref=quest_ref,
             original_text="Focused guidance constraint one",
             strength=3,
+            work_materials={"receiver": {"kind": "quest", "quest_ref": quest_ref}, "selections": [sel1], "description": "Mat 1"},
             idempotency_key="gd-1",
         )
         human.submit_human_guidance(
             quest_ref=quest_ref,
             original_text="Focused guidance constraint two",
             strength=4,
+            work_materials={"receiver": {"kind": "quest", "quest_ref": quest_ref}, "selections": [sel2], "description": "Mat 2"},
             idempotency_key="gd-2",
         )
 
@@ -1420,73 +1419,57 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
         resp_page = _mcp_call(
             hc_runtime,
             chan,
-            "human_request.responses.page",
+            "human_interaction.read",
+            entry_kind="responses",
             request_ref=req_ref,
-            offset=0,
             limit=1,
         )
         assert not resp_page.get("isError"), resp_page
         assert len(resp_page["structuredContent"]["items"]) == 1
 
-        in_p1 = _mcp_call(
+        mat_page = _mcp_call(
             hc_runtime,
             chan,
-            "human_collaboration.inputs.page",
-            query="Focused input",
-            offset=0,
-            limit=1,
+            "human_interaction.read",
+            entry_kind="materials",
+            limit=10,
         )["structuredContent"]
-        in_p2 = _mcp_call(
-            hc_runtime,
-            chan,
-            "human_collaboration.inputs.page",
-            query="Focused input",
-            offset=in_p1["next_offset"],
-            limit=1,
-            query_revision=in_p1["query_revision"],
-        )["structuredContent"]
-        assert len(in_p1["items"]) == 1 and len(in_p2["items"]) == 1
+        assert len(mat_page["items"]) == 2
 
         gd_p1 = _mcp_call(
             hc_runtime,
             chan,
-            "human_collaboration.guidance.page",
+            "human_interaction.read",
+            entry_kind="guidance",
             query="Focused guidance",
-            offset=0,
             limit=1,
         )["structuredContent"]
         gd_p2 = _mcp_call(
             hc_runtime,
             chan,
-            "human_collaboration.guidance.page",
+            "human_interaction.read",
+            entry_kind="guidance",
             query="Focused guidance",
-            offset=gd_p1["next_offset"],
             limit=1,
-            query_revision=gd_p1["query_revision"],
+            cursor=gd_p1["next_cursor"],
         )["structuredContent"]
         assert len(gd_p1["items"]) == 1 and len(gd_p2["items"]) == 1
 
         tr_p1 = _mcp_call(
             hc_runtime,
             chan,
-            "human_collaboration.guidance.treatments.page",
+            "human_interaction.read",
+            entry_kind="treatments",
             constraint_ref=guide["constraint_ref"],
             version_ref=canonical_hash(guide["guidance"]),
-            offset=0,
             limit=1,
         )
         assert not tr_p1.get("isError"), tr_p1
         assert tr_p1["structuredContent"]["result_state"] == "no_records"
 
-        for op_id in (
-            "human_request.responses.page",
-            "human_collaboration.inputs.page",
-            "human_collaboration.guidance.page",
-            "human_collaboration.guidance.treatments.page",
-        ):
-            op = hc_runtime.harnesses._gateway._operations[op_id]
-            paths = purpose_paths(op_id, op.owning_module, op.access_mode)
-            assert ("RG", "Human Interact") in paths
+        op = hc_runtime.harnesses._gateway._operations["human_interaction.read"]
+        paths = purpose_paths("human_interaction.read", op.owning_module, op.access_mode)
+        assert ("RG", "Human Interact") in paths
     finally:
         hc_runtime.close()
 

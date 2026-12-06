@@ -11,7 +11,7 @@ from meta_research.context_presentation import (
 )
 from meta_research.human_research_context import read_human_research_context
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
-from meta_research.question_relations import question_relation_operations
+from meta_research.question_relations import question_relation_operations, reconcile_question_relation
 from meta_research.semantic_mcp import SemanticMcpError
 
 
@@ -38,11 +38,15 @@ def test_human_reply_reaches_any_entry_with_exact_content_and_scope(stage):
                query_research_help_request=Mock(return_value=request),
                query_research_help_response=exact_response,
                query_research_help_page=Mock(return_value={"items": [request], "next_cursor": None}),
-               query_research_inputs=Mock(return_value=inputs_page))
+               query_research_guidance=Mock(return_value=inputs_page),
+               query_quest_work_materials=Mock(return_value=[]))
     runtime = NS(verify_root_agent_runtime_scope=Mock(return_value={"quest_ref": "quest"}))
     preview = read_human_research_context(runtime, owner, _context(stage), {})
-    assert json.loads(preview["text"])["research_inputs"] == inputs_page
-    owner.query_research_inputs.assert_called_once_with(quest_ref="quest", offset=0, limit=12, query="")
+    assert json.loads(preview["text"])["formal_guidance_reader"] == {
+        "operation": "human_interaction.read",
+        "entry_kind": "guidance",
+    }
+    owner.query_research_guidance.assert_not_called()
     summary = json.loads(preview["text"])["items"][0]
     assert summary["latest_response"]["note"]["truncated"]
     args = {key: value for key, value in summary["latest_response"]["reader"].items() if key != "operation"}
@@ -75,7 +79,7 @@ def test_prior_handoff_visible_at_any_stage_and_full_note_stays_exact(stage):
             "large_proof": {str(i): "x"*2000 for i in range(100)}}
     original = canonical_hash(pack)
     view = stage_context_view(stage, pack, context_pack_ref="context", context_pack_hash=original)
-    if stage == "idea":
+    if stage in {"idea", "plan", "reasoning"}:
         handoff = view["sections"]["prior_accepted_bindings"][0]
         assert handoff == pack["prior_accepted_bindings"][0]
         assert view["section_delivery"]["prior_accepted_bindings"] == "complete"
@@ -90,7 +94,7 @@ def test_prior_handoff_visible_at_any_stage_and_full_note_stays_exact(stage):
         assert handoff["notes"]["truncated"]
         assert handoff["reader"]["source"] == "predecessor_closure"
         assert handoff["reader"]["source_ref"] == "old-commit"
-    assert view["human_guidance_reader"]["operation"] == "human_request.read"
+    assert view["human_guidance_reader"]["operation_id"] == "human_interaction.read"
     assert len(canonical_json(view).encode()) <= CONTEXT_VIEW_MAX_BYTES
     assert canonical_hash(pack) == original
 
@@ -100,7 +104,7 @@ def test_oversized_predecessor_excerpts_keep_bounded_view_and_exact_reader():
         "handoff_notes": {"text": "研究未决" * 200000, "source_utf8_bytes": 2400000, "truncated": False},
         "scientific_summary": {"claim": "研究范围" * 200000}} for i in range(3)]}
     original = canonical_hash(pack)
-    view = stage_context_view("plan", pack, context_pack_ref="context", context_pack_hash=original)
+    view = stage_context_view("bundle", pack, context_pack_ref="context", context_pack_hash=original)
     assert len(canonical_json(view).encode()) <= CONTEXT_VIEW_MAX_BYTES
     assert all(note["notes"]["truncated"] and note["scientific_summary"]["truncated"]
                for note in view["current_handoff_notes"])
@@ -172,9 +176,11 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
             root_session_ref=run["root_session_ref"], fence_ref=run["fence_ref"],
             capability_binding_hash=run["runtime_binding_hash"])
         ops = question_relation_operations(research_graph=graph, agent_runtime=runtime.owners.agent_runtime)
-        assert ops[2].handler(context, {"effect_id": "related-1"})["relation"] == relation
+        assert reconcile_question_relation(
+            research_graph=graph, agent_runtime=runtime.owners.agent_runtime, context=context, effect_id="related-1"
+        )["relation"] == relation
         with pytest.raises(SemanticMcpError, match="question_relation_scope_invalid"):
-            ops[0].handler(_context("target"), {})
+            ops[1].handler(_context("target"), {})
 
         for i in range(15):
             request = runtime.owners.agent_runtime.open_human_request(

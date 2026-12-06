@@ -28,8 +28,10 @@ _STAGE_SCIENTIFIC_INPUTS = {
     "idea": frozenset({"prior_accepted_bindings", "goal_revision_ref", "quest_goal_revision"}),
     "plan": frozenset({"prior_accepted_bindings", "goal_revision_ref", "quest_goal_revision"}),  # The adapter supplies the exact IdeaSet once.
     "bundle": frozenset({"accepted_formal_plan_binding", "goal_revision_ref", "quest_goal_revision"}),
-    "reasoning": frozenset({"prior_accepted_bindings", "plan_evidence_input",
-                            "typed_skip_basis_refs_by_stage"}),
+    "reasoning": frozenset({
+        "prior_accepted_bindings",
+        "plan_evidence_input",
+    }),
 }
 _REQUIRED_CURRENT_MATERIAL = frozenset({
     "execution_contract", "measurement_contract", "selected_input_manifest",
@@ -61,7 +63,8 @@ def bounded_list(values: list | tuple, *, limit: int = CATALOG_LIMIT,
         used += cost
     return {"items": items, "total_count": len(values), "shown_count": len(items),
             "truncated": len(items) < len(values),
-            "next_offset": len(items) if len(items) < len(values) else None,
+            "next_item_index": len(items) if len(items) < len(values) else None,
+            "offset_unit": "utf8_bytes",
             "reader": reader}
 
 
@@ -164,7 +167,7 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 return {**bounded_text(value, 2048), "reader": reader(path)}
             return value
         if isinstance(value, list):
-            limit = LITERATURE_LIMIT if path and path[-1] == "records" else HISTORY_LIMIT
+            limit = LITERATURE_LIMIT if path and (path[-1] == "records" or path[-2:] == ["records_preview", "items"]) else HISTORY_LIMIT
             transformed = [preview(item, path + [i], depth + 1)
                            for i, item in enumerate(value[:limit])]
             page = bounded_list(transformed, limit=limit, max_bytes=8192, reader=reader(path))
@@ -173,7 +176,7 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 # still carry their own exact reader and truncation marker.
                 return transformed
             page.update(total_count=len(value), truncated=True,
-                        next_offset=page["shown_count"], next_offset_unit="items")
+                        next_item_index=page["shown_count"], offset_unit="utf8_bytes")
             mark_preview(path)
             return page
         if isinstance(value, dict):
@@ -195,6 +198,14 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                     result[key] = {k: item[k] for k in ("receipt_ref", "payload_hash", "issuer", "kind") if k in item}
                     if result[key] != item:
                         mark_preview(path)
+                elif (
+                    key == "reader"
+                    and isinstance(item, dict)
+                    and item.get("operation") == "research_memory.stage_context.read"
+                    and item.get("source") == "literature_records"
+                    and "context_pack_ref" not in item
+                ):
+                    result[key] = {**item, "context_pack_ref": context_pack_ref}
                 else:
                     result[key] = preview(item, path + [key], depth + 1)
             return result
@@ -246,8 +257,15 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     # completion/proof tree is too large for a preview page. These excerpts
     # retain the exact path into the frozen source and are not new authority.
     current_notes = []
+    notes_meta: dict[str, dict[str, int]] = {}
     if "prior_accepted_bindings" not in scientific_inputs and isinstance(predecessors, list):
-        for index, binding in enumerate(predecessors[:3]):
+        shown_predecessors = predecessors[:3]
+        if predecessors:
+            notes_meta["predecessors"] = {
+                "shown_count": len(shown_predecessors),
+                "total_count": len(predecessors),
+            }
+        for index, binding in enumerate(shown_predecessors):
             if not isinstance(binding, dict) or not isinstance(binding.get("commit_ref"), str):
                 continue
             closure = binding.get("closure", {})
@@ -271,7 +289,13 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
             })
     upstream = context_pack.get("upstream_stage_closure", [])
     if "upstream_stage_closure" not in scientific_inputs and isinstance(upstream, list):
-        for index in range(max(0, len(upstream) - 3), len(upstream)):
+        start_index = max(0, len(upstream) - 3)
+        if upstream:
+            notes_meta["upstream_stage_closure"] = {
+                "shown_count": len(upstream) - start_index,
+                "total_count": len(upstream),
+            }
+        for index in range(start_index, len(upstream)):
             binding = upstream[index]
             if not isinstance(binding, dict) or not isinstance(binding.get("closure"), dict):
                 continue
@@ -285,18 +309,23 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 })
             research_notes = binding["closure"].get("research_notes", [])
             if isinstance(research_notes, list):
-                for note_index, note in enumerate(research_notes[:2]):
+                shown_notes = research_notes[:2]
+                for note_index, note in enumerate(shown_notes):
                     if isinstance(note, dict):
                         current_notes.append({
                             "stage": binding.get("stage"),
                             "source_commit_ref": binding.get("commit_ref"),
                             "research_note": preview(note, ["upstream_stage_closure", index,
                                                           "closure", "research_notes", note_index]),
+                            "shown_count": len(shown_notes),
+                            "total_count": len(research_notes),
                             "reader": reader(["upstream_stage_closure", index, "closure",
                                               "research_notes", note_index]),
                         })
     if current_notes:
         view["current_handoff_notes"] = current_notes
+        if notes_meta:
+            view["current_handoff_notes_meta"] = notes_meta
     # A few large current obligations can still exceed the aggregate budget.
     # Replace the largest previews by exact read pointers, never silently trim
     # the Owner's source or pretend the preview satisfies an evidence gate.
@@ -352,10 +381,11 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 if not overview.get("omitted_from_preview"):
                     view["rg_overview"] = {
                         "schema_ref": overview.get("schema_ref"),
+                        **({"status": overview["status"]} if "status" in overview else {}),
                         "omitted_from_preview": True,
                         "counts": {
                             k: overview[k].get("count")
-                            for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests")
+                            for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests", "materials")
                             if isinstance(overview.get(k), dict)
                         },
                     }

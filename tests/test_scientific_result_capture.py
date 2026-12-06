@@ -93,13 +93,14 @@ def test_small_document_canonical_hash_is_unchanged():
 
 
 def test_prepared_result_reuses_exact_canonical_bytes_and_hash(monkeypatch):
+    import meta_research.target_execution_contract as contract_module
     document = {'metrics': {'value': 2**100}, 'research': {'count': 1}}
-    canonical = finalizer.canonical_json
+    canonical = contract_module.canonical_json
     calls = []
     def counted(value):
         calls.append(value)
         return canonical(value)
-    monkeypatch.setattr(finalizer, 'canonical_json', counted)
+    monkeypatch.setattr(contract_module, 'canonical_json', counted)
     decoded, encoded = finalizer._parse_result_document_bytes(json.dumps(document).encode())
     assert calls == [document]
     assert encoded == canonical(document).encode()

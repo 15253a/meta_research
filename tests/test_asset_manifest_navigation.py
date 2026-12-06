@@ -5,11 +5,55 @@ import pytest
 
 from meta_research.owners.common import OwnerConflict
 from meta_research.owners.research_memory import AssetIntakeRequest
-from meta_research.research_content import read_content
+from meta_research.research_content import read_content, research_content_operations
+from meta_research.semantic_mcp import SemanticMcpGateway
+from meta_research.semantic_owner_gateway import effects_reconcile_operation
 from meta_research.target_run_finalizer import TargetRunFinalizer
+from test_dataset_effect_scope_recovery import _scope
 from test_root_formal_entities import _accept
-from test_stage_asset_intake import channel
 from test_target_root_finalizer import _EvidenceReader, _root_finalizer_fixture
+
+
+def _channel(runtime, question):
+    graph, memory, agent = (
+        runtime.owners.research_graph,
+        runtime.owners.research_memory,
+        runtime.owners.agent_runtime,
+    )
+    scope = _scope(runtime, quest_ref=question.quest_ref, run_ref="assets:" + question.quest_ref,
+                   root_ref=question.question_ref)
+    base_operations = research_content_operations(
+        research_graph=graph,
+        research_memory=memory,
+        agent_runtime=agent,
+        human_collaboration=runtime.owners.human_collaboration,
+    )
+    operations = (
+        *base_operations,
+        effects_reconcile_operation(
+            agent_runtime=agent,
+            research_graph=graph,
+            research_memory=memory,
+            human_collaboration=runtime.owners.human_collaboration,
+        ),
+    )
+    gateway = SemanticMcpGateway(operations)
+    channel_conn, _ = gateway.issue_channel(
+        run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
+        root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
+        capability_binding_hash=scope["runtime_binding_hash"], root_kind="companion", phase="primary",
+        operation_ids=tuple(operation.semantic_operation_id for operation in operations),
+    )
+
+    def call(operation, **arguments):
+        _, response = gateway.dispatch(
+            channel_conn.token,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": operation, "arguments": arguments}},
+        )
+        return response["result"]
+
+    return None, call
 
 
 def test_asset_directory_finds_exact_accepted_target_implementation(tmp_path):
@@ -17,7 +61,7 @@ def test_asset_directory_finds_exact_accepted_target_implementation(tmp_path):
     try:
         graph = runtime.owners.research_graph
         quest = graph.query_target_graph(authority.stage_request_ref).quest_ref
-        _, call = channel(runtime, SimpleNamespace(quest_ref=quest, question_ref="asset-directory-root"))
+        _, call = _channel(runtime, SimpleNamespace(quest_ref=quest, question_ref="asset-directory-root"))
         TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
             workspace_resolver=runtime.target_run_authorities.agent_runtime,
             evidence_reader=_EvidenceReader(evidence), measurement_authority=graph).finalize(
@@ -77,7 +121,7 @@ def test_asset_directory_finds_exact_accepted_target_implementation(tmp_path):
                 break
             offset = page["next_offset"]
         assert binding.asset_ref in refs and len(refs) == len(set(refs))
-        _, foreign = channel(runtime, SimpleNamespace(quest_ref="foreign-asset-quest", question_ref="foreign-root"))
+        _, foreign = _channel(runtime, SimpleNamespace(quest_ref="foreign-asset-quest", question_ref="foreign-root"))
         assert foreign("research_memory.assets.page")["structuredContent"]["items"] == []
 
         # A separately accepted family role deliberately grants the existing

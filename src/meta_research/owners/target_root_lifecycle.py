@@ -963,6 +963,7 @@ class SQLiteTargetRootLifecycleAuthority:
         artifact_snapshot_hash: str | None,
         candidate_rejection_code: str | None = None,
         candidate_rejection_feedback: str | None = None,
+        is_semantic_barrier: bool = False,
         idempotency_key: str,
     ) -> AcceptedTargetRootCompletion:
         """Freeze one immutable generation before RM/RG ingest."""
@@ -971,6 +972,7 @@ class SQLiteTargetRootLifecycleAuthority:
             handoff,
             expected_target_ref=handle.target_ref,
             expected_target_run_ref=handle.target_run_ref,
+            require_implementation=not is_semantic_barrier,
         )
         self._target_agent.verify_current_target_run_handle(handle)
         history = self.query_handle_history(handle.target_ref)

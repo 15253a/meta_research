@@ -176,13 +176,6 @@ def query_target_research_notes(database, memory, target_ref: str, *, version_re
     """Read a bounded current explanation catalog or one exact historical version."""
     from meta_research.owners.common import OwnerConflict, canonical_hash
     with database.read() as connection:
-        historical = connection.execute(text(
-            "SELECT n.*, c.evidence_ref AS actual_evidence_ref, "
-            "c.evidence_content_hash AS actual_evidence_hash FROM rm_target_research_notes n "
-            "JOIN ar_target_root_completions c ON c.completion_ref=n.completion_ref "
-            "WHERE n.target_ref=:target AND (:version IS NULL OR n.version_ref=:version) "
-            "ORDER BY n.accepted_at DESC LIMIT 3"),
-            {"target": target_ref, "version": version_ref}).mappings().all()
         manifests = connection.execute(text(
             "SELECT manifest_ref, entries_json, entries_hash, accepted_at FROM rm_target_root_completion_manifests "
             "WHERE target_ref=:target AND (:version IS NULL OR EXISTS ("
@@ -191,14 +184,6 @@ def query_target_research_notes(database, memory, target_ref: str, *, version_re
             "ORDER BY accepted_at DESC LIMIT 3"),
             {"target": target_ref, "version": version_ref}).mappings().all()
     notes = []
-    for row in historical:
-        note = json.loads(row["note_json"])
-        if (canonical_hash(note) != row["note_hash"] or note["target_ref"] != target_ref
-            or note["version_ref"] != row["version_ref"]
-            or row["actual_evidence_ref"] != row["source_evidence_ref"]
-            or row["actual_evidence_hash"] != row["source_evidence_hash"]):
-            raise OwnerConflict("research_note_source_invalid")
-        notes.append((row["accepted_at"], note))
     for row in manifests:
         entries = json.loads(row["entries_json"])
         if canonical_hash(entries) != row["entries_hash"]:
@@ -297,8 +282,7 @@ def query_target_input_research_notes(database, memory, *, quest_ref, target_ref
                 raise OwnerConflict("research_note_source_unbound")
             sources.append(row.target_ref)
         rows = connection.execute(text(
-            "WITH notes AS (SELECT target_ref,version_ref,accepted_at FROM rm_target_research_notes "
-            "UNION ALL SELECT m.target_ref,json_extract(e.value,'$.binding.version_ref'),m.accepted_at "
+            "WITH notes AS (SELECT m.target_ref,json_extract(e.value,'$.binding.version_ref') AS version_ref,m.accepted_at "
             "FROM rm_target_root_completion_manifests m,json_each(m.entries_json) e "
             "WHERE json_extract(e.value,'$.research_note') IS NOT NULL) "
             "SELECT n.target_ref,n.version_ref,MAX(n.accepted_at) AS accepted_at FROM notes n "

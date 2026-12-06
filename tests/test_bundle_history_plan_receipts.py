@@ -3,8 +3,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from meta_research.accepted_research import AcceptedResearchReader
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash
 from meta_research.research_overview import ResearchOverviewReader
+
+
+class _StrictOverview(ResearchOverviewReader):
+    """Keep overview output assembly while exercising strict AR report verification."""
+
+    _bundle_stage_value = AcceptedResearchReader._bundle_stage_value
 
 
 @pytest.mark.parametrize("mismatch", [None, "formal_plan_ref", "plan_document_hash", "receipt"])
@@ -53,7 +60,7 @@ def test_bundle_history_keeps_rm_and_rg_plan_acceptances_distinct(mismatch):
                          query_bundle_run_report=lambda ref: report,
                          verify_bundle_report_receipt=verify_report)
     ae = SimpleNamespace(query_bundle_report_disposition=lambda ref: None)
-    reader = ResearchOverviewReader(None, ae, None, ar)
+    reader = _StrictOverview(None, ae, None, ar)
     # This test isolates the acceptance binding; complete report serialization
     # is separately covered by the public Writing and real historical replays.
     reader._bundle_report_value = lambda value: {"run_ref": value.run_ref, "report_ref": value.report_ref,

@@ -53,8 +53,11 @@ def test_plan_acceptance_retains_origin_only_exact_basis_and_rejects_retired_bas
         fixtures._finish_idea_stage(runtime)
         if timing == "retired_before":
             retire(assets, graph, basis, "retire-plan-basis")
-            with pytest.raises(OwnerConflict, match="asset_version_retired"):
-                fixtures._finish_plan_stage(runtime)
+            for _ in range(6):
+                if runtime.plan_stage.transient_error == "asset_version_retired":
+                    break
+                runtime.plan_stage.process_once()
+            assert runtime.plan_stage.transient_error == "asset_version_retired"
             current = runtime.plan_stage.query_current()
             assert current["stage_commit"] is None
             assert graph.query_snapshot().facts["formal_plan_count"] == 0
@@ -171,9 +174,11 @@ def test_reasoning_scientific_acceptance_retains_origin_only_exact_basis(
                 break
         if timing == "retired_before":
             retire(assets, graph, basis, "retire-reasoning-basis")
-            with pytest.raises(OwnerConflict, match="asset_version_retired"):
-                for _ in range(10):
-                    runtime.reasoning_stage.process_once()
+            for _ in range(10):
+                if runtime.reasoning_stage.transient_error == "asset_version_retired":
+                    break
+                runtime.reasoning_stage.process_once()
+            assert "asset_version_retired" in (runtime.reasoning_stage.transient_error or "")
             assert (
                 assets.query_reasoning_scientific_candidate_by_checkpoint_ref(
                     checkpoint.checkpoint_ref
@@ -349,69 +354,6 @@ def test_retirement_keeps_directory_entry_bytes_shared_with_another_asset(tmp_pa
             assert archive.read("entry.txt") == literal
         assert assets.materialize_asset(standalone.version_ref).content == literal
         assert (directory / "entry.txt").read_bytes() == literal
-    finally:
-        runtime.close()
-
-
-def test_new_human_input_verifies_bytes_before_writer_and_retains_its_basis(
-    tmp_path, monkeypatch
-):
-    from test_research_datasets import _runtime, _quest
-
-    runtime = _runtime(tmp_path / "human-input")
-    try:
-        quest = _quest(runtime, "one")
-        assets, graph = runtime.owners.research_memory, runtime.owners.research_graph
-        basis = intake(
-            assets,
-            b"analyst measurement\n",
-            "input-basis",
-            origin_quest_ref=quest.quest_ref,
-        )
-        verify = assets.verify_asset_binding
-
-        def verify_without_writer(**values):
-            assert not runtime._database._write_lock._is_owned()
-            return verify(**values)
-
-        monkeypatch.setattr(assets, "verify_asset_binding", verify_without_writer)
-        request = dict(
-            quest_ref=quest.quest_ref,
-            text_content="Review this exact measurement.",
-            asset_bindings=[basis.as_binding().as_dict()],
-            idempotency_key="human-input",
-        )
-        accepted = runtime.owners.human_collaboration.submit_research_input(**request)
-        assert accepted["asset_bindings"][0]["version_ref"] == basis.version_ref
-        assert (
-            runtime.owners.human_collaboration.submit_research_input(**request)
-            == accepted
-        )
-        with pytest.raises(OwnerConflict) as blocked:
-            retire(assets, graph, basis, "retire-human-basis")
-        assert (
-            f"hc_research_inputs:{accepted['input_ref']}"
-            in blocked.value.details["active_reference_refs"]
-        )
-        disposable = intake(
-            assets,
-            b"discarded analyst draft",
-            "discarded-input",
-            origin_quest_ref=quest.quest_ref,
-        )
-        retire(assets, graph, disposable, "discard-input")
-        with pytest.raises(OwnerConflict, match="asset_version_retired"):
-            runtime.owners.human_collaboration.submit_research_input(
-                **{
-                    **request,
-                    "idempotency_key": "retired-input",
-                    "asset_bindings": [disposable.as_binding().as_dict()],
-                }
-            )
-        assert (
-            assets.materialize_asset(disposable.version_ref).content
-            == b"discarded analyst draft"
-        )
     finally:
         runtime.close()
 

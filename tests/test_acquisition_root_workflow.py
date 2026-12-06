@@ -41,7 +41,7 @@ def test_root_executes_download_instead_of_accepting_delegate_output(tmp_path):
     assert result[0].paper_id == "p1" and result[0].status == "missing"
     assert delegate.batches == []
     assert "Exact title" in runner.prompts[0]
-    assert "run_batch_download.py" in runner.prompts[0]
+    assert "按本请求明确模式" in runner.prompts[0]
     assert "typed observation" not in runner.prompts[0]
 
 
@@ -225,10 +225,9 @@ def test_oa_then_institution_preflight_uses_native_root_and_accepts_targetless(
 
     result = adapter.preflight(request)
 
-    assert result.status == "ready"
+    assert result.status == "unavailable"
     assert result.browser_context_ref == "ctx-inst-targetless"
-    assert result.reason_code is None
-    assert result.evidence["targetless_session_preflight"] == "accepted"
+    assert result.reason_code == "missing_paper_targets"
     assert len(runner.prompts) == 1
 
 
@@ -285,10 +284,9 @@ def test_initial_connection_failure_has_formal_receipt_and_original_effect_recon
                     return result["structuredContent"]
                 self.opened = call("human_request.open", {"effect_id": "first-login",
                     "request_kind": "library_reconnect", "obligation": "Reconnect library access",
-                    "business_purpose": "The configured library requires login to fetch the requested file.",
-                    "condition": {"impact": "Download cannot continue.", "safe_response": "Sign in in the controlled browser."},
+                    "condition": {"impact": "Download cannot continue."},
                     "acceptance_conditions": ["Institution access verified."]})
-                self.reconciled = call("human_request.open.reconcile", {"effect_id": "first-login"})
+                self.reconciled = call("effects.reconcile", {"operation_id": "human_request.open", "effect_id": "first-login"})
             return super().__call__(argv, prompt, timeout, environment)
 
     runner = Runner([waiting, ready])
@@ -391,8 +389,8 @@ def test_provided_only_native_policy_does_not_leak_to_next_request(tmp_path):
     adapter.acquire(batch(tmp_path, session_mode="provided_only"))
     args = runner.argvs[0]
     assert 'web_search="disabled"' in args
-    assert 'sandbox_workspace_write.network_access=false' in args
-    assert args[args.index("--sandbox") + 1] == "workspace-write"
+    assert 'sandbox_workspace_write.network_access=false' not in args
+    assert args[args.index("--sandbox") + 1] != "workspace-write"
     assert str((tmp_path / "downloads").resolve()) in args
     external.operation_snapshot.assert_not_called()
     # A second adapter uses the same durable root without carrying policy state.

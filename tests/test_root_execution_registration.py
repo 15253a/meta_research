@@ -52,10 +52,24 @@ def test_legacy_unexecuted_handoff_keeps_original_anchors_without_formal_results
         material = graph_module._target_root_commit_material
         def legacy_material(**values):
             return material(**{**values, 'compact': False})
+        from types import SimpleNamespace
+        def legacy_transition(target_ref):
+            with runtime._database.read() as connection:
+                commit_ref = connection.execute(
+                    text('SELECT commit_ref FROM rg_target_commits WHERE target_ref=:ref'),
+                    {'ref': target_ref},
+                ).scalar_one()
+            return SimpleNamespace(
+                target_ref=target_ref,
+                target_run_ref=handle.target_run_ref,
+                target_commit_ref=commit_ref,
+                issuer_receipt=None,
+            )
         with monkeypatch.context() as legacy:
             legacy.setattr(graph_module, '_target_root_commit_material', legacy_material)
             legacy.setattr(formal_entities, 'explicit_unexecuted_root_evidence', lambda _: None)
             legacy.setattr(formal_entities, 'register_root_entities', lambda *args, **kwargs: [])
+            legacy.setattr(runtime.owners.research_graph, '_query_target_root_commit_transition', legacy_transition)
             _accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         with runtime._database.read() as connection:
             def read(table, key, ref):
@@ -89,7 +103,9 @@ def test_legacy_unexecuted_handoff_keeps_original_anchors_without_formal_results
             assert formal_entities.register_root_entities(connection, **kwargs, verify_only=True) == []
             assert formal_entities.query_target_formal_results(connection, handle.target_ref) == ()
             assert connection.exec_driver_sql('PRAGMA foreign_key_check').fetchall() == []
-        assert runtime.owners.research_graph.query_target_formal_results(handle.target_ref) == ()
+        with monkeypatch.context() as legacy_read:
+            legacy_read.setattr(runtime.owners.research_graph, '_query_target_root_commit_transition', legacy_transition)
+            assert runtime.owners.research_graph.query_target_formal_results(handle.target_ref) == ()
         with runtime._database.write() as connection:
             connection.execute(text("UPDATE rg_target_root_measurements SET execution_registration_hash=:hash"), {'hash': '0' * 64})
         with pytest.raises(OwnerConflict, match='execution_registration_invalid'):

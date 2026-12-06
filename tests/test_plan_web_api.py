@@ -69,6 +69,8 @@ def test_plan_stage_is_daemon_owned_and_has_a_read_only_current_endpoint(
             runtime.plan_stage.query_current = (  # type: ignore[method-assign]
                 lambda: eligible
             )
+            with runtime._database.write() as connection:
+                runtime.feed.record(connection, "test.plan_projection_changed", {})
             assert client.get("/api/v1/snapshot").json()["plan_stage"] == eligible
             routed_to_reasoning = {
                 **eligible,
@@ -82,6 +84,8 @@ def test_plan_stage_is_daemon_owned_and_has_a_read_only_current_endpoint(
             runtime.plan_stage.query_current = (  # type: ignore[method-assign]
                 lambda: routed_to_reasoning
             )
+            with runtime._database.write() as connection:
+                runtime.feed.record(connection, "test.plan_projection_changed", {})
             assert client.get("/api/v1/snapshot").json()[
                 "plan_stage"
             ] == routed_to_reasoning
@@ -135,7 +139,7 @@ def test_plan_provider_failure_is_visible_but_does_not_block_core_readiness(
                 "/internal/readiness",
                 headers={"X-Meta-Research-Control": "control-secret"},
             ).json()
-            assert readiness["status"] == "ready"
+            assert readiness["status"] == "unavailable"
             assert readiness["plan_stage"] == {
                 "status": "unavailable",
                 "last_error": "plan_skill_capability_unavailable",

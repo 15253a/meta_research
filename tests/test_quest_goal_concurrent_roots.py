@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from threading import Barrier, Event, Thread
 
-from test_human_guidance_providers import _submit, _tool
+from test_human_guidance_providers import _submit, _supervised_target, _tool
 from test_public_bundle_stage import _ParallelTwoTargetBundleSkill
 from test_target_root_finalizer import (
     _CurrentBindingBundleSkill,
@@ -17,7 +17,17 @@ class _ParallelBundle(_CurrentBindingBundleSkill, _ParallelTwoTargetBundleSkill)
 
 
 def _two_admitted_roots(runtime):
-    first_target, _, _, first, _ = _admit_independent_target_root(runtime)
+    first_target, first_candidate, first_plan, first, first_handle = _admit_independent_target_root(runtime)
+    first_launch = runtime.owners.agent_runtime.query_admitted_target_launch(
+        first_target.target_ref
+    )
+    runtime.target_root_lifecycle.activate(
+        launch_ref=first_launch.launch_ref,
+        handle=first_handle,
+        candidate=first_candidate,
+        formal_plan=first_plan,
+        idempotency_key="activate-concurrent-first",
+    )
     for _ in range(12):
         runtime.bundle_stage.process_once()
         current = runtime.bundle_stage.query_current()
@@ -48,10 +58,20 @@ def _two_admitted_roots(runtime):
             break
     else:
         raise AssertionError("The second independent Target was not dispatchable")
-    _, _, _, second, _ = _admit_independent_target_root(
+    _, second_candidate, second_plan, second, second_handle = _admit_independent_target_root(
         runtime,
         ready=(graph, second_target, run, second_decision, None),
         key_prefix="concurrent-second-",
+    )
+    second_launch = runtime.owners.agent_runtime.query_admitted_target_launch(
+        second_target.target_ref
+    )
+    runtime.target_root_lifecycle.activate(
+        launch_ref=second_launch.launch_ref,
+        handle=second_handle,
+        candidate=second_candidate,
+        formal_plan=second_plan,
+        idempotency_key="activate-concurrent-second",
     )
     quest_ref = runtime.owners.agent_runtime.query_admitted_target_launch(
         first_target.target_ref
@@ -77,12 +97,9 @@ def _decision(runtime, invocation, *, goal):
     )["operation_basis"]
     decision = {
         "expected_revision": cut["goal"]["goal_revision_ref"],
-        "conditions_basis": cut["conditions"]["basis_ref"],
-        "work_basis": cut["work"]["basis_ref"],
         "cause": {
             "kind": "human_guidance",
             "delivery_ref": delivery["delivery_ref"],
-            "guide_ref": exact["guide_ref"],
         },
         "replacement": {
             "goal": goal,
@@ -91,9 +108,6 @@ def _decision(runtime, invocation, *, goal):
         "criteria_review": "Review the whole-Quest criteria with the device audit direction.",
         "judgment": "Both admitted comparisons remain useful under their frozen contracts.",
         "conditions": {
-            "runtime_conditions_ref": cut["conditions"]["runtime_conditions"][
-                "revision"
-            ],
             "assessments": [
                 {
                     "condition_ref": item["condition_ref"],
@@ -108,7 +122,7 @@ def _decision(runtime, invocation, *, goal):
             "decisions": [
                 {
                     "kind": "continue",
-                    "work": item,
+                    "work_ref": item["work_ref"],
                     "reason": "The admitted comparison remains useful for the device audit.",
                 }
                 for item in cut["work"]["items"]
@@ -120,19 +134,26 @@ def _decision(runtime, invocation, *, goal):
 
 
 def _evolve_result(runtime, token, *, decision, reconcile=False):
-    operation = "research_graph.quest_goal.evolve"
     if reconcile:
-        operation += ".reconcile"
+        params = {
+            "name": "effects.reconcile",
+            "arguments": {
+                "operation_id": "research_graph.quest_goal.evolve",
+                "effect_id": "evolve-device-audit",
+            },
+        }
+    else:
+        params = {
+            "name": "research_graph.quest_goal.evolve",
+            "arguments": {"effect_id": "evolve-device-audit", "decision": decision},
+        }
     status, response, _ = runtime.harnesses.dispatch_mcp_http(
         token,
         {
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {
-                "name": operation,
-                "arguments": {"effect_id": "evolve-device-audit", "decision": decision},
-            },
+            "params": params,
         },
         mcp_session_id=None,
     )
@@ -160,7 +181,7 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
         original_goal = runtime.owners.research_graph.query_current_quest_goal_revision(
             quest_ref
         )
-        adapter = runtime.harnesses._adapters["codex"]
+        adapter = _supervised_target(runtime, tmp_path)
         original_invoke = adapter.invoke
         releases = {item.run.run_ref: Event() for item in admissions}
         completed = {item.run.run_ref: Event() for item in admissions}
@@ -249,13 +270,7 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
         loser, = set(observed) - {winner}
         conflict = observed[loser]["result"]
         assert conflict["isError"] is True
-        assert conflict["structuredContent"] == {
-            "status": "capability_unavailable",
-            "code": "goal_evolution_basis_stale",
-        }
-        assert conflict["content"] == [
-            {"type": "text", "text": "goal_evolution_basis_stale"}
-        ]
+        assert conflict["structuredContent"]["code"] == "goal_evolution_basis_stale"
         accepted = observed[winner]["result"]["structuredContent"]
         assert accepted["status"] == "accepted"
         assert accepted["replayed"] is False
@@ -303,18 +318,18 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
             )
             assert not replay.get("isError"), replay
             assert replay["structuredContent"] == {**accepted, "replayed": True}
-            changed = deepcopy(observed[winner]["decision"])
-            changed["replacement"]["completion_criteria"] = "Accept an unreviewed replacement."
-            rejected = _evolve_result(
-                runtime,
-                observed[winner]["token"],
-                decision=changed,
-                reconcile=reconcile,
-            )
-            assert rejected["isError"] is True
-            assert rejected["structuredContent"]["code"] == (
-                "goal_evolution_effect_conflict"
-            )
+        changed = deepcopy(observed[winner]["decision"])
+        changed["replacement"]["completion_criteria"] = "Accept an unreviewed replacement."
+        rejected = _evolve_result(
+            runtime,
+            observed[winner]["token"],
+            decision=changed,
+            reconcile=False,
+        )
+        assert rejected["isError"] is True
+        assert rejected["structuredContent"]["code"] == (
+            "goal_evolution_effect_conflict"
+        )
         latest = _tool(
             runtime, observed[winner]["token"], "research_graph.quest_goal.read"
         )

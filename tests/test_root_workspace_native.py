@@ -409,7 +409,7 @@ def test_native_creation_understands_synthesizes_and_commits_through_owners(tmp_
         assert ready["proposal"]["content"] == QUESTION
         assert [kind for kind, _ in adapter.native_calls] == ["initialization-understanding", "first-question-synthesis"]
         works = [work for _, work in adapter.native_calls]
-        assert works[0].runtime is None and works[1].runtime is None
+        assert not hasattr(works[0], "runtime") and not hasattr(works[1], "runtime")
         assert works[0].binding.directory == works[1].binding.directory
         assert len(adapter.native_markers) == 2
         assert all(marker["cwd"] == str(works[0].binding.directory) for marker in adapter.native_markers)
@@ -473,7 +473,8 @@ def test_real_deepfetch_initial_acquire_uses_persisted_operation_and_original_lo
                 root_session_ref=request.root_session_ref, fence_ref=request.fence_ref,
                 capability_binding_hash=canonical_hash(request.runtime_binding.as_dict()),
                 phase="primary", job_ref=request.job_ref)
-            key, access = self.channels.acquire(**scope)
+            managed = self.runtime.owners.agent_runtime.query_managed_run(request.run_ref)
+            key, access = self.channels.acquire(**scope, has_quest=bool(managed and managed.get("quest_ref")))
             try:
                 location = access.workspace_binding.location
                 assert location.directory == self.research_workspace_path(request.job_ref,

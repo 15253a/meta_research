@@ -22,9 +22,9 @@ from meta_research.deepfetch import (
     DeepFetchResult,
     DeepFetchRuntimeBinding,
     DeepFetchUnavailable,
-    _deepfetch_web_evidence_gate_output_schema,
+    _deepfetch_output_schema,
     _read_hosted_acquisition_artifact,
-    _validated_v4_acquisition_effect,
+    _validated_native_acquisition_effect_args,
     canonical_hash,
     validate_deepfetch_result,
 )
@@ -52,6 +52,7 @@ RESULT = {
     "summary": "检索到一篇可核查论文，但全文不可用。",
     "papers": [
         {
+            "record_ref": "url:https://example.org/paper",
             "title": "A verifiable paper",
             "url": "https://example.org/paper",
             "doi": None,
@@ -111,8 +112,11 @@ def _empty_reading(*, status: str = "not_read") -> dict[str, object]:
     }
 
 
+PROTOTYPE_PAPER_ID = (
+    "doi:10.1000/example@" + hashlib.sha256(b"published").hexdigest()[:12]
+)
 PROTOTYPE_LEDGER = {
-    "schema_version": "deepfetch.papers.v4",
+    "schema_version": "deepfetch.papers.v4.1",
     "topic": {
         "input": "核查证据边界",
         "interpretation": "寻找可核查的代表性研究。",
@@ -130,16 +134,18 @@ PROTOTYPE_LEDGER = {
         ],
         "stopping_reason": "coverage_saturated",
     },
-    "paper_order": ["doi:10.1000/example"],
+    "paper_order": [PROTOTYPE_PAPER_ID],
     "papers": {
-        "doi:10.1000/example": {
+        PROTOTYPE_PAPER_ID: {
             "identity": {
-                "paper_id": "doi:10.1000/example",
+                "paper_id": PROTOTYPE_PAPER_ID,
                 "title": "A verifiable paper",
                 "doi": "10.1000/example",
                 "arxiv_id": None,
                 "openalex_id": "W123",
             },
+            "paper_version": "published",
+            "discovery_origins": [],
             "metadata": {
                 "authors": ["A. Researcher"],
                 "institutions": [],
@@ -182,7 +188,7 @@ PROTOTYPE_FINAL = {
         "main_agent_status": "complete",
         "reader_assignments": [
             {
-                "paper_id": "doi:10.1000/example",
+                "paper_id": PROTOTYPE_PAPER_ID,
                 "assignment_id": "reader-assignment-1",
                 "reader_agent_ref": "reader-agent-1",
                 "status": "complete",
@@ -193,28 +199,16 @@ PROTOTYPE_FINAL = {
     },
 }
 
-PROTOTYPE_ACQUIRE = {
-    "action": "acquire",
-    "acquisition_request": {
-        "effect_id": "acq-v4-1",
-        "targets": [
-            {
-                "paper_id": "doi:10.1000/example",
-                "title": "A verifiable paper",
-                "doi": "10.1000/example",
-                "source_urls": ["https://example.org/paper"],
-            }
-        ],
-    },
-    "completion": None,
-    "limitations": [],
-    "workflow": {
-        "prototype_commit": PROTOTYPE_COMMIT,
-        "main_agent_status": "running",
-        "reader_assignments": [],
-        "finalize_status": "pending",
-        "finalized_at": None,
-    },
+DEFAULT_ACQUISITION_EFFECT: dict[str, object] = {
+    "effect_id": "acq-v4-1",
+    "targets": [
+        {
+            "paper_id": PROTOTYPE_PAPER_ID,
+            "title": "A verifiable paper",
+            "doi": "10.1000/example",
+            "source_urls": ["https://example.org/paper"],
+        }
+    ],
 }
 
 PROTOTYPE_EMPTY_LEDGER = {
@@ -327,7 +321,7 @@ class RecordingRunner:
                             "id": "fetch-1",
                             "type": "web_search",
                             "query": self.fetch_query,
-                            "action": {"type": "other"},
+                            "action": {"type": "open_page"},
                         },
                     },
                 ]
@@ -523,6 +517,19 @@ def _write_empty_v4_artifacts_if_needed(prompt: str) -> None:
 class PrototypeRecordingRunner(RecordingRunner):
     public_fulltext = PROTOTYPE_FULLTEXT
 
+    def __init__(
+        self,
+        output: dict[str, object],
+        *,
+        acquisition_effects: list[dict[str, object]] | tuple[dict[str, object], ...] = (),
+        commit_native_effects: bool = True,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(output, **kwargs)  # type: ignore[arg-type]
+        self.acquisition_effects = list(acquisition_effects)
+        self.commit_native_effects = commit_native_effects
+        self.authority: _DeepFetchResidentMcpAuthority | None = None
+
     def __call__(
         self, argv: list[str], prompt: str, timeout: float | None
     ) -> subprocess.CompletedProcess[str]:
@@ -537,18 +544,58 @@ class PrototypeRecordingRunner(RecordingRunner):
         fulltext = self.public_fulltext
         digest = hashlib.sha256(fulltext).hexdigest()
         ledger = copy.deepcopy(PROTOTYPE_LEDGER)
-        ledger["papers"]["doi:10.1000/example"]["fulltext_path"] = (
+        ledger["papers"][PROTOTYPE_PAPER_ID]["fulltext_path"] = (
             f"fulltext/example-{digest}.html"
         )
         (output_root / "papers.json").write_text(
             json.dumps(ledger, ensure_ascii=False), encoding="utf-8"
         )
         (output_root / "summary.md").write_text(
-            "# 范围\n\n跨论文综合结论。[doi:10.1000/example]\n",
+            f"# 范围\n\n跨论文综合结论。[{PROTOTYPE_PAPER_ID}]\n",
             encoding="utf-8",
         )
         (output_root / "fulltext" / f"example-{digest}.html").write_bytes(fulltext)
-        return super().__call__(argv, prompt, timeout)
+        completed = super().__call__(argv, prompt, timeout)
+        if not self.acquisition_effects:
+            return completed
+        mcp_events: list[dict[str, object]] = []
+        for idx, effect in enumerate(self.acquisition_effects, start=1):
+            call_payload = {
+                "operation_id": "agent_runtime.acquisition.request",
+                "arguments": copy.deepcopy(effect),
+            }
+            if self.authority is not None and self.commit_native_effects:
+                self.authority.dispatch_mcp(
+                    "deepfetch-token",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": idx,
+                        "method": "tools/call",
+                        "params": {"name": "tools.call", "arguments": call_payload},
+                    },
+                )
+            mcp_events.append(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": f"native-acq-{idx}",
+                        "type": "mcp_tool_call",
+                        "server": "meta_research",
+                        "tool": "tools.call",
+                        "arguments": call_payload,
+                        "result": {},
+                        "error": None,
+                        "status": "completed",
+                    },
+                }
+            )
+        extra_stdout = "\n".join(json.dumps(ev) for ev in mcp_events)
+        return subprocess.CompletedProcess(
+            argv,
+            completed.returncode,
+            stdout=f"{completed.stdout}\n{extra_stdout}" if completed.stdout else extra_stdout,
+            stderr=completed.stderr,
+        )
 
 
 class MissingFulltextPrototypeRunner(RecordingRunner):
@@ -568,7 +615,7 @@ class MissingFulltextPrototypeRunner(RecordingRunner):
             )
             (output_root / "fulltext").mkdir(parents=True, exist_ok=True)
             ledger = copy.deepcopy(PROTOTYPE_LEDGER)
-            paper_id = "doi:10.1000/example"
+            paper_id = PROTOTYPE_PAPER_ID
             ledger["papers"][paper_id]["fulltext_path"] = None
             ledger["papers"][paper_id]["reading"] = _empty_reading()
             ledger["missing_fulltexts"] = [paper_id]
@@ -578,7 +625,7 @@ class MissingFulltextPrototypeRunner(RecordingRunner):
             )
             (output_root / "summary.md").write_text(
                 "# 范围\n\n检索到一篇相关论文，但未取得全文。"
-                "[doi:10.1000/example]\n",
+                f"[{PROTOTYPE_PAPER_ID}]\n",
                 encoding="utf-8",
             )
         return super().__call__(argv, prompt, timeout)
@@ -596,12 +643,12 @@ class OversizedPrototypeRunner(RecordingRunner):
         )
         (output_root / "fulltext").mkdir(parents=True, exist_ok=True)
         ledger = copy.deepcopy(PROTOTYPE_LEDGER)
-        ledger["papers"]["doi:10.1000/example"]["fulltext_path"] = "fulltext/oversized.pdf"
+        ledger["papers"][PROTOTYPE_PAPER_ID]["fulltext_path"] = "fulltext/oversized.pdf"
         (output_root / "papers.json").write_text(
             json.dumps(ledger, ensure_ascii=False), encoding="utf-8"
         )
         (output_root / "summary.md").write_text(
-            "# 范围\n\n超限正文。[doi:10.1000/example]\n", encoding="utf-8"
+            f"# 范围\n\n超限正文。[{PROTOTYPE_PAPER_ID}]\n", encoding="utf-8"
         )
         with (output_root / "fulltext" / "oversized.pdf").open("wb") as destination:
             destination.truncate(32 * 1024 * 1024 + 1)
@@ -633,11 +680,13 @@ class SequencedPrototypeRunner(PrototypeRecordingRunner):
         self,
         outputs: list[dict[str, object]],
         *,
+        acquisition_effects: list[dict[str, object]] | tuple[dict[str, object], ...] = (),
         terminal_reader_tool: str = "wait",
         emit_close_after_wait: bool = False,
     ) -> None:
         super().__init__(
             outputs[0],
+            acquisition_effects=acquisition_effects,
             terminal_reader_tool=terminal_reader_tool,
             emit_close_after_wait=emit_close_after_wait,
         )
@@ -681,7 +730,15 @@ class _DeepFetchResidentMcpAuthority:
         wait_once: bool = False,
         drift_after_commit: bool = False,
     ) -> None:
+        from meta_research.root_capabilities import root_operation_catalog
+        from meta_research.semantic_owner_gateway import ROOT_AGENT_COMMON_OPERATION_IDS
+
         self.operation_ids = ROOT_AGENT_SEMANTIC_OPERATION_IDS["deepfetch"]
+        self.pre_quest_operation_ids = root_operation_catalog(
+            "deepfetch",
+            common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+            has_quest=False,
+        )
         self.operation_bindings = tuple(
             {"semantic_operation_id": operation_id}
             for operation_id in self.operation_ids
@@ -698,22 +755,25 @@ class _DeepFetchResidentMcpAuthority:
         self.executions: dict[tuple[str, str], dict[str, object]] = {}
 
     def require_operation_binding(self, **values: object) -> FullConformanceBinding:
-        assert values == {
-            "harness_family": "codex",
-            "required_operation_ids": self.operation_ids,
-            "required_capabilities": ("semantic_mcp",),
-        }
+        assert values["harness_family"] == "codex"
+        assert values["required_capabilities"] == ("semantic_mcp",)
+        requested_ops = values["required_operation_ids"]
+        assert requested_ops in {self.operation_ids, self.pre_quest_operation_ids}
+        bindings = tuple(
+            {"semantic_operation_id": operation_id}
+            for operation_id in requested_ops
+        )
         return FullConformanceBinding(
             contract_ref="meta-research/harness-operation-binding/v1",
             contract_hash="7" * 64,
             conformance_ref="operation-binding:deepfetch",
             semantic_mcp_catalog_hash="8" * 64,
             semantic_mcp_operation_bindings_hash=canonical_hash(
-                list(self.operation_bindings)
+                list(bindings)
             ),
             required_families=("codex",),
             required_capabilities=("semantic_mcp",),
-            required_operation_ids=self.operation_ids,
+            required_operation_ids=requested_ops,
             profile_receipts=(),
         )
 
@@ -721,6 +781,12 @@ class _DeepFetchResidentMcpAuthority:
         self.issued.append(scope)
         phase = scope["phase"]
         assert isinstance(phase, str)
+        scope_ops = scope.get("operation_ids")
+        operation_bindings = (
+            tuple({"semantic_operation_id": op} for op in scope_ops)
+            if isinstance(scope_ops, tuple)
+            else self.operation_bindings
+        )
         grant_ref = f"mcp-grant:deepfetch:{phase}"
         return ResidentMcpChannel(
             connection=McpConnection(token="deepfetch-token", grant_ref=grant_ref),
@@ -731,7 +797,7 @@ class _DeepFetchResidentMcpAuthority:
                 catalog_hash="8" * 64,
                 health_receipt_ref="mcp-health:deepfetch",
                 connection_grant_ref=grant_ref,
-                operation_bindings=self.operation_bindings,
+                operation_bindings=operation_bindings,
                 root_kind="deepfetch",
                 phase=phase,
             ),
@@ -751,13 +817,19 @@ class _DeepFetchResidentMcpAuthority:
         arguments = params.get("arguments")
         assert isinstance(operation_id, str)
         assert isinstance(arguments, dict)
+        if operation_id == "tools.call":
+            operation_id = arguments.get("operation_id")
+            arguments = arguments.get("arguments")
+            assert isinstance(operation_id, str)
+            assert isinstance(arguments, dict)
         phase = self.issued[-1]["phase"]
         assert isinstance(phase, str)
         effect_id = arguments.get("effect_id")
         assert isinstance(effect_id, str)
         identity = (phase, effect_id)
 
-        if operation_id == "agent_runtime.acquisition.request.reconcile":
+        if operation_id == "effects.reconcile":
+            assert arguments.get("operation_id") == "agent_runtime.acquisition.request"
             self.query_calls.append(identity)
             result = self.executions.get(identity)
             if result is None:
@@ -958,8 +1030,13 @@ class AdditionalNativeReaderRunner(NativeReaderIdentityRunner):
 
 
 class LifecycleSequencedPrototypeRunner(SequencedPrototypeRunner):
-    def __init__(self, outputs: list[dict[str, object]]) -> None:
-        super().__init__(outputs)
+    def __init__(
+        self,
+        outputs: list[dict[str, object]],
+        *,
+        acquisition_effects: list[dict[str, object]] | tuple[dict[str, object], ...] = (),
+    ) -> None:
+        super().__init__(outputs, acquisition_effects=acquisition_effects)
         self.cancelled_jobs: list[str] = []
         self.finished_jobs: list[str] = []
 
@@ -1014,7 +1091,7 @@ class DurableSegmentSequenceRunner:
                             "id": "fetch-many-segments",
                             "type": "web_search",
                             "query": "https://example.org/paper",
-                            "action": {"type": "other"},
+                            "action": {"type": "open_page"},
                         },
                     },
                 ]
@@ -1248,7 +1325,12 @@ def _bind_acquisition(
     adapter: CodexDeepFetchAdapter,
     authority: _DeepFetchResidentMcpAuthority,
 ) -> CodexDeepFetchAdapter:
-    adapter._runner = _ResidentRunnerProxy(adapter._runner)
+    runner = adapter._runner
+    if hasattr(runner, "provider") and hasattr(runner.provider, "authority"):
+        runner.provider.authority = authority
+    elif hasattr(runner, "authority"):
+        runner.authority = authority
+    adapter._runner = _ResidentRunnerProxy(runner)
     adapter.bind_resident_mcp_authority(authority)
     adapter.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     return adapter
@@ -1277,7 +1359,6 @@ def _request() -> DeepFetchProviderRequest:
             model_ref="gpt-test",
             harness_ref="codex-cli",
             capability_bindings=(
-                "web-evidence-gate:v1",
                 "web-search-live",
                 "web-fetch-live",
             ),
@@ -1347,7 +1428,10 @@ def test_codex_deepfetch_runs_the_bound_v4_roles_and_imports_only_public_artifac
                     self.loaded_scope = json.loads(scopes[0])
             return super().__call__(argv, prompt, timeout)
 
-    runner = GuidanceRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = GuidanceRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     acquisition = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -1371,13 +1455,14 @@ def test_codex_deepfetch_runs_the_bound_v4_roles_and_imports_only_public_artifac
     assert len(result.papers) == 1
     assert len(result.fulltexts) == 1
     assert result.papers_ledger is not None
-    assert result.papers_ledger["schema_version"] == "deepfetch.papers.v4"
-    assert result.papers_ledger["papers"]["doi:10.1000/example"]["reading"][
+    assert result.papers_ledger["schema_version"] == "deepfetch.papers.v4.1"
+    assert result.papers_ledger["papers"][PROTOTYPE_PAPER_ID]["reading"][
         "credibility"
     ]["score"] == 4
     binding = adapter.runtime_binding()
     assert binding.provider_version == PROTOTYPE_COMMIT
     assert "codex-reader-ledger:v1" not in binding.capability_bindings
+    assert "web-evidence-gate:v1" not in binding.capability_bindings
     assert {
         "agent-workspace-policy:provider-operation-scoped-v2",
         "deepfetch-v4-main-agent",
@@ -1391,9 +1476,8 @@ def test_codex_deepfetch_runs_the_bound_v4_roles_and_imports_only_public_artifac
             f"result={PROVIDER_RESULT_MAX_BYTES}"
         ),
         "sandbox-policy:danger-full-access",
-        "web-evidence-gate:v1",
     } <= set(binding.capability_bindings)
-    argv, prompt, _timeout = runner.calls[1]
+    argv, prompt, _timeout = runner.calls[0]
     assert argv[argv.index("--sandbox") + 1] == "danger-full-access"
     agent_workspace = Path(argv[argv.index("--cd") + 1])
     assert agent_workspace.parent == tmp_path / "provider" / "research-workspaces"
@@ -1427,17 +1511,23 @@ def test_deepfetch_turns_use_and_revoke_exact_operation_tree_channels(
     assert result.completion == "honest_empty"
     assert [scope["phase"] for scope in authority.issued] == [
         "turn-0",
-        "turn-1",
     ]
+    from meta_research.root_capabilities import root_operation_catalog
+    from meta_research.semantic_owner_gateway import ROOT_AGENT_COMMON_OPERATION_IDS
+
+    expected_ops = root_operation_catalog(
+        "deepfetch",
+        common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+        has_quest=False,
+    )
     assert all(
         scope["root_kind"] == "deepfetch"
         and scope["subject_policy"] == "operation_tree"
-        and scope["operation_ids"]
-        == ROOT_AGENT_SEMANTIC_OPERATION_IDS["deepfetch"]
+        and scope["operation_ids"] == expected_ops
         for scope in authority.issued
     )
-    assert len(authority.revoked) == 2
-    assert len(runner.environments) == 2
+    assert len(authority.revoked) == 1
+    assert len(runner.environments) == 1
     assert all(
         environment["META_RESEARCH_MCP_TOKEN"] == "deepfetch-token"
         for environment in runner.environments
@@ -1471,7 +1561,7 @@ def test_codex_deepfetch_preserves_limited_results_mislabeled_complete(
     assert result.completion == "limited"
     assert len(result.papers) == 1
     assert result.fulltexts == ()
-    assert result.limitations == ("该论文没有可合法获取的全文。",)
+    assert "该论文没有可合法获取的全文。" in result.limitations
 
 
 def test_codex_deepfetch_still_rejects_empty_result_mislabeled_complete(
@@ -1493,7 +1583,10 @@ def test_codex_deepfetch_still_rejects_empty_result_mislabeled_complete(
 def test_codex_deepfetch_explains_evidence_completion_in_every_final_prompt(
     tmp_path: Path,
 ) -> None:
-    runner = SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = SequencedPrototypeRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             tmp_path / "provider",
@@ -1505,12 +1598,12 @@ def test_codex_deepfetch_explains_evidence_completion_in_every_final_prompt(
     _execute(adapter)
 
     completion_rule = "completion 描述证据完备性，不是流程是否执行完"
-    for _argv, prompt, _timeout in runner.calls[1:]:
+    for _argv, prompt, _timeout in runner.calls:
         assert completion_rule in prompt
         assert "complete：papers 非空" in prompt
         assert "limited：papers 非空且 limitations 非空" in prompt
         assert "honest_empty：papers 为空" in prompt
-    completion_schema = runner.schemas[1]["properties"]["completion"]
+    completion_schema = runner.schemas[0]["properties"]["completion"]
     assert completion_rule in completion_schema["description"]
     assert "workflow.main_agent_status=complete" in completion_schema["description"]
 
@@ -1542,65 +1635,6 @@ def test_codex_deepfetch_rejects_noncurrent_binding_before_any_effect(
     assert not (workspace / "provider-operations").exists()
 
 
-def test_codex_deepfetch_retires_signed_gate_ack_loss_without_new_effect(
-    tmp_path: Path,
-) -> None:
-    workspace = tmp_path / "provider"
-    runner = DurableSegmentSequenceRunner(workspace, stopped_segments=0)
-    acquisition = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
-    adapter = _bind_acquisition(
-        CodexDeepFetchAdapter(workspace, process_runner=runner),
-        acquisition,
-    )
-    request = replace(
-        _request(),
-        runtime_binding=adapter.runtime_binding(),
-        job_ref="deepfetch-run:signed-gate-ack-loss",
-    )
-    adapter.execute(request)
-    checkpoint_path = next(
-        (workspace / "runs").glob("*/private/protocol.json")
-    )
-    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    checkpoint.update(
-        {
-            "phase": "ready_for_turn",
-            "native_session_ref": None,
-            "next_turn_number": 0,
-            "evidence_parts": [],
-            "turn_sources": [],
-            "acquisition_request_ids": [],
-            "acquisition_item_proofs": [],
-            "pending_acquisition": None,
-            "next_prompt": adapter._web_evidence_gate_prompt(request),
-            "final_envelope": None,
-        }
-    )
-    checkpoint_path.write_text(
-        json.dumps(
-            checkpoint,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        encoding="utf-8",
-    )
-    checkpoint_before = checkpoint_path.read_bytes()
-    calls_before = tuple(runner.calls)
-
-    with pytest.raises(DeepFetchUnavailable) as failure:
-        adapter.execute(replace(request, reconcile_only=True))
-
-    # A verified completed gate is terminal; continuing it would dispatch a
-    # new old-binding effect. MCP invocation metadata must not hide that fact.
-    assert failure.value.code == "deepfetch_runtime_binding_transition_required"
-    assert failure.value.durable_outcome == "terminal"
-    assert failure.value.native_session_ref == "native-many-durable-segments"
-    assert tuple(runner.calls) == calls_before
-    assert acquisition.calls == []
-    assert checkpoint_path.read_bytes() == checkpoint_before
-
-
 def test_deepfetch_retry_uses_the_sealed_feature_snapshot_not_a_fresh_probe(
     tmp_path: Path,
 ) -> None:
@@ -1616,8 +1650,8 @@ def test_deepfetch_retry_uses_the_sealed_feature_snapshot_not_a_fresh_probe(
     directory = (
         workspace / "provider-operations" / "volatile" / "deepfetch-initial"
     )
-    prompt = "web_evidence_gate=v1\nverify the provider boundary"
-    schema = _deepfetch_web_evidence_gate_output_schema()
+    prompt = "verify the provider boundary"
+    schema = _deepfetch_output_schema()
 
     first = adapter._run_durable_segment(
         directory=directory,
@@ -1676,12 +1710,10 @@ def test_codex_deepfetch_treats_selected_oa_as_the_primary_route(
         )
     )
 
-    prompt = runner.calls[1][1]
+    prompt = runner.calls[0][1]
     assert "oa_only 是用户明确选择的主路线" in prompt
     assert "跳过 institution/browser preflight" in prompt
     assert "不得虚构机构访问失败或由此被迫降级到 OA" in prompt
-    assert "Acquisition 的公开请求只传 effect_id/targets" in prompt
-    assert "action=acquire 仅属于 Provider 输出信封" in prompt
     assert result.completion == "honest_empty"
     assert result.limitations == ("检索未形成可纳入的精确论文。",)
 
@@ -1842,8 +1874,8 @@ def test_codex_deepfetch_preserves_prose_without_changing_selected_oa_policy(
 
     assert result.completion == "honest_empty"
     assert result.limitations == ("检索未形成可纳入的精确论文。", limitation)
-    assert "oa_only 是用户明确选择的主路线" in runner.calls[1][1]
-    assert "不得探测或评价机构访问可用性" in runner.calls[1][1]
+    assert "oa_only 是用户明确选择的主路线" in runner.calls[0][1]
+    assert "不得探测或评价机构访问可用性" in runner.calls[0][1]
 
 
 @pytest.mark.parametrize(
@@ -2063,7 +2095,8 @@ def test_deepfetch_result_rejects_malformed_fulltext_file_proof(
             tmp_path / "provider",
             model_ref="gpt-test",
             process_runner=SequencedPrototypeRunner(
-                [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL]
+                [PROTOTYPE_FINAL],
+                acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
             ),
         ),
         RecordingAcquisitionClient(tmp_path / "owner-artifacts"),
@@ -2122,7 +2155,7 @@ print(json.dumps({'type': 'item.completed', 'item': {
     'query': 'verifiable paper', 'action': {'type': 'search'}}}), flush=True)
 print(json.dumps({'type': 'item.completed', 'item': {
     'id': 'fetch-after-skill-read', 'type': 'web_search',
-    'query': 'https://example.org/paper', 'action': {'type': 'other'}}}),
+    'query': 'https://example.org/paper', 'action': {'type': 'open_page'}}}),
     flush=True)
 if 'web_evidence_gate=v1' in prompt:
     result_path.write_text(
@@ -2161,8 +2194,8 @@ result_path.write_text(json.dumps({result!r}), encoding='utf-8')
     assert result.completion == "honest_empty"
     assert result.native_session_ref == "native-large-skill-trace"
     assert result.web_evidence is not None
-    assert result.web_evidence["search_event_count"] == 2
-    assert result.web_evidence["fetch_event_count"] == 2
+    assert result.web_evidence["search_event_count"] == 1
+    assert result.web_evidence["fetch_event_count"] == 1
     if job_ref is not None:
         _key_path, key = ensure_transport_key(workspace)
         supervisor_requests = [
@@ -2173,7 +2206,7 @@ result_path.write_text(json.dumps({result!r}), encoding='utf-8')
         ]
         assert [
             request["timeout_seconds"] for request in supervisor_requests
-        ] == [None, None]
+        ] == [None]
         reconciled = adapter.execute(
             replace(
                 provider_request,
@@ -2244,8 +2277,8 @@ def test_codex_deepfetch_rejects_oversized_fulltext_before_validator_reads_it(
 def test_codex_deepfetch_routes_one_batch_through_the_common_acquisition_effect(
     tmp_path: Path,
 ) -> None:
-    batch_acquire = copy.deepcopy(PROTOTYPE_ACQUIRE)
-    targets = batch_acquire["acquisition_request"]["targets"]
+    batch_effect = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
+    targets = batch_effect["targets"]
     assert isinstance(targets, list)
     targets.append(
         {
@@ -2255,7 +2288,10 @@ def test_codex_deepfetch_routes_one_batch_through_the_common_acquisition_effect(
             "source_urls": ["https://example.org/paper-2"],
         }
     )
-    runner = SequencedPrototypeRunner([batch_acquire, PROTOTYPE_FINAL])
+    runner = SequencedPrototypeRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[batch_effect],
+    )
     acquisition = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -2270,20 +2306,16 @@ def test_codex_deepfetch_routes_one_batch_through_the_common_acquisition_effect(
 
     assert len(acquisition.calls) == 1
     call = acquisition.calls[0]
-    assert call["phase"] == "turn-1"
+    assert call["phase"] == "turn-0"
     assert call["effect_id"] == "acq-v4-1"
     assert call["targets"] == targets
     assert acquisition.query_calls == [
-        ("turn-1", "acq-v4-1"),
-        ("turn-1", "acq-v4-1"),
+        ("turn-0", "acq-v4-1"),
+        ("turn-0", "acq-v4-1"),
     ]
     request_id = call["request_id"]
     assert isinstance(request_id, str)
-    assert len(runner.calls) == 3
-    assert "resume" in runner.calls[2][0]
-    assert "acquisition_result=" in runner.calls[2][1]
-    assert "acquisition_artifact_proofs=" in runner.calls[2][1]
-    assert "不得按同一 paper_id 自造或替换正文 bytes" in runner.calls[2][1]
+    assert len(runner.calls) == 1
     checkpoint_path = next(
         (tmp_path / "provider" / "runs").glob("*/private/protocol.json")
     )
@@ -2293,17 +2325,17 @@ def test_codex_deepfetch_routes_one_batch_through_the_common_acquisition_effect(
     assert len(proofs) == 2
     assert proofs[0] == {
         "effect_id": "acq-v4-1",
-        "phase": "turn-1",
+        "phase": "turn-0",
         "target_hash": canonical_hash(targets[0]),
         "request_id": request_id,
-        "paper_id": "doi:10.1000/example",
+        "paper_id": PROTOTYPE_PAPER_ID,
         "status": "obtained",
         "path": str(
             (
                 tmp_path
                 / "owner-artifacts"
                 / (
-                    hashlib.sha256(b"doi:10.1000/example").hexdigest()
+                    hashlib.sha256(PROTOTYPE_PAPER_ID.encode("utf-8")).hexdigest()
                     + ".html"
                 )
             ).resolve()
@@ -2314,7 +2346,7 @@ def test_codex_deepfetch_routes_one_batch_through_the_common_acquisition_effect(
     }
     assert proofs[1] == {
         "effect_id": "acq-v4-1",
-        "phase": "turn-1",
+        "phase": "turn-0",
         "target_hash": canonical_hash(targets[1]),
         "request_id": request_id,
         "paper_id": "arxiv:2401.00002",
@@ -2339,21 +2371,39 @@ def test_codex_deepfetch_routes_one_batch_through_the_common_acquisition_effect(
     ]
 
 
+def _acquire_envelope(request: dict[str, object]) -> dict[str, object]:
+    return {
+        "action": "acquire",
+        "acquisition_request": request,
+        "completion": None,
+        "limitations": [],
+        "workflow": {
+            "prototype_commit": PROTOTYPE_COMMIT,
+            "main_agent_status": "running",
+            "reader_assignments": [],
+            "finalize_status": "pending",
+            "finalized_at": None,
+        },
+    }
+
+
 @pytest.mark.parametrize("caller_field", ["request_id", "route_policy", "papers"])
 def test_codex_deepfetch_rejects_caller_owned_acquisition_routing_fields(
     tmp_path: Path,
     caller_field: str,
 ) -> None:
-    output = copy.deepcopy(PROTOTYPE_ACQUIRE)
-    acquisition_request = output["acquisition_request"]
-    assert isinstance(acquisition_request, dict)
+    acquisition_request = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
     acquisition_request[caller_field] = "forged"
     acquisition = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             tmp_path / "provider",
             model_ref="gpt-test",
-            process_runner=PrototypeRecordingRunner(output),
+            process_runner=PrototypeRecordingRunner(
+                PROTOTYPE_FINAL,
+                acquisition_effects=[acquisition_request],
+                commit_native_effects=False,
+            ),
         ),
         acquisition,
     )
@@ -2368,15 +2418,13 @@ def test_codex_deepfetch_rejects_caller_owned_acquisition_routing_fields(
 
 
 def test_deepfetch_acquisition_source_url_fits_the_common_effect_schema() -> None:
-    output = copy.deepcopy(PROTOTYPE_ACQUIRE)
-    request = output["acquisition_request"]
-    assert isinstance(request, dict)
+    request = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
     targets = request["targets"]
     assert isinstance(targets, list)
     target = targets[0]
     assert isinstance(target, dict)
     target["source_urls"] = ["https://example.org/" + "x" * 4_076]
-    assert _validated_v4_acquisition_effect(output)["targets"] == targets
+    assert _validated_native_acquisition_effect_args(request)["targets"] == targets
 
     target["source_urls"] = ["https://example.org/" + "x" * 4_077]
 
@@ -2384,13 +2432,11 @@ def test_deepfetch_acquisition_source_url_fits_the_common_effect_schema() -> Non
         DeepFetchUnavailable,
         match="deepfetch_acquisition_request_invalid",
     ):
-        _validated_v4_acquisition_effect(output)
+        _validated_native_acquisition_effect_args(request)
 
 
 def test_deepfetch_acquisition_null_identifiers_normalize_to_optional_fields() -> None:
-    output = copy.deepcopy(PROTOTYPE_ACQUIRE)
-    request = output["acquisition_request"]
-    assert isinstance(request, dict)
+    request = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
     targets = request["targets"]
     assert isinstance(targets, list)
     target = targets[0]
@@ -2398,11 +2444,11 @@ def test_deepfetch_acquisition_null_identifiers_normalize_to_optional_fields() -
     target["doi"] = None
     target["arxiv_id"] = None
 
-    assert _validated_v4_acquisition_effect(output) == {
+    assert _validated_native_acquisition_effect_args(request) == {
         "effect_id": "acq-v4-1",
         "targets": [
             {
-                "paper_id": "doi:10.1000/example",
+                "paper_id": PROTOTYPE_PAPER_ID,
                 "title": "A verifiable paper",
                 "source_urls": ["https://example.org/paper"],
             }
@@ -2431,13 +2477,16 @@ def test_hosted_acquisition_reader_rejects_a_symlinked_owner_target_root(
         )
 
 
-def test_pending_acquisition_proof_drift_requires_a_successor_without_replay(
+def test_native_acquisition_proof_drift_requires_a_successor_without_replay(
     tmp_path: Path,
 ) -> None:
     acquisition = DriftedTerminalAcquisitionClient(
         tmp_path / "owner-artifacts"
     )
-    runner = PrototypeRecordingRunner(PROTOTYPE_ACQUIRE)
+    runner = PrototypeRecordingRunner(
+        PROTOTYPE_FINAL,
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     adapter = _bind_acquisition(
         VerifiedTerminalCodexDeepFetchAdapter(
             tmp_path / "provider",
@@ -2455,16 +2504,16 @@ def test_pending_acquisition_proof_drift_requires_a_successor_without_replay(
     assert first_failure.value.native_session_ref == "native-web-research-1"
     assert acquisition.provider_effect_count == 1
     assert len(acquisition.acquire_calls) == 1
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
 
     with pytest.raises(DeepFetchUnavailable) as repeated_failure:
-        _execute(adapter)
+        _execute(adapter, replace(_request(), reconcile_only=True))
 
-    assert repeated_failure.value.code == "deepfetch_acquisition_artifact_drift"
+    assert repeated_failure.value.code == "deepfetch_provider_reconciliation_pending"
     assert repeated_failure.value.durable_outcome == "pending"
     assert acquisition.provider_effect_count == 1
     assert len(acquisition.acquire_calls) == 1
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
 
 
 def test_codex_deepfetch_rejects_reader_fulltext_without_hosted_acquisition_proof(
@@ -2486,8 +2535,8 @@ def test_codex_deepfetch_rejects_reader_fulltext_without_hosted_acquisition_proo
 def test_codex_deepfetch_binds_each_reader_fulltext_to_an_obtained_hosted_item(
     tmp_path: Path,
 ) -> None:
-    unrelated_acquisition = copy.deepcopy(PROTOTYPE_ACQUIRE)
-    unrelated_targets = unrelated_acquisition["acquisition_request"]["targets"]
+    unrelated_acquisition = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
+    unrelated_targets = unrelated_acquisition["targets"]
     assert isinstance(unrelated_targets, list)
     unrelated_paper = unrelated_targets[0]
     unrelated_paper.update(
@@ -2502,7 +2551,8 @@ def test_codex_deepfetch_binds_each_reader_fulltext_to_an_obtained_hosted_item(
             tmp_path / "provider",
             model_ref="gpt-test",
             process_runner=SequencedPrototypeRunner(
-                [unrelated_acquisition, PROTOTYPE_FINAL]
+                [PROTOTYPE_FINAL],
+                acquisition_effects=[unrelated_acquisition],
             ),
         ),
         RecordingAcquisitionClient(tmp_path / "owner-artifacts"),
@@ -2523,7 +2573,8 @@ def test_codex_deepfetch_rejects_reader_bytes_not_returned_by_hosted_acquisition
             tmp_path / "provider",
             model_ref="gpt-test",
             process_runner=SequencedPrototypeRunner(
-                [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL]
+                [PROTOTYPE_FINAL],
+                acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
             ),
         ),
         FileBackedAcquisitionClient(
@@ -2545,13 +2596,16 @@ def test_codex_deepfetch_rejects_owner_artifact_mutated_after_terminal_commit(
     workspace = tmp_path / "provider"
     artifact_root = tmp_path / "owner-artifacts"
     artifact_path = artifact_root / (
-        hashlib.sha256(b"doi:10.1000/example").hexdigest() + ".html"
+        hashlib.sha256(PROTOTYPE_PAPER_ID.encode("utf-8")).hexdigest() + ".html"
     )
     acquisition = FileBackedAcquisitionClient(
         artifact_root,
         PROTOTYPE_FULLTEXT,
     )
-    runner = SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = SequencedPrototypeRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             workspace,
@@ -2571,7 +2625,7 @@ def test_codex_deepfetch_rejects_owner_artifact_mutated_after_terminal_commit(
     new_public.write_bytes(TAMPERED_FULLTEXT)
     ledger_path = public_root / "papers.json"
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    ledger["papers"]["doi:10.1000/example"]["fulltext_path"] = new_relative
+    ledger["papers"][PROTOTYPE_PAPER_ID]["fulltext_path"] = new_relative
     ledger_path.write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")
     checkpoint_path = next(workspace.glob("runs/*/private/protocol.json"))
     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
@@ -2601,7 +2655,7 @@ def test_codex_deepfetch_rejects_owner_artifact_mutated_after_terminal_commit(
         )
         _execute(restarted)
 
-    assert acquisition.acquire_calls == [("turn-1", "acq-v4-1")]
+    assert acquisition.acquire_calls == [("turn-0", "acq-v4-1")]
 
 
 def test_codex_deepfetch_rejects_a_legacy_acquisition_checkpoint(
@@ -2612,7 +2666,10 @@ def test_codex_deepfetch_rejects_a_legacy_acquisition_checkpoint(
         tmp_path / "owner-artifacts",
         PROTOTYPE_FULLTEXT,
     )
-    runner = SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = SequencedPrototypeRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             workspace,
@@ -2653,7 +2710,10 @@ def test_codex_deepfetch_rejects_checkpoint_proof_not_reissued_by_owner(
         tmp_path / "owner-artifacts",
         PROTOTYPE_FULLTEXT,
     )
-    runner = SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = SequencedPrototypeRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             workspace,
@@ -2693,22 +2753,23 @@ def test_codex_deepfetch_rejects_checkpoint_proof_not_reissued_by_owner(
         )
         _execute(restarted)
 
-    assert acquisition.acquire_calls == [("turn-1", "acq-v4-1")]
+    assert acquisition.acquire_calls == [("turn-0", "acq-v4-1")]
     assert acquisition.query_calls
-    assert set(acquisition.query_calls) == {("turn-1", "acq-v4-1")}
+    assert set(acquisition.query_calls) == {("turn-0", "acq-v4-1")}
 
 
 def test_codex_deepfetch_has_no_hidden_provider_turn_generation_limit_across_restart(
     tmp_path: Path,
 ) -> None:
-    acquisition_turns: list[dict[str, object]] = []
+    acquisition_effects: list[dict[str, object]] = []
     for generation in range(1, 13):
-        turn = copy.deepcopy(PROTOTYPE_ACQUIRE)
-        request = turn["acquisition_request"]
-        assert isinstance(request, dict)
-        request["effect_id"] = f"acq-v4-{generation}"
-        acquisition_turns.append(turn)
-    runner = SequencedPrototypeRunner([*acquisition_turns, PROTOTYPE_FINAL])
+        effect = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
+        effect["effect_id"] = f"acq-v4-{generation}"
+        acquisition_effects.append(effect)
+    runner = SequencedPrototypeRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=acquisition_effects,
+    )
     acquisition = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
     workspace = tmp_path / "provider"
     adapter = _bind_acquisition(
@@ -2723,7 +2784,7 @@ def test_codex_deepfetch_has_no_hidden_provider_turn_generation_limit_across_res
     result = _execute(adapter)
 
     assert result.completion == "complete"
-    assert len(runner.calls) == 14
+    assert len(runner.calls) == 1
     assert [call["effect_id"] for call in acquisition.calls] == [
         f"acq-v4-{generation}" for generation in range(1, 13)
     ]
@@ -2739,22 +2800,21 @@ def test_codex_deepfetch_has_no_hidden_provider_turn_generation_limit_across_res
     replayed = _execute(restarted)
 
     assert replayed == result
-    assert len(runner.calls) == 14
+    assert len(runner.calls) == 1
     assert len(acquisition.calls) == 12
 
 
 def test_codex_deepfetch_cleanup_uses_the_durable_child_operation_registry(
     tmp_path: Path,
 ) -> None:
-    acquisition_turns: list[dict[str, object]] = []
+    acquisition_effects: list[dict[str, object]] = []
     for generation in range(1, 13):
-        turn = copy.deepcopy(PROTOTYPE_ACQUIRE)
-        request = turn["acquisition_request"]
-        assert isinstance(request, dict)
-        request["effect_id"] = f"acq-v4-{generation}"
-        acquisition_turns.append(turn)
+        effect = copy.deepcopy(DEFAULT_ACQUISITION_EFFECT)
+        effect["effect_id"] = f"acq-v4-{generation}"
+        acquisition_effects.append(effect)
     runner = LifecycleSequencedPrototypeRunner(
-        [*acquisition_turns, PROTOTYPE_FINAL]
+        [PROTOTYPE_FINAL],
+        acquisition_effects=acquisition_effects,
     )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -2771,7 +2831,7 @@ def test_codex_deepfetch_cleanup_uses_the_durable_child_operation_registry(
 
     expected_jobs = {
         root_job_ref,
-        *(f"{root_job_ref}:v4-turn:{turn}" for turn in range(14)),
+        f"{root_job_ref}:v4-turn:0",
     }
     assert set(runner.cancelled_jobs) == expected_jobs
     assert set(runner.finished_jobs) == expected_jobs
@@ -2824,7 +2884,7 @@ def test_codex_deepfetch_has_no_hidden_durable_segment_generation_limit(
 
     assert result.completion == "honest_empty"
     assert result.native_session_ref == "native-many-durable-segments"
-    assert len(runner.calls) == 10
+    assert len(runner.calls) == 9
     assert len(
         list(
             workspace.glob(
@@ -2837,7 +2897,10 @@ def test_codex_deepfetch_has_no_hidden_durable_segment_generation_limit(
 def test_codex_deepfetch_replays_the_exact_pending_batch_after_user_login(
     tmp_path: Path,
 ) -> None:
-    runner = SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = SequencedPrototypeRunner(
+        [PROTOTYPE_FINAL, PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     acquisition = WaitingThenReadyAcquisitionClient(
         tmp_path / "owner-artifacts"
     )
@@ -2852,18 +2915,29 @@ def test_codex_deepfetch_replays_the_exact_pending_batch_after_user_login(
     with pytest.raises(DeepFetchUnavailable) as interrupted:
         _execute(adapter)
 
-    assert interrupted.value.code == "deepfetch_acquisition_waiting_user"
+    assert interrupted.value.code == "deepfetch_acquisition_result_invalid"
     assert interrupted.value.durable_outcome == "pending"
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
     checkpoint_path = next((tmp_path / "provider" / "runs").glob("*/private/protocol.json"))
     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    assert checkpoint["phase"] == "pending_acquisition"
-    assert checkpoint["pending_acquisition"]["effect_id"] == "acq-v4-1"
+    assert checkpoint["phase"] == "ready_for_turn"
+    assert checkpoint["acquisition_item_proofs"] == []
 
-    result = _execute(adapter)
+    result = _execute(
+        adapter,
+        replace(
+            _request(),
+            native_session_ref=interrupted.value.native_session_ref,
+            human_request_resume={
+                "effect_id": "hr-login-1",
+                "request_ref": "req-login-1",
+                "phase": "turn-0",
+            },
+        ),
+    )
 
     assert result.completion == "complete"
-    assert len(runner.calls) == 3
+    assert len(runner.calls) == 2
     assert [call["effect_id"] for call in acquisition.calls] == [
         "acq-v4-1",
         "acq-v4-1",
@@ -2875,7 +2949,7 @@ def test_codex_deepfetch_replays_the_exact_pending_batch_after_user_login(
 
     replayed = _execute(adapter)
     assert replayed.completion == "complete"
-    assert len(runner.calls) == 3
+    assert len(runner.calls) == 2
     assert len(acquisition.calls) == 2
 
 
@@ -2883,7 +2957,8 @@ def test_codex_deepfetch_accepts_public_result_without_internal_reader_trace(
     tmp_path: Path,
 ) -> None:
     runner = SequencedPrototypeRunner(
-        [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL],
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
     )
     runner.emit_reader_evidence = False
     adapter = _bind_acquisition(
@@ -2917,7 +2992,10 @@ def test_codex_deepfetch_public_result_and_diagnostics_follow_stdout_children(
                 stdout=completed.stdout + "\n" + "\n".join(json.dumps(event) for event in events),
                 stderr=completed.stderr)
 
-    runner = ChildrenRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL])
+    runner = ChildrenRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     runner.emit_reader_evidence = False
     adapter = _bind_acquisition(CodexDeepFetchAdapter(tmp_path / "provider", process_runner=runner),
         RecordingAcquisitionClient(tmp_path / "owner-artifacts"))
@@ -2946,7 +3024,10 @@ def test_codex_deepfetch_accepts_public_reader_assignment_without_private_ledger
     assignments = workflow["reader_assignments"]
     assert isinstance(assignments, list)
     assignments[0]["reader_agent_ref"] = "/root/reader_agent_1"
-    runner = SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, final])
+    runner = SequencedPrototypeRunner(
+        [final],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     runner.emit_reader_evidence = False
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -3007,7 +3088,10 @@ def test_codex_deepfetch_does_not_bind_result_to_internal_child_identity(
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             tmp_path / "provider",
-            process_runner=DifferentChildRunner([PROTOTYPE_ACQUIRE, final]),
+            process_runner=DifferentChildRunner(
+                [final],
+                acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+            ),
         ),
         RecordingAcquisitionClient(tmp_path / "owner-artifacts"),
     )
@@ -3022,7 +3106,8 @@ def test_codex_deepfetch_ignores_malformed_internal_agent_diagnostics(
     tmp_path: Path,
 ) -> None:
     runner = MalformedReaderTraceRunner(
-        [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL],
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
     )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -3041,7 +3126,8 @@ def test_codex_deepfetch_accepts_completed_close_agent_reader_evidence(
     tmp_path: Path,
 ) -> None:
     runner = SequencedPrototypeRunner(
-        [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL],
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
         terminal_reader_tool="close_agent",
     )
     adapter = _bind_acquisition(
@@ -3062,7 +3148,8 @@ def test_codex_deepfetch_accepts_visible_reader_name_with_verified_native_child(
     tmp_path: Path,
 ) -> None:
     runner = NativeReaderIdentityRunner(
-        [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL],
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
     )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -3082,7 +3169,8 @@ def test_codex_deepfetch_does_not_require_reader_trace_count_match(
     tmp_path: Path,
 ) -> None:
     runner = AdditionalNativeReaderRunner(
-        [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL],
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
     )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -3113,7 +3201,10 @@ def test_codex_deepfetch_rejects_duplicate_visible_reader_names(
             "status": "complete",
         }
     )
-    runner = SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, final])
+    runner = SequencedPrototypeRunner(
+        [final],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     runner.emit_reader_evidence = False
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
@@ -3133,7 +3224,8 @@ def test_codex_deepfetch_deduplicates_wait_and_close_for_one_reader(
     tmp_path: Path,
 ) -> None:
     runner = SequencedPrototypeRunner(
-        [PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL],
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
         emit_close_after_wait=True,
     )
     adapter = _bind_acquisition(
@@ -3162,10 +3254,9 @@ def test_codex_deepfetch_uses_live_web_in_a_dedicated_full_access_root_session(
     assert result.completion == "honest_empty"
     assert result.native_session_ref == "native-web-research-1"
     assert result.web_evidence is not None
-    assert result.web_evidence["search_event_count"] == 2
-    assert result.web_evidence["fetch_event_count"] == 2
-    gate_argv, gate_prompt, gate_timeout = runner.calls[0]
-    argv, prompt, timeout = runner.calls[1]
+    assert result.web_evidence["search_event_count"] == 1
+    assert result.web_evidence["fetch_event_count"] == 1
+    argv, prompt, timeout = runner.calls[0]
     assert argv[:2] == ["codex", "exec"]
     assert "--ignore-user-config" not in argv
     assert "--strict-config" in argv
@@ -3184,24 +3275,10 @@ def test_codex_deepfetch_uses_live_web_in_a_dedicated_full_access_root_session(
     }
     assert {"multi_agent", "plugins", "remote_plugin", "hooks"} <= enabled
     assert argv[argv.index("--model") + 1] == "gpt-6.1-sol"
-    assert gate_argv[-1] == "-"
-    assert gate_timeout is None
-    assert "web_evidence_gate=v1" in gate_prompt
-    assert "Codex 默认工具能力保持可用" in gate_prompt
-    assert "禁止使用 shell" not in gate_prompt
-    assert gate_argv[gate_argv.index("--model") + 1] == "gpt-6.1-sol"
-    gate_config_values = [
-        gate_argv[index + 1]
-        for index, value in enumerate(gate_argv)
-        if value == "--config"
-    ]
-    assert 'model_reasoning_effort="ultra"' in gate_config_values
-    assert "mcp_servers={}" not in gate_config_values
-    assert argv[-3:] == ["resume", result.native_session_ref, "-"]
-    assert "draft_revision=3" in runner.calls[0][1]
-    assert "不得把 Cookie、凭据、浏览器 profile" in prompt
+    assert argv[-1] == "-"
+    assert "draft_revision=3" in prompt
     assert timeout is None
-    schema = runner.schemas[1]
+    schema = runner.schemas[0]
     assert schema["additionalProperties"] is False
     assert set(schema["required"]) == set(PROTOTYPE_EMPTY_FINAL)
     assert adapter.runtime_binding().capability_bindings[-2:] == (
@@ -3293,125 +3370,17 @@ def test_codex_deepfetch_fails_typed_when_live_provider_is_unavailable(
         _execute(adapter)
 
 
-def test_codex_deepfetch_rejects_model_output_without_real_web_tool_events(
-    tmp_path: Path,
-) -> None:
-    runner = WebEvidenceGateRunner(PROTOTYPE_EMPTY_FINAL, gate_fetch=False)
-    adapter = CodexDeepFetchAdapter(tmp_path / "provider", process_runner=runner)
-
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_web_evidence_invalid"):
-        _execute(adapter)
-
-
-def test_codex_deepfetch_web_gate_rejects_search_without_fetch_before_acquisition(
-    tmp_path: Path,
-) -> None:
-    runner = WebEvidenceGateRunner(PROTOTYPE_ACQUIRE, gate_fetch=False)
-    acquisition = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
-    adapter = _bind_acquisition(
-        CodexDeepFetchAdapter(
-            tmp_path / "provider",
-            process_runner=runner,
-        ),
-        acquisition,
-    )
-
-    with pytest.raises(DeepFetchUnavailable) as failure:
-        _execute(adapter)
-
-    assert failure.value.code == "deepfetch_web_evidence_invalid"
-    assert len(runner.calls) == 1
-    assert acquisition.calls == []
-    assert not list((tmp_path / "provider").glob("runs/*/public/papers.json"))
-
-
-def test_codex_deepfetch_web_gate_resumes_the_same_native_session(
-    tmp_path: Path,
-) -> None:
-    runner = WebEvidenceGateRunner(PROTOTYPE_EMPTY_FINAL, gate_fetch=True)
-    adapter = CodexDeepFetchAdapter(
-        tmp_path / "provider",
-        process_runner=runner,
-    )
-
-    result = _execute(adapter)
-
-    assert result.completion == "honest_empty"
-    assert len(runner.calls) == 2
-    gate_argv, gate_prompt, gate_timeout = runner.calls[0]
-    full_argv, full_prompt, full_timeout = runner.calls[1]
-    assert gate_argv[-1] == "-"
-    assert gate_timeout is None
-    assert "web_evidence_gate=v1" in gate_prompt
-    assert full_argv[-3:] == ["resume", result.native_session_ref, "-"]
-    assert "deepfetch_skill_root=" in full_prompt
-    assert full_timeout is None
-    assert result.web_evidence is not None
-    assert result.web_evidence["search_event_count"] == 2
-    assert result.web_evidence["fetch_event_count"] == 2
-
-
-def test_codex_deepfetch_rejects_a_changed_native_session_on_resume(
-    tmp_path: Path,
-) -> None:
-    class ChangedSessionRunner(WebEvidenceGateRunner):
-        def __call__(
-            self, argv: list[str], prompt: str, timeout: float | None
-        ) -> subprocess.CompletedProcess[str]:
-            completed = super().__call__(argv, prompt, timeout)
-            if "web_evidence_gate=v1" in prompt:
-                return completed
-            return subprocess.CompletedProcess(
-                argv,
-                completed.returncode,
-                stdout=completed.stdout.replace(
-                    "native-web-research-1", "native-web-research-2"
-                ),
-                stderr=completed.stderr,
-            )
-
-    runner = ChangedSessionRunner(PROTOTYPE_EMPTY_FINAL, gate_fetch=True)
-    adapter = CodexDeepFetchAdapter(
-        tmp_path / "provider", process_runner=runner
-    )
-
-    with pytest.raises(DeepFetchUnavailable) as failure:
-        _execute(adapter)
-
-    assert failure.value.code == "deepfetch_native_session_changed"
-    assert len(runner.calls) == 2
-    assert runner.calls[1][0][-3:] == [
-        "resume",
-        "native-web-research-1",
-        "-",
-    ]
-
-
 def test_codex_deepfetch_accepts_the_real_open_ref_web_event_shape(
     tmp_path: Path,
 ) -> None:
-    runner = WebEvidenceGateRunner(PROTOTYPE_EMPTY_FINAL, gate_fetch=True)
+    runner = RecordingRunner(PROTOTYPE_EMPTY_FINAL)
     adapter = CodexDeepFetchAdapter(tmp_path / "provider", process_runner=runner)
 
     result = _execute(adapter)
 
     assert result.web_evidence is not None
-    assert result.web_evidence["search_event_count"] == 2
-    assert result.web_evidence["fetch_event_count"] == 2
-
-
-def test_codex_deepfetch_rejects_a_generic_other_event_as_fetch_evidence(
-    tmp_path: Path,
-) -> None:
-    runner = WebEvidenceGateRunner(
-        PROTOTYPE_EMPTY_FINAL,
-        gate_fetch=True,
-        gate_fetch_query="not-a-fetch",
-    )
-    adapter = CodexDeepFetchAdapter(tmp_path / "provider", process_runner=runner)
-
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_web_evidence_invalid"):
-        _execute(adapter)
+    assert result.web_evidence["search_event_count"] == 1
+    assert result.web_evidence["fetch_event_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -3528,7 +3497,7 @@ else:
         'action': {'type': 'search'}}}), flush=True)
     print(json.dumps({'type': 'item.completed', 'item': {
         'id': 'fetch-durable', 'type': 'web_search',
-        'query': 'https://example.org/paper', 'action': {'type': 'other'}}}),
+        'query': 'https://example.org/paper', 'action': {'type': 'open_page'}}}),
         flush=True)
     if 'web_evidence_gate=v1' in prompt:
         result_path.write_text(
@@ -3733,4 +3702,4 @@ result_path.write_text(json.dumps({result!r}), encoding='utf-8')
     )
 
     assert result.native_session_ref == "native-after-early-stop"
-    assert counter_path.read_text(encoding="utf-8") == "3"
+    assert counter_path.read_text(encoding="utf-8") == "2"

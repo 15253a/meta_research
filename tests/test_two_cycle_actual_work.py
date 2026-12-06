@@ -222,8 +222,12 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
         library=discover_literature(graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'])
         shared=next(item for item in library['items'] if {j['question_ref'] for j in item['judgments']} >= {quest['question_ref'],sibling.question_ref})
         for judgment in shared['judgments']:
-            page=read_content(graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'],**judgment['reader']['arguments'])
-            assert page['text']
+            readers=judgment.get('readers') or (
+                [judgment['reader']] if judgment.get('reader',{}).get('operation_id')=='research_memory.content.read' else []
+            )
+            for reader in readers:
+                page=read_content(graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'],**reader['arguments'])
+                assert page['text']
         with runtime._database.read() as c:
             counts={table:c.exec_driver_sql('SELECT count(*) FROM '+table).scalar_one() for table in (
                 'rm_idea_outcome_contents','rm_plan_documents','rg_target_commits','rg_variant_runs',

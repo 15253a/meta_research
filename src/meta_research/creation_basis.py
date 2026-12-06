@@ -71,7 +71,7 @@ class FirstQuestionSynthesisResult:
     content: dict[str, str]
     adapter_kind: str
     companion_native_session_ref: str | None
-    proposal_fork_native_session_ref: str | None
+    proposal_fork_native_session_ref: str | None = None
     revision: dict[str, object] | None = None
     input_identity: object | None = None
     work: object | None = None
@@ -621,7 +621,7 @@ class CreationBasisMemory:
         except Exception as error:
             raise OwnerConflict("creation_reassessment_invalid") from error
 
-    def require_current(self, basis):
+    def require_current(self, basis, *, allow_draft_change: bool = False):
         from meta_research.creation_inputs import CreationInputIdentity, require_identity
         if basis.get("input_identity") is not None:
             identity = CreationInputIdentity.from_dict(basis["input_identity"])
@@ -633,7 +633,11 @@ class CreationBasisMemory:
                     raise OwnerConflict("creation_input_stale")
             from meta_research.creation_inputs import ReadWitness
             live = tuple(ReadWitness(**item["witness"]) for item in basis.get("inherited_evidence", []) if item["kind"] == "live_source")
-            inputs = require_identity(self.workspaces._hc, CreationInputIdentity(identity.anchor, identity.material_set_hash, identity.consumed + live))
+            inputs = require_identity(
+                self.workspaces._hc,
+                CreationInputIdentity(identity.anchor, identity.material_set_hash, identity.consumed + live),
+                allow_draft_change=allow_draft_change,
+            )
             for item in basis.get("inherited_evidence", []):
                 if item["kind"] == "managed_history":
                     source = self._historical_witness(basis, item["witness"], item["selected_material_key"])
@@ -931,26 +935,45 @@ class CreationBasisMemory:
         return {**page, "content": content}
 
     @staticmethod
-    def _retained_original_files(basis, reference_ref):
-        return [{"material_key": item["material_key"], "relative_path": item["relative_path"],
-            "binding": item["binding"], "reader": {"operation": "research_memory.content.read",
-                "source_ref": item["binding"]["version_ref"], "version_ref": item["binding"]["version_ref"]}}
-            for item in basis["sources"] if item["binding"] is not None
-            and item.get("source", {}).get("kind") == "original_file"
-            and item["source"]["reference_ref"] == reference_ref]
+    def _retained_original_files(basis, reference_ref, source_quest_ref=None):
+        files = []
+        for item in basis["sources"]:
+            if (
+                item["binding"] is not None
+                and item.get("source", {}).get("kind") == "original_file"
+                and item["source"]["reference_ref"] == reference_ref
+            ):
+                reader = {
+                    "operation": "research_memory.content.read",
+                    "source_ref": item["binding"]["version_ref"],
+                    "version_ref": item["binding"]["version_ref"],
+                }
+                if source_quest_ref is not None:
+                    reader.setdefault("source_quest_ref", source_quest_ref)
+                files.append(
+                    {
+                        "material_key": item["material_key"],
+                        "relative_path": item["relative_path"],
+                        "binding": item["binding"],
+                        "reader": reader,
+                    }
+                )
+        return files
 
-    def source_views(self, basis):
+    def source_views(self, basis, *, source_quest_ref=None):
         views = []
         for source in basis["sources"]:
             binding = source["binding"]
             reader = ({"operation": "research_memory.content.read", "source_ref": binding["version_ref"], "version_ref": binding["version_ref"]}
                 if binding is not None else {"operation": "research_memory.creation_basis.read", "basis_ref": basis["basis_ref"],
                     "expected_basis_hash": basis["basis_hash"], "view": "source", "material_key": source["material_key"]})
+            if source_quest_ref is not None:
+                reader.setdefault("source_quest_ref", source_quest_ref)
             view = {**source, "reader": reader}
             reference = source.get("reference", {})
             if binding is None and reference.get("source", {}).get("kind") == "directory":
                 view.update(reader=None, read_status="directory_reference",
-                    retained_files=self._retained_original_files(basis, reference["reference_ref"]))
+                    retained_files=self._retained_original_files(basis, reference["reference_ref"], source_quest_ref=source_quest_ref))
             if basis.get("input_identity") is not None:
                 view["coverage"] = {**source["coverage"], "read_ranges": [
                     self.citation_view(basis, item) for item in source["coverage"]["read_ranges"]]}
@@ -1036,7 +1059,7 @@ class CreationBasisMemory:
         return {"relative_root": basis_path.removesuffix("/basis.json"), "manifest": manifest, "context_hash": canonical_hash(manifest)}
 
 
-def read_creation_basis(memory, runtime, collaboration, context, arguments):
+def read_creation_basis(memory, runtime, collaboration, context, arguments, *, advancement_engine=None):
     try:
         basis = memory.creation_bases.query(arguments["basis_ref"], arguments["expected_basis_hash"])
         exact_request_basis = None
@@ -1075,6 +1098,16 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
                 if context.root_kind == "deepfetch":
                     run = runtime.query_deepfetch_run_by_ref(context.run_ref)
                     request = collaboration.query_deepfetch_request(run.request_ref)
+                    if request is None:
+                        ae = (
+                            advancement_engine
+                            if advancement_engine is not None
+                            else getattr(collaboration, "_advancement_engine", None)
+                        )
+                        if ae is not None:
+                            request = ae.query_autonomous_deepfetch_request_by_ref(run.request_ref)
+                    if request is None:
+                        raise OwnerConflict("creation_basis_unbound")
                     exact_request_basis = request.scope.get("creation_basis")
         if exact_request_basis is not None:
             if exact_request_basis != memory.creation_bases.reference(basis):
@@ -1113,7 +1146,8 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
                 entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=min(int(arguments.get("limit", 8192)), 65536))
             # Preserve page offset_unit if supplied (e.g. "utf8_bytes" or "bytes"); default to raw "bytes".
             return {"offset_unit": "bytes", **page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
-        value = {"understanding": memory.creation_bases.understanding_view(basis), "sources": memory.creation_bases.source_views(basis),
+        value = {"understanding": memory.creation_bases.understanding_view(basis),
+            "sources": memory.creation_bases.source_views(basis, source_quest_ref=arguments.get("source_quest_ref")),
             "corrections": basis["corrections"], "search_assessment": basis["search_assessment"],
             "literature_snapshot": basis["literature_snapshot"], "predecessor": basis["predecessor"],
             "applicability": basis.get("applicability"), "inherited_literature": basis.get("inherited_literature", []),
@@ -1127,9 +1161,16 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments):
         raise SemanticMcpError("creation_basis_unbound") from error
 
 
-def creation_basis_operations(memory, runtime, collaboration):
+def creation_basis_operations(memory, runtime, collaboration, *, advancement_engine=None):
     def read(context, arguments):
-        return read_creation_basis(memory, runtime, collaboration, context, arguments)
+        return read_creation_basis(
+            memory,
+            runtime,
+            collaboration,
+            context,
+            arguments,
+            advancement_engine=advancement_engine,
+        )
     return (SemanticOperation(semantic_operation_id="research_memory.creation_basis.read", owning_module="research_memory",
         description="Read the exact authorized existing-work basis, source or prior literature. Companion may pass source_quest_ref for another currently HC-authorized Quest. Applicability distinguishes retained claims, changed scope and unresolved creation limits. Protected reassessment can read only its exact historical predecessor. DeepFetch can read its bound basis and exact prior snapshots with view=literature and snapshot_ref; reuse never creates a new run or snapshot binding. Unselected or linked historical bytes may be unavailable. Imported work retains external provenance.",
         input_schema={"type": "object", "additionalProperties": False, "properties": {

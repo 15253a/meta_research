@@ -3,9 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from meta_research.asset_lifecycle_operations import reconcile_asset_intake
 from meta_research.research_content import research_content_operations
 from meta_research.root_resident_mcp import RootResidentMcpChannels, RootResidentMcpError
-from meta_research.semantic_mcp import SemanticMcpGateway
+from meta_research.semantic_mcp import SemanticMcpGateway, SemanticOperation
 from test_public_bundle_stage import _bundle_runtime, _prepare_bundle_request
 from test_research_datasets import _asset
 from test_tool_contract_alignment import _channel, _call
@@ -40,29 +41,65 @@ def test_resident_preserves_owner_rejection_and_continues_original_scope(monkeyp
             idempotency_key="protected-origin")
         scope = {key: getattr(run, key) for key in (
             "run_ref", "attempt_ref", "root_session_ref", "fence_ref", "runtime_binding_hash")}
-        gateway = SemanticMcpGateway(research_content_operations(
-            research_graph=graph, research_memory=memory,
-            agent_runtime=runtime.owners.agent_runtime))
+        operations = (
+            *research_content_operations(
+                research_graph=graph,
+                research_memory=memory,
+                agent_runtime=runtime.owners.agent_runtime,
+                human_collaboration=runtime.owners.human_collaboration,
+            ),
+            SemanticOperation(
+                semantic_operation_id="effects.reconcile",
+                owning_module="harness",
+                description="Unified pure read-only effect reconciliation.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "operation_id": {"type": "string", "minLength": 1},
+                        "effect_id": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["operation_id", "effect_id"],
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object"},
+                access_mode="reconcile",
+                handler=lambda context, arguments: reconcile_asset_intake(
+                    memory,
+                    runtime.owners.agent_runtime,
+                    context=context,
+                    effect_id=str(arguments["effect_id"]),
+                ),
+            ),
+        )
+        gateway = SemanticMcpGateway(operations)
         channel = _channel(gateway, scope, root_kind="bundle")
         channels, credentials = _resident(monkeypatch, gateway, channel, scope,
-            "research_memory.assets.retire")
+            "research_memory.assets.intake")
         lifecycle = _call(gateway, channel, "research_memory.assets.lifecycle",
             {"version_ref": binding.version_ref})["structuredContent"]
-        arguments = {"version_ref": binding.version_ref, "expected_revision": lifecycle["revision"],
-            "expected_reference_revision": lifecycle["reference_revision"],
-            "explanation": "Retain research while testing diagnostics.",
-            "low_value": True, "obsolete": True, "incorrect": True,
-            "impact_understood": True, "has_explanation_value": False,
-            "effect_id": "original-retirement-effect"}
+        assert lifecycle["reference_revision"] >= 1
+        arguments = {
+            "effect_id": "original-intake-effect",
+            "intake": {
+                "source_kind": "local_path",
+                "custody_mode": "managed",
+                "display_name": "missing.txt",
+                "source": {
+                    "kind": "workspace",
+                    "workspace_ref": "wrong-workspace",
+                    "path": "missing.txt",
+                },
+            },
+        }
         with pytest.raises(RootResidentMcpError) as caught:
             channels.call_operation(**credentials, arguments=arguments)
-        assert caught.value.code == "asset_retirement_blocked"
-        assert caught.value.details["reasons"] == ["active_references"]
-        assert caught.value.details["active_reference_refs"]
-        assert caught.value.details["observed_reference_revision"] == lifecycle["reference_revision"]
-        credentials["operation_id"] = "research_memory.assets.retire.reconcile"
-        assert channels.call_operation(**credentials, arguments=arguments) == {
-            "status": "not_found", "result": None}
+        assert caught.value.code == "workspace_not_visible"
+        assert caught.value.details["correction"]
+        credentials["operation_id"] = "effects.reconcile"
+        assert channels.call_operation(**credentials, arguments={
+            "operation_id": "research_memory.assets.intake",
+            "effect_id": "original-intake-effect",
+        }) == {"status": "not_found", "result": None}
         credentials["operation_id"] = "research_memory.content.read"
         assert channels.call_operation(**credentials, arguments={
             "source_ref": binding.version_ref, "version_ref": binding.version_ref})["text"]
@@ -105,54 +142,6 @@ def test_resident_distinguishes_protocol_auth_and_unavailable(monkeypatch, statu
         assert caught.value.details["effect_id"] == "original-effect"
         assert caught.value.details["effect_state"] == "unknown"
         assert "reconcile" in caught.value.details["correction"]
-
-
-def test_bundle_conflict_preserves_reason_then_reconciles_original_proposal(tmp_path):
-    from dataclasses import replace
-    from meta_research.bundle_exhaustion import BundleExhaustionProposal
-    from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
-    from test_bundle_exhaustion_owner import _ExhaustionBundleSkill, _advance_to_evidence
-
-    runtime = _bundle_runtime(tmp_path / "exhaustion", bundle_skill_provider=_ExhaustionBundleSkill())
-    try:
-        request, run, evidence = _advance_to_evidence(runtime)
-        graph = runtime.owners.research_graph
-        accepted = request.accepted_formal_plan
-        formal = graph.accept_formal_plan_content(formal_plan_ref=accepted.formal_plan_ref,
-            idempotency_key="diagnostic-formal-content")
-        proposal = BundleExhaustionProposal(
-            proposal_identity="diagnostic-proposal", stage_run_request_ref=request.request_ref,
-            stage_run_request_receipt_ref=request.receipt.receipt_ref,
-            stage_run_request_receipt_hash=request.receipt.payload_hash,
-            cycle_ref=request.cycle_ref, epoch=request.epoch, run_ref=run.run_ref,
-            attempt_ref=run.attempt_ref, root_session_ref=run.root_session_ref,
-            execution_fence_ref=run.fence_ref, context_pack_ref=request.context_pack_ref,
-            context_pack_hash=request.context_pack_hash, formal_plan_ref=formal.formal_plan_ref,
-            formal_plan_content_hash=formal.plan_document_hash, formal_plan_content_receipt=formal.receipt,
-            evidence_ref=evidence.evidence_ref, evidence_hash=evidence.evidence.evidence_hash,
-            evidence_receipt=evidence.receipt)
-        gateway = create_semantic_owner_gateway(research_graph=graph,
-            advancement_engine=runtime.owners.advancement_engine,
-            research_memory=runtime.owners.research_memory, agent_runtime=runtime.owners.agent_runtime,
-            human_collaboration_snapshot=runtime.owners.human_collaboration.query_snapshot)
-        scope = {key: getattr(run, key) for key in (
-            "run_ref", "attempt_ref", "root_session_ref", "fence_ref", "runtime_binding_hash")}
-        operations = ("advancement_engine.bundle_exhaustion.submit", "advancement_engine.bundle_exhaustion.reconcile")
-        channel = _channel(gateway, scope, root_kind="bundle", operation_ids=operations)
-        original = {"effect_id": proposal.proposal_identity, "proposal": proposal.as_dict()}
-        submitted = _call(gateway, channel, operations[0], original)
-        assert submitted["isError"] is False, submitted
-        assert submitted["structuredContent"]["status"] == "accepted", submitted
-        changed = {**original, "proposal": replace(proposal, evidence_hash="f" * 64).as_dict()}
-        for operation in operations:
-            rejected = _call(gateway, channel, operation, changed)
-            assert rejected["isError"] is True
-            assert rejected["structuredContent"]["code"] == "bundle_exhaustion_proposal_conflict"
-            assert "original" in rejected["structuredContent"]["details"]["correction"].lower()
-        recovered = _call(gateway, channel, operations[1], original)
-        assert recovered["structuredContent"] == submitted["structuredContent"]
-    finally:
-        runtime.close()
 
 
 def test_deepfetch_host_failure_diagnostics_survive_worker_and_restart(tmp_path):

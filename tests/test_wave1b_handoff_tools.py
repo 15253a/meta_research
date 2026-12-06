@@ -396,7 +396,7 @@ def test_d9_check_result_validates_second_formal_run(tmp_path, monkeypatch, caps
         "required_metric_keys": ["effect"],
         "optional_metric_keys": [],
     }
-    assert check_result_main(["--check-result", canonical_json(protocol)]) == 0
+    assert check_result_main(["--check-result", canonical_json(protocol)]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "metric_key_mismatch"
     assert out["run_key"] == "run-2"
@@ -413,7 +413,6 @@ def test_d9_reasoning_skill_direct_candidate_completion_without_prior_human_requ
     text_body = skill_path.read_text(encoding="utf-8")
     assert "CandidateCompletion" in text_body
     assert "human_request.open" in text_body
-    assert "直接提交" in text_body
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +430,7 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
     try:
         gateway = runtime.harnesses._gateway
         all_ops = list(gateway._operations.values())
-        assert len(all_ops) >= 95
+        assert len(all_ops) >= 50
 
         # 1. Zero bad summaries & zero Companion-only pollution across ALL registered operations.
         for op in all_ops:
@@ -441,14 +440,14 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
             assert not summary.startswith("Companion may"), f"Companion pollution: {op.semantic_operation_id} -> {summary!r}"
             assert "Companion may" not in summary, f"Companion pollution: {op.semantic_operation_id} -> {summary!r}"
 
-        # 2. T2: Distinct descriptions across all 7 research_memory.assets.* operations.
+        # 2. T2: Distinct descriptions across all 3 surviving research_memory.assets.* operations.
         asset_descs = {
             op.semantic_operation_id: op.description
             for op in all_ops
             if op.semantic_operation_id.startswith("research_memory.assets.")
         }
-        assert len(asset_descs) == 7
-        assert len(set(asset_descs.values())) == 7, "assets.* operations still share copy-pasted descriptions"
+        assert len(asset_descs) == 3
+        assert len(set(asset_descs.values())) == 3, "assets.* operations still share copy-pasted descriptions"
 
         # 3. RG1: All 6 RG entries visible in initial common_operations & overview.
         rg_six = {
@@ -459,16 +458,7 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
             "research_graph.literature.page",
             "human_interaction.read",
         }
-        hidden_plumbing = {
-            "advancement_engine.bundle_stage_run.observe",
-            "agent_runtime.bundle_run_binding.observe",
-            "research_graph.target_launch_request.read",
-            "agent_runtime.target_frontier.read",
-            "agent_runtime.bundle_inbox.read",
-            "agent_runtime.target_work.request",
-            "advancement_engine.bundle_exhaustion.submit",
-            "research_memory.implementation_content.accept",
-            "research_memory.implementation_content.read",
+        hidden_probes = {
             "advancement_engine.snapshot.read",
             "agent_runtime.snapshot.read",
             "human_collaboration.snapshot.read",
@@ -477,6 +467,20 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
             "agent_runtime.host_compute.observe",
             "research_graph.quest_receipt.verify",
         }
+        deleted_ops = {
+            "advancement_engine.bundle_stage_run.observe",
+            "agent_runtime.bundle_run_binding.observe",
+            "research_graph.target_launch_request.read",
+            "agent_runtime.target_frontier.read",
+            "agent_runtime.bundle_inbox.read",
+            "agent_runtime.target_work.request",
+            "research_memory.implementation_content.accept",
+            "research_memory.implementation_content.read",
+            "research_memory.reasoning_evidence.read",
+            "research_graph.plan_evidence.page",
+            "research_memory.plan_evidence.read",
+        }
+        assert not ({op.semantic_operation_id for op in all_ops} & deleted_ops)
 
         for role in ("idea", "plan", "bundle", "target", "reasoning", "companion"):
             conn, _ = gateway.issue_channel(
@@ -497,7 +501,7 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
                 common_ids = {item["operation_id"] for item in first_packet["common_operations"]}
                 assert rg_six <= common_ids, f"{role} missing RG entries in common_operations: {rg_six - common_ids}"
 
-                # Default catalog operations: 0 uncallable, 0 reconcile, 0 hidden plumbing.
+                # Default catalog operations: 0 uncallable, 0 reconcile, 0 hidden probes.
                 _, page_resp = gateway.dispatch(
                     conn.token,
                     {
@@ -515,15 +519,15 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
                 ids = {item["operation_id"] for item in items}
                 assert all(item["callable_in_current_session"] is True for item in items), role
                 assert all(item["access_mode"] != "reconcile" for item in items), role
-                assert not (ids & hidden_plumbing), (role, ids & hidden_plumbing)
+                assert not (ids & hidden_probes), (role, ids & hidden_probes)
                 assert rg_six <= ids
-                assert len(items) < len(ROOT_AGENT_SEMANTIC_OPERATION_IDS[role]) - 20, (
+                assert len(items) < len(ROOT_AGENT_SEMANTIC_OPERATION_IDS[role]), (
                     role,
                     len(items),
                     len(ROOT_AGENT_SEMANTIC_OPERATION_IDS[role]),
                 )
 
-                # Explicit view="all_contracts" still exposes full registered contracts (including reconcile & cross-role).
+                # Explicit view="all_contracts" exposes granted contracts (reconcile & exact readers) without probes.
                 _, all_resp = gateway.dispatch(
                     conn.token,
                     {
@@ -538,7 +542,12 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
                 )
                 assert all_resp["result"]["isError"] is False
                 all_items = all_resp["result"]["structuredContent"]["items"]
-                assert any(item["access_mode"] == "reconcile" for item in all_items)
+                all_ids = {item["operation_id"] for item in all_items}
+                assert not (all_ids & hidden_probes), (role, all_ids & hidden_probes)
+                if role == "companion":
+                    assert all(item["access_mode"] != "reconcile" for item in all_items)
+                else:
+                    assert any(item["access_mode"] == "reconcile" for item in all_items)
                 print(
                     f"GATEWAY_METRIC role={role} default_visible={len(items)} "
                     f"all_contracts={len(all_items)} common_ops={len(common_ids)}"
@@ -548,42 +557,29 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
 
         # 4. T2 schema defaults check on live ProductionRuntime gateway.
         schemas = {op.semantic_operation_id: op.input_schema for op in all_ops}
-        assert set(schemas["research_memory.reasoning_evidence.read"]["properties"]) >= {"offset", "limit", "max_bytes"}
-        assert schemas["research_graph.plan_evidence.page"].get("required", []) == []
-        assert schemas["research_graph.plan_evidence.page"]["properties"]["offset"]["default"] == 0
-        assert schemas["research_graph.plan_evidence.page"]["properties"]["limit"]["default"] == 32
-        assert schemas["research_memory.plan_evidence.read"]["properties"]["offset"]["default"] == 0
-        assert schemas["research_memory.plan_evidence.read"]["properties"]["limit"]["default"] == 8192
-        assert set(schemas["research_memory.stage_context.read"]["required"]) == {"source"}
+        assert set(schemas["research_memory.stage_context.read"]["required"]) == {"context_pack_ref", "source"}
         assert "offset" not in schemas["research_memory.stage_context.read"]["required"]
         assert "limit" not in schemas["research_memory.stage_context.read"]["required"]
         assert "path" not in schemas["research_memory.stage_context.read"]["required"]
         assert set(schemas["research_memory.research_notes.read"].get("required", [])) == {"source"}
         assert "offset" not in schemas["research_memory.research_notes.read"].get("required", [])
         assert "limit" not in schemas["research_memory.research_notes.read"].get("required", [])
-        assert schemas["agent_runtime.bundle_inbox.read"].get("required", []) == []
         print(f"GATEWAY_SUMMARY_TOTAL total_ops={len(all_ops)} bad_summaries=0 companion_pollution=0")
     finally:
         runtime.close()
 
 
 # ---------------------------------------------------------------------------
-# T2: Bounded reasoning_evidence.read & safe default offset/limit on readers
+# T2: Safe default offset/limit on stage_context.read & research_notes.read
 # ---------------------------------------------------------------------------
 
 
 def test_t2_reasoning_evidence_bounded_and_readers_have_safe_defaults(tmp_path):
     from meta_research.semantic_mcp import SemanticMcpGateway
-    from meta_research.semantic_owner_gateway import _reasoning_operations, _plan_evidence_operations
 
-    huge_closures = [
-        {"target_commit_ref": f"tc:{i}", "payload": "x" * 3000}
-        for i in range(25)
-    ]
     pack = {
         "question_literature_input": {"kind": "none", "records": [{"title": "p" * 1000} for _ in range(20)]},
         "plan_evidence_input": {"kind": "accepted", "notes": "n" * 20000},
-        "accepted_target_commit_closures": huge_closures,
     }
     request = SimpleNamespace(
         request_ref="req:r1",
@@ -599,66 +595,35 @@ def test_t2_reasoning_evidence_bounded_and_readers_have_safe_defaults(tmp_path):
     )
     ae = SimpleNamespace(
         query_reasoning_stage_request=Mock(return_value=request),
-        query_plan_stage_request=Mock(return_value=request),
-        query_idea_stage_request=Mock(return_value=request),
     )
     ar = SimpleNamespace(
         verify_root_agent_runtime_scope=Mock(),
-        verify_reasoning_runtime_scope=Mock(),
-        query_managed_run=Mock(side_effect=lambda ref: {
-            "run_kind": "reasoning_stage" if ref == "run:1" else "plan_stage",
+        query_managed_run=Mock(return_value={
+            "run_kind": "reasoning_stage",
             "cycle_ref": "cycle:1",
             "attempt_ref": "att:1",
             "root_session_ref": "sess:1",
             "fence_ref": "fence:1",
         }),
         query_reasoning_stage_run=Mock(return_value=run),
-        query_plan_stage_run=Mock(return_value=SimpleNamespace(**{**vars(run), "run_ref": "run:p1"})),
-        query_idea_stage_run=Mock(return_value=run),
     )
-    rg = SimpleNamespace(
-        query_plan_evidence_page=Mock(return_value=({"offset": 0, "limit": 32, "next_offset": None}, ())),
+    rg = SimpleNamespace()
+    rm = SimpleNamespace(
+        query_question_research_notes=Mock(return_value={
+            "offset": 0, "limit": 12, "next_offset": None, "versions": [],
+        }),
     )
-    rm = SimpleNamespace()
-    ops = (
-        *_reasoning_operations(advancement_engine=ae, agent_runtime=ar),
-        *_plan_evidence_operations(advancement_engine=ae, agent_runtime=ar, research_graph=rg, research_memory=rm),
-        *stage_context_operations(advancement_engine=ae, agent_runtime=ar, research_graph=rg, research_memory=rm),
+    gateway = SemanticMcpGateway(
+        stage_context_operations(advancement_engine=ae, agent_runtime=ar, research_graph=rg, research_memory=rm)
     )
-    gateway = SemanticMcpGateway(ops)
 
-    # 1. reasoning_evidence.read with default {} is bounded <= 16KB and paginated.
     conn_r, _ = gateway.issue_channel(
         run_ref="run:1", attempt_ref="att:1", root_session_ref="sess:1", fence_ref="fence:1",
         capability_binding_hash="b" * 64, operation_ids=gateway.operation_ids,
         root_kind="reasoning", phase="primary",
     )
-    _, resp = gateway.dispatch(
-        conn_r.token,
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "research_memory.reasoning_evidence.read", "arguments": {},
-        }},
-    )
-    assert resp["result"]["isError"] is False, resp
-    sc = resp["result"]["structuredContent"]
-    assert len(canonical_json(sc).encode("utf-8")) <= 16384 + 2048
-    assert sc["total_target_commits"] == 25
-    assert sc["next_offset"] is not None
-    assert sc["next_offset"] > 0
-    # Continuation page advances cleanly with offset.
-    _, resp_p2 = gateway.dispatch(
-        conn_r.token,
-        {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
-            "name": "research_memory.reasoning_evidence.read",
-            "arguments": {"offset": sc["next_offset"], "limit": 5, "max_bytes": 16384},
-        }},
-    )
-    assert resp_p2["result"]["isError"] is False, resp_p2
-    sc2 = resp_p2["result"]["structuredContent"]
-    assert sc2["offset"] == sc["next_offset"]
-    assert len(canonical_json(sc2).encode("utf-8")) <= 16384 + 2048
 
-    # 2. stage_context.read omitting path/offset/limit works with safe defaults, while context_pack_ref remains required.
+    # 1. stage_context.read omitting path/offset/limit works with safe defaults, while context_pack_ref remains required.
     _, sc_resp = gateway.dispatch(
         conn_r.token,
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
@@ -668,6 +633,7 @@ def test_t2_reasoning_evidence_bounded_and_readers_have_safe_defaults(tmp_path):
     )
     assert sc_resp["result"]["isError"] is False, sc_resp
     assert sc_resp["result"]["structuredContent"]["offset"] == 0
+    assert sc_resp["result"]["structuredContent"]["offset_unit"] == "utf8_bytes"
 
     # Missing context_pack_ref STILL fails closed.
     _, sc_bad = gateway.dispatch(
@@ -679,28 +645,18 @@ def test_t2_reasoning_evidence_bounded_and_readers_have_safe_defaults(tmp_path):
     )
     assert sc_bad["result"]["isError"] is True
 
-    # 3. plan_evidence.page omitting offset/limit succeeds with safe defaults.
-    plan_pack = {**pack, "evidence_catalog": []}
-    request_p = SimpleNamespace(
-        request_ref="req:p1", cycle_ref="cycle:1", context_pack_ref="ctx:p1",
-        context_pack_hash=canonical_hash(plan_pack), context_pack=plan_pack,
-        accepted_question=request.accepted_question,
-    )
-    ae.query_plan_stage_request.return_value = request_p
-    conn_p, _ = gateway.issue_channel(
-        run_ref="run:p1", attempt_ref="att:1", root_session_ref="sess:1", fence_ref="fence:1",
-        capability_binding_hash="b" * 64, operation_ids=gateway.operation_ids,
-        root_kind="plan", phase="primary",
-    )
-    _, pe_resp = gateway.dispatch(
-        conn_p.token,
+    # 2. research_notes.read omitting path/offset/limit works with safe defaults and requires context_pack_ref on stage.
+    _, rn_resp = gateway.dispatch(
+        conn_r.token,
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-            "name": "research_graph.plan_evidence.page", "arguments": {},
+            "name": "research_memory.research_notes.read",
+            "arguments": {"context_pack_ref": "ctx:r1", "source": "research_notes"},
         }},
     )
-    assert pe_resp["result"]["isError"] is False, pe_resp
-    rg.query_plan_evidence_page.assert_called_once_with(
-        quest_ref="quest:1", question_ref="q:1", offset=0, limit=32
+    assert rn_resp["result"]["isError"] is False, rn_resp
+    assert rn_resp["result"]["structuredContent"]["offset"] == 0
+    rm.query_question_research_notes.assert_called_once_with(
+        quest_ref="quest:1", question_ref="q:1", offset=0
     )
 
 
@@ -853,7 +809,7 @@ def test_ws1_workspace_kind_purpose_and_mounted_materials_limit_8(tmp_path):
         conn.execute(
             text(
                 "CREATE TABLE hc_work_material_references ("
-                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT)"
+                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT, visible_to_agents INTEGER DEFAULT 1)"
             )
         )
         for i in range(10):
@@ -871,7 +827,7 @@ def test_ws1_workspace_kind_purpose_and_mounted_materials_limit_8(tmp_path):
             )
             conn.execute(
                 text(
-                    "INSERT INTO hc_work_material_references VALUES (:ref, :sub, 0, :sel)"
+                    "INSERT INTO hc_work_material_references VALUES (:ref, :sub, 0, :sel, 1)"
                 ),
                 {
                     "ref": f"material:{i:02d}",
@@ -923,7 +879,7 @@ def test_ws1_workspace_kind_purpose_and_mounted_materials_limit_8(tmp_path):
     assert "验证事件相关生理特征提取" in by_ws["ws:stage"]["purpose"]
 
     # Mounted server materials default paginated at limit=8 with next_offset=8!
-    marker = "Mounted server materials (persistent read-only references, directly accessible on host or via research_workspace.materials.*): "
+    marker = 'Mounted server materials (persistent read-only references, directly accessible on host or via human_interaction.read with entry_kind="materials"): '
     mounted_line = next(line for line in prompt.splitlines() if line.startswith(marker))
     mounted_items = json.loads(mounted_line.split(marker, 1)[1])
     assert len(mounted_items) == 8
@@ -932,7 +888,8 @@ def test_ws1_workspace_kind_purpose_and_mounted_materials_limit_8(tmp_path):
     page_info = json.loads(page_line.split(page_marker, 1)[1])
     assert page_info["total_count"] == 10
     assert page_info["next_offset"] == 8
-    assert page_info["reader"]["arguments"] == {"offset": 0, "limit": 50}
+    assert page_info["reader"]["operation_id"] == "human_interaction.read"
+    assert page_info["reader"]["arguments"] == {"entry_kind": "materials", "limit": 50}
 
     # Full access via offset pagination still returns the remaining 2 items!
     page2 = ws._mounted_material_page(stage_loc, offset=8, limit=8)
@@ -1106,7 +1063,6 @@ def test_d8b_deepfetch_reconciles_empty_external_mcp_and_rejects_missing_nonempt
             runtime_binding_hash=binding_hash,
             expected_native_session_ref=None,
             enforce_native_session_ref=False,
-            expected_web_gate=False,
             resident_phase="turn-0",
         )
 
@@ -1130,7 +1086,7 @@ def test_ws1_resume_runtime_conditions_tracks_mounted_materials_page_changes():
 
     marker = (
         "Mounted server materials (persistent read-only references, directly accessible on host "
-        "or via research_workspace.materials.*): "
+        'or via human_interaction.read with entry_kind="materials"): '
     )
     page_marker = "Mounted server materials page: "
 
@@ -1154,8 +1110,8 @@ def test_ws1_resume_runtime_conditions_tracks_mounted_materials_page_changes():
                     "limit": 8,
                     "next_offset": 8,
                     "reader": {
-                        "operation": "research_workspace.materials.discover",
-                        "arguments": {"offset": 0, "limit": 50},
+                        "operation_id": "human_interaction.read",
+                        "arguments": {"entry_kind": "materials", "limit": 50},
                     },
                 })
             )
@@ -1170,7 +1126,7 @@ def test_ws1_resume_runtime_conditions_tracks_mounted_materials_page_changes():
     assert delta_8_to_9.startswith("挂载材料授权更新=")
     payload_9 = json.loads(delta_8_to_9.split("=", 1)[1])
     assert payload_9["mounted_materials_page"]["total_count"] == 9
-    assert payload_9["mounted_materials_page"]["reader"]["arguments"] == {"offset": 0, "limit": 50}
+    assert payload_9["mounted_materials_page"]["reader"]["arguments"] == {"entry_kind": "materials", "limit": 50}
 
     # (b) 9 -> 9 unchanged (even after an unrelated time-only update) emits ""!
     time_only = '当前运行条件更新={"research_time":{"used_seconds":42}}'
@@ -1225,7 +1181,7 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
         conn.execute(
             text(
                 "CREATE TABLE hc_work_material_references ("
-                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT)"
+                "reference_ref TEXT, submission_ref TEXT, ordinal INTEGER, selection_json TEXT, visible_to_agents INTEGER DEFAULT 1)"
             )
         )
         conn.execute(
@@ -1246,7 +1202,7 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
             text("INSERT INTO hc_work_material_roots VALUES ('sub:ws', 'ws:stage')")
         )
         conn.execute(
-            text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:ws', 0, :sel)"),
+            text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:ws', 0, :sel, 1)"),
             {"ref": ws_scoped_ref, "sel": canonical_json({"absolute_path": "/data/ws.csv", "kind": "file"})},
         )
         # Single submission with 10 files sharing identical created_at=10.0 and ordinals 0..9.
@@ -1262,7 +1218,7 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
         )
         for ordinal, ref in enumerate(ordered_refs):
             conn.execute(
-                text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:batch10', :ord, :sel)"),
+                text("INSERT INTO hc_work_material_references VALUES (:ref, 'sub:batch10', :ord, :sel, 1)"),
                 {
                     "ref": ref,
                     "ord": ordinal,
@@ -1295,7 +1251,8 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
         next(line for line in prompt.splitlines() if line.startswith(page_marker)).split(page_marker, 1)[1]
     )
     reader_args = page_info["reader"]["arguments"]
-    assert reader_args == {"offset": 0, "limit": 50}
+    assert page_info["reader"]["operation_id"] == "human_interaction.read"
+    assert reader_args == {"entry_kind": "materials", "limit": 50}
 
     class _Owner(WorkMaterialsMixin):
         def __init__(self):
@@ -1316,7 +1273,8 @@ def test_ws1_discover_work_materials_reader_preserves_all_ordinals_with_workspac
     owner = _Owner()
     discovered = owner.discover_work_materials(
         context=SimpleNamespace(phase="primary"),
-        **reader_args,
+        offset=0,
+        limit=reader_args["limit"],
     )
     returned_refs = [item["reference_ref"] for item in discovered["references"]]
     assert len(returned_refs) == len(set(returned_refs)) == 11
@@ -1508,7 +1466,7 @@ def test_d9_check_result_aligns_status_with_matching_failure_and_checks_failed_e
         "required_metric_keys": ["effect"],
         "optional_metric_keys": [],
     }
-    assert check_result_main(["--check-result", canonical_json(protocol)]) == 0
+    assert check_result_main(["--check-result", canonical_json(protocol)]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "metric_key_mismatch"
     assert out["run_key"] == "run-2"
@@ -1524,7 +1482,7 @@ def test_d9_check_result_aligns_status_with_matching_failure_and_checks_failed_e
     # and run-2 (executed, second) has metric_key_mismatch -> top-level status & run_key align to run-2.
     document["formal_runs"][0]["evaluations"][0]["status"] = "executed"
     draft.write_text(canonical_json(document), encoding="utf-8")
-    assert check_result_main(["--check-result", canonical_json(protocol)]) == 0
+    assert check_result_main(["--check-result", canonical_json(protocol)]) == 1
     out2 = json.loads(capsys.readouterr().out)
     assert out2["status"] == "metric_key_mismatch"
     assert out2["run_key"] == "run-2"

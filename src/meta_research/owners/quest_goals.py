@@ -18,7 +18,9 @@ from meta_research.quest_goal import (
     GOAL_DIRECTION_SCHEMA_REF,
     GOAL_REVISION_RECEIPT_KIND,
     EvolutionDecision,
+    EvolutionSubmission,
     ResearchRoot,
+    WorkDecision,
     WorkHandle,
     parse_evolution_decision,
     parse_research_root,
@@ -446,6 +448,36 @@ class QuestGoalOwnerMixin:
             "work": work,
         }
 
+    def reconcile_quest_goal_evolution(
+        self,
+        *,
+        quest_ref: str,
+        run_ref: str,
+        effect_id: str,
+    ) -> dict[str, object] | None:
+        _required_ref(quest_ref, "quest_goal_quest_invalid")
+        _required_ref(run_ref, "goal_evolution_run_invalid")
+        _required_ref(effect_id, "goal_evolution_effect_invalid", maximum=128)
+        effect_key = _goal_effect_key(
+            quest_ref=quest_ref,
+            run_ref=run_ref,
+            effect_id=effect_id,
+        )
+        with self._database.read() as connection:
+            row = connection.execute(
+                text("SELECT * FROM rg_goal_evolution_effects WHERE effect_key=:effect_key"),
+                {"effect_key": effect_key},
+            ).first()
+        if row is None:
+            return None
+        try:
+            receipt = decoded_object(row.receipt_json)
+        except (TypeError, ValueError) as error:
+            raise OwnerConflict("goal_evolution_effect_invalid") from error
+        if canonical_hash(receipt) != row.receipt_hash:
+            raise OwnerConflict("goal_evolution_effect_conflict")
+        return {**receipt, "replayed": True}
+
     def evolve_quest_goal(
         self,
         *,
@@ -453,7 +485,7 @@ class QuestGoalOwnerMixin:
         quest_ref: str,
         direction_cut: dict[str, object],
         effect_id: str,
-        decision: EvolutionDecision,
+        decision: EvolutionSubmission | EvolutionDecision,
         reconcile: bool = False,
     ) -> dict[str, object]:
         _required_ref(effect_id, "goal_evolution_effect_invalid", maximum=128)
@@ -463,20 +495,18 @@ class QuestGoalOwnerMixin:
             or direction_cut.get("quest_ref") != quest_ref
         ):
             raise OwnerConflict("goal_direction_cut_invalid")
+        is_submission = isinstance(decision, EvolutionSubmission)
         command = {
             "quest_ref": quest_ref,
             "author": author.as_dict(),
             "direction_cut": direction_cut,
             "decision": decision.as_dict(),
         }
-        effect_key = "goal_evolution_effect_" + canonical_hash(
-            {
-                "root_kind": author.kind,
-                "run_ref": author.run_ref,
-                "operation_ref": author.operation_ref,
-                "effect_id": effect_id,
-            }
-        )[:64]
+        effect_key = _goal_effect_key(
+            quest_ref=quest_ref,
+            run_ref=author.run_ref,
+            effect_id=effect_id,
+        )
         preverified_assets: dict[str, tuple[object | None, OwnerConflict | None]] = {}
         if not reconcile:
             memory = getattr(self, "_quest_goal_research_memory", None)
@@ -524,33 +554,43 @@ class QuestGoalOwnerMixin:
                 quest_ref=quest_ref,
                 revision_ref=head.current_revision_ref,
             )
-            current_work = work_basis(
-                self._quest_goal_work_in_transaction(
-                    connection, quest_ref=quest_ref, author=author
-                )
+            live_handles = self._quest_goal_work_in_transaction(
+                connection, quest_ref=quest_ref, author=author
             )
+            current_work = work_basis(live_handles)
             if (
                 current is None
                 or direction_cut.get("goal") != current
-                or direction_cut.get("conditions") != current_conditions
-                or direction_cut.get("work") != current_work
                 or decision.expected_revision != head.current_revision_ref
+            ):
+                raise OwnerConflict("goal_evolution_basis_stale")
+            if not is_submission and (
+                direction_cut.get("conditions") != current_conditions
+                or direction_cut.get("work") != current_work
                 or decision.conditions_basis != current_conditions["basis_ref"]
                 or decision.work_basis != current_work["basis_ref"]
                 or decision.conditions.get("runtime_conditions_ref")
                 != current_conditions["runtime_conditions"]["revision"]
             ):
                 raise OwnerConflict("goal_evolution_basis_stale")
-            decisions = {item.work.work_ref: item for item in decision.arrangements}
-            handles = {item.work_ref: item for item in self._quest_goal_work_in_transaction(
-                connection, quest_ref=quest_ref, author=author
-            )}
-            if set(decisions) != set(handles) or any(
-                item.work != handles[work_ref]
-                for work_ref, item in decisions.items()
-            ):
-                raise OwnerConflict("goal_work_coverage_invalid")
-            _validate_arrangement_kinds(tuple(decisions.values()))
+            handles = {item.work_ref: item for item in live_handles}
+            if is_submission:
+                resolved_arrangements = self._resolve_submission_arrangements(
+                    connection,
+                    parent_ref=head.current_revision_ref,
+                    live_handles=live_handles,
+                    handles=handles,
+                    submissions=decision.arrangements,
+                )
+            else:
+                decisions = {item.work.work_ref: item for item in decision.arrangements}
+                if set(decisions) != set(handles) or any(
+                    item.work != handles[work_ref]
+                    for work_ref, item in decisions.items()
+                ):
+                    raise OwnerConflict("goal_work_coverage_invalid")
+                resolved_arrangements = list(decision.arrangements)
+            _validate_arrangement_kinds(tuple(resolved_arrangements))
             cause = self._verify_goal_cause_in_transaction(
                 connection,
                 quest_ref=quest_ref,
@@ -558,22 +598,46 @@ class QuestGoalOwnerMixin:
                 direction_cut=direction_cut,
                 cause=decision.cause,
             )
-            conditions = self._verify_goal_conditions_in_transaction(
+            conditions, expanded_conditions_review = self._verify_goal_conditions_in_transaction(
                 connection,
                 quest_ref=quest_ref,
                 author=author,
                 parent_ref=head.current_revision_ref,
                 cause=cause,
                 conditions=decision.conditions,
+                current_conditions=current_conditions,
+            )
+            expanded_arrangements = (
+                self._expand_goal_arrangements_retention(
+                    resolved_arrangements, preverified_assets=preverified_assets
+                )
+                if is_submission
+                else tuple(resolved_arrangements)
             )
             self._verify_goal_retention_in_transaction(
                 connection,
                 quest_ref=quest_ref,
-                decisions=tuple(decisions.values()),
+                decisions=expanded_arrangements,
                 preverified_assets=preverified_assets,
             )
+            expanded_decision = (
+                EvolutionDecision(
+                    expected_revision=str(head.current_revision_ref),
+                    conditions_basis=str(current_conditions["basis_ref"]),
+                    work_basis=str(current_work["basis_ref"]),
+                    cause=cause,
+                    replacement=decision.replacement,
+                    criteria_review=decision.criteria_review,
+                    judgment=decision.judgment,
+                    conditions=expanded_conditions_review,
+                    arrangements=expanded_arrangements,
+                    following_direction=decision.following_direction,
+                )
+                if is_submission
+                else decision
+            )
             sequence = int(head.current_sequence) + 1
-            decision_document = decision.as_dict()
+            decision_document = expanded_decision.as_dict()
             decision_hash = canonical_hash(decision_document)
             author_document = author.as_dict()
             author_hash = canonical_hash(author_document)
@@ -638,7 +702,7 @@ class QuestGoalOwnerMixin:
                     ),
                     {"revision_ref": revision_ref, **condition},
                 )
-            for item in decision.arrangements:
+            for item in expanded_decision.arrangements:
                 item_document = item.as_dict()
                 intent_ref = "goal_work_intent_" + canonical_hash(
                     {"revision_ref": revision_ref, "work_ref": item.work.work_ref}
@@ -705,7 +769,7 @@ class QuestGoalOwnerMixin:
                             if item.kind in {"stop", "do_not_start"}
                             else "observed",
                         }
-                        for item in decision.arrangements
+                        for item in expanded_decision.arrangements
                     ],
                 },
                 "replayed": False,
@@ -867,7 +931,13 @@ class QuestGoalOwnerMixin:
                 ),
                 {"quest_ref": quest_ref},
             ).all()
-            intents = [self._quest_goal_work_intent_view(connection, row) for row in intent_rows]
+            current_revision_ref = str(current["goal_revision_ref"])
+            intents = [
+                self._quest_goal_work_intent_view(
+                    connection, row, current_revision_ref=current_revision_ref
+                )
+                for row in intent_rows
+            ]
             alignment = self._quest_goal_alignment_in_transaction(
                 connection, quest_ref=quest_ref, current_ref=str(current["goal_revision_ref"])
             )
@@ -926,8 +996,11 @@ class QuestGoalOwnerMixin:
                     ).first()
                     activation = connection.execute(
                         text(
-                            "SELECT 1 FROM ar_target_run_activations WHERE "
-                            "target_ref=:target_ref"
+                            "SELECT 1 WHERE "
+                            "EXISTS (SELECT 1 FROM ar_target_run_activations WHERE "
+                            "target_ref=:target_ref) OR "
+                            "EXISTS (SELECT 1 FROM ar_target_root_lifecycles WHERE "
+                            "target_ref=:target_ref)"
                         ),
                         {"target_ref": target_ref},
                     ).first()
@@ -1039,6 +1112,138 @@ class QuestGoalOwnerMixin:
             raise OwnerConflict("goal_author_work_unbound")
         return tuple(items)
 
+    def _resolve_submission_arrangements(
+        self,
+        connection,
+        *,
+        parent_ref: str,
+        live_handles: tuple[WorkHandle, ...],
+        handles: dict[str, WorkHandle],
+        submissions: tuple[object, ...],
+    ) -> list[WorkDecision]:
+        named = {item.work_ref: item for item in submissions}
+        if not set(named) <= set(handles):
+            raise OwnerConflict("goal_work_coverage_invalid")
+        prior_rows = connection.execute(
+            text(
+                "SELECT work_ref, decision_json, decision_hash "
+                "FROM rg_goal_work_intents WHERE revision_ref=:revision_ref"
+            ),
+            {"revision_ref": parent_ref},
+        ).all()
+        prior_intents: dict[str, dict[str, object]] = {}
+        for row in prior_rows:
+            prior_decision = decoded_object(row.decision_json)
+            if canonical_hash(prior_decision) != row.decision_hash:
+                raise OwnerConflict("goal_work_intent_invalid")
+            prior_intents[str(row.work_ref)] = prior_decision
+        resolved: list[WorkDecision] = []
+        for handle in live_handles:
+            sub = named.get(handle.work_ref)
+            if sub is not None:
+                resolved.append(
+                    WorkDecision(
+                        kind=sub.kind,
+                        work=handle,
+                        reason=sub.reason,
+                        retention=sub.retention,
+                    )
+                )
+                continue
+            prior = prior_intents.get(handle.work_ref)
+            if prior is not None and (
+                (
+                    prior.get("kind") == "stop"
+                    and handle.kind == "target"
+                    and handle.state in {"running", "cancel_pending"}
+                )
+                or (
+                    prior.get("kind") == "do_not_start"
+                    and handle.kind == "target"
+                    and handle.state == "queued"
+                )
+            ):
+                resolved.append(
+                    WorkDecision(
+                        kind=prior["kind"],
+                        work=handle,
+                        reason=str(prior["reason"]),
+                        retention=prior.get("retention"),
+                    )
+                )
+            else:
+                resolved.append(
+                    WorkDecision(
+                        kind="continue",
+                        work=handle,
+                        reason="Unchanged active work continues under its frozen contract.",
+                    )
+                )
+        return resolved
+
+    def _expand_goal_arrangements_retention(
+        self,
+        decisions: list[WorkDecision],
+        *,
+        preverified_assets: dict[str, tuple[object | None, OwnerConflict | None]],
+    ) -> tuple[WorkDecision, ...]:
+        expanded: list[WorkDecision] = []
+        for item in decisions:
+            if item.kind != "stop" or item.retention is None:
+                expanded.append(item)
+                continue
+            retention = dict(item.retention)
+            if retention["kind"] in {"pending", "inspected_none"}:
+                if retention.get("workspace_ref") is None:
+                    if item.work.workspace_ref is None:
+                        raise OwnerConflict("goal_retention_workspace_invalid")
+                    retention["workspace_ref"] = item.work.workspace_ref
+                expanded.append(
+                    WorkDecision(
+                        kind=item.kind,
+                        work=item.work,
+                        reason=item.reason,
+                        retention=retention,
+                    )
+                )
+                continue
+            memory = getattr(self, "_quest_goal_research_memory", None)
+            target_run_agent = getattr(self, "_quest_goal_target_run_agent", None)
+            if memory is None or target_run_agent is None:
+                raise OwnerConflict("goal_retention_verifier_unavailable")
+            expanded_assets = []
+            for asset in retention["assets"]:
+                if "asset_ref" in asset:
+                    expanded_assets.append(dict(asset))
+                    continue
+                version_ref = str(asset["version_ref"])
+                if version_ref in preverified_assets:
+                    accepted, verify_error = preverified_assets[version_ref]
+                else:
+                    accepted = memory.query_asset_version(version_ref)
+                    verify_error = None
+                if accepted is None or verify_error is not None:
+                    raise OwnerConflict("goal_retained_asset_invalid")
+                expanded_assets.append(
+                    {
+                        "asset_ref": accepted.asset_ref,
+                        "version_ref": accepted.version_ref,
+                        "content_hash": accepted.content_hash,
+                        "manifest_hash": accepted.manifest_hash,
+                        "receipt": accepted.receipt.as_public_dict(),
+                        "meaning": asset["meaning"],
+                    }
+                )
+            expanded.append(
+                WorkDecision(
+                    kind=item.kind,
+                    work=item.work,
+                    reason=item.reason,
+                    retention={"kind": "selected", "assets": expanded_assets},
+                )
+            )
+        return tuple(expanded)
+
     def _verify_goal_cause_in_transaction(
         self,
         connection,
@@ -1054,7 +1259,7 @@ class QuestGoalOwnerMixin:
                 quest_ref=quest_ref,
                 author=author,
                 delivery_ref=str(cause["delivery_ref"]),
-                expected_guide=cause["guide_ref"],
+                expected_guide=cause.get("guide_ref"),
             )
             binding = direction_cut.get("guidance_binding")
             if binding is not None and binding != delivery["binding"]:
@@ -1062,22 +1267,43 @@ class QuestGoalOwnerMixin:
             scope = delivery.get("semantic_scope")
             if scope is not None and scope.get("kind") != "quest":
                 raise OwnerConflict("guidance_goal_scope_confirmation_required")
-            return cause
+            return {
+                "kind": "human_guidance",
+                "delivery_ref": str(cause["delivery_ref"]),
+                "guide_ref": delivery["guide_ref"],
+            }
         evidence = cause.get("evidence")
         assert isinstance(evidence, list)
+        expanded_evidence = []
         for item in evidence:
-            row = connection.execute(
-                text(
-                    "SELECT v.version_ref FROM rm_asset_versions v JOIN rg_asset_roles r "
-                    "ON r.version_ref=v.version_ref WHERE r.quest_ref=:quest_ref AND "
-                    "v.version_ref=:version_ref AND (v.asset_ref=:source_ref OR "
-                    "v.version_ref=:source_ref)"
-                ),
-                {"quest_ref": quest_ref, **item},
-            ).first()
-            if row is None:
-                raise OwnerConflict("goal_evidence_cause_unbound")
-        return cause
+            if "source_ref" in item:
+                row = connection.execute(
+                    text(
+                        "SELECT v.version_ref, v.asset_ref FROM rm_asset_versions v JOIN rg_asset_roles r "
+                        "ON r.version_ref=v.version_ref WHERE r.quest_ref=:quest_ref AND "
+                        "v.version_ref=:version_ref AND (v.asset_ref=:source_ref OR "
+                        "v.version_ref=:source_ref)"
+                    ),
+                    {"quest_ref": quest_ref, **item},
+                ).first()
+                if row is None:
+                    raise OwnerConflict("goal_evidence_cause_unbound")
+                expanded_evidence.append(dict(item))
+            else:
+                row = connection.execute(
+                    text(
+                        "SELECT v.version_ref, v.asset_ref FROM rm_asset_versions v JOIN rg_asset_roles r "
+                        "ON r.version_ref=v.version_ref WHERE r.quest_ref=:quest_ref AND "
+                        "v.version_ref=:version_ref"
+                    ),
+                    {"quest_ref": quest_ref, "version_ref": item["version_ref"]},
+                ).first()
+                if row is None:
+                    raise OwnerConflict("goal_evidence_cause_unbound")
+                expanded_evidence.append(
+                    {"source_ref": row.asset_ref, "version_ref": row.version_ref}
+                )
+        return {"kind": "evidence", "evidence": expanded_evidence}
 
     def _verify_goal_conditions_in_transaction(
         self,
@@ -1088,7 +1314,8 @@ class QuestGoalOwnerMixin:
         parent_ref: str,
         cause: dict[str, object],
         conditions: dict[str, object],
-    ) -> tuple[dict[str, object], ...]:
+        current_conditions: dict[str, object] | None = None,
+    ) -> tuple[tuple[dict[str, object], ...], dict[str, object]]:
         prior = connection.execute(
             text(
                 "SELECT * FROM rg_goal_revision_conditions WHERE "
@@ -1096,15 +1323,16 @@ class QuestGoalOwnerMixin:
             ),
             {"revision_ref": parent_ref},
         ).all()
+        prior_refs = {row.condition_ref for row in prior}
         assessments = {
             item["condition_ref"]: item for item in conditions["assessments"]
         }
-        if set(assessments) != {row.condition_ref for row in prior}:
+        if not set(assessments) <= prior_refs:
             raise OwnerConflict("goal_conditions_coverage_invalid")
         result: list[dict[str, object]] = []
         for row in prior:
-            assessment = assessments[row.condition_ref]
-            if assessment["disposition"] == "preserved":
+            assessment = assessments.get(row.condition_ref)
+            if assessment is None or assessment["disposition"] == "preserved":
                 result.append(
                     {
                         "condition_ref": row.condition_ref,
@@ -1121,9 +1349,27 @@ class QuestGoalOwnerMixin:
             if cause.get("kind") != "human_guidance" or cause.get("delivery_ref") != delivery_ref:
                 raise OwnerConflict("goal_condition_supersession_invalid")
             source = decoded_object(row.source_json)
+            old_guide_ref = source.get("guide_ref")
             newer = _guidance_delivery_source(connection, delivery_ref)
-            if float(newer["created_at"]) <= float(source.get("created_at", 0)):
+            newer_guide_ref = newer["guide_ref"]
+            if not isinstance(old_guide_ref, dict) or newer_guide_ref == old_guide_ref:
                 raise OwnerConflict("goal_condition_supersession_invalid")
+            if newer_guide_ref["constraint_ref"] == old_guide_ref.get("constraint_ref"):
+                if int(newer_guide_ref["revision"]) <= int(old_guide_ref.get("revision", 0)):
+                    raise OwnerConflict("goal_condition_supersession_invalid")
+            else:
+                old_constraint = connection.execute(
+                    text(
+                        "SELECT created_at FROM hc_soft_constraints "
+                        "WHERE constraint_ref=:constraint_ref"
+                    ),
+                    {"constraint_ref": old_guide_ref.get("constraint_ref")},
+                ).first()
+                if (
+                    old_constraint is None
+                    or float(newer["constraint_created_at"]) <= float(old_constraint.created_at)
+                ):
+                    raise OwnerConflict("goal_condition_supersession_invalid")
             result.append(
                 {
                     "condition_ref": row.condition_ref,
@@ -1157,6 +1403,15 @@ class QuestGoalOwnerMixin:
             start, end = int(clause["start"]), int(clause["end"])
             if end > len(original) or original[start:end] != clause["text"]:
                 raise OwnerConflict("goal_condition_source_invalid")
+            condition_identity = {
+                "kind": "human_guidance",
+                "guide_ref": source["guide_ref"],
+                "start": start,
+                "end": end,
+            }
+            condition_ref = "goal_condition_" + canonical_hash(condition_identity)[:48]
+            if condition_ref in {item["condition_ref"] for item in result}:
+                raise OwnerConflict("goal_condition_duplicate")
             source_document = {
                 "kind": "human_guidance",
                 "delivery_ref": clause["delivery_ref"],
@@ -1165,9 +1420,6 @@ class QuestGoalOwnerMixin:
                 "end": end,
                 "created_at": source["created_at"],
             }
-            condition_ref = "goal_condition_" + canonical_hash(source_document)[:48]
-            if condition_ref in {item["condition_ref"] for item in result}:
-                raise OwnerConflict("goal_condition_duplicate")
             result.append(
                 {
                     "condition_ref": condition_ref,
@@ -1179,7 +1431,26 @@ class QuestGoalOwnerMixin:
                     "superseding_source_json": None,
                 }
             )
-        return tuple(result)
+        expanded_assessments = list(conditions["assessments"]) + [
+            {
+                "condition_ref": row.condition_ref,
+                "disposition": "preserved",
+                "explanation": "Unchanged active enduring condition preserved.",
+            }
+            for row in prior
+            if row.condition_ref not in assessments
+        ]
+        runtime_conditions_ref = conditions.get("runtime_conditions_ref")
+        if runtime_conditions_ref is None and current_conditions is not None:
+            runtime_conditions_ref = str(
+                current_conditions["runtime_conditions"]["revision"]
+            )
+        expanded_conditions_review = {
+            "runtime_conditions_ref": runtime_conditions_ref,
+            "assessments": expanded_assessments,
+            "newly_identified": conditions["newly_identified"],
+        }
+        return tuple(result), expanded_conditions_review
 
     def _verify_goal_retention_in_transaction(
         self,
@@ -1287,11 +1558,14 @@ class QuestGoalOwnerMixin:
                 ):
                     raise OwnerConflict("goal_retained_asset_invalid")
 
-    def _quest_goal_work_intent_view(self, connection, row) -> dict[str, object]:
+    def _quest_goal_work_intent_view(
+        self, connection, row, *, current_revision_ref: str | None = None
+    ) -> dict[str, object]:
         decision = decoded_object(row.decision_json)
         if canonical_hash(decision) != row.decision_hash:
             raise OwnerConflict("goal_work_intent_invalid")
         actual = "observed"
+        source_intent_ref = None
         if row.decision_kind == "stop":
             lifecycle = connection.execute(
                 text(
@@ -1313,7 +1587,6 @@ class QuestGoalOwnerMixin:
                 and lifecycle.target_attempt_ref == decision["work"]["attempt_ref"]
                 and generation == decision["work"]["lifecycle_generation"]
             )
-            source_intent_ref = None
             if not exact:
                 actual = "obsolete"
             elif lifecycle.cancel_ref is not None:
@@ -1326,19 +1599,42 @@ class QuestGoalOwnerMixin:
                         if lifecycle.status in {"cancelled", "failed"}
                         else "cancel_pending"
                     )
+            elif current_revision_ref is not None and row.revision_ref != current_revision_ref:
+                actual = "superseded"
             elif lifecycle.status == "running":
                 actual = "pending"
             else:
                 actual = lifecycle.status
         elif row.decision_kind == "do_not_start":
+            target_ref = decision["work"]["target_ref"]
             block = connection.execute(
                 text(
                     "SELECT intent_ref FROM ar_target_goal_admission_blocks "
                     "WHERE target_ref=:target_ref"
                 ),
-                {"target_ref": decision["work"]["target_ref"]},
+                {"target_ref": target_ref},
             ).first()
-            actual = "blocked" if block is not None and block.intent_ref == row.intent_ref else "pending"
+            if block is not None:
+                actual = "blocked" if block.intent_ref == row.intent_ref else "superseded"
+            else:
+                started = connection.execute(
+                    text(
+                        "SELECT 1 WHERE "
+                        "EXISTS (SELECT 1 FROM ar_target_root_lifecycles WHERE "
+                        "target_ref=:target_ref) OR "
+                        "EXISTS (SELECT 1 FROM ar_target_run_activations WHERE "
+                        "target_ref=:target_ref) OR "
+                        "EXISTS (SELECT 1 FROM rg_target_commits WHERE "
+                        "target_ref=:target_ref)"
+                    ),
+                    {"target_ref": target_ref},
+                ).first()
+                if started is not None:
+                    actual = "obsolete"
+                elif current_revision_ref is not None and row.revision_ref != current_revision_ref:
+                    actual = "superseded"
+                else:
+                    actual = "pending"
         result = {
             "intent_ref": row.intent_ref,
             "revision_ref": row.revision_ref,
@@ -1442,6 +1738,16 @@ def _condition_public(row) -> dict[str, object]:
     return value
 
 
+def _goal_effect_key(*, quest_ref: str, run_ref: str, effect_id: str) -> str:
+    return "goal_evolution_effect_" + canonical_hash(
+        {
+            "quest_ref": quest_ref,
+            "run_ref": run_ref,
+            "effect_id": effect_id,
+        }
+    )[:64]
+
+
 def _goal_effect_replay(connection, effect_key: str, command: dict[str, object]):
     row = connection.execute(
         text("SELECT * FROM rg_goal_evolution_effects WHERE effect_key=:effect_key"),
@@ -1486,7 +1792,7 @@ def _verified_guidance_delivery(
     quest_ref: str,
     author: ResearchRoot,
     delivery_ref: str,
-    expected_guide: object,
+    expected_guide: object = None,
 ) -> dict[str, object]:
     source = _guidance_delivery_source(connection, delivery_ref)
     binding = source["binding"]
@@ -1498,7 +1804,7 @@ def _verified_guidance_delivery(
             "run_ref": author.run_ref,
             "operation_ref": author.operation_ref,
         }
-        or source["guide_ref"] != expected_guide
+        or (expected_guide is not None and source["guide_ref"] != expected_guide)
     ):
         raise OwnerConflict("goal_guidance_cause_unbound")
     return source
@@ -1508,9 +1814,12 @@ def _guidance_delivery_source(connection, delivery_ref: str) -> dict[str, object
     row = connection.execute(
         text(
             "SELECT d.*,s.root_kind,s.run_ref,s.operation_ref,s.quest_ref,"
-            "s.snapshot_ref,s.snapshot_hash,s.snapshot_json FROM "
+            "s.snapshot_ref,s.snapshot_hash,s.snapshot_json,"
+            "c.created_at AS constraint_created_at FROM "
             "hc_guidance_deliveries d JOIN hc_guidance_snapshots s "
-            "ON s.snapshot_ref=d.snapshot_ref WHERE d.delivery_ref=:delivery_ref"
+            "ON s.snapshot_ref=d.snapshot_ref "
+            "JOIN hc_soft_constraints c ON c.constraint_ref=d.constraint_ref "
+            "WHERE d.delivery_ref=:delivery_ref"
         ),
         {"delivery_ref": delivery_ref},
     ).first()
@@ -1582,6 +1891,7 @@ def _guidance_delivery_source(connection, delivery_ref: str) -> dict[str, object
         "semantic_scope": guidance.get("semantic_scope"),
         "read_at": row.read_at,
         "created_at": row.created_at,
+        "constraint_created_at": row.constraint_created_at,
     }
 
 

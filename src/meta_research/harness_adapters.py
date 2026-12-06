@@ -1718,14 +1718,25 @@ class HarnessSupervisorTransport:
                     "argv": argv,
                     "prompt_hash": canonical_hash(prompt),
                     "timeout_seconds": timeout,
-                    "environment_names": sorted(environment),
+                    "environment_names": sorted(
+                        name for name in environment if name != _HARNESS_OPERATION_SCOPE_ENV
+                    ),
                 })
                 if invocation_hash != directory.name:
                     continue
+                persisted_request = read_supervisor_request(
+                    directory / "supervisor-request.json", self._transport_key
+                )
+                persisted_scope = persisted_request.get("operation_scope")
+                request_scope = (
+                    cast(dict[str, object], persisted_scope)
+                    if isinstance(persisted_scope, dict)
+                    else None
+                )
                 self._verify_terminal_request(
                     directory / "supervisor-request.json",
                     self._supervisor_request(directory, invocation_hash, family, timeout,
-                        provider_working_directory(argv, environment)),
+                        provider_working_directory(argv, environment), request_scope),
                 )
                 self._verify_terminal_argv(directory, argv)
                 if not receipt_path.is_file():

@@ -91,22 +91,11 @@ class _DeterministicIdeaSkill:
                     "candidate_key": "rare-morphology-consistency",
                     "direction": "以稀有形态跨增强一致性约束自监督去噪。",
                     "rationale": "普通像素重建会压低低频形态，跨增强一致性可保留稳定结构。",
-                    "assumptions": ["稀有形态在受控增强下保持拓扑稳定。"],
-                    "risks": ["一致性约束可能同时保留传感器伪影。"],
                     "evidence_boundary": {
                         "accepted_evidence_refs": [],
                         "supported": "Accepted Question 固定了低照度形态保真的研究范围。",
                         "inferred": "跨增强一致性可能比像素重建更保留稀有结构。",
                         "unknown": "尚不清楚该机制在不同显微设备上的稳健性。",
-                    },
-                    "falsification_hint": {
-                        "test": "比较稀有形态召回率与伪影率。",
-                        "would_refute": "一致性约束未提高召回率或显著增加伪影。",
-                    },
-                    "material_difference": {
-                        "from_history": "当前 ContextPack 没有已接纳 IdeaOutcome。",
-                        "from_peers": "候选以结构一致性而非像素误差组织机制。",
-                        "plan_commitment_change": "Plan 需要比较一致性干预轴与像素重建基线。",
                     },
                 }
             ],
@@ -225,9 +214,19 @@ def _accept_soft_constraint(
     guidance: dict[str, object],
     key: str,
 ) -> dict[str, object]:
+    confirmed = {
+        "proposal_kind": "soft_constraint",
+        "assistant_understanding": "Confirmed soft constraint for Idea stage.",
+        "applies_to": ["idea"],
+        "semantic_scope": {"kind": "quest", "quest_ref": scope_ref.removeprefix("quest:")},
+        "strength": 3,
+        "preserve_conditions": [],
+        "work_materials": None,
+        **guidance,
+    }
     proposal = human.record_agent_proposal(
         scope_ref,
-        guidance,
+        confirmed,
         f"{key}-proposal",
     )
     return human.convert_agent_proposal_to_soft_constraint(

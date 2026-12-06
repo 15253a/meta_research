@@ -1489,7 +1489,10 @@ class SQLiteHumanRequestOwner:
             )
         if row is None:
             raise OwnerConflict("effect_not_found")
-        request = self.query_human_request(cast(str, row.request_ref))
+        request = self.query_human_request(
+            cast(str, row.request_ref),
+            materialize_expiration=False,
+        )
         if request is None or request.get("open_effect") is None:
             raise OwnerConflict("human_request_open_effect_invalid")
         if follow_current_revision and request.get("kind") == "system_operation_help" and not request.get(
@@ -1510,7 +1513,10 @@ class SQLiteHumanRequestOwner:
             current = (
                 None
                 if current_ref is None
-                else self.query_human_request(str(current_ref))
+                else self.query_human_request(
+                    str(current_ref),
+                    materialize_expiration=False,
+                )
             )
             current_effect = (
                 None if current is None else current.get("open_effect")

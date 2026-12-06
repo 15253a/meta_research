@@ -17,6 +17,7 @@ from meta_research.dataset_contract import (
     dataset_text, dataset_metadata, dataset_asset_binding,
 )
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
+from meta_research.target_run_runtime_contract import receipt_proof
 from meta_research.read_snapshot_cache import snapshot_cached
 from meta_research.rg_semantic_search import compact_one_line, extract_semantic_fields, parse_query, safe_json_dict, score_semantic_fields
 
@@ -217,9 +218,15 @@ class ResearchDatasetOwnerMixin:
                 "WHERE g.quest_ref=:quest AND json_extract(e.value,'$.binding.version_ref')=:version"),
                 {"quest": quest_ref, "version": version_ref}).all()
             for row in rows:
+                transition = self.query_target_root_commit_transition(row.target_ref)
+                if transition is None or row.manifest_ref != transition.canonical_terminal.asset_manifest_ref:
+                    continue
                 manifest = self._target_root_manifest_reader.query(row.manifest_ref)
-                if (manifest is not None and any(entry.binding.version_ref == version_ref for entry in manifest.entries)
-                        and self.query_target_root_commit_transition(row.target_ref) is not None):
+                if (manifest is not None and manifest.target_ref == row.target_ref
+                        and manifest.target_run_ref == transition.target_run_ref
+                        and receipt_proof(manifest.receipt, subject_ref=manifest.manifest_ref)
+                        == transition.canonical_terminal.rm_asset_receipt
+                        and any(entry.binding.version_ref == version_ref for entry in manifest.entries)):
                     return next(entry.binding for entry in manifest.entries if entry.binding.version_ref==version_ref)
         raise OwnerConflict("asset_quest_scope_invalid")
 
@@ -392,7 +399,7 @@ class ResearchDatasetOwnerMixin:
                 items = [self._dataset_record(operation, entry[2]) for entry in scored[offset:offset + limit]]
         next_offset = offset + len(items) if offset + len(items) < total else None
         return {"kind": operation, "items": items, "total": total, "offset": offset,
-                "limit": limit, "next_offset": next_offset, "query_revision":revision,
+                "limit": limit, "offset_unit": "items", "next_offset": next_offset, "query_revision":revision,
                 **page_state(items,next_offset,offset=offset,query=query)}
 
     def _verify_dataset_asset(self, binding, *, current):
@@ -487,7 +494,8 @@ class ResearchDatasetOwnerMixin:
                     verify_new()
                 ref = new_ref(key.removesuffix("_ref"))
                 now, receipt_ref = time.time(), new_ref("rg_dataset_receipt")
-                values = {key: ref, "payload_json": canonical_json(payload), "payload_hash": payload_hash,
+                payload_json = canonical_json(payload)
+                values = {key: ref, "payload_json": payload_json, "payload_hash": payload_hash,
                           "accepted_at": now, "receipt_ref": receipt_ref,
                           "receipt_hash": _receipt_hash(schema, ref, payload_hash, receipt_ref, now)}
                 for column in _INDEXED_FIELDS[operation]:
@@ -502,12 +510,13 @@ class ResearchDatasetOwnerMixin:
                     index_resource_selections(connection, "dataset_version", ref, payload["selections"])
                 connection.execute(text("UPDATE research_graph_state SET revision = revision + 1 WHERE singleton = 'owner'"))
                 self._feed.record(connection, f"research_graph.dataset_{operation}_accepted", {key: ref, "payload_hash": payload_hash})
-                result = {"schema_ref": schema, key: ref, **payload, "payload_hash": payload_hash,
+                canonical_payload = json.loads(payload_json)
+                result = {"schema_ref": schema, key: ref, **canonical_payload, "payload_hash": payload_hash,
                           "accepted_at": now, "receipt": _receipt(schema, ref, payload_hash, receipt_ref, now),
-                          "one_line": _dataset_one_line(operation, payload, ref)}
+                          "one_line": _dataset_one_line(operation, canonical_payload, ref)}
                 if operation == "register_version":
                     from meta_research.resource_selections import selection_readers
-                    result.update(selection_readers(payload, ref))
+                    result.update(selection_readers(canonical_payload, ref))
             connection.execute(text("INSERT INTO rg_dataset_commands (idempotency_key, operation, request_hash, result_ref, recorded_at) VALUES (:key, :operation, :hash, :ref, :now)"),
                                {"key": idempotency_key, "operation": operation, "hash": payload_hash, "ref": ref, "now": time.time()})
         return result

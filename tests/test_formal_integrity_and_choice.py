@@ -89,7 +89,10 @@ def test_explicit_variant_from_another_quest_is_rejected(tmp_path):
         path=workspace/'outputs/result.json';doc=json.loads(path.read_text())
         doc['formal_runs']=[{'run_key':'foreign','variant_ref':variant,'evaluations':[]}]
         path.write_text(canonical_json(doc))
-        with pytest.raises(OwnerConflict,match='variant_scope_invalid'):
-            _accept(runtime,lifecycle,memory,handle,evidence)
+        from meta_research.target_run_finalizer import TargetRootOwnerRejection
+        outcome, _ = _accept(runtime, lifecycle, memory, handle, evidence)
+        assert isinstance(outcome, TargetRootOwnerRejection)
+        assert outcome.code == 'target_formal_variant_scope_invalid'
+        assert graph.query_target_root_commit_transition(handle.target_ref) is None
     finally:
         runtime.close()

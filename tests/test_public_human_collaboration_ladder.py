@@ -35,6 +35,7 @@ from meta_research.runtime_protection import (
 )
 from meta_research.semantic_mcp import ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS
 from guidance_confirmation_helpers import guidance_proposal_value
+from provider_supervisor_support import closed_tree_fixture
 
 
 _QUESTION = {
@@ -229,8 +230,9 @@ class _RecordingCompanionJobRunner:
         argv: list[str],
         input_text: str,
         timeout: float,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        del input_text, timeout
+        del input_text, timeout, environment
         native_session_ref = f"native-companion-{len(self.external_calls) + 1}"
         self.external_calls.append((job_ref, native_session_ref))
         output_path = Path(argv[argv.index("--output-last-message") + 1])
@@ -243,7 +245,7 @@ class _RecordingCompanionJobRunner:
             ),
             encoding="utf-8",
         )
-        return subprocess.CompletedProcess(
+        completed = subprocess.CompletedProcess(
             argv,
             0,
             stdout=json.dumps(
@@ -251,6 +253,8 @@ class _RecordingCompanionJobRunner:
             ),
             stderr="",
         )
+        completed.process_tree = closed_tree_fixture()
+        return completed
 
 
 class _UnknownOutcomeCompanionJobRunner:
@@ -263,8 +267,9 @@ class _UnknownOutcomeCompanionJobRunner:
         argv: list[str],
         input_text: str,
         timeout: float,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        del argv, input_text, timeout
+        del argv, input_text, timeout, environment
         self.external_calls.append(job_ref)
         raise OSError("provider transport ended after submission")
 
@@ -290,8 +295,10 @@ class _ResidentHumanRequestCompanionRunner:
         Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps({
             "reply": "I can prepare the response for your explicit submission.",
             "agent_proposal": None}), encoding="utf-8")
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
+        completed = subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
             "type": "thread.started", "thread_id": "native-companion-readonly"}), stderr="")
+        completed.process_tree = closed_tree_fixture()
+        return completed
 
     def finish_job(self, job_ref):
         self.finished_jobs.append(job_ref)
@@ -306,6 +313,7 @@ def _fake_codex(path: Path) -> Path:
 def _drafting_spool_files(workspace: Path, name: str) -> list[Path]:
     return [
         *workspace.glob(f"provider-operations/*/drafting/{name}"),
+        *workspace.glob(f"provider-operations/*/companion-turn/{name}"),
         *workspace.glob(f".provider-jobs/*/{name}"),
     ]
 
@@ -481,7 +489,7 @@ def test_conversation_proposal_constraint_and_authorization_are_distinct(
     human = runtime.owners.human_collaboration
     try:
         confirmed = _confirm_direct_quest(runtime)
-        for _step in range(5):
+        for _step in range(8):
             if not human.reconcile_once():
                 break
         creation = human.query_quest_creation(confirmed["initialization_id"])
@@ -1247,7 +1255,7 @@ def test_companion_terminal_owner_commit_finishes_exact_runtime_responsibility(
         assert request.job_ref == queued["interaction_ref"]
         assert provider.finished_jobs == [queued["interaction_ref"]]
         settled = human.query_companion(scope_ref)["turns"][-1]
-        assert settled["assistant_status"] == "completed"
+        assert settled["assistant_status"] == "completed", settled.get("reason")
         assert runtime.query_runtime_observability()["responsibilities"] == []
         with runtime._database.read() as connection:
             responsibility = connection.execute(
@@ -1339,9 +1347,7 @@ def test_quest_bound_companion_turn_yields_and_resumes_through_exact_owner_scope
             "native_companion_session"
         )
         assert provider.intent_requests[1].job_ref != first_request.job_ref
-        assert provider.intent_requests[1].draft["human_request_resume"][
-            "status"
-        ] == "response_committed"
+        assert "human_request_resume" not in provider.intent_requests[1].draft
         assert provider.intent_requests[1].root_runtime_scope == root_scope
         assert provider.reconciled_human_request is not None
         assert provider.reconciled_human_request["responses"][-1][
@@ -1749,11 +1755,14 @@ def test_companion_ack_loss_recovers_without_a_second_provider_job_or_thread(
     data_path = tmp_path / "companion-ack-loss-data"
     provider_workspace = tmp_path / "companion-provider-spool"
     external_calls: list[tuple[str, str]] = []
+    fake_codex = str(_fake_codex(tmp_path / "companion-codex"))
     first_provider = CodexCompanionAdapter(
         provider_workspace,
+        executable=fake_codex,
         process_runner=_RecordingCompanionJobRunner(external_calls),
     )
-    runtime = _runtime(data_path, first_provider)  # type: ignore[arg-type]
+    runtime = _runtime_with_companion_adapter(data_path, first_provider)
+    runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     human = runtime.owners.human_collaboration
     scope_ref = "quest:quest_companion_ack_loss"
     try:
@@ -1784,9 +1793,11 @@ def test_companion_ack_loss_recovers_without_a_second_provider_job_or_thread(
 
     restarted_provider = CodexCompanionAdapter(
         provider_workspace,
+        executable=fake_codex,
         process_runner=_RecordingCompanionJobRunner(external_calls),
     )
-    restarted = _runtime(data_path, restarted_provider)  # type: ignore[arg-type]
+    restarted = _runtime_with_companion_adapter(data_path, restarted_provider)
+    restarted.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     try:
         human = restarted.owners.human_collaboration
         recovered = human.query_companion(scope_ref)["turns"][-1]
@@ -1799,7 +1810,7 @@ def test_companion_ack_loss_recovers_without_a_second_provider_job_or_thread(
         assert external_calls == [(expected_job_ref, "native-companion-1")]
         settled = human.query_companion(scope_ref)["turns"][-1]
         assert settled["interaction_ref"] == queued["interaction_ref"]
-        assert settled["assistant_status"] == "completed"
+        assert settled["assistant_status"] == "completed", settled.get("reason")
         assert settled["assistant_content"] == "sealed companion reply 1"
         assert settled["authoritative_effect"] is False
         assert not human.process_drafting_once()
@@ -1831,13 +1842,16 @@ def test_companion_unknown_outcome_keeps_hold_and_spool_without_blind_replay(
     data_path = tmp_path / "companion-unknown-outcome-data"
     provider_workspace = tmp_path / "companion-unknown-outcome-spool"
     external_calls: list[str] = []
-    runtime = _runtime(
+    fake_codex = str(_fake_codex(tmp_path / "companion-codex"))
+    runtime = _runtime_with_companion_adapter(
         data_path,
         CodexCompanionAdapter(
             provider_workspace,
+            executable=fake_codex,
             process_runner=_UnknownOutcomeCompanionJobRunner(external_calls),
         ),  # type: ignore[arg-type]
     )
+    runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     human = runtime.owners.human_collaboration
     scope_ref = "quest:quest_companion_unknown_outcome"
     try:
@@ -1864,20 +1878,24 @@ def test_companion_unknown_outcome_keeps_hold_and_spool_without_blind_replay(
     finally:
         runtime.close()
 
-    restarted = _runtime(
+    restarted = _runtime_with_companion_adapter(
         data_path,
         CodexCompanionAdapter(
             provider_workspace,
+            executable=fake_codex,
             process_runner=_UnknownOutcomeCompanionJobRunner(external_calls),
         ),  # type: ignore[arg-type]
     )
+    restarted.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     try:
         human = restarted.owners.human_collaboration
         assert human.process_drafting_once()
         assert external_calls == [expected_job_ref]
         pending = human.query_companion(scope_ref)["turns"][-1]
         assert pending["assistant_status"] == "processing"
-        assert pending["reason"] == {"code": "codex_job_outcome_unknown"}
+        assert pending["reason"] == {
+            "code": "codex_operation_reconciliation_pending"
+        }
         assert not human.process_drafting_once()
         observability = restarted.query_runtime_observability()
         assert len(observability["responsibilities"]) == 2
@@ -1896,13 +1914,16 @@ def test_companion_rejects_tampered_sealed_provider_result(
     data_path = tmp_path / "companion-tampered-spool-data"
     provider_workspace = tmp_path / "companion-tampered-spool"
     external_calls: list[tuple[str, str]] = []
-    runtime = _runtime(
+    fake_codex = str(_fake_codex(tmp_path / "companion-codex"))
+    runtime = _runtime_with_companion_adapter(
         data_path,
         CodexCompanionAdapter(
             provider_workspace,
+            executable=fake_codex,
             process_runner=_RecordingCompanionJobRunner(external_calls),
-        ),  # type: ignore[arg-type]
+        ),
     )
+    runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     human = runtime.owners.human_collaboration
     scope_ref = "quest:quest_companion_tampered_spool"
     try:
@@ -1925,19 +1946,21 @@ def test_companion_rejects_tampered_sealed_provider_result(
     finally:
         runtime.close()
 
-    result_paths = _drafting_spool_files(provider_workspace, "result.json")
-    assert len(result_paths) == 1
-    sealed = json.loads(result_paths[0].read_text(encoding="utf-8"))
-    sealed["raw"] = {"reply": "forged sealed reply"}
-    result_paths[0].write_text(json.dumps(sealed), encoding="utf-8")
+    completed_paths = _drafting_spool_files(provider_workspace, "completed.json")
+    assert len(completed_paths) == 1
+    sealed = json.loads(completed_paths[0].read_text(encoding="utf-8"))
+    sealed["result"] = {"reply": "forged sealed reply", "agent_proposal": None}
+    completed_paths[0].write_text(json.dumps(sealed), encoding="utf-8")
 
-    restarted = _runtime(
+    restarted = _runtime_with_companion_adapter(
         data_path,
         CodexCompanionAdapter(
             provider_workspace,
+            executable=fake_codex,
             process_runner=_RecordingCompanionJobRunner(external_calls),
-        ),  # type: ignore[arg-type]
+        ),
     )
+    restarted.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     try:
         human = restarted.owners.human_collaboration
         assert human.process_drafting_once()
@@ -1945,7 +1968,7 @@ def test_companion_rejects_tampered_sealed_provider_result(
         failed = human.query_companion(scope_ref)["turns"][-1]
         assert failed["assistant_status"] == "failed"
         assert failed["assistant_content"] is None
-        assert failed["reason"] == {"code": "codex_job_spool_invalid"}
+        assert failed["reason"] == {"code": "codex_operation_spool_invalid"}
     finally:
         restarted.close()
 

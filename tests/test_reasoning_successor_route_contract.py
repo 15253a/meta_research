@@ -22,7 +22,7 @@ def _routed_next_cycle(entry_stage: str) -> dict[str, object]:
     return proposal
 
 
-@pytest.mark.parametrize("entry_stage", ("idea", "plan", "bundle", "reasoning"))
+@pytest.mark.parametrize("entry_stage", ("idea", "plan", "reasoning"))
 def test_next_cycle_v1_closes_exact_typed_successor_route(
     entry_stage: str,
 ) -> None:
@@ -36,6 +36,48 @@ def test_next_cycle_v1_closes_exact_typed_successor_route(
     )
 
     assert transition_hash
+
+
+def test_next_cycle_rejects_bundle_entry_stage() -> None:
+    outcome = _scientific_outcome()
+    proposal = _routed_next_cycle("bundle")
+
+    with pytest.raises(ReasoningContractError, match="next_cycle_proposal_invalid"):
+        validate_reasoning_transition(
+            outcome,
+            next_cycle=proposal,
+            candidate_completion=None,
+        )
+
+
+def test_next_cycle_assembly_expands_plan_reuse_idea_set_ref() -> None:
+    from meta_research.reasoning_contract import (
+        assemble_reasoning_authoritative_metadata,
+    )
+    from test_reasoning_contract import _research_context, _stage_output
+
+    output = _stage_output()
+    proposal = output["next_cycle_proposal"]
+    assert isinstance(proposal, dict)
+    del proposal["target_question_anchor_ref"]
+    del proposal["typed_skip_basis_refs_by_stage"]
+    proposal["entry_stage"] = "plan"
+    proposal["reuse_idea_set_ref"] = "idea_outcome_48e40766007b43a381dacbaf1d906a92"
+    context = _research_context()
+    context["schema_ref"] = "meta-research/reasoning-research-context/v3"
+
+    assembled = assemble_reasoning_authoritative_metadata(
+        output, frozen_research_context=context,
+    )
+    assert assembled["next_cycle_proposal"]["typed_skip_basis_refs_by_stage"] == {
+        "idea": ["idea_outcome_48e40766007b43a381dacbaf1d906a92"]
+    }
+    assert validate_reasoning_transition(
+        assembled["scientific_outcome"],
+        next_cycle=assembled["next_cycle_proposal"],
+        candidate_completion=None,
+        enforce_typed_skip_prefixes=True,
+    )
 
 
 def test_next_cycle_rejects_missing_or_partial_typed_route() -> None:

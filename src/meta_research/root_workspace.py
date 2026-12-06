@@ -594,7 +594,7 @@ class RootWorkspaces:
         where_clause = (
             "FROM hc_work_material_references r "
             "JOIN hc_work_material_submissions s USING(submission_ref) "
-            "WHERE s.state='ready' AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+            "WHERE s.state='ready' AND r.visible_to_agents=1 AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
             "AND ("
             "(:quest IS NOT NULL AND ("
             "json_extract(s.receiver_json,'$.quest_ref')=:quest OR "
@@ -702,7 +702,7 @@ class RootWorkspaces:
         if mounted:
             prompt += (
                 "\nMounted server materials (persistent read-only references, directly accessible on host "
-                "or via research_workspace.materials.*): "
+                "or via human_interaction.read with entry_kind=\"materials\"): "
                 + canonical_json(list(mounted))
             )
             if mounted_page["next_offset"] is not None:
@@ -715,8 +715,8 @@ class RootWorkspaces:
                         "limit": mounted_page["limit"],
                         "next_offset": mounted_page["next_offset"],
                         "reader": {
-                            "operation": "research_workspace.materials.discover",
-                            "arguments": {"offset": 0, "limit": 50},
+                            "operation_id": "human_interaction.read",
+                            "arguments": {"entry_kind": "materials", "limit": 50},
                         },
                     })
                 )

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 from typing import Any, Iterator, Literal
 from urllib.error import HTTPError, URLError
@@ -415,7 +416,13 @@ def _read_http(url: str, headers: dict[str, str]) -> tuple[bytes, str]:
             "rate_limited" if error.code == 429 else "http_error")
         error.close()
         raise _ReadFailure(reason, connected=True) from None
-    except (URLError, TimeoutError, OSError, ValueError, HTTPException):
+    except (TimeoutError, socket.timeout):
+        raise _ReadFailure("request_timeout") from None
+    except URLError as error:
+        if isinstance(error.reason, (TimeoutError, socket.timeout)):
+            raise _ReadFailure("request_timeout") from None
+        raise _ReadFailure("connection_failed") from None
+    except (OSError, ValueError, HTTPException):
         raise _ReadFailure("connection_failed") from None
 
 
@@ -815,12 +822,34 @@ class SearchSourceRegistry:
             db.execute("INSERT INTO transfers VALUES (?,?,?)", (initialization_id, quest_ref, basis.basis_hash))
             return _selection(quest, 1, identifiers)
 
-    def admit_run(self, *, run_ref: str, basis: SourceBasis, runtime_binding_hash: str, recovery=False) -> dict:
+    def admit_run(
+        self,
+        *,
+        run_ref: str,
+        basis: SourceBasis,
+        runtime_binding_hash: str,
+        recovery=False,
+        allow_binding_transition: bool = False,
+    ) -> dict:
         _text(run_ref, "run_ref", 256)
         with SupervisorFileLock(self._root / ("run-" + canonical_hash(run_ref) + ".lock")):
-            return self._admit_run(run_ref=run_ref, basis=basis, runtime_binding_hash=runtime_binding_hash, recovery=recovery)
+            return self._admit_run(
+                run_ref=run_ref,
+                basis=basis,
+                runtime_binding_hash=runtime_binding_hash,
+                recovery=recovery,
+                allow_binding_transition=allow_binding_transition,
+            )
 
-    def _admit_run(self, *, run_ref: str, basis: SourceBasis, runtime_binding_hash: str, recovery: bool) -> dict:
+    def _admit_run(
+        self,
+        *,
+        run_ref: str,
+        basis: SourceBasis,
+        runtime_binding_hash: str,
+        recovery: bool,
+        allow_binding_transition: bool = False,
+    ) -> dict:
         _text(runtime_binding_hash, "runtime_binding", 256)
         if type(recovery) is not bool:
             raise SearchSourceError("source_recovery_invalid")
@@ -830,10 +859,25 @@ class SearchSourceRegistry:
             existing = db.execute("SELECT * FROM manifests WHERE run_ref=?", (run_ref,)).fetchone()
             if existing is not None:
                 if existing["declaration"] != canonical_json(declaration):
-                    raise SearchSourceError("source_run_conflict")
-                if existing["document"] is not None:
-                    return json.loads(existing["document"])
-                manifest_ref = existing["manifest_ref"]
+                    existing_decl = json.loads(existing["declaration"])
+                    if (
+                        allow_binding_transition
+                        and not recovery
+                        and isinstance(existing_decl, dict)
+                        and existing_decl.get("run_ref") == run_ref
+                        and existing_decl.get("basis") == basis.as_dict()
+                    ):
+                        manifest_ref = "manifest_" + secrets.token_hex(16)
+                        db.execute(
+                            "UPDATE manifests SET manifest_ref=?, declaration=?, document=NULL WHERE run_ref=?",
+                            (manifest_ref, canonical_json(declaration), run_ref),
+                        )
+                    else:
+                        raise SearchSourceError("source_run_conflict")
+                else:
+                    if existing["document"] is not None:
+                        return json.loads(existing["document"])
+                    manifest_ref = existing["manifest_ref"]
             else:
                 if recovery:
                     raise SearchSourceError("source_manifest_missing")

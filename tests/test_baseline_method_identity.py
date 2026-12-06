@@ -10,11 +10,10 @@ from meta_research.semantic_mcp import SemanticMcpGateway
 from meta_research.semantic_owner_gateway import _baseline_operations
 
 from test_public_bundle_stage import (
-    _ParallelTwoTargetBundleSkill, _bundle_runtime,
+    _ParallelTwoTargetBundleSkill, _advance_to_rg_rejection, _bundle_runtime,
     _confirm_direct_quest, _finish_idea_stage, _finish_plan_stage,
 )
 from test_target_measurement_domain_authority import _accept_initial_graph
-from test_bundle_exhaustion_owner import _advance_to_rg_rejection
 
 
 class _StableMethodSkill(_ParallelTwoTargetBundleSkill):
@@ -97,8 +96,8 @@ def test_identity_rejection_is_replayed_and_delivered_to_a_correcting_bundle(tmp
         assert rejection.reason_code == reason
         assert owner.query_baselines()["items"] == []
         replayed = owner.decide_target_graph_submission(
-            request_ref=request.request_ref, run_ref=run.run_ref, attempt_ref=run.attempt_ref,
-            fence_ref=run.fence_ref, submission_ref=rejection.submission_ref,
+            request_ref=request.request_ref, run_ref=run.run_ref, attempt_ref=rejection.attempt_ref,
+            fence_ref=rejection.fence_ref, submission_ref=rejection.submission_ref,
             context_pack_ref=request.context_pack_ref, target_plan=rejection.target_plan,
             target_plan_hash=rejection.target_plan_hash, execution_payload_hash=rejection.execution_payload_hash,
             execution_receipt=rejection.execution_receipt)
@@ -116,7 +115,7 @@ def test_identity_rejection_is_replayed_and_delivered_to_a_correcting_bundle(tmp
         assert correction.owner_feedback == rejection.feedback
         assert reason in " ".join(correction.owner_feedback)
         assert correction.owner_rejection_receipt_ref == rejection.receipt.receipt_ref
-        assert graph.attempt_ref != run.attempt_ref
+        assert graph.attempt_ref != rejection.attempt_ref
         assert len(owner.query_baselines()["items"]) == 1
         assert owner.query_target_graph_rejection(rejection.submission_ref) == rejection
     finally:

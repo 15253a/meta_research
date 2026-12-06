@@ -216,8 +216,8 @@ def test_legacy_missing_source_remains_readable_and_refuses_completion(saved_pri
             {"hash": old_hash, "attempt": run.attempt_ref})
     assert owner.query_reasoning_stage_run(run.request_ref).primary_draft.draft == draft.draft
     for _ in range(2):
-        with pytest.raises(OwnerConflict, match="reasoning_primary_source_missing"):
-            runtime.reasoning_stage.process_once()
+        assert not runtime.reasoning_stage.process_once()
+        assert runtime.reasoning_stage.transient_error == "reasoning_primary_source_missing"
     assert len(provider.requests) == 2
 
 

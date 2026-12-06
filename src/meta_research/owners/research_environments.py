@@ -341,6 +341,7 @@ class ResearchEnvironmentOwnerMixin:
                     self._verify_environment_visibility(item, quest_ref=quest_ref)
         next_offset = offset + len(items) if offset + len(items) < total else None
         return {"kind": operation, "items": items, "total": total, "offset": offset, "limit": limit,
+                "offset_unit": "items",
                 "next_offset":next_offset,"query_revision":revision,
                 **page_state(items,next_offset,offset=offset,query=query)}
 

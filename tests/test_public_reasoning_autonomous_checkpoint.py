@@ -121,14 +121,8 @@ def _checkpoint(
         "support_scope": ["The accepted Question within the frozen context."],
         "limitations": ["No substantive evidence was frozen."],
         "causal_interpretation": {
-            "target_commit_refs": [],
-            "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [],
-            "provenance_refs": [],
-            "attribution_basis_refs": [],
-            "claim_scope": "No causal claim.",
             "statement": "No causal interpretation is made.",
-            "sufficiency_rationale": "Substantive evidence is missing.",
+            "attribution_basis_refs": [],
             "confounders": [],
         },
         "research_synthesis": {

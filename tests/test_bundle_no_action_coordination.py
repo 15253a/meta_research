@@ -185,7 +185,7 @@ def test_no_action_correction_reaches_exact_root_coordinator_and_preserves_unmet
             assert stage_commit is not None
             assert accepted.report.accepted_target_commit_refs == (commits[0].commit_ref,)
             assert accepted.report.semantic_change_required == (decision.rationale,)
-            assert accepted.report.remaining_experiment_keys
+            assert accepted.report.remaining_experiment_keys == ()
         else:
             assert accepted is None and stage_commit is None
             assert owner.query_managed_run(run.run_ref)["status"] == "running"
@@ -229,6 +229,7 @@ def test_wait_preserves_batch_opportunity_after_new_inbox_generation(tmp_path, r
         if restart:
             # Production adapter contract: the original sealed no-action batch
             # stays immutable while the new technical job can propose real work.
+            from meta_research.bundle_output_assembly import assemble_strategy_update
             from meta_research.idea_skill import IdeaSkillUnavailable
             from test_bundle_input_drift_recovery import _adapter
             from test_bundle_skill_adapter import _inbox_checkpoint
@@ -255,7 +256,12 @@ def test_wait_preserves_batch_opportunity_after_new_inbox_generation(tmp_path, r
             new_request = replace(provider.batches[-1], runtime_binding=binding)
             assert new_request.job_ref != original_request.job_ref
             accepted = adapter.propose_target_batch(new_request)
-            assert accepted.strategy_update == output["strategy_update"]
+            expected_strategy_update = assemble_strategy_update(
+                output["strategy_update"],
+                new_request.plan_document,
+                revision=new_request.base_generation + 2,
+            )
+            assert accepted.strategy_update == expected_strategy_update
             assert len(transport.calls) == 2
             assert {name: (original_directory / name).read_bytes() for name in original_bytes} == original_bytes
     finally:

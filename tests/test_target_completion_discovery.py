@@ -24,7 +24,7 @@ def test_discovery_preserves_exact_producer_paths_above_64_entries(
     (tmp_path / "implementation").mkdir()
     (tmp_path / "implementation/method.md").write_text("Collection method", encoding="utf-8")
     (tmp_path / "outputs").mkdir()
-    (tmp_path / "outputs/result.json").write_text('{"metrics": {}}', encoding="utf-8")
+    (tmp_path / "outputs/result.json").write_text('{"metrics": {"score": 1.0}}', encoding="utf-8")
     expected = [("implementation", "implementation"), ("result", "outputs/result.json")]
     for role, root, count in (
         ("data", "outputs/data", 30),

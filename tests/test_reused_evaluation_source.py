@@ -7,7 +7,7 @@ from sqlalchemy import text
 
 from meta_research.formal_entities import register_root_entities, root_work_items, _verify_reused_evaluation_source
 from meta_research.owners.common import OwnerConflict
-from test_root_checkpoint_assignment import _with_checkpoint
+from test_root_checkpoint_assignment import _document, _with_checkpoint
 from test_root_formal_entities import _accept
 from test_target_root_finalizer import _root_finalizer_fixture
 
@@ -33,7 +33,10 @@ def _source_packet(runtime, target_ref):
 def test_original_evaluation_can_be_reused_and_reverified_without_new_facts(tmp_path):
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
-        _accept(runtime, lifecycle, memory, handle, _with_checkpoint(workspace, evidence))
+        evidence = _with_checkpoint(workspace, evidence)
+        _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt'],
+                               'evaluations': [{'attempt_key': 'primary'}]}])
+        _accept(runtime, lifecycle, memory, handle, evidence)
         packet = _source_packet(runtime, handle.target_ref)
         with runtime._database.read() as connection:
             items = register_root_entities(connection, **packet, source_owner=runtime.owners.research_graph, verify_only=True)
@@ -51,7 +54,10 @@ def test_original_evaluation_can_be_reused_and_reverified_without_new_facts(tmp_
 def test_reuse_rejects_a_valid_but_wrong_result_role_or_changed_original_source(tmp_path, corruption):
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
-        _accept(runtime, lifecycle, memory, handle, _with_checkpoint(workspace, evidence))
+        evidence = _with_checkpoint(workspace, evidence)
+        _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt'],
+                               'evaluations': [{'attempt_key': 'primary'}]}])
+        _accept(runtime, lifecycle, memory, handle, evidence)
         packet = _source_packet(runtime, handle.target_ref)
         with runtime._database.write() as connection:
             if corruption == 'result_role':

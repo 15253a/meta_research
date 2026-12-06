@@ -20,7 +20,6 @@ def test_runtime_receipt_verifier_is_shared_and_fresh_between_snapshots(
         ("_database", "_database"),
         ("_stage_request_verifier", "_stage_request_verifier"),
         ("_bundle_report_evidence_verifier", "_bundle_report_evidence_verifier"),
-        ("_bundle_exhaustion_verifier", "_bundle_exhaustion_verifier"),
         ("_bundle_report_disposition_verifier", "_bundle_report_disposition_verifier"),
         ("_target_run_harness_verifier", "_target_run_harness_verifier"),
         ("_target_root_completion_reader", "_target_root_completion_reader"),

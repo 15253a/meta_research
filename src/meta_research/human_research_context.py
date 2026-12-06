@@ -6,11 +6,11 @@ from meta_research.context_presentation import bounded_text, context_read_page
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
-HUMAN_RESEARCH_READ_OPERATION = "human_request.read"
+HUMAN_RESEARCH_READ_OPERATION = "human_interaction.read"
 
 
 def human_research_reader() -> dict[str, object]:
-    return {"operation": HUMAN_RESEARCH_READ_OPERATION, "offset": 0, "limit": 8192}
+    return {"operation_id": HUMAN_RESEARCH_READ_OPERATION, "arguments": {"entry_kind": "requests", "limit": 12}}
 
 
 def read_human_research_context(agent_runtime, human_collaboration, context, arguments):
@@ -92,11 +92,7 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
             page = human_collaboration.query_research_help_page(
                 quest_ref=quest_ref, cursor=arguments.get("cursor"),
                 **({"query": arguments["query"]} if arguments.get("query") else {}))
-            page_fields = ("input_offset", "input_query_revision")
-            inputs = human_collaboration.query_research_inputs(quest_ref=quest_ref,
-                offset=arguments.get("input_offset",0),limit=12,query=arguments.get("query",""),
-                **({"query_revision": arguments["input_query_revision"]} if "input_query_revision" in arguments else {}))
-            value = {"research_inputs":inputs,"schema_ref": "meta-research/human-research-context/v1",
+            value = {"schema_ref": "meta-research/human-research-context/v1",
                      "summary_only": True, "items": [_request_summary(item) for item in page["items"]],
                      "formal_guidance_reader": {"operation": HUMAN_RESEARCH_READ_OPERATION,
                                                 "entry_kind": "guidance"},
@@ -149,11 +145,9 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
                 value["used_by_owner_evaluation"] = response_ref in evaluation.get("response_refs", [])
                 value["owner_disposition"] = (response_context.get("disposition") or {}).get("decision")
             source_ref = response_ref or request_ref
-        if quest_ref and ((constraint_ref is not None and treatment_ref is None
-                and arguments.get("entry_kind") != "treatments") or response_ref is not None):
+        if quest_ref and response_ref is not None:
             from meta_research.human_upload_content import human_upload_readers
-            upload_version = (value["guidance_hash"] if constraint_ref is not None
-                              else value["response_content_hash"])
+            upload_version = value["response_content_hash"]
             uploads = human_upload_readers(human_collaboration,
                 quest_ref=quest_ref, source_ref=source_ref, version_ref=upload_version,
                 source_quest_ref=arguments.get("source_quest_ref"))
@@ -162,7 +156,7 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
         if arguments.get("source_quest_ref") is not None:
             # Only generated navigation descriptors gain the selector. Exact
             # human text, response facts and delivery workspace bindings stay intact.
-            entries = [value, *value.get("items", []), *value.get("research_inputs", {}).get("items", [])]
+            entries = [value, *value.get("items", [])]
             for item in entries:
                 for key in ("reader", "responses_reader", "formal_guidance_reader", "treatments_reader", "content_reader"):
                     if key in item:
@@ -238,202 +232,3 @@ def _request_summary(request):
                                  "request_ref": request["request_ref"], "response_offset": 0},
             "reader": {**human_research_reader(), "request_ref": request["request_ref"],
                        "version_ref": _request_content_hash(request)}}
-
-
-def human_research_context_operation(*, agent_runtime, human_collaboration):
-    return SemanticOperation(
-        semantic_operation_id=HUMAN_RESEARCH_READ_OPERATION,
-        owning_module="human_collaboration",
-        description=("Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 跨阶段、Target 和 Cycle 的人类输入。列表模式同时返回最多 12 条请求摘要和最多 12 条主动提交材料；"
-                     "先沿 next_offset 读完当前 UTF-8 字节页，再用 next_cursor 翻旧请求；query 检索请求研究说明和主动材料，"
-                     "按 research_inputs.next_offset 设置 input_offset，并携带 research_inputs.query_revision 为 input_query_revision 独立翻页。"
-                     "正式指导沿 formal_guidance_reader 的 entry_kind=guidance 发现；以 guidance_offset 和 query_revision 续页，"
-                     "constraint_ref/version_ref 纯读已提交原文、力度、作用范围及当前状态；"
-                     "沿 treatments_reader 的 entry_kind=treatments、constraint_ref/version_ref、treatment_offset/query_revision 读所有历史处理，"
-                     "保留实际 root/run/operation 归属，包括后来被解决的评估。沿 treatment_ref/version_ref 准确读取处理结果、理由、changes 与 goal_impact。"
-                     "无处理时明确 treatment_state=not_processed；历史纯读不产生已读回执或把助手讨论作为指导。"
-                     "页间研究事实变化返回 research_query_changed，重启该范围查询。切换任一列表页时将字节 offset 归零。"
-                     "主动材料的 reader 交给 research_memory.content.read；精确请求使用 request_ref，"
-                     "精确回复同时提供 request_ref 和 response_ref，携带 reader 的 version_ref 并省略 cursor。offset／limit 按 UTF-8 字节重建原文与 hash。"
-                     "请求目录只附最新回复；沿 responses_reader 的 entry_kind=responses 及 request_ref 查询全部历史回复，"
-                     "以 response_offset 和 query_revision 独立续页。每条回复提供准确 reader，目录不准备请求的完整执行生命周期。"
-                     "正式指导和回复的详情在 upload_readers 提供上传附件的精确内容入口，沿 reader 的 source_ref/version_ref/entry_path 读取原已接纳上传字节，无需原接收工作区权限。"
-                     "也可改用更专一的单视图分页工具：human_request.responses.page、human_collaboration.inputs.page、human_collaboration.guidance.page、human_collaboration.guidance.treatments.page（均使用统一 offset/limit/query_revision）。"
-                     "delivery.reply_file／uploaded_files 也保留原工作区的相对路径与 SHA-256，原接收根可从获授目录读取；外部原目录沿当前获授的工作材料引用读取。无 Quest 的原根须提供精确 request_ref／response_ref。人类交付是工作材料，按 Agent 判断再正式入库或登记。执行授权按对应 Owner 事实核验。"),
-        input_schema={"type": "object", "properties": {"source_quest_ref": {"type": "string", "minLength": 1, "maxLength": 256},
-            "entry_kind": {"type": "string", "enum": ["guidance", "responses", "treatments"]},
-            "guidance_offset": {"type": "integer", "minimum": 0},
-            "treatment_offset": {"type": "integer", "minimum": 0},
-            "treatment_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-            "response_offset": {"type": "integer", "minimum": 0},
-            "constraint_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-            "version_ref": {"type": "string", "minLength": 1, "maxLength": 256},
-            "query_revision": {"type": "string", "minLength": 1, "maxLength": 256},
-            "input_query_revision": {"type": "string", "minLength": 1, "maxLength": 256},
-            "input_offset": {"type":"integer","minimum":0},
-            "query": {"type":"string","maxLength":1024},
-            "cursor": {"type": "string", "maxLength": 256},
-            "request_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-            "response_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-            "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 16384}},
-            "additionalProperties": False},
-        output_schema={"type": "object", "properties": {
-            "text": {"type": "string"}, "encoding": {"type": "string"},
-            "content_hash": {"type": "string"},
-            "path": {"type": "array", "items": {"type": "string"}},
-            "offset": {"type": "integer"}, "offset_unit": {"type": "string"},
-            "returned_bytes": {"type": "integer"}, "total_bytes": {"type": "integer"},
-            "next_offset": {"type": "integer"}, "complete": {"type": "boolean"},
-            "quest_ref": {"type": "string"}, "source_ref": {"type": "string"},
-            "next_cursor": {"type": "string"}}, "additionalProperties": False},
-        handler=lambda context, arguments: read_human_research_context(
-            agent_runtime, human_collaboration, context, arguments))
-
-
-def _carry_human_item_quest(items, quest_ref):
-    for item in items:
-        for key in ("reader", "content_reader", "treatments_reader", "responses_reader"):
-            if key in item and isinstance(item[key], dict):
-                item[key] = {**item[key], "source_quest_ref": quest_ref}
-
-
-def human_research_context_operations(*, agent_runtime, human_collaboration):
-    source_quest_schema = {"type": "string", "minLength": 1, "maxLength": 256}
-    revision_schema = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-    page_props = {
-        "source_quest_ref": source_quest_schema,
-        "offset": {"type": "integer", "minimum": 0},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-        "query_revision": revision_schema,
-    }
-
-    def run_page(context, arguments, fetcher):
-        try:
-            selected_quest = arguments.get("source_quest_ref")
-            quest_ref = _reading_quest(
-                agent_runtime,
-                context,
-                source_quest_ref=selected_quest,
-                human_collaboration=human_collaboration,
-            )
-            result = fetcher(quest_ref, arguments)
-            if selected_quest is not None and isinstance(result.get("items"), list):
-                _carry_human_item_quest(result["items"], quest_ref)
-            return result
-        except OwnerConflict as error:
-            raise SemanticMcpError(error.code, error.details) from error
-
-    def responses_page(quest_ref, arguments):
-        page = human_collaboration.query_research_response_page(
-            quest_ref=quest_ref,
-            request_ref=arguments["request_ref"],
-            offset=arguments.get("offset", 0),
-            limit=arguments.get("limit", 12),
-            query_revision=arguments.get("query_revision"),
-        )
-        return {
-            **page,
-            "items": [
-                _response_summary(response, arguments["request_ref"])
-                for response in page["items"]
-            ],
-        }
-
-    def inputs_page(quest_ref, arguments):
-        return human_collaboration.query_research_inputs(
-            quest_ref=quest_ref,
-            query=arguments.get("query", ""),
-            offset=arguments.get("offset", 0),
-            limit=arguments.get("limit", 12),
-            query_revision=arguments.get("query_revision"),
-        )
-
-    def guidance_page(quest_ref, arguments):
-        return human_collaboration.query_research_guidance(
-            quest_ref=quest_ref,
-            query=arguments.get("query", ""),
-            offset=arguments.get("offset", 0),
-            limit=arguments.get("limit", 12),
-            query_revision=arguments.get("query_revision"),
-        )
-
-    def treatments_page(quest_ref, arguments):
-        return human_collaboration.query_research_guidance_treatments(
-            arguments["constraint_ref"],
-            quest_ref=quest_ref,
-            version_ref=arguments["version_ref"],
-            offset=arguments.get("offset", 0),
-            limit=arguments.get("limit", 12),
-            query_revision=arguments.get("query_revision"),
-        )
-
-    return (
-        human_research_context_operation(
-            agent_runtime=agent_runtime,
-            human_collaboration=human_collaboration,
-        ),
-        SemanticOperation(
-            semantic_operation_id="human_request.responses.page",
-            owning_module="human_collaboration",
-            description="Companion may select another HC-authorized source_quest_ref. Page all responses for one exact request_ref using standard offset, limit, and query_revision.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    **page_props,
-                    "request_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-                },
-                "required": ["request_ref"],
-                "additionalProperties": False,
-            },
-            output_schema={"type": "object"},
-            handler=lambda context, arguments: run_page(context, arguments, responses_page),
-        ),
-        SemanticOperation(
-            semantic_operation_id="human_collaboration.inputs.page",
-            owning_module="human_collaboration",
-            description="Companion may select another HC-authorized source_quest_ref. Page proactive human research inputs in this Quest by query using standard offset, limit, and query_revision.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    **page_props,
-                    "query": {"type": "string", "maxLength": 1024},
-                },
-                "additionalProperties": False,
-            },
-            output_schema={"type": "object"},
-            handler=lambda context, arguments: run_page(context, arguments, inputs_page),
-        ),
-        SemanticOperation(
-            semantic_operation_id="human_collaboration.guidance.page",
-            owning_module="human_collaboration",
-            description="Companion may select another HC-authorized source_quest_ref. Page confirmed formal human guidance in this Quest by query using standard offset, limit, and query_revision.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    **page_props,
-                    "query": {"type": "string", "maxLength": 1024},
-                },
-                "additionalProperties": False,
-            },
-            output_schema={"type": "object"},
-            handler=lambda context, arguments: run_page(context, arguments, guidance_page),
-        ),
-        SemanticOperation(
-            semantic_operation_id="human_collaboration.guidance.treatments.page",
-            owning_module="human_collaboration",
-            description="Companion may select another HC-authorized source_quest_ref. Page all treatment assessments for one formal guidance constraint_ref and version_ref using standard offset, limit, and query_revision.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    **page_props,
-                    "constraint_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-                    "version_ref": {"type": "string", "minLength": 1, "maxLength": 256},
-                },
-                "required": ["constraint_ref", "version_ref"],
-                "additionalProperties": False,
-            },
-            output_schema={"type": "object"},
-            handler=lambda context, arguments: run_page(context, arguments, treatments_page),
-        ),
-    )

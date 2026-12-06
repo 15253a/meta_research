@@ -974,7 +974,7 @@ def _allow_current_root_human_request_scope(
     binding = _root_effect_binding(task_index=task_index)
 
     def verify_scope(**values: object) -> dict[str, object]:
-        assert values == {
+        expected = {
             "root_kind": "deepfetch",
             "run_ref": binding["task_ref"],
             "attempt_ref": binding["attempt_ref"],
@@ -983,6 +983,9 @@ def _allow_current_root_human_request_scope(
             "runtime_binding_hash": binding["runtime_binding_hash"],
             "allowed_statuses": values["allowed_statuses"],
         }
+        if "request_provenance" in values:
+            expected["request_provenance"] = True
+        assert values == expected
         assert values["allowed_statuses"] in {
             frozenset({"running"}),
             frozenset({"suspended"}),

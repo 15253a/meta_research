@@ -31,6 +31,8 @@ def purpose_paths(name: str, owner: str, access_mode: str) -> tuple[tuple[str, s
 
 
 def _primary_paths(name: str, owner: str) -> tuple[tuple[str, str], ...]:
+    if name == "effects.reconcile":
+        return (("WF", "Unknown outcomes and recovery"),)
     if name.startswith("tools."):
         return (("Tools", "Contracts"),)
     if name == "advancement_engine.research_time.read":
@@ -38,16 +40,7 @@ def _primary_paths(name: str, owner: str) -> tuple[tuple[str, str], ...]:
     if name.startswith(("human_request.", "human_guidance.", "human_collaboration.", "human_interaction.")):
         if name == "human_interaction.read":
             return (("HC", "Requests and replies"), ("RG", "Human Interact"))
-        paths = [("HC", "Requests and replies" if name.startswith("human_request.") else "Guidance and feedback")]
-        if name in {
-            "human_request.read",
-            "human_request.responses.page",
-            "human_collaboration.inputs.page",
-            "human_collaboration.guidance.page",
-            "human_collaboration.guidance.treatments.page",
-        }:
-            paths.append(("RG", "Human Interact"))
-        return tuple(paths)
+        return (("HC", "Requests and replies" if name.startswith("human_request.") else "Guidance and feedback"),)
     for prefix, topic in (("research_graph.datasets.", "Dataset"),
                           ("research_graph.environments.", "Environment"),
                           ("research_graph.baselines.", "Baseline"),
@@ -55,20 +48,20 @@ def _primary_paths(name: str, owner: str) -> tuple[tuple[str, str], ...]:
         if name.startswith(prefix):
             return (("RG", topic),)
     if name.startswith("research_graph."):
-        topic = "Baseline" if name.startswith(("research_graph.target_formal_results.", "research_graph.formal_results.", "research_graph.artifact_roles.")) else "Question"
+        topic = "Baseline" if name.startswith(("research_graph.target_formal_results.", "research_graph.formal_results.")) else "Question"
         paths = [("RG", topic)]
-        if name.startswith(("research_graph.quest_goal.", "research_graph.target_launch_request.")):
+        if name.startswith("research_graph.quest_goal."):
             paths.append(("WF", "Research control"))
         return tuple(paths)
     if name.startswith("research_memory."):
-        topic = "Custody and lifecycle" if name.startswith(("research_memory.assets.", "research_memory.implementation_content.accept")) else "Exact content and versions"
+        topic = "Custody and lifecycle" if name.startswith("research_memory.assets.") else "Exact content and versions"
         return (("RM", topic),)
     if name.startswith("research_workspace.materials."):
         return (("RM", "Material delivery"),)
+    if name.startswith(("assistant.", "deepfetch_", "recorder_sources.")):
+        return (("WF", "Supporting work"),)
     if owner in {"agent_runtime", "advancement_engine"} or name.startswith(("agent_runtime.", "advancement_engine.")):
         return (("WF", "Operations and handoffs"),)
-    if name.startswith(("assistant.", "deepfetch_", "timeline.")):
-        return (("WF", "Supporting work"),)
     return (("Other", owner),)
 
 
@@ -196,11 +189,6 @@ def purpose_overview(operations) -> list[dict[str, object]]:
 
 def common_operations(operations, *, detail: bool = False):
     by_name = {op.semantic_operation_id: op for op in operations}
-    human_entry = (
-        "human_interaction.read"
-        if "human_interaction.read" in by_name
-        else "human_request.read"
-    )
     priority = (
         "research_memory.content.read",
         "research_graph.questions.page",
@@ -208,7 +196,7 @@ def common_operations(operations, *, detail: bool = False):
         "research_graph.datasets.page",
         "research_graph.environments.page",
         "research_graph.literature.page",
-        human_entry,
+        "human_interaction.read",
     )
     return [operation_summary(by_name[name], detail=detail) for name in priority if name in by_name]
 

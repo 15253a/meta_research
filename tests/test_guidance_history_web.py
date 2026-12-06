@@ -22,14 +22,13 @@ def test_human_library_discovers_exact_guidance_without_consuming_it(tmp_path):
         hc = runtime.owners.human_collaboration
         guide = hc.submit_human_guidance(quest_ref=quest, original_text="Retain the failed controls.",
                                          strength=4, idempotency_key="formal")
-        hc.submit_research_input(quest_ref=quest, text_content="A new observation.", idempotency_key="input")
         client = _client(runtime)
         anonymous = TestClient(client.app)
         assert anonymous.get("/api/v1/research-library/human", params={"quest_ref": quest}).status_code == 401
         revision = hc.query_snapshot().revision
         page = client.get("/api/v1/research-library/human", params={"quest_ref": quest})
         assert page.status_code == 200, page.text
-        assert len(page.json()["items"]) == 2
+        assert len(page.json()["items"]) == 1
         item = next(item for item in page.json()["items"] if item.get("constraint_ref") == guide["constraint_ref"])
         reader = item["reader"]
         exact = client.get("/api/v1/research-content", params={"quest_ref": quest, **reader})

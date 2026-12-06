@@ -1,7 +1,7 @@
 import base64
+from pathlib import Path
 from contextlib import closing
 import pytest
-from sqlalchemy import text
 
 from fastapi.testclient import TestClient
 
@@ -19,14 +19,16 @@ def test_guidance_binary_upload_keeps_receiving_work_and_exact_replay(tmp_path, 
     class Submit(_DeterministicIdeaSkill):
         def generate_draft(self, request):
             human = self.runtime.owners.human_collaboration
-            # This test drives the Stage synchronously; starting application
-            # workers here would re-enter this provider during fault injection.
             with closing(TestClient(create_app(self.runtime, base_url='http://testserver', control_key='control'))) as client:
                 headers = _login(client, self.runtime)
-                receiver = client.get('/api/v1/work-materials/receiver', params={'quest_ref': self.quest}).json()
-                command = {'receiver': receiver, 'selections': [], 'description': 'Supplied measurement',
+                receiver = {'kind': 'quest', 'quest_ref': self.quest}
+                command = {
+                    'receiver': receiver,
+                    'selections': [],
+                    'description': 'Supplied measurement',
                     'uploads': [{'relative_path': 'measurement.bin', 'media_type': 'application/octet-stream',
-                        'content_base64': base64.b64encode(literal).decode()}]}
+                                 'content_base64': base64.b64encode(literal).decode()}],
+                }
                 body = prepare_guidance_submission(human, self.quest, 'Use this measurement as a reference.',
                     key='binary-guidance', work_materials=command)
                 if failed_commit:
@@ -40,25 +42,19 @@ def test_guidance_binary_upload_keeps_receiving_work_and_exact_replay(tmp_path, 
                         with pytest.raises(OSError, match='injected acceptance'):
                             client.post('/api/v1/human-collaboration/guidance', json=body,
                                 headers={**headers, 'Idempotency-Key': 'confirm-binary-guidance'})
-                    # The durable pending command owns any published files;
-                    # acceptance rollback must not erase its recovery identity.
-                    with human._database.read() as connection:
-                        pending = connection.execute(text('SELECT state FROM hc_work_material_submissions WHERE idempotency_key=:key'),
-                            {'key': 'confirm-binary-guidance'}).scalar()
-                    assert pending == 'pending'
+                    assert human.query_work_materials('guidance', self.quest) == []
                     assert human.query_collaboration_projection(('quest:' + self.quest,))['soft_constraints'] == []
                 response = client.post('/api/v1/human-collaboration/guidance', json=body,
                     headers={**headers, 'Idempotency-Key': 'confirm-binary-guidance'})
                 assert response.status_code == 201, response.text
                 material = response.json()['work_materials'][0]
                 assert material['receiver'] == receiver
-                assert material['references'] == []
-                delivery = material['uploads'][0]
-                assert delivery['work_ref'] == request.run_ref
-                assert delivery['root_session_ref'] == receiver['roots'][0]['root_session_ref']
-                file = delivery['file']
-                location = human._root_workspaces._runtime_location(request.run_ref)
-                assert (location.directory / file['path']).read_bytes() == literal
+                ref = material['references'][0]
+                assert ref['source']['kind'] == 'file'
+                uploaded_path = Path(ref['source']['absolute_path'])
+                assert f'/quests/{self.quest}/uploaded-materials/' in uploaded_path.as_posix()
+                assert uploaded_path.read_bytes() == literal
+                assert response.json()['guidance']['work_materials'].get('uploads') is None
                 again = client.post('/api/v1/human-collaboration/guidance', json=body,
                     headers={**headers, 'Idempotency-Key': 'confirm-binary-guidance'})
                 assert again.json() == response.json()
@@ -77,5 +73,28 @@ def test_guidance_binary_upload_keeps_receiving_work_and_exact_replay(tmp_path, 
                 break
         assert observed
         assert {item.version_ref for item in runtime.owners.research_memory.query_asset_inventory()} == before
+    finally:
+        runtime.close()
+
+
+def test_guidance_upload_rejects_same_root_and_idempotency_content_change(tmp_path):
+    from meta_research.owners.common import OwnerConflict
+    from test_public_human_collaboration_ladder import _DeterministicDraftingProvider, _confirm_direct_quest as _confirm_hc, _runtime as _hc_runtime
+    runtime = _hc_runtime(tmp_path / 'runtime', _DeterministicDraftingProvider())
+    try:
+        human = runtime.owners.human_collaboration
+        init_id = _confirm_hc(runtime)['initialization_id']
+        for _ in range(8):
+            if not human.reconcile_once():
+                break
+        quest = human.query_quest_creation(init_id)['quest_ref']
+        receiver = {'kind': 'quest', 'quest_ref': quest}
+        original_file = [{'relative_path': 'note.bin', 'media_type': 'application/octet-stream', 'content_base64': base64.b64encode(b'\x00one').decode()}]
+        changed_file = [{'relative_path': 'note.bin', 'media_type': 'application/octet-stream', 'content_base64': base64.b64encode(b'\x00two').decode()}]
+        human.submit_human_guidance(quest_ref=quest, original_text='Keep original.',
+            work_materials={'receiver': receiver, 'selections': [], 'description': 'First upload.', 'uploads': original_file}, idempotency_key='same-key')
+        with pytest.raises(OwnerConflict, match='material_idempotency_conflict'):
+            human.submit_human_guidance(quest_ref=quest, original_text='Keep original.',
+                work_materials={'receiver': receiver, 'selections': [], 'description': 'First upload.', 'uploads': changed_file}, idempotency_key='same-key')
     finally:
         runtime.close()

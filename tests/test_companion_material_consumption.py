@@ -29,18 +29,19 @@ def test_quest_companion_reads_original_request_materials_without_rebinding_or_f
         def reply(self, request):
             scope = request.root_runtime_scope
             context = SemanticCallContext(scope["run_ref"], scope["attempt_ref"], scope["root_session_ref"],
-                scope["fence_ref"], scope["runtime_binding_hash"], "companion", "companion-turn", "research_workspace.materials.read")
+                scope["fence_ref"], scope["runtime_binding_hash"], "companion", "companion-turn", "human_interaction.read")
             channel = _channel(self.runtime, context)
             assert _call(self.runtime, channel, "human_request.open",
                 **_open_arguments("ordinary-chat-cannot-open-request", "offline_action"))["isError"]
-            listed = _accepted(_call(self.runtime, channel, "research_workspace.materials.discover"))
-            assert [item["reference_ref"] for item in listed["references"]] == [self.reference]
-            page = _accepted(_call(self.runtime, channel, "research_workspace.materials.discover", reference_ref=self.reference))
+            listed = _accepted(_call(self.runtime, channel, "human_interaction.read", entry_kind="materials"))
+            assert [item["reference_ref"] for item in listed["items"]] == [self.reference]
+            page = _accepted(_call(self.runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=self.reference))
             entry = page["entries"][0]
-            read = _accepted(_call(self.runtime, channel, "research_workspace.materials.read",
-                reference_ref=self.reference, path=entry["path"], observation_ref=entry["observation"]["observation_ref"]))
+            read = _accepted(_call(self.runtime, channel, entry["reader"]["operation_id"], **entry["reader"]["arguments"]))
             assert read["text"] == "Original observation: 17 degrees."
-            denied = _call(self.runtime, channel, "research_workspace.materials.discover", reference_ref=self.foreign_reference)
+            denied = _call(self.runtime, channel, "human_interaction.read",
+                entry_kind="materials", reference_ref=self.foreign_reference)
             assert denied["structuredContent"]["code"] == "material_not_visible"
             self.observed = read
             return super().reply(request)

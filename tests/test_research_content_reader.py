@@ -7,12 +7,24 @@ from test_dataset_effect_scope_recovery import _scope
 from meta_research.owners.common import OwnerConflict
 from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.semantic_mcp import SemanticMcpGateway
+from meta_research.semantic_owner_gateway import effects_reconcile_operation
 from meta_research.research_content import research_content_operations
 
 def channel(runtime, question):
     scope = _scope(runtime, quest_ref=question.quest_ref, run_ref=question.quest_ref, root_ref=question.question_ref)
-    gateway = SemanticMcpGateway(research_content_operations(research_graph=runtime.owners.research_graph,
-        research_memory=runtime.owners.research_memory, agent_runtime=runtime.owners.agent_runtime))
+    gateway = SemanticMcpGateway((
+        *research_content_operations(
+            research_graph=runtime.owners.research_graph,
+            research_memory=runtime.owners.research_memory,
+            agent_runtime=runtime.owners.agent_runtime,
+            human_collaboration=runtime.owners.human_collaboration,
+        ),
+        effects_reconcile_operation(
+            agent_runtime=runtime.owners.agent_runtime,
+            research_graph=runtime.owners.research_graph,
+            research_memory=runtime.owners.research_memory,
+        ),
+    ))
     token,_ = gateway.issue_channel(run_ref=scope["run_ref"], attempt_ref=scope["attempt_ref"],
         root_session_ref=scope["root_session_ref"], fence_ref=scope["fence_ref"],
         capability_binding_hash=scope["runtime_binding_hash"], root_kind="companion", phase="primary",

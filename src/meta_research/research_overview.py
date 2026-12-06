@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any
+
+from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.accepted_research import AcceptedResearchReader
@@ -52,9 +55,24 @@ class ResearchOverviewReader(AcceptedResearchReader):
                     artifact = self._artifact(quest_ref, cycle, requests.get(commit.request_ref), commit)
                     if artifact is not None:
                         artifacts.append(self._writing_artifact(artifact, commit))
+        query_goal = getattr(self._research_graph, "query_current_quest_goal_revision", None)
+        goal_binding = query_goal(quest_ref) if callable(query_goal) else None
+        goal_doc = (
+            goal_binding.get("goal")
+            if isinstance(goal_binding, dict) and isinstance(goal_binding.get("goal"), dict)
+            else quest.draft
+        )
+        goal_revision_ref = (
+            goal_binding.get("goal_revision_ref")
+            if isinstance(goal_binding, dict)
+            else None
+        )
         return {"quest_ref": quest_ref, "question_ref": question_ref,
             "basis_observed_at": basis_observed_at,
-            "goal": quest.draft.get("goal"), "scientific_artifacts": artifacts,
+            "goal": goal_doc.get("goal"),
+            "completion_criteria": goal_doc.get("completion_criteria"),
+            "goal_revision_ref": goal_revision_ref,
+            "scientific_artifacts": artifacts,
             "availability": ("accepted_scientific_content" if any(
                 artifact["status"] == "accepted" for artifact in artifacts) else "no_accepted_scientific_result"),
             "instruction": "scientific_fields 是原文的完整字段，非全文或生成摘要；deferred_fields 尚未展开，成稿前沿 reader 读取所需内容，不能把未展开解释为没有反证或限制。保持实际结论、结果与适用范围；未完成日志不当作已完成结果。"}
@@ -73,9 +91,10 @@ class ResearchOverviewReader(AcceptedResearchReader):
             "version_ref": commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"],
         }}
         fields = {
-            "plan": ("bundle_disposition", "evidence_reuse_set", "coverage"),
-            "bundle": ("disposition", "remaining_experiment_keys", "blocker_refs",
-                "semantic_change_required", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
+            "plan": ("bundle_disposition", "source_bindings", "selected_evidence_bindings",
+                     "evidence_reuse_set", "coverage", "gap_set", "experiment_briefs"),
+            "bundle": ("disposition", "target_outcomes", "realized_experiment_keys", "blocker_refs",
+                "replan_synthesis", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
             "reasoning": ("disposition", "claim", "support_scope", "limitations", "missing_evidence",
                 "uncertainty_basis", "causal_interpretation", "research_synthesis", "evidence"),
         }[artifact["stage"]]
@@ -242,7 +261,54 @@ class ResearchOverviewReader(AcceptedResearchReader):
             raise OwnerConflict("research_reasoning_result_invalid")
         return {"result": {"content_ref": result["content_ref"],
                            "content_hash": result["payload_hash"],
+                           "transition": self._transition_summary(commit.outcome_ref, result.get("transition")),
                            "outcome": {"scientific_outcome": result["scientific_outcome"]}}}
+
+    def _transition_summary(self, outcome_ref: str, transition: Any) -> dict[str, Any] | None:
+        if not isinstance(transition, dict):
+            return None
+        summary: dict[str, Any] = {}
+        for key in ("kind", "transition_kind", "research_time_basis", "rationale", "summary", "deliverables"):
+            if key in transition and transition[key] is not None:
+                summary[key] = transition[key]
+        candidate = transition.get("candidate_completion")
+        if isinstance(candidate, dict):
+            for key in ("deliverables", "research_time_basis", "rationale", "summary"):
+                if key in candidate and candidate[key] is not None and key not in summary:
+                    summary[key] = candidate[key]
+        db = getattr(self._research_graph, "_database", None)
+        if db is not None:
+            with db.read() as connection:
+                ctx = connection.execute(
+                    text(
+                        "SELECT context_ref, decision, decided_at FROM hc_quest_completion_contexts "
+                        "WHERE json_extract(source_json, '$.scientific_outcome_ref')=:ref ORDER BY decided_at DESC LIMIT 1"
+                    ),
+                    {"ref": outcome_ref},
+                ).first()
+                if ctx is not None and ctx.decision is not None:
+                    reason = None
+                    feed_rows = connection.execute(
+                        text(
+                            "SELECT payload_json FROM durable_feed "
+                            "WHERE event_type='human_collaboration.quest_completion_decided' ORDER BY revision DESC LIMIT 20"
+                        )
+                    ).all()
+                    for fr in feed_rows:
+                        try:
+                            payload = json.loads(fr.payload_json)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(payload, dict) and payload.get("context_ref") == ctx.context_ref:
+                            if isinstance(payload.get("reason"), str):
+                                reason = payload["reason"]
+                            break
+                    summary["human_decision"] = {
+                        "decision": ctx.decision,
+                        "decided_at": ctx.decided_at,
+                        **({"reason": reason} if reason is not None else {}),
+                    }
+        return summary or None
 
     def _bundle_stage_value(self, request: Any, commit: Any) -> dict[str, Any] | None:
         report = self._agent_runtime.query_bundle_report_display(request)
@@ -336,6 +402,8 @@ class ResearchOverviewReader(AcceptedResearchReader):
                     content = result["plan_document"]
                 elif fact.stage == "reasoning":
                     content = result["outcome"]["scientific_outcome"]
+                    if result.get("transition") is not None:
+                        artifact["transition"] = result["transition"]
                 else:
                     content = result["outcome"]
                 if content.get("question_ref") != cycle.question_ref:

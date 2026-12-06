@@ -10,7 +10,7 @@ from meta_research.bundle_protocol import (
     projection_plain_value,
 )
 from meta_research.owners.common import OwnerConflict, canonical_json
-from meta_research.semantic_mcp import SemanticMcpGateway
+from meta_research.semantic_mcp import SemanticMcpGateway, TOOL_DISCOVERY_OPERATION_IDS
 from meta_research.target_run_semantic import (
     TARGET_RUN_DAEMON_BOUNDARIES,
     TARGET_RUN_SEMANTIC_OPERATION_IDS,
@@ -135,7 +135,7 @@ def _call(gateway: SemanticMcpGateway, token: str, arguments: dict[str, object])
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "agent_runtime.target_run.observe",
+                "name": "agent_runtime.target_run.progress",
                 "arguments": arguments,
             },
         },
@@ -148,7 +148,9 @@ def _call(gateway: SemanticMcpGateway, token: str, arguments: dict[str, object])
 def test_catalog_is_exact_observation_only_and_has_no_execution_port() -> None:
     gateway, _runtime, _agent, _entry = _gateway()
 
-    assert gateway.operation_ids == TARGET_RUN_SEMANTIC_OPERATION_IDS
+    assert gateway.operation_ids == tuple(
+        sorted((*TOOL_DISCOVERY_OPERATION_IDS, *TARGET_RUN_SEMANTIC_OPERATION_IDS))
+    )
     assert set(TARGET_RUN_DAEMON_BOUNDARIES).isdisjoint(gateway.operation_ids)
     assert all(
         "target_execution" not in operation_id
@@ -163,7 +165,7 @@ def test_catalog_is_exact_observation_only_and_has_no_execution_port() -> None:
 
 
 def test_progress_tool_derives_run_and_verifies_scope_before_and_after_read():
-    gateway, _runtime, agent, _entry = _gateway()
+    gateway, _runtime, agent, entry = _gateway()
     connection = _issue(gateway)
     status, response = gateway.dispatch(connection.token, {
         'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {
@@ -172,7 +174,19 @@ def test_progress_tool_derives_run_and_verifies_scope_before_and_after_read():
     assert status == 200
     assert response['result']['isError'] is False
     assert response['result']['structuredContent'] == {
-        'target_ref': 'target:1', 'target_run_ref': 'target-run:1', 'cursor': 'next', 'fragments': []}
+        'target_ref': 'target:1',
+        'target_run_ref': 'target-run:1',
+        'cursor': 'next',
+        'fragments': [],
+        'work_summary': {
+            'target_ref': 'target:1',
+            'target_run_ref': 'target-run:1',
+            'execution_attempt_ref': 'target-attempt:1',
+            'currentness_known': True,
+            'current': True,
+            'handle': projection_plain_value(entry.current_handle),
+        },
+    }
     assert agent.context_checks == 2
     _, wrong = gateway.dispatch(connection.token, {
         'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {
@@ -188,16 +202,14 @@ def test_observe_returns_exact_current_root_context() -> None:
 
     assert result["isError"] is False
     content = result["structuredContent"]
-    assert content["status"] == "current"
-    assert json.loads(content["handle_json"]) == projection_plain_value(
-        entry.current_handle
-    )
-    assert json.loads(content["frontier_json"]) == projection_plain_value(entry)
-    assert canonical_json(json.loads(content["candidate_json"])) == (
-        content["candidate_json"]
-    )
+    work = content["work_summary"]
+    assert work["currentness_known"] is True
+    assert work["current"] is True
+    assert work["handle"] == projection_plain_value(entry.current_handle)
+    assert work["target_ref"] == entry.target_ref
+    assert work["target_run_ref"] == entry.current_handle.target_run_ref
     assert runtime.query_count == 1
-    assert agent.context_checks == 1
+    assert agent.context_checks == 2
     assert agent.handle_checks == 1
 
 

@@ -29,6 +29,7 @@ from meta_research.human_reply import LinkedLocal, OtherReply, ProvidedReply, Up
 from meta_research.owners.asset_lifecycle import assert_asset_payload_usable
 from meta_research.deepfetch import DeepFetchRunRequest
 from meta_research.search_sources import InitializationScope, SearchSourceError, SearchSourceRegistry, parse_basis
+from meta_research.deepfetch_literature_sync import sync_deepfetch_literature_to_rg
 from meta_research.feed import DurableFeed
 from meta_research.manual_creation import (
     ManualQuestionCreation,
@@ -120,6 +121,7 @@ AUTONOMOUS_CONTEXT_RECEIPT_KIND = "autonomous_creation_context"
 AUTONOMOUS_PROPOSAL_RECEIPT_KIND = "autonomous_question_proposal"
 AUTONOMOUS_SELECTION_RECEIPT_KIND = "autonomous_question_selection"
 QUEST_COMPLETION_CONFIRMATION_RECEIPT_KIND = "quest_completion_confirmation"
+_QUEST_DECISION_UNSET = object()
 _DRAFTING_CLAIM_LEASE_SECONDS = 5 * 60
 _DRAFTING_RECONCILIATION_CODES = frozenset(
     {
@@ -247,7 +249,7 @@ class HumanCollaborationInterface(Protocol):
     ) -> dict[str, object] | None: ...
 
     def query_research_help_page(
-        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = ""
+        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = "", status: str | None = None
     ) -> dict[str, object]: ...
 
     def respond_to_human_request(
@@ -488,6 +490,8 @@ class HumanCollaborationInterface(Protocol):
         preview_hash: str,
         decision: str,
         idempotency_key: str,
+        reason: str | None = None,
+        acknowledge_pending_guidance: bool = False,
     ) -> dict[str, object]: ...
 
     def create_quest(
@@ -569,8 +573,8 @@ class HumanCollaborationInterface(Protocol):
         quest_draft_hash: str,
         proposal_ref: str,
         proposal_hash: str,
-        preview_ref: str,
-        preview_hash: str,
+        preview_ref: str | None = None,
+        preview_hash: str | None = None,
         idempotency_key: str,
     ) -> dict[str, object]: ...
 
@@ -620,8 +624,20 @@ class HumanCollaborationInterface(Protocol):
         self,
         context_ref: str,
         *,
-        expected_basis_hash: str,
+        expected_basis_hash: str | None = None,
         message: str,
+        idempotency_key: str,
+        draft_fields: dict[str, str] | None = None,
+        generate_proposal: bool = False,
+    ) -> dict[str, object]: ...
+
+    def request_manual_ai_draft(
+        self,
+        context_ref: str,
+        *,
+        fields: dict[str, str] | None = None,
+        intent: str | None = None,
+        use_deepfetch: bool = False,
         idempotency_key: str,
     ) -> dict[str, object]: ...
 
@@ -643,8 +659,10 @@ class HumanCollaborationInterface(Protocol):
         self,
         context_ref: str,
         *,
-        proposal_ref: str,
-        proposal_hash: str,
+        proposal_ref: str | None = None,
+        proposal_hash: str | None = None,
+        content: dict[str, object] | None = None,
+        intent: str | None = None,
         idempotency_key: str,
     ) -> dict[str, object]: ...
 
@@ -1351,6 +1369,8 @@ class SQLiteHumanCollaborationFactVerifier(HumanResponseVerifier):
         goal_revision_ref: str,
         decision: str,
         receipt: AcceptanceReceipt,
+        reason: str | None | object = _QUEST_DECISION_UNSET,
+        acknowledge_pending_guidance: bool | object = _QUEST_DECISION_UNSET,
     ) -> None:
         """Verify the exact current HC completion decision for RG."""
 
@@ -1362,9 +1382,31 @@ class SQLiteHumanCollaborationFactVerifier(HumanResponseVerifier):
                 ),
                 {"context_ref": context_ref},
             ).first()
+            feed_reason, feed_ack = (
+                (None, False)
+                if row is None
+                else _quest_completion_decision_extras(connection, context_ref)
+            )
         if row is None:
             raise OwnerConflict("quest_completion_confirmation_invalid")
-        bindings = {
+        if reason is _QUEST_DECISION_UNSET:
+            effective_reason = feed_reason
+        else:
+            effective_reason = _normalize_quest_completion_reason(
+                reason, error_code="quest_completion_confirmation_invalid"
+            )
+            if effective_reason != feed_reason:
+                raise OwnerConflict("quest_completion_confirmation_invalid")
+        if acknowledge_pending_guidance is _QUEST_DECISION_UNSET:
+            effective_ack = feed_ack
+        else:
+            if (
+                not isinstance(acknowledge_pending_guidance, bool)
+                or acknowledge_pending_guidance != feed_ack
+            ):
+                raise OwnerConflict("quest_completion_confirmation_invalid")
+            effective_ack = acknowledge_pending_guidance
+        bindings: dict[str, object] = {
             "context_ref": context_ref,
             "preview_ref": preview_ref,
             "preview_hash": preview_hash,
@@ -1372,6 +1414,8 @@ class SQLiteHumanCollaborationFactVerifier(HumanResponseVerifier):
             "candidate_completion_hash": candidate_completion_hash,
             "goal_revision_ref": goal_revision_ref,
             "decision": decision,
+            **({"reason": effective_reason} if effective_reason is not None else {}),
+            **({"acknowledge_pending_guidance": True} if effective_ack else {}),
         }
         expected_hash = _owner_receipt_hash(
             QUEST_COMPLETION_CONFIRMATION_RECEIPT_KIND,
@@ -2063,7 +2107,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             raise
 
     def query_research_help_page(
-        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = ""
+        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = "", status: str | None = None
     ) -> dict[str, object]:
         """Read a bounded cross-issuer page, including answered prior requests.
 
@@ -2072,13 +2116,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         """
         if not isinstance(quest_ref, str) or not quest_ref or len(quest_ref) > 256:
             raise OwnerConflict("human_request_quest_ref_invalid")
-        if (type(limit) is not int or not 1 <= limit <= 12
-                or not isinstance(query, str) or len(query) > 1024):
+        if (type(limit) is not int or not 1 <= limit <= 100
+                or not isinstance(query, str) or len(query) > 1024
+                or (status is not None and status not in {"open", "closed"})):
             raise OwnerConflict("research_help_page_invalid")
         from meta_research.research_pagination import bind_page, page_state
         from meta_research.rg_semantic_search import extract_semantic_fields, parse_query, score_semantic_fields
         parsed = parse_query(query)
         parameters = {"quest_ref": quest_ref, "limit": limit + 1, "query": query}
+        status_clause = (
+            " AND status = 'open'" if status == "open"
+            else " AND status != 'open'" if status == "closed"
+            else ""
+        )
         clause = ""
         previous_revision = None
         cursor_offset = 0
@@ -2112,20 +2162,20 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "LEFT JOIN hc_reply_deliveries d ON d.response_ref=s.response_ref "
                 "WHERE r.quest_ref=:quest_ref ORDER BY s.response_ref"
             ), parameters).all()
-            revision = bind_page({"entry": "human_requests", "quest_ref": quest_ref, "query": query},
+            revision = bind_page({"entry": "human_requests", "quest_ref": quest_ref, "query": query, "status": status},
                 {"requests": [list(row) for row in requests], "responses": [list(row) for row in responses]},
                 offset=int(cursor is not None), query_revision=previous_revision)
             if parsed.is_empty:
                 rows = connection.execute(text(
                     "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref"
-                    + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
+                    + status_clause + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
                 ), parameters).all()
                 items = [self._research_help_summary(connection, row) for row in rows[:limit]]
                 tail = rows[limit - 1] if len(rows) > limit else None
                 next_cursor = None if tail is None else canonical_json([float(tail.created_at), tail.request_ref, revision])
             else:
                 all_rows = connection.execute(text(
-                    "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref ORDER BY request_ref"
+                    "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref" + status_clause + " ORDER BY request_ref"
                 ), parameters).all()
                 resp_rows = connection.execute(text(
                     "SELECT s.request_ref, s.decision, s.note, s.facts_json FROM hc_human_request_responses s "
@@ -2201,8 +2251,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "acceptance_conditions", "required_authorization", "status", "current")},
             "response_count": response_count,
             "responses": [] if latest is None else [_public_human_response(latest)],
-            "responses_reader": {"operation": "human_request.read", "entry_kind": "responses",
-                                 "request_ref": row.request_ref, "response_offset": 0}}
+            "responses_reader": {"operation": "human_interaction.read", "entry_kind": "responses",
+                                 "request_ref": row.request_ref}}
 
     def query_research_help_request(self, request_ref, *, quest_ref):
         with self._database.read_snapshot() as connection:
@@ -2472,6 +2522,24 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     }
                     for target in graph.targets[:20]
                 ]
+        query_goal_revision = getattr(
+            self._research_graph, "query_current_quest_goal_revision", None
+        )
+        current_goal_revision = (
+            query_goal_revision(quest_ref) if callable(query_goal_revision) else None
+        )
+        current_goal_body = (
+            current_goal_revision.get("goal")
+            if isinstance(current_goal_revision, dict)
+            and isinstance(current_goal_revision.get("goal"), dict)
+            else None
+        )
+        goal_source = current_goal_body if current_goal_body is not None else quest.draft
+        goal_revision_ref = (
+            current_goal_revision.get("goal_revision_ref")
+            if current_goal_body is not None and isinstance(current_goal_revision, dict)
+            else None
+        )
         return {
             "schema_ref": "meta-research/companion-context/v1",
             "scope_ref": scope_ref,
@@ -2482,8 +2550,9 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "quest_ref": quest.quest_ref,
                 "draft_revision": quest.draft_revision,
                 "draft_hash": quest.draft_hash,
-                "goal": quest.draft.get("goal"),
-                "completion_criteria": quest.draft.get("completion_criteria"),
+                "goal_revision_ref": goal_revision_ref,
+                "goal": goal_source.get("goal"),
+                "completion_criteria": goal_source.get("completion_criteria"),
                 "background_and_initial_direction": quest.draft.get(
                     "background_and_initial_direction"
                 ),
@@ -2720,7 +2789,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
     ) -> dict[str, object]:
         proposal = self._collaboration_ladder._query_agent_proposal(proposal_ref)
         work_materials = proposal["proposal"].get("work_materials")
-        commit = self._guidance_material_committer(
+        materialized, commit = self._guidance_material_committer(
             expected_scope_ref.removeprefix("quest:"), work_materials, idempotency_key)
         converted = self._collaboration_ladder.convert_agent_proposal_to_soft_constraint(
             proposal_ref,
@@ -2729,6 +2798,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             idempotency_key=idempotency_key,
             strength=strength,
             material_committer=commit,
+            materialized_work_materials=materialized,
         )
         self._decorate_guidance_projection(converted["soft_constraint"])
         return converted
@@ -4009,7 +4079,16 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 ),
                 {"context_ref": context_ref},
             ).first()
-        return None if row is None else _public_quest_completion_context(row)
+            if row is None:
+                return None
+            reason, ack = (
+                _quest_completion_decision_extras(connection, str(row.context_ref))
+                if row.decision is not None
+                else (None, False)
+            )
+        return _public_quest_completion_context(
+            row, reason=reason, acknowledge_pending_guidance=ack
+        )
 
     def query_quest_completion_contexts(
         self,
@@ -4023,7 +4102,21 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     "created_at, context_ref"
                 )
             ).all()
-        return tuple(_public_quest_completion_context(row) for row in rows)
+            extras = (
+                _quest_completion_decision_extras_map(connection)
+                if any(row.decision is not None for row in rows)
+                else {}
+            )
+        return tuple(
+            _public_quest_completion_context(
+                row,
+                reason=extras.get(str(row.context_ref), (None, False))[0],
+                acknowledge_pending_guidance=extras.get(
+                    str(row.context_ref), (None, False)
+                )[1],
+            )
+            for row in rows
+        )
 
     def query_current_quest_completion(self) -> dict[str, object] | None:
         with self._database.read() as connection:
@@ -4033,7 +4126,16 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     "created_at DESC, context_ref DESC LIMIT 1"
                 )
             ).first()
-        return None if row is None else _public_quest_completion_context(row)
+            if row is None:
+                return None
+            reason, ack = (
+                _quest_completion_decision_extras(connection, str(row.context_ref))
+                if row.decision is not None
+                else (None, False)
+            )
+        return _public_quest_completion_context(
+            row, reason=reason, acknowledge_pending_guidance=ack
+        )
 
     def preview_quest_completion(
         self, context_ref: str, *, idempotency_key: str
@@ -4126,10 +4228,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         preview_hash: str,
         decision: str,
         idempotency_key: str,
+        reason: str | None = None,
+        acknowledge_pending_guidance: bool = False,
     ) -> dict[str, object]:
         _require_idempotency_key(idempotency_key)
         if decision not in {"confirmed", "rejected"}:
             raise OwnerConflict("quest_completion_decision_invalid")
+        if not isinstance(acknowledge_pending_guidance, bool) or (
+            acknowledge_pending_guidance and decision == "rejected"
+        ):
+            raise OwnerConflict("quest_completion_decision_invalid")
+        normalized_reason = _normalize_quest_completion_reason(
+            reason, error_code="quest_completion_decision_invalid"
+        )
         with self._database.write() as connection:
             row = connection.execute(
                 text(
@@ -4149,7 +4260,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 or canonical_hash(current_goal) != row.goal_revision_hash
             ):
                 raise OwnerConflict("quest_completion_preview_stale")
-            bindings = {
+            bindings: dict[str, object] = {
                 "context_ref": row.context_ref,
                 "preview_ref": preview_ref,
                 "preview_hash": preview_hash,
@@ -4157,6 +4268,16 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "candidate_completion_hash": row.candidate_completion_hash,
                 "goal_revision_ref": row.goal_revision_ref,
                 "decision": decision,
+                **(
+                    {"reason": normalized_reason}
+                    if normalized_reason is not None
+                    else {}
+                ),
+                **(
+                    {"acknowledge_pending_guidance": True}
+                    if acknowledge_pending_guidance
+                    else {}
+                ),
             }
             request_hash = canonical_hash(bindings)
             if row.decision is not None:
@@ -4199,14 +4320,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                         "revision + 1 WHERE singleton = 'owner'"
                     )
                 )
+                feed_payload: dict[str, object] = {
+                    "context_ref": row.context_ref,
+                    "preview_ref": preview_ref,
+                    "decision": decision,
+                }
+                if normalized_reason is not None:
+                    feed_payload["reason"] = normalized_reason
+                if acknowledge_pending_guidance:
+                    feed_payload["acknowledge_pending_guidance"] = True
                 self._feed.record(
                     connection,
                     "human_collaboration.quest_completion_decided",
-                    {
-                        "context_ref": row.context_ref,
-                        "preview_ref": preview_ref,
-                        "decision": decision,
-                    },
+                    feed_payload,
                 )
         current = self.query_quest_completion(str(row.context_ref))
         if current is None:
@@ -4523,11 +4649,50 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         for item in linked:
             item["selection"] = self._root_workspaces.server_files.inspect(
                 item["locator"], description=item["description"])
+        delivery_ref = "human_reply:" + canonical_hash({"request_ref": request_ref, "idempotency_key": idempotency_key})
+        upload_items = [item for item in normalized if item["kind"] == "upload"]
+        upload_selections: list[dict[str, object]] = []
+        if upload_items:
+            qref = current.get("quest_ref") or destination.location.quest_ref
+            delivery_subdir = canonical_hash({"delivery_ref": delivery_ref})[:16]
+            if isinstance(qref, str) and qref:
+                upload_base = self._data_root_dir() / "quests" / qref / "uploaded-materials" / request_ref / delivery_subdir
+            else:
+                init_id = destination.location.initialization_id
+                if (not isinstance(init_id, str) or not init_id) and isinstance(destination.location.work_ref, str) and destination.location.work_ref:
+                    with self._database.read() as connection:
+                        init_id = connection.execute(
+                            text(
+                                "SELECT d.initialization_id FROM ar_deepfetch_runs dr "
+                                "JOIN hc_deepfetch_requests d ON d.request_ref = dr.request_ref "
+                                "WHERE dr.run_ref = :run_ref"
+                            ),
+                            {"run_ref": destination.location.work_ref},
+                        ).scalar_one_or_none()
+                upload_base = self._data_root_dir() / "initializations" / str(init_id or "_unbound") / "uploaded-materials" / request_ref / delivery_subdir
+            persisted = self._persist_uploaded_materials(
+                base_dir=upload_base,
+                uploads=tuple(
+                    {
+                        "relative_path": item["relative_path"],
+                        "media_type": item["media_type"],
+                        "content_base64": item["content_base64"],
+                    }
+                    for item in upload_items
+                ),
+                description=reply.note,
+            )
+            for item, sel in zip(upload_items, persisted):
+                upload_selections.append({
+                    "relative_path": item["relative_path"],
+                    "sha256": item["sha256"],
+                    "selection": sel,
+                })
         selections = [item["selection"] for item in normalized if item["kind"] == "server_reference"]
         selections.extend(item["selection"] for item in linked)
+        selections.extend(item["selection"] for item in upload_selections)
         for selection in selections:
             self._root_workspaces.server_files.validate_selection(selection)
-        delivery_ref = "human_reply:" + canonical_hash({"request_ref": request_ref, "idempotency_key": idempotency_key})
         binding = {**destination.location.source(), "owner": destination.owner,
                    "human_request_ref": request_ref, "waiter_ref": destination.waiter_ref}
         manifest_hash = canonical_hash({"command_hash": command_hash, "destination": binding})
@@ -4551,7 +4716,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     "VALUES (:ref, :response, :request, :key, :hash, :command, :destination, :manifest, 'pending', :now)"),
                     {"ref": delivery_ref, "response": new_ref("human_response"), "request": request_ref,
                      "key": idempotency_key, "hash": command_hash,
-                     "command": canonical_json({"reply": command, "linked_probes": linked, "material_command": material_command}),
+                     "command": canonical_json({"reply": command, "linked_probes": linked, "upload_selections": upload_selections, "material_command": material_command}),
                      "destination": canonical_json(binding), "manifest": manifest_hash, "now": time.time()})
             elif existing.command_hash != command_hash:
                 raise OwnerConflict("idempotency_conflict")
@@ -4592,8 +4757,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 linked.append({name: saved[name] for name in ("kind", "locator", "description", "observed_kind")})
             material_command = spool.get("material_command")
             material_readers = []
+            upload_selections = spool.get("upload_selections", [])
+            upload_materials = [item for item in command["materials"] if item["kind"] == "upload"]
+            if len(upload_selections) != len(upload_materials) or any(
+                not isinstance(saved, dict)
+                or saved.get("relative_path") != item.get("relative_path")
+                or saved.get("sha256") != item.get("sha256")
+                or not isinstance(saved.get("selection"), dict)
+                for saved, item in zip(upload_selections, upload_materials)
+            ):
+                raise OwnerConflict("human_response_spool_invalid")
             selections = [item["selection"] for item in command["materials"] if item["kind"] == "server_reference"]
             selections.extend(item["selection"] for item in spool["linked_probes"])
+            selections.extend(item["selection"] for item in upload_selections)
             if bool(selections) != (material_command is not None):
                 raise OwnerConflict("human_response_spool_invalid")
             if material_command is not None:
@@ -5414,7 +5590,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     )
         return self.query_quest_creation(initialization_id)
 
-    def _creation_basis_view(self, initialization_id, row, proposal_record):
+    def _creation_basis_view_with_sources_current(self, initialization_id, row, proposal_record):
         memory = self._research_memory.creation_bases
         if proposal_record is not None and proposal_record.creation_basis_ref is not None:
             basis = memory.query(proposal_record.creation_basis_ref, proposal_record.creation_basis_hash)
@@ -5425,26 +5601,29 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             basis = memory.prepared(initialization_id, int(row.draft_revision), row.draft_hash,
                 inputs if inputs.references else None)
         if basis is None:
-            return None
-        current = basis["draft"]["revision"] == int(row.draft_revision) and basis["draft"]["hash"] == row.draft_hash
+            return None, True
+        draft_matches = basis["draft"]["revision"] == int(row.draft_revision) and basis["draft"]["hash"] == row.draft_hash
+        human_reviewed_current = (
+            row.proposal_ref is not None
+            and int(row.proposal_basis_revision) == int(row.draft_revision)
+            and row.proposal_basis_hash == row.draft_hash
+        )
+        sources_current = True
         try:
-            memory.require_current(basis)
+            memory.require_current(basis, allow_draft_change=human_reviewed_current)
         except OwnerConflict:
-            current = False
-        return {**basis, "sources": memory.source_views(basis), "understanding": memory.understanding_view(basis),
+            sources_current = False
+        current = draft_matches and sources_current
+        view = {**basis, "sources": memory.source_views(basis), "understanding": memory.understanding_view(basis),
             "input_identity_hash": None if basis.get("input_identity") is None else canonical_hash(basis["input_identity"]),
             "freshness": "current" if current else "stale",
             "human_reviewed_draft": {"revision": int(row.proposal_basis_revision), "hash": row.proposal_basis_hash}
                 if row.proposal_ref is not None and (int(row.proposal_basis_revision), row.proposal_basis_hash)
                     != (basis["draft"]["revision"], basis["draft"]["hash"]) else None}
+        return view, sources_current
 
-    def deliver_initialization_materials(self, initialization_id, payload, idempotency_key):
-        from meta_research.initialization_materials import deliver_materials
-        from meta_research.semantic_mcp import SemanticMcpError
-        try:
-            return deliver_materials(self, initialization_id, payload, idempotency_key)
-        except SemanticMcpError as error:
-            raise OwnerConflict(error.code) from error
+    def _creation_basis_view(self, initialization_id, row, proposal_record):
+        return self._creation_basis_view_with_sources_current(initialization_id, row, proposal_record)[0]
 
     def prepare_creation_basis(self, initialization_id, revision, draft_hash, draft, job_ref, *, expected_native_generation=None):
         from meta_research.creation_basis import (
@@ -5488,6 +5667,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         return memory.accept_prepared(request, understanding)
 
     def prepare_deepfetch_creation_basis(self, request):
+        if request.creation_context_kind == "manual_question_creation":
+            return self._manual_creation.prepare_deepfetch_creation_basis(request)
         if request.creation_context_kind != "quest_initialization":
             return request
         preparation = request.scope.get("preparation", {"ref": request.request_ref})
@@ -5627,6 +5808,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         expected_draft_hash: str,
         idempotency_key: str,
         expected_draft_revision: int | None = None,
+        *,
+        asynchronous: bool = False,
     ) -> dict[str, object]:
         request_hash = canonical_hash(
             {
@@ -5660,12 +5843,20 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "institution_required": literature.get("institution_required", False),
         }
         if replay is None:
-            self._agent_runtime.prepare_acquisition_session(
-                initialization_id=initialization_id,
-                draft_revision=int(row.draft_revision),
-                config=config,
-                provider=self._acquisition_provider,
-            )
+            if asynchronous and config["mode"] == "oa_then_institution":
+                self._agent_runtime.enqueue_acquisition_session_preflight(
+                    initialization_id=initialization_id,
+                    draft_revision=int(row.draft_revision),
+                    config=config,
+                    provider=self._acquisition_provider,
+                )
+            else:
+                self._agent_runtime.prepare_acquisition_session(
+                    initialization_id=initialization_id,
+                    draft_revision=int(row.draft_revision),
+                    config=config,
+                    provider=self._acquisition_provider,
+                )
             with self._database.write() as connection:
                 replay = self._query_command(
                     connection,
@@ -6156,7 +6347,9 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     or row.proposal_hash != expected_proposal_hash
                 ):
                     raise OwnerConflict("question_proposal_stale")
-                self._require_proposal_inputs(connection, row.proposal_ref)
+                self._require_proposal_inputs(
+                    connection, row.proposal_ref, allow_draft_change=explicit_review
+                )
                 if row.draft_schema_ref == DRAFT_V2_SCHEMA:
                     _validate_generation_basis(draft)
                     self._require_current_resource_envelope(
@@ -7169,18 +7362,25 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 raise OwnerConflict("creation_direct_revision_invalid")
             else:
                 basis = self._research_memory.creation_bases.accept_consumed(basis, result)
-            content = _validate_question_content(result.content)
+            try:
+                content = _validate_question_content(result.content)
+            except OwnerConflict as error:
+                raise ValueError(error.code) from error
             self._research_memory.creation_bases.require_current(basis)
-            if result.adapter_kind == "codex_companion_fork" and (
+            if result.adapter_kind in {"codex_companion_root", "codex_companion_fork"} and (
                 not isinstance(result.companion_native_session_ref, str)
                 or not result.companion_native_session_ref
-                or not isinstance(result.proposal_fork_native_session_ref, str)
+                or (
+                    companion_native_session_ref is not None
+                    and result.companion_native_session_ref != companion_native_session_ref
+                )
+            ):
+                raise OwnerConflict("companion_proposal_fork_invalid")
+            if result.adapter_kind == "codex_companion_fork" and (
+                not isinstance(result.proposal_fork_native_session_ref, str)
                 or not result.proposal_fork_native_session_ref
                 or result.proposal_fork_native_session_ref
                 == result.companion_native_session_ref
-                or companion_native_session_ref is not None
-                and result.companion_native_session_ref
-                != companion_native_session_ref
             ):
                 raise OwnerConflict("companion_proposal_fork_invalid")
         except DraftingUnavailable as error:
@@ -8192,6 +8392,291 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 )
         return self.query_quest_creation(initialization_id)
 
+    def _create_confirmation_preview_in_tx(
+        self,
+        connection: Connection,
+        initialization_id: str,
+        row: Row,
+        base_request: dict[str, object],
+    ) -> tuple[str, str]:
+        draft = decoded_object(row.draft_json)
+        if row.draft_schema_ref == DRAFT_V2_SCHEMA:
+            envelope_value = self._require_current_resource_envelope(
+                connection, initialization_id, draft
+            )
+            envelope_ref = cast(str, draft.get("resource_envelope_ref"))
+            envelope_hash = cast(str, draft.get("resource_envelope_hash"))
+            literature_snapshot = self._require_current_deepfetch_snapshot(
+                connection,
+                initialization_id,
+                row,
+                draft,
+                proposal_ref=str(row.proposal_ref),
+            )
+            literature_snapshot_ref = (
+                None
+                if literature_snapshot is None
+                else literature_snapshot.snapshot_ref
+            )
+            literature_snapshot_hash = (
+                None
+                if literature_snapshot is None
+                else literature_snapshot.snapshot_hash
+            )
+            material_bindings = _accepted_material_bindings(draft)
+            assertions = [
+                self._research_graph.preview_quest_acceptance(
+                    initialization_id=initialization_id,
+                    draft_revision=cast(int, base_request["quest_draft_revision"]),
+                    draft_hash=cast(str, base_request["quest_draft_hash"]),
+                    proposal_ref=cast(str, base_request["proposal_ref"]),
+                    proposal_hash=cast(str, base_request["proposal_hash"]),
+                ),
+                broad_research_target_assertion(
+                    initialization_id=initialization_id,
+                    draft=draft,
+                    resource_envelope=envelope_value,
+                ),
+            ]
+            if material_bindings:
+                assertions.append(
+                    self._research_graph.preview_asset_role_acceptance(
+                        initialization_id=initialization_id,
+                        role="quest_source_material",
+                        bindings=material_bindings,
+                    )
+                )
+            assertions.extend(
+                [
+                    self._research_memory.preview_question_content_acceptance(
+                        initialization_id=initialization_id,
+                        proposal_ref=cast(str, base_request["proposal_ref"]),
+                        proposal_hash=cast(str, base_request["proposal_hash"]),
+                    ),
+                    self._research_graph.preview_root_question_acceptance(
+                        initialization_id=initialization_id,
+                        proposal_ref=cast(str, base_request["proposal_ref"]),
+                        proposal_hash=cast(str, base_request["proposal_hash"]),
+                    ),
+                    self._advancement_engine.preview_initial_cycle_activation(
+                        initialization_id=initialization_id,
+                        proposal_ref=cast(str, base_request["proposal_ref"]),
+                        proposal_hash=cast(str, base_request["proposal_hash"]),
+                    ),
+                ]
+            )
+            assertions_hash = canonical_hash(assertions)
+            owner_revisions = self._public_owner_revisions()
+            budget = str(envelope_value["time_budget"])
+            duration = "不设硬截止" if budget == "open" else (
+                budget[:-1] + (" 天" if budget.endswith("d") else " 小时")
+            )
+            card_count = len(cast(list[str], envelope_value["selected_device_uuids"]))
+            will_happen = [
+                "记录你的确认，创建研究任务",
+                "任务创建后，系统按默认权限授予自主研究所需的访问和操作权限",
+                "保存并建立第一个研究问题，然后启动第一轮研究",
+                f"整个研究任务的时间预算为{duration}，可用计算卡 {card_count} 张",
+            ]
+            if material_bindings:
+                will_happen.insert(
+                    2,
+                    f"将已选的 {len(material_bindings)} 份材料登记为本任务的研究资料",
+                )
+            if literature_snapshot is not None:
+                will_happen.insert(2, "起步文献使用本次已保存的检索结果")
+            summary = {
+                "will_happen": will_happen,
+                "will_not_happen": [
+                    "确认前不会建立任务、问题或启动第一轮研究",
+                    "草稿、预览和助手回复不能代替正式创建记录",
+                    "自主研究权限不会提高资源上限，每一步仍需取得相应回执",
+                ],
+            }
+            preview_ref = new_ref("hc_preview")
+            connection.execute(
+                text(
+                    "UPDATE human_collaboration_state SET revision = revision + 1 "
+                    "WHERE singleton = 'owner'"
+                )
+            )
+            owner_revisions["human_collaboration"] += 1
+            feed_revision = self._feed.record(
+                connection,
+                "human_collaboration.confirmation_preview_recorded",
+                {
+                    "initialization_id": initialization_id,
+                    "preview_ref": preview_ref,
+                    "automatic": True,
+                },
+            )
+            binding = {
+                "resource_envelope_ref": envelope_ref,
+                "resource_envelope_hash": envelope_hash,
+                "literature_snapshot_ref": literature_snapshot_ref,
+                "literature_snapshot_hash": literature_snapshot_hash,
+                "owner_revisions": owner_revisions,
+                "feed_revision": feed_revision,
+                "summary": summary,
+            }
+            preview_hash = canonical_hash(
+                {
+                    "schema_ref": PREVIEW_V2_SCHEMA,
+                    "initialization_id": initialization_id,
+                    **base_request,
+                    "assertions_hash": assertions_hash,
+                    "binding": binding,
+                }
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO hc_confirmation_previews (preview_ref, "
+                    "initialization_id, basis_revision, basis_hash, proposal_ref, "
+                    "proposal_hash, assertions_json, assertions_hash, preview_hash, "
+                    "recorded_at) VALUES (:preview_ref, :initialization_id, "
+                    ":basis_revision, :basis_hash, :proposal_ref, :proposal_hash, "
+                    ":assertions_json, :assertions_hash, :preview_hash, :now)"
+                ),
+                {
+                    "preview_ref": preview_ref,
+                    "initialization_id": initialization_id,
+                    "basis_revision": base_request["quest_draft_revision"],
+                    "basis_hash": base_request["quest_draft_hash"],
+                    "proposal_ref": base_request["proposal_ref"],
+                    "proposal_hash": base_request["proposal_hash"],
+                    "assertions_json": canonical_json(assertions),
+                    "assertions_hash": assertions_hash,
+                    "preview_hash": preview_hash,
+                    "now": time.time(),
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO hc_confirmation_preview_bindings "
+                    "(preview_ref, schema_ref, resource_envelope_ref, "
+                    "resource_envelope_hash, literature_snapshot_ref, "
+                    "literature_snapshot_hash, owner_revisions_json, "
+                    "owner_revisions_hash, feed_revision, summary_json, "
+                    "summary_hash) VALUES (:preview_ref, :schema_ref, "
+                    ":resource_envelope_ref, :resource_envelope_hash, "
+                    ":literature_snapshot_ref, :literature_snapshot_hash, "
+                    ":owner_revisions_json, :owner_revisions_hash, :feed_revision, "
+                    ":summary_json, :summary_hash)"
+                ),
+                {
+                    "preview_ref": preview_ref,
+                    "schema_ref": PREVIEW_V2_SCHEMA,
+                    "resource_envelope_ref": envelope_ref,
+                    "resource_envelope_hash": envelope_hash,
+                    "literature_snapshot_ref": literature_snapshot_ref,
+                    "literature_snapshot_hash": literature_snapshot_hash,
+                    "owner_revisions_json": canonical_json(owner_revisions),
+                    "owner_revisions_hash": canonical_hash(owner_revisions),
+                    "feed_revision": feed_revision,
+                    "summary_json": canonical_json(summary),
+                    "summary_hash": canonical_hash(summary),
+                },
+            )
+        else:
+            assertions = [
+                self._research_graph.preview_quest_acceptance(
+                    initialization_id=initialization_id,
+                    draft_revision=cast(int, base_request["quest_draft_revision"]),
+                    draft_hash=cast(str, base_request["quest_draft_hash"]),
+                    proposal_ref=cast(str, base_request["proposal_ref"]),
+                    proposal_hash=cast(str, base_request["proposal_hash"]),
+                ),
+                broad_research_target_assertion(
+                    initialization_id=initialization_id,
+                    draft=draft,
+                    resource_envelope=None,
+                ),
+                self._research_memory.preview_question_content_acceptance(
+                    initialization_id=initialization_id,
+                    proposal_ref=cast(str, base_request["proposal_ref"]),
+                    proposal_hash=cast(str, base_request["proposal_hash"]),
+                ),
+                self._research_graph.preview_root_question_acceptance(
+                    initialization_id=initialization_id,
+                    proposal_ref=cast(str, base_request["proposal_ref"]),
+                    proposal_hash=cast(str, base_request["proposal_hash"]),
+                ),
+                self._advancement_engine.preview_initial_cycle_activation(
+                    initialization_id=initialization_id,
+                    proposal_ref=cast(str, base_request["proposal_ref"]),
+                    proposal_hash=cast(str, base_request["proposal_hash"]),
+                ),
+            ]
+            assertions_hash = canonical_hash(assertions)
+            preview_ref = new_ref("hc_preview")
+            preview_hash = canonical_hash(
+                {
+                    "schema_ref": PREVIEW_SCHEMA,
+                    **base_request,
+                    "assertions_hash": assertions_hash,
+                }
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO hc_confirmation_previews (preview_ref, "
+                    "initialization_id, basis_revision, basis_hash, "
+                    "proposal_ref, proposal_hash, assertions_json, "
+                    "assertions_hash, preview_hash, recorded_at) VALUES "
+                    "(:preview_ref, :initialization_id, :basis_revision, "
+                    ":basis_hash, :proposal_ref, :proposal_hash, "
+                    ":assertions_json, :assertions_hash, :preview_hash, :now)"
+                ),
+                {
+                    "preview_ref": preview_ref,
+                    "initialization_id": initialization_id,
+                    "basis_revision": base_request["quest_draft_revision"],
+                    "basis_hash": base_request["quest_draft_hash"],
+                    "proposal_ref": base_request["proposal_ref"],
+                    "proposal_hash": base_request["proposal_hash"],
+                    "assertions_json": canonical_json(assertions),
+                    "assertions_hash": assertions_hash,
+                    "preview_hash": preview_hash,
+                    "now": time.time(),
+                },
+            )
+            self._feed.record(
+                connection,
+                "human_collaboration.confirmation_preview_recorded",
+                {
+                    "initialization_id": initialization_id,
+                    "preview_ref": preview_ref,
+                    "preview_hash": preview_hash,
+                },
+            )
+            connection.execute(
+                text(
+                    "UPDATE human_collaboration_state SET revision = revision + 1 "
+                    "WHERE singleton = 'owner'"
+                )
+            )
+        connection.execute(
+            text(
+                "UPDATE hc_quest_initializations SET preview_ref = :preview_ref, "
+                "preview_hash = :preview_hash, preview_json = :preview_json, "
+                "preview_basis_revision = :basis_revision, preview_basis_hash = "
+                ":basis_hash, preview_proposal_ref = :proposal_ref, "
+                "preview_proposal_hash = :proposal_hash, updated_at = :now "
+                "WHERE initialization_id = :initialization_id"
+            ),
+            {
+                "initialization_id": initialization_id,
+                "preview_ref": preview_ref,
+                "preview_hash": preview_hash,
+                "preview_json": canonical_json(assertions),
+                "basis_revision": base_request["quest_draft_revision"],
+                "basis_hash": base_request["quest_draft_hash"],
+                "proposal_ref": base_request["proposal_ref"],
+                "proposal_hash": base_request["proposal_hash"],
+                "now": time.time(),
+            },
+        )
+        return preview_ref, preview_hash
+
     def confirm_quest(
         self,
         initialization_id: str,
@@ -8200,18 +8685,23 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         quest_draft_hash: str,
         proposal_ref: str,
         proposal_hash: str,
-        preview_ref: str,
-        preview_hash: str,
+        preview_ref: str | None = None,
+        preview_hash: str | None = None,
         idempotency_key: str,
     ) -> dict[str, object]:
+        if (preview_ref is None) != (preview_hash is None):
+            raise OwnerConflict("confirmation_preview_stale")
         terminal_transitioned = False
         running_provider_jobs: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
-        request = {
+        base_request: dict[str, object] = {
             "initialization_id": initialization_id,
             "quest_draft_revision": quest_draft_revision,
             "quest_draft_hash": quest_draft_hash,
             "proposal_ref": proposal_ref,
             "proposal_hash": proposal_hash,
+        }
+        request = {
+            **base_request,
             "preview_ref": preview_ref,
             "preview_hash": preview_hash,
         }
@@ -8239,6 +8729,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         if preflight_draft is not None:
             try:
                 self._verify_material_bindings(preflight_draft)
+                if preflight_row.draft_schema_ref == DRAFT_V2_SCHEMA and preview_ref is None:
+                    self._verify_material_projection_bindings(preflight_draft)
             except OwnerConflict as error:
                 self._record_confirmation_failure(
                     initialization_id,
@@ -8263,28 +8755,71 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                             or row.confirmed_draft_hash != quest_draft_hash
                             or row.confirmed_proposal_ref != proposal_ref
                             or row.confirmed_proposal_hash != proposal_hash
-                            or row.confirmed_preview_ref != preview_ref
-                            or row.confirmed_preview_hash != preview_hash
+                            or (
+                                preview_ref is not None
+                                and (
+                                    row.confirmed_preview_ref != preview_ref
+                                    or row.confirmed_preview_hash != preview_hash
+                                )
+                            )
                         ):
                             raise OwnerConflict("bundle_confirmation_conflict")
                         confirmation_ref = row.confirmation_ref
                     else:
                         self._validate_current_proposal(connection, row, request)
-                        if row.preview_ref is None:
-                            raise OwnerConflict("confirmation_preview_required")
-                        if (
-                            row.preview_ref != preview_ref
-                            or row.preview_hash != preview_hash
-                            or row.preview_basis_revision != quest_draft_revision
-                            or row.preview_basis_hash != quest_draft_hash
-                            or row.preview_proposal_ref != proposal_ref
-                            or row.preview_proposal_hash != proposal_hash
-                        ):
-                            raise OwnerConflict("confirmation_preview_stale")
-                        if row.draft_schema_ref == DRAFT_V2_SCHEMA:
-                            self._validate_current_preview_binding(
-                                connection, row, request
+                        resolved_preview_ref = preview_ref
+                        resolved_preview_hash = preview_hash
+                        if resolved_preview_ref is None or resolved_preview_hash is None:
+                            reusable = (
+                                row.preview_ref is not None
+                                and row.preview_hash is not None
+                                and row.preview_basis_revision == quest_draft_revision
+                                and row.preview_basis_hash == quest_draft_hash
+                                and row.preview_proposal_ref == proposal_ref
+                                and row.preview_proposal_hash == proposal_hash
                             )
+                            if reusable and row.draft_schema_ref == DRAFT_V2_SCHEMA:
+                                try:
+                                    self._validate_current_preview_binding(
+                                        connection,
+                                        row,
+                                        {
+                                            **base_request,
+                                            "preview_ref": row.preview_ref,
+                                            "preview_hash": row.preview_hash,
+                                        },
+                                    )
+                                except OwnerConflict:
+                                    reusable = False
+                            if reusable:
+                                resolved_preview_ref = str(row.preview_ref)
+                                resolved_preview_hash = str(row.preview_hash)
+                            else:
+                                resolved_preview_ref, resolved_preview_hash = self._create_confirmation_preview_in_tx(
+                                    connection, initialization_id, row, base_request
+                                )
+                        else:
+                            if row.preview_ref is None:
+                                raise OwnerConflict("confirmation_preview_required")
+                            if (
+                                row.preview_ref != resolved_preview_ref
+                                or row.preview_hash != resolved_preview_hash
+                                or row.preview_basis_revision != quest_draft_revision
+                                or row.preview_basis_hash != quest_draft_hash
+                                or row.preview_proposal_ref != proposal_ref
+                                or row.preview_proposal_hash != proposal_hash
+                            ):
+                                raise OwnerConflict("confirmation_preview_stale")
+                            if row.draft_schema_ref == DRAFT_V2_SCHEMA:
+                                self._validate_current_preview_binding(
+                                    connection,
+                                    row,
+                                    {
+                                        **base_request,
+                                        "preview_ref": resolved_preview_ref,
+                                        "preview_hash": resolved_preview_hash,
+                                    },
+                                )
                         _validate_question_content(decoded_object(row.proposal_json))
                         confirmed_search_basis = None if self._search_sources is None else self._search_sources.capture(InitializationScope(initialization_id)).as_dict()
                         if confirmed_search_basis is not None and preflight_draft.get("route") == "deepfetch":
@@ -8293,7 +8828,12 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                             if prepared is None or decoded_object(prepared.scope_json).get("search_source_basis") != confirmed_search_basis:
                                 raise OwnerConflict("literature_snapshot_stale")
                         confirmation_ref = new_ref("hc_confirmation")
-                        confirmation_hash = _confirmation_receipt_hash(request)
+                        receipt_request = {
+                            **base_request,
+                            "preview_ref": resolved_preview_ref,
+                            "preview_hash": resolved_preview_hash,
+                        }
+                        confirmation_hash = _confirmation_receipt_hash(receipt_request)
                         now = time.time()
                         connection.execute(
                             text(
@@ -8316,8 +8856,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                                 "draft_hash": quest_draft_hash,
                                 "proposal_ref": proposal_ref,
                                 "proposal_hash": proposal_hash,
-                                "preview_ref": preview_ref,
-                                "preview_hash": preview_hash,
+                                "preview_ref": resolved_preview_ref,
+                                "preview_hash": resolved_preview_hash,
                                 "source_basis": None if confirmed_search_basis is None else canonical_json(confirmed_search_basis),
                                 "now": now,
                             },
@@ -8356,8 +8896,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                                 "draft_hash": quest_draft_hash,
                                 "proposal_ref": proposal_ref,
                                 "proposal_hash": proposal_hash,
-                                "preview_ref": preview_ref,
-                                "preview_hash": preview_hash,
+                                "preview_ref": resolved_preview_ref,
+                                "preview_hash": resolved_preview_hash,
                             },
                         )
                     self._record_command(
@@ -9164,12 +9704,14 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         except OwnerConflict as error:
             cycle = None
             cycle_failure = error
-        creation_basis_view = self._creation_basis_view(initialization_id, row, proposal_record)
+        creation_basis_view, creation_basis_sources_current = self._creation_basis_view_with_sources_current(
+            initialization_id, row, proposal_record
+        )
         proposal_basis_current = (
             row.proposal_ref is not None
             and row.proposal_basis_revision == row.draft_revision
             and row.proposal_basis_hash == row.draft_hash
-            and (creation_basis_view is None or creation_basis_view["freshness"] == "current")
+            and (creation_basis_view is None or creation_basis_sources_current)
         )
         proposal_complete = False
         if proposal_basis_current and proposal_value is not None:
@@ -9775,14 +10317,35 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         self,
         context_ref: str,
         *,
-        expected_basis_hash: str,
+        expected_basis_hash: str | None = None,
         message: str,
         idempotency_key: str,
+        draft_fields: dict[str, str] | None = None,
+        generate_proposal: bool = False,
     ) -> dict[str, object]:
         return self._manual_creation.send_drafting_message(
             context_ref,
             expected_basis_hash=expected_basis_hash,
             message=message,
+            idempotency_key=idempotency_key,
+            draft_fields=draft_fields,
+            generate_proposal=generate_proposal,
+        )
+
+    def request_manual_ai_draft(
+        self,
+        context_ref: str,
+        *,
+        fields: dict[str, str] | None = None,
+        intent: str | None = None,
+        use_deepfetch: bool = False,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        return self._manual_creation.request_ai_draft(
+            context_ref,
+            fields=fields,
+            intent=intent,
+            use_deepfetch=use_deepfetch,
             idempotency_key=idempotency_key,
         )
 
@@ -9790,23 +10353,30 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         self,
         context_ref: str,
         *,
-        proposal_ref: str,
-        proposal_hash: str,
+        proposal_ref: str | None = None,
+        proposal_hash: str | None = None,
+        content: dict[str, object] | None = None,
+        intent: str | None = None,
         idempotency_key: str,
     ) -> dict[str, object]:
         return self._manual_creation.confirm_proposal(
             context_ref,
             proposal_ref=proposal_ref,
             proposal_hash=proposal_hash,
+            content=content,
+            intent=intent,
             idempotency_key=idempotency_key,
         )
 
     def cancel_manual_question_creation(
         self, context_ref: str, idempotency_key: str
     ) -> dict[str, object]:
-        return self._manual_creation.cancel(
-            context_ref, idempotency_key=idempotency_key
-        )
+        return {
+            **self._manual_creation.cancel(
+                context_ref, idempotency_key=idempotency_key
+            ),
+            "work_materials": self.query_work_materials("manual", context_ref),
+        }
 
     def query_manual_question_creation(
         self, context_ref: str
@@ -10217,6 +10787,13 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     )
                 )
                 if literature_revision is None:
+                    sync_deepfetch_literature_to_rg(
+                        quest_ref=question.quest_ref,
+                        question_ref=question.question_ref,
+                        snapshot_ref=literature_snapshot.snapshot_ref,
+                        research_graph=self._research_graph,
+                        research_memory=self._research_memory,
+                    )
                     self._research_memory.ensure_question_literature_revision(
                         question_binding=question.as_binding(),
                         source_snapshot_binding=(
@@ -11179,12 +11756,17 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             raise OwnerConflict("question_proposal_stale")
         self._require_proposal_inputs(connection, row.proposal_ref)
 
-    def _require_proposal_inputs(self, connection, proposal_ref):
+    def _require_proposal_inputs(
+        self, connection, proposal_ref, *, allow_draft_change: bool = False
+    ):
         row = connection.execute(text("SELECT creation_basis_ref,creation_basis_hash FROM hc_question_proposals WHERE proposal_ref=:ref"),
                                  {"ref": proposal_ref}).first()
         if row is not None and row.creation_basis_ref is not None:
             memory = self._research_memory.creation_bases
-            memory.require_current(memory.query(row.creation_basis_ref, row.creation_basis_hash))
+            memory.require_current(
+                memory.query(row.creation_basis_ref, row.creation_basis_hash),
+                allow_draft_change=allow_draft_change,
+            )
 
     def _validate_current_preview_binding(
         self, connection: Connection, row: Row, request: dict[str, object]
@@ -13059,7 +13641,69 @@ def _public_autonomous_context(row: Row) -> dict[str, object]:
     }
 
 
-def _public_quest_completion_context(row: Row) -> dict[str, object]:
+def _normalize_quest_completion_reason(
+    reason: object, *, error_code: str
+) -> str | None:
+    if reason is None:
+        return None
+    if not isinstance(reason, str) or len(reason) > 4000:
+        raise OwnerConflict(error_code)
+    trimmed = reason.strip()
+    return trimmed or None
+
+
+def _decode_quest_completion_feed_extras(
+    payload_json: object,
+) -> tuple[str | None, bool]:
+    payload = _decoded_mapping(payload_json, "quest_completion_decision_feed")
+    raw_reason = payload.get("reason")
+    reason = raw_reason.strip() or None if isinstance(raw_reason, str) else None
+    ack = payload.get("acknowledge_pending_guidance") is True
+    return reason, ack
+
+
+def _quest_completion_decision_extras(
+    connection: Connection, context_ref: str
+) -> tuple[str | None, bool]:
+    row = connection.execute(
+        text(
+            "SELECT payload_json FROM durable_feed WHERE "
+            "event_type = 'human_collaboration.quest_completion_decided' AND "
+            "json_extract(payload_json, '$.context_ref') = :context_ref "
+            "ORDER BY revision DESC LIMIT 1"
+        ),
+        {"context_ref": context_ref},
+    ).first()
+    if row is None:
+        return None, False
+    return _decode_quest_completion_feed_extras(row.payload_json)
+
+
+def _quest_completion_decision_extras_map(
+    connection: Connection,
+) -> dict[str, tuple[str | None, bool]]:
+    rows = connection.execute(
+        text(
+            "SELECT payload_json FROM durable_feed WHERE "
+            "event_type = 'human_collaboration.quest_completion_decided' "
+            "ORDER BY revision"
+        )
+    ).all()
+    extras: dict[str, tuple[str | None, bool]] = {}
+    for row in rows:
+        payload = _decoded_mapping(row.payload_json, "quest_completion_decision_feed")
+        context_ref = payload.get("context_ref")
+        if isinstance(context_ref, str) and context_ref:
+            extras[context_ref] = _decode_quest_completion_feed_extras(row.payload_json)
+    return extras
+
+
+def _public_quest_completion_context(
+    row: Row,
+    *,
+    reason: str | None = None,
+    acknowledge_pending_guidance: bool = False,
+) -> dict[str, object]:
     preview: dict[str, object] | None = None
     if row.preview_ref is not None:
         preview = _decoded_mapping(row.preview_json, "quest_completion_preview")
@@ -13082,8 +13726,13 @@ def _public_quest_completion_context(row: Row) -> dict[str, object]:
                 payload_hash=str(row.decision_receipt_hash),
             ),
         }
+        if reason is not None:
+            decision["reason"] = reason
+        if acknowledge_pending_guidance:
+            decision["acknowledge_pending_guidance"] = True
     return {
         "context_ref": row.context_ref,
+        "created_at": row.created_at,
         "source": _decoded_mapping(row.source_json, "quest_completion_source"),
         "candidate_completion_ref": row.candidate_completion_ref,
         "candidate_completion_hash": row.candidate_completion_hash,

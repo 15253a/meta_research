@@ -134,7 +134,11 @@ def test_host_preserves_all_matching_origins_and_rejects_receipt_identity_versio
     manifest = registry.admit_run(run_ref="run", basis=registry.capture(scope), runtime_binding_hash="runtime")
     registry.bind_job(manifest=manifest, job_ref="job", external_mcp_snapshot=None)
     results = [registry.act(manifest=manifest, job_ref="job", command={"source_id": source["source_id"], "operation": "api_search", "query": "evidence"}) for source in sources]
-    paper = {"identity": {"doi": "10.1234/observed", "arxiv_id": "2401.12345"}, "paper_version": "v2", "discovery_origins": []}
+    paper = {
+        "identity": {"doi": "10.1234/observed", "arxiv_id": "2401.12345"},
+        "paper_version": "v2",
+        "discovery_origins": [{"receipt_ref": r["receipt"]["receipt_ref"]} for r in results],
+    }
     ledger = {"schema_version": SOURCE_LEDGER_SCHEMA, "papers": {"paper": paper}}
     verify_ledger_origins(ledger, registry, manifest)
     assert [origin["source_id"] for origin in paper["discovery_origins"]] == [source["source_id"] for source in sources]
@@ -221,7 +225,7 @@ def test_packaged_validator_and_importer_round_trip_source_receipt_ledger(tmp_pa
     result = registry.act(manifest=manifest, job_ref="job", command={"source_id": source["source_id"], "operation": "api_search", "query": "evidence"})
     paper_id = "doi:10.1234/observed@" + hashlib.sha256(b"v2").hexdigest()[:12]
     ledger = copy.deepcopy(PROTOTYPE_LEDGER)
-    paper = ledger["papers"].pop("doi:10.1000/example")
+    paper = ledger["papers"].pop(next(iter(ledger["papers"])))
     paper["identity"].update(paper_id=paper_id, doi="10.1234/observed", arxiv_id="2401.12345")
     paper.update(paper_version="v2", discovery_origins=[{"receipt_ref": result["receipt"]["receipt_ref"]}], fulltext_path=None)
     paper["reading"] = _empty_reading()
@@ -244,6 +248,6 @@ def test_packaged_validator_and_importer_round_trip_source_receipt_ledger(tmp_pa
     ledger["schema_version"] = "deepfetch.papers.v4"
     del paper["paper_version"], paper["discovery_origins"]
     (public / "papers.json").write_text(json.dumps(ledger), encoding="utf-8")
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_source_provenance_invalid"):
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_papers_v4_invalid"):
         _import_v4_public_artifacts(public, envelope, acquisition_request_ids=(),
             acquisition_item_proofs=(), search_sources=registry, source_manifest=manifest)

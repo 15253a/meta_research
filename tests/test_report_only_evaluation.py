@@ -105,11 +105,15 @@ def test_report_only_assessment_is_accepted_queryable_and_replayable(tmp_path, m
         runtime.close()
 
 
-@pytest.mark.parametrize('report,paths', [(False, None), (True, []), (False, ['logs/train.log'])])
+@pytest.mark.parametrize('report,paths', [(False, None), (True, []), (False, ['logs/empty.log'])])
 def test_empty_metrics_need_an_assigned_report_not_only_logs_or_unassigned_text(tmp_path, monkeypatch, report, paths):
     _report_protocol(monkeypatch)
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
+        if paths == ['logs/empty.log']:
+            (workspace / 'logs/empty.log').write_bytes(b'')
+            evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=(
+                *_completion_handoff(workspace, evidence).artifacts, TargetCompletionArtifact(role='log', relative_path='logs/empty.log'))))
         evidence, _ = _report_work(workspace, evidence, report=report, artifact_paths=paths)
         from meta_research.target_run_finalizer import TargetRootOwnerRejection
         rejected, _ = _accept(runtime, lifecycle, memory, handle, evidence)
@@ -185,7 +189,7 @@ def test_missing_report_returns_owner_feedback_and_next_root_turn_completes(tmp_
 
         first = finalizer(evidence).finalize(handle=handle, evidence=evidence)
         assert first.status == 'revision_required'
-        assert 'supply or assign the missing report' in first.rejection_feedback
+        assert 'supply summary or assign the assessment artifact' in first.rejection_feedback
         assert lifecycle.query(handle.target_ref).status == 'running'
         original = lifecycle.query_completion(handle.target_ref)
         rejection = lifecycle.query_completion_rejection(original.completion_ref)

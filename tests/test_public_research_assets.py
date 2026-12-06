@@ -119,11 +119,11 @@ def test_healthy_managed_handoff_alias_keeps_projection_revision_atomic(
         assert {
             key: value
             for key, value in after.items()
-            if key != "runtime_observability"
+            if key not in {"runtime_observability", "query_diagnostics", "observed_at"}
         } == {
             key: value
             for key, value in before.items()
-            if key != "runtime_observability"
+            if key not in {"runtime_observability", "query_diagnostics", "observed_at"}
         }
         before_runtime = before["runtime_observability"]
         after_runtime = after["runtime_observability"]

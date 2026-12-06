@@ -327,9 +327,9 @@ for line in sys.stdin:
                 replacement_requests.append(request)
             candidate = _DeterministicIdeaSkill().generate_draft(request)
             if not generated:
-                # A structurally valid title-copy candidate is rejected by RG.
-                # Its real same-root correction must resume the old native id.
-                candidate.draft['candidates'][0]['direction'] = request.accepted_question_content['title']
+                # A structurally valid unresolved-evidence candidate is rejected by RG
+                # with asset_quest_scope_invalid; real same-root correction resumes the old native id.
+                candidate.draft['candidates'][0]['evidence_boundary']['accepted_evidence_refs'] = ['asset_version:nonexistent']
             server.with_suffix('.payload').write_text(json.dumps(_provider_idea_message(candidate.draft)))
             try:
                 result = super().generate_draft(request)
@@ -703,8 +703,9 @@ def finish_when_requested():
             assert len(starts) == 1 and len(steers) == 1
             assert steers[0]["threadId"] == "native-root"
             message = steers[0]["input"][0]["text"]
+        from meta_research.runtime_conditions import split_runtime_prompt
         (tmp_path / "human-reply-provider-input.txt").write_text(message, encoding="utf-8")
-        assert message.count(note) == 1
+        assert split_runtime_prompt(message)[1].count(note) == 1
         assert '"calibration_value":-3' in message and '"missing_trial":2' in message
         assert opened["request_ref"] in message and response["response_ref"] in message
         assert "observations/calibration.csv" in message

@@ -11,8 +11,8 @@ GuidanceRootKind = Literal["idea", "plan", "bundle", "reasoning", "target"]
 GUIDANCE_ROOT_KINDS = ("idea", "plan", "bundle", "reasoning", "target")
 GUIDANCE_DOCUMENT_MAX_BYTES = 65536
 GUIDANCE_OPERATION_IDS = (
-    "human_guidance.read", "human_guidance.read.reconcile",
-    "human_guidance.feedback", "human_guidance.feedback.reconcile",
+    "human_guidance.read",
+    "human_guidance.feedback",
 )
 
 

@@ -681,10 +681,10 @@ def test_coordinator_replaces_unavailable_rolling_session_without_readmitting_gr
         assert current.execution is None  # No fabricated re-execution of the accepted TargetPlan.
         request = next(item for item in provider.rolling_requests if item.native_session_ref is None)
         context = request.native_replacement_context
-        original = runtime.owners.advancement_engine.query_stage_request_by_ref(old.request_ref)
-        assert context["frozen_stage_input"] == original.context_pack
+        assert "frozen_stage_input" not in context
         assert context["accepted_target_graph"]["graph_ref"] == graph.graph_ref
-        assert context["accepted_target_graph"]["initial_target_plan"] == graph.target_plan
+        assert "initial_target_plan" not in context["accepted_target_graph"]
+        assert len(context["accepted_target_graph"]["targets"]) == 1
         assert context["isolation_basis"]["saved_work"][0]["execution"]
         assert provider.primary_calls == 1
         decisions = ar.query_bundle_dispatch_decisions(old.run_ref)

@@ -42,8 +42,15 @@ export type ServerMaterialPage = {
   unexpanded: true;
 };
 
-export type MaterialReceiver = { kind: "creation" | "manual" | "current" | "request" | "acquired" } & Record<string, unknown>;
-export type WorkMaterialSubmission = { receiver: MaterialReceiver; selections: ServerMaterialSelection[]; description: string };
+export type MaterialReceiver = { kind: "creation" | "manual" | "current" | "quest" | "request" | "acquired" } & Record<string, unknown>;
+export type WorkMaterialUpload = { relative_path: string; media_type: string; content_base64: string };
+export type WorkMaterialSubmission = {
+  receiver: MaterialReceiver;
+  selections: ServerMaterialSelection[];
+  description: string;
+  uploads?: WorkMaterialUpload[];
+  visible_to_agents?: boolean;
+};
 export type MaterialTreatment = {
   feedback_ref: string;
   reference_ref: string;
@@ -71,6 +78,7 @@ export type WorkMaterialReference = {
   source: ServerMaterialSelection; description: string; availability: string;
   read_state: "read" | "not_read"; read_ranges: Array<{ path: string; offset: number; bytes: number; actor?: string | null }>;
   failures: Array<{ error: string; path: string }>; unexpanded: boolean;
+  visible_to_agents?: boolean;
   treatments?: MaterialTreatment[];
 };
 export type WorkMaterialReceipt = { submission_ref: string; receiver: MaterialReceiver; references: WorkMaterialReference[] };
@@ -131,7 +139,7 @@ export async function deliverMaterialCommand(command: PendingMaterialCommand): P
 
 export async function fetchMaterialReceiver(path: string): Promise<MaterialReceiver> {
   const value = await request(path);
-  if (!record(value) || !["creation", "manual", "current", "request"].includes(String(value.kind))) throw new WorkMaterialError("material_response_invalid");
+  if (!record(value) || !["creation", "manual", "current", "quest", "request"].includes(String(value.kind))) throw new WorkMaterialError("material_response_invalid");
   return value as MaterialReceiver;
 }
 
@@ -139,10 +147,50 @@ export async function fetchWorkMaterialReference(reference: string): Promise<Wor
   return await request(`/api/v1/work-materials/${encodeURIComponent(reference)}`) as WorkMaterialReference;
 }
 
-export async function fetchResearchInputMaterialReceipts(inputRef: string, questRef: string): Promise<WorkMaterialReceipt[]> {
-  const value = await request(`/api/v1/research-inputs/${encodeURIComponent(inputRef)}?${new URLSearchParams({ quest_ref: questRef })}`);
-  if (!record(value) || !Array.isArray(value.work_materials)) throw new WorkMaterialError("material_response_invalid");
-  return value.work_materials as WorkMaterialReceipt[];
+export function questMaterialReceiver(questRef: string): MaterialReceiver {
+  return { kind: "quest", quest_ref: questRef };
+}
+
+export async function setWorkMaterialVisibility(reference: string, visibleToAgents: boolean): Promise<WorkMaterialReference> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const csrf = csrfToken();
+  if (csrf) headers["X-CSRF-Token"] = csrf;
+  const response = await fetch(`/api/v1/work-materials/${encodeURIComponent(reference)}/visibility`, {
+    method: "PATCH",
+    credentials: "same-origin",
+    headers,
+    body: JSON.stringify({ visible_to_agents: visibleToAgents }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = record(payload) ? String(payload.detail ?? response.statusText) : response.statusText;
+    throw new WorkMaterialError(detail);
+  }
+  return payload as WorkMaterialReference;
+}
+
+export async function encodeUploadedFiles(files: FileList | File[]): Promise<WorkMaterialUpload[]> {
+  const items = Array.from(files);
+  return await Promise.all(
+    items.map(
+      (file) =>
+        new Promise<WorkMaterialUpload>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = typeof reader.result === "string" ? reader.result : "";
+            const comma = result.indexOf(",");
+            const content_base64 = comma >= 0 ? result.slice(comma + 1) : result;
+            resolve({
+              relative_path: file.name || "upload.bin",
+              media_type: file.type || "application/octet-stream",
+              content_base64,
+            });
+          };
+          reader.onerror = () => reject(new WorkMaterialError("material_upload_read_failed"));
+          reader.readAsDataURL(file);
+        }),
+    ),
+  );
 }
 
 export function currentMaterialReceiverPath(questRef: string, questionRef?: string | null): string {

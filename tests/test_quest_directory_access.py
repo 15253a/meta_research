@@ -53,24 +53,24 @@ def test_human_directory_remains_quest_scoped_after_receiving_work_ends(tmp_path
             scope = _scope(runtime, quest_ref=quest, run_ref=f'later-{ordinal}', root_ref=f'root-{ordinal}')
             context = _external_context(scope)
             channel = _channel(runtime, context)
-            listed = _accepted(_call(runtime, channel, 'research_workspace.materials.discover'))
-            assert reference in {item['reference_ref'] for item in listed['references']}
-            page = _accepted(_call(runtime, channel, 'research_workspace.materials.discover', reference_ref=reference))
+            listed = _accepted(_call(runtime, channel, 'human_interaction.read', entry_kind='materials'))
+            assert reference in {item['reference_ref'] for item in listed['items']}
+            page = _accepted(_call(runtime, channel, 'human_interaction.read', entry_kind='materials', reference_ref=reference))
             note = next(item for item in page['entries'] if item['name'] == 'note.txt')
-            args = dict(reference_ref=reference, path='note.txt', observation_ref=note['observation']['observation_ref'])
-            assert _accepted(_call(runtime, channel, 'research_workspace.materials.read', **args))['text'] == 'Human original remains read only.'
+            args = dict(entry_kind='materials', reference_ref=reference, path='note.txt', observation_ref=note['observation']['observation_ref'])
+            assert _accepted(_call(runtime, channel, 'human_interaction.read', **args))['text'] == 'Human original remains read only.'
             runtime.owners.agent_runtime.complete_external_root_task_scope(root_kind='companion', root_runtime_scope=scope)
             status, _, _ = runtime.harnesses.dispatch_mcp_http(channel.connection.token,
                 {'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call',
-                    'params': {'name': 'research_workspace.materials.read', 'arguments': args}}, mcp_session_id=None)
+                    'params': {'name': 'human_interaction.read', 'arguments': args}}, mcp_session_id=None)
             assert status == 401
         foreign = _external_context(_scope(runtime, quest_ref='other-quest', run_ref='foreign', root_ref='foreign'))
-        assert _call(runtime, _channel(runtime, foreign), 'research_workspace.materials.read', **args)['structuredContent']['code'] == 'material_not_visible'
+        assert _call(runtime, _channel(runtime, foreign), 'human_interaction.read', **args)['structuredContent']['code'] == 'material_not_visible'
         scope = _scope(runtime, quest_ref=quest, run_ref='offline', root_ref='offline')
         channel = _channel(runtime, _external_context(scope))
         (original / 'note.txt').unlink()
         original.rmdir()
-        denied = _call(runtime, channel, 'research_workspace.materials.read', **args)
+        denied = _call(runtime, channel, 'human_interaction.read', **args)
         assert denied['structuredContent']['code'] == 'material_missing'
     finally:
         runtime.close()
@@ -100,8 +100,8 @@ def test_reply_directory_and_upload_keep_actual_receiver_and_later_quest_access(
         assert delivery['root_session_ref'] == scope['root_session_ref']
         assert delivery['work_ref'] == scope['root_session_ref']
         from test_root_workspace import _native_file
-        reconciled = _accepted(_call(runtime, _channel(runtime, context), 'human_request.open.reconcile',
-                                    effect_id='reply-observations'))
+        reconciled = _accepted(_call(runtime, _channel(runtime, context), 'effects.reconcile',
+                                    operation_id='human_request.open', effect_id='reply-observations'))
         assert reconciled['resolution']['delivery'] == delivery
         upload = delivery['uploaded_files'][0]
         assert _native_file(runtime, context, upload).read_bytes() == b'\x00\xffanswer'
@@ -110,10 +110,10 @@ def test_reply_directory_and_upload_keep_actual_receiver_and_later_quest_access(
         _complete_receiving_batch(runtime, scope)
         for ordinal in range(4):
             later = _external_context(_scope(runtime, quest_ref=scope['quest_ref'], run_ref=f'next-{ordinal}', root_ref=f'next-{ordinal}'))
-            page = _accepted(_call(runtime, _channel(runtime, later), 'research_workspace.materials.discover', reference_ref=reference))
+            page = _accepted(_call(runtime, _channel(runtime, later), 'human_interaction.read', entry_kind='materials', reference_ref=reference))
             entry = page['entries'][0]
-            result = _accepted(_call(runtime, _channel(runtime, later), 'research_workspace.materials.read',
-                reference_ref=reference, path='note.txt', observation_ref=entry['observation']['observation_ref']))
+            result = _accepted(_call(runtime, _channel(runtime, later), 'human_interaction.read',
+                entry_kind='materials', reference_ref=reference, path='note.txt', observation_ref=entry['observation']['observation_ref']))
             assert result['text'] == 'Original reply data.'
         assert runtime.owners.human_collaboration.query_work_material(reference)['receiver'] == receiver
         assert (original / 'note.txt').read_text() == 'Original reply data.'
@@ -154,11 +154,11 @@ def test_guidance_directory_is_readable_by_later_stage_without_expanding_file_sc
                 patch.setattr(self.runtime.root_workspaces, '_visible', lambda _context: (current,))
                 ref = saved['references'][0]['reference_ref']
                 channel = _channel(self.runtime, context)
-                listing = _accepted(_call(self.runtime, channel, 'research_workspace.materials.discover'))
-                assert ref in {item['reference_ref'] for item in listing['references']}
-                page = _accepted(_call(self.runtime, channel, 'research_workspace.materials.discover', reference_ref=ref))
-                value = _accepted(_call(self.runtime, channel, 'research_workspace.materials.read',
-                    reference_ref=ref, path='note.txt', observation_ref=page['entries'][0]['observation']['observation_ref']))
+                listing = _accepted(_call(self.runtime, channel, 'human_interaction.read', entry_kind='materials'))
+                assert ref in {item['reference_ref'] for item in listing['items']}
+                page = _accepted(_call(self.runtime, channel, 'human_interaction.read', entry_kind='materials', reference_ref=ref))
+                value = _accepted(_call(self.runtime, channel, 'human_interaction.read',
+                    entry_kind='materials', reference_ref=ref, path='note.txt', observation_ref=page['entries'][0]['observation']['observation_ref']))
                 assert value['text'] == 'Guidance original.'
             self.observed = True
             return super().generate_draft(request)

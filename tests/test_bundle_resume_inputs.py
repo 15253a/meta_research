@@ -190,6 +190,7 @@ def test_primary_initializes_once_then_delivers_only_current_correction(tmp_path
     assert later_argv[-3:] == ["resume", draft.primary_session_ref, "-"]
     assert "THIS_PRIMARY_CORRECTION" in later_prompt and "candidate:rejected" in later_prompt
     assert "accepted_question=" not in later_prompt and "provider_context_view=" not in later_prompt
-    assert "INITIAL_ONLY_RESEARCH_FOCUS" not in later_prompt
+    assert "context_pack_hash=" not in later_prompt
+    assert "INITIAL_ONLY_RESEARCH_FOCUS" in later_prompt
     assert _developer(first_argv) == _developer(later_argv)
     assert first_schema == later_schema

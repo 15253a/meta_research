@@ -188,7 +188,7 @@ test("real server selection and explicit receipts cover every material consumer"
   expect(await page.evaluate(key => localStorage.getItem(key), held[0])).toBe("{broken");
   await creationMaterials.getByRole("button", { name: "明确放弃损坏的本地封存记录", exact: true }).click();
   await expect(creationMaterials.getByRole("button", { name: "选择服务器文件或目录", exact: true })).toBeEnabled();
-  await expect(creationMaterials.getByText("已保存，尚未读取", { exact: true }).first()).toBeVisible();
+  await expect(creationMaterials.getByText("已保存", { exact: true }).first()).toBeVisible();
 
   await choose(page, creationMaterials, fixture.small_file, "Rejected stale expected observation.");
   await rejectOneStaleSource(page, "**/api/v1/quest-initializations/*/material-references");
@@ -207,11 +207,11 @@ test("real server selection and explicit receipts cover every material consumer"
   expect(correctedAttempts.at(-1)?.key).not.toBe(correctedAttempts.at(-2)?.key);
 
   await page.goto(`${base}/?variant=A&view=questions&node=${encodeURIComponent(fixture.question_ref)}&panel=create-question`);
-  const manual = page.getByRole("dialog", { name: "创建后续研究问题", exact: true });
+  const manual = page.getByRole("dialog", { name: "新建研究问题", exact: true });
   await expect(manual).toBeVisible();
   await choose(page, manual.locator(".manual-material-card"), fixture.source_directory, "Manual pre-Seed directory reference.");
   const manualResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().includes("/manual-question-creations/") && response.url().endsWith("/material-references"));
-  await manual.getByRole("button", { name: "保存材料引用到创建上下文", exact: true }).click();
+  await manual.getByRole("button", { name: "保存所选材料", exact: true }).click();
   const manualReceipt = await (await manualResponse).json() as WorkMaterialReceipt;
   assertSaved(manualReceipt, fixture.source_directory, "manual");
   const manualView = await page.request.get(`${base}/api/v1/manual-question-creations/${encodeURIComponent(String(manualReceipt.receiver.context_ref))}`);
@@ -224,13 +224,12 @@ test("real server selection and explicit receipts cover every material consumer"
   const input = library.locator(".library-guidance");
   await input.getByLabel("研究指导", { exact: true }).fill("Original proactive text.");
   await choose(page, input, fixture.small_file, "Proactive original description.");
-  const inputResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/api/v1/research-inputs"));
-  await input.getByRole("button", { name: "保存指导", exact: true }).click();
-  const inputReceipt = await (await inputResponse).json() as { input_ref: string; work_materials: WorkMaterialReceipt[] };
-  assertSaved(inputReceipt.work_materials[0], fixture.small_file, "current");
+  const inputResponse = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/api/v1/human-collaboration/guidance"));
+  await input.getByRole("button", { name: "确认并发送给研究", exact: true }).click();
+  const inputReceipt = await (await inputResponse).json() as { soft_constraint: { work_materials: WorkMaterialReceipt[] } };
+  assertSaved(inputReceipt.soft_constraint.work_materials[0], fixture.small_file, "quest");
   await page.reload();
   await library.getByRole("tab", { name: "人类输入", exact: true }).click();
-  await library.getByText("已保存的工作材料引用", { exact: true }).first().click();
   await expect(library.getByText("Proactive original description.", { exact: true }).first()).toBeVisible();
 
   await page.goto(`${base}/?panel=human-request&workspace=1`);

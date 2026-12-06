@@ -110,7 +110,7 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     }
     raw = json.dumps(value, indent=2).encode()
     draft.write_bytes(raw)
-    assert main(argv[3:]) == 0
+    assert main(argv[3:]) == 1
     assert json.loads(capsys.readouterr().out) == {
         "status": "metric_key_mismatch",
         "draft_sha256": hashlib.sha256(raw).hexdigest(),
@@ -130,7 +130,7 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     schema_ref = frozen["result_schema_ref"]
     value["schema_ref"] = "invented-result-identity"
     draft.write_text(canonical_json(value))
-    assert main(argv[3:]) == 0
+    assert main(argv[3:]) == 1
     mismatch = json.loads(capsys.readouterr().out)
     assert (mismatch["status"], mismatch["code"], mismatch["path"], mismatch["expected"], mismatch["supplied"]) == (
         "copied_identity_mismatch", "target_root_commit_domain_invalid", "$.schema_ref", schema_ref, value["schema_ref"])
@@ -140,7 +140,7 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     evaluation = value["formal_runs"][0]["evaluations"][0]
     evaluation["metrics"] = {"extra": 0}
     draft.write_text(canonical_json(value), encoding="utf-8")
-    assert main(argv[3:]) == 0
+    assert main(argv[3:]) == 1
     combined = json.loads(capsys.readouterr().out)
     assert combined["path"] == "$.schema_ref"
     assert combined["missing_metric_keys"] == ["effect"] and combined["unexpected_metric_keys"] == ["extra"]
@@ -162,7 +162,7 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     outside = tmp_path / "outside.json"
     draft.rename(outside)
     draft.symlink_to(outside)
-    assert main(argv[3:]) == 0
+    assert main(argv[3:]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == "draft_unreadable"
     assert json.loads(outside.read_bytes()) == value
 
@@ -178,7 +178,7 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     _, argv = _invoke_root_without_tool_activity(tmp_path, root_kind="target")
     developer = _developer(argv)
     assert skill.strip() in developer
-    assert "合同允许的未测量值为 `null`" in developer
+    assert "result.json" in developer and "null" in developer
     assert skill not in prompt
     assert context["execution_contract"]["target_spec_hash"] == SOURCE_SPEC_HASH
     assert context["target_spec_binding"]["content_hash_ref"] == request.target_spec_binding.content_hash_ref

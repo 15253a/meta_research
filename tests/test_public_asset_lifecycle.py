@@ -545,18 +545,22 @@ def test_two_connections_serialize_same_revision_and_retirement_new_use(tmp_path
 def test_legacy_migration_preserves_receipts_and_requires_explicit_current_selection(
     tmp_path: Path,
 ):
-    root = prepare_data_root(tmp_path / "legacy")
-    runtime = build_production_runtime(root)
+    import shutil
+    from migration_support import copy_shared_tables_to_revision
+    from test_plan_stage_migration import _upgrade_to_revision
+
+    seed_root = prepare_data_root(tmp_path / "seed")
+    runtime = build_production_runtime(seed_root)
     asset = intake(runtime.owners.research_memory, b"legacy literal\n", "legacy")
     runtime.close()
-    with sqlite3.connect(root.database) as connection:
-        before = connection.execute("SELECT * FROM rm_asset_versions").fetchall()
-        connection.execute("DROP TABLE rm_asset_changes")
-        connection.execute("DROP TABLE rm_asset_version_lifecycle")
-        connection.execute("DROP TABLE rm_asset_lifecycle")
-        connection.execute(
-            "UPDATE alembic_version SET version_num='0059_research_environments'"
-        )
+
+    with sqlite3.connect(seed_root.database) as src:
+        before = src.execute("SELECT * FROM rm_asset_versions").fetchall()
+
+    root = prepare_data_root(tmp_path / "legacy")
+    shutil.copytree(seed_root.objects, root.objects, dirs_exist_ok=True)
+    _upgrade_to_revision(root.database, "0059_research_environments")
+    copy_shared_tables_to_revision(seed_root.database, root.database)
     migrated = build_production_runtime(root)
     try:
         memory = migrated.owners.research_memory

@@ -50,24 +50,24 @@ def test_dataset_discovery_returns_callable_pinned_readers(tmp_path):
         agent, context, state, content = _authorized_reader(runtime, question.quest_ref)
         result = _dataset_read(graph, agent, context,
             {"dataset_version_ref": version["dataset_version_ref"]}, page=False)["result"]
-        reader, = result["asset_readers"]
-        assert reader["operation"] == "research_memory.content.read"
-        assert content.handler(context, reader["args"])["text"] == "原行 λ=0.1; missing value retained"
+        selection_reader, = result["selection_readers"]
+        reader_args = {"source_ref": selection_reader["reader"]["source_ref"], "version_ref": selection_reader["reader"]["version_ref"]}
+        assert content.handler(context, reader_args)["text"] == "原行 λ=0.1; missing value retained"
         newer = _asset(runtime, content=b"Changed later observation", key="new-version", asset_ref=asset.asset_ref)
-        assert newer.version_ref != reader["args"]["version_ref"]
-        assert content.handler(context, reader["args"])["text"] == "原行 λ=0.1; missing value retained"
+        assert newer.version_ref != reader_args["version_ref"]
+        assert content.handler(context, reader_args)["text"] == "原行 λ=0.1; missing value retained"
         assert graph.query_dataset_version(version["dataset_version_ref"]) == version
         page = _dataset_read(graph, agent, context, {"dataset_ref": dataset["dataset_ref"]}, page=True)
-        assert page["items"][0]["asset_readers"] == [reader]
+        assert page["items"][0]["selection_readers"] == [selection_reader]
         with pytest.raises(SemanticMcpError, match="content_version_unbound"):
-            content.handler(context, {**reader["args"], "version_ref": "asset_version_wrong"})
+            content.handler(context, {**reader_args, "version_ref": "asset_version_wrong"})
         context.fence_ref = "old-fence"
         with pytest.raises(SemanticMcpError, match="scope_stale"):
-            content.handler(context, reader["args"])
+            content.handler(context, reader_args)
         context.fence_ref = "current-fence"
         state["valid"] = False
         with pytest.raises(SemanticMcpError, match="scope_stale"):
-            content.handler(context, reader["args"])
+            content.handler(context, reader_args)
     finally:
         runtime.close()
 

@@ -152,7 +152,6 @@ def target_execution_help_context(spec: dict[str, object]) -> dict[str, object]:
         "problem": "当前精确工作尚缺单次授权，不能据此启动高风险执行。",
         "requested_delivery": "请决定为当前精确工作授予或拒绝单次执行授权。",
         "impact": "授权并通过精确绑定检查后可恢复当前工作；其他独立普通工作继续推进。",
-        "safe_response": "请在本求助页面选择授予或拒绝；授权范围仅限当前请求绑定的精确工作。",
     }
 
 
@@ -347,7 +346,7 @@ def validate_target_plan(
         if (
             update.update.revision != 1
             or update.update.requires_accepted_labels
-            or not update.candidates
+            or (not update.candidates and not update.update.strategy_complete)
             or len(update.candidates) > MAX_BUNDLE_TARGETS
         ):
             raise BundleTargetContractError("initial_strategy_update_invalid")

@@ -44,6 +44,8 @@ from meta_research.reasoning_contract import (
     SCIENTIFIC_OUTCOMES,
     ReasoningContractError,
     assemble_reasoning_authoritative_metadata,
+    bind_autonomous_checkpoint_outcome_ref,
+    completion_milestone_basis_refs,
     current_target_evidence_leaves,
     plan_evidence_reuse_leaves,
 )
@@ -353,11 +355,36 @@ class ReasoningStageWorker:
             if current is None or current.get("status") != "awaiting_reasoning_decision":
                 return _CycleStep(False)
             deepfetch = current["deepfetch"]
-            facts = {"request_ref": deepfetch["request_ref"], "run_ref": deepfetch["run_ref"], "attempt_ref": deepfetch.get("attempt_ref"), "attempt_generation": deepfetch.get("attempt_generation"), "status": deepfetch["status"], "snapshot_ref": deepfetch.get("literature_snapshot_ref"), "snapshot_hash": deepfetch.get("snapshot_hash"), "context_basis_hash": deepfetch.get("context_basis_hash"), "failure_code": deepfetch.get("failure_code")}
+            facts = {
+                "request_ref": deepfetch["request_ref"],
+                "run_ref": deepfetch["run_ref"],
+                "attempt_ref": deepfetch.get("attempt_ref"),
+                "attempt_generation": deepfetch.get("attempt_generation"),
+                "status": deepfetch["status"],
+                "snapshot_ref": deepfetch.get("literature_snapshot_ref"),
+                "snapshot_hash": deepfetch.get("snapshot_hash"),
+                "context_basis_hash": deepfetch.get("context_basis_hash"),
+                "failure_code": deepfetch.get("failure_code"),
+            }
+            if (
+                deepfetch["run_ref"] is None
+                or deepfetch.get("retry_decision_ref") is not None
+            ):
+                facts["retry_decision_ref"] = deepfetch.get("retry_decision_ref")
             # A retry decision consumes this exact terminal attempt, even if
             # scheduling changes its status before the next attempt starts.
-            if continuation is not None and continuation["facts"]["attempt_ref"] == facts["attempt_ref"]:
-                return _CycleStep(False)
+            if continuation is not None:
+                if facts["attempt_ref"] is None:
+                    consumed = (
+                        deepfetch.get("retry_decision_ref")
+                        != continuation["receipt"]["receipt_ref"]
+                    )
+                else:
+                    consumed = (
+                        continuation["facts"]["attempt_ref"] == facts["attempt_ref"]
+                    )
+                if consumed:
+                    return _CycleStep(False)
             prior = self._agent_runtime.query_reasoning_autonomous_decision(checkpoint.checkpoint_ref, fact_hash=canonical_hash(facts))
             if prior is not None:
                 return _CycleStep(False)
@@ -446,9 +473,17 @@ class ReasoningStageWorker:
             self._provider_boundary_attempted = True
             decision = provider.decide_after_deepfetch(skill_request, checkpoint.checkpoint, facts, summary)
             if isinstance(decision.get("final_output"), dict):
-                decision = {**decision, "final_output": _assemble_provider_document(
-                    skill_request, decision["final_output"],
-                )}
+                raw_output = decision["final_output"]
+                if decision.get("action") == "create":
+                    raw_output = bind_autonomous_checkpoint_outcome_ref(
+                        raw_output, checkpoint.checkpoint
+                    )
+                decision = {
+                    **decision,
+                    "final_output": _assemble_provider_document(
+                        skill_request, raw_output
+                    ),
+                }
             validate_reasoning_deepfetch_decision(skill_request, decision, facts)
             output = decision.get("final_output")
             if isinstance(output, dict):
@@ -610,11 +645,6 @@ class ReasoningStageWorker:
                     draft = replace(draft, draft=_assemble_provider_document(
                         skill_request, draft.draft,
                     ))
-                    skill_request = _refresh_live_research_time_binding(
-                        skill_request,
-                        self._advancement_engine,
-                        request.accepted_question.quest_ref,
-                    )
                     draft_hash, _outcome_hash, _transition_hash = (
                         validate_reasoning_skill_draft(skill_request, draft)
                     )
@@ -876,30 +906,56 @@ class ReasoningStageWorker:
         replayable_primary_attempts: tuple[tuple[str, str, int], ...] = (),
         replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = (),
     ) -> ReasoningSkillRequest:
+        replacement_context = self._agent_runtime.query_stage_native_replacement_context(
+            run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref
+        )
         (
             predecessor_candidate_ref,
             owner_rejection_receipt_ref,
             owner_rejection_kind,
             owner_feedback,
-        ) = self._owner_rejection_context(request, run)
+        ) = self._owner_rejection_context(
+            request, run, replacement_context=replacement_context
+        )
         accepted_content = self._research_memory.read_question_content(
             request.accepted_question.content_ref, request.accepted_question.content_hash
         )
-        research_time_budget_revision = _live_research_time_budget_revision(
-            run.runtime_binding.harness_adapter_ref,
-            self._advancement_engine,
-            request.accepted_question.quest_ref,
+        research_time_snapshot, research_time_budget_revision = (
+            _live_research_time_snapshot(
+                run.runtime_binding.harness_adapter_ref,
+                self._advancement_engine,
+                request.accepted_question.quest_ref,
+            )
         )
+        from meta_research.idea_skill import enrich_replacement_context_with_rg_rejection
         from meta_research.rg_overview import build_rg_overview
         rg_overview = build_rg_overview(
             self._research_graph,
             self._research_memory,
             quest_ref=request.accepted_question.quest_ref,
             current_question_ref=request.accepted_question.question_ref,
+            human_collaboration=self._human_guidance,
+        )
+        query_domain_decision = (
+            self._research_graph.query_reasoning_scientific_decision
+            if run.predecessor_autonomous_checkpoint is not None
+            else self._research_graph.query_reasoning_outcome_decision
+        )
+        domain_decision = (
+            query_domain_decision(predecessor_candidate_ref)
+            if owner_rejection_kind == "domain" and predecessor_candidate_ref is not None
+            else None
+        )
+        predecessor_completion_rejection = self._predecessor_completion_rejection(
+            request
         )
         return ReasoningSkillRequest(
-            native_replacement_context=self._agent_runtime.query_stage_native_replacement_context(
-                run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref),
+            native_replacement_context=enrich_replacement_context_with_rg_rejection(
+                replacement_context,
+                decision=domain_decision,
+                submission_ref=predecessor_candidate_ref,
+                query_decision=query_domain_decision,
+            ),
             stage_request_ref=request.request_ref,
             run_ref=run.run_ref,
             attempt_ref=run.attempt_ref,
@@ -933,15 +989,67 @@ class ReasoningStageWorker:
             ),
             job_ref=job_ref,
             research_time_budget_revision=research_time_budget_revision,
+            research_time_snapshot=research_time_snapshot,
+            predecessor_completion_rejection=predecessor_completion_rejection,
             replayable_primary_attempts=replayable_primary_attempts,
             replayable_continuation_attempts=replayable_continuation_attempts,
             rg_overview=rg_overview,
         )
 
+    def _predecessor_completion_rejection(
+        self, request: StageRunRequest
+    ) -> dict[str, object] | None:
+        if request.epoch <= 1 or self._human_guidance is None:
+            return None
+        query = getattr(self._human_guidance, "query_quest_completion_contexts", None)
+        if not callable(query):
+            return None
+        contexts = query()
+        if not isinstance(contexts, (list, tuple)):
+            return None
+        quest_ref = request.accepted_question.quest_ref
+        latest: tuple[int, dict[str, object]] | None = None
+        for ctx in contexts:
+            if not isinstance(ctx, dict):
+                continue
+            source = ctx.get("source")
+            human = ctx.get("human_confirmation")
+            decision = human.get("decision") if isinstance(human, dict) else None
+            if (
+                not isinstance(source, dict)
+                or not isinstance(decision, dict)
+                or source.get("quest_ref") != quest_ref
+                or source.get("cycle_ref") != request.cycle_ref
+                or type(source.get("foreground_epoch")) is not int
+                or cast(int, source["foreground_epoch"]) >= request.epoch
+                or decision.get("decision") != "rejected"
+            ):
+                continue
+            epoch = cast(int, source["foreground_epoch"])
+            if latest is None or epoch >= latest[0]:
+                receipt = decision.get("receipt")
+                receipt_ref = (
+                    receipt.get("receipt_ref")
+                    if isinstance(receipt, dict)
+                    else getattr(receipt, "receipt_ref", None)
+                )
+                latest = (
+                    epoch,
+                    {
+                        "candidate_completion_ref": ctx.get("candidate_completion_ref"),
+                        "rejected_foreground_epoch": epoch,
+                        "reason": decision.get("reason"),
+                        "receipt_ref": receipt_ref,
+                    },
+                )
+        return None if latest is None else latest[1]
+
     def _owner_rejection_context(
         self,
         request: StageRunRequest,
         run: ReasoningStageRun,
+        *,
+        replacement_context: dict[str, object] | None = None,
     ) -> tuple[str | None, str | None, str | None, tuple[str, ...]]:
         predecessor = run.predecessor_execution
         rejection_receipt = run.rejection_receipt
@@ -970,7 +1078,7 @@ class ReasoningStageWorker:
                 or decision.attempt_ref != predecessor.attempt_ref
                 or decision.fence_ref != predecessor.fence_ref
                 or not decision.feedback
-                or run.native_session_ref is None
+                or (run.native_session_ref is None and replacement_context is None)
             ):
                 raise OwnerConflict("rejection_lineage_invalid")
             domain_feedback = decision.feedback
@@ -995,12 +1103,15 @@ class ReasoningStageWorker:
                 or decision.content_ref != candidate.content_ref
                 or predecessor_checkpoint.request_ref != request.request_ref
                 or predecessor_checkpoint.run_ref != run.run_ref
-                or predecessor_checkpoint.native_session_ref != run.native_session_ref
+                or (
+                    run.native_session_ref is not None
+                    and predecessor_checkpoint.native_session_ref != run.native_session_ref
+                )
                 or not reasoning_bindings_compatible(
                     predecessor_checkpoint.runtime_binding, run.runtime_binding
                 )
                 or not decision.feedback
-                or run.native_session_ref is None
+                or (run.native_session_ref is None and replacement_context is None)
             ):
                 raise OwnerConflict("rejection_lineage_invalid")
             domain_feedback = decision.feedback
@@ -1633,52 +1744,40 @@ class ReasoningStageWorker:
         return None if not candidates else candidates[-1]
 
 
+def _live_research_time_snapshot(
+    adapter_ref: str,
+    advancement_engine: object,
+    quest_ref: str,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Capture one owner budget snapshot and revision before a live provider turn."""
+
+    if adapter_ref.startswith("test"):
+        return None, None
+    reader = getattr(advancement_engine, "query_research_time", None)
+    if not callable(reader):
+        return None, RESEARCH_TIME_BUDGET_UNKNOWN
+    try:
+        snapshot = reader(quest_ref)
+    except Exception:
+        return None, RESEARCH_TIME_BUDGET_UNKNOWN
+    if not isinstance(snapshot, dict):
+        return None, RESEARCH_TIME_BUDGET_UNKNOWN
+    revision = snapshot.get("budget_revision")
+    if not isinstance(revision, str) or not revision:
+        return None, RESEARCH_TIME_BUDGET_UNKNOWN
+    return dict(snapshot), revision
+
+
 def _live_research_time_budget_revision(
     adapter_ref: str,
     advancement_engine: object,
     quest_ref: str,
 ) -> str | None:
-    """Return the owner budget revision a live provider turn must echo.
+    """Return the owner budget revision a live provider turn must echo."""
 
-    Deterministic test providers use synthetic zero-filled revisions.  A live
-    turn that cannot obtain a revision keeps explicit unknown evidence rather
-    than falling back to an unverifiable value.
-    """
-
-    if adapter_ref.startswith("test"):
-        return None
-    reader = getattr(advancement_engine, "query_research_time", None)
-    if not callable(reader):
-        return RESEARCH_TIME_BUDGET_UNKNOWN
-    try:
-        snapshot = reader(quest_ref)
-    except Exception:
-        return RESEARCH_TIME_BUDGET_UNKNOWN
-    revision = (
-        snapshot.get("budget_revision") if isinstance(snapshot, dict) else None
-    )
-    if not isinstance(revision, str) or not revision:
-        return RESEARCH_TIME_BUDGET_UNKNOWN
-    return revision
-
-
-def _refresh_live_research_time_binding(
-    request: ReasoningSkillRequest,
-    advancement_engine: object,
-    quest_ref: str,
-) -> ReasoningSkillRequest:
-    """Rebind a live generated candidate to the post-turn owner snapshot."""
-
-    if request.research_time_budget_revision is None:
-        return request
-    return replace(
-        request,
-        research_time_budget_revision=_live_research_time_budget_revision(
-            request.runtime_binding.harness_adapter_ref,
-            advancement_engine,
-            quest_ref,
-        ),
-    )
+    return _live_research_time_snapshot(
+        adapter_ref, advancement_engine, quest_ref
+    )[1]
 
 
 def _is_current_reasoning_foreground(
@@ -1702,6 +1801,12 @@ def _assemble_provider_document(
         return assemble_reasoning_authoritative_metadata(
             output,
             frozen_research_context=cast(dict[str, object], request.context_pack["research_context"]),
+            stage_run_request_ref=request.stage_request_ref,
+            foreground_epoch=request.foreground_epoch,
+            completion_milestone_basis_refs=completion_milestone_basis_refs(
+                request.context_pack
+            ),
+            research_time_snapshot=request.research_time_snapshot,
         )
     except ReasoningContractError as error:
         raise RecoverableReasoningSkillCandidateError(error.diagnostic) from error
@@ -1720,6 +1825,8 @@ def _assemble_provider_result(
     return replace(result,
         reviewed_draft=_assemble_provider_document(request, result.reviewed_draft),
         scientific_outcome=cast(dict[str, object], output["scientific_outcome"]),
+        next_cycle_proposal=cast(dict[str, object] | None, output.get("next_cycle_proposal")),
+        candidate_completion=cast(dict[str, object] | None, output.get("candidate_completion")),
     )
 
 

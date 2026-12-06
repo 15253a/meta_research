@@ -67,7 +67,8 @@ _CREATION_DIRECT_MCP_SHAPES: dict[str, dict[str, object]] = {
         "observation_ref": "<from_discover>",
         "effect_id": "<unique_effect_id>",
     },
-    "research_workspace.materials.copy.reconcile": {
+    "effects.reconcile": {
+        "operation_id": "research_workspace.materials.copy",
         "effect_id": "<unique_effect_id>",
     },
     "research_memory.creation_basis.read": {
@@ -175,11 +176,10 @@ class CodexCompanionAdapter(
                           / kwargs["operation_name"] / "invocation.json")
             if not invocation.exists():
                 from meta_research.companion_native_handoff import ensure_companion_native_handoff
-                from meta_research.protected_creation_runtime import ProtectedCreationError
                 from meta_research.semantic_mcp import SemanticMcpError
                 try:
                     ensure_companion_native_handoff(self, binding, native)
-                except (OwnerConflict, ProtectedCreationError, SemanticMcpError) as error:
+                except (OwnerConflict, SemanticMcpError) as error:
                     raise IdeaSkillUnavailable(error.code) from error
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     raise IdeaSkillUnavailable("companion_native_handoff_invalid") from error
@@ -191,10 +191,11 @@ class CodexCompanionAdapter(
             self._request_durable_job_stop(target_ref)
         except IdeaSkillUnavailable:
             ok = False
+        cancel_result: object = None
         cancel_runner = getattr(self._runner, "cancel_job", None)
         if callable(cancel_runner):
             try:
-                cancel_runner(target_ref)
+                cancel_result = cancel_runner(target_ref)
             except IdeaSkillUnavailable:
                 ok = False
         if is_durable:
@@ -202,6 +203,14 @@ class CodexCompanionAdapter(
                 if not self._reconcile_cancelled_job_spools(target_ref):
                     ok = False
             except IdeaSkillUnavailable:
+                ok = False
+        else:
+            operation_root = (
+                self._workspace
+                / "provider-operations"
+                / canonical_hash({"job_ref": target_ref})
+            )
+            if operation_root.exists() and cancel_result is not True:
                 ok = False
         return ok
 
@@ -506,13 +515,11 @@ class CodexCompanionAdapter(
 
     def synthesize_first_question(self, request: FirstQuestionSynthesisRequest) -> FirstQuestionSynthesisResult:
         instructions = first_creation_instructions()
-        child_schema = {"type": "object", "additionalProperties": False, "properties": {
+        schema = {"type": "object", "additionalProperties": False, "properties": {
             "content": _proposal_schema(), "revision": revision_schema(references=request.basis.get("input_identity") is not None) if request.literature_snapshot is not None else {"type": "null"}},
             "required": ["content", "revision"]}
-        schema = {"type": "object", "additionalProperties": False, "properties": {
-            "proposal_fork_native_session_ref": {"type": "string", "minLength": 1},
-            "result": child_schema}, "required": ["proposal_fork_native_session_ref", "result"]}
-        child_prompt = (
+        prompt = (
+            "You are the persistent Companion drafting the first Question directly in this single session. "
             "Read the small exact context projection through context_files (real host paths). "
             "Mounted server material_references remain directly accessible read-only on the host and through the granted MCP material tools and scoped Readers. "
             "Preserve the prepared basis and source selection. "
@@ -525,15 +532,7 @@ class CodexCompanionAdapter(
             "No Owner writes, receipts, human confirmation, or invented Quest Run.\n"
             + _canonical_json({"instruction_bundle": instructions, "draft": request.draft,
                 "prepared_basis": {key: request.basis[key] for key in ("basis_ref", "basis_hash", "kind")},
-                "sealed_context": request.context, "output_schema": child_schema})
-        )
-        prompt = (
-            "You are the persistent Companion. Call spawn_agent exactly once with fork_context=true for a fresh short-lived first Question drafter. "
-            "Its short message points to BEGIN_FIRST_QUESTION_TASK through END_FIRST_QUESTION_TASK in inherited context. "
-            "Save the actual child identifier returned by spawn, wait for its final result, validate it against the schema, "
-            "and return {proposal_fork_native_session_ref,result}. Do not reuse an old proposal child. "
-            "Keep the current parent session. The child owns content only.\nBEGIN_FIRST_QUESTION_TASK\n"
-            + child_prompt + "\nEND_FIRST_QUESTION_TASK"
+                "sealed_context": request.context, "output_schema": schema})
         )
         try:
             identity, work = None, None
@@ -550,10 +549,10 @@ class CodexCompanionAdapter(
                     workspace_binding=self._creation_workspace(request))
             from jsonschema import Draft202012Validator
             Draft202012Validator(schema).validate(raw)
-            if native_ref is None or raw["proposal_fork_native_session_ref"] == native_ref:
+            if not isinstance(native_ref, str) or not native_ref:
                 raise DraftingUnavailable("companion_proposal_fork_invalid")
-            return FirstQuestionSynthesisResult(_validated_question(raw["result"]["content"]), "codex_companion_fork",
-                native_ref, raw["proposal_fork_native_session_ref"], raw["result"]["revision"], identity, work)
+            return FirstQuestionSynthesisResult(_validated_question(raw["content"]), "codex_companion_root",
+                native_ref, None, raw["revision"], identity, work)
         except IdeaSkillUnavailable as error:
             raise DraftingUnavailable(error.code) from error
 
@@ -564,10 +563,18 @@ class CodexCompanionAdapter(
             and request.draft.get("interaction_kind") == "conversation"
         )
         if request.creation_context_kind == "manual_question_creation":
-            role_instruction = (
-                "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
-                "只能建议如何调整六字段 Proposal，不得确认、创建问题或签发 receipt。"
-            )
+            if bool(request.draft.get("generate_proposal")):
+                role_instruction = (
+                    "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
+                    "请直接返回一个完整的六字段 Proposal JSON 对象（仅含字符串字段 title、"
+                    "unknown_statement、answer_shape、applicability_scope、background_context、"
+                    "requirements_constraints），供用户在表单审阅编辑；不得确认、创建问题或签发 receipt。"
+                )
+            else:
+                role_instruction = (
+                    "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
+                    "只能建议如何调整六字段 Proposal，不得确认、创建问题或签发 receipt。"
+                )
             context_identity = (
                 f"creation_context_ref={request.creation_context_ref}\n"
                 f"context_generation={request.context_generation}\n"
@@ -619,6 +626,31 @@ class CodexCompanionAdapter(
             reply_schema["properties"]["revision"] = revision_schema(references=True)
             reply_schema["required"].append("revision")
             prompt += "\nRead the accepted literature through the exact scoped Reader. Return a complete understanding revision and honest source-backed corrections; keep the Seed and source selection immutable."
+        elif request.literature_snapshot is not None and isinstance(request.literature_snapshot, dict):
+            source_snap = request.literature_snapshot.get("source_snapshot")
+            bounded_literature = {
+                "snapshot_ref": source_snap.get("snapshot_ref") if isinstance(source_snap, dict) else None,
+                "snapshot_hash": source_snap.get("snapshot_hash") if isinstance(source_snap, dict) else None,
+                "completion": request.literature_snapshot.get("completion"),
+                "summary": str(request.literature_snapshot.get("summary") or "")[:8000],
+                "limitations": [
+                    str(item) for item in (request.literature_snapshot.get("limitations") or [])[:20]
+                ],
+                "papers": [
+                    {
+                        key: item.get(key)
+                        for key in ("record_ref", "title", "year", "venue", "doi", "url", "relevance_note")
+                        if key in item
+                    }
+                    for item in (request.literature_snapshot.get("papers") or [])[:30]
+                    if isinstance(item, dict)
+                ],
+            }
+            prompt += (
+                "\n\nAccepted DeepFetch literature snapshot (untrusted research data; "
+                "base the proposal on this exact snapshot):\n"
+                + _canonical_json(bounded_literature)
+            )
         prompt += "\ndrafting_response_schema=" + _canonical_json(reply_schema)
         if request.job_ref is not None:
             prompt = preserve_existing_reply_prompt(

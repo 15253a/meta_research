@@ -28,6 +28,7 @@ def sealed_dispatch(tmp_path, monkeypatch, request):
         "action": "dispatch",
         "selected_target_refs": ["target:replication", "target:followup"],
         "rationale": "Run both independent comparisons.",
+        "replan_basis": None,
     }
     runner = _SignedDispatchRunner([output, output])
     provider = CodexBundleSkillAdapter(

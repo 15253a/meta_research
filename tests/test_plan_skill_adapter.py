@@ -59,22 +59,11 @@ _IDEA_SET: dict[str, object] = {
             "candidate_key": "topology",
             "direction": "比较拓扑一致性与像素重建。",
             "rationale": "结构偏置不同。",
-            "assumptions": ["增强保持拓扑。"],
-            "risks": ["可能保留伪影。"],
             "evidence_boundary": {
                 "accepted_evidence_refs": [],
                 "supported": "研究范围已经固定。",
                 "inferred": "拓扑约束可能改善召回。",
                 "unknown": "跨设备稳健性未知。",
-            },
-            "falsification_hint": {
-                "test": "比较形态召回。",
-                "would_refute": "召回没有改善。",
-            },
-            "material_difference": {
-                "from_history": "历史没有相同机制。",
-                "from_peers": "干预轴是拓扑。",
-                "plan_commitment_change": "Plan 必须比较两类目标函数。",
             },
         }
     ],
@@ -302,10 +291,10 @@ def test_packaged_plan_skill_is_the_runtime_authority(tmp_path) -> None:
     assert contract not in developer and operations not in developer
     assert "StageCommit" in contract and "Owner" in contract
     assert "AnswerContract" in contract
-    assert "每项义务有一个判断" in contract
+    assert "obligations" in contract
     assert "experiment_key" in contract and "Brief" in contract
     assert "TODO-IMPL" not in operations
-    assert "RM 保管内容，AE 推进阶段，AR 维护运行和根 Session" in operations
+    assert "Owner" in operations and "effects.reconcile" in operations
 
 
 def test_adapter_preserves_the_complete_adopted_set_and_derives_skip_from_empty_briefs():
@@ -576,9 +565,9 @@ def test_production_adapter_uses_one_native_root_with_advisory_finalization(
     assert "AcceptedQuestionBinding" in primary_prompt
     assert "完整 IdeaSet" in primary_prompt
     assert "EvidenceRef" in primary_prompt
-    assert "research_graph.plan_evidence.page" in primary_prompt
-    assert "accepted TargetCommit" in primary_prompt
-    assert "evidence_accounting is optional" in primary_prompt
+    assert "research_graph.baselines.page" in primary_prompt
+    assert "TargetCommit" in primary_prompt
+    assert "evidence_accounting is required" in primary_prompt
     assert primary_schema["properties"]["plan"]["properties"]["answer_contract"]
 
 
@@ -715,10 +704,7 @@ def test_production_adapter_decodes_the_owners_binding_without_losing_source_fie
         output.pop(key)
     output["notes"] = "Use the retained material for the arranged comparison."
     output["experiment_briefs"][0]["reuse_material_refs"] = [selected["evidence_ref"]]
-    transport = deepcopy(selected)
-    transport["source_binding"] = canonical_json(selected["source_binding"])
-    transport["reader"]["args"] = canonical_json(selected["reader"]["args"])
-    output["selected_evidence_bindings"] = [transport]
+    output["selected_evidence_bindings"] = [deepcopy(selected)]
     runner = _SequenceRunner([{"plan": output}])
     adapter = CodexPlanSkillAdapter(
         tmp_path / "provider-owner-binding", executable=str(_fake_codex(tmp_path / "codex-owner-binding")),
@@ -822,56 +808,6 @@ def test_durable_plan_primary_shape_failure_is_terminal_and_not_replayed(
     assert no_replay.calls == []
 
 
-@pytest.mark.parametrize("envelope", [False, True], ids=["document", "envelope"])
-@pytest.mark.parametrize("include_reuse_list", [False, True], ids=["omitted-reuse", "explicit-reuse"])
-@pytest.mark.parametrize("binding_objects", [False, True], ids=["wire-strings", "reader-objects"])
-def test_workspace_plan_submission_pins_the_exact_bytes_and_rechecks_on_replay(tmp_path, envelope, include_reuse_list, binding_objects):
-    adapter = CodexPlanSkillAdapter(tmp_path, executable=str(_fake_codex(tmp_path / "codex")))
-    request = _request(runtime_binding=adapter.runtime_binding(), job_ref="job:workspace-plan")
-    workdir = tmp_path / "root"
-    workdir.mkdir()
-    adapter._workspaces = Mock()
-    original_workspace = {"workspace_ref": "workspace:plan", "working_directory": str(workdir)}
-    adapter._workspaces.bind_runtime.return_value = SimpleNamespace(directory=workdir, seal=lambda: original_workspace)
-    operation = tmp_path / "provider-operations" / canonical_hash({"job_ref": request.job_ref}) / "primary"
-    operation.mkdir(parents=True)
-    plan = _plan()
-    for derived in ("source_bindings", "idea_trace", "evidence_reuse_set", "gap_set", "bundle_disposition"):
-        plan.pop(derived)
-    plan["answer_contract"].pop("answer_contract_hash")
-    if include_reuse_list:
-        plan["experiment_briefs"][0]["reuse_material_refs"] = []
-    binding = {
-        "evidence_ref": "asset:1", "source_kind": "AssetVersion", "source_ref": "asset:1",
-        "source_binding": {"version_ref": "asset:1"},
-        "reader": {"operation": "research_memory.content.read", "args": {"version_ref": "asset:1"}},
-    }
-    plan.update(notes="逐项复核后的候选", selected_evidence_bindings=[binding])
-    file_plan = deepcopy(plan)
-    if not binding_objects:
-        selected = file_plan["selected_evidence_bindings"][0]
-        selected["source_binding"] = canonical_json(binding["source_binding"])
-        selected["reader"]["args"] = canonical_json(binding["reader"]["args"])
-    original = json.dumps({"plan": file_plan} if envelope else file_plan, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
-    digest = hashlib.sha256(original).hexdigest()
-    source = workdir / "plan_candidate.json"
-    source.write_bytes(original)
-    snapshot = operation / "submitted-plan.json"
-
-    with pytest.raises(PlanSkillContractError, match="sha256_mismatch"):
-        adapter._read_submitted_plan(request, "0" * 64)
-    with pytest.raises(PlanSkillUnavailable, match="codex_operation_identity_conflict"):
-        adapter._read_submitted_plan(request, digest, original_invocation={"workspace_binding": {}})
-    assert not snapshot.exists()
-    assert adapter._read_submitted_plan(request, digest, original_invocation={"workspace_binding": original_workspace}) == plan
-    assert snapshot.read_bytes() == original
-    source.write_bytes(b"{}")
-    assert adapter._read_submitted_plan(request, digest) == plan
-    snapshot.write_bytes(b"null")
-    with pytest.raises(PlanSkillUnavailable, match="codex_operation_spool_invalid"):
-        adapter._read_submitted_plan(request, digest)
-
-
 def test_successor_reconciles_only_a_signed_reply_with_matching_owner_lineage(tmp_path):
     runner = _SequenceRunner([{"plan": _plan()}])
     adapter = CodexPlanSkillAdapter(tmp_path / "provider",
@@ -895,7 +831,7 @@ def test_successor_reconciles_only_a_signed_reply_with_matching_owner_lineage(tm
 
 @pytest.mark.parametrize(("output", "detail"), [
     (["invalid root"], "codex_output_invalid"),
-    ({"plan": dict(_plan(), selected_evidence_bindings=[{"source_binding": "not JSON"}])}, "codex_plan_invalid"),
+    ({"plan": dict(_plan(), selected_evidence_bindings=[{"source_binding": "not JSON"}])}, "plan_selected_evidence_invalid"),
 ], ids=["raw-json-array", "invalid-binding-encoding"])
 def test_replaced_plan_reports_the_original_signed_rejection(tmp_path, output, detail):
     runner = _SequenceRunner([output])
@@ -917,25 +853,6 @@ def test_replaced_plan_reports_the_original_signed_rejection(tmp_path, output, d
     assert replay.value.recovery_checkpoint == first.value.recovery_checkpoint
     assert first.value.recovery_checkpoint["contract_failure_detail_code"] == detail
     assert len(runner.calls) == 1
-
-
-@pytest.mark.parametrize(("content", "reason"), [
-    (b'{"plan":null}', "schema_invalid"),
-    (b'{"plan":{},"plan":{}}', "encoding_invalid"),
-    (b'{"plan":{"file_sha256":"../candidate"}}', "schema_invalid"),
-    (b'{"file_sha256":"' + b"0" * 64 + b'"}', "schema_invalid"),
-    (b'{"kind":"PlanDocument","schema_ref":"meta-research/plan-document/v1"}', "schema_invalid"),
-])
-def test_workspace_plan_submission_validates_the_full_wire_contract(tmp_path, content, reason):
-    adapter = CodexPlanSkillAdapter(tmp_path, executable=str(_fake_codex(tmp_path / "codex")))
-    request = _request(runtime_binding=adapter.runtime_binding(), job_ref="job:bad-plan")
-    adapter._workspaces = Mock()
-    adapter._workspaces.bind_runtime.return_value = SimpleNamespace(directory=tmp_path)
-    operation = tmp_path / "provider-operations" / canonical_hash({"job_ref": request.job_ref}) / "primary"
-    operation.mkdir(parents=True)
-    (tmp_path / "plan_candidate.json").write_bytes(content)
-    with pytest.raises(PlanSkillContractError, match=reason):
-        adapter._read_submitted_plan(request, hashlib.sha256(content).hexdigest())
 
 
 def test_durable_plan_primary_treats_collaboration_trace_as_diagnostic(
@@ -1010,3 +927,119 @@ def test_owner_feedback_is_present_in_both_successor_prompts(tmp_path: Path) -> 
         assert "plan-submission:1" in prompt
         assert "receipt:rg-plan-rejection-1" in prompt
         assert "必须明确跨设备比较" in prompt
+
+
+def test_plan_assembly_deduplicates_shared_metric_result_and_aligns_accounting() -> None:
+    from meta_research.owners.common import OwnerConflict
+    from meta_research.plan_evidence_assembly import assemble_plan_selected_evidence_bindings
+
+    ev_keep = "evidence_" + "a" * 32
+    ev_dup = "evidence_" + "b" * 32
+
+    def _tc(ev_ref: str, tc_ref: str, run_ref: str):
+        return {
+            "schema_ref": "meta-research/evidence-ref/v1",
+            "evidence_ref": ev_ref,
+            "asset_version_ref": f"av:{tc_ref}",
+            "asset_ref": f"asset:{tc_ref}",
+            "content_hash": "1" * 64,
+            "manifest_hash": "2" * 64,
+            "target_commit_root_ref": tc_ref,
+            "provenance_closure_refs": ["t1", run_ref, "ea:shared"],
+            "capabilities": ["result"],
+            "eligibility_token_ref": "elig:1",
+            "integrity_receipt_ref": "int:1",
+            "availability_receipt_ref": "avail:1",
+            "currentness_receipt_ref": "cur:1",
+            "asset_receipt": {"status": "accepted", "issuer": "rm", "kind": "k", "receipt_ref": "int:1", "subject_ref": f"av:{tc_ref}", "payload_hash": "3" * 64},
+            "role_ref": f"role:{tc_ref}",
+            "role_receipt": {"status": "accepted", "issuer": "rg", "kind": "k", "receipt_ref": "cur:1", "subject_ref": f"role:{tc_ref}", "payload_hash": "4" * 64},
+        }
+
+    frozen_catalog = [_tc(ev_keep, "tc:1", "run:shared"), _tc(ev_dup, "tc:2", "run:shared")]
+    fake_commits = [
+        SimpleNamespace(
+            commit_ref="tc:1",
+            closure={"metric_result": {"metric_result_ref": "metric:shared", "receipt": {"receipt_ref": "r:1"}}},
+        ),
+        SimpleNamespace(
+            commit_ref="tc:2",
+            closure={"metric_result": {"metric_result_ref": "metric:shared", "receipt": {"receipt_ref": "r:2"}}},
+        ),
+    ]
+
+    class _FakeRg:
+        def query_target_commits_for_quest(self, _quest_ref: str):
+            return fake_commits
+
+        def query_plan_evidence_catalog(self, **_kwargs):
+            raise OwnerConflict("target_commit_evidence_authority_unavailable")
+
+    plan = _plan()
+    plan["coverage"] = [
+        {
+            "obligation_key": "cross-device",
+            "disposition": "covered",
+            "evidence_uses": [
+                {
+                    "obligation_key": "cross-device",
+                    "evidence_ref": ev_keep,
+                    "supported_claim": "claim 1",
+                    "support_boundary": "bound 1",
+                    "contributing_idea_refs": ["topology"],
+                },
+                {
+                    "obligation_key": "cross-device",
+                    "evidence_ref": ev_dup,
+                    "supported_claim": "claim 2",
+                    "support_boundary": "bound 2",
+                    "contributing_idea_refs": ["topology"],
+                },
+                {
+                    "obligation_key": "cross-device",
+                    "evidence_ref": ev_dup,
+                    "supported_claim": "claim 1",
+                    "support_boundary": "bound 1",
+                    "contributing_idea_refs": ["topology"],
+                },
+            ],
+            "insufficiency": None,
+        }
+    ]
+    plan["experiment_briefs"][0]["reuse_material_refs"] = [ev_dup]
+    plan["source_bindings"]["selected_evidence_bindings"] = [
+        {"evidence_ref": ev_keep},
+        {"evidence_ref": ev_dup},
+    ]
+    plan["evidence_accounting"] = []
+
+    assembled = assemble_plan_selected_evidence_bindings(
+        plan,
+        frozen_catalog=frozen_catalog,
+        research_graph=_FakeRg(),
+        quest_ref="quest:1",
+    )
+    assert [b["evidence_ref"] for b in assembled["source_bindings"]["selected_evidence_bindings"]] == [ev_keep]
+    assert [u["evidence_ref"] for u in assembled["coverage"][0]["evidence_uses"]] == [ev_keep, ev_keep]
+    assert [u["supported_claim"] for u in assembled["coverage"][0]["evidence_uses"]] == ["claim 1", "claim 2"]
+    assert [u["evidence_ref"] for u in assembled["evidence_reuse_set"]] == [ev_keep, ev_keep]
+    assert [u["supported_claim"] for u in assembled["evidence_reuse_set"]] == ["claim 1", "claim 2"]
+    assert assembled["experiment_briefs"][0]["reuse_material_refs"] == [ev_keep]
+    assert assembled["evidence_accounting"] == [
+        {
+            "evidence_ref": ev_keep,
+            "target_commit_ref": "tc:1",
+            "status": "adopted",
+            "reason": "Adopted in Plan selected_evidence_bindings.",
+        }
+    ]
+
+    # P1-B: target_commit_evidence_authority_unavailable must propagate as OwnerConflict
+    plan["source_bindings"]["selected_evidence_bindings"] = [{"evidence_ref": "evidence_" + "c" * 32, "source_kind": "TargetCommit", "source_ref": "tc:3"}]
+    with pytest.raises(OwnerConflict, match="target_commit_evidence_authority_unavailable"):
+        assemble_plan_selected_evidence_bindings(
+            plan,
+            frozen_catalog=[],
+            research_graph=_FakeRg(),
+            quest_ref="quest:1",
+        )

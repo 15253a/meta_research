@@ -1347,16 +1347,13 @@ def test_deterministic_rm_intake_failure_is_an_issuer_owned_rejection(
         evidence_reader=_EvidenceReader(evidence),
     )
     try:
-        rejected = finalizer.finalize(handle=handle, evidence=evidence)
-
-        assert rejected.status == "revision_required"
-        assert rejected.manifest_ref is None
-        assert rejected.pending_code == "asset_content_too_large"
-        assert rejected.rejection_issuer == "research_memory"
+        with pytest.raises(OwnerConflict, match="^asset_content_too_large$"):
+            finalizer.finalize(handle=handle, evidence=evidence)
         assert rejecting_memory.calls == 1
-        assert finalizer.finalize(handle=handle, evidence=evidence) == rejected
-        assert rejecting_memory.calls == 1
-        assert memory.query_for_completion(rejected.completion_ref) is None
+        pending = lifecycle.query_completion(handle.target_ref)
+        assert pending is not None
+        assert memory.query_for_completion(pending.completion_ref) is None
+        assert lifecycle.query_completion_rejection(pending.completion_ref) is None
     finally:
         runtime.close()
 
@@ -1664,25 +1661,29 @@ def test_finalizer_maps_invalid_implementation_shape_to_prefreeze_rejection(
         evidence_reader=_EvidenceReader(evidence),
     )
     try:
-        rejected = finalizer.finalize(handle=handle, evidence=evidence)
+        outcome = finalizer.finalize(handle=handle, evidence=evidence)
 
-        assert rejected.status == "revision_required"
-        assert rejected.manifest_ref is None
-        assert rejected.pending_code == (
-            "target_implementation_workspace_entry_unsupported"
-        )
-        assert rejected.rejection_issuer == "research_memory"
-        root_state = lifecycle.query(handle.target_ref)
-        assert root_state is not None
-        assert root_state.status == "running"
-        assert memory.query_for_completion(rejected.completion_ref) is None
-        with runtime._database.read() as connection:
-            assert connection.execute(
-                text("SELECT COUNT(*) FROM rm_target_root_completion_manifests")
-            ).scalar_one() == 0
-            assert connection.execute(
-                text("SELECT COUNT(*) FROM rg_target_commits")
-            ).scalar_one() == 0
+        if invalid_shape == "empty":
+            assert outcome.status == "rm_accepted"
+            assert outcome.manifest_ref is not None
+        else:
+            assert outcome.status == "revision_required"
+            assert outcome.manifest_ref is None
+            assert outcome.pending_code == (
+                "target_implementation_workspace_entry_unsupported"
+            )
+            assert outcome.rejection_issuer == "research_memory"
+            root_state = lifecycle.query(handle.target_ref)
+            assert root_state is not None
+            assert root_state.status == "running"
+            assert memory.query_for_completion(outcome.completion_ref) is None
+            with runtime._database.read() as connection:
+                assert connection.execute(
+                    text("SELECT COUNT(*) FROM rm_target_root_completion_manifests")
+                ).scalar_one() == 0
+                assert connection.execute(
+                    text("SELECT COUNT(*) FROM rg_target_commits")
+                ).scalar_one() == 0
     finally:
         runtime.close()
 
@@ -1745,3 +1746,94 @@ def test_finalizer_never_reads_plain_file_through_a_swapped_ancestor_into_rm(
             logs.unlink()
             parked.rename(logs)
         runtime.close()
+
+
+def test_finalizer_diagnoses_nonstring_fulltext_status_and_casefold_workspace_collision(
+    tmp_path: Path,
+) -> None:
+    from meta_research.target_execution_contract import validate_target_result_draft_core
+
+    # R1-P1-4: unhashable fulltext_status returns field diagnostic instead of TypeError.
+    bad_doc = {
+        "formal_runs": [
+            {
+                "run_key": "r1",
+                "status": "executed",
+                "artifact_paths": ["logs/train.log"],
+                "checkpoint_paths": [],
+                "evaluations": [],
+            }
+        ],
+        "literature_candidates": [
+            {
+                "title": "Sample",
+                "source": "arXiv:2501.00001",
+                "fulltext_status": ["obtained"],
+                "reading_summary": "Summary",
+            }
+        ],
+    }
+    draft_check = validate_target_result_draft_core(bad_doc)
+    assert any(
+        issue.path == "$.literature_candidates[0].fulltext_status"
+        for issue in draft_check.issues
+    )
+
+    runtime, lifecycle, memory, _authority, handle, workspace, evidence = (
+        _root_finalizer_fixture(tmp_path / "nonstring-status")
+    )
+    try:
+        (workspace / "outputs/result.json").write_text(
+            canonical_json(bad_doc), encoding="utf-8"
+        )
+        finalizer = TargetRunFinalizer(
+            lifecycle=lifecycle,
+            memory=memory,
+            workspace_resolver=runtime.target_run_authorities.agent_runtime,
+            evidence_reader=_EvidenceReader(evidence),
+        )
+        rejected = finalizer.finalize(handle=handle, evidence=evidence)
+        assert rejected.status == "revision_required"
+        assert rejected.pending_code == "target_root_declaration_invalid"
+    finally:
+        runtime.close()
+
+    # R2-P1-1: Linux casefold collision (Model.py + model.py) produces revision_required and accepts after rename.
+    runtime2, lifecycle2, memory2, _authority2, handle2, workspace2, evidence2 = (
+        _root_finalizer_fixture(tmp_path / "casefold-collision")
+    )
+    try:
+        (workspace2 / "implementation" / "Model.py").write_text("x = 1\n", encoding="utf-8")
+        (workspace2 / "implementation" / "model.py").write_text("x = 2\n", encoding="utf-8")
+        finalizer2 = TargetRunFinalizer(
+            lifecycle=lifecycle2,
+            memory=memory2,
+            workspace_resolver=runtime2.target_run_authorities.agent_runtime,
+            evidence_reader=_EvidenceReader(evidence2),
+        )
+        collided = finalizer2.finalize(handle=handle2, evidence=evidence2)
+        assert collided.status == "revision_required"
+        assert collided.pending_code == "target_implementation_workspace_entry_unsupported"
+        assert lifecycle2.query(handle2.target_ref).status == "running"
+
+        (workspace2 / "implementation" / "Model.py").rename(
+            workspace2 / "implementation" / "model_alt.py"
+        )
+        repaired_evidence = replace(
+            evidence2,
+            operation_ref="op-casefold-repaired",
+            operation_generation=2,
+            evidence_ref="ev-casefold-repaired",
+            evidence_sequence=2,
+        )
+        finalizer2_repaired = TargetRunFinalizer(
+            lifecycle=lifecycle2,
+            memory=memory2,
+            workspace_resolver=runtime2.target_run_authorities.agent_runtime,
+            evidence_reader=_EvidenceReader(repaired_evidence),
+        )
+        accepted = finalizer2_repaired.finalize(handle=handle2, evidence=repaired_evidence)
+        assert accepted.status == "rm_accepted"
+        assert accepted.manifest_ref is not None
+    finally:
+        runtime2.close()

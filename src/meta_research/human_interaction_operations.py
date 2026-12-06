@@ -18,7 +18,7 @@ from meta_research.research_pagination import decode_page_cursor, encode_page_cu
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
 HUMAN_INTERACTION_READ_OPERATION = "human_interaction.read"
-_ENTRY_KINDS = ("requests", "responses", "inputs", "guidance", "treatments")
+_ENTRY_KINDS = ("requests", "responses", "guidance", "treatments", "materials")
 
 
 def _human_reader(arguments: dict[str, object], source_quest_ref: str | None) -> dict[str, object]:
@@ -95,13 +95,22 @@ def read_human_interaction(
 ) -> dict[str, object]:
     """Read human requests, responses, proactive inputs, formal guidance, or treatments."""
     explicit_entry_kind = "entry_kind" in arguments
-    entry_kind = str(arguments.get("entry_kind") or "requests")
     selected_quest = arguments.get("source_quest_ref")
     request_ref = arguments.get("request_ref")
     response_ref = arguments.get("response_ref")
     constraint_ref = arguments.get("constraint_ref")
     treatment_ref = arguments.get("treatment_ref")
     version_ref = arguments.get("version_ref")
+    reference_ref = arguments.get("reference_ref")
+    material_path = arguments.get("path")
+    observation_ref = arguments.get("observation_ref")
+    if not explicit_entry_kind and (
+        reference_ref is not None or material_path is not None or observation_ref is not None
+    ):
+        entry_kind = "materials"
+    else:
+        entry_kind = str(arguments.get("entry_kind") or "requests")
+    status_filter = arguments.get("status")
     cursor = arguments.get("cursor")
     query = str(arguments.get("query") or "")
     limit = int(arguments.get("limit", 12))
@@ -118,6 +127,8 @@ def read_human_interaction(
             runtime_binding_hash=context.capability_binding_hash,
         )
         quest_ref = scope.get("quest_ref")
+        if entry_kind == "materials" and selected_quest is not None and selected_quest != quest_ref:
+            raise OwnerConflict("content_quest_not_authorized")
         if selected_quest is not None:
             quest_ref = _reading_quest(
                 agent_runtime,
@@ -130,11 +141,14 @@ def read_human_interaction(
         # Reject contradictory entry_kind + selector combinations upfront instead of silently switching modes.
         has_req_selectors = request_ref is not None or response_ref is not None
         has_guidance_selectors = constraint_ref is not None or treatment_ref is not None
-        if has_req_selectors and has_guidance_selectors:
+        has_material_selectors = (
+            reference_ref is not None or material_path is not None or observation_ref is not None
+        )
+        if sum((has_req_selectors, has_guidance_selectors, has_material_selectors)) > 1:
             raise OwnerConflict(
                 "research_help_selection_invalid",
                 {
-                    "message": "Cannot mix request/response selectors with guidance/treatment selectors.",
+                    "message": "Cannot mix request/response, guidance/treatment, and material selectors.",
                     "correction": "Supply selectors matching one entry_kind only.",
                 },
             )
@@ -147,13 +161,40 @@ def read_human_interaction(
                     "correction": "Omit version_ref for listings or supply the matching selector.",
                 },
             )
+        if status_filter is not None and entry_kind != "requests":
+            raise OwnerConflict(
+                "research_help_selection_invalid",
+                {
+                    "path": ["status"],
+                    "message": "status filter is only valid for entry_kind=requests.",
+                    "correction": "Omit status or set entry_kind=requests.",
+                },
+            )
+        if (material_path is not None or observation_ref is not None) and reference_ref is None:
+            raise OwnerConflict(
+                "research_help_selection_invalid",
+                {
+                    "path": ["path" if material_path is not None else "observation_ref"],
+                    "message": "path and observation_ref require reference_ref.",
+                    "correction": "Pass reference_ref from entry_kind=materials.",
+                },
+            )
+        if entry_kind != "materials" and byte_limit > 16384:
+            raise OwnerConflict(
+                "research_help_selection_invalid",
+                {
+                    "path": ["byte_limit"],
+                    "message": "byte_limit must be <= 16384 unless entry_kind=materials.",
+                    "correction": "Pass byte_limit <= 16384 or use entry_kind=materials for material files.",
+                },
+            )
         if explicit_entry_kind:
             contradictory = (
-                (entry_kind == "inputs" and (has_req_selectors or has_guidance_selectors or version_ref is not None))
-                or (entry_kind == "requests" and (response_ref is not None or has_guidance_selectors))
-                or (entry_kind == "responses" and (has_guidance_selectors or (version_ref is not None and response_ref is None)))
-                or (entry_kind == "guidance" and (has_req_selectors or treatment_ref is not None))
-                or (entry_kind == "treatments" and has_req_selectors)
+                (entry_kind == "requests" and (response_ref is not None or has_guidance_selectors or has_material_selectors))
+                or (entry_kind == "responses" and (has_guidance_selectors or has_material_selectors or (version_ref is not None and response_ref is None)))
+                or (entry_kind == "guidance" and (has_req_selectors or has_material_selectors or treatment_ref is not None))
+                or (entry_kind == "treatments" and (has_req_selectors or has_material_selectors))
+                or (entry_kind == "materials" and (has_req_selectors or has_guidance_selectors))
             )
             if contradictory:
                 raise OwnerConflict(
@@ -225,17 +266,6 @@ def read_human_interaction(
                 },
                 carry_quest,
             )
-            from meta_research.human_upload_content import human_upload_readers
-
-            uploads = human_upload_readers(
-                human_collaboration,
-                quest_ref=quest_ref,
-                source_ref=constraint_ref,
-                version_ref=value["guidance_hash"],
-                source_quest_ref=selected_quest,
-            )
-            if uploads:
-                value["upload_readers"] = uploads
             chunk = context_read_page(value, path=[], offset=byte_offset, limit=byte_limit)
             return {
                 **chunk,
@@ -393,15 +423,19 @@ def read_human_interaction(
                 )
 
         if entry_kind == "requests":
-            req_limit = min(limit, 12)
+            req_limit = limit
             inner_cursor = None if decoded_cursor is None else decoded_cursor.get("help_cursor")
-            if decoded_cursor is not None and not isinstance(inner_cursor, str):
+            if decoded_cursor is not None and (
+                not isinstance(inner_cursor, str)
+                or decoded_cursor.get("status") != status_filter
+            ):
                 raise OwnerConflict("research_help_cursor_invalid")
             page = human_collaboration.query_research_help_page(
                 quest_ref=quest_ref,
                 cursor=inner_cursor,
                 limit=req_limit,
                 query=query,
+                status=status_filter,
             )
             if decoded_cursor is not None and decoded_cursor["query_revision"] != page["query_revision"]:
                 raise OwnerConflict(
@@ -421,7 +455,11 @@ def read_human_interaction(
                 encode_page_cursor(
                     offset=next_offset_val,
                     query_revision=str(page["query_revision"]),
-                    extra={"entry_kind": "requests", "help_cursor": page["next_cursor"]},
+                    extra={
+                        "entry_kind": "requests",
+                        "help_cursor": page["next_cursor"],
+                        **({"status": status_filter} if status_filter is not None else {}),
+                    },
                 )
                 if page["next_cursor"] is not None
                 else None
@@ -469,40 +507,6 @@ def read_human_interaction(
                 "entry_kind": "responses",
                 "quest_ref": quest_ref,
                 "request_ref": request_ref,
-                "items": items,
-                "next_cursor": next_cursor,
-                "query_revision": page["query_revision"],
-                "result_state": page["result_state"],
-                "scan_complete": page["scan_complete"],
-            }
-
-        if entry_kind == "inputs":
-            page = human_collaboration.query_research_inputs(
-                quest_ref=quest_ref,
-                query=query,
-                offset=int(decoded_cursor["offset"]) if decoded_cursor else 0,
-                limit=limit,
-                query_revision=decoded_cursor.get("query_revision") if decoded_cursor else None,
-            )
-            items = [
-                {
-                    **item,
-                    "reader": _content_reader(item["reader"], carry_quest),
-                }
-                for item in page["items"]
-            ]
-            next_cursor = (
-                encode_page_cursor(
-                    offset=int(page["next_offset"]),
-                    query_revision=str(page["query_revision"]),
-                    extra={"entry_kind": "inputs"},
-                )
-                if page["next_offset"] is not None
-                else None
-            )
-            return {
-                "entry_kind": "inputs",
-                "quest_ref": quest_ref,
                 "items": items,
                 "next_cursor": next_cursor,
                 "query_revision": page["query_revision"],
@@ -615,6 +619,149 @@ def read_human_interaction(
                 "scan_complete": page["scan_complete"],
             }
 
+        if entry_kind == "materials":
+            if reference_ref is None:
+                offset_val = int(decoded_cursor["offset"]) if decoded_cursor else 0
+                page = human_collaboration.discover_work_materials(
+                    context=context,
+                    offset=offset_val,
+                    limit=limit,
+                )
+                items = []
+                for ref in page["references"]:
+                    src = ref["source"]
+                    items.append(
+                        {
+                            "reference_ref": ref["reference_ref"],
+                            "kind": src.get("kind"),
+                            "path": src.get("absolute_path"),
+                            "description": ref["description"],
+                            "availability": ref["availability"],
+                            "read_state": ref["read_state"],
+                            "reader": _human_reader(
+                                {
+                                    "entry_kind": "materials",
+                                    "reference_ref": ref["reference_ref"],
+                                },
+                                None,
+                            ),
+                            **({"source_guidance": ref["source_guidance"]} if "source_guidance" in ref else {}),
+                        }
+                    )
+                next_cursor = (
+                    encode_page_cursor(
+                        offset=int(page["next_offset"]),
+                        query_revision="materials",
+                        extra={"entry_kind": "materials"},
+                    )
+                    if page["next_offset"] is not None
+                    else None
+                )
+                return {
+                    "entry_kind": "materials",
+                    "quest_ref": quest_ref,
+                    "items": items,
+                    "next_cursor": next_cursor,
+                }
+            mat_path = "" if material_path is None else str(material_path)
+            mat_path_hash = canonical_hash({"path": mat_path})
+            if cursor is not None:
+                if (
+                    decoded_cursor.get("reference_ref") != reference_ref
+                    or decoded_cursor.get("path_hash") != mat_path_hash
+                    or not isinstance(decoded_cursor.get("material_cursor"), str)
+                ):
+                    raise OwnerConflict("research_help_cursor_invalid")
+                result = human_collaboration.discover_work_materials(
+                    reference_ref=reference_ref,
+                    path=mat_path,
+                    cursor=str(decoded_cursor["material_cursor"]),
+                    limit=limit,
+                    context=context,
+                )
+                mode = "discover"
+            elif (
+                observation_ref is not None
+                or byte_offset > 0
+                or "byte_limit" in arguments
+            ):
+                result = human_collaboration.read_work_material(
+                    reference_ref=reference_ref,
+                    path=mat_path,
+                    observation_ref=observation_ref,
+                    offset=byte_offset,
+                    max_bytes=byte_limit,
+                    context=context,
+                )
+                mode = "read"
+            else:
+                try:
+                    result = human_collaboration.read_work_material(
+                        reference_ref=reference_ref,
+                        path=mat_path,
+                        offset=byte_offset,
+                        max_bytes=byte_limit,
+                        context=context,
+                        record_file_required_error=False,
+                    )
+                    mode = "read"
+                except OwnerConflict as error:
+                    if error.code != "material_file_required":
+                        raise
+                    result = human_collaboration.discover_work_materials(
+                        reference_ref=reference_ref,
+                        path=mat_path,
+                        limit=limit,
+                        context=context,
+                    )
+                    mode = "discover"
+            if mode == "discover":
+                entries = []
+                for entry in result.get("entries", []):
+                    obs = entry.get("observation")
+                    entry_reader_args: dict[str, object] = {
+                        "entry_kind": "materials",
+                        "reference_ref": reference_ref,
+                        "path": entry.get("path", ""),
+                    }
+                    if entry.get("kind") == "file" and isinstance(obs, dict) and isinstance(obs.get("observation_ref"), str):
+                        entry_reader_args["observation_ref"] = obs["observation_ref"]
+                    entries.append(
+                        {
+                            **entry,
+                            "reader": _human_reader(entry_reader_args, None),
+                        }
+                    )
+                next_cursor = (
+                    encode_page_cursor(
+                        offset=0,
+                        query_revision="materials",
+                        extra={
+                            "entry_kind": "materials",
+                            "reference_ref": reference_ref,
+                            "path_hash": mat_path_hash,
+                            "material_cursor": str(result["next_cursor"]),
+                        },
+                    )
+                    if result.get("next_cursor") is not None
+                    else None
+                )
+                return {
+                    **result,
+                    "entries": entries,
+                    "entry_kind": "materials",
+                    "quest_ref": quest_ref,
+                    "source_ref": reference_ref,
+                    "next_cursor": next_cursor,
+                }
+            return {
+                **result,
+                "entry_kind": "materials",
+                "quest_ref": quest_ref,
+                "source_ref": reference_ref,
+                "offset_unit": "bytes",
+            }
+
         raise OwnerConflict("research_help_selection_invalid")
     except (OwnerConflict, ValueError) as error:
         code = getattr(error, "code", str(error))
@@ -632,21 +779,24 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
             semantic_operation_id=HUMAN_INTERACTION_READ_OPERATION,
             owning_module="human_collaboration",
             description=(
-                "Read Quest human interaction history across requests, responses, proactive inputs, "
-                "formal guidance, and guidance treatments using one unified entry_kind and opaque cursor. "
-                "Pass exact selectors (request_ref, response_ref, constraint_ref, treatment_ref, version_ref) "
-                "to read full UTF-8 byte-paginated records without creating a guidance read receipt."
+                "Read Quest human interaction history across requests, responses, "
+                "formal guidance, guidance treatments, and Quest work materials using one unified entry_kind and opaque cursor. "
+                "Pass exact selectors (request_ref, response_ref, constraint_ref, treatment_ref, version_ref, reference_ref) "
+                "to read full records or expand/read Quest-scoped work materials without creating a guidance read receipt. "
+                "Before Quest creation (no quest_ref), only exact request_ref / response_ref reads for the caller's own HumanRequest are supported."
             ),
             return_description=(
                 "Listing mode returns structured items with canonical {operation_id, arguments} readers and "
                 "next_cursor (null ends the listing; pass next_cursor as cursor to continue). "
-                "Exact record mode returns UTF-8 byte pages (offset_unit=utf8_bytes) with content_hash and upload_readers."
+                "Exact record mode returns UTF-8 byte pages (offset_unit=utf8_bytes) with content_hash and upload_readers, "
+                "or material file/directory pages."
             ),
             error_descriptions={
                 "research_query_changed": "Underlying human collaboration records changed; restart without cursor.",
                 "research_cursor_invalid": "Cursor is malformed or belongs to a different entry_kind; restart without cursor.",
                 "research_help_selection_invalid": "Invalid combination of entry_kind and exact selectors.",
                 "content_version_unbound": "version_ref does not match the exact stored record hash.",
+                "content_quest_not_authorized": "Materials are strictly restricted to the current Quest.",
             },
             input_schema={
                 "type": "object",
@@ -656,7 +806,12 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                         "type": "string",
                         "enum": list(_ENTRY_KINDS),
                         "default": "requests",
-                        "description": "Which human interaction view to list or read: requests, responses, inputs, guidance, or treatments.",
+                        "description": "Which human interaction view to list or read: requests, responses, guidance, treatments, or materials.",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "closed"],
+                        "description": "Optional status filter when entry_kind=requests.",
                     },
                     "cursor": {
                         "type": "string",
@@ -666,33 +821,36 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                     "query": {
                         "type": "string",
                         "maxLength": 1024,
-                        "description": "Case-insensitive search text for requests, inputs, or guidance.",
+                        "description": "Case-insensitive search text for requests or guidance.",
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100,
                         "default": 12,
-                        "description": "Maximum entries per page (requests caps at 12).",
+                        "description": "Maximum entries per page.",
                     },
                     "request_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                     "response_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                     "constraint_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                     "treatment_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                     "version_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "reference_ref": {"type": "string", "minLength": 1, "maxLength": 96},
+                    "path": {"type": "string", "maxLength": 4096},
+                    "observation_ref": {"type": "string", "minLength": 1, "maxLength": 256},
                     "source_quest_ref": {"type": "string", "minLength": 1, "maxLength": 256},
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
                         "default": 0,
-                        "description": "UTF-8 byte offset when reading an exact full record.",
+                        "description": "Byte offset when reading an exact full record or material file.",
                     },
                     "byte_limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 16384,
+                        "maximum": 65536,
                         "default": 8192,
-                        "description": "UTF-8 byte window size when reading an exact full record.",
+                        "description": "Byte window size when reading an exact full record or material file.",
                     },
                 },
             },

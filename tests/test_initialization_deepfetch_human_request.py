@@ -45,15 +45,13 @@ class _HumanRequestRunner(CommonAcquisitionEffectRunner):
         self.opened = call("human_request.open", {
             "effect_id": "initialization-tool-repair", "request_kind": "system_operation_help",
             "obligation": "Restore this initialized research root's local tool.",
-            "business_purpose": "Continue the exact current literature preparation.",
-            "condition": {"impact": "This root cannot read its supplied material.",
-                          "safe_response": "Confirm the repair without sharing credentials."},
+            "condition": {"impact": "This root cannot read its supplied material."},
             "acceptance_conditions": ["The operator requests one retry after repair."],
         })
         assert self.opened["operation_binding"]["quest_ref"] is None
         assert self.opened["receipt"]["status"] == "accepted"
         assert self.opened["task_yield"]["status"] == "yielded"
-        assert call("human_request.open.reconcile", {"effect_id": "initialization-tool-repair"}) == self.opened
+        assert call("effects.reconcile", {"operation_id": "human_request.open", "effect_id": "initialization-tool-repair"}) == self.opened
         binding = self.opened["operation_binding"]
         original = dict(root_kind="deepfetch", run_ref=binding["task_ref"],
                         attempt_ref=binding["attempt_ref"], root_session_ref=binding["root_session_ref"],
@@ -81,11 +79,11 @@ class _HumanRequestRunner(CommonAcquisitionEffectRunner):
             self.opened["request_ref"], reply=ProvidedReply(
                 "The local reader was repaired; retry this original work.", {"action": "retry"}),
             idempotency_key="initialization-tool-reply")
-        resolved = call("human_request.open.reconcile", {"effect_id": "initialization-tool-repair"})
+        resolved = call("effects.reconcile", {"operation_id": "human_request.open", "effect_id": "initialization-tool-repair"})
         assert resolved["resolution"]["response_ref"] == self.response["response_ref"]
-        self.readback = json.loads(call("human_request.read", {
+        self.readback = json.loads(call("human_interaction.read", {
             "request_ref": self.opened["request_ref"], "response_ref": self.response["response_ref"],
-            "limit": 16384,
+            "byte_limit": 16384,
         })["text"])
         reply_file = self.readback["response"]["delivery"]["reply_file"]
         workspace = Path(argv[argv.index("--cd") + 1])
@@ -158,8 +156,7 @@ def test_initialization_acquisition_wait_replay_does_not_advance_or_repeat_effec
                         "name": "human_request.open", "arguments": {
                             "effect_id": "provided-local-repair", "request_kind": "system_operation_help",
                             "obligation": "Repair verification of this original local file.",
-                            "business_purpose": "Resume the exact acquisition without downloading again.",
-                            "condition": {"impact": "Verification is paused.", "safe_response": "Request retry after repair."},
+                            "condition": {"impact": "Verification is paused."},
                             "acceptance_conditions": ["The operator requests retry after repair."],
                         }}})
                 assert not envelope["result"].get("isError"), envelope

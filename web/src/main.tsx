@@ -24,8 +24,6 @@ import { conversationContext, useWorkspaceStatus } from "./workspaceStatus";
 import {
   adaptManualQuestionCreation,
   cancelManualQuestionCreation,
-  confirmManualCreationSeed,
-  confirmManualDeepFetchWaiver,
   confirmManualQuestionProposal,
   createHumanCommand,
   decideQuestCompletion,
@@ -37,11 +35,10 @@ import {
   fetchTargetRawOutput,
   followProjection,
   openManualQuestionCreation,
-  prepareManualCreationUnderstanding,
   ProductError,
+  requestManualAiDraft,
   saveManualQuestionProposal,
   sendManualDraftingMessage,
-  startManualCreationDeepFetch,
   startQuestCompletion,
   type AssetReceipt,
   type AutonomousCreationView,
@@ -3723,7 +3720,7 @@ function ReasoningFollowupDock({
     }
   };
 
-  const decide = async (decision: "confirmed" | "rejected") => {
+  const decide = async (decision: "confirmed" | "rejected", acknowledgePendingGuidance = false) => {
     const preview = questCompletion?.human_confirmation.preview;
     if (!questCompletion || !preview || preview.status !== "current") return;
     setBusy(decision);
@@ -3733,6 +3730,7 @@ function ReasoningFollowupDock({
         preview_ref: preview.ref,
         preview_hash: preview.hash,
         decision,
+        ...(acknowledgePendingGuidance ? { acknowledge_pending_guidance: true } : {}),
       });
       onChanged();
     } catch (caught) {
@@ -3852,24 +3850,47 @@ function ReasoningFollowupDock({
               <div className="lumen-completion-decision" role="group" aria-label="Quest 结束决定">
                 <div>
                   <small>EXPLICIT HUMAN DECISION</small>
-                  <b>当前 preview 已绑定 Goal 与里程碑</b>
+                  <b>{questCompletion.pending_guidance?.has_pending ? "待审批期间收到新的研究指导或材料" : "当前 preview 已绑定 Goal 与里程碑"}</b>
                 </div>
-                <button
-                  className="lumen-followup-primary"
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void decide("confirmed")}
-                >
-                  {busy === "confirmed" ? "正在确认…" : "确认结束 Quest"}
-                </button>
-                <button
-                  className="lumen-followup-secondary"
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void decide("rejected")}
-                >
-                  {busy === "rejected" ? "正在记录…" : "暂不结束"}
-                </button>
+                {questCompletion.pending_guidance?.has_pending ? (
+                  <>
+                    <button
+                      className="lumen-followup-secondary"
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void decide("rejected", false)}
+                    >
+                      {busy === "rejected" ? "正在记录…" : "继续研究，重新评估"}
+                    </button>
+                    <button
+                      className="lumen-followup-primary"
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void decide("confirmed", true)}
+                    >
+                      {busy === "confirmed" ? "正在确认…" : "仍按当前候选确认结束"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      className="lumen-followup-primary"
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void decide("confirmed", false)}
+                    >
+                      {busy === "confirmed" ? "正在确认…" : "确认结束 Quest"}
+                    </button>
+                    <button
+                      className="lumen-followup-secondary"
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void decide("rejected", false)}
+                    >
+                      {busy === "rejected" ? "正在记录…" : "暂不结束"}
+                    </button>
+                  </>
+                )}
               </div>
             ) : null}
 
@@ -4634,11 +4655,18 @@ function DetailedApp() {
   }, [handleConnection, handleResearchActivity, scheduleEventReload, streamReady, recovery.domain]);
 
   const manualContextRef = manualPanel?.raw.context_ref ?? null;
+  const manualDeepFetchActive = ["queued", "running", "accepting"].includes(
+    manualPanel?.raw.research_path.deepfetch?.status ?? "",
+  );
   useEffect(() => {
     if (!manualContextRef || !snapshot) return;
-    const controller = new AbortController();
-    const capturedSequence = manualDetailSequence.current;
-    void (async () => {
+    let cancelled = false;
+    let inFlightController: AbortController | null = null;
+    const refreshDetail = async () => {
+      inFlightController?.abort();
+      const controller = new AbortController();
+      inFlightController = controller;
+      const capturedSequence = manualDetailSequence.current;
       try {
         const raw = await fetchManualQuestionCreation(
           manualContextRef,
@@ -4649,6 +4677,7 @@ function DetailedApp() {
           controller.signal,
         );
         if (
+          cancelled ||
           controller.signal.aborted ||
           capturedSequence !== manualDetailSequence.current
         ) {
@@ -4661,12 +4690,20 @@ function DetailedApp() {
         );
       } catch (caught) {
         if ((caught as Error).name === "AbortError") return;
-        // Keep the last verified detail. A later Snapshot revision retries the
-        // held context_ref; current-context queries are intentionally not used.
       }
-    })();
-    return () => controller.abort();
-  }, [manualContextRef, snapshot?.revision]);
+    };
+    void refreshDetail();
+    const timer = manualDeepFetchActive
+      ? window.setInterval(() => {
+          void refreshDetail();
+        }, 2000)
+      : null;
+    return () => {
+      cancelled = true;
+      inFlightController?.abort();
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [manualContextRef, manualDeepFetchActive, snapshot?.revision]);
 
   useEffect(() => {
     const humanRequests = snapshot?.human_collaboration?.human_requests;
@@ -5372,39 +5409,20 @@ function DetailedApp() {
             const raw = await cancelManualQuestionCreation(creation_id);
             await applyManualRaw(raw, manualPanel);
           }}
-          onConfirmSeed={async ({ creation_id, seed }) => {
+          onRequestAiDraft={async ({
+            creation_id,
+            fields,
+            intent,
+            use_deepfetch,
+          }) => {
             if (creation_id !== manualPanel.raw.context_ref) {
               throw new ProductError("manual_creation_context_stale");
             }
-            const acceptedBindings = manualPanel.raw.seed?.value.accepted_material_bindings ?? [];
-            const raw = await confirmManualCreationSeed(creation_id, {
-              intent: seed.intent,
-              fields: seed.fields,
-              accepted_material_bindings: acceptedBindings,
-              deepfetch_preference: seed.deepfetch_preference,
+            const raw = await requestManualAiDraft(creation_id, {
+              fields,
+              intent,
+              use_deepfetch,
             });
-            await applyManualRaw(raw, manualPanel);
-          }}
-          onStartDeepFetch={async ({ creation_id, seed_ref, seed_hash }) => {
-            if (creation_id !== manualPanel.raw.context_ref) {
-              throw new ProductError("manual_creation_context_stale");
-            }
-            const raw = await startManualCreationDeepFetch(
-              creation_id,
-              seed_ref,
-              seed_hash,
-            );
-            await applyManualRaw(raw, manualPanel);
-          }}
-          onConfirmWaiver={async ({ creation_id, seed_ref, seed_hash }) => {
-            if (creation_id !== manualPanel.raw.context_ref) {
-              throw new ProductError("manual_creation_context_stale");
-            }
-            const raw = await confirmManualDeepFetchWaiver(
-              creation_id,
-              seed_ref,
-              seed_hash,
-            );
             await applyManualRaw(raw, manualPanel);
           }}
           onSendDraftMessage={async ({
@@ -5415,13 +5433,13 @@ function DetailedApp() {
           }) => {
             if (
               creation_id !== manualPanel.raw.context_ref ||
-              session_ref !== manualPanel.raw.drafting_session?.ref
+              (manualPanel.raw.drafting_session?.ref && session_ref !== manualPanel.raw.drafting_session.ref)
             ) {
               throw new ProductError("manual_drafting_session_stale");
             }
             const raw = await sendManualDraftingMessage(
               creation_id,
-              expected_basis_hash,
+              expected_basis_hash ?? null,
               message,
             );
             // The accepted turn starts its reply stream immediately. Snapshot
@@ -5440,13 +5458,6 @@ function DetailedApp() {
             setManualPanel((current) => current?.raw.context_ref === contextRef
               ? { ...current, raw }
               : current);
-          }}
-          onUnderstandMaterials={async ({ creation_id }) => {
-            if (creation_id !== manualPanel.raw.context_ref) {
-              throw new ProductError("manual_creation_context_stale");
-            }
-            const raw = await prepareManualCreationUnderstanding(creation_id);
-            await applyManualRaw(raw, manualPanel);
           }}
           onSaveProposal={async ({
             creation_id,
@@ -5474,6 +5485,8 @@ function DetailedApp() {
           }}
           onConfirmProposal={async ({
             creation_id,
+            content,
+            intent,
             proposal_ref,
             proposal_hash,
           }) => {
@@ -5482,8 +5495,7 @@ function DetailedApp() {
             }
             const raw = await confirmManualQuestionProposal(
               creation_id,
-              proposal_ref,
-              proposal_hash,
+              content ? { content, intent } : { proposal_ref: proposal_ref ?? "", proposal_hash: proposal_hash ?? "" },
             );
             await applyManualRaw(raw, manualPanel);
           }}

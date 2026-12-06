@@ -43,6 +43,12 @@ def test_literature_owner_details_survive_and_original_channel_can_continue(tmp_
         continued = call('read', literature_ref=original['ref'])
         assert not continued['isError'], continued
         assert continued['structuredContent']['result'] == original
-        assert call('register.reconcile', effect_id='paper')['structuredContent']['result'] == original
+        assert _call(
+            runtime,
+            channel,
+            'effects.reconcile',
+            operation_id='research_graph.literature.register',
+            effect_id='paper',
+        )['structuredContent']['result'] == original
     finally:
         runtime.close()

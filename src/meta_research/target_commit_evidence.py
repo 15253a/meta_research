@@ -528,7 +528,7 @@ class TargetCommitEvidenceCatalog(TargetCommitEvidenceAuthority):
                             commit.closure.get("result_content", {})),
                         **({"result_disposition": commit.result_disposition}
                            if commit.result_disposition is not None else {}),
-                        "exact_content_reader": "research_memory.plan_evidence.read",
+                        "exact_content_reader": "research_memory.content.read",
                     }
         catalog = tuple(
             sorted(

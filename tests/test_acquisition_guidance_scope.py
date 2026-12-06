@@ -10,7 +10,7 @@ def test_acquisition_harness_guidance_keeps_download_responsibility_narrow(langu
     instructions = json.loads(next(arg.split("=", 1)[1] for arg in argv
                                    if arg.startswith("developer_instructions=")))
     assert "逐篇" in instructions
-    assert "HumanRequest" in instructions
+    assert "human_request.open" in instructions
     assert "凭据" in instructions
     assert f"本回合输出语言：{language}" in instructions
     assert "references/human-guidance.md" in instructions

@@ -58,7 +58,7 @@ def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, fiel
 
         assert rejected.status == "revision_required"
         assert rejected.pending_code == "target_formal_work_inventory_invalid"
-        assert rejected.rejection_issuer == "research_graph"
+        assert rejected.rejection_issuer == "research_memory"
         assert expected_field in rejected.rejection_feedback
         assert rejected.target_commit_ref is None
         assert graph.query_target_formal_results(handle.target_ref) == ()
@@ -67,10 +67,10 @@ def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, fiel
         original_rejection = lifecycle.query_completion_rejection(original.completion_ref)
         assert original_rejection.receipt.subject_ref == original.completion_ref
         assert finalizer.finalize(handle=handle, evidence=evidence) == rejected
-        original_manifest = memory.query(rejected.manifest_ref)
-        assert original_manifest.result_document.as_dict() == document
-        original_state = next(entry for entry in original_manifest.entries if entry.role == "checkpoint")
-        assert runtime.owners.research_memory.materialize_asset(original_state.binding.version_ref).content == checkpoint_bytes
+        assert rejected.manifest_ref is None
+        assert original_rejection.manifest_ref is None
+        assert memory.query_for_completion(original.completion_ref) is None
+        assert checkpoint.read_bytes() == checkpoint_bytes
 
         document = original_document
         path.write_text(canonical_json(document), encoding="utf-8")
@@ -92,12 +92,11 @@ def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, fiel
         assert revised.predecessor_rejection_ref == original_rejection.rejection_ref
         assert lifecycle.query_completion_by_ref(original.completion_ref) == original
         assert lifecycle.query_completion_rejection(original.completion_ref) == original_rejection
-        assert memory.query(rejected.manifest_ref) == original_manifest
+        assert memory.query_for_completion(original.completion_ref) is None
         assert checkpoint.read_bytes() == checkpoint_bytes
         accepted_manifest = memory.query(completed.manifest_ref)
         accepted_state = next(entry for entry in accepted_manifest.entries if entry.role == "checkpoint")
         assert runtime.owners.research_memory.materialize_asset(accepted_state.binding.version_ref).content == checkpoint_bytes
-        assert runtime.owners.research_memory.materialize_asset(original_state.binding.version_ref).content == checkpoint_bytes
         facts = graph.query_target_formal_results(handle.target_ref)
         assert len(facts) == 1
         assert facts[0]["metric_result"]["metrics"] == document["formal_runs"][0]["evaluations"][0]["metrics"]

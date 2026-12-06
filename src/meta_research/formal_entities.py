@@ -126,7 +126,7 @@ def _artifact_paths(value):
         error.feedback = (
             'Run and Evaluation artifact_paths must be a list of distinct canonical '
             'relative workspace paths, without traversal, absolute prefixes or unsupported characters. '
-            'Use the exact existing log, analysis or data files or directories produced by that work. '
+            'Use the exact existing log, analysis, data, environment or literature files or directories produced by that work. '
             'Correct the declaration, preserve all files and finish another normal root turn.'
         )
         raise error from cause
@@ -156,10 +156,11 @@ def _declaration_value_summary(value):
 
 
 def _declared_work(result_document):
-    declared = result_document.get('formal_runs')
-    if declared is None:
+    if 'formal_runs' not in result_document:
         declared = [{'run_key': 'primary', 'evaluations': [
             {'attempt_key': 'primary', 'metrics': result_document.get('metrics')}]}]
+    else:
+        declared = result_document.get('formal_runs')
     problems = []
     problem_code = 'target_formal_work_inventory_invalid'
 
@@ -230,6 +231,9 @@ def _declared_work(result_document):
                 'must be omitted or a nonempty exact revision string of at most 1024 characters')
         paths(run.get('checkpoint_paths'), run_path + '.checkpoint_paths', _checkpoint_paths)
         paths(run.get('artifact_paths'), run_path + '.artifact_paths', _artifact_paths)
+        if 'evaluation' in run:
+            problem(run_path + '.evaluation', run.get('evaluation'),
+                'invalid singular key "evaluation"; use plural "evaluations" (a list of actual evaluations)')
         evaluations = run.get('evaluations', [])
         if not isinstance(evaluations, list):
             problem(run_path + '.evaluations', evaluations,
@@ -257,16 +261,31 @@ def _declared_work(result_document):
                     'must be a nonempty string of at most 128 characters, unique within this Run')
             else:
                 attempt_keys.add(key)
-            if ((status == 'executed' and not isinstance(metrics, dict))
-                    or (status == 'failed' and metrics is not None and not isinstance(metrics, dict))):
+            if status == 'executed':
+                if metrics is None and not attempt.get('evaluation_attempt_ref'):
+                    problem(attempt_path + '.metrics', metrics,
+                        'must be an object for an executed assessment; or supply evaluation_attempt_ref to reuse an accepted assessment')
+                elif metrics is not None and not isinstance(metrics, dict):
+                    problem(attempt_path + '.metrics', metrics,
+                        'must be an object for an executed assessment')
+            elif metrics is not None and not isinstance(metrics, dict):
                 problem(attempt_path + '.metrics', metrics,
-                    'must be an object for an executed assessment; a failed assessment may omit it')
+                    'must be an object or omitted for a failed assessment')
             if status == 'failed' and (attempt.get('evaluation_attempt_ref') or attempt.get('metric_result_ref')):
                 raise target_content_issue(
                     'target_formal_reused_evaluation_invalid',
                     f"{attempt_path}: a failed evaluation must not specify evaluation_attempt_ref or metric_result_ref. "
                     "Omit those reused refs or record status='executed' when reusing an accepted evaluation.",
                 )
+            from meta_research.target_execution_contract import (
+                qualifying_assessment_summary, qualifying_assessment_verdict,
+            )
+            if 'summary' in attempt and attempt['summary'] is not None and not qualifying_assessment_summary(attempt['summary']):
+                problem(attempt_path + '.summary', attempt['summary'],
+                    'must be a nonempty trimmed string of 1..4000 characters when supplied')
+            if 'verdict' in attempt and attempt['verdict'] is not None and not qualifying_assessment_verdict(attempt['verdict']):
+                problem(attempt_path + '.verdict', attempt['verdict'],
+                    'must be a nonempty trimmed string of 1..128 characters when supplied')
             paths(attempt.get('checkpoint_paths'), attempt_path + '.checkpoint_paths', _checkpoint_paths)
             paths(attempt.get('artifact_paths'), attempt_path + '.artifact_paths', _artifact_paths)
             (measured if status == 'executed' else failed).append((run, attempt))
@@ -288,7 +307,9 @@ def has_variant_declaration(result_document, run_key):
     if not isinstance(declared, list):
         return False
     for run in declared:
-        if isinstance(run, dict) and run.get('run_key') == run_key:
+        if (isinstance(run, dict)
+                and run.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
+                and run.get('run_key') == run_key):
             return bool(run.get('variant_ref')) or _variant_declaration(run) is not None
     return False
 
@@ -622,25 +643,31 @@ def _root_work_items_from_declared(*, work, payload, identities, declared_runs=N
         attempt_key = attempt['attempt_key'] if attempt is not None else None
         reused_attempt = attempt.get('evaluation_attempt_ref') if attempt is not None else None
         reused_metric = attempt.get('metric_result_ref') if attempt is not None else None
-        if bool(reused_attempt) != bool(reused_metric):
+        if reused_metric and not reused_attempt:
             raise target_content_issue(
                 'target_formal_reused_evaluation_invalid',
-                f"Run {run_key!r}, Evaluation {attempt_key!r} must supply both evaluation_attempt_ref and "
-                "metric_result_ref together when reusing an accepted evaluation, or omit both.",
+                f"Run {run_key!r}, Evaluation {attempt_key!r} must supply evaluation_attempt_ref "
+                "when metric_result_ref is supplied.",
             )
         items.append({
             'ordinal': ordinal, 'run_key': run_key, 'attempt_key': attempt_key,
             'run_status': run.get('status', 'executed'), 'evaluation_status': status,
             'variant_ref': run.get('variant_ref', identities['variant_ref']),
+            'variant_ref_explicit': 'variant_ref' in run,
             'evaluation_ref': attempt.get('evaluation_ref', identities['evaluation_ref']) if attempt is not None else None,
             'variant_run_ref': run_ref, 'reuse_variant_run': bool(run.get('variant_run_ref')),
             'evaluation_attempt_ref': None if attempt is None else (reused_attempt or (
                 payload['evaluation_attempt_ref'] if ordinal == 0 else
                 _ref('evaluation_attempt', payload['measurement_ref'], run_key, attempt_key))),
-            'metric_result_ref': (reused_metric or (payload['metric_result_ref'] if ordinal == 0 else
+            'metric_result_ref': (reused_metric if reused_attempt else (
+                payload['metric_result_ref'] if ordinal == 0 else
                 _ref('metric_result', payload['measurement_ref'], run_key, attempt_key))) if status == 'completed' else None,
             'reuse_evaluation_attempt': bool(reused_attempt),
-            'metrics': attempt['metrics'] if status == 'completed' else None,
+            'metrics': attempt.get('metrics') if status == 'completed' else None,
+            'summary': (attempt['summary'].strip()
+                        if attempt is not None and isinstance(attempt.get('summary'), str) else None),
+            'verdict': (attempt['verdict'].strip()
+                        if attempt is not None and isinstance(attempt.get('verdict'), str) else None),
             'input_refs': run.get('input_refs'), 'checkpoint_paths': run.get('checkpoint_paths'),
             'implementation_revision_ref': run.get('implementation_revision_ref'),
             'implementation_paths': run.get('implementation_paths'),
@@ -660,7 +687,8 @@ def _root_work_items_from_declared(*, work, payload, identities, declared_runs=N
 
 
 def formal_inventory(items):
-    return [{k: v for k, v in item.items() if k not in ('metrics', 'input_refs')}
+    return [{k: v for k, v in item.items()
+             if k not in ('metrics', 'input_refs', 'summary', 'verdict', 'variant_ref_explicit')}
             | {'metrics_hash': canonical_hash(item['metrics']) if item['metrics'] is not None else None}
             for item in items]
 
@@ -671,10 +699,10 @@ def primary_reused_run(result_document):
 
 def primary_work_metrics(document, *, work=None):
     """The selected actual assessment owns metrics; summaries need not repeat them."""
-    if 'formal_runs' not in document:
+    if 'formal_runs' not in document or document.get('formal_runs') is None:
         return document.get('metrics', {})
     _, attempt = (_declared_work(document) if work is None else work)[0]
-    return attempt['metrics'] if attempt is not None and attempt.get('status', 'executed') == 'executed' else {}
+    return (attempt.get('metrics') or {}) if attempt is not None and attempt.get('status', 'executed') == 'executed' else {}
 
 
 def primary_evaluation_status(document, *, work=None):
@@ -712,6 +740,11 @@ def check_primary_metric_keys(document, *, required_metric_keys, optional_metric
     work = _declared_work(document) if work is None else work
     run, attempt = work[0]
     run_only = explicit_run_only(document, work=work)
+    skip_reused = (
+        attempt is not None
+        and attempt.get('evaluation_attempt_ref') is not None
+        and attempt.get('metrics') is None
+    )
     actual = primary_work_metrics(document, work=work)
     metric_keys = set(actual)
     required_keys = set(required_metric_keys)
@@ -719,14 +752,16 @@ def check_primary_metric_keys(document, *, required_metric_keys, optional_metric
     return PrimaryMetricKeyCheck(
         run_key=run['run_key'],
         attempt_key=attempt['attempt_key'] if attempt is not None else None,
-        missing_keys=() if run_only else tuple(sorted(required_keys - metric_keys)),
-        unexpected_keys=() if run_only else tuple(sorted(metric_keys - allowed_keys)),
+        missing_keys=() if (run_only or skip_reused) else tuple(sorted(required_keys - metric_keys)),
+        unexpected_keys=() if (run_only or skip_reused) else tuple(sorted(metric_keys - allowed_keys)),
         run_only=run_only,
     )
 
 
 def verify_report_only_assessments(document, entries, *, work=None):
     """Check report attribution before Owner acceptance can issue correction feedback."""
+    from meta_research.target_execution_contract import qualifying_assessment_summary
+
     work = _declared_work(document) if work is None else work
     _verify_declared_subject_artifact_bindings(work, entries)
     new_attempts = [attempt for _, attempt in work
@@ -734,40 +769,27 @@ def verify_report_only_assessments(document, entries, *, work=None):
     for attempt in new_attempts:
         if attempt.get('status', 'executed') != 'executed' or attempt.get('metrics') != {}:
             continue
+        if qualifying_assessment_summary(attempt.get('summary')):
+            continue
         paths = attempt.get('artifact_paths')
         _require_assessment_report(entries, paths or [])
 
 
 def _require_assessment_report(entries, paths):
+    from meta_research.target_execution_contract import qualifying_manifest_artifact_bytes
+
     reports = _selected_subject_artifacts(entries, paths)
     for entry in reports:
-        if entry['role'] != 'analysis' or _is_target_note(entry):
-            continue
-        byte_count = entry['byte_count']
-        metadata = entry.get('research_note')
-        if (entry.get('artifact_kind') == 'directory'
-                and entry.get('declared_relative_path') == 'outputs/analysis'
-                and isinstance(metadata, dict) and 'other_content_bytes' in metadata):
-            byte_count = metadata['other_content_bytes']
-        if type(byte_count) is int and byte_count > 0:
+        if qualifying_manifest_artifact_bytes(entry) is not None:
             return
     raise OwnerConflict('target_formal_evaluation_report_required')
 
 
 def _is_target_note(entry):
     """Only a canonical note file or a proven note-only snapshot is Target content."""
-    from meta_research.research_notes import FINAL_STATEMENT_PATH
+    from meta_research.target_execution_contract import is_target_note_entry
 
-    metadata = entry.get('research_note')
-    if entry.get('role') != 'analysis' or not isinstance(metadata, dict) or not metadata:
-        return False
-    if entry.get('artifact_kind') == 'file':
-        return entry.get('declared_relative_path') in {
-                'outputs/analysis/research-note.md', FINAL_STATEMENT_PATH,
-            }
-    return (entry.get('artifact_kind') == 'directory'
-            and entry.get('declared_relative_path') == 'outputs/analysis'
-            and metadata.get('note_only') is True)
+    return is_target_note_entry(entry)
 
 
 def primary_reused_references(result_document, *, work=None):
@@ -806,6 +828,52 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
             raise OwnerConflict('target_formal_unexecuted_work_has_entities')
         return []
     items = work_items or root_work_items(payload=payload, identities=identities, result_document=result)
+    for item in items:
+        if not item['reuse_evaluation_attempt']:
+            continue
+        previous = connection.execute(text(
+            'SELECT a.evaluation_ref,a.variant_run_ref,a.status,e.variant_ref,'
+            'm.metric_result_ref,m.metrics_json '
+            'FROM rg_evaluation_attempts a '
+            'JOIN rg_evaluations e USING (evaluation_ref) '
+            'JOIN rg_metric_results m USING (evaluation_attempt_ref) '
+            'WHERE a.evaluation_attempt_ref=:ref'),
+            {'ref': item['evaluation_attempt_ref']}).mappings().first()
+        if previous is None or previous['status'] != 'measurement_accepted':
+            raise target_content_issue(
+                'target_formal_reused_evaluation_invalid',
+                f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                f"{item['evaluation_attempt_ref']!r}, which does not resolve to an accepted measurement.",
+                verify_only=verify_only,
+            )
+        if item['reuse_variant_run']:
+            if previous['variant_run_ref'] != item['variant_run_ref']:
+                raise target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                    f"{item['evaluation_attempt_ref']!r}, which belongs to variant_run_ref={previous['variant_run_ref']!r}, "
+                    f"not {item['variant_run_ref']!r}.",
+                    verify_only=verify_only,
+                )
+            if not item.get('variant_ref_explicit'):
+                item['variant_ref'] = previous['variant_ref']
+        else:
+            if item.get('variant_ref_explicit') and item['variant_ref'] != previous['variant_ref']:
+                raise target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                    f"{item['evaluation_attempt_ref']!r} with mismatched variant_ref.",
+                    verify_only=verify_only,
+                )
+            item['variant_run_ref'] = previous['variant_run_ref']
+            item['reuse_variant_run'] = True
+            item['variant_ref'] = previous['variant_ref']
+        if not item.get('evaluation_ref_explicit'):
+            item['evaluation_ref'] = previous['evaluation_ref']
+        if item['metric_result_ref'] is None:
+            item['metric_result_ref'] = previous['metric_result_ref']
+        if item['metrics'] is None:
+            item['metrics'] = json.loads(previous['metrics_json'])
     at = root['accepted_at']
     # The Target owns the actual method attribution of its work items: declared
     # method contracts resolve here, and evaluated items pair their real
@@ -957,10 +1025,12 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
                     )
                     raise conflict
             if metrics == {} and not item['reuse_evaluation_attempt']:
-                report_paths = item.get('evaluation_artifact_paths')
-                if report_paths is None:
-                    report_paths = artifact_defaults.get(('evaluation_attempt', item['evaluation_attempt_ref']), [])
-                _require_assessment_report(entries, report_paths)
+                from meta_research.target_execution_contract import qualifying_assessment_summary
+                if not qualifying_assessment_summary(item.get('summary')):
+                    report_paths = item.get('evaluation_artifact_paths')
+                    if report_paths is None:
+                        report_paths = artifact_defaults.get(('evaluation_attempt', item['evaluation_attempt_ref']), [])
+                    _require_assessment_report(entries, report_paths)
         run_ref, attempt_ref = item['variant_run_ref'], item['evaluation_attempt_ref']
         vb = variant_proof['binding_ref'] if item['ordinal'] == 0 else _ref('variant_input', run_ref)
         eb = None if attempt_ref is None else (evaluation_proof['binding_ref'] if item['ordinal'] == 0 else _ref('evaluation_input', attempt_ref))
@@ -1460,7 +1530,7 @@ def _recorded_subject_artifacts(connection, items, entries):
     """Read accepted production selections when replaying historical work."""
     by_version = {}
     for entry in entries:
-        if entry['role'] in {'log', 'analysis', 'data'}:
+        if entry['role'] in {'log', 'analysis', 'data', 'environment', 'literature'}:
             by_version.setdefault(entry['binding']['version_ref'], []).append(entry['declared_relative_path'])
     if not by_version:
         return {}
@@ -1476,7 +1546,7 @@ def _recorded_subject_artifacts(connection, items, entries):
         '(SELECT a.from_subject_ref FROM rg_experiment_asset_role_adjustments a '
         'WHERE a.role_ref=r.role_ref ORDER BY a.accepted_at,a.rowid LIMIT 1) AS _adjusted_from_ref '
         'FROM rg_experiment_asset_roles r WHERE r.version_ref IN (' + placeholders + ') '
-        "AND r.role IN ('log_asset','analysis_asset','data_asset') "
+        "AND r.role IN ('log_asset','analysis_asset','data_asset','environment_asset','literature_asset') "
         'ORDER BY r.role,r.ordinal,r.accepted_at,r.role_ref'), parameters).all()
     defaults = {}
     for row in rows:
@@ -1524,7 +1594,7 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
             "(SELECT a.from_subject_ref FROM rg_experiment_asset_role_adjustments a "
             "WHERE a.role_ref=r.role_ref ORDER BY a.accepted_at, a.rowid LIMIT 1) "
             "AS _adjusted_from_ref FROM rg_experiment_asset_roles r WHERE r.subject_kind=:kind "
-            "AND r.subject_ref=:ref AND r.role IN ('log_asset','analysis_asset','data_asset') ORDER BY r.role,r.ordinal,r.accepted_at,r.role_ref"),
+            "AND r.subject_ref=:ref AND r.role IN ('log_asset','analysis_asset','data_asset','environment_asset','literature_asset') ORDER BY r.role,r.ordinal,r.accepted_at,r.role_ref"),
             {'kind': subject_kind, 'ref': subject_ref}).mappings().all()
         for row in rows:
             _accepted_asset_role_for_replay(connection, SimpleNamespace(**row))
@@ -1572,7 +1642,13 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
         if dependency in retained:
             continue
         retained.add(dependency)
-        role = {'log': 'log_asset', 'analysis': 'analysis_asset', 'data': 'data_asset'}[entry['role']]
+        role = {
+            'log': 'log_asset',
+            'analysis': 'analysis_asset',
+            'data': 'data_asset',
+            'environment': 'environment_asset',
+            'literature': 'literature_asset',
+        }[entry['role']]
         ordinal = ordinals.get(role, 0)
         ordinals[role] = ordinal + 1
         role_ref = _artifact_role_ref(subject_kind, subject_ref, entry)
@@ -1589,7 +1665,7 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
     adjusted = {row[0] for row in connection.execute(text(
         'SELECT role_ref FROM rg_experiment_asset_role_adjustments'))}
     actual = connection.execute(text("SELECT role_ref,version_ref FROM rg_experiment_asset_roles WHERE subject_kind=:kind "
-        "AND subject_ref=:ref AND role IN ('log_asset','analysis_asset','data_asset')"),
+        "AND subject_ref=:ref AND role IN ('log_asset','analysis_asset','data_asset','environment_asset','literature_asset')"),
         {'kind': subject_kind, 'ref': subject_ref}).all()
     # Roles whose current attribution was legitimately corrected by a later
     # Owner adjustment no longer participate in this subject's set comparison
@@ -1602,7 +1678,7 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
 
 
 def _selected_subject_artifacts(entries, paths, *, verify_only=False):
-    eligible = [entry for entry in entries if entry['role'] in {'log', 'analysis', 'data'}
+    eligible = [entry for entry in entries if entry['role'] in {'log', 'analysis', 'data', 'environment', 'literature'}
                 and entry['declared_relative_path'] != 'handoff/final-message.md']
     if paths is None:
         return []
@@ -1611,7 +1687,7 @@ def _selected_subject_artifacts(entries, paths, *, verify_only=False):
         missing = [path for path in paths if path not in available]
         raise target_content_issue(
             'target_formal_artifact_path_not_bound',
-            f'Declared artifact_paths {missing!r} are not bound to retained log/analysis/data artifacts '
+            f'Declared artifact_paths {missing!r} are not bound to retained log/analysis/data/environment/literature artifacts '
             'in the completion manifest. Ensure those paths are retained or fix artifact_paths.',
             verify_only=verify_only,
         )
@@ -1678,13 +1754,54 @@ def _ensure_input(ensure, ref, kind, subject, inputs, at):
             'subject_ref': subject, 'inputs_hash': inputs_hash}), 'accepted_at': at})
 
 
+def _qualitative_evaluations_by_key(result_document_json: str | None) -> dict[tuple[str, str], dict[str, str]]:
+    if not isinstance(result_document_json, str) or not result_document_json:
+        return {}
+    try:
+        document = json.loads(result_document_json)
+    except (TypeError, ValueError):
+        return {}
+    runs = document.get('formal_runs') if isinstance(document, dict) else None
+    if not isinstance(runs, list):
+        return {}
+    by_key: dict[tuple[str, str], dict[str, str]] = {}
+    for run in runs:
+        if not isinstance(run, dict) or run.get('status', 'executed') in {'blocked', 'cancelled', 'not_executed'}:
+            continue
+        run_key = run.get('run_key')
+        if not isinstance(run_key, str) or not run_key:
+            continue
+        evaluations = run.get('evaluations')
+        if not isinstance(evaluations, list):
+            continue
+        for attempt in evaluations:
+            if not isinstance(attempt, dict) or attempt.get('status', 'executed') in {'blocked', 'cancelled', 'not_executed'}:
+                continue
+            attempt_key = attempt.get('attempt_key')
+            if not isinstance(attempt_key, str) or not attempt_key:
+                continue
+            fields: dict[str, str] = {}
+            for name in ('summary', 'verdict'):
+                val = attempt.get(name)
+                if isinstance(val, str) and val.strip():
+                    fields[name] = val.strip()
+            if fields:
+                by_key[(run_key, attempt_key)] = fields
+    return by_key
+
+
 def query_target_formal_results(connection, target_ref):
     links = connection.execute(text(
-        'SELECT l.*,m.manifest_ref,m.completion_ref FROM rg_target_root_formal_entities l JOIN rg_target_root_measurements m '
-        'USING (measurement_ref) WHERE m.target_ref=:ref ORDER BY l.ordinal'), {'ref': target_ref}).mappings().all()
+        'SELECT l.*,m.manifest_ref,m.completion_ref,rm.result_document_json '
+        'FROM rg_target_root_formal_entities l JOIN rg_target_root_measurements m '
+        'USING (measurement_ref) LEFT JOIN rm_target_root_completion_manifests rm '
+        'ON rm.manifest_ref=m.manifest_ref WHERE m.target_ref=:ref ORDER BY l.ordinal'),
+        {'ref': target_ref}).mappings().all()
+    qualitative_cache = {}
     results = []
     for link in links:
         item = dict(link)
+        result_doc_json = item.pop('result_document_json', None)
         if ((link['evaluation_attempt_ref'] is None and link['metric_result_ref'] is not None)
                 or (link['evaluation_attempt_ref'] is None) != (link['attempt_key'] is None)):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
@@ -1715,6 +1832,55 @@ def query_target_formal_results(connection, target_ref):
         if item['evaluation_attempt'] is not None and (
                 (item['metric_result'] is None) != (item['evaluation_attempt']['status'] == 'failed')):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
+        if item['evaluation_attempt'] is not None:
+            eval_inputs = item['evaluation_attempt'].get('inputs') or {}
+            source_manifest_ref = eval_inputs.get('manifest_ref')
+            source_attempt_key = eval_inputs.get('attempt_key')
+            qual_manifest_ref = None
+            qual_run_key = None
+            qual_attempt_key = None
+            if isinstance(source_manifest_ref, str) and source_manifest_ref:
+                if (
+                    source_manifest_ref == link['manifest_ref']
+                    and (not isinstance(source_attempt_key, str) or source_attempt_key == link['attempt_key'])
+                ):
+                    qual_manifest_ref = link['manifest_ref']
+                    qual_run_key = link['run_key']
+                    qual_attempt_key = link['attempt_key']
+                    if qual_manifest_ref not in qualitative_cache:
+                        qualitative_cache[qual_manifest_ref] = _qualitative_evaluations_by_key(result_doc_json)
+                else:
+                    orig = connection.execute(
+                        text(
+                            'SELECT l.run_key, l.attempt_key, rm.result_document_json '
+                            'FROM rg_target_root_formal_entities l '
+                            'JOIN rg_target_root_measurements m USING (measurement_ref) '
+                            'LEFT JOIN rm_target_root_completion_manifests rm '
+                            'ON rm.manifest_ref = m.manifest_ref '
+                            'WHERE m.manifest_ref = :manifest_ref '
+                            'AND l.evaluation_attempt_ref = :attempt_ref '
+                            'AND (:attempt_key IS NULL OR l.attempt_key = :attempt_key) '
+                            'ORDER BY l.ordinal LIMIT 1'
+                        ),
+                        {
+                            'manifest_ref': source_manifest_ref,
+                            'attempt_ref': link['evaluation_attempt_ref'],
+                            'attempt_key': source_attempt_key if isinstance(source_attempt_key, str) else None,
+                        },
+                    ).mappings().first()
+                    if orig is not None:
+                        qual_manifest_ref = source_manifest_ref
+                        qual_run_key = orig['run_key']
+                        qual_attempt_key = orig['attempt_key']
+                        if qual_manifest_ref not in qualitative_cache:
+                            qualitative_cache[qual_manifest_ref] = _qualitative_evaluations_by_key(
+                                orig['result_document_json']
+                            )
+            if qual_manifest_ref is not None and qual_run_key is not None and qual_attempt_key is not None:
+                qualitative = qualitative_cache[qual_manifest_ref].get((qual_run_key, qual_attempt_key))
+                if qualitative:
+                    item.update(qualitative)
+                    item['evaluation_attempt'].update(qualitative)
         for label, kind, key in (('run_artifacts', 'variant_run', 'variant_run_ref'),
                                  ('evaluation_artifacts', 'evaluation_attempt', 'evaluation_attempt_ref')):
             item[label] = [] if link[key] is None else [dict(row) for row in connection.execute(text(
@@ -1728,7 +1894,7 @@ def query_target_formal_results(connection, target_ref):
 def _verify_declared_subject_artifact_bindings(work, entries):
     """Reject revisable new-work selections before the formal write transaction."""
     available = {entry['declared_relative_path'] for entry in entries
-                 if entry['role'] in {'log', 'analysis', 'data'}
+                 if entry['role'] in {'log', 'analysis', 'data', 'environment', 'literature'}
                  and entry['declared_relative_path'] != 'handoff/final-message.md'}
     for run, attempt in work:
         for kind, producer, reuse_key in (
@@ -1745,7 +1911,7 @@ def _verify_declared_subject_artifact_bindings(work, entries):
                 for selected in missing))
             error = TargetContentIssue('target_root_commit_domain_invalid')
             error.feedback = (
-                kind + ' artifact_paths are not bound to exact retained log, analysis or data assets: '
+                kind + ' artifact_paths are not bound to exact retained log, analysis, data, environment or literature assets: '
                 + canonical_json(missing[:8]) + '. '
                 + ('The immutable completion selected a different directory boundary at '
                    + canonical_json(related[:8]) + '. First confirm that each declared workspace path '
@@ -1753,7 +1919,7 @@ def _verify_declared_subject_artifact_bindings(work, entries):
                    'unchanged and finish another normal root turn; the host will freeze the new '
                    'completion at those exact file or directory boundaries. '
                    if related else
-                   'Check that each path exists as a retained log, analysis or data asset '
+                   'Check that each path exists as a retained log, analysis, data, environment or literature asset '
                    'and belongs to this actual producer. Correct missing, mistyped or wrong-role '
                    'declarations, then finish another normal root turn. ')
                 + 'Preserve existing results; do not rerun the research or broaden a selected '
@@ -1824,7 +1990,7 @@ def verify_retained_products(document, entries, *, work=None):
         if item['evaluation_attempt_ref'] is not None and not item['reuse_evaluation_attempt']:
             assigned.update(item.get('evaluation_artifact_paths') or [])
     missing = [entry['declared_relative_path'] for entry in entries
-               if entry['role'] in {'analysis', 'data', 'checkpoint'} and not _is_target_note(entry)
+               if entry['role'] in {'analysis', 'data', 'environment', 'literature', 'checkpoint'} and not _is_target_note(entry)
                and entry['declared_relative_path'] not in assigned
                and not any(entry['declared_relative_path'].startswith(path + '/') for path in assigned)]
     if missing:
@@ -1859,7 +2025,7 @@ def _verify_reusable_candidates(document, entries, assigned):
     declarations = []
     for field, label, roles in (
         ('dataset_candidates', 'Dataset', {'data', 'analysis'}),
-        ('environment_candidates', 'Environment', {'data', 'analysis', 'implementation', 'checkpoint', 'log'}),
+        ('environment_candidates', 'Environment', {'environment', 'data', 'analysis', 'implementation', 'checkpoint', 'log'}),
     ):
         candidates = document.get(field, [])
         if not isinstance(candidates, list):
@@ -1888,6 +2054,53 @@ def _verify_reusable_candidates(document, entries, assigned):
                     'retained path, preserve all files and finish another normal root turn.')
                 raise error from cause
             declarations.append((field, label, roles, candidate))
+    lit_candidates = document.get('literature_candidates', [])
+    if not isinstance(lit_candidates, list):
+        error = TargetContentIssue('target_root_commit_domain_invalid')
+        error.feedback = ('$.literature_candidates received ' + _declaration_value_summary(lit_candidates)
+            + '; must be a list of declarations, each with nonempty title, source, reading_summary, '
+            'fulltext_status (obtained/missing/waiting_user) and optional artifact_path when obtained. '
+            'Preserve the retained research products, correct this declaration in the result document '
+            'and finish another normal root turn.')
+        raise error
+    for ordinal, candidate in enumerate(lit_candidates):
+        if (not isinstance(candidate, dict)
+                or any(not isinstance(candidate.get(key), str) or not candidate[key].strip()
+                       for key in ('title', 'source', 'reading_summary'))
+                or candidate.get('fulltext_status') not in {'obtained', 'missing', 'waiting_user'}
+                or ('record_ref' in candidate and candidate['record_ref'] is not None
+                    and (not isinstance(candidate['record_ref'], str) or not candidate['record_ref'].strip()))):
+            error = TargetContentIssue('target_root_commit_domain_invalid')
+            error.feedback = ('$.literature_candidates[' + str(ordinal) + '] received '
+                + _declaration_value_summary(candidate) + '; each entry needs nonempty title, source, '
+                'reading_summary and fulltext_status (obtained/missing/waiting_user). Preserve the retained '
+                'research products, correct the incomplete declaration and finish another normal root turn.')
+            raise error
+        status = candidate['fulltext_status']
+        artifact_path = candidate.get('artifact_path')
+        if status == 'obtained':
+            if not isinstance(artifact_path, str) or not artifact_path.strip():
+                error = TargetContentIssue('target_root_commit_domain_invalid')
+                error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path is required when '
+                    'fulltext_status is obtained. Preserve the retained research products, correct the incomplete '
+                    'declaration and finish another normal root turn.')
+                raise error
+            try:
+                validate_bundle_relative_path(artifact_path)
+            except TargetImplementationBundleError as cause:
+                error = TargetContentIssue('target_root_commit_domain_invalid')
+                error.feedback = ('Literature candidate artifact_path must be a canonical relative workspace '
+                    'path without traversal, absolute prefixes or unsupported characters: '
+                    + repr(artifact_path) + '. Correct the declaration to an existing exact '
+                    'retained path, preserve all files and finish another normal root turn.')
+                raise error from cause
+            declarations.append(('literature_candidates', 'Literature', {'literature', 'analysis'}, candidate))
+        elif artifact_path is not None:
+            error = TargetContentIssue('target_root_commit_domain_invalid')
+            error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path must be omitted or null '
+                'when fulltext_status is ' + status + '. Preserve the retained research products, correct the '
+                'declaration and finish another normal root turn.')
+            raise error
     for field, label, roles, candidate in declarations:
         path = candidate['artifact_path']
         resolved = resolve_artifact_selection(entries, path)
@@ -1896,7 +2109,7 @@ def _verify_reusable_candidates(document, entries, assigned):
             and any(path.startswith(parent + '/') for parent in owner_paths))
         if (not owned or resolved is None or resolved['role'] not in roles):
             parents = [entry['declared_relative_path'] for entry in entries
-                       if entry['role'] in {'data', 'analysis'}
+                       if entry['role'] in {'data', 'analysis', 'environment', 'literature'}
                        and path.startswith(entry['declared_relative_path'] + '/')]
             error = TargetContentIssue('target_root_commit_domain_invalid')
             error.feedback = (
@@ -1933,7 +2146,12 @@ def verify_formal_variant_scope(connection, *, target_ref, variant_refs, verify_
                 verify_only=verify_only,
             )
         if row.quest_ref != quest:
-            raise OwnerConflict('target_formal_variant_scope_invalid')
+            raise target_content_issue(
+                'target_formal_variant_scope_invalid',
+                f'Declared variant_ref {ref!r} belongs to another Quest ({row.quest_ref!r}), not {quest!r}. '
+                'Select a Variant registered in the current Quest or declare baseline_forward_contract/variant_recipe.',
+                verify_only=verify_only,
+            )
 
 
 def resolve_artifact_selection(entries, artifact_path):

@@ -124,9 +124,12 @@ def test_public_content_keeps_three_distinct_pagination_endings_and_exact_errors
         question = _question(runtime)
         graph, memory = runtime.owners.research_graph, runtime.owners.research_memory
         scope = _scope(runtime, quest_ref=question.quest_ref)
-        gateway = SemanticMcpGateway(research_content_operations(
-            research_graph=graph, research_memory=memory,
-            agent_runtime=runtime.owners.agent_runtime))
+        gateway = SemanticMcpGateway((
+            *research_content_operations(
+                research_graph=graph, research_memory=memory,
+                agent_runtime=runtime.owners.agent_runtime),
+            runtime.harnesses._gateway._operations["effects.reconcile"],
+        ))
         operation = "research_memory.content.read"
         channel = _channel(gateway, scope, operation_ids=(operation,))
         source = {"source_ref": question.question_ref, "version_ref": question.content_ref}
@@ -203,19 +206,23 @@ def test_companion_effect_is_rejected_before_owner_handler(tmp_path):
         graph.accept_asset_role(binding=binding, role="evidence", quest_ref=question.quest_ref,
             idempotency_key="protected-origin")
         scope = _scope(runtime, quest_ref=question.quest_ref)
-        gateway = SemanticMcpGateway(research_content_operations(
-            research_graph=graph, research_memory=memory,
-            agent_runtime=runtime.owners.agent_runtime))
+        gateway = SemanticMcpGateway((
+            *research_content_operations(
+                research_graph=graph, research_memory=memory,
+                agent_runtime=runtime.owners.agent_runtime),
+            runtime.harnesses._gateway._operations["effects.reconcile"],
+        ))
         channel = _channel(gateway, scope)
-        lifecycle = _call(gateway, channel, "research_memory.assets.lifecycle",
-            {"version_ref": binding.version_ref})["structuredContent"]
-        arguments = {"version_ref": binding.version_ref, "expected_revision": lifecycle["revision"],
-            "expected_reference_revision": lifecycle["reference_revision"],
-            "explanation": "A proposed retirement must retain referenced research.",
-            "low_value": True, "obsolete": True, "incorrect": True,
-            "impact_understood": True, "has_explanation_value": False,
-            "effect_id": "original-retirement-effect"}
-        rejected = _call(gateway, channel, "research_memory.assets.retire", arguments)
+        arguments = {
+            "effect_id": "original-intake-effect",
+            "intake": {
+                "source_kind": "text",
+                "custody_mode": "managed",
+                "display_name": "protected.txt",
+                "text": "Only owner stages may intake.",
+            },
+        }
+        rejected = _call(gateway, channel, "research_memory.assets.intake", arguments)
         assert rejected["isError"] is True
         structured = rejected["structuredContent"]
         assert set(structured) == {"code", "details"}
@@ -230,10 +237,13 @@ def test_resident_client_consumes_real_owner_error_code_without_a_status(monkeyp
     try:
         question = _question(runtime)
         scope = _scope(runtime, quest_ref=question.quest_ref)
-        gateway = SemanticMcpGateway(research_content_operations(
-            research_graph=runtime.owners.research_graph,
-            research_memory=runtime.owners.research_memory,
-            agent_runtime=runtime.owners.agent_runtime))
+        gateway = SemanticMcpGateway((
+            *research_content_operations(
+                research_graph=runtime.owners.research_graph,
+                research_memory=runtime.owners.research_memory,
+                agent_runtime=runtime.owners.agent_runtime),
+            runtime.harnesses._gateway._operations["effects.reconcile"],
+        ))
         operation = "research_memory.content.read"
         channel = _channel(gateway, scope, operation_ids=(operation,))
         channels = RootResidentMcpChannels("companion")

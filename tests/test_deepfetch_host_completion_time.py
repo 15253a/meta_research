@@ -19,7 +19,7 @@ from meta_research.provider_supervisor import (
     write_exit_receipt,
 )
 from test_deepfetch_adapter import (
-    PROTOTYPE_ACQUIRE,
+    DEFAULT_ACQUISITION_EFFECT,
     PROTOTYPE_EMPTY_FINAL,
     PROTOTYPE_FINAL,
     RecordingAcquisitionClient,
@@ -40,7 +40,10 @@ class DurableFulltextRunner:
     def __init__(self, workspace: Path, final: dict[str, object], *, fulltext: bool = True) -> None:
         self.workspace = workspace
         self.provider = (
-            SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, final])
+            SequencedPrototypeRunner(
+                [final],
+                acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+            )
             if fulltext else RecordingRunner(final)
         )
         self.calls: list[str] = []
@@ -91,7 +94,13 @@ def _fixture(tmp_path: Path, *, durable: bool, model_timestamp: object, fulltext
     runner = (
         DurableFulltextRunner(workspace, final, fulltext=fulltext)
         if durable
-        else SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, final])
+        else (
+            SequencedPrototypeRunner(
+                [final],
+                acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+            )
+            if fulltext else RecordingRunner(final)
+        )
     )
     authority = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
     adapter = CodexDeepFetchAdapter(workspace, process_runner=runner)
@@ -130,7 +139,7 @@ def test_finalization_uses_host_completion_time_with_verified_fulltext_and_reade
     assert result.completion == "complete"
     assert len(result.papers) == len(result.fulltexts) == 1
     assert len(authority.calls) == 1
-    assert len(runner.calls) == 3
+    assert len(runner.calls) == 1
     assert result.web_evidence["prototype"]["reader_assignments"][0]["status"] == "complete"
     host_time = datetime.fromisoformat(_finalized_at(workspace)).timestamp()
     assert datetime.fromisoformat(result.papers[0]["retrieved_at"]).timestamp() == host_time
@@ -162,7 +171,7 @@ def test_durable_replay_preserves_host_time_without_dispatch_or_artifact_changes
 
     assert replayed == reconciled == first
     assert _finalized_at(workspace) == host_time
-    assert len(runner.calls) == 2 + int(fulltext)
+    assert len(runner.calls) == 1
     assert len(authority.calls) == int(fulltext)
     assert all(path.read_bytes() == content for path, content in receipts.items())
 
@@ -194,7 +203,7 @@ def test_frozen_binding_reconciliation_normalizes_only_model_completion_time(
     assert datetime.fromisoformat(_finalized_at(workspace)).timestamp() == HOST_EXIT_TIMESTAMP
     if fulltext:
         assert datetime.fromisoformat(reconciled.papers[0]["retrieved_at"]).timestamp() == HOST_EXIT_TIMESTAMP
-    assert len(runner.calls) == 2 + int(fulltext)
+    assert len(runner.calls) == 1
     assert len(authority.calls) == int(fulltext)
 
 
@@ -217,5 +226,5 @@ def test_frozen_reconciliation_still_rejects_changed_final_research_facts(
         )
 
     assert failure.value.code == "deepfetch_provider_reconciliation_pending"
-    assert len(runner.calls) == 2 + int(fulltext)
+    assert len(runner.calls) == 1
     assert len(authority.calls) == int(fulltext)

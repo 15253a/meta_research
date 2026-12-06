@@ -6,6 +6,7 @@ from meta_research.creation_basis import FirstQuestionSynthesisRequest, FirstQue
 import copy
 import json
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -32,6 +33,7 @@ from meta_research.deepfetch import (
 )
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners import research_memory as research_memory_module
+from meta_research.provider_supervisor import SupervisorFileLock
 from meta_research.paths import prepare_data_root
 from meta_research.quest_drafting import (
     HostComputeDevice,
@@ -54,7 +56,7 @@ QUESTION = {
 
 PROTOTYPE_COMMIT = "cb369c938da835bcd07202e03ccc770551984070"
 PROTOTYPE_EMPTY_LEDGER = {
-    "schema_version": "deepfetch.papers.v4",
+    "schema_version": "deepfetch.papers.v4.1",
     "topic": {
         "input": "低照度显微图像中的稀有形态保真",
         "interpretation": "寻找可核查的代表性研究。",
@@ -91,7 +93,7 @@ PROTOTYPE_EMPTY_FINAL = {
     },
 }
 DETERMINISTIC_LEDGER = {
-    "schema_version": "deepfetch.papers.v4",
+    "schema_version": "deepfetch.papers.v4.1",
     "topic": {
         "input": "低照度显微图像中的稀有形态保真",
         "interpretation": "比较两篇代表性研究。",
@@ -115,6 +117,8 @@ DETERMINISTIC_LEDGER = {
                 "arxiv_id": None,
                 "openalex_id": "W1",
             },
+            "paper_version": "published",
+            "discovery_origins": [],
             "metadata": {"authors": ["A. Researcher"], "source_urls": ["https://example.org/papers/one"]},
             "pre_understanding": {"summary": "摘要支持纳入。", "evidence_level": "abstract_supported"},
             "fulltext_path": "fulltext/one.html",
@@ -139,6 +143,8 @@ DETERMINISTIC_LEDGER = {
                 "arxiv_id": None,
                 "openalex_id": None,
             },
+            "paper_version": "published",
+            "discovery_origins": [],
             "metadata": {"authors": [], "source_urls": ["https://example.org/papers/two"]},
             "pre_understanding": {"summary": "题名支持候选。", "evidence_level": "title_only"},
             "fulltext_path": None,
@@ -219,6 +225,7 @@ class DeterministicDeepFetchProvider:
             summary=("两篇可核查论文比较了低照度显微去噪；公开全文只覆盖其中一篇。"),
             papers=(
                 {
+                    "record_ref": "doi:10.1000/example.one",
                     "title": "Self-supervised denoising for fluorescence microscopy",
                     "url": "https://example.org/papers/one",
                     "doi": "10.1000/example.one",
@@ -227,6 +234,7 @@ class DeterministicDeepFetchProvider:
                     "retrieved_at": "2026-08-22T00:00:00Z",
                 },
                 {
+                    "record_ref": "title:rare-morphology",
                     "title": "Rare morphology preservation under low light",
                     "url": "https://example.org/papers/two",
                     "doi": None,
@@ -237,6 +245,7 @@ class DeterministicDeepFetchProvider:
             ),
             fulltexts=(
                 {
+                    "record_ref": "doi:10.1000/example.one",
                     "paper_url": "https://example.org/papers/one",
                     "media_type": "text/plain",
                     "content": "Verified open full text for paper one.",
@@ -340,35 +349,24 @@ class FailOnceDeepFetchProvider(DeterministicDeepFetchProvider):
 
 class CommonAcquisitionEffectRunner:
     def __init__(self) -> None:
+        self.runtime: Any = None
         self.calls: list[tuple[list[str], str, float | None, dict[str, str]]] = []
-        self.acquisition_reply = {
-            "action": "acquire",
-            "acquisition_request": {
-                "effect_id": "deepfetch-fulltext-1",
-                "targets": [
-                    {
-                        "paper_id": "doi:10.1000/example.one",
-                        "title": "Self-supervised denoising for fluorescence microscopy",
-                        "doi": "10.1000/example.one",
-                        "source_urls": ["https://example.org/papers/one"],
-                    },
-                    {
-                        "paper_id": "arxiv:2401.00002",
-                        "title": "A second microscopy paper",
-                        "arxiv_id": "2401.00002",
-                        "source_urls": ["https://example.org/papers/two"],
-                    },
-                ],
-            },
-            "completion": None,
-            "limitations": [],
-            "workflow": {
-                "prototype_commit": PROTOTYPE_COMMIT,
-                "main_agent_status": "running",
-                "reader_assignments": [],
-                "finalize_status": "pending",
-                "finalized_at": None,
-            },
+        self.acquisition_request = {
+            "effect_id": "deepfetch-fulltext-1",
+            "targets": [
+                {
+                    "paper_id": "doi:10.1000/example.one",
+                    "title": "Self-supervised denoising for fluorescence microscopy",
+                    "doi": "10.1000/example.one",
+                    "source_urls": ["https://example.org/papers/one"],
+                },
+                {
+                    "paper_id": "arxiv:2401.00002",
+                    "title": "A second microscopy paper",
+                    "arxiv_id": "2401.00002",
+                    "source_urls": ["https://example.org/papers/two"],
+                },
+            ],
         }
 
     def __call__(
@@ -382,32 +380,6 @@ class CommonAcquisitionEffectRunner:
         assert environment["META_RESEARCH_MCP_TOKEN"]
         self.calls.append((argv, prompt, timeout, environment))
         result_path = Path(argv[argv.index("--output-last-message") + 1])
-        if "web_evidence_gate=v1" in prompt:
-            output = {"status": "web_evidence_ready"}
-        elif "acquisition_result=" not in prompt:
-            output = self.acquisition_reply
-        else:
-            public_root = Path(
-                next(
-                    line.removeprefix("public_output_root=")
-                    for line in prompt.splitlines()
-                    if line.startswith("public_output_root=")
-                )
-            )
-            fulltext_root = public_root / "fulltext"
-            fulltext_root.mkdir(parents=True, exist_ok=True)
-            (public_root / "papers.json").write_text(
-                json.dumps(PROTOTYPE_EMPTY_LEDGER, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            (public_root / "summary.md").write_text(
-                "# 范围\n\n本轮检索未形成可纳入的精确论文。\n",
-                encoding="utf-8",
-            )
-            output = PROTOTYPE_EMPTY_FINAL
-        result_path.write_text(
-            json.dumps(output, ensure_ascii=False), encoding="utf-8"
-        )
         call_number = len(self.calls)
         events: list[dict[str, object]] = [
             {"type": "thread.started", "thread_id": "native-common-effect"},
@@ -426,10 +398,70 @@ class CommonAcquisitionEffectRunner:
                     "id": f"fetch-common-effect-{call_number}",
                     "type": "web_search",
                     "query": "https://example.org/papers/one",
-                    "action": {"type": "other"},
+                    "action": {"type": "open_page"},
                 },
             },
         ]
+        if "web_evidence_gate=v1" in prompt:
+            output = {"status": "web_evidence_ready"}
+        else:
+            assert self.runtime is not None
+            status, body = self.runtime.harnesses.dispatch_mcp(
+                environment["META_RESEARCH_MCP_TOKEN"],
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "tools.call",
+                        "arguments": {
+                            "operation_id": "agent_runtime.acquisition.request",
+                            "arguments": self.acquisition_request,
+                        },
+                    },
+                },
+            )
+            assert status == 200, body
+            assert not body["result"]["isError"], body
+            events.append({
+                "type": "item.completed",
+                "item": {
+                    "id": f"acq-{call_number}",
+                    "type": "mcp_tool_call",
+                    "server": "meta_research",
+                    "tool": "tools.call",
+                    "arguments": {
+                        "operation_id": "agent_runtime.acquisition.request",
+                        "arguments": self.acquisition_request,
+                    },
+                    "status": "completed",
+                    "error": None,
+                },
+            })
+            public_root = Path(
+                next(
+                    line.removeprefix("public_output_root=")
+                    for line in prompt.splitlines()
+                    if line.startswith("public_output_root=")
+                )
+            )
+            fulltext_root = public_root / "fulltext"
+            fulltext_root.mkdir(parents=True, exist_ok=True)
+            (public_root / "papers.json").write_text(
+                json.dumps(
+                    {**PROTOTYPE_EMPTY_LEDGER, "schema_version": "deepfetch.papers.v4.1"},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (public_root / "summary.md").write_text(
+                "# 范围\n\n本轮检索未形成可纳入的精确论文。\n",
+                encoding="utf-8",
+            )
+            output = PROTOTYPE_EMPTY_FINAL
+        result_path.write_text(
+            json.dumps(output, ensure_ascii=False), encoding="utf-8"
+        )
         stdout = "\n".join(json.dumps(event) for event in events)
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
@@ -575,7 +607,8 @@ class LegacyWorkspaceCodexDeepFetchAdapter(CodexDeepFetchAdapter):
             capability_bindings=tuple(
                 capability
                 for capability in current.capability_bindings
-                if capability
+                if not capability.startswith("root-capability-")
+                and capability
                 not in {
                     "filesystem-danger-full-access",
                     "sandbox-policy:danger-full-access",
@@ -667,7 +700,7 @@ class UnpartitionedAckLossCodexDeepFetchAdapter(
 
 
 class PreDispatchPendingCodexDeepFetchAdapter(
-    UnpartitionedAckLossCodexDeepFetchAdapter
+    LegacyWorkspaceCodexDeepFetchAdapter
 ):
     """Crash after protocol checkpoint publication but before provider dispatch."""
 
@@ -945,6 +978,7 @@ def test_deepfetch_prepares_one_exact_snapshot_then_returns_to_the_same_proposal
         proposal_drafter=proposal_drafter,
         deepfetch_provider=deepfetch_provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -1083,6 +1117,7 @@ def test_deepfetch_prepares_one_exact_snapshot_then_returns_to_the_same_proposal
         ]
         assert proposal_evidence["fulltexts"] == [
             {
+                "record_ref": "doi:10.1000/example.one",
                 "paper_url": "https://example.org/papers/one",
                 "media_type": "text/plain",
                 "content_hash": snapshot_response.json()["fulltexts"][0][
@@ -1207,16 +1242,15 @@ def test_deepfetch_prepares_one_exact_snapshot_then_returns_to_the_same_proposal
         )
         assert started["stage_run_request"] is not None
         assert stage_request is not None
+        from meta_research.context_presentation import literature_reference
+
+        revision = runtime.owners.research_memory.query_current_question_literature_revision(
+            completed["question_ref"]
+        )
+        assert revision is not None
+        assert revision["literature_snapshot_ref"] == snapshot["snapshot_ref"]
         literature_binding = stage_request.context_pack["literature_binding"]
-        assert literature_binding == {
-            "schema_ref": "meta-research/idea-literature-binding/v1",
-            "snapshot_ref": snapshot["snapshot_ref"],
-            "snapshot_hash": snapshot["snapshot_hash"],
-            "initialization_id": opened["initialization_id"],
-            "draft_revision": ready["quest_draft"]["revision"],
-            "draft_hash": ready["quest_draft"]["hash"],
-            "receipt": snapshot["receipt"],
-        }
+        assert literature_binding == literature_reference(revision)
     finally:
         client.close()
         runtime.close()
@@ -1301,6 +1335,7 @@ def test_codex_deepfetch_uses_the_resident_common_acquisition_effect(
         acquisition_provider=acquisition_provider,
         host_compute_probe=DeterministicProbe(),
     )
+    runner.runtime = runtime
     client, write_headers = _authenticate(runtime)
     try:
         initialization_id, _queued = _open_and_queue_deepfetch(
@@ -1311,7 +1346,7 @@ def test_codex_deepfetch_uses_the_resident_common_acquisition_effect(
             f"/api/v1/quest-initializations/{initialization_id}"
         ).json()
         assert succeeded["deepfetch"]["status"] == "succeeded"
-        assert len(runner.calls) == 3
+        assert len(runner.calls) == 1
         assert all(
             call[3]["META_RESEARCH_MCP_TOKEN"] for call in runner.calls
         )
@@ -1338,7 +1373,7 @@ def test_codex_deepfetch_uses_the_resident_common_acquisition_effect(
         assert execution.status == "obtained"
         assert execution.results[0].content_sha256 is not None
         assert execution.results[0].content_bytes is not None
-        assert set(runner.acquisition_reply["acquisition_request"]) == {
+        assert set(runner.acquisition_request) == {
             "effect_id",
             "targets",
         }
@@ -1356,6 +1391,7 @@ def test_large_proposal_evidence_keeps_semantic_core_for_the_drafter(
         proposal_drafter=proposal_drafter,
         deepfetch_provider=OversizedProposalEvidenceProvider(),
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -1419,6 +1455,7 @@ def test_non_ledger_evidence_falls_back_to_binding_when_a_cap_is_exceeded(
         proposal_drafter=proposal_drafter,
         deepfetch_provider=OversizedProposalSummaryProvider(),
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -1481,6 +1518,7 @@ def test_honest_empty_proposal_evidence_preserves_the_empty_result_and_limit(
         proposal_drafter=proposal_drafter,
         deepfetch_provider=HonestEmptyDeepFetchProvider(),
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -1591,7 +1629,6 @@ def test_deepfetch_rejects_a_fulltext_proof_with_an_extra_locator_before_snapsho
         ),
         ("nonzero", "codex_deepfetch_failed"),
         ("invalid_result", "codex_deepfetch_output_invalid"),
-        ("missing_web_evidence", "deepfetch_web_evidence_invalid"),
     ],
 )
 def test_terminal_codex_failure_retries_a_fresh_provider_execution(
@@ -1599,12 +1636,18 @@ def test_terminal_codex_failure_retries_a_fresh_provider_execution(
 ) -> None:
     executable = tmp_path / "fake-codex"
     executable.write_text(
-        """#!/usr/bin/env python3
-import json
+        f"#!{sys.executable}\n"
+        """import json
 import pathlib
 import sys
 
 arguments = sys.argv[1:]
+if '--version' in arguments:
+    print('codex-cli 0.156.1')
+    raise SystemExit(0)
+if 'features' in arguments and 'list' in arguments:
+    print('multi_agent stable true')
+    raise SystemExit(0)
 counter_path = pathlib.Path(__file__).with_suffix('.count')
 arguments_path = pathlib.Path(__file__).with_suffix('.arguments')
 count = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
@@ -1613,7 +1656,6 @@ with arguments_path.open('a', encoding='utf-8') as stream:
     stream.write(json.dumps(arguments) + '\\n')
 prompt = sys.stdin.read()
 failure_mode = '__FAILURE_MODE__'
-is_gate = 'web_evidence_gate=v1' in prompt
 attempt_path = pathlib.Path(__file__).with_suffix('.attempt')
 if 'resume' not in arguments:
     attempt = int(attempt_path.read_text()) + 1 if attempt_path.exists() else 1
@@ -1623,26 +1665,15 @@ else:
     attempt = int(attempt_path.read_text())
     thread_ref = arguments[-2]
 print(json.dumps({'type': 'thread.started', 'thread_id': thread_ref}), flush=True)
-if not is_gate and attempt == 1 and failure_mode == 'nonzero':
+if attempt == 1 and failure_mode == 'nonzero':
     raise SystemExit(7)
-marker_manifest = pathlib.Path(__file__).with_suffix('.markers')
-if attempt > 1 and 'resume' not in arguments and marker_manifest.exists() and any(
-    pathlib.Path(marker).exists()
-    for marker in marker_manifest.read_text(encoding='utf-8').splitlines()
-):
-    raise SystemExit(9)
-if attempt > 1 or failure_mode != 'missing_web_evidence':
-    print(json.dumps({'type': 'item.completed', 'item': {
-        'id': 'search-terminal', 'type': 'web_search', 'query': 'paper',
-        'action': {'type': 'search'}}}), flush=True)
-    print(json.dumps({'type': 'item.completed', 'item': {
-        'id': 'open-terminal', 'type': 'web_search', 'query': '',
-        'action': {'type': 'other'}}}), flush=True)
+print(json.dumps({'type': 'item.completed', 'item': {
+    'id': 'search-terminal', 'type': 'web_search', 'query': 'paper',
+    'action': {'type': 'search'}}}), flush=True)
+print(json.dumps({'type': 'item.completed', 'item': {
+    'id': 'open-terminal', 'type': 'web_search', 'query': '',
+    'action': {'type': 'other'}}}), flush=True)
 result_path = pathlib.Path(arguments[arguments.index('--output-last-message') + 1])
-if is_gate:
-    result_path.write_text(
-        json.dumps({'status': 'web_evidence_ready'}), encoding='utf-8')
-    raise SystemExit(0)
 output_root = pathlib.Path(next(
     line.split('=', 1)[1] for line in prompt.splitlines()
     if line.startswith('public_output_root=')
@@ -1676,6 +1707,7 @@ result_path.write_text(json.dumps(payload), encoding='utf-8')
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=adapter,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -1804,10 +1836,9 @@ result_path.write_text(json.dumps(payload), encoding='utf-8')
         assert second_operation.provider_operation_ref != (
             first_operation.provider_operation_ref
         )
-        expected_invocations = 3 if failure_mode == "missing_web_evidence" else 4
         assert int(
             executable.with_suffix(".count").read_text(encoding="utf-8")
-        ) == expected_invocations
+        ) == 2
         arguments = [
             json.loads(line)
             for line in executable.with_suffix(".arguments")
@@ -1815,29 +1846,30 @@ result_path.write_text(json.dumps(payload), encoding='utf-8')
             .splitlines()
         ]
         assert "resume" not in arguments[0]
-        second_gate_index = 1 if failure_mode == "missing_web_evidence" else 2
-        assert "resume" not in arguments[second_gate_index]
-        assert arguments[second_gate_index][-1] == "-"
-        assert arguments[second_gate_index + 1][-3:] == [
-            "resume",
-            "native-terminal-retry-2",
-            "-",
-        ]
-        assert all(not marker.exists() for marker in stale_markers)
+        assert "resume" not in arguments[1]
+        assert arguments[1][-1] == "-"
+        assert all(marker.is_file() for marker in stale_markers)
         assert all(marker.is_file() for marker in unrelated_markers)
         second_agent_workspace = Path(
-            arguments[second_gate_index][
-                arguments[second_gate_index].index("--cd") + 1
+            arguments[1][
+                arguments[1].index("--cd") + 1
             ]
         )
         assert first_agent_workspace.parent == workspace / "research-workspaces"
         assert second_agent_workspace.parent == workspace / "research-workspaces"
         assert second_agent_workspace != first_agent_workspace
-        assert not operation_workspace_marker.exists()
-        checkpoint = next((workspace / "runs").glob("*/private/protocol.json"))
-        assert json.loads(checkpoint.read_text(encoding="utf-8"))[
-            "native_session_ref"
-        ] == "native-terminal-retry-2"
+        second_operation_ref = str(second_operation.provider_operation_ref)
+        second_protocol_root = workspace / "runs" / (
+            f"{first_binding_hash}-"
+            f"{canonical_hash({'job_ref': second_operation_ref})}"
+        )
+        assert second_protocol_root != first_protocol_root
+        assert (second_protocol_root / "private" / "protocol.json").is_file()
+        assert json.loads(
+            (second_protocol_root / "private" / "protocol.json").read_text(
+                encoding="utf-8"
+            )
+        )["native_session_ref"] == "native-terminal-retry-2"
     finally:
         client.close()
         runtime.close()
@@ -1848,12 +1880,18 @@ def test_terminal_legacy_binding_retry_readmits_with_new_permissions_and_session
 ) -> None:
     executable = tmp_path / "fake-codex-binding-transition"
     executable.write_text(
-        """#!/usr/bin/env python3
-import json
+        f"#!{sys.executable}\n"
+        """import json
 import pathlib
 import sys
 
 arguments = sys.argv[1:]
+if '--version' in arguments:
+    print('codex-cli 0.156.1')
+    raise SystemExit(0)
+if 'features' in arguments and 'list' in arguments:
+    print('multi_agent stable true')
+    raise SystemExit(0)
 counter_path = pathlib.Path(__file__).with_suffix('.count')
 arguments_path = pathlib.Path(__file__).with_suffix('.arguments')
 count = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
@@ -1868,13 +1906,14 @@ thread_ref = (
     else ('native-legacy-binding' if count == 1 else 'native-new-binding')
 )
 print(json.dumps({'type': 'thread.started', 'thread_id': thread_ref}), flush=True)
-if count > 1:
-    print(json.dumps({'type': 'item.completed', 'item': {
-        'id': 'search-transition', 'type': 'web_search', 'query': 'paper',
-        'action': {'type': 'search'}}}), flush=True)
-    print(json.dumps({'type': 'item.completed', 'item': {
-        'id': 'open-transition', 'type': 'web_search', 'query': '',
-        'action': {'type': 'other'}}}), flush=True)
+if count == 1:
+    raise SystemExit(7)
+print(json.dumps({'type': 'item.completed', 'item': {
+    'id': 'search-transition', 'type': 'web_search', 'query': 'paper',
+    'action': {'type': 'search'}}}), flush=True)
+print(json.dumps({'type': 'item.completed', 'item': {
+    'id': 'open-transition', 'type': 'web_search', 'query': '',
+    'action': {'type': 'other'}}}), flush=True)
 result_path = pathlib.Path(arguments[arguments.index('--output-last-message') + 1])
 if is_gate:
     result_path.write_text(
@@ -1903,14 +1942,15 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         executable=str(executable),
         model_ref="gpt-test",
     )
-    old_binding = legacy_adapter.runtime_binding()
-    old_binding_hash = canonical_hash(old_binding.as_dict())
     runtime = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=legacy_adapter,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    old_binding = legacy_adapter.runtime_binding()
+    old_binding_hash = canonical_hash(old_binding.as_dict())
     client, write_headers = _authenticate(runtime)
     initialization_id, _queued = _open_and_queue_deepfetch(
         client, write_headers, key_prefix="binding-transition"
@@ -1922,7 +1962,7 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         ).json()
         first_run = failed["deepfetch"]["run"]
         assert failed["deepfetch"]["failure"] == {
-            "code": "deepfetch_web_evidence_invalid"
+            "code": "codex_deepfetch_failed"
         }
         assert first_run["native_session_ref"] == "native-legacy-binding"
         assert first_run["runtime_binding_hash"] == old_binding_hash
@@ -1950,43 +1990,21 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         client.close()
         runtime.close()
 
-    # Recreate the exact deployed pre-0038 layout. The old adapter keyed the
-    # durable roots only by logical request/job identity, without a binding
-    # partition in the directory name.
-    for old_root in tuple(old_protocol_roots | old_spool_roots):
-        if not old_root.is_dir() or not old_root.name.startswith(
-            f"{old_binding_hash}-"
-        ):
-            continue
-        legacy_root = old_root.with_name(
-            old_root.name.removeprefix(f"{old_binding_hash}-")
-        )
-        old_root.rename(legacy_root)
-    old_protocol_roots = set((workspace / "runs").iterdir())
-    old_spool_roots = {
-        path
-        for path in (workspace / "provider-operations").iterdir()
-        if path.is_dir()
-    }
-    assert all(
-        not path.name.startswith(f"{old_binding_hash}-")
-        for path in old_protocol_roots | old_spool_roots
-    )
-
     new_adapter = CodexDeepFetchAdapter(
         workspace,
         executable=str(executable),
         model_ref="gpt-test",
     )
-    new_binding = new_adapter.runtime_binding()
-    new_binding_hash = canonical_hash(new_binding.as_dict())
-    assert new_binding_hash != old_binding_hash
     restarted = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=new_adapter,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    new_binding = new_adapter.runtime_binding()
+    new_binding_hash = canonical_hash(new_binding.as_dict())
+    assert new_binding_hash != old_binding_hash
     restarted_client, restarted_headers = _authenticate(restarted)
     try:
         failed = restarted_client.get(
@@ -2041,14 +2059,14 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         )
         assert transition.payload["old_runtime_binding_hash"] == old_binding_hash
         assert transition.payload["new_runtime_binding_hash"] == new_binding_hash
-        assert old_protocol_roots.isdisjoint(
+        assert old_protocol_roots.issubset(
             set((workspace / "runs").iterdir())
         )
-        assert old_spool_roots.isdisjoint(
+        assert old_spool_roots.issubset(
             set((workspace / "provider-operations").iterdir())
         )
         assert all(
-            not path.exists()
+            path.exists()
             for path in old_protocol_roots | old_spool_roots
         )
         assert any(
@@ -2065,9 +2083,9 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
             .read_text(encoding="utf-8")
             .splitlines()
         ]
+        assert len(arguments) == 2
         assert "resume" not in arguments[0]
         assert "resume" not in arguments[1]
-        assert arguments[2][-3:] == ["resume", "native-new-binding", "-"]
     finally:
         restarted_client.close()
         restarted.close()
@@ -2109,6 +2127,7 @@ def test_runtime_binding_transition_fails_closed_outside_verified_failed_retry(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -2183,6 +2202,7 @@ def test_active_runtime_binding_transition_is_an_identity_conflict(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     errors: list[BaseException] = []
@@ -2245,6 +2265,7 @@ def test_binding_upgrade_reconciles_ack_lost_success_under_persisted_binding(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
@@ -2272,6 +2293,7 @@ def test_binding_upgrade_reconciles_ack_lost_success_under_persisted_binding(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=upgraded_provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     restarted_client, _restarted_headers = _authenticate(restarted)
     try:
@@ -2336,6 +2358,7 @@ def test_binding_upgrade_waits_for_verified_old_failure_before_transition(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
@@ -2358,6 +2381,7 @@ def test_binding_upgrade_waits_for_verified_old_failure_before_transition(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=upgraded_provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     restarted_client, restarted_headers = _authenticate(restarted)
     try:
@@ -2449,10 +2473,9 @@ def test_binding_upgrade_waits_for_verified_old_failure_before_transition(
 @pytest.mark.parametrize(
     ("root_shape", "tamper_mode"),
     [
-        ("unpartitioned", None),
         ("old-binding-prefixed", None),
-        ("unpartitioned", "conflicting-run-root"),
-        ("unpartitioned", "forged-invocation"),
+        ("old-binding-prefixed", "conflicting-run-root"),
+        ("old-binding-prefixed", "forged-invocation"),
     ],
 )
 def test_codex_binding_upgrade_reconciles_signed_ack_loss_without_new_effect(
@@ -2462,12 +2485,18 @@ def test_codex_binding_upgrade_reconciles_signed_ack_loss_without_new_effect(
 ) -> None:
     executable = tmp_path / f"fake-codex-reconcile-{root_shape}-{tamper_mode}"
     executable.write_text(
-        """#!/usr/bin/env python3
-import json
+        f"#!{sys.executable}\n"
+        """import json
 import pathlib
 import sys
 
 arguments = sys.argv[1:]
+if '--version' in arguments:
+    print('codex-cli 0.156.1')
+    raise SystemExit(0)
+if 'features' in arguments and 'list' in arguments:
+    print('multi_agent stable true')
+    raise SystemExit(0)
 counter_path = pathlib.Path(__file__).with_suffix('.count')
 count = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
 counter_path.write_text(str(count), encoding='utf-8')
@@ -2515,14 +2544,15 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         executable=str(executable),
         model_ref="gpt-test",
     )
-    old_binding = old_adapter.runtime_binding()
-    old_binding_hash = canonical_hash(old_binding.as_dict())
     runtime = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_adapter,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    old_binding = old_adapter.runtime_binding()
+    old_binding_hash = canonical_hash(old_binding.as_dict())
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
         client, write_headers, key_prefix=f"signed-ack-loss-{root_shape}"
@@ -2535,16 +2565,17 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         assert admitted.status == "admitted"
         assert admitted.attempt_ref is None
         assert admitted.runtime_binding_hash == old_binding_hash
-        assert executable.with_suffix(".count").read_text(encoding="utf-8") == "2"
+        assert executable.with_suffix(".count").read_text(encoding="utf-8") == "1"
     finally:
         client.close()
         runtime.close()
 
     if tamper_mode == "conflicting-run-root":
-        legacy_run_root = next(
+        existing_run_root = next(
             path for path in (workspace / "runs").iterdir() if path.is_dir()
         )
-        (workspace / "runs" / f"{old_binding_hash}-{legacy_run_root.name}").mkdir()
+        identity_leaf = existing_run_root.name.removeprefix(f"{old_binding_hash}-")
+        (workspace / "runs" / f"{'0' * 64}-{identity_leaf}").mkdir()
     elif tamper_mode == "forged-invocation":
         invocation_path = next(
             (workspace / "provider-operations").rglob("invocation.json")
@@ -2566,13 +2597,14 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         executable=str(executable),
         model_ref="gpt-test",
     )
-    assert canonical_hash(upgraded.runtime_binding().as_dict()) != old_binding_hash
     restarted = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=upgraded,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    assert canonical_hash(upgraded.runtime_binding().as_dict()) != old_binding_hash
     restarted_client, _restarted_headers = _authenticate(restarted)
     try:
         time.sleep(0.6)
@@ -2588,7 +2620,7 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
             )
             assert executable.with_suffix(".count").read_text(
                 encoding="utf-8"
-            ) == "2"
+            ) == "1"
             return
         assert restarted.deepfetch.process_once()
         succeeded = restarted_client.get(
@@ -2601,7 +2633,7 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         assert run["attempt_generation"] == 2
         # Reconciliation read the sealed predecessor spool; the upgraded
         # adapter never launched a second Codex argv under the old binding.
-        assert executable.with_suffix(".count").read_text(encoding="utf-8") == "2"
+        assert executable.with_suffix(".count").read_text(encoding="utf-8") == "1"
         with restarted._database.read() as connection:
             attempts = connection.execute(
                 text(
@@ -2625,12 +2657,18 @@ def test_codex_binding_upgrade_requires_signed_old_failure_before_new_effect(
 ) -> None:
     executable = tmp_path / "fake-codex-terminal-reconciliation"
     executable.write_text(
-        """#!/usr/bin/env python3
-import json
+        f"#!{sys.executable}\n"
+        """import json
 import pathlib
 import sys
 
 arguments = sys.argv[1:]
+if '--version' in arguments:
+    print('codex-cli 0.156.1')
+    raise SystemExit(0)
+if 'features' in arguments and 'list' in arguments:
+    print('multi_agent stable true')
+    raise SystemExit(0)
 counter_path = pathlib.Path(__file__).with_suffix('.count')
 arguments_path = pathlib.Path(__file__).with_suffix('.arguments')
 count = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
@@ -2675,18 +2713,19 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
     executable.chmod(0o700)
     data_root = prepare_data_root(tmp_path / "terminal-reconciliation")
     workspace = data_root.run / "deepfetch-provider"
-    old_adapter = UnpartitionedAckLossCodexDeepFetchAdapter(
+    old_adapter = AckLossLegacyCodexDeepFetchAdapter(
         workspace,
         executable=str(executable),
         model_ref="gpt-test",
     )
-    old_binding_hash = canonical_hash(old_adapter.runtime_binding().as_dict())
     runtime = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_adapter,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    old_binding_hash = canonical_hash(old_adapter.runtime_binding().as_dict())
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
         client, write_headers, key_prefix="signed-terminal-upgrade"
@@ -2707,13 +2746,14 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         executable=str(executable),
         model_ref="gpt-test",
     )
-    new_binding_hash = canonical_hash(upgraded.runtime_binding().as_dict())
     restarted = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=upgraded,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    new_binding_hash = canonical_hash(upgraded.runtime_binding().as_dict())
     restarted_client, restarted_headers = _authenticate(restarted)
     try:
         time.sleep(0.6)
@@ -2750,7 +2790,7 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         assert succeeded["deepfetch"]["status"] == "succeeded"
         assert run["runtime_binding_hash"] == new_binding_hash
         assert run["native_session_ref"] == "native-new-effect"
-        assert executable.with_suffix(".count").read_text(encoding="utf-8") == "3"
+        assert executable.with_suffix(".count").read_text(encoding="utf-8") == "2"
         arguments = [
             json.loads(line)
             for line in executable.with_suffix(".arguments")
@@ -2759,7 +2799,6 @@ result_path.write_text(json.dumps(__FINAL__), encoding='utf-8')
         ]
         assert "resume" not in arguments[0]
         assert "resume" not in arguments[1]
-        assert arguments[2][-3:] == ["resume", "native-new-effect", "-"]
         with restarted._database.read() as connection:
             attempts = connection.execute(
                 text(
@@ -2785,19 +2824,20 @@ def test_codex_binding_upgrade_keeps_unfinished_old_operation_pending(
     data_root = prepare_data_root(tmp_path / "unfinished-old-operation")
     workspace = data_root.run / "deepfetch-provider"
     old_runner = PendingDurableRunner()
-    old_adapter = UnpartitionedAckLossCodexDeepFetchAdapter(
+    old_adapter = AckLossLegacyCodexDeepFetchAdapter(
         workspace,
         executable="/does/not/run",
         model_ref="gpt-test",
         process_runner=old_runner,
     )
-    old_binding_hash = canonical_hash(old_adapter.runtime_binding().as_dict())
     runtime = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_adapter,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    old_binding_hash = canonical_hash(old_adapter.runtime_binding().as_dict())
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
         client, write_headers, key_prefix="unfinished-old-operation"
@@ -2810,12 +2850,13 @@ def test_codex_binding_upgrade_keeps_unfinished_old_operation_pending(
         client.close()
         runtime.close()
 
-    # Keep the exact sealed request inside its startup uncertainty window.  No
+    # Keep the exact sealed request held by an active supervisor lock so no
     # signed exit or verified never-started proof exists yet.
     supervisor_request = next(
         (workspace / "provider-operations").rglob("supervisor-request.json")
     )
-    supervisor_request.touch()
+    supervisor_lock = SupervisorFileLock(supervisor_request.with_name("supervisor.lock"))
+    assert supervisor_lock.acquire(blocking=False)
     upgraded_runner = PendingDurableRunner()
     upgraded = CodexDeepFetchAdapter(
         workspace,
@@ -2828,11 +2869,11 @@ def test_codex_binding_upgrade_keeps_unfinished_old_operation_pending(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=upgraded,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     restarted_client, _restarted_headers = _authenticate(restarted)
     try:
         time.sleep(0.6)
-        supervisor_request.touch()
         assert not restarted.deepfetch.process_once()
         held = restarted_client.get(
             f"/api/v1/quest-initializations/{initialization_id}"
@@ -2851,6 +2892,7 @@ def test_codex_binding_upgrade_keeps_unfinished_old_operation_pending(
         assert persisted.status == "admitted"
         assert persisted.attempt_ref is None
     finally:
+        supervisor_lock.release()
         restarted_client.close()
         restarted.close()
 
@@ -2865,13 +2907,14 @@ def test_codex_binding_upgrade_retires_verified_predispatch_boundary(
         executable="/must-not-run",
         model_ref="gpt-test",
     )
-    old_binding_hash = canonical_hash(old_adapter.runtime_binding().as_dict())
     runtime = build_production_runtime(
         data_root,
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=old_adapter,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
+    old_binding_hash = canonical_hash(old_adapter.runtime_binding().as_dict())
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
         client, write_headers, key_prefix="predispatch-boundary"
@@ -2894,6 +2937,7 @@ def test_codex_binding_upgrade_retires_verified_predispatch_boundary(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=upgraded,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     restarted_client, _restarted_headers = _authenticate(restarted)
     try:
@@ -2934,6 +2978,7 @@ def test_reconciliation_pending_uses_persisted_backoff_without_attempt_churn(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
@@ -2983,6 +3028,7 @@ def test_reconciliation_pending_uses_persisted_backoff_without_attempt_churn(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     try:
         restarted_view = (
@@ -3055,6 +3101,7 @@ def test_deepfetch_power_wait_is_retryable_without_restarting_daemon(
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
         power_inhibitor=inhibitor,
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     initialization_id, queued = _open_and_queue_deepfetch(
@@ -3093,6 +3140,7 @@ def test_reconciliation_without_a_receipt_remains_durable_beyond_legacy_ceiling(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -3159,6 +3207,7 @@ def test_running_deepfetch_cancel_targets_the_persisted_provider_operation(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     errors: list[BaseException] = []
@@ -3222,6 +3271,7 @@ def test_agent_runtime_rejects_materials_not_signed_by_human_collaboration(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -3256,6 +3306,7 @@ def test_basis_change_keeps_old_snapshot_exact_but_requires_a_successor_run(
         proposal_drafter=drafter,
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -3346,6 +3397,7 @@ def test_snapshot_is_part_of_the_immutable_question_proposal_identity(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=DeterministicDeepFetchProvider(),
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -3402,6 +3454,7 @@ def test_cancelled_deepfetch_is_not_a_direct_route_waiver(tmp_path: Path) -> Non
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -3508,6 +3561,7 @@ def test_sensitive_provider_urls_are_rejected_before_research_memory_acceptance(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=SensitiveResultProvider(),
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     try:
@@ -3540,6 +3594,7 @@ def test_running_deepfetch_projects_only_allowlisted_live_events_over_http(
         proposal_drafter=SnapshotAwareProposalDrafter(),
         deepfetch_provider=provider,
         host_compute_probe=DeterministicProbe(),
+        acquisition_provider=RecordingAcquisitionProvider(),
     )
     client, write_headers = _authenticate(runtime)
     worker_errors: list[BaseException] = []

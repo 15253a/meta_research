@@ -80,6 +80,7 @@ class HumanGuidanceMixin:
         self, *, quest_ref: str, original_text: str, strength: int = 3,
         idempotency_key: str, work_materials=None, proposal_ref: str | None = None,
         expected_proposal_hash: str | None = None,
+        semantic_scope: dict[str, object] | None = None,
     ) -> dict[str, object]:
         if proposal_ref is not None or expected_proposal_hash is not None:
             if proposal_ref is None or expected_proposal_hash is None:
@@ -95,28 +96,39 @@ class HumanGuidanceMixin:
                 expected_proposal_hash=expected_proposal_hash,
                 idempotency_key=idempotency_key, strength=strength)
             return converted["soft_constraint"]
-        commit = self._guidance_material_committer(quest_ref, work_materials, idempotency_key)
-        return self._collaboration_ladder.submit_human_guidance(
+        materialized, commit = self._guidance_material_committer(quest_ref, work_materials, idempotency_key)
+        result = self._collaboration_ladder.submit_human_guidance(
             quest_ref=quest_ref, original_text=original_text, strength=strength,
-            idempotency_key=idempotency_key, work_materials=work_materials, material_committer=commit,
+            idempotency_key=idempotency_key, work_materials=materialized, material_committer=commit,
+            semantic_scope=semantic_scope,
         )
+        self._decorate_guidance_projection(result)
+        return result
 
     def _guidance_material_committer(self, quest_ref, work_materials, idempotency_key):
         commit = None
+        materialized = work_materials
         if work_materials is not None:
             from meta_research.work_materials import MaterialSubmission
             submission = MaterialSubmission.parse(work_materials)
-            if submission.receiver.get("kind") != "current" or submission.receiver.get("quest_ref") != quest_ref:
+            if submission.receiver.get("kind") not in {"current", "quest"} or submission.receiver.get("quest_ref") != quest_ref:
                 raise OwnerConflict("material_receiver_invalid")
+            if submission.uploads:
+                materialized = self._materialize_work_material_command(
+                    command=work_materials,
+                    key=idempotency_key,
+                    anchor_kind="guidance",
+                    anchor_ref="pending",
+                    quest_ref=quest_ref,
+                )
             with self._database.read() as connection:
-                replay = self._material_replay(connection, idempotency_key, work_materials)
+                replay = self._material_replay(connection, idempotency_key, materialized)
             if replay is None:
-                self._prepare_material_submission(work_materials)
-            self._prepare_material_upload_delivery(work_materials, idempotency_key, 'guidance')
+                self._prepare_material_submission(materialized)
             def commit(connection, constraint_ref):
-                self._insert_material_submission(connection, command=work_materials, key=idempotency_key,
+                self._insert_material_submission(connection, command=materialized, key=idempotency_key,
                     anchor_kind="guidance", anchor_ref=constraint_ref)
-        return commit
+        return materialized, commit
 
     def freeze_operation_guidance(
         self, operation: StageGuidanceOperation | TargetGuidanceOperation,
@@ -343,22 +355,56 @@ class HumanGuidanceMixin:
             })
             return receipt
 
+    def reconcile_operation_guidance(
+        self,
+        *,
+        scope: GuidanceRuntimeScope,
+        binding: FrozenGuidanceBinding,
+        kind: str,
+        effect_id: str,
+        delivery_ref: str | None = None,
+    ) -> dict[str, object] | None:
+        if kind not in {"read", "feedback"}:
+            raise OwnerConflict("guidance_effect_conflict")
+        cut = self._authorize_guidance(scope, binding, reconcile=True)
+        if delivery_ref is not None:
+            _delivery(cut, delivery_ref)
+        key = _effect_key(binding, kind, effect_id)
+        with self._database.read_snapshot() as connection:
+            row = connection.execute(
+                text("SELECT * FROM hc_guidance_effects WHERE effect_key=:key"),
+                {"key": key},
+            ).first()
+        if row is None:
+            return None
+        if row.kind != kind or (delivery_ref is not None and row.delivery_ref != delivery_ref):
+            raise OwnerConflict("guidance_effect_conflict")
+        receipt = decoded_object(row.receipt_json)
+        if canonical_hash(receipt) != row.receipt_hash:
+            raise OwnerConflict("guidance_receipt_invalid")
+        return receipt
+
     def feedback_operation_guidance(
         self, *, scope: GuidanceRuntimeScope, binding: FrozenGuidanceBinding,
-        delivery_ref: str, effect_id: str, understanding: str, changes: str,
-        continuing_work: str, reasons: str, disposition: str,
+        delivery_ref: str, effect_id: str, understanding: str, reasons: str,
+        disposition: str, changes: str = "", continuing_work: str = "",
         goal_impact: str | None = None,
         resolves_receipts: list[str] | None = None,
         reconcile: bool = False,
     ) -> dict[str, object]:
+        normalized_changes = "" if changes is None else changes
+        normalized_continuing_work = "" if continuing_work is None else continuing_work
         command = {"delivery_ref": delivery_ref, "understanding": understanding,
-            "changes": changes, "continuing_work": continuing_work, "reasons": reasons,
+            "changes": normalized_changes, "continuing_work": normalized_continuing_work,
+            "reasons": reasons,
             "disposition": disposition,
             **({} if goal_impact is None else {"goal_impact": goal_impact}),
             **({} if resolves_receipts is None else {"resolves_receipts": resolves_receipts})}
         if (any(not isinstance(command[key], str) or not command[key].strip()
                     or len(command[key]) > 8192
-                for key in ("understanding", "changes", "continuing_work", "reasons"))
+                for key in ("understanding", "reasons"))
+                or any(not isinstance(command[key], str) or len(command[key]) > 8192
+                    for key in ("changes", "continuing_work"))
                 or disposition not in {"applied", "considered", "deferred", "goal_alignment_pending"}
                 or goal_impact not in {None, "none", "requires_evolution", "undetermined"}
                 or disposition == "goal_alignment_pending" and goal_impact == "none"):
@@ -600,7 +646,7 @@ def _effect_key(binding, kind, effect_id):
         raise OwnerConflict("guidance_effect_id_invalid", {
             "category": "arguments",
             "message": "effect_id must contain 1–128 characters.",
-            "correction": "If previously submitted, reconcile the original arguments first. Supply a stable effect_id for this read or feedback.",
+            "correction": "If previously submitted, call effects.reconcile with the original operation_id and effect_id. Supply a stable effect_id for this read or feedback.",
             "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "unknown",
         })
     return "guidance_effect_" + canonical_hash({"identity": vars(binding.identity),

@@ -77,6 +77,8 @@ def test_reasoning_stage_is_daemon_owned_and_read_only(tmp_path: Path) -> None:
             runtime.reasoning_stage.query_current = (  # type: ignore[method-assign]
                 lambda: eligible
             )
+            with runtime._database.write() as connection:
+                runtime.feed.record(connection, "test.reasoning_projection_changed", {})
             assert client.get("/api/v1/snapshot").json()[
                 "reasoning_stage"
             ] == eligible
@@ -94,6 +96,8 @@ def test_reasoning_stage_is_daemon_owned_and_read_only(tmp_path: Path) -> None:
             runtime.reasoning_stage.query_current = (  # type: ignore[method-assign]
                 lambda: routed_away
             )
+            with runtime._database.write() as connection:
+                runtime.feed.record(connection, "test.reasoning_projection_changed", {})
             assert client.get("/api/v1/snapshot").json()[
                 "reasoning_stage"
             ] == routed_away
@@ -149,7 +153,7 @@ def test_reasoning_provider_failure_is_visible_but_not_core_readiness(
                 "/internal/readiness",
                 headers={"X-Meta-Research-Control": "control-secret"},
             ).json()
-            assert readiness["status"] == "ready"
+            assert readiness["status"] == "unavailable"
             assert readiness["reasoning_stage"] == {
                 "status": "unavailable",
                 "last_error": "reasoning_skill_capability_unavailable",

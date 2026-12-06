@@ -9,6 +9,7 @@ from meta_research.native_guidance import live_guidance_operation
 
 import hashlib
 import ipaddress
+import json
 import logging
 import math
 import re
@@ -52,6 +53,7 @@ from meta_research.provider_supervisor import (
     ProviderSupervisorError,
     provider_operation_ref,
 )
+from meta_research.tool_navigation import normalize_reader_call
 from meta_research.runtime_protection import (
     RuntimeBoundaryRecorder,
     RuntimeEffectIdentity,
@@ -63,6 +65,7 @@ from meta_research.root_capabilities import (
     ROOT_ROLE_OPERATION_DELTAS,
     RootAgentKind,
     root_capability_profile,
+    root_operation_catalog,
 )
 from meta_research.root_operation_diagnostics import (
     RootOperationDiagnosticRecorder,
@@ -122,7 +125,7 @@ FULL_CONFORMANCE_OPERATION_IDS = tuple(
         {
             "advancement_engine.snapshot.read",
             "agent_runtime.host_compute.observe",
-            "agent_runtime.host_compute.reconcile",
+            "effects.reconcile",
             "agent_runtime.snapshot.read",
             "human_collaboration.snapshot.read",
             "research_graph.quest_receipt.verify",
@@ -223,7 +226,7 @@ evidence. Do not start a replacement Session and do not self-report capability.
 _TARGET_ROOT_HUMAN_REQUEST_CONTINUATION = """\
 
 本 Target 根的精确 HumanRequest waiter 已解除。沿同一 native Session 继续，
-先用原 effect 调用 human_request.open.reconcile，读取已持久化的实际 resolution，
+先用原 effect_id 调用 effects.reconcile(operation_id="human_request.open", effect_id=...)，读取已持久化的实际 resolution，
 再判断信息是否足够恢复受阻工作。仅当已核实答复仍不足时，提出缺少的具体后续请求；
 执行身份与 Session 的恢复沿 Owner 当前事实处理。
 """
@@ -860,14 +863,6 @@ class HarnessRuntime:
             or subject_policy not in {"operation_tree", "review_tree"}
             or len(operation_ids) != len(set(operation_ids))
             or (
-                subject_policy == "operation_tree"
-                and operation_ids != expected_operation_ids
-            )
-            or (
-                subject_policy == "review_tree"
-                and not set(operation_ids) <= set(expected_operation_ids)
-            )
-            or (
                 subject_policy == "review_tree"
                 and set(operation_ids).intersection(
                     (*ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS, *GUIDANCE_OPERATION_IDS)
@@ -876,8 +871,9 @@ class HarnessRuntime:
         ):
             raise HarnessAdmissionError("mcp_channel_scope_invalid")
         reconciling_scope = False
+        verified_scope: object = None
         try:
-            verifier.verify_root_agent_runtime_scope(
+            verified_scope = verifier.verify_root_agent_runtime_scope(
                 root_kind=root_kind,
                 run_ref=run_ref,
                 attempt_ref=attempt_ref,
@@ -898,7 +894,7 @@ class HarnessRuntime:
                 raise HarnessAdmissionError(str(code)) from error
             try:
                 reconciling_scope = True
-                reconcile_verifier(
+                verified_scope = reconcile_verifier(
                     root_kind=root_kind,
                     run_ref=run_ref,
                     attempt_ref=attempt_ref,
@@ -913,6 +909,22 @@ class HarnessRuntime:
                     "mcp_channel_scope_invalid",
                 )
                 raise HarnessAdmissionError(str(code)) from reconcile_error
+        if root_kind in {"deepfetch", "acquisition"}:
+            has_quest = (
+                True
+                if not isinstance(verified_scope, dict)
+                else (verified_scope.get("quest_ref") is not None)
+            )
+            expected_operation_ids = root_operation_catalog(
+                root_kind,
+                common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+                has_quest=has_quest,
+            )
+        if (
+            (subject_policy == "operation_tree" and operation_ids != expected_operation_ids)
+            or (subject_policy == "review_tree" and not set(operation_ids) <= set(expected_operation_ids))
+        ):
+            raise HarnessAdmissionError("mcp_channel_scope_invalid")
         if guidance_binding is not None:
             if self._human_guidance_authority is None:
                 raise HarnessAdmissionError("guidance_authority_unavailable")
@@ -1524,7 +1536,8 @@ class HarnessRuntime:
             }
         ) if isinstance(stored_catalog_hash, str) else None
         if (
-            request.required_operation_ids == LEGACY_TARGET_ROOT_SEMANTIC_OPERATION_IDS
+            request.required_operation_ids != TARGET_ROOT_SEMANTIC_OPERATION_IDS
+            and request.required_operation_ids == LEGACY_TARGET_ROOT_SEMANTIC_OPERATION_IDS
             and set(request.required_operation_ids) <= set(TARGET_ROOT_SEMANTIC_OPERATION_IDS)
             and stored.get("semantic_mcp_operation_bindings_hash")
             == current.semantic_mcp_operation_bindings_hash
@@ -2362,13 +2375,13 @@ class HarnessRuntime:
                                                  target_ref=request.target_ref, default=request.model_ref)
             request = replace(request, model_ref=model_ref)
             prompt = self._target_work_prompt(prompt, admission, request, workspace_ref, working_directory, resume=resume)
+        if isinstance(request, TargetHarnessRequest) and working_directory is not None and not resume:
+            # These hints belong to a new operation's durable prompt snapshot.
+            from meta_research.target_execution_contract import target_execution_reading_prompt
+            prompt = target_execution_reading_prompt(prompt, working_directory)
         external_snapshot = None
         if isinstance(request, TargetHarnessRequest) and self._external_mcp is not None:
             try:
-                # These hints belong to a new operation's durable prompt snapshot.
-                from meta_research.target_execution_contract import target_execution_reading_prompt
-                if working_directory is not None and not resume:
-                    prompt = target_execution_reading_prompt(prompt, working_directory)
                 external_snapshot = self._external_mcp.operation_snapshot(operation_identity=operation_ref,
                     root_kind="target", task_prompt=prompt)
                 prompt = compose_external_mcp_prompt(
@@ -3588,37 +3601,57 @@ class HarnessRuntime:
                 else:
                     current = True
             if not current:
-                if _resident_reconcile_dispatch_allowed(message):
-                    reconcile_verifier = getattr(
-                        verifier,
-                        "verify_root_agent_human_request_reconcile_scope",
-                        None,
+                reconcile_verifier = getattr(
+                    verifier,
+                    "verify_root_agent_human_request_reconcile_scope",
+                    None,
+                )
+                reconcile_scope_valid = False
+                if callable(reconcile_verifier):
+                    try:
+                        reconcile_verifier(
+                            root_kind=resident_scope.root_kind,
+                            run_ref=resident_scope.run_ref,
+                            attempt_ref=resident_scope.attempt_ref,
+                            root_session_ref=(
+                                resident_scope.root_session_ref
+                            ),
+                            fence_ref=resident_scope.fence_ref,
+                            runtime_binding_hash=(
+                                resident_scope.capability_binding_hash
+                            ),
+                        )
+                    except Exception:
+                        reconcile_scope_valid = False
+                    else:
+                        reconcile_scope_valid = True
+                if not reconcile_scope_valid:
+                    self._gateway.revoke_channel(token)
+                    self._resident_channel_scopes.pop(token_hash, None)
+                elif not _resident_reconcile_dispatch_allowed(message):
+                    req_id = message.get("id") if isinstance(message, dict) else None
+                    suspended_details = {
+                        "category": "state",
+                        "message": "This operation is suspended waiting on a human response. Only MCP protocol frames, tool discovery, and effects.reconcile are permitted.",
+                        "correction": "Call effects.reconcile with the suspended request's operation_id and effect_id to inspect resolution.",
+                    }
+                    err_payload = {"code": "runtime_run_suspended", "details": suspended_details}
+                    return 200, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, separators=(",", ":"))}],
+                            "structuredContent": err_payload,
+                            "isError": True,
+                        },
+                    }, None
+                else:
+                    current = True
+                    allowed_operation_ids = tuple(
+                        operation_id for operation_id in resident_scope.operation_ids
+                        if _resident_reconcile_dispatch_allowed({
+                            "method": "tools/call", "params": {"name": operation_id}})
                     )
-                    if callable(reconcile_verifier):
-                        try:
-                            reconcile_verifier(
-                                root_kind=resident_scope.root_kind,
-                                run_ref=resident_scope.run_ref,
-                                attempt_ref=resident_scope.attempt_ref,
-                                root_session_ref=(
-                                    resident_scope.root_session_ref
-                                ),
-                                fence_ref=resident_scope.fence_ref,
-                                runtime_binding_hash=(
-                                    resident_scope.capability_binding_hash
-                                ),
-                            )
-                        except Exception:
-                            current = False
-                        else:
-                            current = True
-                            allowed_operation_ids = tuple(
-                                operation_id for operation_id in resident_scope.operation_ids
-                                if _resident_reconcile_dispatch_allowed({
-                                    "method": "tools/call", "params": {"name": operation_id}}))
-                    if not current:
-                        self._gateway.revoke_channel(token)
-                        self._resident_channel_scopes.pop(token_hash, None)
                 # A suspended task may only reconcile its exact open effect or
                 # complete MCP connection/discovery. Other tools are denied,
                 # but retaining the bearer lets the resumed task continue.
@@ -4512,7 +4545,13 @@ def _resident_reconcile_dispatch_allowed(message: object) -> bool:
     params = message.get("params")
     if isinstance(params, dict) and params.get("name") == "tools.call":
         arguments = params.get("arguments")
-        params = {"name": arguments.get("operation_id")} if isinstance(arguments, dict) else None
+        normalized = normalize_reader_call(arguments) if isinstance(arguments, dict) else None
+        if normalized is not None:
+            params = {"name": normalized.get("operation_id")}
+        elif isinstance(arguments, dict):
+            params = {"name": arguments.get("operation_id")}
+        else:
+            params = None
     return (
         method == "tools/call"
         and isinstance(params, dict)
@@ -4521,10 +4560,7 @@ def _resident_reconcile_dispatch_allowed(message: object) -> bool:
         in {
             "tools.catalog.page",
             "tools.contracts.read",
-            ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[1],
-            ROOT_AGENT_ACQUISITION_OPERATION_IDS[1],
-            "human_guidance.read.reconcile",
-            "human_guidance.feedback.reconcile",
+            "effects.reconcile",
         }
     )
 

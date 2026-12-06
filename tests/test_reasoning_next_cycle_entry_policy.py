@@ -7,7 +7,11 @@ from jsonschema import Draft202012Validator
 
 from meta_research.owners.agent_runtime import SQLiteAgentRuntime
 from meta_research.owners.common import OwnerConflict, canonical_hash
-from meta_research.reasoning_contract import validate_reasoning_stage_output
+from meta_research.reasoning_contract import (
+    ReasoningContractError,
+    assemble_reasoning_authoritative_metadata,
+    validate_reasoning_stage_output,
+)
 from meta_research.reasoning_skill import (
     ReasoningSkillDraft,
     RecoverableReasoningSkillCandidateError,
@@ -37,12 +41,27 @@ def _output(entry_stage):
     return output
 
 
+def _wire_proposal(entry_stage):
+    proposal = {
+        "cycle_focus": "Reassess the next research direction using the accepted evidence",
+        "target_question_ref": "question:1",
+        "entry_stage": entry_stage,
+        "research_time_basis": {
+            "decision": "continue",
+            "decision_rationale": "The remaining budget supports the next bounded comparison.",
+        },
+    }
+    if entry_stage == "plan":
+        proposal["reuse_idea_set_ref"] = "idea_outcome_48e40766007b43a381dacbaf1d906a92"
+    return proposal
+
+
 @pytest.mark.parametrize("entry_stage", ["idea", "plan", "reasoning"])
 def test_new_successor_schema_and_skill_allow_research_entries(entry_stage):
     request = _request()
     output = _output(entry_stage)
     Draft202012Validator(_next_cycle_proposal_schema(request)).validate(
-        output["next_cycle_proposal"]
+        _wire_proposal(entry_stage)
     )
     assert validate_reasoning_skill_draft(request, ReasoningSkillDraft(
         draft=output, primary_session_ref="native:reasoning", adapter_kind="test"
@@ -51,15 +70,20 @@ def test_new_successor_schema_and_skill_allow_research_entries(entry_stage):
 
 def test_new_successor_schema_forbids_direct_bundle():
     validator = Draft202012Validator(_next_cycle_proposal_schema(_request()))
+    assert not validator.is_valid(_wire_proposal("bundle"))
     assert not validator.is_valid(_output("bundle")["next_cycle_proposal"])
 
 
 def test_autonomous_scope_schema_has_only_allowed_research_entries():
     variants = _reasoning_autonomous_checkpoint_schema(_request())[
         "properties"]["autonomous_scope"]["anyOf"]
-    assert {item["properties"]["entry_stage"]["const"] for item in variants} == {
-        "idea", "plan", "reasoning"
+    assert {item["properties"]["mode"]["const"] for item in variants} == {
+        "new", "decompose"
     }
+    for item in variants:
+        assert item["properties"]["entry_stage"]["enum"] == [
+            "idea", "plan", "reasoning"
+        ]
 
 
 def test_skill_rejects_direct_bundle_as_recoverable_candidate():
@@ -78,27 +102,23 @@ def test_successor_schema_enforces_typed_prefixes_without_blocking_cross_questio
     }
     schema = _next_cycle_proposal_schema(request)
     validator = Draft202012Validator(schema)
-    valid = _output("plan")["next_cycle_proposal"]
-    valid["typed_skip_basis_refs_by_stage"]["idea"] = [
-        "idea_outcome_48e40766007b43a381dacbaf1d906a92"
-    ]
+    valid = _wire_proposal("plan")
     assert validator.is_valid(valid)
     cross_question = deepcopy(valid)
     cross_question["target_question_ref"] = "question:other"
-    cross_question["target_question_anchor_ref"] = "question:other"
-    cross_question["typed_skip_basis_refs_by_stage"]["idea"] = [
+    cross_question["reuse_idea_set_ref"] = (
         "idea_outcome_other_question_prior_cycle"
-    ]
+    )
     assert validator.is_valid(cross_question)
     invalid_commit = deepcopy(valid)
-    invalid_commit["typed_skip_basis_refs_by_stage"]["idea"] = [
+    invalid_commit["reuse_idea_set_ref"] = (
         "stage_commit_7cc9912b75374e7f9d24b788e0a1a24e"
-    ]
+    )
     assert not validator.is_valid(invalid_commit)
     invalid_outcome = deepcopy(valid)
-    invalid_outcome["typed_skip_basis_refs_by_stage"]["idea"] = [
-        str(valid["source_scientific_outcome_ref"])
-    ]
+    invalid_outcome["reuse_idea_set_ref"] = str(
+        _output("plan")["next_cycle_proposal"]["source_scientific_outcome_ref"]
+    )
     assert not validator.is_valid(invalid_outcome)
 
 
@@ -147,14 +167,13 @@ def test_autonomous_checkpoint_skip_basis_matches_ae_source_outcome_contract():
     variants = _reasoning_autonomous_checkpoint_schema(request)[
         "properties"
     ]["autonomous_scope"]["anyOf"]
-    plan_variant = next(
-        item for item in variants if item["properties"]["entry_stage"]["const"] == "plan"
+    new_variant = next(
+        item for item in variants if item["properties"]["mode"]["const"] == "new"
     )
-    idea_items = plan_variant["properties"][
-        "typed_skip_basis_refs_by_stage"
-    ]["properties"]["idea"]["items"]
-    assert "enum" not in idea_items
-    assert "pattern" not in idea_items
+    assert "typed_skip_basis_refs_by_stage" not in new_variant["properties"]
+    assert new_variant["properties"]["entry_stage"]["enum"] == [
+        "idea", "plan", "reasoning"
+    ]
 
     from test_public_reasoning_autonomous_checkpoint import _checkpoint
 
@@ -182,28 +201,53 @@ def test_autonomous_checkpoint_skip_basis_matches_ae_source_outcome_contract():
     checkpoint["autonomous_scope"]["typed_skip_basis_refs_by_stage"] = {
         "idea": [outcome_ref]
     }
-    provider_checkpoint = deepcopy(checkpoint)
-    causal_interpretation = provider_checkpoint["scientific_outcome"][
-        "causal_interpretation"
-    ]
-    for field in (
-        "target_commit_refs",
-        "changed_axis_fact_refs",
-        "held_fixed_fact_refs",
-        "provenance_refs",
-    ):
-        causal_interpretation.pop(field)
-    provider_checkpoint["scientific_outcome"]["research_synthesis"][
-        "current_question"
-    ].pop("prior_accepted_outcome_refs")
-    provider_checkpoint["scientific_outcome"]["notes"] = ""
+    provider_outcome = checkpoint["scientific_outcome"]
+    provider_checkpoint = {
+        "schema_ref": checkpoint["schema_ref"],
+        "scientific_outcome": {
+            "outcome_ref": outcome_ref,
+            "disposition": provider_outcome["disposition"],
+            "claim": provider_outcome["claim"],
+            "evidence": provider_outcome["evidence"],
+            "missing_evidence": provider_outcome["missing_evidence"],
+            "uncertainty_basis": provider_outcome["uncertainty_basis"],
+            "support_scope": provider_outcome["support_scope"],
+            "limitations": provider_outcome["limitations"],
+            "causal_interpretation": {
+                "attribution_basis_refs": provider_outcome["causal_interpretation"]["attribution_basis_refs"],
+                "statement": provider_outcome["causal_interpretation"]["statement"],
+                "confounders": provider_outcome["causal_interpretation"]["confounders"],
+            },
+            "research_synthesis": {
+                "cycle": {"impact": provider_outcome["research_synthesis"]["cycle"]["impact"]},
+                "current_question": {"progress": provider_outcome["research_synthesis"]["current_question"]["progress"]},
+                "parent_questions": provider_outcome["research_synthesis"]["parent_questions"],
+                "quest": {"impact": provider_outcome["research_synthesis"]["quest"]["impact"]},
+            },
+            "notes": "",
+        },
+        "autonomous_scope": {
+            "mode": "new",
+            "question_blueprint": checkpoint["autonomous_scope"]["question_blueprint"],
+            "entry_stage": "plan",
+        },
+    }
     Draft202012Validator(_reasoning_autonomous_checkpoint_schema(request)).validate(
         provider_checkpoint
     )
+    assembled = assemble_reasoning_authoritative_metadata(
+        provider_checkpoint,
+        frozen_research_context=request.context_pack["research_context"],
+        stage_run_request_ref=request.stage_request_ref,
+        foreground_epoch=request.foreground_epoch,
+    )
+    assert assembled["autonomous_scope"]["typed_skip_basis_refs_by_stage"] == {
+        "idea": [outcome_ref]
+    }
     validate_reasoning_skill_draft(
         request,
         ReasoningSkillDraft(
-            draft=checkpoint,
+            draft=assembled,
             primary_session_ref="native:reasoning",
             adapter_kind="test",
         ),
@@ -328,11 +372,15 @@ def test_ar_refuses_direct_bundle_before_recording_new_execution():
         )
 
 
-def test_historical_bundle_route_still_passes_immutable_content_validation():
-    # Policy belongs to new admission/activation, not verification of old hashes.
+def test_direct_bundle_route_is_rejected_by_stage_output_validation():
     request = _request()
+    with pytest.raises(ReasoningContractError, match="next_cycle_proposal_invalid"):
+        validate_reasoning_stage_output(
+            _output("bundle"), frozen_evidence_closure=list(request.frozen_evidence_closure),
+            frozen_research_context=request.context_pack["research_context"],
+        )
     assert validate_reasoning_stage_output(
-        _output("bundle"), frozen_evidence_closure=list(request.frozen_evidence_closure),
+        _output("reasoning"), frozen_evidence_closure=list(request.frozen_evidence_closure),
         frozen_research_context=request.context_pack["research_context"],
     )
 

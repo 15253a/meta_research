@@ -26,8 +26,10 @@ class _QuotaRunner(_ExitFailureRunner):
 
     def __call__(self, argv, prompt, timeout):
         result = super().__call__(argv, prompt, timeout)
-        return subprocess.CompletedProcess(argv, result.returncode,
+        completed = subprocess.CompletedProcess(argv, result.returncode,
             stdout=result.stdout + "\n" + json.dumps(self.event), stderr="")
+        completed.process_tree = getattr(result, "process_tree", None)
+        return completed
 
 
 @pytest.mark.parametrize("event,code", [

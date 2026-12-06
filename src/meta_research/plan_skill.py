@@ -6,15 +6,11 @@ from meta_research.idea_skill import stage_operation_input, stage_replacement_pr
 from meta_research.context_presentation import stage_context_json, stage_position_prompt, STAGE_CONTEXT_DELIVERY_GUIDANCE
 
 from dataclasses import dataclass, replace
-import hashlib
 from importlib.resources import files
 import json
 from pathlib import Path
-import re
 import subprocess
 from typing import Callable, Protocol, cast
-
-from jsonschema import Draft202012Validator
 
 from meta_research.codex_runtime import (
     CODEX_MODEL_REF,
@@ -25,9 +21,7 @@ from meta_research.idea_skill import (
     CodexIdeaSkillAdapter,
     IdeaSkillUnavailable,
     _DISABLED_CODEX_FEATURES,
-    _CODEX_JSON_OBJECT_STRING_MARKER,
     _compile_codex_output_schema,
-    _decode_codex_provider_output,
     _codex_harness_manifest,
     _file_sha256,
     _shared_codex_adapter_source_hash,
@@ -50,11 +44,6 @@ from meta_research.plan_contract import (
     validate_plan_review,
 )
 from meta_research.provider_supervisor import transport_key_hash
-from meta_research.root_workspace import _read_bytes
-from meta_research.sealed_provider_operations import (
-    _reject_non_finite_json_constant, _write_exclusive,
-)
-from meta_research.semantic_mcp import SemanticMcpError
 from meta_research.runtime_binding_compatibility import plan_bindings_compatible
 from meta_research.root_capabilities import merge_root_capability_bindings
 from meta_research.quest_drafting import (
@@ -333,9 +322,9 @@ def _plan_owner_rejection_prompt(request: PlanSkillRequest) -> str:
     if not request.owner_feedback:
         return ""
     revision_requirement = (
-        "必须实质改变 PlanDocument"
+        "请逐条审视并响应以下 Owner feedback，"
         if request.owner_rejection_kind == "domain"
-        else "必须修正被指出的 structured completion 问题"
+        else "必须修正被指出的 structured completion 问题，"
     )
     return (
         "\n这是 Owner rejection 后在同一根 Session 中的修订。"
@@ -391,9 +380,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         )
         _key_path, transport_key = self._transport_key()
         output_contracts = {
-            "plan-envelope-template": _plan_envelope_schema(
-                _schema_template_request(), workspace_submission=self._workspaces is not None
-            ),
+            "plan-envelope-template": _plan_envelope_schema(_schema_template_request()),
         }
         output_contracts = {
             name: _compile_codex_output_schema(schema)
@@ -480,40 +467,28 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         primary_prompt = (
             stage_position_prompt(request, "plan") + stage_replacement_prompt(request) + STAGE_CONTEXT_DELIVERY_GUIDANCE +
             f"{_plan_skill_instructions()}\n\n"
-            "Use research_graph.plan_evidence.page to browse further candidates and "
-            "research_memory.plan_evidence.read with the exact commit/version/hash/role to read content. "
             "Discovery pages are bounded indexes, not an exhaustive history or an adopted set. "
-            "Read exact sources before citing them, and preserve the adopted binding returned by the reader. "
+            "Read exact sources before citing them. "
             "Use research_memory.stage_context.read(source=...), research_graph.questions.page, "
             "research_graph.question_history.read, human_interaction.read, "
+            "research_graph.baselines.page, research_graph.formal_results.read, "
+            "research_graph.target_formal_results.read, "
             "and research_memory.content.read to discover and read "
-            "frozen stage inputs, same-Quest human input, earlier ScientificOutcome, or accepted AssetVersion relevant to this Plan. "
-            "Return the complete actually adopted set in selected_evidence_bindings, including sources "
-            "used only for ExperimentBrief.reuse_material_refs. You only need to supply evidence_ref: "
-            "on direct JSON output fill null for the 4 optional keys "
-            '({"evidence_ref": "ev:1", "source_kind": null, "source_ref": null, "source_binding": null, "reader": null}), '
-            "or in plan_candidate.json write only "
-            '{"evidence_ref": "ev:1"} '
-            "and the assembly layer will backfill the authoritative Owner binding; "
-            "supplying the reader's exact verbatim selected_evidence_binding "
-            "{evidence_ref, source_kind, source_ref, source_binding, reader} (with {operation, args} or {operation_id, arguments}) also remains accepted. "
+            "frozen stage inputs, same-Quest human input, earlier ScientificOutcome, TargetCommit, "
+            "or accepted AssetVersion relevant to this Plan. "
+            "Return the complete actually adopted set in selected_evidence_bindings as "
+            '[{"evidence_ref": "<EvidenceRef>"}]; the assembly layer will backfill the authoritative '
+            "Owner binding and align adopted TargetCommits in evidence_accounting. "
             "The source kind is TargetCommit, HumanInput, ScientificOutcome, AssetVersion or LiteratureSnapshot. "
             "Use its evidence_ref in coverage.evidence_uses with the supported claim and support boundary. "
             "Preserve human input scope and distinguish reported opinion from observation or assessment. "
-            "Before returning the final Plan, browse relevant current-question evidence "
-            "with research_graph.plan_evidence.page or RG indexes as needed. "
-            "For any accepted TargetCommit that supports a current obligation, include the precise binding in "
-            "selected_evidence_bindings and evidence_reuse_set. "
-            "evidence_accounting is optional (pass null or omit unless you want to record explicit dispositions "
-            "for specific TargetCommits); any supplied entry uses {evidence_ref, target_commit_ref, status, reason} "
-            "with status in adopted, considered, deferred or not_used, and adopted must agree with selected_evidence_bindings. "
-            "The adapter preserves the complete set unchanged in source_bindings.selected_evidence_bindings. "
-            "There is no adoption count tied to a discovery page. Briefs may leave documented gaps "
-            "unarranged; explain the insufficiency, reason and limits without claiming them complete. "
-            "Never invent receipt/hash fields or copy a discovery summary as an EvidenceRef. "
+            "evidence_accounting is required (pass null unless recording explicit "
+            "considered, deferred or not_used dispositions for specific TargetCommits); each supplied item "
+            "uses {evidence_ref, status, reason} with status in considered, deferred or not_used. "
+            "Briefs may leave documented gaps unarranged; explain the insufficiency, reason and limits "
+            "without claiming them complete. Never invent receipt/hash fields or copy a discovery "
+            "summary as an EvidenceRef. "
             "在当前原根中连续完成研究、独立审阅和修订后再交回最终完整候选。"
-            "自主委派原生子智能体读取完整草稿和必要依据，聚合其独立反馈并修订；"
-            "由根负责最终判断，不为等待系统下一回合而提前交回草稿。"
             "你是 Plan 主 Agent。进展消息可用短句说明当前工作。只在最终答复中返回 {\"plan\": ...}，其中 plan 是完整、"
             "自洽且可由 Owner 验证的 PlanDocument 候选。必须从 accepted Question "
             "选择本 Cycle 承担的 AnswerContract obligations，逐已选 obligation 交代实际相关的 Idea 候选，只引用经过 Owner 核验的精确 EvidenceRef；按需读取 ContextPack "
@@ -521,8 +496,8 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             "FormalPlan identity、Owner receipt、StageCommit、Bundle Run、Target、DAG、"
             "Worker 或 Provider。\n"
             "AcceptedQuestionBinding 和完整 IdeaSet 都是冻结输入；不得用 latest、"
-            "猜测或搜索结果替换。answer_contract_hash 由适配器根据最终合同内容"
-            "计算，不要返回该字段。"
+            "猜测或搜索结果替换。system 字段（schema_ref/kind/question_ref/idea_set_ref/"
+            "context_pack_ref/answer_contract_hash）由适配器自动补全。\n"
             f"{lineage}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"cycle_ref={request.cycle_ref}\n"
@@ -531,8 +506,6 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             f"context_pack_ref={request.context_pack_ref}\n"
             f"context_pack_hash={request.context_pack_hash}\n"
             + goal_guidance + "\n"
-            "AcceptedQuestionBinding="
-            f"{canonical_json(request.context_pack['accepted_question_binding'])}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             f"完整 IdeaSet={canonical_json(request.accepted_idea_set)}\n"
             f"provider_context_view={stage_context_json('plan', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
@@ -544,15 +517,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             f"context_pack_ref={request.context_pack_ref}\n"
             "如缺少完成本次修正所需的材料，沿此冻结引用定向补读。\n"
         )
-        workspace_submission = request.job_ref is not None and self._workspaces is not None
-        if workspace_submission:
-            primary_prompt += (
-                '\n最终候选可以直接按输出合同返回，也可将完整 PlanDocument 正文写入当前 Plan 工作区的 '
-                'plan_candidate.json。文件也接受 {"plan": <完整 PlanDocument>}。用 sha256sum plan_candidate.json '
-                '读取原始字节摘要，最终只返回 {"plan":{"file_sha256":"<64 位小写摘要>"}}。'
-                '交回前可用角色 references/contract.md 中的只读示例核对正文和 Brief 引用的来源。'
-            )
-        schema = _plan_envelope_schema(request, workspace_submission=workspace_submission)
+        schema = _plan_envelope_schema(request)
         recovered = self._recover_replaced_primary(request, schema)
         original_invocation = None
         if recovered is None:
@@ -576,18 +541,6 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         # Collaboration trace is advisory provenance.  Acceptance is based on
         # the sealed PlanDocument and the Skill-defined domain validator.
         plan_value = primary_output.get("plan")
-        if isinstance(plan_value, dict) and set(plan_value) == {"file_sha256"}:
-            try:
-                plan_value = self._read_submitted_plan(
-                    request, plan_value["file_sha256"], original_invocation=original_invocation,
-                )
-            except PlanSkillContractError as error:
-                raise self._sealed_result_failure(
-                    job_ref=request.job_ref, operation_name="primary", native_session_ref=primary_session,
-                    failure_code="plan_primary_result_contract_invalid", detail_code=str(error),
-                    rejected_candidate=primary_output,
-                    diagnostic=error.diagnostic,
-                ) from error
         if not isinstance(plan_value, dict):
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
@@ -624,72 +577,6 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         return self._recover_replaced_stage_operation(
             request, stage="plan", schema=schema,
         )
-
-    def _read_submitted_plan(
-        self, request: PlanSkillRequest, digest: object, *, original_invocation: dict[str, object] | None = None,
-    ) -> dict[str, object]:
-        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise PlanSkillContractError("plan_candidate_file_sha256_invalid")
-        if not request.job_ref or self._workspaces is None:
-            raise PlanSkillContractError("plan_candidate_file_workspace_unavailable")
-        operation = self._workspace / "provider-operations" / canonical_hash({"job_ref": request.job_ref}) / "primary"
-        snapshot = operation / "submitted-plan.json"
-        if not snapshot.exists():
-            binding = self._workspace_binding(
-                run_ref=request.run_ref, attempt_ref=request.attempt_ref, root_session_ref=request.root_session_ref,
-                fence_ref=request.fence_ref, runtime_binding_hash=canonical_hash(request.runtime_binding.as_dict()),
-            )
-            if binding is None:
-                raise PlanSkillContractError("plan_candidate_file_workspace_unavailable")
-            if original_invocation is not None and original_invocation.get("workspace_binding") != binding.seal():
-                raise PlanSkillUnavailable("codex_operation_identity_conflict")
-            try:
-                content = _read_bytes(binding.directory, "plan_candidate.json")
-            except SemanticMcpError as error:
-                raise PlanSkillContractError("plan_candidate_file_" + error.code) from error
-            if len(content) > PROVIDER_RESULT_MAX_BYTES:
-                raise PlanSkillContractError("plan_candidate_file_too_large")
-            if hashlib.sha256(content).hexdigest() != digest:
-                raise PlanSkillContractError("plan_candidate_file_sha256_mismatch")
-            try:
-                _write_exclusive(snapshot, content.decode("utf-8"))
-            except UnicodeDecodeError as error:
-                raise PlanSkillContractError("plan_candidate_file_utf8_invalid") from error
-            except OSError as error:
-                raise PlanSkillUnavailable("codex_operation_spool_unavailable") from error
-        try:
-            content = _read_bytes(operation, snapshot.name)
-        except SemanticMcpError as error:
-            raise PlanSkillUnavailable("codex_operation_spool_invalid") from error
-        if len(content) > PROVIDER_RESULT_MAX_BYTES or hashlib.sha256(content).hexdigest() != digest:
-            raise PlanSkillUnavailable("codex_operation_spool_invalid")
-        schema = _plan_envelope_schema(request)
-        file_schema = _compile_codex_output_schema(schema)
-        # The provider requires all properties on the wire. A written Brief
-        # may omit its reuse list, a written Plan may omit optional evidence_accounting,
-        # and each selected_evidence_bindings item may supply only evidence_ref.
-        plan_obj = file_schema["properties"]["plan"]
-        plan_obj["required"] = [name for name in plan_obj["required"] if name != "evidence_accounting"]
-        binding_item = plan_obj["properties"]["selected_evidence_bindings"]["items"]
-        binding_item["required"] = ["evidence_ref"]
-        brief = plan_obj["properties"]["experiment_briefs"]["items"]
-        brief["required"] = [name for name in brief["required"] if name != "reuse_material_refs"]
-        validator = Draft202012Validator(file_schema)
-        try:
-            value = json.loads(
-                content, object_pairs_hook=_unique_plan_fields,
-                parse_constant=_reject_non_finite_json_constant,
-            )
-            if isinstance(value, dict) and value.get("kind") == "PlanDocument":
-                value = {"plan": value}
-            _encode_file_binding_objects(value)
-            if not validator.is_valid(value):
-                raise PlanSkillContractError("plan_candidate_file_schema_invalid")
-            return cast(dict[str, object], _decode_codex_provider_output(value, schema)["plan"])
-        except PlanSkillContractError:
-            raise
-        except (ValueError, RecursionError, PlanSkillUnavailable) as error:
-            raise PlanSkillContractError("plan_candidate_file_encoding_invalid") from error
 
     @resource_preparation
     def finalize_draft(
@@ -789,7 +676,6 @@ def _plan_skill_resources() -> dict[str, str]:
             "references/owner-operations.md",
             package / "references" / "owner-operations.md",
         ),
-        ("references/tool-contracts.md", package / "references" / "tool-contracts.md"),
     )
     try:
         prepare_cycle_role_resources()
@@ -810,8 +696,7 @@ def _plan_skill_instructions(*, binding_identity_root: str | None = None) -> str
             "plan_stage", binding_identity_root=binding_identity_root)
         + "\nHarness maintains this role's research method. Read references/contract.md when "
         "forming obligations, coverage or Briefs; read references/owner-operations.md for sources, "
-        "handoff and feedback; read references/tool-contracts.md for tool arguments and current "
-        "capabilities. Resolve links relative to the source directory."
+        "handoff and feedback. Resolve links relative to the source directory."
     )
 
 
@@ -846,59 +731,13 @@ def _schema_template_request() -> PlanSkillRequest:
     )
 
 
-def _plan_envelope_schema(
-    request: PlanSkillRequest, *, workspace_submission: bool = False,
-) -> dict[str, object]:
-    plan = _plan_document_schema(request)
-    if workspace_submission:
-        plan = {
-            "description": (
-                "Use null for progress. In the final answer, submit the complete PlanDocument "
-                "or file_sha256 for plan_candidate.json containing that document or its full Plan envelope."
-            ),
-            "anyOf": [
-                {"type": "null"},
-                {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["file_sha256"],
-                    "properties": {"file_sha256": {"type": "string", "minLength": 64, "maxLength": 64}},
-                },
-                plan,
-            ],
-        }
+def _plan_envelope_schema(request: PlanSkillRequest) -> dict[str, object]:
     return {
         "type": "object",
         "additionalProperties": False,
-        "properties": {"plan": plan},
+        "properties": {"plan": _plan_document_schema(request)},
         "required": ["plan"],
     }
-
-
-def _unique_plan_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate plan field")
-    return result
-
-
-def _encode_file_binding_objects(envelope: object) -> None:
-    """Let a Plan file use the binding objects returned by the content reader."""
-    plan = envelope.get("plan") if isinstance(envelope, dict) else None
-    bindings = plan.get("selected_evidence_bindings") if isinstance(plan, dict) else None
-    if not isinstance(bindings, list):
-        return
-    for binding in bindings:
-        if not isinstance(binding, dict):
-            continue
-        if isinstance(binding.get("source_binding"), dict):
-            binding["source_binding"] = canonical_json(binding["source_binding"])
-        reader = binding.get("reader")
-        if isinstance(reader, dict):
-            if isinstance(reader.get("args"), dict):
-                reader["args"] = canonical_json(reader["args"])
-            if isinstance(reader.get("arguments"), dict):
-                reader["arguments"] = canonical_json(reader["arguments"])
 
 
 
@@ -986,17 +825,10 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "schema_ref": {"const": PLAN_DOCUMENT_SCHEMA_REF},
-            "kind": {"const": "PlanDocument"},
-            "question_ref": {"const": request.question_ref},
-            "idea_set_ref": {"const": request.idea_set_ref},
-            "context_pack_ref": {"const": request.context_pack_ref},
             "answer_contract": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "source_question_ref": {"const": request.question_ref},
-                    "source_idea_set_ref": {"const": request.idea_set_ref},
                     "obligations": {
                         "type": "array",
                         "minItems": 1,
@@ -1005,8 +837,6 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
                     },
                 },
                 "required": [
-                    "source_question_ref",
-                    "source_idea_set_ref",
                     "obligations",
                 ],
             },
@@ -1078,11 +908,6 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
             },
         },
         "required": [
-            "schema_ref",
-            "kind",
-            "question_ref",
-            "idea_set_ref",
-            "context_pack_ref",
             "answer_contract",
             "coverage",
             "experiment_briefs",
@@ -1091,46 +916,14 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
 
     schema["properties"]["notes"] = {"type": "string"}
     schema["required"].append("notes")
-    # Owner bindings vary by source type. Reuse the existing canonical-object
-    # transport rather than imposing a second field allowlist on those bindings.
-    domain_object = {_CODEX_JSON_OBJECT_STRING_MARKER: {
-        "max_collection_items": PROVIDER_RESULT_MAX_BYTES,
-        "max_depth": 64, "max_integer_abs": 2**63 - 1,
-        "max_nodes": PROVIDER_RESULT_MAX_BYTES,
-        "max_serialized_bytes": PROVIDER_RESULT_MAX_BYTES,
-        "max_string_bytes": PROVIDER_RESULT_MAX_BYTES,
-    }}
-    binding_properties = {
-        "evidence_ref": text,
-        "source_kind": {
-            "type": ["string", "null"],
-            "enum": [
-                "TargetCommit", "HumanInput", "ScientificOutcome", "AssetVersion", "LiteratureSnapshot", None,
-            ],
-        },
-        "source_ref": {"anyOf": [{"type": "null"}, text]},
-        "source_binding": {"anyOf": [{"type": "null"}, domain_object]},
-        "reader": {
-            "anyOf": [
-                {"type": "null"},
-                {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"operation": text, "args": domain_object},
-                    "required": ["operation", "args"],
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"operation_id": text, "arguments": domain_object},
-                    "required": ["operation_id", "arguments"],
-                },
-            ],
-        },
-    }
     schema["properties"]["selected_evidence_bindings"] = {
-        "type": "array", "items": {"type": "object", "additionalProperties": False,
-            "properties": binding_properties, "required": list(binding_properties)},
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"evidence_ref": text},
+            "required": ["evidence_ref"],
+        },
     }
     schema["required"].append("selected_evidence_bindings")
     schema["properties"]["evidence_accounting"] = {
@@ -1143,13 +936,12 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
                     "additionalProperties": False,
                     "properties": {
                         "evidence_ref": text,
-                        "target_commit_ref": text,
                         "status": {"type": "string", "enum": [
-                            "adopted", "considered", "deferred", "not_used",
+                            "considered", "deferred", "not_used",
                         ]},
                         "reason": text,
                     },
-                    "required": ["evidence_ref", "target_commit_ref", "status", "reason"],
+                    "required": ["evidence_ref", "status", "reason"],
                 },
             },
         ],
@@ -1163,6 +955,16 @@ def _with_derived_answer_contract_hash(
 ) -> dict[str, object]:
     if request is not None:
         plan = dict(plan)
+        plan.setdefault("schema_ref", PLAN_DOCUMENT_SCHEMA_REF)
+        plan.setdefault("kind", "PlanDocument")
+        plan.setdefault("question_ref", request.question_ref)
+        plan.setdefault("idea_set_ref", request.idea_set_ref)
+        plan.setdefault("context_pack_ref", request.context_pack_ref)
+        if isinstance(plan.get("answer_contract"), dict):
+            normalized_input_contract = dict(plan["answer_contract"])
+            normalized_input_contract.setdefault("source_question_ref", request.question_ref)
+            normalized_input_contract.setdefault("source_idea_set_ref", request.idea_set_ref)
+            plan["answer_contract"] = normalized_input_contract
         if "evidence_accounting" in plan and plan["evidence_accounting"] is None:
             plan.pop("evidence_accounting")
         coverage = plan.get("coverage")
@@ -1230,6 +1032,16 @@ def _with_derived_answer_contract_hash(
                 quest_ref=quest_ref,
             )
         plan["source_bindings"] = source
+        if "evidence_accounting" in plan:
+            from meta_research.plan_evidence_assembly import _align_evidence_accounting
+
+            _align_evidence_accounting(
+                plan,
+                source.get("selected_evidence_bindings", []),
+                frozen_catalog=frozen_list,
+                research_graph=None,
+                quest_ref=quest_ref,
+            )
     answer_contract = plan.get("answer_contract")
     if not isinstance(answer_contract, dict):
         return plan

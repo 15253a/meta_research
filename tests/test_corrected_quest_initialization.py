@@ -28,6 +28,7 @@ from meta_research.quest_drafting import (
     IntentTurnResult,
 )
 from meta_research.web import create_app
+from provider_supervisor_support import closed_tree_fixture
 
 
 QUESTION = {
@@ -348,8 +349,14 @@ class ClaimToSpawnBarrierRunner:
         return self._run("unscoped", argv)
 
     def run_job(
-        self, job_ref: str, argv: list[str], input_text: str, timeout: float
+        self,
+        job_ref: str,
+        argv: list[str],
+        input_text: str,
+        timeout: float,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        del environment
         return self._run(job_ref, argv)
 
     def _run(
@@ -364,7 +371,9 @@ class ClaimToSpawnBarrierRunner:
             self.spawned_refs.append(job_ref)
         result_path = Path(argv[argv.index("--output-last-message") + 1])
         result_path.write_text(json.dumps(self._result), encoding="utf-8")
-        return subprocess.CompletedProcess(argv, 0, stdout=self._stdout, stderr="")
+        completed = subprocess.CompletedProcess(argv, 0, stdout=self._stdout, stderr="")
+        completed.process_tree = closed_tree_fixture()
+        return completed
 
     def cancel_job(self, job_ref: str) -> None:
         with self._lock:
@@ -974,6 +983,7 @@ def test_cancel_fences_a_claimed_proposal_before_provider_spawn(
         intent_drafting_provider=adapter,
         host_compute_probe=DeterministicProbe(),
     )
+    runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8765")
     hc = runtime.owners.human_collaboration
     worker: threading.Thread | None = None
     try:
@@ -1054,6 +1064,7 @@ def test_confirm_fences_a_claimed_intent_turn_before_provider_spawn(
         intent_drafting_provider=intent_adapter,
         host_compute_probe=DeterministicProbe(),
     )
+    runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8765")
     hc = runtime.owners.human_collaboration
     worker: threading.Thread | None = None
     try:
@@ -1807,9 +1818,9 @@ def test_public_v2_rejects_unverifiable_material_binding_before_persisting_it(
             )
 
             assert rejected.status_code == 409
-            assert rejected.json()["detail"] == {
-                "code": "accepted_material_bindings_invalid"
-            }
+            detail = rejected.json()["detail"]
+            assert detail["code"] == "accepted_material_bindings_invalid"
+            assert detail["error_contract"]["code"] == "accepted_material_bindings_invalid"
             current = client.get(
                 f"/api/v1/quest-initializations/{opened['initialization_id']}"
             ).json()

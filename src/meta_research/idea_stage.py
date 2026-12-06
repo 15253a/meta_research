@@ -450,6 +450,10 @@ class IdeaStageWorker:
         completion_rejection = run.completion_rejection
         decision: IdeaOutcomeDecision | None = None
         predecessor_hash: str | None = None
+        from meta_research.idea_skill import enrich_replacement_context_with_rg_rejection
+        replacement_context = self._agent_runtime.query_stage_native_replacement_context(
+            run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref
+        )
         if (predecessor is None) != (rejection is None):
             raise OwnerConflict("rejection_lineage_incomplete")
         if predecessor is not None and rejection is not None:
@@ -465,7 +469,7 @@ class IdeaStageWorker:
                 or decision.attempt_ref != predecessor.attempt_ref
                 or decision.fence_ref != predecessor.fence_ref
                 or not decision.feedback
-                or run.native_session_ref is None
+                or (run.native_session_ref is None and replacement_context is None)
             ):
                 raise OwnerConflict("rejection_lineage_invalid")
             predecessor_hash = material_outcome_hash(predecessor.outcome)
@@ -544,8 +548,12 @@ class IdeaStageWorker:
             human_collaboration=self._human_collaboration,
         )
         skill_request = IdeaSkillRequest(
-            native_replacement_context=self._agent_runtime.query_stage_native_replacement_context(
-                run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref),
+            native_replacement_context=enrich_replacement_context_with_rg_rejection(
+                replacement_context,
+                decision=decision,
+                submission_ref=None if predecessor is None else predecessor.submission_ref,
+                query_decision=self._research_graph.query_idea_outcome_decision,
+            ),
             stage_request_ref=request.request_ref,
             question_ref=current.question.question_ref,
             context_pack_ref=request.context_pack_ref,

@@ -38,6 +38,7 @@ def test_stage_cancel_resume_keeps_completed_target_and_five_originals(tmp_path)
     runtime = _reasoning_runtime(root, reasoning_skill=provider,
         idea_skill=_MultiRunIdeaSkill(), plan_skill=_MultiRunPlanSkill(no_gap=False),
         bundle_skill=_CurrentBindingBundleSkill())
+    runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8999")
     provider.configure_resident_mcp_endpoint("http://127.0.0.1:8999")
     worker = None
     try:

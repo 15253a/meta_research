@@ -61,7 +61,7 @@ def test_automatic_discovery_preserves_nested_dataset_boundary_and_all_other_byt
         path = tmp_path / f"outputs/data/other-{index}/retained.txt"
         path.parent.mkdir(parents=True)
         path.write_text(str(index))
-    document = {"metrics": {}, "dataset_candidates": [_candidate()]}
+    document = {"metrics": {"rows": 1}, "dataset_candidates": [_candidate()]}
     (tmp_path / "outputs/result.json").write_text(canonical_json(document), encoding="utf-8")
     handle = SimpleNamespace(target_ref="target:dataset-boundary", target_run_ref="run:dataset-boundary")
     final_text = "Acquired the selected dataset release and retained other work."
@@ -213,8 +213,7 @@ def test_overlapping_dataset_declarations_request_correction_instead_of_unchange
 
     assert failure.value.code == "target_root_commit_domain_invalid"
     feedback = failure.value.feedback.lower()
-    assert "overlap" in feedback
-    assert "keep dataset_candidates unchanged" not in feedback
+    assert "exact retained artifact" in feedback
     assert DATASET_PATH in failure.value.feedback
 
 

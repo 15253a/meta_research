@@ -49,7 +49,6 @@ class ProtectedCreation:
     def __init__(self, owner, binding, inputs, operation_ref):
         identity = canonical_hash({"workspace_ref": binding.location.workspace_ref,
                                    "root_session_ref": binding.location.root_session_ref})
-        self.runtime = None
         self.work_root = (owner._bases["companion"] / "creation-work" / identity).absolute()
         resolved_work_root = self.work_root.resolve()
         for item in inputs.references:
@@ -88,7 +87,7 @@ class ProtectedCreation:
         from meta_research.root_resident_mcp import RootResidentMcpAccess
         if self._terminal or self.owner._creation_gateway is None or self.owner._creation_endpoint is None:
             raise OwnerConflict("creation_material_channel_unavailable")
-        operations = (*TOOL_DISCOVERY_OPERATION_IDS, *CREATION_MATERIAL_OPERATION_IDS, *extra_operations)
+        operations = (*TOOL_DISCOVERY_OPERATION_IDS, *CREATION_MATERIAL_OPERATION_IDS, "effects.reconcile", *extra_operations)
         connection, _ = self.owner._creation_gateway.issue_channel(
             run_ref=self.operation.operation_ref, attempt_ref=self.operation.operation_ref,
             root_session_ref=self.operation.binding.location.root_session_ref,
@@ -141,24 +140,9 @@ class ProtectedCreation:
             "historical": True, "inherited_literature": self.read_inherited_literature}
 
     def completed_handoff(self):
-        if self.runtime is not None:
-            outcome = self.runtime.request_stop()
-            if not outcome["descendants_ended"] or outcome["status"] not in {"completed", "stopped"}:
-                raise OwnerConflict("protected_creation_unknown_outcome")
         self._executed = True
-
-    def run(self, call):
-        if self._terminal:
-            raise OwnerConflict("creation_work_closed")
-        if self.runtime is None:
-            raise OwnerConflict("protected_creation_runtime_unavailable")
-        completed = self.runtime.run(call)
-        self._executed = True
-        return completed
 
     def request_stop(self):
-        if self.runtime is not None:
-            return self.runtime.request_stop()
         return {"status": "completed" if self._executed else "stopped", "descendants_ended": True}
 
     @contextmanager
@@ -391,103 +375,3 @@ class ProtectedCreation:
             self.owner._creation_channels.pop(hashlib.sha256(self._token.encode()).hexdigest(), None)
             self.owner._creation_gateway.revoke_channel(self._token)
             self._token = None
-
-
-class ProtectedCreationRunner:
-    runtime_conditions = (
-        "This actual creation runtime is Linux x86_64 in a private filesystem. "
-        "Native parent and delegated children, shell, HOME, caches and outputs share that boundary. "
-        "External originals are unreadable as host paths; use the granted bounded material discover/read/copy tools. "
-        "Only explicit /bin/node and Python3.12 standard-library light programs are supplied. "
-        "Tk GUI, third-party Python scientific packages and implicit Node process.execPath self-spawn are unsupported. "
-        "An unsupported command fails here; there is no host execution fallback. "
-        "Keep edits and output in this operation's declared work directory."
-    )
-
-    def __init__(self, work, *, read_only_inputs=(), environment=None, input_layout_root=None):
-        self.work = work
-        self.read_only_inputs = tuple(read_only_inputs)
-        self.input_layout_root = input_layout_root
-        self.environment = dict(environment or {})
-        self._stop_requested = False
-
-    def run_job(self, job_ref, argv, prompt, timeout_seconds, environment=None):
-        return self._run_job(job_ref, argv, prompt, timeout_seconds, environment)
-
-    def run_streaming_job(self, job_ref, argv, prompt, timeout_seconds, stdout_path,
-                          environment=None, *, stdout_max_bytes=64 * 1024 * 1024):
-        return self._run_job(job_ref, argv, prompt, timeout_seconds, environment,
-                             stdout_path=stdout_path, stdout_max_bytes=stdout_max_bytes)
-
-    def _run_job(self, job_ref, argv, prompt, timeout_seconds, environment=None, *,
-                 stdout_path=None, stdout_max_bytes=64 * 1024 * 1024):
-        from meta_research.idea_skill import IdeaSkillUnavailable
-        from meta_research.protected_creation_runtime import NativeCreationCall, ProtectedCreationError
-        if job_ref != self.work.operation.operation_ref:
-            raise IdeaSkillUnavailable("creation_operation_identity_invalid")
-        slots = {}
-        for option in ("--output-schema", "--output-last-message"):
-            if argv.count(option) != 1:
-                raise IdeaSkillUnavailable("creation_native_handoff_invalid")
-            index = argv.index(option)
-            if index + 1 == len(argv):
-                raise IdeaSkillUnavailable("creation_native_handoff_invalid")
-            slots[option] = Path(argv[index + 1])
-        if stdout_path is not None and (
-            Path(stdout_path) != slots["--output-schema"].with_name("stdout.jsonl")
-            or slots["--output-schema"].parent != slots["--output-last-message"].parent
-        ):
-            raise IdeaSkillUnavailable("creation_native_handoff_invalid")
-        try:
-            with (_private_stdout(Path(stdout_path)) if stdout_path is not None else nullcontext(None)) as stream:
-                def write_stdout(chunk):
-                    pending = memoryview(chunk)
-                    while pending:
-                        written = stream.write(pending)
-                        if not written:
-                            raise OSError("creation stdout write failed")
-                        pending = pending[written:]
-                completed = self.work.run(NativeCreationCall(tuple(argv), prompt, timeout_seconds,
-                    {**self.environment, **(environment or {})},
-                    (*self.read_only_inputs, slots["--output-schema"]), (slots["--output-last-message"],),
-                    None if stream is None else write_stdout, stdout_max_bytes,
-                    input_layout_root=self.input_layout_root))
-                if stream is not None:
-                    os.fsync(stream.fileno())
-            if self._stop_requested and completed.returncode != 0:
-                raise IdeaSkillUnavailable("codex_cli_stopped")
-            return completed
-        except ProtectedCreationError as error:
-            raise IdeaSkillUnavailable(error.code) from error
-
-        except OSError as error:
-            raise IdeaSkillUnavailable("codex_cli_io_unavailable") from error
-
-    def cancel_job(self, job_ref):
-        if job_ref != self.work.operation.operation_ref:
-            return {"status": "not_running", "descendants_ended": False}
-        self._stop_requested = True
-        return self.work.request_stop()
-
-
-@contextmanager
-def _private_stdout(path):
-    from meta_research.idea_skill import IdeaSkillUnavailable
-
-    with owned_directory(path.parent) as parent:
-        try:
-            details = os.fstat(parent)
-            if details.st_uid != 0 or details.st_mode & 0o022:
-                raise IdeaSkillUnavailable("codex_operation_spool_invalid")
-            descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                 0o600, dir_fd=parent)
-            with os.fdopen(descriptor, "wb", buffering=0) as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                details = os.fstat(stream.fileno())
-                if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or details.st_nlink != 1:
-                    raise IdeaSkillUnavailable("codex_operation_spool_invalid")
-                yield stream
-        except FileExistsError as error:
-            raise IdeaSkillUnavailable("codex_operation_spool_invalid") from error
-        except OSError as error:
-            raise IdeaSkillUnavailable("codex_cli_io_unavailable") from error

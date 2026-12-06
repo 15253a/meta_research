@@ -173,22 +173,11 @@ def _outcome() -> dict[str, object]:
                 "candidate_key": "topology",
                 "direction": "比较拓扑一致性与像素重建。",
                 "rationale": "两类目标函数具有不同的结构偏置。",
-                "assumptions": ["受控增强保持形态拓扑。"],
-                "risks": ["约束可能保留传感器伪影。"],
                 "evidence_boundary": {
                     "accepted_evidence_refs": ["asset-1"],
                     "supported": "材料限定了低照度场景。",
                     "inferred": "拓扑约束可能改善形态保真。",
                     "unknown": "跨设备稳健性未知。",
-                },
-                "falsification_hint": {
-                    "test": "比较形态召回率。",
-                    "would_refute": "召回率未改善。",
-                },
-                "material_difference": {
-                    "from_history": "历史中没有同一机制。",
-                    "from_peers": "干预轴是拓扑一致性。",
-                    "plan_commitment_change": "Plan 比较两类目标函数。",
                 },
             }
         ],
@@ -1047,8 +1036,64 @@ def test_research_graph_rejects_question_restatement_with_unicode_punctuation(
             content=content,
             execution_receipt=execution.receipt,
         )
-        assert decision.decision == "rejected"
-        assert decision.reason_code == "question_direction_restatement"
+        # RG no longer rejects semantic direction restatements; agent judgment owns semantic quality.
+        assert decision.decision == "accepted"
+
+        # RG still deterministically rejects unresolved/foreign evidence refs on v4 context packs.
+        v4_completed = _confirm_question_with_prefix(runtime, "rg-v4-scope-check")
+        runtime.idea_stage.start("rg-v4-scope-check-start")
+        v4_question = runtime.owners.research_graph.query_question(
+            v4_completed["initialization_id"]
+        )
+        assert v4_question is not None
+        v4_request = runtime.owners.advancement_engine.query_idea_stage_request(
+            v4_completed["cycle_ref"]
+        )
+        assert v4_request is not None
+        v4_run = runtime.owners.agent_runtime.query_idea_stage_run(
+            v4_request.request_ref
+        )
+        assert v4_run is not None
+        v4_question_content = runtime.owners.research_memory.read_question_content(
+            v4_question.content_ref,
+            v4_question.content_hash,
+        )
+        bad_outcome = _bound_outcome(v4_question.question_ref, v4_request.context_pack_ref)
+        bad_outcome["candidates"][0]["evidence_boundary"]["accepted_evidence_refs"] = [  # type: ignore[index]
+            "asset_version_unresolved_rg_check"
+        ]
+        bad_execution = _record_direct_execution(
+            runtime,
+            run_ref=v4_run.run_ref,
+            attempt_ref=v4_run.attempt_ref,
+            fence_ref=v4_run.fence_ref,
+            submission_ref="rg-v4-scope-check-submission",
+            native_session_ref="rg-v4-scope-check-native",
+            runtime_binding=v4_run.runtime_binding,
+            outcome=bad_outcome,
+            reviewed_draft=bad_outcome,
+            review=_review(canonical_hash(bad_outcome)),
+            idempotency_key="rg-v4-scope-check-execution",
+        )
+        bad_content = runtime.owners.research_memory.accept_idea_outcome_content(
+            request_ref=v4_request.request_ref,
+            run_ref=v4_run.run_ref,
+            attempt_ref=v4_run.attempt_ref,
+            fence_ref=v4_run.fence_ref,
+            submission_ref=bad_execution.submission_ref,
+            outcome=bad_execution.outcome,
+            reviewed_draft=bad_execution.reviewed_draft,
+            review=bad_execution.review,
+            execution_receipt=bad_execution.receipt,
+        )
+        bad_decision = runtime.owners.research_graph.decide_idea_outcome(
+            accepted_question=v4_question.as_binding(),
+            question_content=v4_question_content,
+            content=bad_content,
+            execution_receipt=bad_execution.receipt,
+        )
+        assert bad_decision.decision == "rejected"
+        assert bad_decision.reason_code == "asset_quest_scope_invalid"
     finally:
         runtime.close()
 
@@ -1120,7 +1165,7 @@ def test_advancement_engine_completes_an_accepted_no_viable_candidate(
         foreground = engine.query_foreground(completed["quest_ref"])
         assert foreground is not None
         with pytest.raises(
-            OwnerConflict, match="stage_disposition_execution_required"
+            OwnerConflict, match="stage_commit_disposition_invalid"
         ):
             engine.commit_stage_disposition(
                 cycle_ref=completed["cycle_ref"],
@@ -1307,10 +1352,7 @@ def test_rejection_successor_requires_materially_changed_outcome(
             candidate["candidate_key"] = "cosmetic-new-identity"  # type: ignore[index]
             candidate["direction"] = f"{candidate['direction']} ！？"  # type: ignore[index]
         elif successor_kind == "recommendation":
-            successor["recommendation"] = {
-                "note": "只改变 advisory recommendation 文本。",
-                "binding": False,
-            }
+            successor["recommendation"] = "只改变 advisory recommendation 文本。"
         with pytest.raises(
             OwnerConflict,
             match="attempt_successor_outcome_unchanged",

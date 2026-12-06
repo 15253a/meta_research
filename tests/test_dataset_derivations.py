@@ -5,8 +5,7 @@ import pytest
 from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict
-from meta_research.semantic_mcp import SemanticMcpGateway
-from meta_research.semantic_owner_gateway import _dataset_operations
+from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
 from test_research_datasets import runtime, _asset, _dataset, _quest, _version
 from test_dataset_effect_scope_recovery import _scope, _channel, _call
 
@@ -95,8 +94,14 @@ def test_data_derivation_tool_replays_after_root_recovery_and_rejects_wrong_ques
             version["asset_bindings"][0]["version_ref"]).as_binding()
         graph.accept_asset_role(binding=binding, role="quest_source_material",
             quest_ref=question.quest_ref, idempotency_key="derive-origin:" + binding.version_ref)
-    gateway = SemanticMcpGateway(_dataset_operations(graph, agent))
-    scope = _scope(runtime, quest_ref=question.quest_ref)
+    gateway = create_semantic_owner_gateway(
+        research_graph=graph,
+        agent_runtime=agent,
+        advancement_engine_snapshot=lambda: {},
+        research_memory_snapshot=lambda: {},
+        human_collaboration_snapshot=lambda: {},
+    )
+    scope = _scope(runtime, quest_ref=question.quest_ref, root_kind="idea")
     old = _channel(gateway, scope)
     args = dict(effect_id="keep-annotated", source_dataset_version_ref=raw["dataset_version_ref"],
         derived_dataset_version_ref=annotated["dataset_version_ref"], question_ref=question.question_ref,
@@ -104,9 +109,9 @@ def test_data_derivation_tool_replays_after_root_recovery_and_rejects_wrong_ques
     accepted = _call(gateway, old, "derive", **args)
     assert not accepted.get("isError"), accepted
     result = accepted["structuredContent"]["result"]
-    current = _channel(gateway, _scope(runtime, quest_ref=question.quest_ref, generation=2))
+    current = _channel(gateway, _scope(runtime, quest_ref=question.quest_ref, generation=2, root_kind="idea"))
     assert _call(gateway, old, "derive", **args).get("isError")
-    assert _call(gateway, current, "derive.reconcile", effect_id=args["effect_id"])["structuredContent"] == accepted["structuredContent"]
+    assert _call(gateway, current, "effects.reconcile", operation_id="research_graph.datasets.derive", effect_id=args["effect_id"])["structuredContent"] == accepted["structuredContent"]
     assert _call(gateway, current, "derive", **args)["structuredContent"] == accepted["structuredContent"]
     assert _call(gateway, current, "read", dataset_derivation_ref=result["dataset_derivation_ref"])["structuredContent"]["result"] == result
     assert _call(gateway, current, "page", dataset_version_ref=annotated["dataset_version_ref"], direction="sources")["structuredContent"]["items"] == [result]

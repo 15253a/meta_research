@@ -210,11 +210,12 @@ def test_pending_reply_is_private_and_crash_recovery_resumes_library_material(tm
         assert request["status"] == "satisfied"
         assert request["direct_waiters"][0]["status"] == "consumed"
         assert len(request["responses"]) == 1
-        reconciled = _accepted(_call(runtime, _channel(runtime, context), "human_request.open.reconcile", effect_id="reply-observations"))
+        reconciled = _accepted(_call(runtime, _channel(runtime, context), "effects.reconcile",
+                                    operation_id="human_request.open", effect_id="reply-observations"))
         assert reconciled["resolution"]["delivery"] == response["delivery"]
         assert reconciled["resolution"]["reason_code"] == "workspace_material_delivery_verified"
-        exact = _accepted(_call(runtime, _channel(runtime, context), "human_request.read",
-                               request_ref=opened["request_ref"], response_ref=response["response_ref"], limit=16384))
+        exact = _accepted(_call(runtime, _channel(runtime, context), "human_interaction.read",
+                               request_ref=opened["request_ref"], response_ref=response["response_ref"], byte_limit=16384))
         assert json.loads(exact["text"])["response"]["delivery"] == response["delivery"]
         assert _native_file(runtime, context, response["delivery"]["uploaded_files"][0]).read_text() == "Exact lawful fulltext.\n"
         assert response["delivery"]["root_session_ref"] == scope["root_session_ref"]

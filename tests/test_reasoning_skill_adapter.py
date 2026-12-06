@@ -22,6 +22,8 @@ from meta_research.reasoning_contract import (
     REASONING_STAGE_OUTPUT_SCHEMA_REF,
     SCIENTIFIC_OUTCOME_SCHEMA_REF,
     ReasoningContractError,
+    assemble_reasoning_authoritative_metadata,
+    material_reasoning_outcome_hash,
 )
 from meta_research.reasoning_skill import (
     RESEARCH_TIME_BUDGET_UNKNOWN,
@@ -32,6 +34,7 @@ from meta_research.reasoning_skill import (
     CodexReasoningSkillAdapter,
     REASONING_ROOT_SEMANTIC_OPERATION_IDS,
     _reasoning_autonomous_checkpoint_schema,
+    _reasoning_autonomous_resume_schema,
     _reasoning_primary_output_schema,
     _reasoning_review_response_schema,
     _reasoning_stage_output_schema,
@@ -42,7 +45,7 @@ from meta_research.reasoning_skill import (
 )
 from meta_research.reasoning_stage import (
     _live_research_time_budget_revision,
-    _refresh_live_research_time_binding,
+    _live_research_time_snapshot,
 )
 from meta_research.semantic_mcp import McpConnection, ResidentMcpBinding
 
@@ -176,14 +179,8 @@ def _stage_output() -> dict[str, object]:
         "support_scope": ["The accepted Question within the frozen context."],
         "limitations": ["No inference outside the frozen applicability scope."],
         "causal_interpretation": {
-            "target_commit_refs": [],
-            "changed_axis_fact_refs": [],
-            "held_fixed_fact_refs": [],
-            "provenance_refs": [],
             "attribution_basis_refs": ["literature-record:1"],
-            "claim_scope": "The bounded accepted literature association.",
             "statement": "The record supports association, not intervention.",
-            "sufficiency_rationale": "No causal TargetCommit was frozen.",
             "confounders": ["No controlled intervention was frozen."],
         },
         "research_synthesis": {
@@ -293,93 +290,105 @@ def test_live_reasoning_rejects_missing_research_time_basis() -> None:
         validate_reasoning_skill_draft(request, result)
 
 
-def test_live_generation_rebinds_to_post_turn_owner_revision() -> None:
+def _research_time_snapshot(
+    *,
+    budget_revision: str = "2" * 64,
+    observed_at: float = 1_735_000_000.0,
+    used_seconds: float = 120.0,
+    remaining_seconds: float = 480.0,
+) -> dict[str, object]:
+    return {
+        "schema_ref": "meta-research/research-time-basis/v1",
+        "quest_ref": "quest:1",
+        "budget_revision": budget_revision,
+        "observed_at": observed_at,
+        "status": "running",
+        "accuracy": "exact",
+        "used_seconds": used_seconds,
+        "remaining_seconds": remaining_seconds,
+        "overrun_seconds": None,
+        "unknown_intervals": [],
+    }
+
+
+def test_live_generation_captures_pre_turn_snapshot_and_assembles_time_basis() -> None:
+    snapshot = _research_time_snapshot(budget_revision="2" * 64)
+    owner = SimpleNamespace(query_research_time=lambda _quest_ref: dict(snapshot))
+    captured_snapshot, captured_revision = _live_research_time_snapshot(
+        "codex-opus-5-5", owner, "quest:1"
+    )
+    assert captured_revision == "2" * 64
+    assert captured_snapshot == snapshot
+
     request = replace(
         _request(),
-        research_time_budget_revision="1" * 64,
+        research_time_budget_revision=captured_revision,
+        research_time_snapshot=captured_snapshot,
         runtime_binding=replace(
             _request().runtime_binding,
             harness_adapter_ref="codex-opus-5-5",
         ),
     )
     output = _stage_output()
-    output["next_cycle_proposal"]["research_time_basis"]["budget_revision"] = "2" * 64
-    owner = SimpleNamespace(
-        query_research_time=lambda _quest_ref: {"budget_revision": "2" * 64}
+    output["next_cycle_proposal"]["research_time_basis"] = {
+        "decision": "continue",
+        "decision_rationale": "The remaining budget supports the next bounded comparison.",
+    }
+    assembled = assemble_reasoning_authoritative_metadata(
+        output,
+        frozen_research_context=request.context_pack["research_context"],
+        stage_run_request_ref=request.stage_request_ref,
+        foreground_epoch=request.foreground_epoch,
+        research_time_snapshot=request.research_time_snapshot,
     )
-
-    rebound = _refresh_live_research_time_binding(
-        request, owner, "quest:1"
-    )
-    assert rebound.research_time_budget_revision == "2" * 64
-    validate_reasoning_skill_draft(
-        rebound,
-        ReasoningSkillDraft(
-            draft=output,
-            primary_session_ref="provider-session:1",
-            adapter_kind="codex_cli",
-        ),
-    )
-
-
-def test_live_generation_accepts_budget_revision_drift_after_owner_refresh() -> None:
-    request = replace(
-        _request(),
-        research_time_budget_revision="1" * 64,
-        runtime_binding=replace(
-            _request().runtime_binding,
-            harness_adapter_ref="codex-opus-5-5",
-        ),
-    )
-    output = _stage_output()
-    output["next_cycle_proposal"]["research_time_basis"]["budget_revision"] = "1" * 64
-    owner = SimpleNamespace(
-        query_research_time=lambda _quest_ref: {"budget_revision": "2" * 64}
-    )
-    rebound = _refresh_live_research_time_binding(
-        request, owner, "quest:1"
-    )
-
+    assert assembled["next_cycle_proposal"]["research_time_basis"] == {
+        **snapshot,
+        "decision": "continue",
+        "decision_rationale": "The remaining budget supports the next bounded comparison.",
+    }
     assert validate_reasoning_skill_draft(
-        rebound,
+        request,
         ReasoningSkillDraft(
-            draft=output,
+            draft=assembled,
             primary_session_ref="provider-session:1",
             adapter_kind="codex_cli",
         ),
     ) == (
-        canonical_hash(output),
-        canonical_hash(output["scientific_outcome"]),
-        canonical_hash(output["next_cycle_proposal"]),
+        canonical_hash(assembled),
+        canonical_hash(assembled["scientific_outcome"]),
+        canonical_hash(assembled["next_cycle_proposal"]),
     )
 
 
 def test_live_generation_is_nonblocking_when_owner_revision_is_unknown() -> None:
-    request = replace(
-        _request(),
-        research_time_budget_revision="1" * 64,
-        runtime_binding=replace(
-            _request().runtime_binding,
-            harness_adapter_ref="codex-opus-5-5",
-        ),
-    )
     owner = SimpleNamespace(
         query_research_time=lambda _quest_ref: (_ for _ in ()).throw(
             RuntimeError("owner unavailable")
         )
     )
+    snapshot, revision = _live_research_time_snapshot(
+        "codex-opus-5-5", owner, "quest:1"
+    )
+    assert snapshot is None
+    assert revision == RESEARCH_TIME_BUDGET_UNKNOWN
     assert (
         _live_research_time_budget_revision(
             "codex-opus-5-5", owner, "quest:1"
         )
         == RESEARCH_TIME_BUDGET_UNKNOWN
     )
-    rebound = _refresh_live_research_time_binding(
-        request, owner, "quest:1"
+    request = replace(
+        _request(),
+        research_time_budget_revision=revision,
+        research_time_snapshot=snapshot,
+        runtime_binding=replace(
+            _request().runtime_binding,
+            harness_adapter_ref="codex-opus-5-5",
+        ),
     )
     output = _stage_output()
     assert validate_reasoning_skill_draft(
-        rebound,
+        request,
         ReasoningSkillDraft(
             draft=output,
             primary_session_ref="provider-session:1",
@@ -390,6 +399,22 @@ def test_live_generation_is_nonblocking_when_owner_revision_is_unknown() -> None
         canonical_hash(output["scientific_outcome"]),
         canonical_hash(output["next_cycle_proposal"]),
     )
+
+
+def test_material_reasoning_outcome_hash_ignores_system_time_snapshot_fields() -> None:
+    first = _stage_output()
+    second = _stage_output()
+    second["next_cycle_proposal"]["research_time_basis"].update(
+        budget_revision="f" * 64,
+        observed_at=1_735_000_999.0,
+        used_seconds=300.0,
+        remaining_seconds=300.0,
+    )
+    assert material_reasoning_outcome_hash(first) == material_reasoning_outcome_hash(second)
+
+    third = _stage_output()
+    third["next_cycle_proposal"]["research_time_basis"]["decision"] = "pause"
+    assert material_reasoning_outcome_hash(first) != material_reasoning_outcome_hash(third)
 
 
 def test_reasoning_successor_request_carries_owner_rejection_feedback() -> None:
@@ -920,28 +945,60 @@ def test_current_reasoning_provider_authors_judgments_without_copying_metadata(
         "outcome_ref": "scientific-outcome:prior", "disposition": "uncertain",
         "outcome_receipt_ref": "receipt:prior",
     }]
-    model_output = _stage_output()
-    outcome = model_output["scientific_outcome"]
-    outcome["notes"] = ""
-    for field in ("target_commit_refs", "changed_axis_fact_refs", "held_fixed_fact_refs", "provenance_refs"):
-        outcome["causal_interpretation"].pop(field)
-    outcome["causal_interpretation"]["sufficiency_rationale"] = "The adopted literature supports association; the available TargetCommits were not adopted."
-    outcome["causal_interpretation"]["confounders"] = ["The selected literature contains no controlled intervention."]
-    outcome["research_synthesis"]["current_question"].pop("prior_accepted_outcome_refs")
-    outcome["research_synthesis"]["parent_questions"] = [
-        {"question_ref": "question:parent:two", "impact": "no_material", "statement": "The bounded finding does not address its intervention."},
-        {"question_ref": "question:parent:one", "impact": "material", "statement": "The accepted literature supplies relevant context."},
-    ]
-    request = replace(_request(), context_pack=context, context_pack_hash=canonical_hash(context))
+    full_output = _stage_output()
+    full_outcome = full_output["scientific_outcome"]
+    model_output = {
+        "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
+        "scientific_outcome": {
+            "outcome_ref": full_outcome["outcome_ref"],
+            "disposition": full_outcome["disposition"],
+            "claim": full_outcome["claim"],
+            "evidence": full_outcome["evidence"],
+            "missing_evidence": full_outcome["missing_evidence"],
+            "uncertainty_basis": full_outcome["uncertainty_basis"],
+            "support_scope": full_outcome["support_scope"],
+            "limitations": full_outcome["limitations"],
+            "causal_interpretation": {
+                "attribution_basis_refs": ["literature-record:1"],
+                "statement": full_outcome["causal_interpretation"]["statement"],
+                "confounders": ["The selected literature contains no controlled intervention."],
+            },
+            "research_synthesis": {
+                "cycle": {"impact": full_outcome["research_synthesis"]["cycle"]["impact"]},
+                "current_question": {"progress": full_outcome["research_synthesis"]["current_question"]["progress"]},
+                "parent_questions": [
+                    {"question_ref": "question:parent:two", "impact": "no_material", "statement": "The bounded finding does not address its intervention."},
+                    {"question_ref": "question:parent:one", "impact": "material", "statement": "The accepted literature supplies relevant context."},
+                ],
+                "quest": {"impact": full_outcome["research_synthesis"]["quest"]["impact"]},
+            },
+            "notes": "",
+        },
+        "next_cycle_proposal": {
+            "cycle_focus": full_output["next_cycle_proposal"]["cycle_focus"],
+            "target_question_ref": "question:1",
+            "entry_stage": "idea",
+            "research_time_basis": {
+                "decision": "continue",
+                "decision_rationale": "The remaining budget supports the next bounded comparison.",
+            },
+        },
+        "candidate_completion": None,
+    }
+    snapshot = _research_time_snapshot(budget_revision="0" * 64)
+    request = replace(
+        _request(),
+        context_pack=context,
+        context_pack_hash=canonical_hash(context),
+        research_time_budget_revision="0" * 64,
+        research_time_snapshot=snapshot,
+    )
 
     # This is the response format actually compiled for the provider boundary.
     schema = _compile_codex_output_schema(_reasoning_primary_output_schema(request))
     Draft202012Validator(schema).validate({"provider_output": model_output})
 
-    runner = _SequenceRunner([
-        model_output,
-        {"schema_ref": REASONING_REVIEW_SCHEMA_REF, "final_output": model_output},
-    ])
+    runner = _SequenceRunner([model_output])
     adapter = CodexReasoningSkillAdapter(
         tmp_path / "reasoning-metadata-provider",
         executable=str(_fake_codex(tmp_path / "codex-metadata")),
@@ -954,21 +1011,20 @@ def test_current_reasoning_provider_authors_judgments_without_copying_metadata(
     result = adapter.finalize_draft(replace(request, native_session_ref=draft.primary_session_ref), draft)
     validate_reasoning_skill_result(request, result)
     final = result.outcome_document()["scientific_outcome"]
-    assert final["causal_interpretation"]["target_commit_refs"] == ["target-commit:one", "target-commit:two"]
+    assert final["causal_interpretation"] == {
+        "attribution_basis_refs": ["literature-record:1"],
+        "statement": full_outcome["causal_interpretation"]["statement"],
+        "confounders": ["The selected literature contains no controlled intervention."],
+    }
     assert final["research_synthesis"]["current_question"]["prior_accepted_outcome_refs"] == ["scientific-outcome:prior"]
     assert final["research_synthesis"]["parent_questions"] == [
         {"question_ref": "question:parent:one", "impact": "material", "statement": "The accepted literature supplies relevant context."},
         {"question_ref": "question:parent:two", "impact": "no_material", "statement": "The bounded finding does not address its intervention."},
     ]
     assert final["evidence"] == [{"kind": "LiteratureRecord", "ref": "literature-record:1", "finding": "supporting"}]
-    assert final["causal_interpretation"]["attribution_basis_refs"] == ["literature-record:1"]
+    assert result.next_cycle_proposal["research_time_basis"]["budget_revision"] == "0" * 64
     for _argv, _prompt, actual_schema in runner.calls:
-        wire_output = (
-            {"provider_output": model_output}
-            if set(actual_schema["properties"]) == {"provider_output"}
-            else {"schema_ref": REASONING_REVIEW_SCHEMA_REF, "final_output": model_output}
-        )
-        Draft202012Validator(actual_schema).validate(wire_output)
+        Draft202012Validator(actual_schema).validate({"provider_output": model_output})
 
 
 def _durable_reasoning_codex(
@@ -997,7 +1053,7 @@ def _durable_reasoning_codex(
         "\n".join(json.dumps(event, ensure_ascii=False) for event in events)
     )
     path.write_text(
-        "#!/usr/bin/python3\n"
+        "#!/usr/bin/env python3\n"
         "import sys\n"
         "from pathlib import Path\n"
         "if '--version' in sys.argv:\n"
@@ -1064,9 +1120,7 @@ def test_production_adapter_uses_one_session_and_scoped_resident_mcp(
     assert "research_graph.question_history.read" in primary_prompt
     assert "机会成本" in primary_prompt
     assert "暂缓代价" in primary_prompt
-    assert "advancement_engine.research_time.read" in primary_prompt
-    assert "near、over、unknown 都是规划证据，不是硬门槛" in primary_prompt
-    assert "budget_revision 和正式回执" in primary_prompt
+    assert "reuse_idea_set_ref" in primary_prompt
     assert 'model_reasoning_effort="ultra"' in runner.calls[0][0]
     assert len(authority.issued) == 1
     assert len(authority.revoked) == 1
@@ -1141,11 +1195,12 @@ def test_production_adapter_uses_one_session_and_scoped_resident_mcp(
     assert isinstance(candidate_schema, dict)
     completion_properties = candidate_schema["properties"]
     assert isinstance(completion_properties, dict)
-    assert completion_properties["completion_milestone_basis_refs"] == {
-        "type": "array",
-        "minItems": 3,
-        "maxItems": 3,
-        "items": {"type": "string", "minLength": 1},
+    assert set(completion_properties) == {"rationale", "deliverables", "research_time_basis"}
+    assert completion_properties["deliverables"]["maxItems"] == 64
+    assert set(completion_properties["deliverables"]["items"]["properties"]) == {
+        "version_ref",
+        "path",
+        "title",
     }
 
 
@@ -1262,13 +1317,39 @@ def test_autonomous_question_checkpoint_accepts_empty_optional_fields() -> None:
         adapter_kind="deterministic-test",
     ))
     schema = _reasoning_autonomous_checkpoint_schema(request)
-    # The provider authors scientific judgments. The Owner binds these frozen
-    # metadata fields before the complete checkpoint above is validated.
-    provider_checkpoint = json.loads(json.dumps(checkpoint))
-    outcome = provider_checkpoint["scientific_outcome"]
-    for field in ("target_commit_refs", "changed_axis_fact_refs", "held_fixed_fact_refs", "provenance_refs"):
-        outcome["causal_interpretation"].pop(field)
-    outcome["research_synthesis"]["current_question"].pop("prior_accepted_outcome_refs")
+    # The provider authors scientific judgments and autonomous_scope mode/entry.
+    # The Owner binds authoritative metadata before the full checkpoint is validated.
+    outcome = checkpoint["scientific_outcome"]
+    provider_checkpoint = {
+        "schema_ref": checkpoint["schema_ref"],
+        "scientific_outcome": {
+            "outcome_ref": outcome["outcome_ref"],
+            "disposition": outcome["disposition"],
+            "claim": outcome["claim"],
+            "evidence": outcome["evidence"],
+            "missing_evidence": outcome["missing_evidence"],
+            "uncertainty_basis": outcome["uncertainty_basis"],
+            "support_scope": outcome["support_scope"],
+            "limitations": outcome["limitations"],
+            "causal_interpretation": {
+                "attribution_basis_refs": outcome["causal_interpretation"]["attribution_basis_refs"],
+                "statement": outcome["causal_interpretation"]["statement"],
+                "confounders": outcome["causal_interpretation"]["confounders"],
+            },
+            "research_synthesis": {
+                "cycle": {"impact": outcome["research_synthesis"]["cycle"]["impact"]},
+                "current_question": {"progress": outcome["research_synthesis"]["current_question"]["progress"]},
+                "parent_questions": outcome["research_synthesis"]["parent_questions"],
+                "quest": {"impact": outcome["research_synthesis"]["quest"]["impact"]},
+            },
+            "notes": "",
+        },
+        "autonomous_scope": {
+            "mode": "new",
+            "question_blueprint": question,
+            "entry_stage": "idea",
+        },
+    }
     Draft202012Validator(schema).validate(provider_checkpoint)
 
 
@@ -1290,6 +1371,8 @@ def test_autonomous_question_checkpoint_rejects_a_missing_core(field: str) -> No
 def _autonomous_resume_fixture(
     request: ReasoningSkillRequest,
 ) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    from jsonschema import Draft202012Validator
+
     checkpoint = _autonomous_checkpoint_fixture(request)
     assert (
         checkpoint["schema_ref"]
@@ -1312,25 +1395,36 @@ def _autonomous_resume_fixture(
             "is_current": True,
             "graph_revision_ref": "graph-revision:autonomous:1",
         },
+        "scientific_outcome": checkpoint["scientific_outcome"],
     }
-    from test_reasoning_summary_decision_flow import final_output
-    creation_result["scientific_outcome"] = checkpoint["scientific_outcome"]
-    output = final_output(checkpoint, creation_result["question_anchor"])
-    review = {
-        "schema_ref": REASONING_REVIEW_SCHEMA_REF,
-
-        "final_output": output,
-
+    wire_transition: dict[str, object] = {
+        "next_cycle_proposal": {
+            "cycle_focus": "Reassess the next research direction using the accepted evidence",
+            "target_question_ref": "question:autonomous:1",
+            "entry_stage": "idea",
+            "research_time_basis": {
+                "decision": "continue",
+                "decision_rationale": "The remaining budget supports the next bounded comparison.",
+            },
+        },
+        "candidate_completion": None,
     }
-    return checkpoint, creation_result, review
+    Draft202012Validator(
+        _compile_codex_output_schema(_reasoning_autonomous_resume_schema(request))
+    ).validate({"provider_output": wire_transition})
+    return checkpoint, creation_result, wire_transition
 
 
 def test_completion_rejection_feedback_reaches_reasoning_autonomous_resume(
     tmp_path: Path,
 ) -> None:
-    base_request = _request()
-    checkpoint, creation_result, review = _autonomous_resume_fixture(base_request)
-    runner = _SequenceRunner([review])
+    base_request = replace(
+        _request(),
+        research_time_budget_revision="0" * 64,
+        research_time_snapshot=_research_time_snapshot(budget_revision="0" * 64),
+    )
+    checkpoint, creation_result, wire_transition = _autonomous_resume_fixture(base_request)
+    runner = _SequenceRunner([wire_transition])
     adapter = CodexReasoningSkillAdapter(
         tmp_path / "reasoning-autonomous-successor-provider",
         executable=str(_fake_codex(tmp_path / "codex-autonomous-successor")),
@@ -1367,14 +1461,12 @@ def test_reasoning_result_does_not_require_semantic_call_trace(
 ) -> None:
     workspace = tmp_path / f"reasoning-semantic-terminal-{operation_name}"
     executable = _fake_codex(tmp_path / f"codex-{operation_name}")
-    base_request = _request()
+    base_request = replace(
+        _request(),
+        research_time_budget_revision="0" * 64,
+        research_time_snapshot=_research_time_snapshot(budget_revision="0" * 64),
+    )
     primary = _stage_output()
-    review = {
-        "schema_ref": REASONING_REVIEW_SCHEMA_REF,
-
-        "final_output": primary,
-
-    }
     checkpoint: dict[str, object] | None = None
     creation_result: dict[str, object] | None = None
     if operation_name == "primary":
@@ -1384,10 +1476,10 @@ def test_reasoning_result_does_not_require_semantic_call_trace(
         outputs = [primary]
         traces = [REASONING_ROOT_SEMANTIC_OPERATION_IDS]
     else:
-        checkpoint, creation_result, review = _autonomous_resume_fixture(
+        checkpoint, creation_result, wire_transition = _autonomous_resume_fixture(
             base_request
         )
-        outputs = [review]
+        outputs = [wire_transition]
         traces = [()]
 
     def configured(runner: _SequenceRunner) -> CodexReasoningSkillAdapter:
@@ -1441,13 +1533,17 @@ def test_reasoning_result_does_not_require_semantic_call_trace(
 def test_restart_reconciles_cancelled_autonomous_resume_operation(
     tmp_path: Path,
 ) -> None:
-    base_request = _request()
-    checkpoint, creation_result, review = _autonomous_resume_fixture(
+    base_request = replace(
+        _request(),
+        research_time_budget_revision="0" * 64,
+        research_time_snapshot=_research_time_snapshot(budget_revision="0" * 64),
+    )
+    checkpoint, creation_result, wire_transition = _autonomous_resume_fixture(
         base_request
     )
     executable = _durable_reasoning_codex(
         tmp_path / "codex-autonomous-resume",
-        review,
+        {"provider_output": wire_transition},
     )
     workspace = tmp_path / "reasoning-autonomous-resume"
 
@@ -1474,7 +1570,11 @@ def test_restart_reconciles_cancelled_autonomous_resume_operation(
         checkpoint,
         creation_result,
     )
-    assert result.outcome_document() == review["final_output"]
+    assert result.outcome_document()["scientific_outcome"] == checkpoint["scientific_outcome"]
+    assert result.next_cycle_proposal["target_question_ref"] == "question:autonomous:1"
+    assert result.next_cycle_proposal["entry_stage"] == "idea"
+    assert result.next_cycle_proposal["research_time_basis"]["budget_revision"] == "0" * 64
+    assert result.candidate_completion is None
     operation = next(
         workspace.glob("provider-operations/*/autonomous-resume")
     )

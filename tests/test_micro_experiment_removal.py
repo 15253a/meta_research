@@ -9,6 +9,7 @@ from alembic.operations import Operations
 from meta_research import experiment_contract
 from meta_research.migration import upgrade_database
 from meta_research.paths import prepare_data_root
+from migration_support import schema_head
 from test_plan_stage_migration import _upgrade_to_revision
 
 
@@ -142,7 +143,7 @@ def test_fresh_head_schema_removes_only_micro_experiment_state(
             "name = 'ar_provider_units'"
         ).fetchone()[0]
 
-    assert version == ("0043_human_request_contract",)
+    assert version == (schema_head(),)
     assert _MICRO_ONLY_TABLES.isdisjoint(tables)
     assert _FORMAL_TARGET_TABLES <= tables
     assert {
@@ -204,7 +205,7 @@ def test_micro_schema_cleanup_is_atomic_and_retryable(
     with sqlite3.connect(database) as connection:
         assert connection.execute(
             "SELECT version_num FROM alembic_version"
-        ).fetchone() == ("0043_human_request_contract",)
+        ).fetchone() == (schema_head(),)
         recovered_tables = {
             row[0]
             for row in connection.execute(

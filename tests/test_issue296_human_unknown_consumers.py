@@ -65,13 +65,13 @@ def test_human_response_delivery_and_reconcile_cannot_restart_unknown_operation(
         assert (destination.location.directory / delivery["uploaded_files"][0]["path"]).read_bytes() == b"Reconcile the original operation.\n"
         status, payload, _ = runtime.harnesses.dispatch_mcp_http(runner.calls[0][1]["META_RESEARCH_MCP_TOKEN"],
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "human_request.open.reconcile",
-                "arguments": {"effect_id": "issue296-unknown-human-request"}}}, mcp_session_id=None)
+                "name": "effects.reconcile",
+                "arguments": {"operation_id": "human_request.open", "effect_id": "issue296-unknown-human-request"}}}, mcp_session_id=None)
         assert status == 401, payload
         status, payload, _ = runtime.harnesses.dispatch_mcp_http(runner.calls[0][1]["META_RESEARCH_MCP_TOKEN"],
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "research_workspace.materials.discover",
-                "arguments": {"reference_ref": delivery["work_materials"][0]["reference_ref"]}}}, mcp_session_id=None)
+                "name": "human_interaction.read",
+                "arguments": {"entry_kind": "materials", "reference_ref": delivery["work_materials"][0]["reference_ref"]}}}, mcp_session_id=None)
         assert status == 401, payload
         for _ in range(2):
             runtime.target_run_runtime.process_once(target.target_ref)

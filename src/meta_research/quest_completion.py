@@ -6,7 +6,13 @@ from typing import Protocol, cast
 
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.quest_goals import COMPLETION_CONDITION_SOURCE_FIELDS
-from meta_research.reasoning_contract import CANDIDATE_COMPLETION_SCHEMA_REF
+from meta_research.reasoning_contract import (
+    CANDIDATE_COMPLETION_BASE_FIELDS,
+    CANDIDATE_COMPLETION_FIELDS,
+    CANDIDATE_COMPLETION_SCHEMA_REF,
+    ReasoningContractError,
+    validate_candidate_completion_fields,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -252,6 +258,90 @@ class QuestCompletionService:
             # Quest completion has no implicit successor Cycle.  A future
             # cycle is authorized only by the independent NextCycle route.
             "successor_cycle": None,
+            "pending_guidance": self._pending_guidance_summary(facts),
+        }
+
+    def _pending_guidance_summary(self, facts: _CompletionFacts) -> dict[str, object]:
+        quest_ref = str(facts.source["quest_ref"])
+        items: list[dict[str, object]] = []
+        seen_refs: set[str] = set()
+        query_goal_view = getattr(self._research_graph, "query_quest_goal_view", None)
+        if callable(query_goal_view) and not facts.quest_is_ended:
+            try:
+                goal_view = query_goal_view(quest_ref)
+                for align in goal_view.get("guidance_alignment", []) if isinstance(goal_view, dict) else []:
+                    if isinstance(align, dict) and align.get("status") == "pending":
+                        guide = align.get("guide_ref") if isinstance(align.get("guide_ref"), dict) else {}
+                        ref = str(guide.get("constraint_ref") or "")
+                        if ref:
+                            seen_refs.add(ref)
+                        items.append({
+                            "kind": "guidance",
+                            "ref": ref or None,
+                            "reason": align.get("reason") or "awaiting_goal_impact_assessment",
+                        })
+            except OwnerConflict:
+                pass
+        hc_db = getattr(self._human_collaboration, "_database", None)
+        since = facts.context.get("created_at")
+        rg_db = getattr(self._research_graph, "_database", None)
+        if rg_db is not None:
+            from sqlalchemy import text as _sql_text
+            with rg_db.read() as rg_conn:
+                decided_row = rg_conn.execute(
+                    _sql_text(
+                        "SELECT decided_at FROM rg_reasoning_outcome_decisions "
+                        "WHERE outcome_ref = :outcome_ref AND transition_ref = :transition_ref "
+                        "AND decision = 'accepted' AND transition_kind = 'candidate_completion'"
+                    ),
+                    {
+                        "outcome_ref": facts.source.get("scientific_outcome_ref"),
+                        "transition_ref": facts.candidate_ref,
+                    },
+                ).first()
+                if decided_row is not None and isinstance(decided_row.decided_at, (int, float)):
+                    since = float(decided_row.decided_at)
+        if hc_db is not None and isinstance(since, (int, float)) and not facts.quest_is_ended:
+            from sqlalchemy import text as _sql_text
+            with hc_db.read() as connection:
+                guide_rows = connection.execute(
+                    _sql_text(
+                        "SELECT constraint_ref, guidance_json, created_at FROM hc_soft_constraints "
+                        "WHERE scope_ref = :scope AND status = 'active' AND created_at >= :since "
+                        "ORDER BY created_at DESC LIMIT 20"
+                    ),
+                    {"scope": f"quest:{quest_ref}", "since": float(since)},
+                ).all()
+                for row in guide_rows:
+                    if row.constraint_ref in seen_refs:
+                        continue
+                    seen_refs.add(row.constraint_ref)
+                    items.append({
+                        "kind": "guidance",
+                        "ref": row.constraint_ref,
+                        "reason": "new_guidance_during_approval",
+                        "created_at": row.created_at,
+                    })
+                mat_rows = connection.execute(
+                    _sql_text(
+                        "SELECT submission_ref, anchor_kind, created_at FROM hc_work_material_submissions "
+                        "WHERE state = 'ready' AND anchor_kind IN ('guidance', 'manual') "
+                        "AND json_extract(receiver_json, '$.quest_ref') = :quest AND created_at >= :since "
+                        "ORDER BY created_at DESC LIMIT 20"
+                    ),
+                    {"quest": quest_ref, "since": float(since)},
+                ).all()
+                for row in mat_rows:
+                    items.append({
+                        "kind": "material",
+                        "ref": row.submission_ref,
+                        "reason": "new_material_during_approval",
+                        "created_at": row.created_at,
+                    })
+        return {
+            "has_pending": bool(items),
+            "pending_count": len(items),
+            "items": items,
         }
 
     def process_once(self) -> bool:
@@ -322,7 +412,28 @@ class QuestCompletionService:
             return False
         decision = facts.decision.get("decision")
         if decision == "rejected":
-            return False
+            reassess = getattr(
+                self._advancement_engine,
+                "ensure_completion_rejection_reassessment",
+                None,
+            )
+            if not callable(reassess):
+                return False
+            receipt_ref = _receipt_ref(facts.decision["receipt"])
+            reassessed = reassess(
+                context_ref=facts.context_ref,
+                source=dict(facts.source),
+                candidate_completion_ref=facts.candidate_ref,
+                candidate_completion_hash=facts.candidate_hash,
+                human_confirmation=dict(facts.decision),
+                idempotency_key=_operation_key(
+                    "quest-completion-reassess",
+                    facts.context_ref,
+                    facts.candidate_ref,
+                    receipt_ref,
+                ),
+            )
+            return True if reassessed is None else bool(reassessed)
         if decision != "confirmed":
             raise OwnerConflict("quest_completion_decision_invalid")
 
@@ -540,21 +651,6 @@ _SOURCE_FIELDS = {
     "reasoning_content_acceptance_receipt_ref",
     "reasoning_domain_acceptance_receipt_ref",
 }
-_CANDIDATE_FIELDS = {
-    "schema_ref",
-    "kind",
-    "source_quest_ref",
-    "source_cycle_ref",
-    "source_reasoning_stage_run_request_ref",
-    "source_scientific_outcome_ref",
-    "source_question_ref",
-    "source_foreground_epoch",
-    "current_quest_ref",
-    "current_goal_revision_ref",
-    "completion_milestone_basis_refs",
-    "rationale",
-    "is_authoritative",
-}
 
 
 def _validated_candidate_binding(
@@ -586,7 +682,7 @@ def _validated_candidate_binding(
     if (
         candidate_ref != expected_candidate_ref
         or candidate_hash != canonical_hash(candidate)
-        or set(candidate) != _CANDIDATE_FIELDS
+        or not (CANDIDATE_COMPLETION_BASE_FIELDS <= set(candidate) <= CANDIDATE_COMPLETION_FIELDS)
         or candidate.get("schema_ref") != CANDIDATE_COMPLETION_SCHEMA_REF
         or candidate.get("kind") != "CandidateCompletion"
         or candidate.get("is_authoritative") is not False
@@ -597,6 +693,12 @@ def _validated_candidate_binding(
         _mapping_ref(source, field, "candidate_completion_binding_invalid")
     for field in COMPLETION_CONDITION_SOURCE_FIELDS & set(source):
         _mapping_ref(source, field, "candidate_completion_binding_invalid")
+    try:
+        validate_candidate_completion_fields(
+            candidate, quest_ref=cast(str, source["quest_ref"])
+        )
+    except ReasoningContractError as error:
+        raise OwnerConflict("candidate_completion_binding_invalid") from error
     epoch = source.get("foreground_epoch")
     basis_refs = candidate.get("completion_milestone_basis_refs")
     if (
@@ -671,6 +773,23 @@ def _validate_human_facts(
     if decision is None:
         return
     if decision.get("decision") not in {"confirmed", "rejected"}:
+        raise OwnerConflict("quest_completion_decision_invalid")
+    if set(decision) - {
+        "decision",
+        "receipt",
+        "reason",
+        "acknowledge_pending_guidance",
+    }:
+        raise OwnerConflict("quest_completion_decision_invalid")
+    if (
+        "reason" in decision
+        and decision["reason"] is not None
+        and not isinstance(decision["reason"], str)
+    ):
+        raise OwnerConflict("quest_completion_decision_invalid")
+    if "acknowledge_pending_guidance" in decision and not isinstance(
+        decision["acknowledge_pending_guidance"], bool
+    ):
         raise OwnerConflict("quest_completion_decision_invalid")
     receipt = decision.get("receipt")
     _validate_receipt(
@@ -760,6 +879,8 @@ def _completion_status(
 ) -> str:
     if ending is not None:
         return "ended"
+    if human_status == "rejected":
+        return "rejected"
     if not source_is_current:
         return "stale"
     if domain_acceptance is not None:
@@ -770,8 +891,6 @@ def _completion_status(
         )
     if human_status == "confirmed":
         return "human_confirmed"
-    if human_status == "rejected":
-        return "rejected"
     if human_status == "awaiting_response":
         return "awaiting_human_confirmation"
     if human_status == "stale":

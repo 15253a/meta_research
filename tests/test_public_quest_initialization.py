@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -191,6 +192,14 @@ def _poll_http_view(
 @pytest.fixture
 def providerless_installed_product(tmp_path: Path):
     executable = shutil.which("meta-research")
+    if executable is None:
+        launcher = tmp_path / "meta-research-cli"
+        launcher.write_text(
+            f"#!{sys.executable}\nfrom meta_research.cli import main\nraise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+        executable = str(launcher)
     assert executable is not None
 
     provider_path = tmp_path / "provider-path"
@@ -291,23 +300,30 @@ def test_installed_v2_api_exposes_typed_provider_unavailability_without_domain_f
 
     snapshot = client.get("/api/v1/snapshot").json()
     assert snapshot["readiness"]["status"] == "ready"
-    assert snapshot["research_space"] == {
+    expected_empty_current_quest = {
+        "status": "not_bound",
+        "quest_ref": None,
+        "goal_revision_ref": None,
+        "draft_revision": None,
+        "draft_hash": None,
+        "goal": None,
+        "completion_criteria": None,
+        "projection_digest": None,
+        "reason": {"code": "current_quest_not_bound"},
+    }
+    assert {
+        key: snapshot["research_space"][key]
+        for key in ("status", "quest_count", "question_count", "foreground_cycle_count")
+    } == {
         "status": "empty",
         "quest_count": 0,
         "question_count": 0,
         "foreground_cycle_count": 0,
-        "current_quest": {
-            "status": "not_bound",
-            "quest_ref": None,
-            "goal_revision_ref": None,
-            "draft_revision": None,
-            "draft_hash": None,
-            "goal": None,
-            "completion_criteria": None,
-            "projection_digest": None,
-            "reason": {"code": "current_quest_not_bound"},
-        },
     }
+    assert {
+        key: snapshot["research_space"]["current_quest"][key]
+        for key in expected_empty_current_quest
+    } == expected_empty_current_quest
 
     shell = client.get("/")
     shell.raise_for_status()
@@ -394,23 +410,20 @@ def test_installed_v2_api_exposes_typed_provider_unavailability_without_domain_f
         receipt["status"] == "not_attempted"
         for receipt in unavailable["receipts"].values()
     )
-    assert client.get("/api/v1/snapshot").json()["research_space"] == {
+    after_space = client.get("/api/v1/snapshot").json()["research_space"]
+    assert {
+        key: after_space[key]
+        for key in ("status", "quest_count", "question_count", "foreground_cycle_count")
+    } == {
         "status": "empty",
         "quest_count": 0,
         "question_count": 0,
         "foreground_cycle_count": 0,
-        "current_quest": {
-            "status": "not_bound",
-            "quest_ref": None,
-            "goal_revision_ref": None,
-            "draft_revision": None,
-            "draft_hash": None,
-            "goal": None,
-            "completion_criteria": None,
-            "projection_digest": None,
-            "reason": {"code": "current_quest_not_bound"},
-        },
     }
+    assert {
+        key: after_space["current_quest"][key]
+        for key in expected_empty_current_quest
+    } == expected_empty_current_quest
 
     initialization_id = opened["initialization_id"]
     client.close()
@@ -639,7 +652,7 @@ def test_injected_async_success_auto_previews_and_recovers_owner_receipts(
         completed["quest_ref"]
     )
     assert owner_goal is not None
-    assert research_space["current_quest"] == {
+    expected_current_quest = {
         "status": "ready",
         "quest_ref": completed["quest_ref"],
         "goal_revision_ref": owner_goal["goal_revision_ref"],
@@ -650,6 +663,10 @@ def test_injected_async_success_auto_previews_and_recovers_owner_receipts(
         "projection_digest": canonical_hash(owner_goal),
         "reason": None,
     }
+    assert {
+        key: research_space["current_quest"][key]
+        for key in expected_current_quest
+    } == expected_current_quest
     [root_question] = snapshot["question_tree"]["items"]
     assert root_question["cycle_binding"]["status"] == "bound"
     assert root_question["cycle_binding"]["cycle_ref"] == completed["cycle_ref"]

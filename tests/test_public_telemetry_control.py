@@ -259,7 +259,7 @@ def test_active_otlp_grant_rejects_replacement_before_hc_head_moves(
             expected_status=409,
         )
 
-        assert rejected == {"detail": {"code": "telemetry_revoke_required"}}
+        assert rejected["detail"]["code"] == "telemetry_revoke_required"
         snapshot = client.get("/api/v1/snapshot").json()
         current = [
             item
@@ -333,9 +333,7 @@ def test_web_revoke_feed_failure_stops_transport_and_keeps_durable_pending(
             expected_status=409,
         )
 
-        assert rejected == {
-            "detail": {"code": "telemetry_revocation_pending"}
-        }
+        assert rejected["detail"]["code"] == "telemetry_revocation_pending"
         assert exporter.closed.wait(timeout=1)
         assert runtime.query_runtime_observability()["telemetry"]["mode"] == (
             "revocation_pending"

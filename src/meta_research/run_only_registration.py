@@ -13,6 +13,7 @@ from meta_research.formal_entities import (
     verified_target_input_asset_refs,
 )
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
+from meta_research.target_content_issue import target_content_issue
 
 SCHEMA = "meta-research/unassessed-execution-inputs/v1"
 
@@ -41,6 +42,11 @@ def _unassessed_inventory(document):
                 not isinstance(revision_ref, str)
                 or not revision_ref or len(revision_ref) > 1024):
             raise OwnerConflict("target_formal_work_inventory_invalid")
+        if 'evaluation' in run:
+            raise target_content_issue(
+                'target_formal_work_inventory_invalid',
+                f"Run {key!r} declares singular key 'evaluation'; use plural 'evaluations' (a list).",
+            )
         evaluations = run.get("evaluations", [])
         if not isinstance(evaluations, list) or len(evaluations) > 100:
             raise OwnerConflict("target_formal_work_inventory_invalid")
@@ -138,8 +144,14 @@ def _verify_original_binding_source(owner, proof, run_ref):
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
     from meta_research.formal_run_bindings import manifest_selection_entries, implementation_binding
     document = manifest.result_document.as_dict()
-    selected_run = [run for run in document.get('formal_runs', [{'run_key': 'primary'}])
-                    if run.get('run_key') == proof.inputs.get('run_key')]
+    raw_runs = document.get('formal_runs')
+    declared_runs = raw_runs if isinstance(raw_runs, list) else [{'run_key': 'primary'}]
+    selected_run = [
+        run for run in declared_runs
+        if isinstance(run, dict)
+        and run.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
+        and run.get('run_key') == proof.inputs.get('run_key')
+    ]
     if len(selected_run) != 1:
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
     revision, tree_hash = implementation_binding(manifest_selection_entries(manifest),
@@ -306,13 +318,26 @@ def _verify_runs(connection, *, completion, manifest, target, authority, runs, s
             "input_binding_hash": canonical_hash(bound_inputs),
             "checkpoint_roles_json": canonical_json(checkpoints), "checkpoint_roles_hash": canonical_hash(checkpoints),
         })
+        run_artifacts = [
+            dict(asset_row)
+            for asset_row in connection.execute(
+                text(
+                    "SELECT role_ref,role,ordinal,accepted_at,asset_ref,version_ref,content_hash,manifest_hash "
+                    "FROM rg_experiment_asset_roles WHERE subject_kind='variant_run' AND subject_ref=:ref "
+                    "ORDER BY role,ordinal,accepted_at,role_ref"
+                ),
+                {"ref": run_ref},
+            ).mappings()
+        ]
         records.append({"run_key": run["run_key"], "variant_run_ref": run_ref,
             "attempt_key": None, "measurement_ref": None,
             "evaluation_attempt_ref": None, "metric_result_ref": None, "target_commit_ref": None,
             "variant_run": {**dict(row), "inputs": bound_inputs}, "evaluation_attempt": None, "metric_result": None,
             "completion_ref": completion.completion_ref, "manifest_ref": manifest.manifest_ref,
             "association_ref": association_ref,
-            "checkpoint_roles": checkpoints})
+            "checkpoint_roles": checkpoints,
+            "run_artifacts": run_artifacts,
+            "evaluation_artifacts": []})
     return records
 
 

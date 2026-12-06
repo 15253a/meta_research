@@ -379,7 +379,7 @@ def _build_runtime(
         intent_drafting_provider=drafting,
         host_compute_probe=DeterministicProbe(),
         deepfetch_provider=deepfetch_provider,
-        acquisition_provider=acquisition_provider,
+        acquisition_provider=acquisition_provider or DeterministicAcquisitionProvider(),
         power_inhibitor=power_inhibitor,
     )
 
@@ -2113,9 +2113,9 @@ def test_authenticated_manual_detail_reports_missing_context_as_not_found(
         )
 
         assert response.status_code == 404
-        assert response.json() == {
-            "detail": {"code": "manual_question_creation_not_found"}
-        }
+        detail = response.json()["detail"]
+        assert detail["code"] == "manual_question_creation_not_found"
+        assert detail["error_contract"]["code"] == "manual_question_creation_not_found"
     finally:
         client.close()
         runtime.close()

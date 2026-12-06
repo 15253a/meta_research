@@ -39,6 +39,7 @@ def test_library_configuration_round_trip_informs_roots_and_drives_new_deepfetch
         request = {"expected_seed_ref": seeded["seed"]["ref"], "expected_seed_hash": seeded["seed"]["hash"]}
         started = client.post(f"/api/v1/manual-question-creations/{context_ref}/deepfetch", headers=write("library-start"), json=request)
         assert started.status_code == 202, started.text
+        assert runtime.deepfetch.process_once()
         assert provider.preflights[-1].library_entry_url == config["library_entry_url"]
         assert provider.preflights[-1].mode == "oa_then_institution"
         changed = client.put(url, headers=headers, json={**payload, "expected_revision": saved.json()["revision"], "literature_configuration": {**config, "library_entry_url": "https://other-library.example.org/"}})

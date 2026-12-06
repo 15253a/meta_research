@@ -168,7 +168,6 @@ def retained_asset_references(connection, version_ref):
         ("rm_target_implementation_artifacts", "implementation_revision_ref"),
         ("rm_target_implementation_bundles", "implementation_revision_ref"),
         ("rm_target_input_asset_proofs", "proof_ref"),
-        ("rm_target_research_notes", "note_ref"),
     )
     for table, key in direct:
         rows = (
@@ -188,7 +187,6 @@ def retained_asset_references(connection, version_ref):
         ("rm_target_generic_result_manifests", "manifest_ref", "payload_json"),
         ("rm_asset_changes", "change_ref", "payload_json"),
         ("rm_target_root_completion_manifests", "manifest_ref", "entries_json"),
-        ("hc_research_inputs", "input_ref", "payload_json"),
         ("hc_quest_initializations", "initialization_id", "draft_json"),
         ("hc_manual_question_creations", "context_ref", "seed_json"),
         ("hc_deepfetch_requests", "request_ref", "material_bindings_json"),

@@ -99,22 +99,11 @@ def _idea_set(direction: str = "比较跨增强一致性与像素重建") -> dic
                 "candidate_key": "cross-augmentation",
                 "direction": direction,
                 "rationale": "结构一致性可能比逐像素误差更保留低频形态。",
-                "assumptions": ["受控增强不改变稀有形态拓扑。"],
-                "risks": ["增强可能保留传感器伪影。"],
                 "evidence_boundary": {
                     "accepted_evidence_refs": ["asset:accepted-1"],
                     "supported": "已接纳材料限定了低照度场景。",
                     "inferred": "一致性约束可能提高稀有形态召回。",
                     "unknown": "跨设备稳健性未知。",
-                },
-                "falsification_hint": {
-                    "test": "比较形态召回与伪影率。",
-                    "would_refute": "召回不升或伪影显著增加。",
-                },
-                "material_difference": {
-                    "from_history": "历史中没有相同机制。",
-                    "from_peers": "干预轴是结构一致性。",
-                    "plan_commitment_change": "Plan 必须比较两类目标函数。",
                 },
             }
         ],
@@ -358,9 +347,6 @@ def test_complete_idea_set_rejects_materially_duplicate_candidates() -> None:
     outcome = _idea_set()
     duplicate = json.loads(json.dumps(outcome["candidates"][0]))
     duplicate["candidate_key"] = "identity-only-copy"
-    duplicate["material_difference"]["from_peers"] = (
-        "自述为不同候选不能构成研究实质差异。"
-    )
     outcome["candidates"].append(duplicate)
 
     with pytest.raises(
@@ -1423,8 +1409,8 @@ def test_production_adapter_runs_packaged_skill_with_canonical_capabilities(
     assert result.adapter_kind == "codex_cli"
     assert len(runner.calls) == 1
     primary_argv, primary_prompt, primary_schema = runner.calls[0]
-    assert "本回合的最终答复就是提交入口" in primary_prompt
-    assert "交回 NoViableCandidate 并给出科学依据" in primary_prompt
+    assert "只在最终答复中返回" in primary_prompt
+    assert "均不可行时交回 NoViableCandidate" in primary_prompt
     assert primary_argv[:2] == ["codex", "exec"]
     assert primary_argv[2:4] == ["--enable", "multi_agent"]
     assert "--ignore-user-config" not in primary_argv

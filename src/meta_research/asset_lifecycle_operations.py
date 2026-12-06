@@ -27,6 +27,80 @@ _TARGET_NOTE_RESERVED_PROVENANCE = frozenset(
 )
 
 
+_BINDING_STRING = {"type": "string", "minLength": 1, "maxLength": 16000}
+ASSET_BINDING_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "asset_ref": _BINDING_STRING,
+        "version_ref": _BINDING_STRING,
+        "content_hash": _BINDING_STRING,
+        "manifest_hash": _BINDING_STRING,
+        "receipt": {
+            "type": "object",
+            "properties": {
+                name: _BINDING_STRING
+                for name in (
+                    "issuer",
+                    "kind",
+                    "receipt_ref",
+                    "subject_ref",
+                    "payload_hash",
+                )
+            },
+            "required": [
+                "issuer",
+                "kind",
+                "receipt_ref",
+                "subject_ref",
+                "payload_hash",
+            ],
+        },
+    },
+    "required": [
+        "asset_ref",
+        "version_ref",
+        "content_hash",
+        "manifest_hash",
+        "receipt",
+    ],
+}
+
+
+def reconcile_asset_intake(memory, agent_runtime, *, context, effect_id: str) -> dict[str, object]:
+    try:
+        verified = agent_runtime.verify_root_agent_human_request_reconcile_scope(
+            root_kind=context.root_kind,
+            run_ref=context.run_ref,
+            attempt_ref=context.attempt_ref,
+            root_session_ref=context.root_session_ref,
+            fence_ref=context.fence_ref,
+            runtime_binding_hash=context.capability_binding_hash,
+        )
+        quest_ref = verified.get("quest_ref")
+        if not isinstance(quest_ref, str) or not quest_ref:
+            raise OwnerConflict("content_quest_scope_required")
+        effect_key = "mcp-asset:" + canonical_hash(
+            {
+                "run_ref": context.run_ref,
+                "root_session_ref": context.root_session_ref,
+                "root_kind": context.root_kind,
+                "action": "intake",
+                "effect_id": effect_id,
+            }
+        )
+        target_replay = memory.query_target_note_intake_effect_record(effect_key)
+        if target_replay is not None:
+            result = target_replay["result"]
+            return {"status": result["status"], "result": result}
+        result = memory.reconcile_asset_intake_by_idempotency_key(effect_key)
+        return {
+            "status": "not_found" if result is None else result.status,
+            "result": None if result is None else result.as_public_dict(),
+        }
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+
+
 def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=None, human_collaboration=None):
     string = {"type": "string", "minLength": 1, "maxLength": 16000}
     integer = {"type": "integer", "minimum": 0}
@@ -143,8 +217,46 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
             graph.verify_asset_quest_scope(version_ref, quest_ref=quest)
             asset = memory.query_asset_version(version_ref)
             if action == "lifecycle":
-                lifecycle = memory.query_asset_lifecycle(asset.asset_ref)
+                lifecycle = dict(memory.query_asset_lifecycle(asset.asset_ref))
                 lifecycle["reference_revision"] = graph.query_asset_reference_revision()
+                source_quest_ref = arguments.get("source_quest_ref")
+                if source_quest_ref is not None:
+                    versions = []
+                    for item in lifecycle.get("versions", []):
+                        entry = dict(item)
+                        entry_reader = entry.get("reader")
+                        if isinstance(entry_reader, dict):
+                            updated_reader = dict(entry_reader)
+                            if isinstance(updated_reader.get("arguments"), dict):
+                                args = dict(updated_reader["arguments"])
+                                args.setdefault("source_quest_ref", source_quest_ref)
+                                updated_reader["arguments"] = args
+                            elif isinstance(updated_reader.get("args"), dict):
+                                args = dict(updated_reader["args"])
+                                args.setdefault("source_quest_ref", source_quest_ref)
+                                updated_reader["args"] = args
+                            else:
+                                updated_reader.setdefault("source_quest_ref", source_quest_ref)
+                            entry["reader"] = updated_reader
+                        else:
+                            entry["reader"] = {
+                                "operation_id": "research_memory.content.read",
+                                "arguments": _reader(
+                                    {"source_ref": entry["version_ref"], "version_ref": entry["version_ref"]},
+                                    source_quest_ref,
+                                ),
+                            }
+                        versions.append(entry)
+                    lifecycle["versions"] = versions
+                    if isinstance(lifecycle.get("current_version_ref"), str) and lifecycle["current_version_ref"]:
+                        curr_ref = lifecycle["current_version_ref"]
+                        lifecycle["current_reader"] = {
+                            "operation_id": "research_memory.content.read",
+                            "arguments": _reader(
+                                {"source_ref": curr_ref, "version_ref": curr_ref},
+                                source_quest_ref,
+                            ),
+                        }
                 return lifecycle
             lifecycle = status(asset.asset_ref)
             current = memory.query_current_asset(asset.asset_ref)
@@ -205,11 +317,8 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     values["content"] = content
                     values["provenance"] = expected
                 elif source_selector is not None:
-                    from meta_research.asset_intake_sources import resolve_intake_source, reconcile_intake_source
+                    from meta_research.asset_intake_sources import resolve_intake_source
                     _reject_target_note_provenance(values.get("provenance"))
-                    if reconcile:
-                        return reconcile_intake_source(memory, effect_key=effect_key,
-                            quest_ref=quest, selector=source_selector, values=values)
                     selected_source = resolve_intake_source(human_collaboration, context, source_selector)
                     values["source_locator"] = selected_source.locator
                     values["provenance"] = {**selected_source.provenance,
@@ -227,18 +336,28 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     scope(context, change["predecessor_version_ref"])
                     for binding in change.get("evidence_bindings", []):
                         scope(context, binding["version_ref"])
-                if reconcile:
-                    result = memory.query_asset_intake_by_idempotency_key(
-                        effect_key, request
-                    )
-                    return {
-                        "status": "not_found" if result is None else result.status,
-                        "result": None if result is None else result.as_public_dict(),
-                    }
+
+                def _accept_material_role(intake_result) -> None:
+                    if (
+                        isinstance(source_selector, dict)
+                        and source_selector.get("kind") == "material"
+                        and intake_result.status == "accepted"
+                        and intake_result.asset is not None
+                    ):
+                        graph.accept_asset_role(
+                            binding=intake_result.asset.as_binding(),
+                            role="quest_source_material",
+                            quest_ref=quest,
+                            idempotency_key=canonical_hash(
+                                {"intake_effect_key": effect_key, "role": "quest_source_material"}
+                            ),
+                            verify_content=False,
+                        )
 
                 if selected_source is not None:
                     replay = memory.query_asset_intake_by_idempotency_key(effect_key, request)
                     if replay is not None and replay.status in {"accepted", "failed"}:
+                        _accept_material_role(replay)
                         return replay.as_public_dict()
                     observed_source = selected_source.inspect()
 
@@ -271,28 +390,8 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                 result = submit(
                     request, idempotency_key=effect_key, effect_scope=effect_scope
                 )
+                _accept_material_role(result)
                 return result.as_public_dict()
-            version_ref = arguments["version_ref"]
-            scope(context, version_ref)
-            payload = {
-                name: value
-                for name, value in arguments.items()
-                if name not in {"effect_id", "version_ref"}
-            }
-            if reconcile:
-                result = memory.query_retirement_by_idempotency_key(
-                    version_ref, **payload, idempotency_key=effect_key
-                )
-                return {
-                    "status": "not_found" if result is None else "accepted",
-                    "result": result,
-                }
-            return memory.retire_asset_version(
-                version_ref,
-                **payload,
-                idempotency_key=effect_key,
-                effect_scope=lambda: scope(context, version_ref)
-            )
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
 
@@ -307,14 +406,9 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
             "Exact historical content.read keeps original bytes. "
             "Companion may select source_quest_ref for another currently HC-authorized Quest."
         ),
-        "current": (
-            "Resolve the explicitly selected current version for an asset family given a known version_ref. "
-            "Family-authorized assets follow current lifecycle selection; manifest-only assets resolve to the newest matching accepted version. "
-            "Companion may select source_quest_ref for another currently HC-authorized Quest."
-        ),
     }
     operations = []
-    for action in ("page", "lifecycle", "current"):
+    for action in ("page", "lifecycle"):
         properties = (
             {
                 "query": {"type": "string", "maxLength": 1024},
@@ -405,42 +499,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
              "allOf": [{"not": {"required": ["text"]}}, {"not": {"required": ["target_workspace_note"]}}]},
         ],
     }
-    binding_schema = {
-        "type": "object",
-        "properties": {
-            "asset_ref": string,
-            "version_ref": string,
-            "content_hash": string,
-            "manifest_hash": string,
-            "receipt": {
-                "type": "object",
-                "properties": {
-                    name: string
-                    for name in (
-                        "issuer",
-                        "kind",
-                        "receipt_ref",
-                        "subject_ref",
-                        "payload_hash",
-                    )
-                },
-                "required": [
-                    "issuer",
-                    "kind",
-                    "receipt_ref",
-                    "subject_ref",
-                    "payload_hash",
-                ],
-            },
-        },
-        "required": [
-            "asset_ref",
-            "version_ref",
-            "content_hash",
-            "manifest_hash",
-            "receipt",
-        ],
-    }
+    binding_schema = ASSET_BINDING_SCHEMA
     intake_schema["properties"]["change"] = {
         "type": "object",
         "properties": {
@@ -511,71 +570,32 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
             }
         ],
     }
-    retirement = {
-        "version_ref": string,
-        "expected_revision": integer,
-        "expected_reference_revision": integer,
-        "explanation": string,
-        **{
-            name: {"type": "boolean"}
-            for name in (
-                "low_value",
-                "obsolete",
-                "incorrect",
-                "impact_understood",
-                "has_explanation_value",
-            )
-        },
+    intake_description = (
+        "Intake text, verified Target notes, or authorized Workspace/material files and directories into Research Memory as an immutable AssetVersion. "
+        "Select source_kind=local_path or directory plus source and managed/linked_local custody; supports atomic supplement, substantive_change, or correction against a predecessor. "
+        "Caller provenance stays declarative; inspect queued or uncertain outcomes via effects.reconcile with operation_id='research_memory.assets.intake' and effect_id."
+    )
+    intake_properties = {
+        "intake": intake_schema,
+        "effect_id": {"type": "string", "minLength": 1, "maxLength": 128},
     }
-    effect_descriptions = {
-        ("intake", False): (
-            "Intake text, verified Target notes, or authorized Workspace/material files and directories into Research Memory as an immutable AssetVersion. "
-            "Select source_kind=local_path or directory plus source and managed/linked_local custody; supports atomic supplement, substantive_change, or correction against a predecessor. "
-            "Caller provenance stays declarative; retry a queued intake with the same effect_id and exact payload."
-        ),
-        ("intake", True): (
-            "Reconcile an interrupted or unknown-outcome research_memory.assets.intake effect using the original effect_id and exact unchanged payload before retrying."
-        ),
-        ("retire", False): (
-            "Retire an accepted AssetVersion when confirmed low value, obsolete, and incorrect with understood impact and no explanatory value. "
-            "Active references and holds block retirement; failure, negative results, and goal changes never trigger retirement. All historical bytes remain retained."
-        ),
-        ("retire", True): (
-            "Reconcile an interrupted or unknown-outcome research_memory.assets.retire effect using the original effect_id and exact unchanged retirement payload before retrying."
-        ),
-    }
-    for action, properties in (
-        ("intake", {"intake": intake_schema}),
-        ("retire", retirement),
-    ):
-        name = "research_memory.assets." + action
-        properties = {
-            **properties,
-            "effect_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        }
-        required = list(properties)
-        for reconcile in (False, True):
-            operations.append(
-                SemanticOperation(
-                    semantic_operation_id=name + (".reconcile" if reconcile else ""),
-                    owning_module="research_memory",
-                    access_mode="reconcile" if reconcile else "effect",
-                    reconciliation_operation_id=None
-                    if reconcile
-                    else name + ".reconcile",
-                    description=effect_descriptions[(action, reconcile)],
-                    input_schema={
-                        "type": "object",
-                        "properties": properties,
-                        "required": required,
-                        "additionalProperties": False,
-                    },
-                    output_schema={"type": "object"},
-                    handler=lambda c, a, action=action, reconcile=reconcile: effect(
-                        c, a, action, reconcile
-                    ),
-                )
-            )
+    operations.append(
+        SemanticOperation(
+            semantic_operation_id="research_memory.assets.intake",
+            owning_module="research_memory",
+            access_mode="effect",
+            reconciliation_operation_id="effects.reconcile",
+            description=intake_description,
+            input_schema={
+                "type": "object",
+                "properties": intake_properties,
+                "required": list(intake_properties),
+                "additionalProperties": False,
+            },
+            output_schema={"type": "object"},
+            handler=lambda c, a: effect(c, a, "intake", False),
+        )
+    )
     return tuple(operations)
 
 

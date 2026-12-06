@@ -5,9 +5,27 @@ from meta_research.research_content import _reading_quest
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
 
+def reconcile_literature_operation(
+    *, graph, agent_runtime, context, action: str, effect_id: str
+) -> dict[str, object]:
+    try:
+        scope = _scope(agent_runtime, context, reconcile=True)
+        key = "mcp-literature:" + canonical_hash({"run_ref": context.run_ref,
+            "root_session_ref": context.root_session_ref, "root_kind": context.root_kind,
+            "action": action, "effect_id": effect_id})
+        result = graph.reconcile_literature_operation(operation=action, idempotency_key=key)
+        if result is not None and result["quest_ref"] != scope["quest_ref"]:
+            raise OwnerConflict("literature_quest_scope_invalid")
+        return {"status": "not_found" if result is None else "accepted", "result": result}
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+
+
 def literature_operations(graph, agent_runtime, human_collaboration=None):
+    from meta_research.asset_lifecycle_operations import ASSET_BINDING_SCHEMA
+
     string = {"type":"string","minLength":1,"maxLength":65536}
-    bindings = {"type":"array","items":{"type":"object"}}
+    bindings = {"type": "array", "items": ASSET_BINDING_SCHEMA}
     schemas = {
         "register": ({"record_ref":string,"title":string,"source":string,
             "fulltext_status":{"type":"string","enum":["obtained","missing","waiting_user"]},
@@ -54,16 +72,11 @@ def literature_operations(graph, agent_runtime, human_collaboration=None):
         operations.append(SemanticOperation(semantic_operation_id=name,owning_module="research_graph",
             description=("Register an ordinary paper's external source and exact accepted RM originals. obtained requires originals; missing/waiting_user retain honest limitations. Does not claim reading or create a DeepFetch run. "
                 if action == "register" else "Associate a registered paper with Question/research purpose and actual reading summary/accepted note assets. Keep external authorship separate from this reading work. Target reading assets must belong to the accepted Target. ") +
-                "Use the same effect_id to reconcile unknown effects. Empty or valueless candidates need no record.",
-            access_mode="effect",reconciliation_operation_id=name+".reconcile",
+                "Use effects.reconcile with this operation_id and effect_id for unknown effects. Empty or valueless candidates need no record.",
+            access_mode="effect",reconciliation_operation_id="effects.reconcile",
             input_schema={"type":"object","properties":{**properties,"effect_id":{"type":"string","minLength":1,"maxLength":128}},
                 "required":["effect_id",*required],"additionalProperties":False},output_schema={"type":"object"},
             handler=lambda c,a,action=action:invoke(c,a,action)))
-        operations.append(SemanticOperation(semantic_operation_id=name+".reconcile",owning_module="research_graph",
-            description="Read the original Literature effect after a lost response or native recovery; preserve effect_id.",access_mode="reconcile",
-            input_schema={"type":"object","properties":{"effect_id":{"type":"string","minLength":1,"maxLength":128}},
-                "required":["effect_id"],"additionalProperties":False},output_schema={"type":"object"},
-            handler=lambda c,a,action=action:invoke(c,a,action,True)))
     operations.append(SemanticOperation(semantic_operation_id="research_graph.literature.read",owning_module="research_graph",
         description="Read an exact ordinary Literature record or reference. Companion may set source_quest_ref for another currently HC-authorized Quest; other roots retain the current Quest. Original files and reading notes use content.read with their exact AssetVersion refs and the same source_quest_ref.",
         input_schema={"type":"object","properties":{"literature_ref":string,

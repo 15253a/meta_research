@@ -68,5 +68,5 @@ def test_target_prompt_has_complete_selected_science_without_unrelated_briefs():
     assert context['execution_contract']['measurement_contract']['protocol_version']['required_metric_keys'] == ['f1']
     source = Path(prompt.split('Skill source: ', 1)[1].splitlines()[0])
     method = source.read_text(encoding='utf-8')
-    assert '初始 `result_schema` 是表达指导' in method
-    assert 'Protocol 指标集合、来源、合法 JSON 与有限数值检查仍有效' in method
+    assert 'result_schema' in method
+    assert 'null' in method

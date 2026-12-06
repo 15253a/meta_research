@@ -149,9 +149,9 @@ def test_strict_exec_preserves_normal_stdout_policy_and_supervisor_result_fifo(t
     destination = Path(argv[argv.index('--output-last-message') + 1])
     assert destination.name == 'result' and destination.parent.name.startswith('.result-pipe-')
     assert '--ignore-user-config' in argv and '--ignore-rules' in argv
-    assert argv[argv.index('--sandbox') + 1] == 'workspace-write'
+    assert argv[argv.index('--sandbox') + 1] == 'danger-full-access'
     assert argv[argv.index('--add-dir') + 1] == str(tmp_path)
-    assert 'sandbox_workspace_write.network_access=false' in argv
+    assert 'sandbox_workspace_write.network_access=false' not in argv
     assert 'web_search="disabled"' in argv
     assert not list((tmp_path / 'provider').rglob('native-resume-rejected.json'))
 

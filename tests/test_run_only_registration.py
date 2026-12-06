@@ -92,8 +92,9 @@ def test_unassessed_run_query_rechecks_original_binding_and_rolls_back_invalid_i
         path, document = _declare(workspace, evidence)
         document["formal_runs"][1]["variant_ref"] = "missing-variant"
         path.write_text(canonical_json(document))
-        with pytest.raises(OwnerConflict, match="variant_definition_invalid"):
-            _finalizer(runtime, lifecycle, memory, evidence).finalize(handle=handle, evidence=evidence)
+        rejected = _finalizer(runtime, lifecycle, memory, evidence).finalize(handle=handle, evidence=evidence)
+        assert rejected.status == "revision_required"
+        assert "variant_definition_invalid" in (rejected.pending_code or "")
         with runtime._database.read() as connection:
             assert connection.execute(text("SELECT count(*) FROM rg_variant_runs")).scalar_one() == 0
             assert connection.execute(text("SELECT count(*) FROM rg_experiment_input_bindings")).scalar_one() == 0

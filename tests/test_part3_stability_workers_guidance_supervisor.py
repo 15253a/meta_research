@@ -86,10 +86,10 @@ from meta_research.runtime_binding_compatibility import bundle_bindings_compatib
 from meta_research.target_workspace_cleanup import _protected_originals
 
 from test_deepfetch_adapter import (
-    PROTOTYPE_ACQUIRE,
     PROTOTYPE_EMPTY_FINAL,
     PROTOTYPE_FINAL,
     RecordingAcquisitionClient,
+    RecordingRunner,
     SequencedPrototypeRunner,
     _bind_acquisition,
     _request as _base_deepfetch_request,
@@ -1391,7 +1391,7 @@ def test_deepfetch_cross_upgrade_operation_scope_reconciliation(tmp_path: Path) 
         CodexDeepFetchAdapter(
             workspace,
             model_ref="gpt-test",
-            process_runner=SequencedPrototypeRunner([PROTOTYPE_ACQUIRE, PROTOTYPE_FINAL]),
+            process_runner=RecordingRunner(PROTOTYPE_EMPTY_FINAL),
         ),
         acquisition,
     )
@@ -1513,7 +1513,6 @@ def test_deepfetch_cross_upgrade_operation_scope_reconciliation(tmp_path: Path) 
         runtime_binding_hash=binding_hash,
         expected_native_session_ref=None,
         enforce_native_session_ref=False,
-        expected_web_gate=False,
         resident_phase="turn-0",
     )
     assert observed_native == "native-df-1"
@@ -1538,7 +1537,6 @@ def test_deepfetch_cross_upgrade_operation_scope_reconciliation(tmp_path: Path) 
             runtime_binding_hash=binding_hash,
             expected_native_session_ref=None,
             enforce_native_session_ref=False,
-            expected_web_gate=False,
             resident_phase="turn-0",
         )
 

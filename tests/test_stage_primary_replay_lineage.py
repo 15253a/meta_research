@@ -13,7 +13,6 @@ from meta_research.owners.common import canonical_hash
 from meta_research.paths import prepare_data_root
 from meta_research.reasoning_skill import CodexReasoningSkillAdapter, ReasoningSkillUnavailable
 import test_bundle_input_drift_recovery as bundle_drift_fixtures
-from test_bundle_exhaustion_owner import _ExhaustionBundleSkill
 from test_bundle_skill_adapter import (
     _SequenceRunner as _BundleSequenceRunner,
     _fake_codex,
@@ -21,7 +20,7 @@ from test_bundle_skill_adapter import (
     _provider_wire_value,
 )
 from test_harness_full_conformance import _FullConformanceAdapter, _full_request
-from test_public_bundle_stage import _bundle_runtime, _prepare_bundle_request
+from test_public_bundle_stage import _ReplanBundleSkill, _bundle_runtime, _prepare_bundle_request
 from test_public_plan_stage import (
     _DeterministicDraftingAdapter,
     _DeterministicIdeaSkill,
@@ -441,7 +440,7 @@ def test_bundle_stage_crash_recovery_replays_sealed_spool_with_new_inbox_checkpo
     data_root_path = tmp_path / "bundle-data"
     provider_dir = tmp_path / "bundle-provider"
     codex_exe = str(_fake_codex(tmp_path / "codex"))
-    helper_skill = _ExhaustionBundleSkill()
+    helper_skill = _ReplanBundleSkill()
     output_box: list[dict[str, object]] = []
 
     class _StrictOnceBundleRunner(_BundleSequenceRunner):
@@ -501,8 +500,8 @@ def test_bundle_stage_crash_recovery_replays_sealed_spool_with_new_inbox_checkpo
                 fence_ref=run_before.fence_ref,
             ),
         )
-        exhaustion_draft = helper_skill.generate_draft(dummy_req).draft
-        output_box.append(exhaustion_draft)
+        replan_draft = {"replan_required": helper_skill.generate_draft(dummy_req).draft}
+        output_box.append(replan_draft)
         runner._outputs = iter(output_box)
 
         with pytest.raises(_SimulatedCrashAfterPrimarySpool):
@@ -542,7 +541,11 @@ def test_bundle_stage_crash_recovery_replays_sealed_spool_with_new_inbox_checkpo
         final_state = restarted.bundle_stage.query_current()
         assert final_state["stage_commit"] is not None
         assert final_state["stage_commit"]["stage"] == "Bundle"
-        assert final_state["stage_commit"]["disposition"] == "exhausted"
+        assert final_state["stage_commit"]["disposition"] == "completed"
+        committed_report = restarted.owners.agent_runtime.query_bundle_report(
+            final_state["stage_commit"]["outcome_ref"]
+        )
+        assert committed_report is not None and committed_report.report.disposition == "replan_required"
         assert len(runner.calls) == 1
     finally:
         restarted.close()

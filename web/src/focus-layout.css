@@ -21,7 +21,7 @@
 .research-current-heading .research-brief-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .research-current-heading .research-brief-summary .timeline-summary-kind { margin-right: 0; }
 .research-current-heading .research-brief-summary .timeline-summary-status { flex-basis: 100%; margin-left: 0; }
-.research-current-heading .research-brief .timeline-summary-text { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.research-current-heading .research-brief .timeline-summary-text { flex: 1; min-width: 0; }
 .research-current-heading .research-brief footer { margin-top: 8px; }
 .research-current-heading > .research-spectrum { padding: 20px 22px 16px; }
 .research-current-heading .spectrum-chart { height: 64px; margin: 16px 0 20px; }

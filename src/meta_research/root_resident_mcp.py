@@ -207,6 +207,15 @@ class RootResidentMcpChannels:
             ),
         )
 
+    def _target_operation_ids(self, *, has_quest: bool) -> tuple[str, ...]:
+        if has_quest:
+            return self._operation_ids
+        return root_operation_catalog(
+            self._root_kind,
+            common_operation_ids=ROOT_AGENT_COMMON_OPERATION_IDS,
+            has_quest=False,
+        )
+
     def acquire(
         self,
         *,
@@ -219,12 +228,14 @@ class RootResidentMcpChannels:
         job_ref: str | None,
         guidance_binding: FrozenGuidanceBinding | None = None,
         revoke_on_failure: bool = False,
+        has_quest: bool = True,
     ) -> tuple[RootResidentMcpChannelKey, RootResidentMcpAccess]:
         authority = self._authority
         base_url = self._base_url
         if authority is None or base_url is None:
             raise RootResidentMcpError("semantic_mcp_unavailable")
-        binding = self._require_operation_binding()
+        target_operation_ids = self._target_operation_ids(has_quest=has_quest)
+        binding = self._require_operation_binding(target_operation_ids)
         exact_scope_hash = canonical_hash(
             {
                 "run_ref": run_ref,
@@ -234,6 +245,7 @@ class RootResidentMcpChannels:
                 "capability_binding_hash": capability_binding_hash,
                 "root_kind": self._root_kind,
                 "phase": phase,
+                **({} if has_quest else {"has_quest": False}),
                 **({} if guidance_binding is None else {"guidance_binding": guidance_binding.as_dict()}),
             }
         )
@@ -251,7 +263,7 @@ class RootResidentMcpChannels:
                         root_session_ref=root_session_ref,
                         fence_ref=fence_ref,
                         capability_binding_hash=capability_binding_hash,
-                        operation_ids=self._operation_ids,
+                        operation_ids=target_operation_ids,
                         **({} if guidance_binding is None else {"guidance_binding": guidance_binding}),
                     )
                 except Exception as error:
@@ -278,7 +290,7 @@ class RootResidentMcpChannels:
                     != binding.semantic_mcp_catalog_hash
                     or canonical_hash(list(channel.binding.operation_bindings))
                     != binding.semantic_mcp_operation_bindings_hash
-                    or observed_operation_ids != self._operation_ids
+                    or observed_operation_ids != target_operation_ids
                     or channel.binding.root_kind != self._root_kind
                     or channel.binding.phase != phase
                     or getattr(channel.binding, "guidance_binding", None) != guidance_binding
@@ -306,7 +318,7 @@ class RootResidentMcpChannels:
                     url=base_url + endpoint.path,
                     token=channel.connection.token,
                     scope_binding_hash=scope_binding_hash,
-                    operation_ids=self._operation_ids,
+                    operation_ids=target_operation_ids,
                     operation_bindings=channel.binding.operation_bindings,
                     workspace_binding=(None if self._workspaces is None else self._workspaces.bind_runtime(
                         SemanticCallContext(run_ref, attempt_ref, root_session_ref, fence_ref,
@@ -366,10 +378,12 @@ class RootResidentMcpChannels:
         job_ref: str | None,
         operation_id: str,
         arguments: dict[str, object],
+        has_quest: bool = True,
     ) -> dict[str, object]:
         """Call one operation through the same exact resident bearer as Agents."""
 
-        if operation_id not in self._operation_ids:
+        target_operation_ids = self._target_operation_ids(has_quest=has_quest)
+        if operation_id not in target_operation_ids:
             raise RootResidentMcpError("semantic_mcp_operation_unavailable")
         authority = self._authority
         if authority is None:
@@ -382,6 +396,7 @@ class RootResidentMcpChannels:
             capability_binding_hash=capability_binding_hash,
             phase=phase,
             job_ref=job_ref,
+            has_quest=has_quest,
         )
         try:
             status, payload = authority.dispatch_mcp(
@@ -487,14 +502,21 @@ class RootResidentMcpChannels:
                     str(getattr(error, "code", "semantic_mcp_revoke_failed"))
                 ) from error
 
-    def _require_operation_binding(self) -> _OperationBinding:
+    def _require_operation_binding(
+        self, required_operation_ids: tuple[str, ...] | None = None
+    ) -> _OperationBinding:
         authority = self._authority
         if authority is None:
             raise RootResidentMcpError("semantic_mcp_unavailable")
+        expected_ids = (
+            self._operation_ids
+            if required_operation_ids is None
+            else required_operation_ids
+        )
         try:
             binding = authority.require_operation_binding(
                 harness_family="codex",
-                required_operation_ids=self._operation_ids,
+                required_operation_ids=expected_ids,
                 required_capabilities=("semantic_mcp",),
             )
         except Exception as error:
@@ -505,7 +527,7 @@ class RootResidentMcpChannels:
             binding.contract_ref != _OPERATION_BINDING_CONTRACT
             or binding.required_families != ("codex",)
             or binding.required_capabilities != ("semantic_mcp",)
-            or binding.required_operation_ids != self._operation_ids
+            or binding.required_operation_ids != expected_ids
         ):
             raise RootResidentMcpError("semantic_mcp_operation_binding_invalid")
         return binding

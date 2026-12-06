@@ -77,7 +77,8 @@ def test_assistant_files_read_only_the_requested_page(tmp_path, monkeypatch):
         later.mkdir()
         for index in range(8):
             (later / f"ignored-{index}.txt").write_text("not requested")
-        monkeypatch.setattr(module, "_MAX_SCAN_FILES", 7)
+        # Account for the 4 internal .creation-context entries inside inbox/<hash>/.
+        monkeypatch.setattr(module, "_MAX_SCAN_FILES", 11)
         response = client.get("/api/v1/companion/files", params={
             "scope_ref": scope, "offset": 2, "limit": 2}, headers=headers)
         assert response.status_code == 200, response.text
