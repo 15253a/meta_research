@@ -375,10 +375,12 @@ def test_web_lifespan_stops_provider_before_waiting_for_drafting_worker(
     lifecycle: list[str] = []
 
     def process_drafting_once() -> bool:
+        if drafting_started.is_set():
+            return False
         drafting_started.set()
-        release_drafting.wait(timeout=2)
-        lifecycle.append("drafting_stopped")
-        drafting_stopped.set()
+        if release_drafting.wait(timeout=2):
+            lifecycle.append("drafting_stopped")
+            drafting_stopped.set()
         return False
 
     provider = SimpleNamespace()

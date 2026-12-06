@@ -28,6 +28,7 @@ from meta_research.power_inhibitors import OperatorAttestedPowerInhibitor
 from meta_research.quest_drafting import (
     HostComputeDevice,
     HostComputeSnapshot,
+    IntentTurnRequest,
     IntentTurnResult,
 )
 from meta_research.root_resident_mcp import RootResidentMcpChannels
@@ -370,7 +371,7 @@ def test_quest_bound_companion_turn_uses_exact_resident_operation_tree(
     adapter.bind_resident_mcp_authority(authority)
     adapter.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     scope = _scope("companion")
-    request = SimpleNamespace(
+    request = IntentTurnRequest(
         initialization_id="quest:companion",
         draft_revision=1,
         draft_hash="a" * 64,
@@ -385,7 +386,7 @@ def test_quest_bound_companion_turn_uses_exact_resident_operation_tree(
         inputs=None,
     )
 
-    result = adapter.reply(request)  # type: ignore[arg-type]
+    result = adapter.reply(request)
 
     assert result.reply == "继续核对证据边界。"
     issued = authority.issue_resident_mcp_channel.call_args.kwargs
@@ -412,7 +413,7 @@ def test_pre_quest_companion_turn_remains_without_resident_channel(
     authority = _authority("companion", "companion-turn")
     adapter.bind_resident_mcp_authority(authority)
     adapter.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
-    request = SimpleNamespace(
+    request = IntentTurnRequest(
         initialization_id="initialization:pre-quest",
         draft_revision=1,
         draft_hash="b" * 64,
@@ -426,7 +427,7 @@ def test_pre_quest_companion_turn_remains_without_resident_channel(
         inputs=None,
     )
 
-    adapter.reply(request)  # type: ignore[arg-type]
+    adapter.reply(request)
 
     authority.issue_resident_mcp_channel.assert_not_called()
     assert runner.environments == [None]
