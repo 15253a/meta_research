@@ -13,9 +13,9 @@
 | `offline_action` | 需要专家建议、现场观察、现实实验操作或其他由人组织的现实行动。 |
 | `capability_authorization` | 下一步需要尚未取得的明确权限，写清能力、对象与期限。 |
 | `system_operation_help` | Meta Research 自身运行或校验不兼容故障需要人介入，保留错误码与绑定。 |
-| `research_time_extension` | **正式阻塞式人类审批**：调整 Quest 规划总时长，传当前 `budget_revision` 与正数 `requested_additional_seconds`。 |
+| `research_time_extension` | **正式阻塞式人类审批**：调整 Quest 规划总时长，在 `condition.time_extension` 中传当前 `budget_revision` 与正数 `requested_additional_seconds`。 |
 
-提交 `human_request.open` 时填写清晰的 `obligation` 与 `condition`（含 `background`、`attempted_work`、`problem`、`requested_delivery`、`impact`；可选 `target-bound` 授权字段由平铺可选属性提供，系统自动派生用途与页面 `safe_response` 说明，缺失必填组合时 handler 会给出人话提示）。
+提交 `human_request.open` 时填写清晰的 `obligation`、非空 `acceptance_conditions`（1..32 条字符串数组）与 `condition`（含 `background`、`attempted_work`、`problem`、`requested_delivery`、`impact`；可选 `target-bound` 授权字段由平铺可选属性提供，系统自动派生用途与页面 `safe_response` 说明，缺失必填组合时 handler 会给出人话提示）。
 
 **立即交回死锁红线**：**发起 `human_request.open` 前先做完所有可独立推进的工作；调用 `human_request.open` 成功挂起后必须立即结束本回合交回系统等待，严禁自行轮询。** 挂起通道仅放行协议帧、工具发现与纯只读 `effects.reconcile`（误调其他工具会被拒绝但不会吊销通道）。单 Target 受阻只挂起该 Target，其他独立 Target 继续运行。
 
@@ -37,7 +37,7 @@
 
 ## 反馈与未决判断
 
-根收到 `applies_to_work=true` 且 `needs_treatment=true` 的指导时，结合已交付原文（需补读则用 `human_guidance.read` 按 `utf8_bytes` 读完），用 `human_guidance.feedback` 提交 **2 必填（`understanding`、`reasons`）+ 2 可选（`changes`、`continuing_work`）** 与 `goal_impact`：
+根收到 `applies_to_work=true` 且 `needs_treatment=true` 的指导时，结合已交付原文（需补读则用 `human_guidance.read` 按 `utf8_bytes` 读完），调用 `human_guidance.feedback` 提交完整必填键（`delivery_ref`、`effect_id`、`understanding`、`reasons`、`disposition`—枚举 `applied | considered | deferred | goal_alignment_pending`）+ 可选文本（`changes`、`continuing_work`）与 `goal_impact`：
 
 | `goal_impact` | 含义与接续动作 |
 | :--- | :--- |
@@ -45,7 +45,7 @@
 | `requires_evolution` | 整体目标或完成标准需改变，启动正式目标演化（或保留待对齐状态）。 |
 | `undetermined` | 目前无法确定，说明尚缺依据与可继续工作；后续解决时须先完整重读同版原文与未决回执再传 `resolves_receipts`。 |
 
-省略 `goal_impact` 对已确认 Quest 范围或历史 5 档指导仍保持 `undetermined`。仅当 `applies_to_work=true` 且 `needs_treatment=false` 时直接继续履行，不重复反馈；撤回指导本身不停止实验或回滚目标。子智能体（包括 `review-only` 审阅子智能体）不具有指导写入权限，所有 `human_guidance.feedback` 均由当前根亲自提交。读取或反馈结果未知时，沿原 `effect_id` 调 `effects.reconcile`。
+省略 `goal_impact` 时优先看 `disposition`：若 `disposition="goal_alignment_pending"` 则持久化为 `requires_evolution`（确实尚待判断时须显式传 `goal_impact="undetermined"`）；其他 `disposition` 下对已确认 Quest 范围或历史 5 档指导保持 `undetermined`。仅当 `applies_to_work=true` 且 `needs_treatment=false` 时直接继续履行，不重复反馈；撤回指导本身不停止实验或回滚目标。子智能体（包括 `review-only` 审阅子智能体）不具有指导写入权限，所有 `human_guidance.feedback` 均由当前根亲自提交。读取或反馈结果未知时，沿原 `effect_id` 调 `effects.reconcile`。
 
 ## 人类材料与研究用途
 

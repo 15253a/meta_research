@@ -4702,10 +4702,8 @@ def _import_v4_public_artifacts(
                     if decoded.encode("utf-8") == content_bytes and decoded.strip():
                         content = decoded
                     else:
-                        media_type = "application/pdf"
                         content = "base64:" + base64.b64encode(content_bytes).decode("ascii")
                 except UnicodeDecodeError:
-                    media_type = "application/pdf"
                     content = "base64:" + base64.b64encode(content_bytes).decode("ascii")
             elif suffix == ".xml":
                 media_type = "text/plain"
@@ -4714,10 +4712,8 @@ def _import_v4_public_artifacts(
                     if decoded.encode("utf-8") == content_bytes and decoded.strip():
                         content = decoded
                     else:
-                        media_type = "application/pdf"
                         content = "base64:" + base64.b64encode(content_bytes).decode("ascii")
                 except UnicodeDecodeError:
-                    media_type = "application/pdf"
                     content = "base64:" + base64.b64encode(content_bytes).decode("ascii")
             else:
                 media_type = "application/pdf"

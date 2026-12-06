@@ -14,7 +14,7 @@
 
 主会话（`primary`）按 `oneOf` 包装于 `{"provider_output": ...}`：
 - **常规闭合（`meta-research/reasoning-stage-output/v1`）**：顶层含 `schema_ref`、`scientific_outcome`、`next_cycle_proposal` 与 `candidate_completion`（后两项恰一项非 `null`）。
-- **自主建题检查点（`meta-research/reasoning-autonomous-checkpoint/v1`）**：含 `schema_ref`、`scientific_outcome` 与 `autonomous_scope`（`mode="new"|"decompose"`、`question_blueprint`、`entry_stage` 及已知预算时的 `research_time_basis`）。
+- **自主建题检查点（`meta-research/reasoning-autonomous-checkpoint/v1`）**：含 `schema_ref`、`scientific_outcome` 与 `autonomous_scope`（`mode="new"|"decompose"`、`question_blueprint`、`entry_stage` 及已知预算时的 `research_time_basis`；`mode="decompose"` 时额外必填 `parent_question_ref` 与非空 `decomposition_basis_refs[]`）。
 
 `scientific_outcome` 关键规则：
 - `evidence[]`：每项恰含 `{kind, ref, finding}`（`finding = supporting | negative | partial | context`）；技术阻塞不得伪装为 `insufficient_evidence`（四档 `disposition` 权威释义见[主 Skill](../SKILL.md)）。
@@ -71,8 +71,8 @@
 ## AutonomousCreation 与恢复（D14）
 
 提出 `autonomous_scope` 后系统保存初始 AR checkpoint 并触发 DeepFetch；同一 native Session 读回 `summary.md` 后决定：
-- `create`：经 HC/RM/AE/RG 建题并挂接文献后形成唯一闭合输出；
-- `decline`：拒绝建题并返回常规 `next_cycle_proposal`（`autonomous-resume` 第三回合不重抄 `ScientificOutcome`）；
+- `create`：经 HC/RM/AE/RG 建题并挂接文献后，第三回合 `autonomous-resume` 仅返回后继选择（`next_cycle_proposal` 或 `candidate_completion`，不重抄 `ScientificOutcome`）；
+- `decline`：拒绝建题并在 `decline.final_output` 返回完整常规 `meta-research/reasoning-stage-output/v1` 输出（含 `scientific_outcome` 与 `next_cycle_proposal` 或 `candidate_completion`）；
 - **`retry`（D14）**：当 DeepFetch 失败、取消或无可用 `summary` 时，允许提交 `retry` 重新派发一次 DeepFetch（或选 `decline`）。
 
 ## 交付确认卡与完成锁

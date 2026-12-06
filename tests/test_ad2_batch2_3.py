@@ -23,6 +23,7 @@ from meta_research.paths import prepare_data_root
 from meta_research.quest_drafting import (
     HostComputeDevice,
     HostComputeSnapshot,
+    IntentTurnRequest,
     IntentTurnResult,
 )
 from meta_research.quest_goal import (
@@ -75,6 +76,27 @@ class _DraftingProvider:
 
     def reply(self, request) -> IntentTurnResult:
         if getattr(request, "creation_context_kind", None) == "manual_question_creation":
+            if "plain-advice-only" in str(request.message or "") or "plain-advice-only" in json.dumps(request.draft):
+                return IntentTurnResult(
+                    reply="Suggest narrowing the hypothesis rather than returning JSON.",
+                    native_session_ref=request.native_session_ref or "native_ad2_manual",
+                    adapter_kind="codex_companion_root",
+                )
+            if "rewrite-draft-b" in str(request.message or ""):
+                return IntentTurnResult(
+                    reply=json.dumps({
+                        "proposal": {
+                            "title": "Rewritten draft B",
+                            "unknown_statement": "Does rewriting produce updated draft B?",
+                            "answer_shape": "Direct structured research proposal B.",
+                            "applicability_scope": "Active Quest",
+                            "background_context": "Rewritten via AI draft turn.",
+                            "requirements_constraints": "Keep saved draft A separate until confirmed.",
+                        }
+                    }),
+                    native_session_ref=request.native_session_ref or "native_ad2_manual",
+                    adapter_kind="codex_companion_root",
+                )
             return IntentTurnResult(
                 reply=json.dumps({
                     "proposal": {
@@ -482,6 +504,39 @@ def test_ad2_visible_to_agents_filtering_and_a4_guidance_paging_redline(
         assert shown.json()["visible_to_agents"] is True
         restored_list = op.handler(ctx, {"entry_kind": "materials"})
         assert any(item["reference_ref"] == reference_ref for item in restored_list["items"])
+
+        # R3-R1-P2-4: Auto-detecting a mounted directory records no spurious material_file_required failure.
+        mount_dir = tmp_path / "mounted-dir"
+        mount_dir.mkdir(parents=True, exist_ok=True)
+        (mount_dir / "protocol.txt").write_text("Directory entry content.", encoding="utf-8")
+        dir_sel = runtime.root_workspaces.server_files.inspect(str(mount_dir))
+        dir_guide = client.post(
+            "/api/v1/human-collaboration/guidance",
+            headers={**auth_headers, "Idempotency-Key": "vis-dir-guide"},
+            json={
+                "scope_ref": f"quest:{quest_ref}",
+                "text": "Inspect mounted directory without spurious failure logs.",
+                "strength": 3,
+                "work_materials": {
+                    "receiver": {"kind": "quest", "quest_ref": quest_ref},
+                    "selections": [dir_sel],
+                    "uploads": [],
+                    "description": "Mounted directory reference",
+                },
+            },
+        )
+        assert dir_guide.status_code == 201, dir_guide.text
+        dir_ref = str(dir_guide.json()["work_materials"][0]["references"][0]["reference_ref"])
+        op2, ctx2 = _human_interaction_op(runtime, quest_ref)
+        listed_dir = op2.handler(ctx2, {"entry_kind": "materials", "reference_ref": dir_ref})
+        assert any(entry.get("path") == "protocol.txt" for entry in listed_dir.get("entries", []))
+        with runtime._database.read() as connection:
+            access_rows = connection.execute(
+                text("SELECT result_json FROM hc_work_material_accesses WHERE reference_ref = :ref"),
+                {"ref": dir_ref},
+            ).all()
+        assert access_rows
+        assert all('"error":"material_file_required"' not in r.result_json for r in access_rows)
     finally:
         client.close()
         runtime.close()
@@ -575,9 +630,152 @@ def test_ad2_2_to_ad2_5_companion_surface_fresh_goals_and_streamlined_creation(
             assert runtime.owners.human_collaboration.reconcile_once()
         else:
             raise AssertionError("Manual question creation did not complete")
+        # Saved proposal A must not shadow a newer completed AI rewrite B in suggested_proposal.
+        opened3 = client.post(
+            "/api/v1/manual-question-creations",
+            headers={**auth_headers, "Idempotency-Key": "manual-open-rewrite"},
+            json={"quest_ref": quest_ref, "parent_question_ref": root_question_ref},
+        )
+        assert opened3.status_code == 201, opened3.text
+        context_ref3 = str(opened3.json()["context_ref"])
+        seeded3 = client.post(
+            f"/api/v1/manual-question-creations/{context_ref3}/seed-confirmation",
+            headers={**auth_headers, "Idempotency-Key": "manual-seed-rewrite"},
+            json={
+                "seed": {
+                    "intent": "Seed before saving A and rewriting B",
+                    "fields": six_fields,
+                    "accepted_material_bindings": [],
+                    "deepfetch_preference": "skip",
+                }
+            },
+        )
+        assert seeded3.status_code == 201, seeded3.text
+        waived3 = client.post(
+            f"/api/v1/manual-question-creations/{context_ref3}/deepfetch-waiver",
+            headers={**auth_headers, "Idempotency-Key": "manual-waive-rewrite"},
+            json={
+                "expected_seed_ref": seeded3.json()["seed"]["ref"],
+                "expected_seed_hash": seeded3.json()["seed"]["hash"],
+            },
+        )
+        assert waived3.status_code in {201, 202}, waived3.text
+        ready3 = client.get(f"/api/v1/manual-question-creations/{context_ref3}").json()
+        draft_a = {**six_fields, "title": "Saved draft A"}
+        saved3 = client.put(
+            f"/api/v1/manual-question-creations/{context_ref3}/proposal",
+            headers={**auth_headers, "Idempotency-Key": "manual-save-draft-a"},
+            json={
+                "expected_basis_hash": ready3["research_path"]["basis_hash"],
+                "expected_proposal_ref": None,
+                "expected_proposal_hash": None,
+                "content": draft_a,
+            },
+        )
+        assert saved3.status_code == 200, saved3.text
+        assert saved3.json()["proposal"]["content"]["title"] == "Saved draft A"
+        rewrite3 = client.post(
+            f"/api/v1/manual-question-creations/{context_ref3}/ai-draft",
+            headers={**auth_headers, "Idempotency-Key": "manual-rewrite-draft-b"},
+            json={
+                "fields": draft_a,
+                "intent": "rewrite-draft-b",
+                "use_deepfetch": False,
+            },
+        )
+        assert rewrite3.status_code == 202, rewrite3.text
+        assert runtime.owners.human_collaboration.process_drafting_once()
+        after_rewrite3 = client.get(f"/api/v1/manual-question-creations/{context_ref3}").json()
+        assert after_rewrite3["proposal"]["content"]["title"] == "Saved draft A"
+        assert after_rewrite3["suggested_proposal"]["title"] == "Rewritten draft B"
+
+        opened2 = client.post(
+            "/api/v1/manual-question-creations",
+            headers={**auth_headers, "Idempotency-Key": "manual-open-plain-advice"},
+            json={"quest_ref": quest_ref, "parent_question_ref": str(manual_view["question_anchor"]["question_ref"])},
+        )
+        assert opened2.status_code == 201, opened2.text
+        context_ref2 = str(opened2.json()["context_ref"])
+        bad_ai = client.post(
+            f"/api/v1/manual-question-creations/{context_ref2}/ai-draft",
+            headers={**auth_headers, "Idempotency-Key": "manual-ai-draft-plain-advice"},
+            json={
+                "fields": {"title": "Partial idea", "unknown_statement": ""},
+                "intent": "plain-advice-only check",
+                "use_deepfetch": False,
+            },
+        )
+        assert bad_ai.status_code == 202, bad_ai.text
+        assert runtime.owners.human_collaboration.process_drafting_once()
+        bad_after = client.get(f"/api/v1/manual-question-creations/{context_ref2}").json()
+        assert bad_after["suggested_proposal"] is None
+        assert any(
+            turn.get("assistant_status") == "failed"
+            and (turn.get("reason") or {}).get("code") == "manual_proposal_draft_invalid"
+            for turn in bad_after["drafting_session"]["turns"]
+        )
     finally:
         client.close()
         runtime.close()
+
+
+def test_ad2_manual_deepfetch_only_passes_literature_snapshot_to_companion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = companion.CodexCompanionAdapter(tmp_path / "companion-ws")
+    captured: dict[str, str] = {}
+
+    def _fake_invoke(**kwargs):
+        captured["prompt"] = str(kwargs["prompt"])
+        return (
+            {
+                "reply": json.dumps(
+                    {
+                        "title": "Lit-backed draft",
+                        "unknown_statement": "Does literature snapshot reach drafting prompt?",
+                        "answer_shape": "Snapshot-backed draft.",
+                        "applicability_scope": "Active Quest",
+                        "background_context": "DeepFetch only without uploaded files.",
+                        "requirements_constraints": "Reference accepted snapshot only.",
+                    }
+                )
+            },
+            "native_lit_only",
+            "",
+        )
+
+    monkeypatch.setattr(adapter, "_invoke_optional_root_task_operation", _fake_invoke)
+    adapter.reply(
+        IntentTurnRequest(
+            initialization_id="init_lit_only",
+            draft_revision=0,
+            draft_hash="b" * 64,
+            draft={"generate_proposal": True, "proposal_revision": 0},
+            message="Draft from DeepFetch only.",
+            native_session_ref=None,
+            job_ref="job_lit_only",
+            creation_context_kind="manual_question_creation",
+            creation_context_ref="ctx_lit_only",
+            context_generation=1,
+            inputs=None,
+            literature_snapshot={
+                "source_snapshot": {
+                    "snapshot_ref": "lit_snap_test_01",
+                    "snapshot_hash": "a" * 64,
+                },
+                "completion": "complete",
+                "summary": "Key literature finding X.",
+                "limitations": ["Small sample"],
+                "papers": [{"record_ref": "p1", "title": "Paper One", "year": 2025}],
+            },
+        )
+    )
+    prompt = captured["prompt"]
+    assert "lit_snap_test_01" in prompt
+    assert ("a" * 64) in prompt
+    assert "Key literature finding X." in prompt
+    assert "Small sample" in prompt
+    assert "Paper One" in prompt
 
 
 def test_ad2_four_fresh_quest_goal_reads_after_evolution(tmp_path: Path) -> None:
@@ -748,12 +946,13 @@ def test_t8_delivery_confirmation_asset_download_and_pending_guidance_gate(
         quest_ref = str(quest["quest_ref"])
         _finish_reasoning_stage(runtime)
 
-        # Stage a directory deliverable asset for ?path= export verification.
+        # Stage a directory deliverable asset with 2 files for ?path= export verification (single file + multi-file subdir ZIP).
         asset_src = tmp_path / "deliverable-dir"
         (asset_src / "report").mkdir(parents=True)
         (asset_src / "report" / "summary.md").write_text(
             "# Final Summary\nVerified.\n", encoding="utf-8"
         )
+        (asset_src / "report" / "fig1.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
         intake = runtime.owners.research_memory.submit_asset_intake(
             AssetIntakeRequest(
                 source_kind="directory",
@@ -774,6 +973,18 @@ def test_t8_delivery_confirmation_asset_download_and_pending_guidance_gate(
         assert good_file.status_code == 200, good_file.text
         assert good_file.text == "# Final Summary\nVerified.\n"
 
+        good_subdir = client.get(
+            f"/api/v1/research-assets/{memory_ref}/content",
+            params={"path": "report"},
+        )
+        assert good_subdir.status_code == 200, good_subdir.text
+        assert good_subdir.headers["content-type"].startswith("application/zip")
+        import io as _io, zipfile as _zipfile
+        with _zipfile.ZipFile(_io.BytesIO(good_subdir.content)) as zf:
+            assert set(zf.namelist()) >= {"summary.md", "fig1.png"}
+            assert zf.read("summary.md") == b"# Final Summary\nVerified.\n"
+            assert zf.read("fig1.png") == b"\x89PNG\r\n\x1a\nfake"
+
         traversal = client.get(
             f"/api/v1/research-assets/{memory_ref}/content",
             params={"path": "../secret.txt"},
@@ -785,6 +996,25 @@ def test_t8_delivery_confirmation_asset_download_and_pending_guidance_gate(
             params={"path": "report/nonexistent.md"},
         )
         assert missing.status_code == 404, missing.text
+
+        # Submit proactive Question-scoped human guidance AFTER RG accepted candidate_completion
+        # but BEFORE quest_completion.start() opens the HC context (R2-R1-P1-1).
+        active_question_ref = str(quest["question_ref"])
+        early_guidance_res = client.post(
+            "/api/v1/human-collaboration/guidance",
+            headers={**auth_headers, "Idempotency-Key": "t8-pre-start-question-guidance"},
+            json={
+                "scope_ref": f"quest:{quest_ref}",
+                "text": "Question guidance submitted after RG acceptance before home opens.",
+                "strength": 3,
+                "semantic_scope": {
+                    "kind": "question",
+                    "quest_ref": quest_ref,
+                    "question_ref": active_question_ref,
+                },
+            },
+        )
+        assert early_guidance_res.status_code == 201, early_guidance_res.text
 
         # Start QuestCompletion -> pending_quest_completion surfaces on RuntimeStatusReader.
         runtime.quest_completion.start(
@@ -799,25 +1029,32 @@ def test_t8_delivery_confirmation_asset_download_and_pending_guidance_gate(
         context_ref = str(pending["context_ref"])
         current_completion = client.get("/api/v1/quest-completions/current")
         assert current_completion.status_code == 200, current_completion.text
+        assert current_completion.json()["pending_guidance"]["has_pending"] is True
         preview = current_completion.json()["human_confirmation"]["preview"]
 
-        # Submit proactive direct human guidance while completion confirmation is awaiting decision.
+        # Submit additional Question-scoped guidance while completion confirmation is open (R1-P1-7).
         guidance_res = client.post(
             "/api/v1/human-collaboration/guidance",
-            headers={**auth_headers, "Idempotency-Key": "t8-late-guidance"},
+            headers={**auth_headers, "Idempotency-Key": "t8-late-question-guidance"},
             json={
                 "scope_ref": f"quest:{quest_ref}",
-                "text": "Late human note arriving during completion confirmation.",
+                "text": "Late question-scoped guidance arriving during completion confirmation.",
                 "strength": 3,
+                "semantic_scope": {
+                    "kind": "question",
+                    "quest_ref": quest_ref,
+                    "question_ref": active_question_ref,
+                },
             },
         )
         assert guidance_res.status_code == 201, guidance_res.text
 
         with_guidance = client.get("/api/v1/quest-completions/current")
         assert with_guidance.status_code == 200, with_guidance.text
+        assert with_guidance.json()["pending_guidance"]["has_pending"] is True
         assert with_guidance.json()["pending_guidance"]["items"]
 
-        # Confirm without acknowledge_pending_guidance -> 409 alignment pending.
+        # Confirm without acknowledge_pending_guidance -> 409 alignment pending (even for question-scoped guidance).
         blocked = client.post(
             f"/api/v1/quest-completions/{context_ref}/decision",
             headers={**auth_headers, "Idempotency-Key": "t8-confirm-blocked"},

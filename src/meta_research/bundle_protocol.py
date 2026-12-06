@@ -52,6 +52,20 @@ BUNDLE_PROJECTION_MAX_TUPLE_ITEMS = 1024
 BUNDLE_CANONICAL_INTEGER_MAX_ABS = (1 << 63) - 1
 
 
+def compact_notice_reason(reason: str) -> str:
+    """Collapse whitespace/newlines and bound UTF-8/char length for TargetWorkNotice."""
+    collapsed = " ".join(reason.split())
+    if not collapsed:
+        return "semantic barrier"
+    if len(collapsed) > BUNDLE_NOTICE_REASON_MAX_CHARS:
+        collapsed = collapsed[:BUNDLE_NOTICE_REASON_MAX_CHARS]
+    encoded = collapsed.encode("utf-8")
+    if len(encoded) > BUNDLE_NOTICE_REASON_MAX_UTF8_BYTES:
+        collapsed = encoded[:BUNDLE_NOTICE_REASON_MAX_UTF8_BYTES].decode("utf-8", errors="ignore")
+    collapsed = collapsed.strip()
+    return collapsed or "semantic barrier"
+
+
 TARGET_METRIC_MAX_DEPTH = 64
 TargetMetricValue: TypeAlias = (
     int | float | str | bool | None
@@ -880,6 +894,8 @@ def validate_closed_bundle_projection(
                     type(item_value) is BundleReport and item.name == "semantic_change_required"
                 ) or (
                     type(item_value) is BundleReportTargetOutcome and item.name == "summary"
+                ) or (
+                    type(item_value) is SemanticBarrier and item.name in {"reason", "attempted_work"}
                 )
                 visit(field_value, plan_text=inherited_plan_text)
             return

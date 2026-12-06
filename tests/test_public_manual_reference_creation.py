@@ -106,6 +106,14 @@ def test_manual_reference_seed_drafting_append_explicit_save_confirm_and_success
         assert stale["creation_basis"]["freshness"] == "stale" and stale["proposal"]["status"] == "stale"
         assert client.put(endpoint + "/proposal", headers=_write_headers(headers, "manual-old-save"), json=manual_save_payload(saved)).status_code == 409
         assert client.post(endpoint + "/proposal-confirmation", headers=_write_headers(headers, "manual-old-confirm"), json=old_confirmation).status_code == 409
+        stale_direct = client.post(
+            endpoint + "/proposal-confirmation",
+            headers=_write_headers(headers, "manual-stale-direct-confirm"),
+            json={"proposal_ref": None, "proposal_hash": None, "content": QUESTION, "intent": "stale direct confirm"},
+        )
+        assert stale_direct.status_code == 409, stale_direct.text
+        assert stale_direct.json()["detail"]["code"] == "creation_input_stale"
+        assert client.get(endpoint).json()["confirmation"] is None
         refreshed = client.post(endpoint + "/understanding", headers=_write_headers(headers, "manual-refresh"), json={})
         assert refreshed.status_code == 200, refreshed.text
         view = refreshed.json()

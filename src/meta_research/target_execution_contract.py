@@ -9,7 +9,10 @@ from pathlib import Path
 import sys
 
 from meta_research.bundle_protocol import (
-    TARGET_METRIC_MAX_DEPTH, TargetMetricValue, valid_target_metric_value,
+    BUNDLE_PROJECTION_MAX_TUPLE_ITEMS,
+    TARGET_METRIC_MAX_DEPTH,
+    TargetMetricValue,
+    valid_target_metric_value,
     _target_metric_shape,
 )
 from meta_research.bundle_target_contract import measurement_contract_to_dict
@@ -259,12 +262,17 @@ def _validate_semantic_barrier_section(value: dict[str, object]) -> list[DraftDe
         ))
     for req_key in ("reason", "attempted_work"):
         raw = sb.get(req_key)
-        if type(raw) is not str or not (1 <= len(raw.strip()) <= 4000):
+        if (
+            type(raw) is not str
+            or "\x00" in raw
+            or len(raw) > 8192
+            or not (1 <= len(raw.strip()) <= 4000)
+        ):
             issues.append(DraftDeclarationIssue(
                 "target_root_declaration_invalid",
                 f"$.semantic_barrier.{req_key}",
                 raw,
-                "expected a nonempty string of 1..4000 characters",
+                "expected a nonempty string of 1..4000 characters without NUL bytes",
             ))
     for list_key in ("evidence_refs", "required_changes"):
         if list_key not in sb:
@@ -272,14 +280,22 @@ def _validate_semantic_barrier_section(value: dict[str, object]) -> list[DraftDe
         items = sb[list_key]
         if (
             type(items) is not list
-            or any(type(item) is not str or not item.strip() or len(item.strip()) > 1024 for item in items)
+            or len(items) > BUNDLE_PROJECTION_MAX_TUPLE_ITEMS
+            or any(
+                type(item) is not str
+                or "\x00" in item
+                or not item.strip()
+                or len(item.strip()) > 1024
+                or len(item.encode("utf-8")) > 4096
+                for item in items
+            )
             or len({item.strip() for item in items}) != len(items)
         ):
             issues.append(DraftDeclarationIssue(
                 "target_root_declaration_invalid",
                 f"$.semantic_barrier.{list_key}",
                 items,
-                "expected a list of unique nonempty strings",
+                f"expected a list of at most {BUNDLE_PROJECTION_MAX_TUPLE_ITEMS} unique nonempty strings without NUL bytes",
             ))
     return issues
 
@@ -506,7 +522,7 @@ def validate_target_result_draft_core(
                             "expected a nonempty string record_ref when provided",
                         ))
                 fulltext_status = candidate.get("fulltext_status")
-                if fulltext_status not in {"obtained", "missing", "waiting_user"}:
+                if type(fulltext_status) is not str or fulltext_status not in {"obtained", "missing", "waiting_user"}:
                     issues.append(DraftDeclarationIssue(
                         "target_root_declaration_invalid",
                         path + ".fulltext_status",

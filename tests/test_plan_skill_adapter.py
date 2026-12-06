@@ -567,7 +567,7 @@ def test_production_adapter_uses_one_native_root_with_advisory_finalization(
     assert "EvidenceRef" in primary_prompt
     assert "research_graph.baselines.page" in primary_prompt
     assert "TargetCommit" in primary_prompt
-    assert "evidence_accounting is optional" in primary_prompt
+    assert "evidence_accounting is required" in primary_prompt
     assert primary_schema["properties"]["plan"]["properties"]["answer_contract"]
 
 
@@ -995,6 +995,13 @@ def test_plan_assembly_deduplicates_shared_metric_result_and_aligns_accounting()
                     "support_boundary": "bound 2",
                     "contributing_idea_refs": ["topology"],
                 },
+                {
+                    "obligation_key": "cross-device",
+                    "evidence_ref": ev_dup,
+                    "supported_claim": "claim 1",
+                    "support_boundary": "bound 1",
+                    "contributing_idea_refs": ["topology"],
+                },
             ],
             "insufficiency": None,
         }
@@ -1013,8 +1020,10 @@ def test_plan_assembly_deduplicates_shared_metric_result_and_aligns_accounting()
         quest_ref="quest:1",
     )
     assert [b["evidence_ref"] for b in assembled["source_bindings"]["selected_evidence_bindings"]] == [ev_keep]
-    assert [u["evidence_ref"] for u in assembled["coverage"][0]["evidence_uses"]] == [ev_keep]
-    assert [u["evidence_ref"] for u in assembled["evidence_reuse_set"]] == [ev_keep]
+    assert [u["evidence_ref"] for u in assembled["coverage"][0]["evidence_uses"]] == [ev_keep, ev_keep]
+    assert [u["supported_claim"] for u in assembled["coverage"][0]["evidence_uses"]] == ["claim 1", "claim 2"]
+    assert [u["evidence_ref"] for u in assembled["evidence_reuse_set"]] == [ev_keep, ev_keep]
+    assert [u["supported_claim"] for u in assembled["evidence_reuse_set"]] == ["claim 1", "claim 2"]
     assert assembled["experiment_briefs"][0]["reuse_material_refs"] == [ev_keep]
     assert assembled["evidence_accounting"] == [
         {

@@ -587,14 +587,15 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         self._authorize_material(reference, context)
         return {"reference_ref": reference_ref, **result, "read_state": reference["read_state"]}
 
-    def read_work_material(self, *, reference_ref, path="", observation_ref=None, offset=0, max_bytes=65536, context=None, actor="browser"):
+    def read_work_material(self, *, reference_ref, path="", observation_ref=None, offset=0, max_bytes=65536, context=None, actor="browser", record_file_required_error: bool = True):
         reference = self.query_work_material(reference_ref)
         self._authorize_material(reference, context)
         actor = context.run_ref if context is not None else actor
         try:
             value = self._root_workspaces.server_files.read(reference["source"], path=path, observation_ref=observation_ref, offset=offset, max_bytes=max_bytes)
         except OwnerConflict as error:
-            self._record_material_access(reference_ref, actor, path, {"operation": "read", "error": error.code, "availability": error.code, "path": path})
+            if not (error.code == "material_file_required" and not record_file_required_error):
+                self._record_material_access(reference_ref, actor, path, {"operation": "read", "error": error.code, "availability": error.code, "path": path})
             raise
         witness = None
         self._authorize_material(reference, context)

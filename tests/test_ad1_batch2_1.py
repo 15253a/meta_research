@@ -701,3 +701,193 @@ def test_ad1_3_runtime_status_autonomous_deepfetch_table_guard_and_projection(tm
         assert projected["status"] == "queued"
     finally:
         runtime.close()
+
+
+def test_ad1_colon_paper_title_syncs_to_rm_and_rg_and_non_utf8_preserves_media_type(
+    tmp_path: Path,
+) -> None:
+    from meta_research.asset_download import _prepare_download
+    from meta_research.composition import build_production_runtime
+    from meta_research.owners.research_memory import AssetIntakeRequest
+
+    colon_title = "EEG: A Benchmark? (Part 1)."
+    raw_html = b"\n  <html><body><p>Caf\xe9</p></body></html>\n"
+
+    class ColonTitleDeepFetchProvider(PreparedBasisReadingDeepFetch):
+        @staticmethod
+        def result(*, native_session_ref: str = "native-deepfetch-colon") -> DeepFetchResult:
+            base = DeterministicDeepFetchProvider.result(native_session_ref=native_session_ref)
+            ledger = copy.deepcopy(DETERMINISTIC_LEDGER)
+            entry = ledger["papers"]["doi:10.1000/example.one"]
+            entry["identity"]["title"] = colon_title
+            papers = ({**base.papers[0], "title": colon_title}, base.papers[1])
+            fulltexts = ({**base.fulltexts[0], "media_type": "text/html", "content": raw_html.decode("latin-1")},)
+            return DeepFetchResult(
+                completion=base.completion,
+                summary=base.summary,
+                papers=papers,
+                fulltexts=fulltexts,
+                limitations=base.limitations,
+                native_session_ref=native_session_ref,
+                adapter_kind=base.adapter_kind,
+                web_evidence=base.web_evidence,
+                papers_ledger=ledger,
+            )
+
+    provider = ColonTitleDeepFetchProvider()
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "colon-sync"),
+        proposal_drafter=ExistingWorkAdapter(),
+        host_compute_probe=DeterministicProbe(),
+        deepfetch_provider=provider,
+        acquisition_provider=RecordingAcquisitionProvider(),
+    )
+    provider.runtime = runtime
+    client, headers = _authenticate(runtime)
+    try:
+        ready = _ready(runtime, client, headers, "deepfetch")
+        endpoint = f"/api/v1/quest-initializations/{ready['initialization_id']}"
+        preview_payload = {
+            k: v
+            for k, v in _confirmation_payload(ready).items()
+            if k not in ("preview_ref", "preview_hash")
+        }
+        preview = client.post(
+            endpoint + "/confirmation-preview",
+            headers=_write_headers(headers, "colon-preview"),
+            json=preview_payload,
+        )
+        assert preview.status_code == 201, preview.json()
+        fresh = client.get(endpoint).json()
+        confirmed = client.post(
+            endpoint + "/confirmation",
+            headers=_write_headers(headers, "colon-confirm"),
+            json=_confirmation_payload(fresh),
+        )
+        assert confirmed.status_code == 202, confirmed.json()
+        completed = fresh
+        for _ in range(20):
+            runtime.owners.human_collaboration.reconcile_once()
+            completed = client.get(endpoint).json()
+            if completed["status"] == "completed":
+                break
+        assert completed["status"] == "completed", completed
+        rg = runtime.owners.research_graph
+        rm = runtime.owners.research_memory
+        discovered = discover_literature(rg, rm, quest_ref=completed["quest_ref"], query="Benchmark")
+        items = [i for i in discovered["items"] if i.get("record_ref") == "doi:10.1000/example.one"]
+        assert len(items) == 1
+        assert items[0]["name"] == colon_title
+
+        # R1-P1-2 & R3-R2-P2-8: ISO-8859-1 HTML & XML flow from _import_v4_public_artifacts
+        # through production sync_deepfetch_literature_to_rg into RM/RG and _prepare_download.
+        from meta_research.deepfetch import _import_v4_public_artifacts
+
+        class _ImportedSnapshotMemory:
+            def __init__(self, real_rm, snap_ref: str, snap_papers, snap_fulltexts, snap_ledger):
+                self._real = real_rm
+                self._snap_ref = snap_ref
+                self._payload = {
+                    "snapshot_ref": snap_ref,
+                    "papers": list(snap_papers),
+                    "fulltexts": list(snap_fulltexts),
+                    "papers_ledger": snap_ledger,
+                }
+
+            def read_literature_snapshot(self, snapshot_ref: str):
+                if snapshot_ref == self._snap_ref:
+                    return self._payload
+                return self._real.read_literature_snapshot(snapshot_ref)
+
+            def __getattr__(self, name: str):
+                return getattr(self._real, name)
+
+        for suffix, fmt, payload_bytes, expected_mt, iso_doi, iso_title in (
+            (
+                ".html",
+                "html",
+                b"<html><body>Caf\xe9</body></html>",
+                "text/html",
+                "10.1000/iso.html",
+                "ISO HTML Paper",
+            ),
+            (
+                ".xml",
+                "xml",
+                b"<article>Caf\xe9</article>",
+                "text/plain",
+                "10.1000/iso.xml",
+                "ISO XML Paper",
+            ),
+        ):
+            iso_paper_id = f"doi:{iso_doi}@" + hashlib.sha256(b"published").hexdigest()[:12]
+            public_root = tmp_path / f"df-iso-{fmt}" / "public"
+            rel_path = f"fulltext/example{suffix}"
+            ft_path = public_root / rel_path
+            ft_path.parent.mkdir(parents=True, exist_ok=True)
+            ft_path.write_bytes(payload_bytes)
+            sha = hashlib.sha256(payload_bytes).hexdigest()
+            ledger_doc = copy.deepcopy(PROTOTYPE_LEDGER)
+            base_entry = copy.deepcopy(ledger_doc["papers"][PROTOTYPE_PAPER_ID])
+            base_entry["identity"]["paper_id"] = iso_paper_id
+            base_entry["identity"]["title"] = iso_title
+            base_entry["identity"]["doi"] = iso_doi
+            base_entry["fulltext_path"] = rel_path
+            ledger_doc["paper_order"] = [iso_paper_id]
+            ledger_doc["papers"] = {iso_paper_id: base_entry}
+            final_doc = copy.deepcopy(PROTOTYPE_FINAL)
+            final_doc["workflow"]["reader_assignments"][0]["paper_id"] = iso_paper_id
+            (public_root / "papers.json").write_text(
+                json.dumps(ledger_doc), encoding="utf-8"
+            )
+            (public_root / "summary.md").write_text(
+                "Verified ISO fulltext summary.\n", encoding="utf-8"
+            )
+            _completion, _summary, papers, fulltexts, _limits, norm, _fev = (
+                _import_v4_public_artifacts(
+                    public_root,
+                    final_doc,
+                    acquisition_request_ids=("acq-v4-iso",),
+                    acquisition_item_proofs=(
+                        {
+                            "paper_id": iso_paper_id,
+                            "status": "obtained",
+                            "path": str(ft_path),
+                            "format": fmt,
+                            "sha256": sha,
+                            "bytes": len(payload_bytes),
+                        },
+                    ),
+                )
+            )
+            ft = fulltexts[0]
+            assert ft["media_type"] == expected_mt
+            assert str(ft["content"]).startswith("base64:")
+
+            snap_ref = f"snap-iso-{fmt}"
+            synced_refs = sync_deepfetch_literature_to_rg(
+                quest_ref=completed["quest_ref"],
+                question_ref=completed["question_ref"],
+                snapshot_ref=snap_ref,
+                research_graph=rg,
+                research_memory=_ImportedSnapshotMemory(rm, snap_ref, papers, fulltexts, norm),
+            )
+            assert synced_refs
+            discovered_iso = discover_literature(rg, rm, quest_ref=completed["quest_ref"], query=iso_title)
+            matched_iso = [i for i in discovered_iso["items"] if i.get("record_ref") == iso_paper_id]
+            assert len(matched_iso) == 1
+            lit_detail = rg.query_literature(
+                matched_iso[0]["literature_ref"],
+                quest_ref=completed["quest_ref"],
+            )
+            assert lit_detail["asset_bindings"]
+            version_ref = str(lit_detail["asset_bindings"][0]["version_ref"])
+            prepared = _prepare_download(rm, version_ref, tmp_path / f"dl-{fmt}")
+            try:
+                assert prepared.media_type == expected_mt
+                assert prepared.path.read_bytes() == payload_bytes
+            finally:
+                prepared.close()
+    finally:
+        client.close()
+        runtime.close()

@@ -9,7 +9,7 @@
 
 ## 2. 合法来源与下载路径
 
-- 先排查可验证的 OA 正文线索；确无合法 OA 正文时返回 `oa_not_found`。
+- 按当前 `literature_access_mode` 选择获取路径：`oa_only` 先排查可验证 OA 正文，穷尽无果后返回 `oa_not_found`；`oa_then_institution` 在无合法 OA 正文时继续走已授权的机构浏览器路线（见下文）；`provided_only` 仅核实宿主机已提供材料。
 - 使用机构浏览器访问出版商页面时，须遵守 [机构浏览器工作流](references/institutional-browser-workflow.md)：到达正文下载页后核对 DOI/标题/版本匹配与实际文件头/正文长度，严禁把登录跳转页、摘要页或错误页当成 `obtained`。
 - 已到达授权页面但单次聚焦重试后仍未取得有效正文时，按权威失败码 `transfer_failed` 返回。
 

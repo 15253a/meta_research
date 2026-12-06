@@ -3660,6 +3660,9 @@ def create_app(
         ):
             raise OwnerConflict("quest_completion_preview_stale")
         if command.decision == "confirmed" and not command.acknowledge_pending_guidance:
+            pending_guidance = current.get("pending_guidance")
+            if isinstance(pending_guidance, dict) and pending_guidance.get("has_pending"):
+                raise OwnerConflict("quest_completion_goal_alignment_pending")
             quest_info = current.get("quest")
             quest_ref = quest_info.get("quest_ref") if isinstance(quest_info, dict) else None
             query_goal_view = getattr(runtime.owners.research_graph, "query_quest_goal_view", None)

@@ -19,8 +19,8 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 
 | 边界 | 精确范围（已收回全局 RG 资产写权与资产入库） |
 | :--- | :--- |
-| **可读** | RG 六入口（`Human Interact` 走 `human_interaction.read`）、`research_memory.content.read`、`research_memory.creation_basis.read`、`research_memory.research_notes.read`、`agent_runtime.target_run.progress`、外配写作模型时开放的 `assistant.content.generate`、挂载目录与工作区。 |
-| **可写** | `human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request`、`effects.reconcile`。 |
+| **可读** | RG 六入口（`Human Interact` 走 `human_interaction.read`）、`research_memory.content.read`、`research_memory.creation_basis.read`、`research_memory.research_notes.read`、`agent_runtime.target_run.progress`、`effects.reconcile`、外配写作模型时开放的 `assistant.content.generate`、挂载目录与工作区。 |
+| **可写** | `human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁直接向研究图谱登记资产或问题关系；严禁直接调用研究记忆入库、阶段上下文读取或立项复制接口；严禁改写冻结输入或编造未执行结果（留存产物统一走 `outputs/result.json` 交 Finalizer）。 |
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）

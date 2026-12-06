@@ -455,6 +455,10 @@ export function ManualCreation({
   const busyActionRef = useRef<BusyAction | null>(null);
   const closingRef = useRef(false);
   const aiDraftRequestedRef = useRef(false);
+  const aiDraftBaselineTurnRef = useRef<string | null>(null);
+  const latestCompletedAssistantTurnRef = [...view.drafting_session.turns]
+    .reverse()
+    .find(turn => turn.role === "assistant" && (turn.status ?? "completed") === "completed")?.turn_ref ?? null;
   const proposalDraftRef = useRef<ManualQuestionContent>(
     cloneContent(view.suggested_proposal ?? view.proposal?.content ?? view.seed.value?.fields ?? blankQuestion),
   );
@@ -638,13 +642,16 @@ export function ManualCreation({
     const incoming = view.suggested_proposal;
     if (!incoming) return;
     const isEmpty = proposalFields.every(({ key }) => !proposalDraftRef.current[key].trim());
-    if (aiDraftRequestedRef.current || isEmpty) {
+    const hasNewAssistantTurn =
+      latestCompletedAssistantTurnRef !== null
+      && latestCompletedAssistantTurnRef !== aiDraftBaselineTurnRef.current;
+    if ((aiDraftRequestedRef.current && hasNewAssistantTurn) || isEmpty) {
       aiDraftRequestedRef.current = false;
       const next = cloneContent(incoming);
       proposalDraftRef.current = next;
       setProposalDraft(next);
     }
-  }, [view.suggested_proposal]);
+  }, [view.suggested_proposal, latestCompletedAssistantTurnRef]);
 
   useEffect(() => {
     if (proposalConfirmed) setProposalConfirmationDispatched(true);
@@ -716,6 +723,7 @@ export function ManualCreation({
 
   const triggerAiDraft = async () => {
     if (!onRequestAiDraft) return;
+    aiDraftBaselineTurnRef.current = latestCompletedAssistantTurnRef;
     aiDraftRequestedRef.current = true;
     await runAction("ai_draft", () => onRequestAiDraft({
       creation_id: view.creation_id,

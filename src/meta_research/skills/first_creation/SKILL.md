@@ -17,7 +17,7 @@ First Creation guides initial Quest creation (from user inputs, literature, and 
 
 - Complete literature preparation (via `deepfetch_v4` when invoked), material inspection, and problem formulation directly in this single session—never split into legacy parent/child or forked synthesis trees.
 - Use `research_workspace.materials.copy` strictly within the creation operation's granted `reference_ref`, `path`, `observation_ref`, and `effect_id` contract. If any copy call terminates with an unknown outcome, reconcile it with `effects.reconcile` passing `operation_id="research_workspace.materials.copy"` and the exact same `effect_id` instead of blindly retrying.
-- After Quest creation is accepted, Quest-level read access to active human-provided files and directories transitions to `human_interaction.read` (`entry_kind="materials"`, subject to `visible_to_agents`), alongside DeepFetch's scoped access.
+- After Quest creation is accepted, Quest-level read access to active human-provided files and directories transitions to Quest-level human-interaction material reading (`entry_kind="materials"`, subject to `visible_to_agents`), alongside DeepFetch's scoped access.
 
 ## 3. Explaining Preparation to the Human
 

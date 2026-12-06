@@ -17,7 +17,7 @@ DeepFetch 按研究请求完成论文发现、台账维护、全文获取、独�
 
 ## 3. 维护台账并选择全文
 
-- 使用 `scripts/papers.py upsert` 与 `select` 维护运行台账；子命令契约见 [台账工具参考](references/ledger-tools.md)，字段与合并规则见 [论文台账契约](references/papers-json.md)。
+- 使用 `scripts/papers.py upsert` 维护运行台账，在结束发现并冻结已选篇目时使用 `scripts/papers.py update-run --stopping-reason ... --freeze-paper-id ...`；子命令契约见 [台账工具参考](references/ledger-tools.md)，字段与合并规则见 [论文台账契约](references/papers-json.md)。
 - 优先为关键基线、争议结论、支撑本轮研究决策的候选论文选择全文获取（`select_for_fulltext`）；受运行上限约束，聚焦高价值篇目。
 
 ## 4. 并行获取和阅读

@@ -36,4 +36,4 @@
 | 1. 纯格式 / 字段错误 | 沿错误诊断直接修正字段后重交，**不重复触发**科学审阅、也不重跑有效实验。 |
 | 2. 引用 / 版本 / 结算不匹配 | 沿返回原 `reader` 重新核实精确版本与接纳状态后再修订提交。 |
 | 3. RG / Finalizer 实质拒收 | 按反馈修订科研判断或产物声明；仅科学主张、证据解释或路线实质变化时对受影响部分复审。 |
-| 4. 物理中断 / `outcome_unknown` | 保留原提交与 `effect_id`，调用纯只读 `effects.reconcile(operation_id, effect_id)` 查清回执后再决定接续。 |
+| 4. 物理中断 / `outcome_unknown` | 保留原提交与 `effect_id`；若属本根发起的支持对账 MCP 写调用，调纯只读 `effects.reconcile(operation_id, effect_id)` 查清回执；宿主阶段提交由 `submission_ref` / frontier 状态核实。 |

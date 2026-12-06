@@ -658,3 +658,119 @@ def test_target_candidate_implementation_revision_unverified_rejected(
         )
     finally:
         rolling.close()
+
+
+@pytest.mark.parametrize(
+    "reason_text",
+    [
+        "Line 1: frozen baseline failed invariant.\nLine 2: requires Plan update.",
+        "X" * 513,
+    ],
+)
+def test_semantic_barrier_multiline_and_over_512_reason_flows_to_bundle_inbox(
+    tmp_path: Path,
+    reason_text: str,
+) -> None:
+    from meta_research.bundle_protocol import compact_notice_reason
+    from meta_research.target_execution_contract import validate_target_result_draft_core
+
+    draft = {
+        "semantic_barrier": {
+            "reason": reason_text,
+            "attempted_work": "Evaluated frozen protocol prerequisite.",
+            "evidence_refs": ["analysis:diag"],
+            "required_changes": ["Revise boundary constraint."],
+        },
+        "retained_artifacts": [{"role": "log", "relative_path": "logs/train.log"}],
+    }
+    assert validate_target_result_draft_core(draft).issues == ()
+
+    runtime = _current_bundle_runtime(tmp_path / "sb-long", bundle_skill=_SemanticBarrierSealingSkill())
+    try:
+        ready = _ready_launch(runtime)
+        _graph, _t0, bundle_run, _dispatch, _launch = ready
+        runtime, lifecycle, memory, _auth, handle, workspace, evidence = (
+            _root_finalizer_fixture(tmp_path, runtime=runtime, ready=ready)
+        )
+        (workspace / "outputs/result.json").write_text(canonical_json(draft), encoding="utf-8")
+        finalized = TargetRunFinalizer(
+            lifecycle=lifecycle,
+            memory=memory,
+            workspace_resolver=runtime.target_run_authorities.agent_runtime,
+            evidence_reader=_EvidenceReader(evidence),
+            measurement_authority=runtime.owners.research_graph,
+            graph_authority=runtime.owners.research_graph,
+        ).finalize(handle=handle, evidence=evidence)
+        assert finalized.status == "semantic_barrier"
+        assert finalized.manifest_ref is not None
+
+        handoff = runtime.owners.agent_runtime.publish_target_root_semantic_barrier(
+            target_ref=handle.target_ref,
+            completion_ref=finalized.completion_ref,
+            manifest_ref=finalized.manifest_ref,
+        )
+        assert handoff.terminal.reason == reason_text
+        inbox = runtime.owners.agent_runtime.read_bundle_inbox(
+            run_ref=bundle_run.run_ref,
+            attempt_ref=bundle_run.attempt_ref,
+            fence_ref=bundle_run.fence_ref,
+        )
+        assert len(inbox.notices) == 1
+        assert inbox.notices[0].compact_reason == compact_notice_reason(reason_text)
+        assert "\n" not in inbox.notices[0].compact_reason
+    finally:
+        runtime.close()
+
+
+def test_semantic_barrier_nul_byte_rejected_at_draft_core_with_revision_required(
+    tmp_path: Path,
+) -> None:
+    from meta_research.target_execution_contract import validate_target_result_draft_core
+
+    nul_draft = {
+        "semantic_barrier": {
+            "reason": "Channel Cz\x00 malformed name in header.",
+            "attempted_work": "Checked header\x00bytes.",
+            "evidence_refs": ["analysis:diag\x001"],
+            "required_changes": ["Sanitize channel\x00name."],
+        },
+        "retained_artifacts": [{"role": "log", "relative_path": "logs/train.log"}],
+    }
+    draft_check = validate_target_result_draft_core(nul_draft)
+    assert {issue.path for issue in draft_check.issues} == {
+        "$.semantic_barrier.reason",
+        "$.semantic_barrier.attempted_work",
+        "$.semantic_barrier.evidence_refs",
+        "$.semantic_barrier.required_changes",
+    }
+    oversized_refs_check = validate_target_result_draft_core({
+        "semantic_barrier": {
+            "reason": "Too many refs.",
+            "attempted_work": "Checked.",
+            "evidence_refs": [f"ref:{idx}" for idx in range(1025)],
+        }
+    })
+    assert any(
+        issue.path == "$.semantic_barrier.evidence_refs"
+        for issue in oversized_refs_check.issues
+    )
+
+    runtime = _current_bundle_runtime(tmp_path / "sb-nul", bundle_skill=_SemanticBarrierSealingSkill())
+    try:
+        ready = _ready_launch(runtime)
+        runtime, lifecycle, memory, _auth, handle, workspace, evidence = (
+            _root_finalizer_fixture(tmp_path / "sb-nul-fin", runtime=runtime, ready=ready)
+        )
+        (workspace / "outputs/result.json").write_text(canonical_json(nul_draft), encoding="utf-8")
+        finalized = TargetRunFinalizer(
+            lifecycle=lifecycle,
+            memory=memory,
+            workspace_resolver=runtime.target_run_authorities.agent_runtime,
+            evidence_reader=_EvidenceReader(evidence),
+            measurement_authority=runtime.owners.research_graph,
+            graph_authority=runtime.owners.research_graph,
+        ).finalize(handle=handle, evidence=evidence)
+        assert finalized.status == "revision_required"
+        assert finalized.pending_code == "target_root_declaration_invalid"
+    finally:
+        runtime.close()

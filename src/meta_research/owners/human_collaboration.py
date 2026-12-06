@@ -13732,6 +13732,7 @@ def _public_quest_completion_context(
             decision["acknowledge_pending_guidance"] = True
     return {
         "context_ref": row.context_ref,
+        "created_at": row.created_at,
         "source": _decoded_mapping(row.source_json, "quest_completion_source"),
         "candidate_completion_ref": row.candidate_completion_ref,
         "candidate_completion_hash": row.candidate_completion_hash,

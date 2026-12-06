@@ -10,7 +10,6 @@ depends_on = None
 
 def upgrade():
     connection = op.get_bind()
-    before_violations = set(map(tuple, connection.exec_driver_sql("PRAGMA foreign_key_check")))
 
     table = sa.Table("rg_experiment_asset_roles", sa.MetaData(), autoload_with=connection)
     role_checks = [
@@ -55,7 +54,7 @@ def upgrade():
     )
 
     after_violations = list(connection.exec_driver_sql("PRAGMA foreign_key_check"))
-    if after_violations or (set(map(tuple, after_violations)) - before_violations):
+    if after_violations:
         raise RuntimeError("step2_8_migration_foreign_key_violation")
 
 

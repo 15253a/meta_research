@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from typing import cast
 
-from meta_research.owners.common import OwnerConflict
+from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.plan_contract import (
     GENERIC_EVIDENCE_KINDS,
     PlanContractError,
@@ -414,11 +414,11 @@ def _deduplicate_metric_result_bindings(
                 new_use = deepcopy(use)
                 ref = new_use.get("evidence_ref")
                 if isinstance(ref, str):
-                    mapped = remap.get(ref, ref)
-                    if mapped in seen_uses:
-                        continue
-                    seen_uses.add(mapped)
-                    new_use["evidence_ref"] = mapped
+                    new_use["evidence_ref"] = remap.get(ref, ref)
+                use_key = canonical_hash(new_use)
+                if use_key in seen_uses:
+                    continue
+                seen_uses.add(use_key)
                 rewritten_uses.append(new_use)
             item["evidence_uses"] = rewritten_uses
             reused.extend(deepcopy(rewritten_uses))

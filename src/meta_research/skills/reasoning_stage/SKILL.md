@@ -19,8 +19,8 @@ description: 分析本轮工作，经 RG 六入口审视整体路线与关键关
 
 | 边界 | 精确范围（与 Idea / Plan / Bundle 对称） |
 | :--- | :--- |
-| **可读** | RG 六入口、`research_memory.stage_context.read`（8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`human_interaction.read`、`research_memory.content.read`、挂载目录与 3 轮窗口工作区。 |
-| **可写** | 8 个 RG 资源写口、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`agent_runtime.acquisition.request`、`effects.reconcile`。 |
+| **可读** | RG 六入口、`research_memory.stage_context.read`（本阶段 5 切面，Bundle 共 8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`human_interaction.read`、`research_memory.content.read`、`effects.reconcile`、挂载目录与 3 轮窗口工作区。 |
+| **可写** | 8 个 RG 资源写口、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁签发 Owner receipt、自建 Question/Cycle 或关闭 Quest；严禁把技术阻塞或未测量冒充 `insufficient_evidence`；严禁调用外部写作模型、立项复制接口或读写内部控制库。 |
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）

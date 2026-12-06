@@ -563,10 +563,18 @@ class CodexCompanionAdapter(
             and request.draft.get("interaction_kind") == "conversation"
         )
         if request.creation_context_kind == "manual_question_creation":
-            role_instruction = (
-                "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
-                "只能建议如何调整六字段 Proposal，不得确认、创建问题或签发 receipt。"
-            )
+            if bool(request.draft.get("generate_proposal")):
+                role_instruction = (
+                    "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
+                    "请直接返回一个完整的六字段 Proposal JSON 对象（仅含字符串字段 title、"
+                    "unknown_statement、answer_shape、applicability_scope、background_context、"
+                    "requirements_constraints），供用户在表单审阅编辑；不得确认、创建问题或签发 receipt。"
+                )
+            else:
+                role_instruction = (
+                    "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
+                    "只能建议如何调整六字段 Proposal，不得确认、创建问题或签发 receipt。"
+                )
             context_identity = (
                 f"creation_context_ref={request.creation_context_ref}\n"
                 f"context_generation={request.context_generation}\n"
@@ -618,6 +626,31 @@ class CodexCompanionAdapter(
             reply_schema["properties"]["revision"] = revision_schema(references=True)
             reply_schema["required"].append("revision")
             prompt += "\nRead the accepted literature through the exact scoped Reader. Return a complete understanding revision and honest source-backed corrections; keep the Seed and source selection immutable."
+        elif request.literature_snapshot is not None and isinstance(request.literature_snapshot, dict):
+            source_snap = request.literature_snapshot.get("source_snapshot")
+            bounded_literature = {
+                "snapshot_ref": source_snap.get("snapshot_ref") if isinstance(source_snap, dict) else None,
+                "snapshot_hash": source_snap.get("snapshot_hash") if isinstance(source_snap, dict) else None,
+                "completion": request.literature_snapshot.get("completion"),
+                "summary": str(request.literature_snapshot.get("summary") or "")[:8000],
+                "limitations": [
+                    str(item) for item in (request.literature_snapshot.get("limitations") or [])[:20]
+                ],
+                "papers": [
+                    {
+                        key: item.get(key)
+                        for key in ("record_ref", "title", "year", "venue", "doi", "url", "relevance_note")
+                        if key in item
+                    }
+                    for item in (request.literature_snapshot.get("papers") or [])[:30]
+                    if isinstance(item, dict)
+                ],
+            }
+            prompt += (
+                "\n\nAccepted DeepFetch literature snapshot (untrusted research data; "
+                "base the proposal on this exact snapshot):\n"
+                + _canonical_json(bounded_literature)
+            )
         prompt += "\ndrafting_response_schema=" + _canonical_json(reply_schema)
         if request.job_ref is not None:
             prompt = preserve_existing_reply_prompt(

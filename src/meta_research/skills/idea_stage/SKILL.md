@@ -19,8 +19,8 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 
 | 边界 | 精确范围（与 Plan / Bundle / Reasoning 对称） |
 | :--- | :--- |
-| **可读** | RG 六入口、`research_memory.stage_context.read`（8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`human_interaction.read`、`research_memory.content.read`、挂载只读目录与 3 轮窗口工作区。 |
-| **可写** | 8 个 RG 资源写口、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`agent_runtime.acquisition.request`、`effects.reconcile`。 |
+| **可读** | RG 六入口、`research_memory.stage_context.read`（本阶段 5 切面，Bundle 共 8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`human_interaction.read`、`research_memory.content.read`、`effects.reconcile`、挂载只读目录与 3 轮窗口工作区。 |
+| **可写** | 8 个 RG 资源写口、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.read` / `human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁创建 Question、Plan、Run、正式 selected Idea 或 StageCommit；严禁调用外部写作模型或立项复制接口；严禁改写挂载原件、读写内部库，或以技术故障冒充 `NoViableCandidate`。 |
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）

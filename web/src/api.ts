@@ -1627,7 +1627,11 @@ export type QuestCompletionView = {
   };
   goal_revision: {
     goal_revision_ref?: string;
-    goal?: string;
+    goal?: {
+      goal?: string;
+      completion_criteria?: string;
+      [key: string]: unknown;
+    } | string;
     completion_criteria?: string;
     [key: string]: unknown;
   };
@@ -3891,31 +3895,6 @@ export function acceptAssetRole(
 
 export function createQuest(): Promise<QuestCreationView> {
   return writeJson("/api/v1/quest-initializations", "POST", {});
-}
-
-export function deliverCreationMaterials(
-  creation: QuestCreationView,
-  submission: { submission_ref: string; folder: boolean; files: Array<{ relative_path: string; content_base64: string }> },
-): Promise<QuestCreationView> {
-  return writeJson(`/api/v1/quest-initializations/${creation.initialization_id}/material-deliveries`, "POST", {
-    expected_draft_revision: creation.quest_draft.revision,
-    expected_draft_hash: creation.quest_draft.hash,
-    ...submission,
-    complete: true,
-  });
-}
-
-export function captureCreationMaterialPath(
-  creation: QuestCreationView,
-  submissionRef: string,
-  locator: string,
-): Promise<QuestCreationView> {
-  return writeJson(`/api/v1/quest-initializations/${creation.initialization_id}/material-paths`, "POST", {
-    expected_draft_revision: creation.quest_draft.revision,
-    expected_draft_hash: creation.quest_draft.hash,
-    submission_ref: submissionRef,
-    locator,
-  });
 }
 
 export function reviseQuestDraft(

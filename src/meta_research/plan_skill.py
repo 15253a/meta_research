@@ -482,7 +482,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             "The source kind is TargetCommit, HumanInput, ScientificOutcome, AssetVersion or LiteratureSnapshot. "
             "Use its evidence_ref in coverage.evidence_uses with the supported claim and support boundary. "
             "Preserve human input scope and distinguish reported opinion from observation or assessment. "
-            "evidence_accounting is optional (pass null or omit unless recording explicit "
+            "evidence_accounting is required (pass null unless recording explicit "
             "considered, deferred or not_used dispositions for specific TargetCommits); each supplied item "
             "uses {evidence_ref, status, reason} with status in considered, deferred or not_used. "
             "Briefs may leave documented gaps unarranged; explain the insufficiency, reason and limits "

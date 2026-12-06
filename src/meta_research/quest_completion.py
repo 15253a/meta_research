@@ -284,6 +284,23 @@ class QuestCompletionService:
                 pass
         hc_db = getattr(self._human_collaboration, "_database", None)
         since = facts.context.get("created_at")
+        rg_db = getattr(self._research_graph, "_database", None)
+        if rg_db is not None:
+            from sqlalchemy import text as _sql_text
+            with rg_db.read() as rg_conn:
+                decided_row = rg_conn.execute(
+                    _sql_text(
+                        "SELECT decided_at FROM rg_reasoning_outcome_decisions "
+                        "WHERE outcome_ref = :outcome_ref AND transition_ref = :transition_ref "
+                        "AND decision = 'accepted' AND transition_kind = 'candidate_completion'"
+                    ),
+                    {
+                        "outcome_ref": facts.source.get("scientific_outcome_ref"),
+                        "transition_ref": facts.candidate_ref,
+                    },
+                ).first()
+                if decided_row is not None and isinstance(decided_row.decided_at, (int, float)):
+                    since = float(decided_row.decided_at)
         if hc_db is not None and isinstance(since, (int, float)) and not facts.quest_is_ended:
             from sqlalchemy import text as _sql_text
             with hc_db.read() as connection:

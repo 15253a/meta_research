@@ -15,6 +15,7 @@ import os
 import shutil
 import stat
 import time
+import unicodedata
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -2450,8 +2451,14 @@ def _freeze_streamed_artifact(descriptor: int, info: os.stat_result, ordinal: in
                 raise OwnerConflict("target_root_workspace_changed")
         else:
             states[key] = identity
+        from meta_research.owners.research_memory import _valid_portable_asset_path
+        portable_names: set[str] = set()
         for name in sorted(os.listdir(fd)):
             path = prefix + "/" + name if prefix else name
+            portable_key = unicodedata.normalize("NFC", name).casefold()
+            if portable_key in portable_names or not _valid_portable_asset_path(path):
+                raise DeclaredCandidateIssue("target_implementation_workspace_entry_unsupported", "$artifact", path)
+            portable_names.add(portable_key)
             try:
                 validate_bundle_relative_path(path)
             except TargetImplementationBundleError as error:

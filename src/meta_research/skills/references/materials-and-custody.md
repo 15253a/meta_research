@@ -38,7 +38,7 @@
 ### Stage 自产材料、正式阶段正文与独立保管归属
 
 Idea、Plan、Bundle、Reasoning 的论证与判断沿阶段正式输出和 `StageCommit` 交接，无须普遍另行入库。确需独立长期保存的非 Target 文件或挂载材料，仅**上游 4 阶段**可调用 `research_memory.assets.intake`（Target 一律走 `outputs/result.json` 的 6 角色 `retained_artifacts` → Finalizer）：
-- `source:{kind:"workspace", workspace_ref, path}` 或 `source:{kind:"material", reference_ref, path}`（配合 `custody_mode: "managed" | "linked_local"` 与 `display_name`；`material` 入库会在尾部同步幂等挂接 `quest_source_material` 角色）。
+- 顶层传 `{"effect_id": "...", "intake": {"source_kind": "directory" | "local_path", "custody_mode": "managed" | "linked_local", "display_name": "...", "source": ...}}`：工作区文件/目录填 `source: {kind: "workspace", workspace_ref, path}`，挂载材料填 `source: {kind: "material", reference_ref, path}`（单文件设 `source_kind="local_path"`、目录设 `source_kind="directory"`；仅纯 UTF-8 文本可用行内 `source_kind="text"`、`custody_mode="managed"` 与 `text`，二进制文件须走工作区或材料文件选择器；`material` 入库会在尾部同步幂等挂接 `quest_source_material` 角色）。
 - 结果未知时沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id="research_memory.assets.intake", effect_id=...)` 查 `rm_asset_intakes` 状态，不重传整包文件。
 
 ### Target 过程中积累的资源
@@ -62,6 +62,6 @@ HumanRequest 回复交回后，原根用原 `effect_id` 调 `effects.reconcile(o
 ## 准确读取与错误
 
 - **`research_memory.stage_context.read`（仅上游 4 阶段，纯 `utf8_bytes`）**：必填 `context_pack_ref` 与 `source`，恰好涵盖 **8 个冻结切面**——5 个四阶段共享（`context_pack`、`question`、`literature_records`、`scientific_outcome`、`predecessor_closure`）+ 3 个 Bundle 专有（`bundle_initial_target_plan`、`bundle_target`、`bundle_target_commit`）。
-- **`research_memory.research_notes.read`（五阶段通用）**：独立读取阶段或 Target 笔记列表（`source="research_notes"`，以 `index_offset` 翻页）与单版本正文（`source="research_note_body"`，`source_ref`）。`summary_only` 为外层展示标志，不作为参数传入。
+- **`research_memory.research_notes.read`（五阶段通用）**：独立读取阶段或 Target 笔记列表（`source="research_notes"`，以 `index_offset` 翻页）与单版本正文（`source="research_note_body"`，`source_ref`）。**角色差异**：上游四阶段（Idea/Plan/Bundle/Reasoning）必传当前 `context_pack_ref`；Target 必须省略 `context_pack_ref` 与 `predecessor_ref`。`summary_only` 为外层展示标志，不作为参数传入。
 - **`research_memory.assets.page` / `content.read`**：JSON 字节分页按 `utf8_bytes` 以 `next_offset=null` 结束；文件资产按 `bytes` 以 `complete=true` 结束；目录页按 `items` 以 `next_offset=null` / `next_cursor=null` 结束。
-- **错误与对账**：按 `isError`、`code` 与 `details.correction` 判断（`capability_unavailable` 表未注册/未授权/不可用；`content_version_unbound` 表版本不匹配）。**所有支持对账的活跃写操作效果未知时，一律以原 `effect_id` 调用纯只读 `effects.reconcile(operation_id, effect_id, ...)` 查询真实回执，无需重传整包业务 payload。**
+- **错误与对账**：按 `isError`、`code` 与 `details.correction` 判断（`capability_unavailable` 表未注册/未授权/不可用；`content_version_unbound` 表版本不匹配）。**`effects.reconcile` 仅适用于本根实际发起、持有原 `effect_id` 且支持对账的 MCP 写操作（宿主编排的阶段 submission 或 Target dispatch 由宿主 frontier/submission 状态核实）；效果未知时沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id, effect_id, ...)` 查真实回执，无需重传整包 payload。**

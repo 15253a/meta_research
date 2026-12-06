@@ -5921,6 +5921,7 @@ class SQLiteAdvancementEngine(
                     {
                         "commit_ref": commit_ref,
                         "request_ref": None,
+                        "cycle_ref": cycle_ref,
                         "disposition": SKIPPED_DISPOSITION,
                         "basis_kind": basis_kind,
                         "basis_ref": source.commit_ref,
@@ -6952,6 +6953,8 @@ class SQLiteAdvancementEngine(
                 {
                     "commit_ref": commit_ref,
                     "request_ref": request_ref,
+                    "cycle_ref": request.cycle_ref,
+                    "quest_ref": request.accepted_question.quest_ref,
                     "run_ref": run_ref,
                     "outcome_ref": outcome_ref,
                     "outcome_kind": outcome_kind,
@@ -7278,6 +7281,8 @@ class SQLiteAdvancementEngine(
                 {
                     "commit_ref": commit_ref,
                     "request_ref": request_ref,
+                    "cycle_ref": cycle_ref,
+                    "quest_ref": quest_ref,
                     "disposition": disposition,
                     "basis_kind": basis_kind,
                     "basis_ref": basis_ref,
@@ -7467,6 +7472,8 @@ class SQLiteAdvancementEngine(
                 {
                     "commit_ref": commit_ref,
                     "request_ref": request_ref,
+                    "cycle_ref": request.cycle_ref,
+                    "quest_ref": request.accepted_question.quest_ref,
                     "run_ref": run_ref,
                     "outcome_ref": formal_plan_ref,
                     "outcome_kind": FORMAL_PLAN_OUTCOME_KIND,
@@ -7731,6 +7738,8 @@ class SQLiteAdvancementEngine(
                 {
                     "commit_ref": commit_ref,
                     "request_ref": request_ref,
+                    "cycle_ref": request.cycle_ref,
+                    "quest_ref": request.accepted_question.quest_ref,
                     "run_ref": run_ref,
                     "outcome_ref": outcome_ref,
                     "outcome_kind": REASONING_OUTCOME_KIND,
@@ -8049,6 +8058,8 @@ class SQLiteAdvancementEngine(
                 {
                     "disposition_ref": disposition_ref,
                     "request_ref": request_ref,
+                    "cycle_ref": request.cycle_ref,
+                    "quest_ref": request.accepted_question.quest_ref,
                     "run_ref": run_ref,
                     "report_ref": bundle_report_ref,
                     "disposition": accepted.report.disposition,
@@ -8322,6 +8333,8 @@ class SQLiteAdvancementEngine(
                 {
                     "commit_ref": commit_ref,
                     "request_ref": request.request_ref,
+                    "cycle_ref": request.cycle_ref,
+                    "quest_ref": request.accepted_question.quest_ref,
                     "run_ref": run_ref,
                     "outcome_ref": outcome_ref,
                     "outcome_kind": outcome_kind,
@@ -8850,6 +8863,7 @@ class SQLiteAdvancementEngine(
                 {
                     "commit_ref": commit_ref,
                     "request_ref": None,
+                    "cycle_ref": cycle_ref,
                     "disposition": SKIPPED_DISPOSITION,
                     "basis_kind": basis_kind,
                     "basis_ref": basis_ref,

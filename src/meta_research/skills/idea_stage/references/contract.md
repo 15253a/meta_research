@@ -39,6 +39,6 @@
 
 按[Idea 主 Skill](../SKILL.md)在根会话内连续完成草稿、独立审阅与修订。草稿与最终内容分别绑定实际哈希；独立反馈留在原生执行记录中，根负责最终判断，不另设审批表单。
 
-同一 submission identity 仅绑定一个不可变规范 payload 与调用闭包；RM 内容、RG 决策、AR 执行与 AE `StageCommit` 各自持久保存。`rejected` 形成有来源后继；`stale` 沿新请求重验精确绑定；`needs_input` 交回系统等待；`outcome_unknown` 先调 `effects.reconcile` 对账；`technical_blocker` 在副作用明确后按正常路径恢复。
+同一 submission identity 仅绑定一个不可变规范 payload 与调用闭包；RM 内容、RG 决策、AR 执行与 AE `StageCommit` 各自持久保存。`rejected` 形成有来源后继；`stale` 沿新请求重验精确绑定；`needs_input` 交回系统等待；宿主会在重开前按 `submission_ref` 核查已落盘的 RM 内容与 RG 决策（若属本根发起的 `human_request.open` 或 `research_memory.assets.intake` 等 MCP 写调用结果未知，才由原根沿原 `effect_id` 调 `effects.reconcile` 对账）；`technical_blocker` 在副作用明确后按正常路径恢复。
 
 确需改变 Quest 整体目标或完成标准时，按[正式 Quest 目标演化](../../references/cycle-work.md#正式-quest-目标演化)判断并提交演化；目标演化不替代 Question 建题或后继选题，新问题线索留给 Reasoning 综合。

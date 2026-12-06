@@ -43,6 +43,7 @@ from meta_research.bundle_protocol import (
     is_target_root_interruption,
     canonical_projection_bytes,
     projection_plain_value,
+    compact_notice_reason,
     validate_closed_bundle_projection,
     validate_receipt_proof,
     validate_target_run_handoff,
@@ -417,7 +418,19 @@ def validate_semantic_barrier(
         _fail("SemanticBarrier is bound to a stale TargetRun handle")
     if barrier.experiment_keys != candidate.experiment_keys:
         _fail("SemanticBarrier has wrong ExperimentKey coverage")
-    _require_ref(barrier.reason, "SemanticBarrier reason")
+    if barrier.asset_manifest_ref is not None:
+        if (
+            type(barrier.reason) is not str
+            or not (1 <= len(barrier.reason.strip()) <= 4000)
+            or "\x00" in barrier.reason
+        ):
+            _fail("SemanticBarrier reason is invalid")
+        try:
+            barrier.reason.encode("utf-8")
+        except UnicodeError as error:
+            raise TargetRunContractError("SemanticBarrier reason is not valid UTF-8") from error
+    else:
+        _require_ref(barrier.reason, "SemanticBarrier reason")
     if barrier.asset_manifest_ref is not None:
         _require_ref(barrier.asset_manifest_ref, "SemanticBarrier asset manifest")
         if (
@@ -1062,10 +1075,15 @@ def _terminal_notice_projection(
         )
     if type(terminal) is SemanticBarrier:
         fact_ref = _require_ref(semantic_barrier_fact_ref, "SemanticBarrier fact")
+        compact_reason = (
+            compact_notice_reason(terminal.reason)
+            if terminal.asset_manifest_ref is not None
+            else terminal.reason
+        )
         return (
             "semantic_change_required",
             fact_ref,
-            terminal.reason,
+            compact_reason,
             tuple(item.disposition_ref for item in terminal.route_dispositions),
         )
     if type(terminal) is GoalWorkDisposition:

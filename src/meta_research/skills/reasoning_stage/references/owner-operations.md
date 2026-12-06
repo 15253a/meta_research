@@ -13,7 +13,7 @@
 | `research_graph.datasets.*` / `environments.*` / `literature.*` | 查重并策展登记有复用价值的资源与阅读用途。 |
 | `research_graph.quest_goal.read` / `evolve` | 读取或正式演化整体目标（见[Cycle 工作](../../references/cycle-work.md#正式-quest-目标演化)）。 |
 | `research_graph.question_relations.record` | 维护跨问题 `competes / overlaps / depends_on` 等横向关系。 |
-| `research_memory.stage_context.read` / `research_notes.read` / `assets.intake` / `content.read` | 读 8 切面冻结交接、阶段笔记、自产文件入库与精确正文分页。 |
+| `research_memory.stage_context.read` / `research_notes.read` / `assets.intake` / `content.read` | 读冻结交接（本阶段 5 切面，Bundle 共 8 切面）、阶段笔记、自产文件入库与精确正文分页。 |
 
 若最后一个 Target 后 Bundle 未再运行，Reasoning 须承接整理（见[Reasoning 主 Skill](../SKILL.md)与[资源整理与正式登记](../../references/materials-and-custody.md#资源整理与正式登记)）：
 - 沿 `target_formal_results.read` 读回 Target 交接的 `dataset_candidates`、`environment_candidates` 与平铺 `literature_candidates`（有 `artifact_path` 时对应已冻结 RM 产物）；

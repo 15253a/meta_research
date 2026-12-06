@@ -702,6 +702,7 @@ def read_human_interaction(
                         offset=byte_offset,
                         max_bytes=byte_limit,
                         context=context,
+                        record_file_required_error=False,
                     )
                     mode = "read"
                 except OwnerConflict as error:

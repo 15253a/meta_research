@@ -21,11 +21,11 @@
 - `disposition="covered"`：给出非空 `evidence_uses[]`（引用已采用来源说明支持主张与边界），`insufficiency=null`。
 - `disposition="gap"`：保留已有 `evidence_uses[]`（可为空 `[]`），并在 `insufficiency` 说明仍缺什么（未关联 Brief 的 gap 必须同时写清为何本轮不安排、实际依据与限制）。
 
-正式采用来源统一写入 `selected_evidence_bindings`（涵盖科学支持与 Brief 计划复用材料）：**直出 JSON 每项仅填 `{"evidence_ref": "..."}`**，装配层向 Owner 核验并自动回填完整五键至 `source_bindings.selected_evidence_bindings`。`evidence_accounting` 为可选项（默认 `null`，确需显式说明已阅未用来源时才填写）。
+正式采用来源统一写入 `selected_evidence_bindings`（涵盖科学支持与 Brief 计划复用材料）：**直出 JSON 每项仅填 `{"evidence_ref": "..."}`**，装配层向 Owner 核验并自动回填完整五键至 `source_bindings.selected_evidence_bindings`。`evidence_accounting` 为必传键（无显式已阅未用来源处置说明时传 `null`，不可省略）。
 
 ## Brief、后继和最终交接
 
-每份 `ExperimentBrief` 含唯一 `experiment_key`、非空 `gap_obligation_keys[]`、`goal`、`characteristics`、`boundary_constraints`、`semantic_delta`、`contributing_idea_refs[]` 与 `reuse_material_refs[]`（引用 `selected_evidence_bindings` 中的 `evidence_ref`，可为 `[]`）。同一 Brief 可关联多条 gap，也可由多个 Target 共同推进；已有明确科学对比条件按承诺处理，普通实现建议不构成硬锁。
+每份 `ExperimentBrief` 含唯一 `experiment_key`、非空 `gap_obligation_keys[]`、`goal`、`characteristics`、`boundary_constraints`、`semantic_delta`、`contributing_idea_refs[]` 与必传 `reuse_material_refs[]`（引用 `selected_evidence_bindings` 中的 `evidence_ref`，无复用时传 `[]`）。同一 Brief 可关联多条 gap，也可由多个 Target 共同推进；已有明确科学对比条件按承诺处理，普通实现建议不构成硬锁。
 
 | 本轮判断 | 交接与去向 |
 | :--- | :--- |

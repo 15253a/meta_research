@@ -218,14 +218,18 @@ def sync_deepfetch_literature_to_rg(
                         "content_hash": raw_sha,
                     }
                 )
-                display_name = (
-                    _truncate_utf8(str(paper.get("title") or "").strip(), 200)
-                    or _truncate_utf8(record_ref, 200)
-                    or "paper-fulltext"
-                )
                 media_type = str(
                     fulltext.get("media_type") or "application/octet-stream"
                 ).strip() or "application/octet-stream"
+                ext = {
+                    "application/pdf": ".pdf",
+                    "text/html": ".html",
+                    "text/markdown": ".md",
+                    "text/plain": ".txt",
+                    "application/xml": ".xml",
+                    "text/xml": ".xml",
+                }.get(media_type, ".bin")
+                display_name = f"paper-{raw_sha[:16]}{ext}"
                 intake = research_memory.submit_asset_intake(
                     AssetIntakeRequest(
                         source_kind="file",

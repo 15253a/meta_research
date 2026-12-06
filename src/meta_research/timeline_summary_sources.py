@@ -217,10 +217,8 @@ class TimelineSummarySourceReader:
                     ).scalar_one_or_none()
                     if isinstance(q, str) and q:
                         quests.add(q)
-                elif isinstance(payload.get("anchor_ref"), str) and payload["anchor_ref"]:
-                    anchor = payload["anchor_ref"]
-                    if anchor.startswith("quest:"):
-                        quests.add(anchor)
+                elif isinstance(payload.get("anchor_ref"), str) and payload["anchor_ref"].startswith("quest:"):
+                    quests.add(payload["anchor_ref"])
                 elif isinstance(payload.get("submission_ref"), str) and payload["submission_ref"]:
                     rec = db.execute(
                         text("SELECT receiver_json, anchor_ref FROM hc_work_material_submissions WHERE submission_ref=:ref"),

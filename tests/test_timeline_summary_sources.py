@@ -448,3 +448,109 @@ def test_real_accepted_idea_source_is_exact_and_does_not_advance_owners(tmp_path
         assert reader.read(quest["quest_ref"]) == nodes
     finally:
         runtime.close()
+
+
+def test_stage_committed_milestone_wakes_recorder_for_quest(tmp_path):
+    from test_public_plan_stage import (
+        _DeterministicIdeaSkill,
+        _DeterministicPlanSkill,
+        _runtime,
+        _confirm_direct_quest,
+        _finish_idea_stage,
+    )
+
+    runtime = _runtime(
+        tmp_path / "milestone-wake",
+        idea_skill=_DeterministicIdeaSkill(),
+        plan_skill=_DeterministicPlanSkill(no_gap=False),
+    )
+    try:
+        quest = _confirm_direct_quest(runtime)
+        reader = TimelineSummarySourceReader(runtime)
+        before_rev, _ = reader.milestone_quests_since(None)
+        _finish_idea_stage(runtime)
+        after_rev, quests = reader.milestone_quests_since(before_rev)
+        assert after_rev > before_rev
+        assert quest["quest_ref"] in quests
+
+        # R2-R1-P2-2: human_request_task_resumed and non-quest: work_materials_submitted also wake the Quest.
+        opened = runtime.owners.human_collaboration.open_manual_question_creation(
+            quest_ref=quest["quest_ref"],
+            parent_question_ref=quest["question_ref"],
+            idempotency_key="milestone-manual-open",
+        )
+        rev_before_mat, _ = reader.milestone_quests_since(None)
+        import base64 as _b64
+
+        submitted = runtime.owners.human_collaboration.register_work_materials(
+            anchor_kind="manual",
+            anchor_ref=str(opened["context_ref"]),
+            command={
+                "receiver": runtime.owners.human_collaboration.material_receiver(
+                    "manual", str(opened["context_ref"])
+                ),
+                "selections": [],
+                "description": "Manual question upload.",
+                "uploads": [
+                    {
+                        "relative_path": "note.txt",
+                        "media_type": "text/plain",
+                        "content_base64": _b64.b64encode(b"Manual material.\n").decode("ascii"),
+                    }
+                ],
+            },
+            idempotency_key="milestone-manual-mat",
+        )
+        assert submitted["submission_ref"]
+        rev_after_mat, mat_quests = reader.milestone_quests_since(rev_before_mat)
+        assert rev_after_mat > rev_before_mat
+        assert quest["quest_ref"] in mat_quests
+
+        target_assert = {
+            "background": "Need input.",
+            "attempted_work": "Checked config.",
+            "problem": "Missing approval.",
+            "requested_delivery": "Confirm choice.",
+            "impact": "Blocked.",
+        }
+        hr = runtime.owners.agent_runtime.open_human_request(
+            request_kind="offline_action",
+            obligation="Confirm choice.",
+            business_purpose="Resume milestone test.",
+            target_assertion=target_assert,
+            acceptance_conditions=("Confirm choice.",),
+            direct_waiter={
+                "waiter_ref": "hr-w1",
+                "generation": 1,
+                "target_assertion": target_assert,
+                "wait_scope": "local",
+                "other_blockers": [],
+            },
+            quest_ref=quest["quest_ref"],
+            idempotency_key="milestone-hr-open",
+        )
+        with runtime._database.write() as conn:
+            ctrl = conn.exec_driver_sql(
+                "SELECT run_ref, attempt_ref, root_session_ref, fence_ref FROM ar_run_controls LIMIT 1"
+            ).first()
+            assert ctrl is not None
+            conn.exec_driver_sql(
+                "UPDATE ar_run_controls SET status = 'suspended' WHERE run_ref = ?",
+                (ctrl.run_ref,),
+            )
+            runtime.owners.agent_runtime._resume_operation_after_human_request(
+                conn,
+                operation_binding={
+                    "task_ref": ctrl.run_ref,
+                    "attempt_ref": ctrl.attempt_ref,
+                    "root_session_ref": ctrl.root_session_ref,
+                    "fence_ref": ctrl.fence_ref,
+                    "generation": 1,
+                },
+                request_ref=str(hr["request_ref"]),
+            )
+        rev_after_resume, resume_quests = reader.milestone_quests_since(rev_after_mat)
+        assert rev_after_resume > rev_after_mat
+        assert quest["quest_ref"] in resume_quests
+    finally:
+        runtime.close()

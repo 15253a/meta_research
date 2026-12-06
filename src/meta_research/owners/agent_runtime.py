@@ -51,6 +51,7 @@ from meta_research.bundle_protocol import (
     TechnicalBlocker,
     is_target_root_interruption,
     canonical_projection_bytes,
+    compact_notice_reason,
     projection_plain_value,
     validate_bundle_inbox_batch,
     validate_bundle_report,
@@ -8587,6 +8588,15 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         "now": now,
                     },
                 )
+        resumed_quest_row = connection.execute(
+            text("SELECT quest_ref FROM owner_human_requests WHERE request_ref = :request_ref AND issuer = :issuer"),
+            {"request_ref": request_ref, "issuer": AR_OWNER},
+        ).first()
+        resumed_quest_ref = (
+            resumed_quest_row.quest_ref
+            if resumed_quest_row is not None and isinstance(resumed_quest_row.quest_ref, str) and resumed_quest_row.quest_ref
+            else None
+        )
         self._feed.record(
             connection,
             "agent_runtime.human_request_task_resumed",
@@ -8597,6 +8607,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "root_session_ref": operation_binding["root_session_ref"],
                 "fence_ref": operation_binding["fence_ref"],
                 "generation": operation_binding["generation"],
+                **({"quest_ref": resumed_quest_ref} if resumed_quest_ref is not None else {}),
             },
         )
 
@@ -29704,10 +29715,15 @@ def _target_terminal_notice_values(
             terminal.pending_obligation_refs,
         )
     if type(terminal) is SemanticBarrier and semantic_barrier_fact_ref is not None:
+        compact_reason = (
+            compact_notice_reason(terminal.reason)
+            if terminal.asset_manifest_ref is not None
+            else terminal.reason
+        )
         return (
             "semantic_change_required",
             semantic_barrier_fact_ref,
-            terminal.reason,
+            compact_reason,
             tuple(item.disposition_ref for item in terminal.route_dispositions),
         )
     if type(terminal) is GoalWorkDisposition:

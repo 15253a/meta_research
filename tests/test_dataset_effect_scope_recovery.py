@@ -34,7 +34,7 @@ def _register_idea_scope(agent_runtime, scope):
         resource_bindings=(),
     )
     binding_dict = binding.as_dict()
-    assert canonical_hash(binding_dict) == scope["runtime_binding_hash"] or True
+    assert canonical_hash(binding_dict) == scope["runtime_binding_hash"]
     binding_json = canonical_json(binding_dict)
     now = time.time()
     with agent_runtime._database.write() as connection:

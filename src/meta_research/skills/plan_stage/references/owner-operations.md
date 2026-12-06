@@ -4,7 +4,7 @@
 
 ## 发现、阅读与采用
 
-只围绕会改变规划取舍的未知选用入口：已知引用直接读；近期草稿用 3 轮窗口原生工具；历史研究与积累查 RG 六入口（`questions`/`baselines`/`datasets`/`environments`/`literature.page` 与 `human_interaction.read`）；当前冻结输入用 `research_memory.stage_context.read`（8 切面）与 `research_memory.research_notes.read`。
+只围绕会改变规划取舍的未知选用入口：已知引用直接读；近期草稿用 3 轮窗口原生工具；历史研究与积累查 RG 六入口（`questions`/`baselines`/`datasets`/`environments`/`literature.page` 与 `human_interaction.read`）；当前冻结输入用 `research_memory.stage_context.read`（本阶段 5 切面，Bundle 共 8 切面）与 `research_memory.research_notes.read`。
 
 | 材料状态 | 研究用途与交接边界 |
 | :--- | :--- |
@@ -25,7 +25,7 @@
 | `rejected` | 读具体字段与原因在原根实质修订（纯格式错直接改重交）。 |
 | `stale` | 区分旧操作对账与输入变更，由新逻辑操作使用新切面继续。 |
 | `needs_input` | 无可独立工作且 `human_request.open` 成功后**立即结束本回合交回等待**，由系统在正式答复后 resume 原根。 |
-| `outcome_unknown` | 沿原 `effect_id` 调用 `effects.reconcile` 纯只读对账，明确后再动作。 |
+| `outcome_unknown` | 宿主管理正式 Plan 提交，重开时按 `submission_ref` 核查已落盘的 RM 内容与 RG 决策；若属本根发起且支持对账的 MCP 写调用，沿原 `effect_id` 调 `effects.reconcile` 纯只读对账，明确后再动作。 |
 | `technical_blocker` | 保留已完成工作，修复或求助后继续，不冒充无历史或科学不可行。 |
 | `idempotency_conflict` | 停止该冲突写入并核对原操作与 payload。 |
 

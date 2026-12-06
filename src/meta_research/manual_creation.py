@@ -2203,7 +2203,10 @@ class ManualQuestionCreation:
                     "research_basis_hash": row.research_basis_hash,
                     "current_submitted_proposal": proposal,
                     "instruction": (
-                        "Discuss and suggest changes to the six-field Question draft; "
+                        "Return a complete six-field Question Proposal JSON draft for human review "
+                        "and editing in the form; never claim to confirm or create the Question."
+                        if generate_proposal
+                        else "Discuss and suggest changes to the six-field Question draft; "
                         "never claim to edit or confirm it directly."
                     ),
                     **({"draft_fields": draft_fields} if draft_fields is not None else {}),
@@ -2630,6 +2633,14 @@ class ManualQuestionCreation:
             reply = result.reply.strip()
             if not reply or len(reply) > INTENT_REPLY_MAX_LENGTH:
                 raise DraftingUnavailable("intent_reply_invalid")
+            if bool(drafting_context.get("generate_proposal")):
+                parsed_proposal = _extract_suggested_proposal(reply)
+                if parsed_proposal is None or any(
+                    not isinstance(parsed_proposal.get(key), str)
+                    or not str(parsed_proposal.get(key)).strip()
+                    for key in QUESTION_FIELDS
+                ):
+                    raise DraftingUnavailable("manual_proposal_draft_invalid")
             if (
                 not isinstance(result.native_session_ref, str)
                 or not result.native_session_ref
@@ -3194,6 +3205,8 @@ class ManualQuestionCreation:
                     confirmation_ref = str(row.confirmation_ref)
                 else:
                     if direct_content is not None:
+                        if row.creation_basis_ref is not None:
+                            self._material_basis(row, require_current=True)
                         row = self._ensure_internal_seed_in_tx(
                             connection,
                             row,
@@ -4517,15 +4530,39 @@ class ManualQuestionCreation:
             self._current_quest_goal(quest_obj) if quest_obj is not None else (None, None, None)
         )
         suggested_proposal = None
-        if proposal is not None:
-            suggested_proposal = proposal["content"]
-        else:
+        if row.confirmation_ref is None:
+            current_basis_hash = row.research_basis_hash or row.seed_hash
             for turn in reversed(turns):
-                if turn.assistant_status == "completed" and isinstance(turn.assistant_content, str):
-                    parsed = _extract_suggested_proposal(turn.assistant_content)
-                    if parsed is not None:
-                        suggested_proposal = parsed
-                        break
+                if (
+                    turn.assistant_status == "completed"
+                    and isinstance(turn.assistant_content, str)
+                    and turn.basis_hash == current_basis_hash
+                ):
+                    try:
+                        turn_ctx = json.loads(turn.drafting_context_json)
+                    except (TypeError, ValueError):
+                        turn_ctx = {}
+                    if (
+                        isinstance(turn_ctx, dict)
+                        and bool(turn_ctx.get("generate_proposal"))
+                        and isinstance(turn_ctx.get("proposal_revision"), int)
+                        and not isinstance(turn_ctx.get("proposal_revision"), bool)
+                        and turn_ctx["proposal_revision"] == int(row.proposal_revision)
+                    ):
+                        parsed = _extract_suggested_proposal(turn.assistant_content)
+                        if parsed is not None:
+                            suggested_proposal = parsed
+                            break
+        if suggested_proposal is None:
+            if proposal is not None:
+                suggested_proposal = proposal["content"]
+            else:
+                for turn in reversed(turns):
+                    if turn.assistant_status == "completed" and isinstance(turn.assistant_content, str):
+                        parsed = _extract_suggested_proposal(turn.assistant_content)
+                        if parsed is not None:
+                            suggested_proposal = parsed
+                            break
         return {
             "schema_ref": MANUAL_CREATION_SCHEMA,
             "context_ref": row.context_ref,

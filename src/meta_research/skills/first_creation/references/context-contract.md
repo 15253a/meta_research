@@ -15,6 +15,6 @@ This contract defines the inputs, inheritance boundaries, and output expectation
 
 ## Manual Question drafting window
 
-- In `manual_question_creation` inside an existing Quest, drafting inherits the active Quest context (latest `QuestGoal`, accepted Research Graph state, confirmed Seed, and active visible Quest materials accessible via `human_interaction.read` with `entry_kind="materials"`).
-- The assistant may generate or rewrite a complete six-field `Proposal` (`title`, `prompt`, `goal`, `constraints`, `acceptance_criteria`, `evidence_focus`) directly for human review and editing in the drafting form; formal creation happens only when the human confirms submission.
+- In `manual_question_creation` inside an existing Quest, drafting inherits the active Quest context (latest `QuestGoal`, accepted Research Graph state, confirmed Seed, and active manual-window external materials accessible via the delivered host mount paths and `research_workspace.materials.read`).
+- The assistant may generate or rewrite a complete six-field `Proposal` (`title`, `unknown_statement`, `answer_shape`, `applicability_scope`, `background_context`, `requirements_constraints`) directly for human review and editing in the drafting form; formal creation happens only when the human confirms submission.
 - Keep edits faithful to human-stated constraints and existing verified literature; if the human asks to explore a new tangent, make the scope shift explicit rather than silently rewriting prior accepted conclusions.

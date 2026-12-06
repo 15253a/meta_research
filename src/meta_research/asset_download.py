@@ -97,20 +97,23 @@ def _prepare_download(
                             info.create_system = 3
                             info.external_attr = (stat.S_IFDIR | 0o700) << 16
                             archive.writestr(info, b"")
-                    for entry in sub_entries:
+                    for idx, entry in enumerate(sub_entries):
                         exported_entry = memory.export_asset_entry(
                             memory_ref,
-                            Path(temporary.name) / "content",
+                            Path(temporary.name) / f"content-{idx}",
                             entry_path=entry.path,
                         )
-                        rel_entry = entry.path[len(prefix):]
-                        info = zipfile.ZipInfo(rel_entry, date_time=(1980, 1, 1, 0, 0, 0))
-                        info.create_system = 3
-                        info.external_attr = 0o600 << 16
-                        info.file_size = entry.size
-                        with exported_entry.open("rb") as source:
-                            with archive.open(info, "w", force_zip64=entry.size >= zipfile.ZIP64_LIMIT) as output:
-                                shutil.copyfileobj(source, output, length=1024 * 1024)
+                        try:
+                            rel_entry = entry.path[len(prefix):]
+                            info = zipfile.ZipInfo(rel_entry, date_time=(1980, 1, 1, 0, 0, 0))
+                            info.create_system = 3
+                            info.external_attr = 0o600 << 16
+                            info.file_size = entry.size
+                            with exported_entry.open("rb") as source:
+                                with archive.open(info, "w", force_zip64=entry.size >= zipfile.ZIP64_LIMIT) as output:
+                                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                        finally:
+                            exported_entry.unlink(missing_ok=True)
                 return _PreparedDownload(
                     temporary,
                     archive_path,

@@ -12,9 +12,9 @@ FormalPlan 中 `experiment_briefs=[]` 时由 AE 核验并跳过 Bundle；非空�
 
 滚动拆派按独立执行、资源与复现边界组织：
 - 计划与执行呈多对多关系：一份 Brief 可拆成多个 Target；多个 Brief 也可共享同一 Target；单 Target 内可含多条对照 `formal_runs` 与多个 `required_metrics`。未安排的 gap 不得造虚假 Brief 或 Target。
-- 仅守 3 条系统底线：合法 Brief 映射（`experiment_keys` 非空且匹配当前 Plan）、依赖 DAG 无环（`depends_on_labels` 与 `requires_accepted_labels` 一致）、封口时无在途 Target。
+- 仅守 3 条系统底线：合法 Brief 映射（`experiment_keys` 非空且匹配当前 Plan）、依赖 DAG 无环（首批批级 `requires_accepted_labels` 必须为 `[]`，同批依赖仅写在候选 `depends_on_labels`；后续批次的 `requires_accepted_labels` 仅列出已接纳且本批每个新候选都共同依赖的标签）、封口时无在途 Target。
 - 每个候选必填 `risk_class=normal | high`（已授权内的本地实施、GPU、长耗时、已授权健康数据与大产物均为 `normal`；未批准的破坏性修改、受限外传、扩权、外部费用或越界为 `high`，缺失不默认 `normal`）。
-- 顶层 `implementation_revision_ref` 可选填 `null` 或精确指纹（执行后由 `target_run_finalizer` 自动计算真实代码指纹）。
+- 每个候选内 `candidate.implementation_revision_ref` 为必传键，值填 `null` 或精确指纹（执行后由 `target_run_finalizer` 自动计算真实代码指纹）。
 
 Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 正式消费的材料，必须先经 RM `assets.intake` 入库，再通过 `direct_accepted_input_asset_refs` 或任务合同正式交付。
 
@@ -25,7 +25,7 @@ Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 
 `measurement_contract` 在 wire 端将其中的领域文档对象编码为规范 JSON 对象字符串，且严禁携带 `provider`、`adapter`、`image`、`command`、`argv` 等运行路由字段：
 - **`baseline_forward_contract`**：二选一写法——复用已有基线填 `{"baseline_ref": "..."}`；声明新方法填 `{"method_key": "...", "method_version": "...", "method_contract": {...}}`（非建模/纯报告工作同样适用具名方法契约）。
 - **`protocol_version`**：包含 `evaluation_data`、`split`、`preprocessing`、有序 `required_metrics` / `optional_metrics`（每项含 `metric_key` 与非空 `definition`）、`internal_part_keys`（非空时配 `aggregation` 规则与正文，为空时 `aggregation=null`）及 `preregistered_stop_rules`；允许纯定性无指标评价（`required_metrics=[]`）。
-- **`checkpoint_policy` 与 `result_schema`**：保存状态边界与初始参考结构（不以存在 checkpoint 数量作门槛，实际交接以 Target `TargetRun` / `TargetCommit` 为准）。
+- **`result_schema`**：保存结果参考结构（wire 端 `measurement_contract` 仅传 `baseline_forward_contract`、`variant_recipe`、`evaluation_protocol_lineage`、`protocol_version`、`result_schema` 五键；`checkpoint_policy` 由装配层生成，wire 端不得传出，且不以 checkpoint 数量作门槛，实际交接以 Target `TargetRun` / `TargetCommit` 为准）。
 
 ## 调度与继续策略
 
@@ -88,7 +88,7 @@ Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 
           }
         ],
         "requires_accepted_labels": [],
-        "strategy_complete": true
+        "strategy_complete": false
       }
     }
   }

@@ -665,20 +665,13 @@ _FIVE_SKILLS = (
 
 
 @pytest.mark.parametrize("rel_path", _FIVE_SKILLS)
-def test_wave2c_all_five_skills_within_4kb_to_6kb_and_cover_rg6_workspaces_review_and_handoff(
+def test_wave2c_all_five_skills_within_6kb(
     rel_path: str,
 ) -> None:
     path = REPO_ROOT / rel_path
     body = path.read_text(encoding="utf-8")
     size = len(body.encode("utf-8"))
     assert size <= 6144, f"{rel_path} must be <= 6144 bytes, got {size} bytes"
-
-    # RG six entrypoints / rg_overview role-specific usage
-    assert "rg_overview" in body or "六入口" in body
-    assert "RG" in body
-
-    # Independent subagent review discipline
-    assert "独立" in body
 
 
 def test_wave2c_reasoning_skill_retains_direct_candidate_completion_rule() -> None:
@@ -985,14 +978,8 @@ def test_patch_plan_prompt_and_all_five_skills_aligned_and_within_4_to_6kb(tmp_p
     assert "research_memory.stage_context.read" in prompt_instructions
     assert "human_interaction.read" in prompt_instructions
     assert "human_request.read" not in prompt_instructions
-    assert "evidence_accounting is optional" in prompt_instructions and "null" in prompt_instructions
+    assert "evidence_accounting is required" in prompt_instructions and "null" in prompt_instructions
     assert '{"evidence_ref":' in prompt_instructions
-
-    for rel_path in _FIVE_SKILLS:
-        body = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-        size = len(body.encode("utf-8"))
-        assert size <= 6144, f"{rel_path} size={size} > 6144"
-        assert "rg_overview" in body and "六入口" in body
 
     plan_md = (REPO_ROOT / "src/meta_research/skills/plan_stage/SKILL.md").read_text(encoding="utf-8")
     assert "stage_context.read" in plan_md

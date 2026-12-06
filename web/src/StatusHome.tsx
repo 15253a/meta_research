@@ -106,6 +106,28 @@ function timeLabel(value: string): string {
   return Number.isNaN(time.getTime()) ? value : time.toLocaleString("zh-CN", { hour12: false });
 }
 
+export function completionCardCopy(view: QuestCompletionView): {
+  title: string;
+  completionCriteria: string | null;
+} {
+  const goalObj = typeof view.goal_revision.goal === "object" && view.goal_revision.goal !== null
+    ? view.goal_revision.goal
+    : null;
+  const candidateTitle = typeof view.candidate_completion.title === "string" && view.candidate_completion.title.trim()
+    ? view.candidate_completion.title
+    : null;
+  const goalTitle = typeof view.goal_revision.goal === "string" && view.goal_revision.goal.trim()
+    ? view.goal_revision.goal
+    : (typeof goalObj?.goal === "string" && goalObj.goal.trim() ? goalObj.goal : null);
+  const completionCriteria = typeof view.goal_revision.completion_criteria === "string" && view.goal_revision.completion_criteria.trim()
+    ? view.goal_revision.completion_criteria
+    : (typeof goalObj?.completion_criteria === "string" && goalObj.completion_criteria.trim() ? goalObj.completion_criteria : null);
+  return {
+    title: candidateTitle ?? goalTitle ?? "研究成果已整理完成，请核对后决定是否结束项目",
+    completionCriteria,
+  };
+}
+
 export function StatusHome() {
   const [rawStatus, setStatus] = useState<RuntimeStatus | null>(null);
   const [rootObservation, setRootObservation] = useState<{ scope: string; data: RootSessions } | null>(null);
@@ -113,6 +135,7 @@ export function StatusHome() {
   const [loading, setLoading] = useState(true);
   const refresh = useRef<() => void>(() => undefined);
   const refreshRoots = useRef<() => void>(() => undefined);
+  const refreshCompletion = useRef<() => void>(() => undefined);
   const [completionView, setCompletionView] = useState<QuestCompletionView | null>(null);
   const [completionBusy, setCompletionBusy] = useState<"confirmed" | "rejected" | null>(null);
   const [completionError, setCompletionError] = useState<string | null>(null);
@@ -134,6 +157,7 @@ export function StatusHome() {
           && current.revision > next.revision ? current : next);
         setError(false);
         failures = 0;
+        refreshCompletion.current();
       } catch {
         if (!stopped) { setError(true); failures += 1; }
       } finally {
@@ -198,13 +222,17 @@ export function StatusHome() {
   const pendingDecision = pendingCompletion?.decision ?? null;
   useEffect(() => {
     if (!pendingCandidateRef || !pendingOutcomeRef || pendingDecision === "rejected") {
+      refreshCompletion.current = () => undefined;
       setCompletionView(null);
       setCompletionError(null);
       return;
     }
     let stopped = false;
+    let loadingCompletion = false;
     const controller = new AbortController();
-    void (async () => {
+    const loadCompletion = async () => {
+      if (stopped || loadingCompletion) return;
+      loadingCompletion = true;
       try {
         const existing = await fetchCurrentQuestCompletion(controller.signal);
         if (stopped) return;
@@ -228,10 +256,17 @@ export function StatusHome() {
         if (!stopped && !controller.signal.aborted) {
           setCompletionError(caught instanceof ProductError ? caught.code : "quest_completion_unavailable");
         }
+      } finally {
+        loadingCompletion = false;
       }
-    })();
+    };
+    refreshCompletion.current = () => {
+      void loadCompletion();
+    };
+    void loadCompletion();
     return () => {
       stopped = true;
+      refreshCompletion.current = () => undefined;
       controller.abort();
     };
   }, [pendingCandidateRef, pendingOutcomeRef, pendingDecision]);
@@ -314,7 +349,31 @@ export function StatusHome() {
         </div>
         </div>
       </section>
-      {pendingCompletion && completionView ? (
+      {pendingCompletion && !completionView && completionError ? (
+        <section className="status-home-delivery-card" data-testid="delivery-confirmation-error" role="alert">
+          <div className="home-task-panel">
+            <div className="home-task-copy">
+              <p className="status-home-caption">研究交付物与结题确认</p>
+              <p className="error">交付确认视图加载失败（{completionError}）。</p>
+            </div>
+            <div className="status-home-actions">
+              <button
+                type="button"
+                onClick={() => {
+                  completionStartedRef.current = null;
+                  setCompletionError(null);
+                  refreshCompletion.current();
+                }}
+              >
+                重试准备
+              </button>
+            </div>
+          </div>
+        </section>
+      ) : null}
+      {pendingCompletion && completionView ? (() => {
+        const cardCopy = completionCardCopy(completionView);
+        return (
         <section
           className="status-home-delivery-card"
           data-testid="delivery-confirmation-card"
@@ -328,13 +387,9 @@ export function StatusHome() {
                   <i />{completionView.status === "ended" ? "已确认结题" : "等待你的决定"}
                 </span>
               </div>
-              <h2 id="delivery-confirmation-title">
-                {typeof completionView.candidate_completion.title === "string"
-                  ? completionView.candidate_completion.title
-                  : completionView.goal_revision.goal ?? "研究成果已整理完成，请核对后决定是否结束项目"}
-              </h2>
-              {completionView.goal_revision.completion_criteria ? (
-                <p>完成标准：{completionView.goal_revision.completion_criteria}</p>
+              <h2 id="delivery-confirmation-title">{cardCopy.title}</h2>
+              {cardCopy.completionCriteria ? (
+                <p>完成标准：{cardCopy.completionCriteria}</p>
               ) : null}
               {Array.isArray(completionView.candidate_completion.deliverables) && completionView.candidate_completion.deliverables.length > 0 ? (
                 <div className="delivery-card-files">
@@ -411,7 +466,8 @@ export function StatusHome() {
             </div>
           </div>
         </section>
-      ) : null}
+        );
+      })() : null}
       <nav className="status-home-links" aria-label="按需查看研究详情">
         <a href="/?panel=question-tree&inspector=history"><ResearchIcon glyph="↺" /><div><b>研究历史 <MetaTrace variant="entry" /></b><p>回看问题、轮次与研究发现</p></div></a>
         <a href="/?panel=research-assets"><ResearchIcon glyph="▤" /><div><b>研究资料 <MetaTrace variant="entry" /></b><p>整理数据、文献与证据</p></div></a>

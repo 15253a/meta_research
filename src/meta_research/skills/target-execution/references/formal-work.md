@@ -15,17 +15,16 @@ Target 统一在 `outputs/result.json` 交接工作，呈现互斥二选一结�
 Target 整体说明保留在 `outputs/analysis/research-note.md`。常规产物目录包括 `logs/`、`outputs/analysis/`、`outputs/data/`、`outputs/checkpoints/`、`outputs/environments/`、`outputs/literature/`；需要覆盖默认角色或选入其他工作区路径时，声明 `retained_artifacts`（每项仅含 `relative_path` 与 `role`，避开 `inputs/`、`handoff/`、`implementation/` 与 `outputs/result.json`）：
 - **6 种用户留存角色**：`log | analysis | data | checkpoint | environment | literature`。
 
-交卷前运行冻结合同中的 `read_frozen_manifest_argv`（如有）及 `--check-result '<PROTOCOL_JSON>'`（退出码 `0` 合法、`1` 声明或指标错、`2` 文件不可读或需 Owner 核验），在同根修正后再完成交接。
+交卷前运行冻结合同中的 `read_frozen_manifest_argv`（如有）及 `--check-result '<PROTOCOL_JSON>'`：退出码 `0` 合法，退出码 `1` 说明声明或指标错，退出码 `2` 时按返回 `status` 分流——文件不可读或声明错误在同根修正后再交接，若返回 `status="requires_owner_verification"` 则保留原有效外部协议声明直接交由 Owner 核验。
 
 <!-- gate-c: target -->
 ```json
 {
-  "schema_ref": "result-schema-v1",
   "formal_runs": [
     {
       "run_key": "lit-audit-1",
       "status": "executed",
-      "artifact_paths": ["outputs/literature/paper-notes.md"],
+      "artifact_paths": ["outputs/literature/sample-paper.txt"],
       "checkpoint_paths": [],
       "evaluations": [
         {
@@ -40,14 +39,14 @@ Target 整体说明保留在 `outputs/analysis/research-note.md`。常规产物�
     }
   ],
   "retained_artifacts": [
-    {"relative_path": "outputs/literature/paper-notes.md", "role": "literature"}
+    {"relative_path": "outputs/literature/sample-paper.txt", "role": "literature"}
   ],
   "literature_candidates": [
     {
       "title": "Sample Paper Title",
       "source": "arXiv:2501.00001",
       "fulltext_status": "obtained",
-      "artifact_path": "outputs/literature/paper-notes.md",
+      "artifact_path": "outputs/literature/sample-paper.txt",
       "reading_summary": "Demonstrates the baseline bound under matching assumptions."
     }
   ],
