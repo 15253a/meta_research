@@ -47,7 +47,9 @@ from meta_research.creation_basis import (
     InitializationUnderstandingRequest, InitializationUnderstandingResult,
     FirstQuestionSynthesisRequest, FirstQuestionSynthesisResult,
     _schema_validation_errors,
-    first_creation_instructions, understanding_schema, revision_schema, reassessment_schema,
+    first_creation_instructions,
+    material_alias_entries, material_alias_map,
+    understanding_schema, revision_schema, reassessment_schema,
     validate_reference_understanding, validate_revision_payload,
 )
 
@@ -463,34 +465,40 @@ class CodexCompanionAdapter(
             if precancelled:
                 raise IdeaSkillUnavailable("codex_cli_stopped")
             access = work.channel(extra)
-            mounted_summary = [
-                {
-                    "reference_ref": item["reference_ref"],
-                    "absolute_path": item["source"]["absolute_path"],
-                    "kind": item["source"]["kind"],
-                }
-                for item in inputs.references
-            ]
-            binding_payload: dict[str, object] = {
-                "execution": work.execution_binding,
-                "mounted_references_summary": mounted_summary,
-                "material_references": inputs.as_dict(),
-                "guidance_files": guidance,
-                "context_files": context_files,
-            }
+            alias_entries = material_alias_entries(inputs.references)
             if include_direct_mcp:
+                mounted_summary = [dict(entry) for entry in alias_entries]
+                binding_payload: dict[str, object] = {
+                    "execution": work.execution_binding,
+                    "mounted_references_summary": mounted_summary,
+                    "material_references": inputs.as_dict(),
+                    "guidance_files": guidance,
+                    "context_files": context_files,
+                }
                 direct_mcp = {
                     op_id: _CREATION_DIRECT_MCP_SHAPES[op_id]
                     for op_id in access.operation_ids
                     if op_id in _CREATION_DIRECT_MCP_SHAPES
                 }
                 binding_payload["direct_mcp_operations"] = direct_mcp
+            else:
+                mounted_summary = [
+                    {key: value for key, value in entry.items() if key != "reference_ref"}
+                    for entry in alias_entries
+                ]
+                binding_payload = {
+                    "execution": work.execution_binding,
+                    "mounted_references_summary": mounted_summary,
+                    "guidance_files": guidance,
+                    "context_files": context_files,
+                }
             prompt += "\n\nProtected creation binding and explicit guidance file locations:\n" + _canonical_json(binding_payload)
             if include_direct_mcp:
                 prompt += (
                     "\nYou run directly on the host with full shell/Python tools and granted MCP operations. "
                     "Registered mounted_references_summary / material_references are directly accessible at their host absolute_path "
                     "(read-only originals; never modify originals in place) and also through direct_mcp_operations. "
+                    "Each entry in mounted_references_summary carries its short material_key alias (M1, M2, ...). "
                     "You may call any listed MCP operation directly via tools.call(operation_id=..., arguments=...) without calling "
                     "tools.catalog.page or tools.contracts.read first. "
                     "Read guidance through guidance_files (exact host paths) and sealed context through context_files "
@@ -501,8 +509,9 @@ class CodexCompanionAdapter(
             else:
                 prompt += (
                     "\nYou run directly on the host with shell tools. "
-                    "Registered mounted_references_summary / material_references are directly accessible at their host absolute_path "
+                    "Mounted materials in mounted_references_summary are directly accessible at their host absolute_path "
                     "(read-only originals; never modify originals in place). "
+                    "Cite them strictly by their short material_key (such as M1, M2) from mounted_references_summary. "
                     "Do only the shallow preliminary scan defined in the inlined first_creation skill."
                 )
             raw, native_ref, stdout = self._invoke(
@@ -718,19 +727,22 @@ class CodexCompanionAdapter(
                         "bundle_hash": instructions["bundle_hash"],
                         "instructions": instructions["instructions"],
                     }
+                    alias_keys = list(material_alias_map(request.inputs.references))
                     prompt = (
                         "You are performing lightweight initial material reconnaissance directly on the host. "
                         "Your sole purpose is to understand what the user has already done and how it relates to the research goal "
                         "to help draft the first Question — do NOT exhaustively read every file. "
                         "Inspect key READMEs, directory layout, or result summaries directly at each mounted absolute_path "
                         "(read-only; never modify originals). "
-                        "Return ONLY the lightweight JSON schema: fill the six understanding buckets concisely, cite mounted files "
-                        "using their registered material_key (from mounted_references_summary) and a concrete location such as relative_path:lines "
+                        "Return ONLY the lightweight JSON schema: keep total bullets across all six buckets crisp and high-signal "
+                        "(target 5-8 total bullets, merge overlapping points, leave irrelevant buckets as [], and set ref/conditions to null when unnecessary), "
+                        "cite mounted files strictly using their short material_key alias (M1, M2, ... from mounted_references_summary) "
+                        "paired with a concrete location such as relative_path:lines "
                         "(leave sources as [] for points drawn only from the user's brief or describing unstarted work), "
-                        "and emit one coverage entry per registered material_key (a directory is always kind='partial' or 'unread', never 'read').\n"
+                        "and emit one coverage entry per mounted material_key alias (a directory is always kind='partial' or 'unread', never 'read').\n"
                         + _canonical_json({"instruction_bundle": first_time_bundle, "draft": request.draft})
                     )
-                    schema = understanding_schema(references=True, lightweight=True)
+                    schema = understanding_schema(references=True, lightweight=True, material_keys=alias_keys)
                     guidance_keys: tuple[str, ...] = ("SKILL.md",)
                     include_direct_mcp = False
 
@@ -892,6 +904,12 @@ class CodexCompanionAdapter(
             "paths": {key: instructions["paths"][key] for key in guidance_keys if key in instructions["paths"]},
             "instructions": instructions["instructions"],
         }
+        has_reference_inputs = request.basis.get("input_identity") is not None
+        original_source_keys = (
+            list(material_alias_map(request.basis.get("material_references", {}).get("references", ())))
+            if has_reference_inputs
+            else None
+        )
         schema = {
             "type": "object",
             "additionalProperties": False,
@@ -899,8 +917,9 @@ class CodexCompanionAdapter(
                 "content": _proposal_schema(),
                 "revision": (
                     revision_schema(
-                        references=request.basis.get("input_identity") is not None,
+                        references=has_reference_inputs,
                         lightweight=True,
+                        original_source_keys=original_source_keys,
                     )
                     if request.literature_snapshot is not None
                     else {"type": "null"}
@@ -918,7 +937,9 @@ class CodexCompanionAdapter(
             "A direct route may use explicitly inherited literature without presenting it as a new search. "
             "Return the six proposal fields and the route-specific revision. A direct route returns revision=null. "
             f"{QUESTION_CONTENT_GUIDANCE}\n"
-            "A DeepFetch route returns a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically by the system) with explicit corrections or an honest unchanged/empty assessment. "
+            "A DeepFetch route returns a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically by the system; "
+            "in corrections[].original_sources use the short material_key aliases such as M1, M2 from mounted_references_summary, or [] if brief-only) "
+            "with explicit corrections or an honest unchanged/empty assessment. "
             "No Owner writes, receipts, human confirmation, or invented Quest Run.\n"
             + _canonical_json({
                 "instruction_bundle": synthesis_bundle,
@@ -1069,9 +1090,19 @@ class CodexCompanionAdapter(
                 prompt += "\n" + instructions["instructions"]
         reply_schema = _reply_schema(include_agent_proposal=companion)
         if request.inputs is not None and request.literature_snapshot is not None:
-            reply_schema["properties"]["revision"] = revision_schema(references=True, lightweight=True)
+            reply_original_source_keys = list(material_alias_map(request.inputs.references))
+            reply_schema["properties"]["revision"] = revision_schema(
+                references=True,
+                lightweight=True,
+                original_source_keys=reply_original_source_keys,
+            )
             reply_schema["required"].append("revision")
-            prompt += "\nRead the accepted literature through the exact scoped Reader. Return a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically) and keep the Seed and source selection immutable."
+            prompt += (
+                "\nRead the accepted literature through the exact scoped Reader. "
+                "Return a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically; "
+                "use the short material_key aliases such as M1, M2 from mounted_references_summary in corrections[].original_sources, or [] if brief-only) "
+                "and keep the Seed and source selection immutable."
+            )
         elif request.literature_snapshot is not None and isinstance(request.literature_snapshot, dict):
             source_snap = request.literature_snapshot.get("source_snapshot")
             bounded_literature = {

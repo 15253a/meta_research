@@ -181,6 +181,10 @@ test("DeepFetch streams material understanding before generation, then changes p
   const activity = progress.getByRole("log", { name: "第一问最近活动" });
   await expect(activity).toBeVisible();
   await expect(activity).toContainText(understandingMessage);
+  await expect(progress.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(progress.locator(".first-question-activity")).toHaveCount(1);
+  await expect(progress.getByTestId("deepfetch-live-events")).toHaveCount(0);
+  await expect(progress).not.toContainText("本次运行未记录可展示的活动。");
   await expect(progress.locator("h3")).toHaveText("正在理解已有资料");
   await expect(progress).not.toHaveClass(/is-failed/);
   await expect(progress).not.toContainText("本次准备未完成");
@@ -210,7 +214,14 @@ test("DeepFetch streams material understanding before generation, then changes p
   preparation.operation_state = "failed";
   preparation.retry_permitted = true;
   preparation.completed_at = startedAt + 63;
-  await expect(progress).toContainText("本次运行已结束，目标、材料和已有草稿仍保留。可以重新生成第一问。");
+  await expect(progress.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(progress.locator(".first-question-activity")).toHaveCount(1);
+  await expect(progress.getByTestId("deepfetch-live-events")).toHaveCount(0);
+  await expect(progress.locator(".first-question-failure")).toHaveCount(1);
+  await expect(progress.locator(".first-question-notice")).toHaveCount(0);
+  await expect(progress).not.toContainText("本次运行未记录可展示的活动。");
+  await expect(progress).toContainText("本次运行已结束，目标、材料和已有草稿仍保留");
+  await expect(progress.locator(".first-question-failure code")).not.toBeVisible();
   await expect(elapsed).toHaveText("本轮耗时 01:03");
   await progress.screenshot({ path: testInfo.outputPath("preparation-confirmed-failed.png") });
 
@@ -244,6 +255,8 @@ test("DeepFetch streams material understanding before generation, then changes p
     root_session_ref: "root-search", native_session_ref: null, fence_ref: null, runtime_binding_hash: hash, execution_receipt: null, failure: null };
   deepfetch.recent_events = [{ sequence: 1, category: "web_search", status: "running", label: "正在检索与材料缺口相关的论文" }];
   await expect(progress.locator("h3")).toHaveText("正在检索与阅读资料");
+  await expect(progress.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(progress.locator(".first-question-activity")).toHaveCount(1);
   await expect(progress.getByTestId("deepfetch-live-events")).toContainText("正在检索与材料缺口相关的论文");
   await expect(progress.getByTestId("proposal-output")).toHaveCount(0);
   await expect(progress).not.toContainText("正在理解已有资料");
@@ -272,6 +285,17 @@ test("DeepFetch streams material understanding before generation, then changes p
   await expect(activity).toContainText(draftingMessage);
   await expect(activity).not.toContainText(understandingMessage);
   await expect(activity).not.toContainText(appendMessage);
+  await expect(progress.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(progress.locator(".first-question-activity")).toHaveCount(1);
+  await expect(progress.getByTestId("proposal-output")).toHaveCount(1);
+  await expect(progress.getByTestId("deepfetch-live-events")).toHaveCount(0);
+  const summary = progress.getByTestId("deepfetch-summary");
+  await expect(summary).toContainText("补充检索完成：本轮保留 2 篇论文，1 篇有全文");
+  const history = summary.locator("details");
+  await expect(history).toHaveCount(1);
+  await expect(history).not.toHaveAttribute("open", "");
+  await history.locator("summary").click();
+  await expect(history).toContainText("本轮文献检索已完成");
   await expect(progress.locator("h3")).toHaveText("正在整理研究依据与起草第一问");
   expect(generationRequests[0]).toEqual({ generationRef, after: 0 });
   expect(generationRequests.every(request => request.generationRef === generationRef)).toBe(true);

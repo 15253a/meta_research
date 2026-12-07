@@ -28,7 +28,7 @@
   - `prior_statement_ref` (string; `""` if commenting on the overall starting point rather than one prior statement ref),
   - `disposition` (`confirmed`, `qualified`, `contradicted`, or `unresolved`),
   - `explanation` (non-empty string),
-  - `original_sources` (array of registered material keys from the original basis; `[]` if brief-only),
+  - `original_sources` (array of short `material_key` aliases such as `M1`, `M2` from `mounted_references_summary` of the original basis; `[]` if brief-only),
   - `literature_sources` (array with **at least 1** `{paper_id, locator}` from the accepted snapshot).
 - Keep prior basis citations intact without re-reading unchanged mounted materials.
 
@@ -44,7 +44,7 @@
       "disposition": "qualified",
       "explanation": "Paper reports baseline calibration degrades under cold-shift evaluation.",
       "original_sources": [
-        "ref_example_01"
+        "M1"
       ],
       "literature_sources": [
         {

@@ -226,9 +226,17 @@ export function ProposalOutput({ initializationId, generationRef, status, enable
     })()
     : null;
 
+  const dotTone = active
+    ? "is-live"
+    : currentStatus === "failed" || currentStatus === "cancelled"
+      ? "is-failed"
+      : currentStatus === "succeeded"
+        ? "is-done"
+        : "";
+
   return <section className={`first-question-activity ${active ? "is-live" : ""}`} data-testid="proposal-output" aria-label="第一问运行活动">
     <header>
-      <b><i className={`first-question-live-dot ${active ? "is-live" : ""}`} aria-hidden="true" />最近活动</b>
+      <b><i className={`first-question-live-dot ${dotTone}`} aria-hidden="true" />最近活动</b>
       <span className="first-question-activity-meta">
         {active && reconnecting ? <em className="first-question-activity-reconnect">网络重连中（{reconnecting}）</em> : null}
         {elapsedLabel ? <span>已运行 {elapsedLabel}</span> : null}

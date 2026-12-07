@@ -51,14 +51,15 @@ elif 'proposal_fork_native_session_ref' in schema['properties']:
 elif 'coverage' in schema['properties']:
     value = {key: [] for key in schema['properties']}
     cov_props = schema['properties']['coverage']['items']['properties']
+    ref_items = bound.get('mounted_references_summary') or bound.get('material_references', {}).get('references', [])
     value['coverage'] = [
         {
-            'material_key': item['reference_ref'],
+            'material_key': item.get('material_key') or item['reference_ref'],
             'kind': 'unread',
             **({'read_ranges': []} if 'read_ranges' in cov_props else {}),
             'unread_description': 'Recorded for subsequent research; no source read claimed.',
         }
-        for item in bound['material_references']['references']
+        for item in ref_items
     ]
 else:
     value = {'reply': 'Checked pending observations.'}

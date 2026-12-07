@@ -616,38 +616,37 @@ test("DeepFetch unfolds real progress and its accepted snapshot inside the same 
   await dialog.getByLabel("文献全文获取范围").selectOption("oa_only");
   await dialog.getByRole("button", { name: /^(检测全文获取|重新检测全文获取)$/ }).click();
   await expect(dialog.getByTestId("acquisition-session-status")).toHaveText("公开全文可用");
-  const runway = dialog.getByTestId("deepfetch-runway");
   const preparation = dialog.getByTestId("first-question-progress");
-  await expect(runway).toHaveCount(0);
   await expect(preparation).toHaveCount(0);
   await expect(session).toBeVisible();
 
   await dialog.getByRole("button", { name: "生成第一个问题" }).click();
-  await expect(runway).toHaveAttribute("data-status", /queued|running|accepting|succeeded/, {
-    timeout: 8_000,
-  });
+  await expect(preparation).toBeVisible({ timeout: 8_000 });
   const progress = preparation.getByLabel("第一问流程位置");
   await expect(progress).toBeVisible();
   await expect(progress).toHaveAttribute("aria-valuemax", "4");
   await expect(dialog.getByRole("main").getByTestId("first-question-progress")).toHaveCount(1);
-  await expect(runway.getByTestId("deepfetch-live-events")).toBeVisible();
+  await expect(preparation.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(preparation.locator(".first-question-activity")).toHaveCount(1);
   await expect(session).toBeVisible();
-  await expect(runway).toContainText("本轮保留 2 篇论文，1 篇有全文", {
+  const summary = preparation.getByTestId("deepfetch-summary");
+  await expect(summary).toContainText("本轮保留 2 篇论文，1 篇有全文", {
     timeout: 12_000,
   });
-  await expect(runway).toContainText("第二篇论文没有可合法获取的开放全文。");
+  await expect(summary).toContainText("第二篇论文没有可合法获取的开放全文。");
   await expect(dialog.getByLabel("首问题标题")).toHaveValue(QUESTION.title, {
     timeout: 15_000,
   });
   await expect(dialog.getByLabel("首问题背景上下文")).toHaveValue(
     "DeepFetch 已核查两篇论文；一篇没有可合法获取的开放全文。",
   );
-  await expect(runway).toHaveAttribute("data-status", "succeeded");
   await expect(progress).toHaveAttribute("aria-valuenow", "4");
   await expect(progress).toHaveAttribute("aria-valuetext", "四个阶段已完成");
   await expect(preparation).not.toHaveClass(/is-active/);
   await expect(preparation).toContainText("第一个问题准备好了");
-  await expect(runway.getByTestId("deepfetch-live-events")).toBeVisible();
+  await expect(preparation.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(preparation.locator(".first-question-activity")).toHaveCount(1);
+  await expect(preparation.getByTestId("proposal-output")).toBeVisible();
   await expectAcceptedProposalContract(dialog);
 
   const current = await publicCurrent(page);
@@ -692,7 +691,7 @@ test("DeepFetch unfolds real progress and its accepted snapshot inside the same 
     { width: 1440, height: 1000 },
   ]) {
     await page.setViewportSize(viewport);
-    await expect(runway).toBeVisible();
+    await expect(preparation).toBeVisible();
     await expect(session).toBeVisible();
     const geometry = await page.evaluate(() => ({
       clientWidth: document.documentElement.clientWidth,
@@ -811,7 +810,6 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
   let dialog = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  let runway = dialog.getByTestId("deepfetch-runway");
   let preparation = dialog.getByTestId("first-question-progress");
   let progress = preparation.getByLabel("第一问流程位置");
   await expect(progress).toHaveAttribute("aria-valuemax", "4");
@@ -824,7 +822,8 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
     "aria-current",
     "step",
   );
-  const liveEvents = runway.getByTestId("deepfetch-live-events");
+  await expect(preparation.getByText("最近活动", { exact: true })).toHaveCount(1);
+  const liveEvents = preparation.getByTestId("deepfetch-live-events");
   await expect(liveEvents).toBeVisible();
   await expect(liveEvents).toContainText("DeepFetch 会话已启动");
   liveEventCount = 2;
@@ -841,7 +840,6 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
   dialog = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  runway = dialog.getByTestId("deepfetch-runway");
   preparation = dialog.getByTestId("first-question-progress");
   progress = preparation.getByLabel("第一问流程位置");
   await expect(progress).toHaveAttribute("aria-valuenow", "1");
@@ -854,12 +852,11 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
   dialog = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  runway = dialog.getByTestId("deepfetch-runway");
   preparation = dialog.getByTestId("first-question-progress");
   progress = preparation.getByLabel("第一问流程位置");
   await expect(progress).toHaveAttribute("aria-valuenow", "1");
   await expect(preparation.locator(":scope > header > span")).toContainText(/已用时 00:0\d/);
-  await expect(runway.getByTestId("deepfetch-live-events")).toContainText("DeepFetch 会话已启动");
+  await expect(preparation.getByTestId("deepfetch-live-events")).toContainText("DeepFetch 会话已启动");
 
   attemptStartedAt = Date.now() / 1_000 - 190;
   attemptCompletedAt = Date.now() / 1_000 - 65;
@@ -870,7 +867,6 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
   dialog = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  runway = dialog.getByTestId("deepfetch-runway");
   preparation = dialog.getByTestId("first-question-progress");
   progress = preparation.getByLabel("第一问流程位置");
   // A scalar sub-run checkpoint does not establish accepted literature or a prepared research basis.
@@ -891,7 +887,6 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
   dialog = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  runway = dialog.getByTestId("deepfetch-runway");
   preparation = dialog.getByTestId("first-question-progress");
   progress = preparation.getByLabel("第一问流程位置");
   await expect(progress).toHaveAttribute("aria-valuenow", "1");
@@ -921,13 +916,12 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
   dialog = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  runway = dialog.getByTestId("deepfetch-runway");
   preparation = dialog.getByTestId("first-question-progress");
   progress = preparation.getByLabel("第一问流程位置");
   // Even 5/5 does not imply all four preparation stages finished without their accepted outputs.
   await expect(progress).toHaveAttribute("aria-valuenow", "1");
   await expect(preparation).toHaveClass(/is-active/);
-  await expect(runway.getByTestId("deepfetch-live-events")).toBeVisible();
+  await expect(preparation.getByTestId("deepfetch-live-events")).toBeVisible();
 
   attemptGeneration = 3;
   attemptStartedAt = Date.now() / 1_000 - 3_177;
@@ -939,14 +933,15 @@ test("DeepFetch shows durable progress and live elapsed time across reload", asy
   dialog = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  runway = dialog.getByTestId("deepfetch-runway");
   preparation = dialog.getByTestId("first-question-progress");
   const frozenElapsed = preparation.locator(":scope > header > span");
   progress = preparation.getByLabel("第一问流程位置");
   await expect(progress).toHaveAttribute("aria-valuenow", "1");
   await expect(preparation).not.toHaveClass(/is-active/);
-  await expect(runway.getByTestId("deepfetch-live-events")).toBeVisible();
-  await expect(runway).toContainText("Attempt 已失败 · 可重试");
+  await expect(preparation.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(preparation.getByTestId("deepfetch-live-events")).toBeVisible();
+  await expect(preparation.locator(".first-question-failure")).toHaveCount(1);
+  await expect(preparation).toContainText("重新点击“生成第一个问题”会沿同一 correlation 创建新 Attempt");
   await expect(preparation).toContainText("本次准备未完成");
   await expect(frozenElapsed).toHaveText("本轮耗时 52:57");
   await expect(progress.locator('[aria-current="step"]')).toHaveCount(0);
@@ -1047,14 +1042,17 @@ test("non-retryable DeepFetch failures guide a new DraftRevision successor witho
     const dialog = page.getByRole("dialog", {
       name: "创建 Quest，并决定第一个研究问题",
     });
-    const runway = dialog.getByTestId("deepfetch-runway");
-    await expect(runway).toContainText("当前记录不会自动重试");
-    await expect(runway).toContainText("修改并保存当前 Draft，形成新的 DraftRevision");
-    await expect(runway).toContainText("重新准备 acquisition session");
-    await expect(runway).toContainText("再次点击“生成第一个问题”创建 successor DeepFetch");
-    await expect(runway).toContainText("只有无法形成有效 successor basis 时，才取消当前 initialization 后新建");
-    await expect(runway).not.toContainText("需要新建 initialization 或交由人工检查");
-    await expect(runway).not.toContainText("重新点击“生成第一个问题”");
+    const progress = dialog.getByTestId("first-question-progress");
+    const failure = progress.locator(".first-question-failure");
+    await expect(failure).toHaveCount(1);
+    await expect(progress.locator(".first-question-notice")).toHaveCount(0);
+    await expect(failure).toContainText("当前记录不会自动重试");
+    await expect(failure).toContainText("修改并保存当前 Draft，形成新的 DraftRevision");
+    await expect(failure).toContainText("重新准备 acquisition session");
+    await expect(failure).toContainText("再次点击“生成第一个问题”创建 successor DeepFetch");
+    await expect(failure).toContainText("只有无法形成有效 successor basis 时，才取消当前 initialization 后新建");
+    await expect(failure).not.toContainText("需要新建 initialization 或交由人工检查");
+    await expect(failure).not.toContainText("重新点击“生成第一个问题”");
     await expect(dialog.locator(".quest-footer")).toContainText(
       "修改并保存当前 Draft 形成新 DraftRevision，再准备 acquisition successor",
     );
@@ -1071,7 +1069,7 @@ test("non-retryable DeepFetch failures guide a new DraftRevision successor witho
   const retryable = page.getByRole("dialog", {
     name: "创建 Quest，并决定第一个研究问题",
   });
-  await expect(retryable.getByTestId("deepfetch-runway")).toContainText(
+  await expect(retryable.getByTestId("first-question-progress").locator(".first-question-failure")).toContainText(
     "重新点击“生成第一个问题”会沿同一 correlation 创建新 Attempt",
   );
   await expect(retryable.locator(".quest-footer")).toContainText(

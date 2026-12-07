@@ -396,8 +396,7 @@
   cursor: pointer;
 }
 
-.first-question-activity-body,
-.quest-deepfetch-live-body {
+.first-question-activity-body {
   position: relative;
 }
 
@@ -453,6 +452,17 @@
   box-shadow: 0 0 0 3px rgba(98, 95, 231, 0.15);
 }
 
+.first-question-activity-row.cat-web_search i,
+.first-question-activity-row.cat-web_fetch i {
+  background: #5cb7aa;
+}
+
+.first-question-activity-row.is-latest.cat-web_search i,
+.first-question-activity-row.is-latest.cat-web_fetch i {
+  background: #159987;
+  box-shadow: 0 0 0 3px rgba(21, 153, 135, 0.16);
+}
+
 .first-question-activity-row.notice {
   color: #5c637a;
 }
@@ -489,8 +499,7 @@
   line-height: 1.6;
 }
 
-.first-question-activity-row[data-entering="true"],
-.quest-deepfetch-live-event[data-entering="true"] {
+.first-question-activity-row[data-entering="true"] {
   animation: first-question-activity-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
@@ -517,26 +526,70 @@
   border-color: #b7b3f0;
 }
 
-/* Integrated DeepFetch runway inside FirstQuestionProgress */
-.first-question-progress .quest-deepfetch-runway {
-  margin: 14px 0 0;
-  padding: 12px 14px;
-  gap: 10px;
-  border-radius: 11px;
-  background: #f8f8fd;
-  border: 1px solid #e7e6f5;
-  box-shadow: none;
-}
-
-.first-question-progress .quest-deepfetch-runway.failed,
-.first-question-progress .quest-deepfetch-runway.cancelled {
-  background: #fff8f6;
-  border-color: #f0d4cb;
-}
-
-.first-question-progress .quest-deepfetch-runway.succeeded {
+/* Compact DeepFetch summary strip & collapsible history inside FirstQuestionProgress */
+.first-question-deepfetch-summary {
+  margin-top: 12px;
+  padding: 9px 13px;
+  border: 1px solid #d4eae2;
+  border-radius: 10px;
   background: #f4fbf8;
-  border-color: #d4eae2;
+  color: #245c53;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.first-question-deepfetch-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.first-question-deepfetch-summary-head b {
+  font-weight: 600;
+  color: #196458;
+}
+
+.first-question-deepfetch-limitations {
+  margin-top: 5px;
+  color: #53726c;
+  font-size: 12px;
+}
+
+.first-question-deepfetch-limitations p {
+  margin: 2px 0 0;
+}
+
+.first-question-deepfetch-history {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid #e1efe9;
+  color: #4f6b65;
+  font-size: 11.5px;
+}
+
+.first-question-deepfetch-history > summary {
+  width: fit-content;
+  cursor: pointer;
+  user-select: none;
+}
+
+.first-question-deepfetch-history-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  max-height: 140px;
+  overflow-y: auto;
+  color: #4b536d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.first-question-deepfetch-history-list li {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+.first-question-deepfetch-history-list li.failed {
+  color: #a04d3b;
 }
 
 @keyframes first-question-pulse {
@@ -616,8 +669,7 @@
     opacity: 0;
   }
   .first-question-live-dot.is-live,
-  .first-question-activity-row[data-entering="true"],
-  .quest-deepfetch-live-event[data-entering="true"] {
+  .first-question-activity-row[data-entering="true"] {
     animation: none;
   }
 }

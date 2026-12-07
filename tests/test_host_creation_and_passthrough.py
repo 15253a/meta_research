@@ -130,7 +130,9 @@ def test_pillar1_companion_uses_unified_host_invoke_and_open_prompt(tmp_path):
             prompt = captured["prompt"]
             assert "unreadable external originals" not in prompt.lower()
             # Lean first-time understanding prompt & lightweight schema (no selection/reassessment/copy bloat).
-            assert captured["schema"] == understanding_schema(references=True, lightweight=True)
+            assert captured["schema"] == understanding_schema(
+                references=True, lightweight=True, material_keys=["M1"]
+            )
             marker = "Protected creation binding and explicit guidance file locations:\n"
             binding_payload = json.JSONDecoder().raw_decode(prompt.split(marker, 1)[1])[0]
             task_payload = json.JSONDecoder().raw_decode(prompt[prompt.index("\n{") + 1:])[0]

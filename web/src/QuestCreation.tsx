@@ -22,7 +22,6 @@ import {
   sendIntentMessage,
   startNewIntentSession,
   type IntentSessionTurn,
-  type DeepFetchActivityEvent,
   type QuestionContent,
   type QuestReceiptState,
   type ResearchAssetItem,
@@ -36,9 +35,8 @@ import { CreationUnderstanding } from "./CreationUnderstanding";
 import { SearchSourcesSettings } from "./SearchSourcesSettings";
 import { MetaTrace } from "./MetaTrace";
 import "./quest-creation.css";
-import { FirstQuestionProgress, currentDeepFetch, currentProposalGeneration, preparationRetryBlocked, preparationReconciliationCopy } from "./FirstQuestionProgress";
+import { FirstQuestionProgress, currentDeepFetch, currentProposalGeneration, deepfetchRequiresSuccessorBasis, preparationRetryBlocked, preparationReconciliationCopy } from "./FirstQuestionProgress";
 import { useReplyStream } from "./chatReplyStream";
-import { useSmoothFollowScroll } from "./useSmoothFollowScroll";
 
 type PendingIntentMessage = {
   content: string;
@@ -1161,18 +1159,19 @@ export function QuestCreationWorkbench({
       applyView(next, { syncProposal: Boolean(next.proposal) });
       const nextGeneration = currentProposalGeneration(next);
       const nextDeepFetch = currentDeepFetch(next);
-      if (
-        nextDeepFetch?.status === "failed" ||
-        nextDeepFetch?.status === "cancelled"
-      ) {
+      if (nextDeepFetch?.status === "cancelled") {
         showError(new ProductError(
           nextDeepFetch?.failure?.code ??
           nextGeneration?.failure?.code ??
           "proposal_drafter_unavailable",
         ));
-      } else if (nextGeneration?.status !== "capability_unavailable" && nextGeneration?.status !== "failed") {
-        // Generation failures are rendered from the durable projection, so they
-        // remain visible after closing/reopening without a second local alert.
+      } else if (
+        nextDeepFetch?.status !== "failed" &&
+        nextGeneration?.status !== "capability_unavailable" &&
+        nextGeneration?.status !== "failed"
+      ) {
+        // Generation and DeepFetch failures are rendered from the durable projection,
+        // so they remain visible after closing/reopening without a second local alert.
         restoreTriggerFocus = true;
       }
     } catch (caught) {
@@ -1778,22 +1777,7 @@ export function QuestCreationWorkbench({
                   <b id="quest-proposal-title">系统起草的第一个研究问题</b>
                   <small>六个字段支持逐项修改，确认前不会正式启动</small>
                 </div>
-                {creation ? <FirstQuestionProgress creation={creation} pending={inFlight.generating} enabled={dialogOpen}>
-                  {deepfetch ? <div className={`quest-deepfetch-runway ${deepfetch.status}`} data-testid="deepfetch-runway" data-status={deepfetch.status}>
-                    <div className="quest-deepfetch-head"><b>补充检索与资料阅读</b><span role="status">{deepfetchStatusLabel(deepfetch)}</span></div>
-                    <DeepFetchLiveEvents
-                      requestRef={deepfetch.request_ref}
-                      attemptRef={deepfetch.run?.attempt_ref ?? null}
-                      events={deepfetch.recent_events ?? []}
-                      active={["queued", "running", "accepting"].includes(deepfetch.status)}
-                      status={deepfetch.status}
-                      dialogOpen={dialogOpen}
-                    />
-                    {deepfetch.literature_snapshot ? <div className="quest-deepfetch-snapshot"><b>本轮保留 {deepfetch.literature_snapshot.paper_count} 篇论文，{deepfetch.literature_snapshot.fulltext_count} 篇有全文</b>
-                      {deepfetch.literature_snapshot.limitations.map(limit => <p key={limit}>{limit}</p>)}</div> : null}
-                    {deepfetch.failure ? <p className="quest-deepfetch-failure">{deepfetchFailureCopy(deepfetch)}</p> : null}
-                  </div> : null}
-                </FirstQuestionProgress> : null}
+                {creation ? <FirstQuestionProgress creation={creation} pending={inFlight.generating} enabled={dialogOpen} /> : null}
                 <div className="quest-proposal">
                   {searchSelectionDirty ? <div className="quest-search-selection-pending" role="status">
                     <span>补充来源尚未保存，先保存或撤销后再生成。</span>
@@ -2560,65 +2544,6 @@ function previewStatusRank(
   return ["current", "stale", "consumed"].indexOf(status);
 }
 
-const MAX_DEEPFETCH_DISPLAY_EVENTS = 60;
-
-type DeepFetchLedger = {
-  streamKey: string;
-  items: DeepFetchActivityEvent[];
-  entering: number[];
-};
-
-function normalizeDeepFetchEvents(events: DeepFetchActivityEvent[]): DeepFetchActivityEvent[] {
-  if (!events.length) return [];
-  const bySeq = new Map<number, DeepFetchActivityEvent>();
-  for (const event of events) bySeq.set(event.sequence, event);
-  return [...bySeq.values()].sort((a, b) => a.sequence - b.sequence).slice(-MAX_DEEPFETCH_DISPLAY_EVENTS);
-}
-
-function mergeDeepFetchLedger(
-  previous: DeepFetchLedger,
-  streamKey: string,
-  incoming: DeepFetchActivityEvent[],
-): DeepFetchLedger {
-  if (previous.streamKey !== streamKey) {
-    return {
-      streamKey,
-      items: normalizeDeepFetchEvents(incoming),
-      entering: [],
-    };
-  }
-  if (!incoming.length) return previous;
-  const bySeq = new Map<number, DeepFetchActivityEvent>();
-  for (const event of previous.items) bySeq.set(event.sequence, event);
-  let changed = false;
-  const added: number[] = [];
-  for (const event of incoming) {
-    const existing = bySeq.get(event.sequence);
-    if (!existing) {
-      bySeq.set(event.sequence, event);
-      added.push(event.sequence);
-      changed = true;
-    } else if (
-      existing.label !== event.label ||
-      existing.status !== event.status ||
-      existing.category !== event.category
-    ) {
-      bySeq.set(event.sequence, event);
-      changed = true;
-    }
-  }
-  if (!changed) return previous;
-  const merged = [...bySeq.values()]
-    .sort((a, b) => a.sequence - b.sequence)
-    .slice(-MAX_DEEPFETCH_DISPLAY_EVENTS);
-  const kept = new Set(merged.map((event) => event.sequence));
-  const entering = [
-    ...previous.entering.filter((sequence) => kept.has(sequence)),
-    ...added.filter((sequence) => kept.has(sequence)),
-  ];
-  return { streamKey, items: merged, entering };
-}
-
 function preserveMonotonicDeepFetchEvents(
   previous: NormalizedQuestCreationView | null,
   next: NormalizedQuestCreationView,
@@ -2648,105 +2573,6 @@ function preserveMonotonicDeepFetchEvents(
       recent_events: prevEvents,
     },
   };
-}
-
-function DeepFetchLiveEvents({
-  requestRef,
-  attemptRef,
-  events,
-  active,
-  status,
-  dialogOpen,
-}: {
-  requestRef: string;
-  attemptRef: string | null;
-  events: DeepFetchActivityEvent[];
-  active: boolean;
-  status: string;
-  dialogOpen: boolean;
-}) {
-  const logRef = useRef<HTMLDivElement>(null);
-  const streamKey = `${requestRef}:${attemptRef ?? ""}`;
-  const [ledger, setLedger] = useState<DeepFetchLedger>(() => ({
-    streamKey,
-    items: normalizeDeepFetchEvents(events),
-    entering: [],
-  }));
-  const currentLedger = mergeDeepFetchLedger(ledger, streamKey, events);
-  if (currentLedger !== ledger) setLedger(currentLedger);
-  const displayedEvents = currentLedger.items;
-  const enteringSet = useMemo(() => new Set(currentLedger.entering), [currentLedger.entering]);
-  const lastSequence = displayedEvents.at(-1)?.sequence ?? null;
-
-  const { handleScroll, hasUnseen, jumpToLatest } = useSmoothFollowScroll({
-    logRef,
-    streamKey,
-    itemCount: displayedEvents.length,
-    lastKey: lastSequence,
-    enabled: dialogOpen,
-  });
-
-  const dotTone = active
-    ? "is-live"
-    : status === "failed" || status === "cancelled"
-      ? "is-failed"
-      : status === "succeeded"
-        ? "is-done"
-        : "";
-
-  return (
-    <section
-      className={`quest-deepfetch-live ${active ? "is-live" : ""}`}
-      data-testid="deepfetch-live-events"
-      aria-label="DeepFetch 实时运行轨迹"
-    >
-      <header>
-        <span>
-          <i className={`first-question-live-dot ${dotTone}`} aria-hidden="true" />
-          最近活动
-        </span>
-        {displayedEvents.length ? (
-          <span className="quest-deepfetch-live-count">{displayedEvents.length} 条</span>
-        ) : null}
-      </header>
-      <div className="quest-deepfetch-live-body">
-        <div
-          ref={logRef}
-          onScroll={handleScroll}
-          className={`quest-deepfetch-live-log ${active || displayedEvents.length ? "has-stream" : ""}`}
-          role="log"
-          aria-live="polite"
-          aria-relevant="additions"
-          aria-atomic="false"
-        >
-          {displayedEvents.length ? displayedEvents.map((event, index) => (
-            <div
-              key={`${streamKey}:${event.sequence}`}
-              className={`quest-deepfetch-live-event ${event.status} cat-${event.category} ${active && index === displayedEvents.length - 1 ? "is-latest" : ""}`}
-              data-sequence={event.sequence}
-              data-entering={enteringSet.has(event.sequence) ? "true" : undefined}
-            >
-              <i aria-hidden="true" />
-              <span>{event.label}</span>
-            </div>
-          )) : (
-            <p>
-              {active
-                ? "正在启动检索活动…"
-                : status === "succeeded"
-                  ? "补充检索已完成。"
-                  : "本次运行未记录可展示的活动。"}
-            </p>
-          )}
-        </div>
-        {hasUnseen ? (
-          <button type="button" className="quest-activity-jump" onClick={jumpToLatest}>
-            查看最新 ↓
-          </button>
-        ) : null}
-      </div>
-    </section>
-  );
 }
 
 function intentStatusRank(status: IntentSessionTurn["assistant_status"]): number {
@@ -2788,67 +2614,6 @@ function deepfetchStatusRank(
   status: NonNullable<QuestCreationView["deepfetch"]>["status"],
 ): number {
   return ["queued", "running", "accepting", "succeeded", "failed", "cancelled"].indexOf(status);
-}
-
-function deepfetchRequiresSuccessorBasis(
-  deepfetch: NonNullable<QuestCreationView["deepfetch"]>,
-): boolean {
-  return deepfetch.failure?.code === "deepfetch_run_identity_conflict" ||
-    deepfetch.run?.provider_operation_retry_permitted === false;
-}
-
-function deepfetchFailureCopy(
-  deepfetch: NonNullable<QuestCreationView["deepfetch"]>,
-): string {
-  const failure = deepfetch.failure;
-  if (!failure) return "";
-  if (!deepfetch.run) {
-    return preparationRetryBlocked(deepfetch) ? preparationReconciliationCopy(deepfetch)
-      : `${messageFor(failure.code)} 目标和材料仍保留，可以重新点击“生成第一个问题”开始新的资料准备。`;
-  }
-  if (deepfetchRequiresSuccessorBasis(deepfetch)) {
-    const hardFailure = failure.code === "deepfetch_run_identity_conflict"
-      ? messageFor(failure.code)
-      : `DeepFetch 运行未完成（${failure.code}）；当前 durable 草案与已接纳事实不会回滚。`;
-    return `${hardFailure} 当前记录不会自动重试。` +
-      "请修改并保存当前 Draft，形成新的 DraftRevision；重新准备 acquisition session 后，" +
-      "再次点击“生成第一个问题”创建 successor DeepFetch。" +
-      "只有无法形成有效 successor basis 时，才取消当前 initialization 后新建。";
-  }
-  return `${messageFor(failure.code)} ` +
-    "重新点击“生成第一个问题”会沿同一 correlation 创建新 Attempt。";
-}
-
-function deepfetchStatusLabel(
-  deepfetch: NonNullable<QuestCreationView["deepfetch"]>,
-): string {
-  if (deepfetch.status === "failed" && !deepfetch.run) {
-    return preparationRetryBlocked(deepfetch) ? "资料准备待核对" : "资料准备未完成 · 可重试";
-  }
-  return {
-    queued: "已授权 · 排队中",
-    running: "真实检索中",
-    accepting: "RM 接纳中",
-    succeeded: "快照已接纳",
-    failed: deepfetchRequiresSuccessorBasis(deepfetch)
-      ? "Attempt 已失败 · 需更新 Draft"
-      : "Attempt 已失败 · 可重试",
-    cancelled: "已取消",
-  }[deepfetch.status];
-}
-
-function deepfetchActivityLabel(
-  activity: NonNullable<QuestCreationView["deepfetch"]>["activity"],
-): string {
-  return {
-    waiting_for_runtime: "等待 Agent Runtime",
-    web_research: "Web Search / Fetch",
-    accepting_assets: "接纳 summary / papers / fulltexts",
-    proposal_drafting: "使用精确快照起草",
-    complete: "首问题已原位展开",
-    needs_retry: "等待新 Attempt",
-    cancelled: "运行已取消",
-  }[activity];
 }
 
 function questCompletionHandoff(

@@ -180,38 +180,98 @@ def first_creation_instructions():
             + contents["SKILL.md"]}
 
 
-def understanding_schema(*, references=False, lightweight=False) -> dict[str, object]:
+def material_alias_entries(references) -> list[dict[str, object]]:
+    """Assign deterministic short aliases M1, M2, ... in registration order."""
+    entries: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for item in references:
+        if not isinstance(item, dict):
+            continue
+        ref_id = item.get("reference_ref")
+        if not isinstance(ref_id, str) or not ref_id or ref_id in seen:
+            continue
+        seen.add(ref_id)
+        alias = f"M{len(entries) + 1}"
+        source = item.get("source") if isinstance(item.get("source"), dict) else {}
+        entry: dict[str, object] = {
+            "material_key": alias,
+            "reference_ref": ref_id,
+            "absolute_path": source.get("absolute_path", ""),
+            "kind": source.get("kind", ""),
+        }
+        description = item.get("description")
+        if isinstance(description, str) and description.strip():
+            entry["description"] = description.strip()
+        entries.append(entry)
+    return entries
+
+
+def material_alias_map(references) -> dict[str, str]:
+    """Return deterministic {alias: reference_ref} mapping (e.g. {'M1': 'material:<sha256>'})."""
+    return {
+        str(entry["material_key"]): str(entry["reference_ref"])
+        for entry in material_alias_entries(references)
+    }
+
+
+def _normalized_enum_keys(keys) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for key in keys:
+        if isinstance(key, str):
+            stripped = key.strip()
+            if stripped and stripped not in seen:
+                seen.add(stripped)
+                result.append(stripped)
+    return result
+
+
+_MAX_INLINE_UNDERSTANDING_ENUM_KEYS = 100
+_MAX_INLINE_REVISION_ENUM_KEYS = 250
+
+
+def understanding_schema(*, references=False, lightweight=False, material_keys=None) -> dict[str, object]:
     if references and lightweight:
+        keys = None if material_keys is None else _normalized_enum_keys(material_keys)
+        if keys and len(keys) <= _MAX_INLINE_UNDERSTANDING_ENUM_KEYS:
+            material_key_schema: dict[str, object] = {"type": "string", "enum": keys}
+        else:
+            material_key_schema = {"type": "string", "minLength": 1}
         citation = {
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "material_key": {"type": "string", "minLength": 1},
+                "material_key": dict(material_key_schema),
                 "location": {"type": "string", "minLength": 1},
             },
             "required": ["material_key", "location"],
         }
-        statement = {
+        sources_schema: dict[str, object] = {"type": "array", "items": citation, "minItems": 0}
+        coverage_items = {
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "ref": {"type": "string", "minLength": 1},
-                "text": {"type": "string", "minLength": 1},
-                "kind": {"type": "string", "enum": ["reported_work", "agent_inference"]},
-                "conditions": {"type": "array", "items": {"type": "string"}},
-                "sources": {"type": "array", "items": citation, "minItems": 0},
-            },
-            "required": ["ref", "text", "kind", "conditions", "sources"],
-        }
-        coverage = {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "material_key": {"type": "string", "minLength": 1},
+                "material_key": dict(material_key_schema),
                 "kind": {"type": "string", "enum": ["read", "partial", "unread"]},
                 "unread_description": {"type": "string"},
             },
             "required": ["material_key", "kind", "unread_description"],
+        }
+        coverage_schema: dict[str, object] = {"type": "array", "items": coverage_items}
+        if keys is not None and not keys:
+            sources_schema["maxItems"] = 0
+            coverage_schema["maxItems"] = 0
+        statement = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "ref": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "text": {"type": "string", "minLength": 1},
+                "kind": {"type": "string", "enum": ["reported_work", "agent_inference"]},
+                "conditions": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
+                "sources": sources_schema,
+            },
+            "required": ["ref", "text", "kind", "conditions", "sources"],
         }
         statements = {key: {"type": "array", "items": statement} for key in UNDERSTANDING_FIELDS}
         return {
@@ -219,7 +279,7 @@ def understanding_schema(*, references=False, lightweight=False) -> dict[str, ob
             "additionalProperties": False,
             "properties": {
                 **statements,
-                "coverage": {"type": "array", "items": coverage},
+                "coverage": coverage_schema,
             },
             "required": [*UNDERSTANDING_FIELDS, "coverage"],
         }
@@ -299,7 +359,21 @@ def reassessment_schema():
             "limitations": string})}})
 
 
-def revision_schema(*, references=False, lightweight=False) -> dict[str, object]:
+def revision_schema(*, references=False, lightweight=False, original_source_keys=None) -> dict[str, object]:
+    keys = None if original_source_keys is None else _normalized_enum_keys(original_source_keys)
+    if keys and len(keys) <= _MAX_INLINE_REVISION_ENUM_KEYS:
+        original_sources_schema: dict[str, object] = {
+            "type": "array",
+            "items": {"type": "string", "enum": keys},
+        }
+    elif keys is not None and not keys:
+        original_sources_schema = {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": 0,
+        }
+    else:
+        original_sources_schema = {"type": "array", "items": {"type": "string"}}
     correction = {
         "type": "object",
         "additionalProperties": False,
@@ -307,7 +381,7 @@ def revision_schema(*, references=False, lightweight=False) -> dict[str, object]
             "prior_statement_ref": {"type": "string"},
             "disposition": {"type": "string", "enum": ["confirmed", "qualified", "contradicted", "unresolved"]},
             "explanation": {"type": "string", "minLength": 1},
-            "original_sources": {"type": "array", "items": {"type": "string"}},
+            "original_sources": original_sources_schema,
             "literature_sources": {
                 "type": "array",
                 "items": {
@@ -406,15 +480,29 @@ def validate_understanding(value, manifest, read_witness) -> dict[str, object]:
     return value
 
 
-def _resolve_host_reference_ref(witness_ref, references):
+def _resolve_host_reference_ref(witness_ref, references, *, alias_map=None):
     if not isinstance(witness_ref, str) or not witness_ref.strip():
         return None
     if witness_ref in references:
         return witness_ref
-    if witness_ref.startswith("host:") and witness_ref[5:] in references:
-        return witness_ref[5:]
+    token = witness_ref.strip()
+    if token in references:
+        return token
+    effective_aliases = (
+        alias_map
+        if alias_map is not None
+        else material_alias_map(references.values())
+    )
+    if token in effective_aliases and effective_aliases[token] in references:
+        return effective_aliases[token]
+    if token.startswith("host:"):
+        host_token = token[5:]
+        if host_token in references:
+            return host_token
+        if host_token in effective_aliases and effective_aliases[host_token] in references:
+            return effective_aliases[host_token]
     try:
-        candidate_path = Path(witness_ref)
+        candidate_path = Path(token)
         if not candidate_path.is_absolute():
             return None
         resolved_candidate = candidate_path.resolve()
@@ -497,9 +585,17 @@ def validate_reference_understanding(value, inputs, identity, server_files, hist
                     item["read_ranges"] = [_normalize_citation_shape(c) for c in item["read_ranges"]]
     for field in UNDERSTANDING_FIELDS:
         if isinstance(normalized.get(field), list):
-            for statement in normalized[field]:
-                if isinstance(statement, dict) and isinstance(statement.get("sources"), list):
-                    statement["sources"] = [_normalize_citation_shape(c) for c in statement["sources"]]
+            for idx, statement in enumerate(normalized[field]):
+                if isinstance(statement, dict):
+                    raw_ref = statement.get("ref")
+                    if raw_ref is None or (isinstance(raw_ref, str) and not raw_ref.strip()):
+                        statement["ref"] = f"{field}_{idx + 1}"
+                    elif isinstance(raw_ref, str):
+                        statement["ref"] = raw_ref.strip()
+                    if "conditions" not in statement or statement.get("conditions") is None:
+                        statement["conditions"] = []
+                    if isinstance(statement.get("sources"), list):
+                        statement["sources"] = [_normalize_citation_shape(c) for c in statement["sources"]]
 
     schema_errors = _schema_validation_errors(
         understanding_schema(references=True, lightweight=False),
@@ -509,7 +605,9 @@ def validate_reference_understanding(value, inputs, identity, server_files, hist
         raise CreationValidationError("creation_understanding_invalid", schema_errors)
 
     references = {item["reference_ref"]: item for item in inputs.references}
+    alias_map = material_alias_map(inputs.references)
     allowed_refs = sorted(references)
+    allowed_display = list(alias_map) if alias_map else allowed_refs
     witnesses = {item.witness_ref: item for item in identity.consumed}
     historical_map = {item.witness_ref: item for item in historical}
     errors: list[str] = []
@@ -520,7 +618,7 @@ def validate_reference_understanding(value, inputs, identity, server_files, hist
             if item.reference_ref not in references:
                 return None, False
             return item, False
-        host_ref = _resolve_host_reference_ref(token, references)
+        host_ref = _resolve_host_reference_ref(token, references, alias_map=alias_map)
         if host_ref is not None:
             return host_ref, True
         return None, False
@@ -533,10 +631,11 @@ def validate_reference_understanding(value, inputs, identity, server_files, hist
 
     merged_coverage: dict[str, dict[str, object]] = {}
     for idx, item in enumerate(normalized["coverage"]):
-        key = item["material_key"]
-        if key not in references:
+        raw_key = item["material_key"]
+        key = _resolve_host_reference_ref(raw_key, references, alias_map=alias_map)
+        if key is None:
             errors.append(
-                f"coverage[{idx}].material_key: unknown reference {key!r} (allowed: {allowed_refs})"
+                f"coverage[{idx}].material_key: unknown reference {raw_key!r} (expected one of {allowed_display})"
             )
             continue
         normalized_ranges: list[dict[str, object]] = []
@@ -547,7 +646,7 @@ def validate_reference_understanding(value, inputs, identity, server_files, hist
             target, is_host = resolve_citation(token)
             if target is None:
                 errors.append(
-                    f"coverage[{idx}].read_ranges[{r_idx}].witness_ref: unknown material reference {token!r} (expected one of {allowed_refs})"
+                    f"coverage[{idx}].read_ranges[{r_idx}].witness_ref: unknown material reference {token!r} (expected one of {allowed_display})"
                 )
                 continue
             target_ref = target if is_host else target.reference_ref
@@ -628,7 +727,7 @@ def validate_reference_understanding(value, inputs, identity, server_files, hist
                 target, is_host = resolve_citation(token)
                 if target is None:
                     errors.append(
-                        f"{field}[{idx}].sources[{c_idx}]: unknown material reference {token!r} (expected one of {allowed_refs})"
+                        f"{field}[{idx}].sources[{c_idx}]: unknown material reference {token!r} (expected one of {allowed_display})"
                     )
                     continue
                 target_ref = target if is_host else target.reference_ref
@@ -749,12 +848,18 @@ def validate_revision_payload(
             errors.append(
                 f"{prefix}corrections: honest_empty literature search cannot assert literature corrections (expected [])"
             )
+        prior_ref_entries = (
+            predecessor.get("material_references", {}).get("references", [])
+            if isinstance(predecessor, dict)
+            else []
+        )
         prior_references = {}
+        alias_map = material_alias_map(prior_ref_entries)
         valid_keys: set[str] = set()
         if isinstance(predecessor, dict):
             prior_references = {
                 entry["reference_ref"]: entry
-                for entry in predecessor.get("material_references", {}).get("references", [])
+                for entry in prior_ref_entries
                 if isinstance(entry, dict) and isinstance(entry.get("reference_ref"), str)
             }
             valid_keys = {
@@ -763,6 +868,7 @@ def validate_revision_payload(
                 if isinstance(item, dict) and isinstance(item.get("material_key"), str)
             } | set(prior_references)
         allowed_keys = sorted(valid_keys)
+        allowed_orig_display = list(alias_map) if alias_map else allowed_keys
         known_papers = ledger_papers if isinstance(ledger_papers, dict) else {}
         allowed_papers = sorted(known_papers)
 
@@ -775,12 +881,16 @@ def validate_revision_payload(
                     if src_key in valid_keys:
                         norm_orig.append(src_key)
                     else:
-                        resolved = _resolve_host_reference_ref(src_key, prior_references)
+                        resolved = _resolve_host_reference_ref(
+                            src_key,
+                            prior_references,
+                            alias_map=alias_map,
+                        )
                         if resolved is not None and resolved in valid_keys:
                             norm_orig.append(resolved)
                         else:
                             errors.append(
-                                f"{prefix}corrections[{idx}].original_sources[{s_idx}]: unknown material key {src_key!r} (expected one of {allowed_keys})"
+                                f"{prefix}corrections[{idx}].original_sources[{s_idx}]: unknown material key {src_key!r} (expected one of {allowed_orig_display})"
                             )
                 else:
                     norm_orig.append(src_key)

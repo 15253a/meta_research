@@ -131,7 +131,10 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
                         for ref, item in reassessment["prior_literature"].items()]}
                 Draft202012Validator(arguments["schema"]).validate(delta)
                 return delta, "native-parent", ""
-            assert arguments["schema"] == understanding_schema(references=True, lightweight=True)
+            expected_aliases = [f"M{i + 1}" for i in range(len(references))]
+            assert arguments["schema"] == understanding_schema(
+                references=True, lightweight=True, material_keys=expected_aliases
+            )
             Draft202012Validator(understanding_schema(references=True)).validate(understanding)
             return understanding, "native-parent", ""
         if arguments["operation_name"] == "companion-turn" and work.read_basis is None:

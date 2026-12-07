@@ -241,3 +241,88 @@ test("error copy maps cover creation_understanding_invalid, creation_revision_in
     );
   }
 });
+
+test("FirstQuestionProgress failureBannerDetails merges notice and failure into one alert without duplicate retry copy", () => {
+  const { failureBannerDetails } = loadDeclarations(
+    "../src/FirstQuestionProgress.tsx",
+    [
+      "preparationRetryBlocked",
+      "preparationReconciliationCopy",
+      "deepfetchRequiresSuccessorBasis",
+      "generationFailureCopy",
+      "failureBannerDetails",
+    ],
+  );
+
+  // Material understanding failure (r3 creation_understanding_invalid)
+  const prepFail = failureBannerDetails({
+    failed: true,
+    preparationBlocked: false,
+    generation: null,
+    deepfetch: {
+      request_ref: "df-1",
+      status: "failed",
+      run: null,
+      preparation: { ref: "prep-1", retry_permitted: true },
+      failure: { code: "creation_understanding_invalid" },
+    },
+  });
+  assert.equal(prepFail.code, "creation_understanding_invalid");
+  assert.match(prepFail.message, /资料初步理解结果格式校验未通过/);
+  assert.match(prepFail.message, /目标、材料和已有草稿仍保留/);
+  assert.equal((prepFail.message.match(/重试|重新生成/g) ?? []).length, 1);
+
+  // Non-retryable DeepFetch failure guides successor DraftRevision without retry phrasing
+  const hardFail = failureBannerDetails({
+    failed: true,
+    preparationBlocked: false,
+    generation: null,
+    deepfetch: {
+      request_ref: "df-2",
+      status: "failed",
+      run: { attempt_ref: "att-1", provider_operation_retry_permitted: false },
+      failure: { code: "codex_deepfetch_timeout" },
+    },
+  });
+  assert.equal(hardFail.code, "codex_deepfetch_timeout");
+  assert.match(hardFail.message, /当前记录不会自动重试/);
+  assert.doesNotMatch(hardFail.message, /重新点击“生成第一个问题”/);
+
+  // Unmapped retryable DeepFetch code avoids duplicate retry wording
+  const unmappedFail = failureBannerDetails({
+    failed: true,
+    preparationBlocked: false,
+    generation: null,
+    deepfetch: {
+      request_ref: "df-3",
+      status: "failed",
+      run: { attempt_ref: "att-2", provider_operation_retry_permitted: true },
+      failure: { code: "some_brand_new_code" },
+    },
+  });
+  assert.equal((unmappedFail.message.match(/重试|重新点击/g) ?? []).length, 1);
+});
+
+test("mergeDeepFetchLedger stays reference-stable when evicted or >60 events do not alter the visible window", () => {
+  const { normalizeDeepFetchEvents, mergeDeepFetchLedger } = loadDeclarations(
+    "../src/FirstQuestionProgress.tsx",
+    ["MAX_DEEPFETCH_DISPLAY_EVENTS", "normalizeDeepFetchEvents", "mergeDeepFetchLedger"],
+  );
+  const events65 = Array.from({ length: 65 }, (_, i) => ({
+    sequence: i + 1,
+    category: "analysis",
+    status: "completed",
+    label: `Event ${i + 1}`,
+  }));
+  const initial = {
+    streamKey: "req:att",
+    items: normalizeDeepFetchEvents(events65),
+    entering: [],
+  };
+  assert.equal(initial.items.length, 60);
+  assert.equal(initial.items[0].sequence, 6);
+  // Re-merging full 65 events (including evicted 1..5) must return the exact same ledger object!
+  assert.equal(mergeDeepFetchLedger(initial, "req:att", events65), initial);
+  // Merging an older snapshot (1..3) outside the 6..65 window must also return previous unchanged!
+  assert.equal(mergeDeepFetchLedger(initial, "req:att", events65.slice(0, 3)), initial);
+});

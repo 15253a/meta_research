@@ -626,7 +626,9 @@ def test_lean_revision_schema_and_synthesis_one_shot_repair(tmp_path):
     )
     synth_res = adapter.synthesize_first_question(synth_req)
     assert len(synth_calls) == 2
-    assert synth_calls[0]["schema"]["properties"]["revision"] == lean_schema
+    assert synth_calls[0]["schema"]["properties"]["revision"] == revision_schema(
+        references=True, lightweight=True, original_source_keys=["M1"]
+    )
     assert synth_calls[1]["job_ref"] == "job-synth-1:repair:1"
     assert synth_calls[1]["native_session_ref"] == "native-synth-1"
     assert "revision.corrections[0].literature_sources[0].paper_id" in str(synth_calls[1]["prompt"])
@@ -725,7 +727,7 @@ def test_first_time_prompt_and_guidance_hygiene_across_operations(tmp_path):
     adapter.understand_initialization(init_req)
     init_call = captured[-1]
     init_schema = init_call["schema"]
-    assert init_schema == understanding_schema(references=True, lightweight=True)
+    assert init_schema == understanding_schema(references=True, lightweight=True, material_keys=["M1"])
     assert "selection" not in init_schema["properties"]
     assert "read_ranges" not in init_schema["properties"]["coverage"]["items"]["properties"]
     assert "witness_ref" not in json.dumps(init_schema)
@@ -801,7 +803,9 @@ def test_first_time_prompt_and_guidance_hygiene_across_operations(tmp_path):
     df_call = captured[-1]
     df_binding = json.JSONDecoder().raw_decode(str(df_call["prompt"]).split(marker, 1)[1])[0]
     assert set(df_binding["guidance_files"]) == {"SKILL.md", "references/literature-corrections.md"}
-    assert df_call["schema"]["properties"]["revision"] == revision_schema(references=True, lightweight=True)
+    assert df_call["schema"]["properties"]["revision"] == revision_schema(
+        references=True, lightweight=True, original_source_keys=["M1"]
+    )
 
     # 4. Manual question creation reply with literature_snapshot:
     #    - with inputs: lightweight revision schema + contract/literature guidance
@@ -831,7 +835,9 @@ def test_first_time_prompt_and_guidance_hygiene_across_operations(tmp_path):
         "references/context-contract.md",
         "references/literature-corrections.md",
     }
-    assert manual_call["schema"]["properties"]["revision"] == revision_schema(references=True, lightweight=True)
+    assert manual_call["schema"]["properties"]["revision"] == revision_schema(
+        references=True, lightweight=True, original_source_keys=["M1"]
+    )
 
     # P0-43: Manual question creation WITHOUT window materials + DeepFetch omits literature-corrections.md
     manual_no_inputs_req = IntentTurnRequest(
@@ -1063,16 +1069,17 @@ def test_end_to_end_playbook_a_and_lean_revision_through_owners(tmp_path):
             op = arguments["operation_name"]
             marker = "Protected creation binding and explicit guidance file locations:\n"
             binding = json.JSONDecoder().raw_decode(arguments["prompt"].split(marker, 1)[1])[0]
-            ref = binding["mounted_references_summary"][0]["reference_ref"]
+            ref = binding["mounted_references_summary"][0]["material_key"]
+            assert ref == "M1"
             if op == "initialization-understanding":
                 return (
                     {
                         "material_composition": [
                             {
-                                "ref": "c1",
+                                "ref": None,
                                 "text": "Repository contains README.md and extra.py.",
                                 "kind": "reported_work",
-                                "conditions": [],
+                                "conditions": None,
                                 "sources": [{"material_key": ref, "location": "README.md:1-2"}],
                             }
                         ],
@@ -1116,7 +1123,7 @@ def test_end_to_end_playbook_a_and_lean_revision_through_owners(tmp_path):
                                 "prior_statement_ref": "",
                                 "disposition": "confirmed",
                                 "explanation": "Accepted paper confirms cold-shift degradation.",
-                                "original_sources": [],
+                                "original_sources": ["M1"],
                                 "literature_sources": [
                                     {
                                         "paper_id": "doi:10.1000/example.one",
@@ -1192,10 +1199,379 @@ def test_end_to_end_playbook_a_and_lean_revision_through_owners(tmp_path):
         assert revised["kind"] == "literature_revised"
         assert revised["understanding"]["material_composition"][0]["text"] == "Repository contains README.md and extra.py."
         assert revised["corrections"][0]["literature_sources"][0]["locator"] == "Section 2, Table 1"
-        assert revised["corrections"][0]["original_sources"] == []
+        assert revised["corrections"][0]["original_sources"] == [
+            prepared_basis["material_references"]["references"][0]["reference_ref"]
+        ]
     finally:
         client.close()
         runtime.close()
+
+
+def test_short_material_aliases_dynamic_enum_optional_fields_and_codex_strict_dialect(tmp_path):
+    from meta_research.creation_basis import material_alias_map
+    from meta_research.idea_skill import _compile_codex_output_schema
+
+    inputs, identity, repo_dir = _make_inputs(tmp_path, with_second_file=True)
+    alias_map = material_alias_map(inputs.references)
+    assert alias_map == {
+        "M1": "material:dir_playbook_a",
+        "M2": "material:file_notes",
+    }
+
+    # 1. Dynamic enum injection on lightweight understanding schema + Codex strict dialect compatibility.
+    u_schema = understanding_schema(references=True, lightweight=True, material_keys=list(alias_map))
+    _compile_codex_output_schema(u_schema)
+    assert u_schema["properties"]["coverage"]["items"]["properties"]["material_key"]["enum"] == ["M1", "M2"]
+    for field in UNDERSTANDING_FIELDS:
+        stmt_props = u_schema["properties"][field]["items"]["properties"]
+        assert stmt_props["sources"]["items"]["properties"]["material_key"]["enum"] == ["M1", "M2"]
+
+    # Empty mounted materials use maxItems=0 (never empty enum=[]) and pass Codex strict dialect.
+    u_empty_schema = understanding_schema(references=True, lightweight=True, material_keys=[])
+    _compile_codex_output_schema(u_empty_schema)
+    assert "enum" not in u_empty_schema["properties"]["coverage"]["items"]["properties"]["material_key"]
+    assert u_empty_schema["properties"]["coverage"]["maxItems"] == 0
+    assert u_empty_schema["properties"]["material_composition"]["items"]["properties"]["sources"]["maxItems"] == 0
+
+    # Large mounted material sets (>100) avoid hitting Codex's 1000-enum ceiling and still compile cleanly.
+    u_large_schema = understanding_schema(
+        references=True,
+        lightweight=True,
+        material_keys=[f"M{i}" for i in range(1, 160)],
+    )
+    _compile_codex_output_schema(u_large_schema)
+    assert "enum" not in u_large_schema["properties"]["coverage"]["items"]["properties"]["material_key"]
+
+    # Mistyped hash / unknown alias is blocked at schema level.
+    bad_alias_payload = {
+        **{key: [] for key in UNDERSTANDING_FIELDS},
+        "coverage": [
+            {
+                "material_key": "material:dir_playbook_a",
+                "kind": "partial",
+                "unread_description": "Should fail enum when aliases M1/M2 are active.",
+            }
+        ],
+    }
+    assert list(Draft202012Validator(u_schema).iter_errors(bad_alias_payload))
+
+    # Nullable ref / conditions conform to strict wire schema; omitted ref / conditions also accepted by validator.
+    alias_payload = {
+        "material_composition": [
+            {
+                "ref": None,
+                "text": "Mounted repository provides README.md.",
+                "kind": "reported_work",
+                "conditions": None,
+                "sources": [{"material_key": "M1", "location": "README.md:1-2"}],
+            },
+            {
+                "ref": "",
+                "text": "Extra notes file holds preliminary observations.",
+                "kind": "reported_work",
+                "conditions": [],
+                "sources": [{"material_key": "M2", "location": "notes.txt:1"}],
+            },
+        ],
+        "work_already_done": [],
+        "claims_and_conditions": [],
+        "conflicts": [],
+        "gaps": [
+            {
+                "ref": None,
+                "text": "No cold-shift benchmark executed yet.",
+                "kind": "agent_inference",
+                "conditions": None,
+                "sources": [],
+            }
+        ],
+        "unfinished_questions": [],
+        "coverage": [
+            {
+                "material_key": "M1",
+                "kind": "partial",
+                "unread_description": "Inspected README only.",
+            },
+            {
+                "material_key": "M2",
+                "kind": "read",
+                "unread_description": "",
+            },
+        ],
+    }
+    Draft202012Validator(u_schema).validate(alias_payload)
+
+    # Also verify omitted ref/conditions keys normalize cleanly in validate_reference_understanding.
+    omitted_payload = copy.deepcopy(alias_payload)
+    omitted_payload["gaps"][0].pop("ref")
+    omitted_payload["gaps"][0].pop("conditions")
+
+    normalized = validate_reference_understanding(omitted_payload, inputs, identity, None)
+    assert normalized["material_composition"][0]["ref"] == "material_composition_1"
+    assert normalized["material_composition"][0]["conditions"] == []
+    assert normalized["material_composition"][1]["ref"] == "material_composition_2"
+    assert normalized["gaps"][0]["ref"] == "gaps_1"
+    assert normalized["gaps"][0]["conditions"] == []
+    # Short aliases restored to internal material:<ref> on both sources and coverage.
+    assert normalized["material_composition"][0]["sources"] == [
+        {"witness_ref": "material:dir_playbook_a", "location": "README.md:1-2"}
+    ]
+    assert normalized["material_composition"][1]["sources"] == [
+        {"witness_ref": "material:file_notes", "location": "notes.txt:1"}
+    ]
+    cov_by_key = {item["material_key"]: item for item in normalized["coverage"]}
+    assert set(cov_by_key) == {"material:dir_playbook_a", "material:file_notes"}
+
+    # Backward compatibility: raw reference_ref, host:<ref>, and host absolute path still resolve in both coverage & sources.
+    compat_payload = {
+        **{key: [] for key in UNDERSTANDING_FIELDS},
+        "material_composition": [
+            {
+                "text": "Compat check.",
+                "kind": "reported_work",
+                "sources": [
+                    {"material_key": "host:material:dir_playbook_a", "location": "README.md:1"},
+                    {"material_key": str(repo_dir / "README.md"), "location": "README.md:1"},
+                ],
+            }
+        ],
+        "coverage": [
+            {
+                "material_key": str(repo_dir),
+                "kind": "partial",
+                "unread_description": "Path compatibility.",
+            },
+            {
+                "material_key": "host:material:file_notes",
+                "kind": "read",
+                "unread_description": "",
+            },
+        ],
+    }
+    compat_norm = validate_reference_understanding(compat_payload, inputs, identity, None)
+    assert {item["material_key"] for item in compat_norm["coverage"]} == {
+        "material:dir_playbook_a",
+        "material:file_notes",
+    }
+    assert [c["witness_ref"] for c in compat_norm["material_composition"][0]["sources"]] == [
+        "material:dir_playbook_a",
+        "material:dir_playbook_a",
+    ]
+
+    # 2. Dynamic enum on lightweight revision schema + alias restoration in validate_revision_payload.
+    r_schema = revision_schema(references=True, lightweight=True, original_source_keys=list(alias_map))
+    _compile_codex_output_schema(r_schema)
+    assert r_schema["properties"]["corrections"]["items"]["properties"]["original_sources"]["items"]["enum"] == [
+        "M1",
+        "M2",
+    ]
+    r_empty_schema = revision_schema(references=True, lightweight=True, original_source_keys=[])
+    _compile_codex_output_schema(r_empty_schema)
+    assert "enum" not in r_empty_schema["properties"]["corrections"]["items"]["properties"]["original_sources"]["items"]
+    assert r_empty_schema["properties"]["corrections"]["items"]["properties"]["original_sources"]["maxItems"] == 0
+
+    predecessor = {
+        "basis_ref": "creation_basis_alias_prev",
+        "basis_hash": "c" * 64,
+        "kind": "prepared",
+        "input_identity": identity.as_dict(),
+        "material_references": inputs.as_dict(),
+        "understanding": normalized,
+        "sources": [
+            {"material_key": "material:dir_playbook_a", "coverage": cov_by_key["material:dir_playbook_a"]},
+            {"material_key": "material:file_notes", "coverage": cov_by_key["material:file_notes"]},
+        ],
+    }
+    ledger_papers = {"doi:10.1000/paper.1": {}}
+    rev_with_aliases = {
+        "search_assessment": "Confirmed with literature.",
+        "corrections": [
+            {
+                "prior_statement_ref": "material_composition_1",
+                "disposition": "qualified",
+                "explanation": "External paper narrows calibration scope.",
+                "original_sources": ["M1", "M2"],
+                "literature_sources": [{"paper_id": "doi:10.1000/paper.1", "locator": "Section 2"}],
+            }
+        ],
+    }
+    Draft202012Validator(r_schema).validate(rev_with_aliases)
+    norm_rev, _ = validate_revision_payload(
+        rev_with_aliases,
+        predecessor=predecessor,
+        ledger_papers=ledger_papers,
+        completion="complete",
+    )
+    assert norm_rev["corrections"][0]["original_sources"] == [
+        "material:dir_playbook_a",
+        "material:file_notes",
+    ]
+
+    # Unknown alias M9 rejected with exact field path.
+    bad_rev = copy.deepcopy(rev_with_aliases)
+    bad_rev["corrections"][0]["original_sources"] = ["M9"]
+    with pytest.raises(CreationValidationError) as bad_rev_exc:
+        validate_revision_payload(
+            bad_rev,
+            predecessor=predecessor,
+            ledger_papers=ledger_papers,
+            completion="complete",
+        )
+    assert any("corrections[0].original_sources[0]" in err for err in bad_rev_exc.value.validation_errors)
+
+
+def test_companion_first_creation_synthesis_and_manual_reply_expose_short_aliases_and_restore_hashes(tmp_path):
+    from meta_research.idea_skill import _compile_codex_output_schema
+
+    inputs, identity, _ = _make_inputs(tmp_path, with_second_file=True)
+    snap_meta = {
+        "completion": "complete",
+        "limitations": [],
+        "papers_ledger": {"papers": {"doi:10.1000/paper.1": {}}},
+    }
+    workspaces = _FakeWorkspaces(tmp_path / "ws-alias", metadata_map={"snap-alias": snap_meta})
+    adapter = CodexCompanionAdapter(tmp_path / "adapter-alias")
+    adapter.bind_workspaces(workspaces)
+
+    captured: list[dict[str, object]] = []
+
+    def fake_invoke(**kwargs):
+        captured.append(kwargs)
+        _compile_codex_output_schema(kwargs["schema"])
+        op = kwargs["operation_name"]
+        if op == "initialization-understanding":
+            return (
+                {
+                    "material_composition": [
+                        {
+                            "ref": None,
+                            "text": "Repo and notes mounted.",
+                            "kind": "reported_work",
+                            "conditions": None,
+                            "sources": [{"material_key": "M1", "location": "README.md:1"}],
+                        }
+                    ],
+                    "work_already_done": [],
+                    "claims_and_conditions": [],
+                    "conflicts": [],
+                    "gaps": [],
+                    "unfinished_questions": [],
+                    "coverage": [
+                        {"material_key": "M1", "kind": "partial", "unread_description": "README only."},
+                        {"material_key": "M2", "kind": "read", "unread_description": ""},
+                    ],
+                },
+                "native-alias-1",
+                "",
+            )
+        rev_body = {
+            "search_assessment": "Paper qualifies M1 baseline.",
+            "corrections": [
+                {
+                    "prior_statement_ref": "material_composition_1",
+                    "disposition": "qualified",
+                    "explanation": "External paper qualifies baseline.",
+                    "original_sources": ["M1", "M2"],
+                    "literature_sources": [{"paper_id": "doi:10.1000/paper.1", "locator": "Sec 2"}],
+                }
+            ],
+        }
+        if op == "first-question-synthesis":
+            return {"content": QUESTION, "revision": rev_body}, "native-alias-1", ""
+        return {"reply": "Manual follow-up draft.", "revision": rev_body}, "native-alias-1", ""
+
+    adapter._invoke = fake_invoke
+
+    # 1. First-time understanding uses short aliases M1/M2 in mounted_references_summary & enum schema, hides 73-char hash.
+    init_req = InitializationUnderstandingRequest(
+        inputs.anchor.ref,
+        inputs.anchor.draft_revision,
+        inputs.anchor.draft_hash,
+        {"goal": "Understand materials with short aliases"},
+        empty_manifest(),
+        "alias-init:understanding",
+        "root-session-1",
+        None,
+        inputs=inputs,
+    )
+    init_res = adapter.understand_initialization(init_req)
+    marker = "Protected creation binding and explicit guidance file locations:\n"
+    init_prompt = str(captured[0]["prompt"])
+    init_binding = json.JSONDecoder().raw_decode(init_prompt.split(marker, 1)[1])[0]
+    assert [item["material_key"] for item in init_binding["mounted_references_summary"]] == ["M1", "M2"]
+    assert all("reference_ref" not in item for item in init_binding["mounted_references_summary"])
+    assert "material_references" not in init_binding
+    assert init_binding["mounted_references_summary"][0]["description"] == "User repository"
+    assert "material:dir_playbook_a" not in init_prompt
+    assert init_res.understanding["material_composition"][0]["ref"] == "material_composition_1"
+    assert init_res.understanding["material_composition"][0]["conditions"] == []
+    assert init_res.understanding["material_composition"][0]["sources"] == [
+        {"witness_ref": "material:dir_playbook_a", "location": "README.md:1"}
+    ]
+    assert {c["material_key"] for c in init_res.understanding["coverage"]} == {
+        "material:dir_playbook_a",
+        "material:file_notes",
+    }
+
+    basis = {
+        "basis_ref": "creation_basis_alias",
+        "basis_hash": "b" * 64,
+        "kind": "prepared",
+        "input_identity": identity.as_dict(),
+        "material_references": inputs.as_dict(),
+        "understanding": init_res.understanding,
+        "sources": [
+            {"material_key": c["material_key"], "coverage": c}
+            for c in init_res.understanding["coverage"]
+        ],
+    }
+
+    # 2. First-question synthesis with DeepFetch injects enum ["M1", "M2"] and restores internal hashes.
+    synth_req = FirstQuestionSynthesisRequest(
+        inputs.anchor.ref,
+        inputs.anchor.draft_revision,
+        inputs.anchor.draft_hash,
+        {"goal": "Draft with aliases"},
+        "alias-synth",
+        "root-session-1",
+        "native-alias-1",
+        basis,
+        {"relative_root": ".creation-context", "manifest": [], "context_hash": "d" * 64},
+        {"source_snapshot": {"snapshot_ref": "snap-alias", "snapshot_hash": "e" * 64}, "completion": "complete"},
+    )
+    synth_res = adapter.synthesize_first_question(synth_req)
+    synth_enum = captured[1]["schema"]["properties"]["revision"]["properties"]["corrections"]["items"]["properties"]["original_sources"]["items"]["enum"]
+    assert synth_enum == ["M1", "M2"]
+    assert synth_res.revision["corrections"][0]["original_sources"] == [
+        "material:dir_playbook_a",
+        "material:file_notes",
+    ]
+
+    # 3. Manual question creation reply with inputs + DeepFetch also injects enum ["M1", "M2"] and restores internal hashes.
+    manual_req = IntentTurnRequest(
+        initialization_id=inputs.anchor.ref,
+        draft_revision=1,
+        draft_hash="a" * 64,
+        draft={"goal": "Manual follow-up"},
+        message="Draft from DeepFetch.",
+        native_session_ref="native-alias-1",
+        job_ref="alias-manual-turn",
+        creation_context_kind="manual_question_creation",
+        creation_context_ref="manual_ctx_alias",
+        context_generation=1,
+        root_session_ref="root-session-1",
+        inputs=inputs,
+        creation_basis=basis,
+        context={"relative_root": ".creation-context", "manifest": [], "context_hash": "d" * 64},
+        literature_snapshot={"source_snapshot": {"snapshot_ref": "snap-alias", "snapshot_hash": "e" * 64}, "completion": "complete"},
+    )
+    manual_res = adapter.reply(manual_req)
+    manual_enum = captured[2]["schema"]["properties"]["revision"]["properties"]["corrections"]["items"]["properties"]["original_sources"]["items"]["enum"]
+    assert manual_enum == ["M1", "M2"]
+    assert manual_res.revision["corrections"][0]["original_sources"] == [
+        "material:dir_playbook_a",
+        "material:file_notes",
+    ]
 
 
 def test_web_dist_index_html_assets_exist_on_disk():

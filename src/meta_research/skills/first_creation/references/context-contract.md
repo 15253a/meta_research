@@ -29,7 +29,7 @@ This contract defines the inputs, inheritance boundaries, and output expectation
       "conditions": [],
       "sources": [
         {
-          "material_key": "ref_example_01",
+          "material_key": "M1",
           "location": "README.md:1-20"
         }
       ]
@@ -40,17 +40,17 @@ This contract defines the inputs, inheritance boundaries, and output expectation
   "conflicts": [],
   "gaps": [
     {
-      "ref": "gap-eval",
+      "ref": null,
       "text": "No cross-condition evaluation has been executed yet.",
       "kind": "agent_inference",
-      "conditions": [],
+      "conditions": null,
       "sources": []
     }
   ],
   "unfinished_questions": [],
   "coverage": [
     {
-      "material_key": "ref_example_01",
+      "material_key": "M1",
       "kind": "partial",
       "unread_description": "Inspected README.md only; implementation scripts and data files remain unread."
     }

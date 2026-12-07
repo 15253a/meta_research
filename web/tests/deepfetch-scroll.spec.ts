@@ -44,7 +44,10 @@ test("DeepFetch follows a sliding event window only while the reader stays at th
     return route.fulfill({ contentType: extname(file) === ".js" ? "application/javascript" : extname(file) === ".css" ? "text/css" : "text/html", body: await readFile(file) });
   });
   await page.goto("http://127.0.0.1:18768/?panel=create-quest", { waitUntil: "domcontentloaded" });
-  const log = page.getByTestId("deepfetch-live-events").getByRole("log");
+  const progress = page.getByTestId("first-question-progress");
+  await expect(progress.getByText("最近活动", { exact: true })).toHaveCount(1);
+  await expect(progress.locator(".first-question-activity")).toHaveCount(1);
+  const log = progress.getByTestId("deepfetch-live-events").getByRole("log");
   await expect(log).toBeVisible();
   await expect(log.locator("[data-sequence='24']")).toBeVisible();
   await log.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event("scroll")); });
