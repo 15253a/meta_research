@@ -64,63 +64,73 @@ def _prepare_download(
     try:
         if validated_entry is not None:
             description = memory.describe_asset_export(memory_ref)
-            if description.kind != "directory":
-                raise OwnerConflict("asset_download_path_invalid")
-            entry_paths = {entry.path for entry in description.entries}
-            if validated_entry in entry_paths:
-                exported_file = memory.export_asset_entry(
-                    memory_ref,
-                    Path(temporary.name) / "content",
-                    entry_path=validated_entry,
-                )
-                if (
-                    exported_file.is_symlink()
-                    or not exported_file.is_file()
-                    or not exported_file.resolve().is_relative_to(Path(temporary.name).resolve())
-                ):
-                    raise OwnerConflict("asset_export_destination_invalid")
-                file_name = PurePosixPath(validated_entry).name
-                media_type = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
-                return _PreparedDownload(temporary, exported_file, file_name, media_type)
-            if validated_entry in set(description.directories):
-                prefix = validated_entry + "/"
-                archive_path = Path(temporary.name) / "content.zip"
-                sub_dirs = [d for d in description.directories if d == validated_entry or d.startswith(prefix)]
-                sub_entries = [e for e in description.entries if e.path.startswith(prefix)]
-                with zipfile.ZipFile(
-                    archive_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True
-                ) as archive:
-                    for directory in sub_dirs:
-                        rel_dir = "." if directory == validated_entry else directory[len(prefix):]
-                        if rel_dir != ".":
-                            info = zipfile.ZipInfo(rel_dir + "/", date_time=(1980, 1, 1, 0, 0, 0))
-                            info.create_system = 3
-                            info.external_attr = (stat.S_IFDIR | 0o700) << 16
-                            archive.writestr(info, b"")
-                    for idx, entry in enumerate(sub_entries):
-                        exported_entry = memory.export_asset_entry(
-                            memory_ref,
-                            Path(temporary.name) / f"content-{idx}",
-                            entry_path=entry.path,
-                        )
-                        try:
-                            rel_entry = entry.path[len(prefix):]
-                            info = zipfile.ZipInfo(rel_entry, date_time=(1980, 1, 1, 0, 0, 0))
-                            info.create_system = 3
-                            info.external_attr = 0o600 << 16
-                            info.file_size = entry.size
-                            with exported_entry.open("rb") as source:
-                                with archive.open(info, "w", force_zip64=entry.size >= zipfile.ZIP64_LIMIT) as output:
-                                    shutil.copyfileobj(source, output, length=1024 * 1024)
-                        finally:
-                            exported_entry.unlink(missing_ok=True)
-                return _PreparedDownload(
-                    temporary,
-                    archive_path,
-                    PurePosixPath(validated_entry).name + ".zip",
-                    "application/zip",
-                )
-            raise OwnerConflict("asset_export_entry_not_found")
+            if description.kind == "file":
+                single_paths = {description.file_name} | {
+                    entry.path for entry in description.entries
+                } | {
+                    PurePosixPath(entry.path).name for entry in description.entries
+                }
+                if validated_entry not in single_paths:
+                    raise OwnerConflict("asset_download_path_invalid")
+                validated_entry = None
+            else:
+                if description.kind != "directory":
+                    raise OwnerConflict("asset_download_path_invalid")
+                entry_paths = {entry.path for entry in description.entries}
+                if validated_entry in entry_paths:
+                    exported_file = memory.export_asset_entry(
+                        memory_ref,
+                        Path(temporary.name) / "content",
+                        entry_path=validated_entry,
+                    )
+                    if (
+                        exported_file.is_symlink()
+                        or not exported_file.is_file()
+                        or not exported_file.resolve().is_relative_to(Path(temporary.name).resolve())
+                    ):
+                        raise OwnerConflict("asset_export_destination_invalid")
+                    file_name = PurePosixPath(validated_entry).name
+                    media_type = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
+                    return _PreparedDownload(temporary, exported_file, file_name, media_type)
+                if validated_entry in set(description.directories):
+                    prefix = validated_entry + "/"
+                    archive_path = Path(temporary.name) / "content.zip"
+                    sub_dirs = [d for d in description.directories if d == validated_entry or d.startswith(prefix)]
+                    sub_entries = [e for e in description.entries if e.path.startswith(prefix)]
+                    with zipfile.ZipFile(
+                        archive_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True
+                    ) as archive:
+                        for directory in sub_dirs:
+                            rel_dir = "." if directory == validated_entry else directory[len(prefix):]
+                            if rel_dir != ".":
+                                info = zipfile.ZipInfo(rel_dir + "/", date_time=(1980, 1, 1, 0, 0, 0))
+                                info.create_system = 3
+                                info.external_attr = (stat.S_IFDIR | 0o700) << 16
+                                archive.writestr(info, b"")
+                        for idx, entry in enumerate(sub_entries):
+                            exported_entry = memory.export_asset_entry(
+                                memory_ref,
+                                Path(temporary.name) / f"content-{idx}",
+                                entry_path=entry.path,
+                            )
+                            try:
+                                rel_entry = entry.path[len(prefix):]
+                                info = zipfile.ZipInfo(rel_entry, date_time=(1980, 1, 1, 0, 0, 0))
+                                info.create_system = 3
+                                info.external_attr = 0o600 << 16
+                                info.file_size = entry.size
+                                with exported_entry.open("rb") as source:
+                                    with archive.open(info, "w", force_zip64=entry.size >= zipfile.ZIP64_LIMIT) as output:
+                                        shutil.copyfileobj(source, output, length=1024 * 1024)
+                            finally:
+                                exported_entry.unlink(missing_ok=True)
+                    return _PreparedDownload(
+                        temporary,
+                        archive_path,
+                        PurePosixPath(validated_entry).name + ".zip",
+                        "application/zip",
+                    )
+                raise OwnerConflict("asset_export_entry_not_found")
         exported = memory.export_asset(memory_ref, Path(temporary.name) / "content")
         description = exported.description
         if description.kind == "file":

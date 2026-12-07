@@ -91,13 +91,13 @@ def test_edit_conditions_through_authenticated_api_keeps_research_facts(tmp_path
         assert "30d" in value["text"]
         assert value["stage_models"] == {
             "idea": "gpt-6.2-astra",
-            "plan": "gpt-6.1-sol",
-            "bundle": "gpt-6.1-sol",
-            "target": "gpt-6.1-sol",
+            "plan": "gpt-6.2-sol",
+            "bundle": "gpt-6.2-sol",
+            "target": "gpt-6.2-sol",
             "reasoning": "gpt-6.2-astra",
         }
         assert {"gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"} <= set(value["available_stage_models"])
-        selected = {**value["stage_models"], "plan": "gpt-5.6-sol", "target": "gpt-6.2-sol"}
+        selected = {**value["stage_models"], "plan": "gpt-5.6-sol", "target": "gpt-6.1-sol"}
         payload = {"stage_models": selected, "text": "仅使用 GPU-test-1；优先完成 CPU 核验，再按需训练。", "expected_revision": value["revision"]}
         assert client.put(url, json=payload).status_code == 403
         for invalid in ({**selected, "companion": "gpt-5.6-sol"}, {**selected, "idea": "unknown"}, {"idea": "gpt-5.6-sol"}):

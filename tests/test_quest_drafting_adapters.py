@@ -386,7 +386,7 @@ def test_companion_provider_receives_authorized_work_and_formal_response_boundar
     prompt = runner.calls[0][1]
     assert "<!-- bundled resource: companion-work.md -->" in prompt
     assert "tool discovery is not permission to execute every operation" in prompt
-    assert "human's click on the corresponding formal action with the chosen content" in prompt
+    assert "formal Quest or Cycle mutations take effect only when the human explicitly triggers the corresponding formal action" in prompt
     assert "does not invoke research-control writes" in prompt
     assert "outside research Cycles" in prompt
     assert "same Quest folder" in prompt
@@ -456,7 +456,7 @@ def test_codex_drafting_does_not_require_user_namespaces_on_the_deployed_host(
     assert set(model_catalog) == {"models"}
     assert len(model_catalog["models"]) == 1
     drafting_model = model_catalog["models"][0]
-    assert drafting_model["slug"] == "gpt-6.1-sol"
+    assert drafting_model["slug"] == "gpt-6.2-sol"
     assert drafting_model["default_reasoning_level"] == "max"
     assert drafting_model["supported_reasoning_levels"] == [
         {
@@ -512,7 +512,7 @@ def test_codex_drafting_does_not_require_user_namespaces_on_the_deployed_host(
         "view_image",
         "workspace_dependencies",
     }
-    assert argv[argv.index("--model") + 1] == "gpt-6.1-sol"
+    assert argv[argv.index("--model") + 1] == "gpt-6.2-sol"
 
 
 def test_codex_drafting_fails_closed_if_the_managed_model_catalog_drifts(
@@ -697,7 +697,7 @@ def test_durable_drafting_recovers_signed_result_without_provider_replay(
     assert contract["model_catalog_hash"] == hashlib.sha256(
         catalog_path.read_bytes()
     ).hexdigest()
-    assert contract["model_ref"] == "gpt-6.1-sol"
+    assert contract["model_ref"] == "gpt-6.2-sol"
     _key_path, key = read_transport_key_for_operation(directory)
     supervisor = read_supervisor_request(
         directory / "supervisor-request.json", key
@@ -2123,3 +2123,55 @@ def test_draft_only_provider_cannot_submit_a_new_proposal(tmp_path):
         assert provider.calls == 0
     finally:
         runtime.close()
+
+
+def test_manual_question_creation_proposal_validation_and_prompt_contract(tmp_path):
+    from meta_research.manual_creation import _PSEUDO_VALUES, _validate_question_content
+
+    valid = _validate_question_content(
+        {
+            "title": "Test question title",
+            "unknown_statement": "Does method A hold under condition B?",
+            "answer_shape": "Controlled comparison with failure bounds.",
+            "applicability_scope": "Target benchmark split.",
+            "background_context": "",
+            "requirements_constraints": "",
+        },
+        require_complete=True,
+    )
+    assert valid["background_context"] == "" and valid["requirements_constraints"] == ""
+
+    for bad_val in ("N/A", "na", "TBD", "none", "null", "-", "无", "暂无", "待定", "略"):
+        assert bad_val.casefold() in _PSEUDO_VALUES
+        with pytest.raises(Exception, match="title_required"):
+            _validate_question_content({**valid, "title": f"  {bad_val}  "}, require_complete=True)
+
+    adapter = CodexCompanionAdapter(tmp_path / "manual-prop")
+    captured = {}
+
+    def _fake_invoke(**kwargs):
+        captured["prompt"] = kwargs["prompt"]
+        return ({"reply": json.dumps(valid)}, "native-manual-1", "")
+
+    adapter._invoke_optional_root_task_operation = _fake_invoke
+    res = adapter.reply(
+        IntentTurnRequest(
+            initialization_id="init-1",
+            draft_revision=0,
+            draft_hash="a" * 64,
+            draft={"generate_proposal": True},
+            message="Generate proposal.",
+            native_session_ref=None,
+            job_ref="manual-prop-job",
+            creation_context_kind="manual_question_creation",
+            creation_context_ref="ctx-1",
+            context_generation=1,
+            inputs=None,
+            literature_snapshot={"source_snapshot": {"snapshot_ref": "s1", "snapshot_hash": "b" * 64}},
+        )
+    )
+    assert json.loads(res.reply)["title"] == "Test question title"
+    assert "不输出" not in captured["prompt"] and "原始 JSON" not in captured["prompt"]
+    marker = "Creation guidance paths: "
+    shown_paths = json.JSONDecoder().raw_decode(captured["prompt"].split(marker, 1)[1])[0]
+    assert "references/literature-corrections.md" not in shown_paths

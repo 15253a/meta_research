@@ -141,7 +141,12 @@ def validate_plan_context_pack(
         or len(catalog) > MAX_PLAN_EVIDENCE_REFS
         or revision != len(catalog)
     ):
-        raise PlanContractError("plan_evidence_catalog_invalid")
+        diagnostic = (
+            f"evidence_catalog exceeds MAX_PLAN_EVIDENCE_REFS ({MAX_PLAN_EVIDENCE_REFS})."
+            if isinstance(catalog, list) and len(catalog) > MAX_PLAN_EVIDENCE_REFS
+            else "evidence_catalog or evidence_reference_revision is invalid."
+        )
+        raise PlanContractError("plan_evidence_catalog_invalid", diagnostic=diagnostic)
 
     page = context_pack.get("evidence_catalog_page")
     if page is not None:
@@ -529,7 +534,10 @@ def validate_plan_document(
         "plan_document_invalid",
     )
     if "notes" in document and not isinstance(document["notes"], str):
-        raise PlanContractError("plan_notes_invalid")
+        raise PlanContractError(
+            "plan_notes_invalid",
+            diagnostic="plan.notes must be a string.",
+        )
     if (
         document.get("schema_ref") != PLAN_DOCUMENT_SCHEMA_REF
         or document.get("kind") != "PlanDocument"
@@ -638,7 +646,14 @@ def validate_plan_document(
 
     briefs = document.get("experiment_briefs")
     if not isinstance(briefs, list) or len(briefs) > MAX_PLAN_EXPERIMENT_BRIEFS:
-        raise PlanContractError("plan_experiment_brief_invalid")
+        raise PlanContractError(
+            "plan_experiment_brief_invalid",
+            diagnostic=(
+                f"experiment_briefs must be a JSON array with at most "
+                f"{MAX_PLAN_EXPERIMENT_BRIEFS} entries (got "
+                f"{len(briefs) if isinstance(briefs, list) else type(briefs).__name__})."
+            ),
+        )
     experiment_keys: set[str] = set()
     for value in briefs:
         brief = _object(value, "plan_experiment_brief_invalid")
@@ -914,9 +929,15 @@ def _validate_answer_contract(
         not isinstance(obligations, list)
         or not 1 <= len(obligations) <= MAX_PLAN_OBLIGATIONS
     ):
-        raise PlanContractError("answer_contract_invalid")
+        raise PlanContractError(
+            "answer_contract_invalid",
+            diagnostic=(
+                f"answer_contract.obligations must be a JSON array with 1..{MAX_PLAN_OBLIGATIONS} "
+                f"entries (got {len(obligations) if isinstance(obligations, list) else type(obligations).__name__})."
+            ),
+        )
     result: dict[str, dict[str, str]] = {}
-    for value in obligations:
+    for idx, value in enumerate(obligations):
         obligation = _object(value, "answer_contract_invalid")
         _exact_keys(
             obligation,
@@ -930,9 +951,21 @@ def _validate_answer_contract(
             "answer_contract_invalid",
         )
         key = obligation.get("obligation_key")
-        _require_text(key, "answer_contract_invalid")
-        _require_text(obligation.get("statement"), "answer_contract_invalid")
-        _require_text(obligation.get("minimum_support"), "answer_contract_invalid")
+        _require_text(
+            key,
+            "answer_contract_invalid",
+            field_name=f"answer_contract.obligations[{idx}].obligation_key",
+        )
+        _require_text(
+            obligation.get("statement"),
+            "answer_contract_invalid",
+            field_name=f"answer_contract.obligations[{idx}].statement",
+        )
+        _require_text(
+            obligation.get("minimum_support"),
+            "answer_contract_invalid",
+            field_name=f"answer_contract.obligations[{idx}].minimum_support",
+        )
         if key in result:
             raise PlanContractError("answer_contract_invalid")
         trace = obligation.get("question_trace")
@@ -971,29 +1004,58 @@ def _validate_evidence_use(
     evidence_by_ref: dict[str, dict[str, object]],
     candidate_refs: tuple[str, ...],
 ) -> dict[str, object]:
-    use = _object(value, "plan_evidence_use_invalid")
-    _exact_keys(
-        use,
-        {
-            "obligation_key",
-            "evidence_ref",
-            "supported_claim",
-            "support_boundary",
-            "contributing_idea_refs",
-        },
+    prefix = f"coverage[{obligation_key!r}].evidence_uses"
+    use = _object(
+        value,
         "plan_evidence_use_invalid",
+        diagnostic=f"{prefix} entry must be an object.",
     )
+    expected_keys = {
+        "obligation_key",
+        "evidence_ref",
+        "supported_claim",
+        "support_boundary",
+        "contributing_idea_refs",
+    }
+    if set(use) != expected_keys:
+        missing = sorted(expected_keys - set(use))
+        extra = sorted(set(use) - expected_keys)
+        raise PlanContractError(
+            "plan_evidence_use_invalid",
+            diagnostic=f"{prefix} entry keys mismatch: missing={missing}, unexpected={extra}.",
+        )
     if use.get("obligation_key") != obligation_key:
-        raise PlanContractError("plan_evidence_use_invalid")
+        raise PlanContractError(
+            "plan_evidence_use_invalid",
+            diagnostic=(
+                f"{prefix} entry has obligation_key={use.get('obligation_key')!r}, "
+                f"expected {obligation_key!r}."
+            ),
+        )
     evidence_ref = use.get("evidence_ref")
     if evidence_ref not in evidence_by_ref:
-        raise PlanContractError("plan_evidence_ref_unbound")
-    _require_text(use.get("supported_claim"), "plan_evidence_use_invalid")
-    _require_text(use.get("support_boundary"), "plan_evidence_use_invalid")
+        raise PlanContractError(
+            "plan_evidence_ref_unbound",
+            diagnostic=(
+                f"{prefix} references evidence_ref={evidence_ref!r}, which is not "
+                "adopted in selected_evidence_bindings."
+            ),
+        )
+    _require_text(
+        use.get("supported_claim"),
+        "plan_evidence_use_invalid",
+        field_name=f"{prefix}.supported_claim",
+    )
+    _require_text(
+        use.get("support_boundary"),
+        "plan_evidence_use_invalid",
+        field_name=f"{prefix}.support_boundary",
+    )
     _validate_idea_ref_list(
         use.get("contributing_idea_refs"),
         candidate_refs=candidate_refs,
         code="plan_evidence_use_invalid",
+        field_name=f"{prefix}.contributing_idea_refs",
     )
     return use
 
@@ -1090,15 +1152,25 @@ def _validate_idea_trace(
 
 
 def _validate_idea_ref_list(
-    value: object, *, candidate_refs: tuple[str, ...], code: str
+    value: object,
+    *,
+    candidate_refs: tuple[str, ...],
+    code: str,
+    field_name: str = "contributing_idea_refs",
 ) -> None:
-    if (
-        not isinstance(value, list)
-        or not all(_text(item) for item in value)
-        or len(value) != len(set(cast(list[str], value)))
-        or not set(cast(list[str], value)) <= set(candidate_refs)
-    ):
-        raise PlanContractError(code)
+    if not isinstance(value, list):
+        raise PlanContractError(code, diagnostic=f"{field_name} must be a JSON array.")
+    for item in value:
+        _require_text(item, code, field_name=field_name)
+    items = cast(list[str], value)
+    if len(items) != len(set(items)):
+        raise PlanContractError(code, diagnostic=f"{field_name} contains duplicate candidate keys.")
+    unknown = [item for item in items if item not in candidate_refs]
+    if unknown:
+        raise PlanContractError(
+            code,
+            diagnostic=f"{field_name} references unknown idea candidate key(s): {unknown}.",
+        )
 
 
 def _validate_receipt(
@@ -1176,24 +1248,47 @@ def _legacy_material_value(value: object) -> object:
     return value
 
 
-def _object(value: object, code: str) -> dict[str, object]:
+def _object(
+    value: object, code: str, *, diagnostic: str | None = None
+) -> dict[str, object]:
     if not isinstance(value, dict):
-        raise PlanContractError(code)
+        raise PlanContractError(code, diagnostic=diagnostic)
     return cast(dict[str, object], value)
 
 
-def _exact_keys(value: dict[str, object], expected: set[str], code: str) -> None:
+def _exact_keys(
+    value: dict[str, object],
+    expected: set[str],
+    code: str,
+    *,
+    diagnostic: str | None = None,
+) -> None:
     if set(value) != expected:
-        raise PlanContractError(code)
+        raise PlanContractError(code, diagnostic=diagnostic)
 
 
 def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and len(value) <= PLAN_TEXT_MAX_CHARS
 
 
-def _require_text(value: object, code: str) -> None:
-    if not _text(value):
-        raise PlanContractError(code)
+def _require_text(
+    value: object, code: str, *, field_name: str | None = None
+) -> None:
+    if not isinstance(value, str) or not value.strip():
+        label = field_name or "text field"
+        raise PlanContractError(
+            code,
+            diagnostic=f"{label} must be a nonempty string.",
+        )
+    if len(value) > PLAN_TEXT_MAX_CHARS:
+        label = field_name or "text field"
+        raise PlanContractError(
+            code,
+            diagnostic=(
+                f"{label} exceeds PLAN_TEXT_MAX_CHARS ({PLAN_TEXT_MAX_CHARS} chars, "
+                f"got {len(value)})."
+            ),
+        )
 
 
 def _sha256(value: object, code: str) -> None:

@@ -249,14 +249,148 @@ def _resolve_generic_binding(
         return None
 
 
-def assemble_selected_evidence_binding_list(
+def _resolve_raw_target_commit_ref(
+    research_graph: object | None,
+    *,
+    quest_ref: str | None,
+    target_commit_ref: str,
+    frozen_catalog: Sequence[dict[str, object]],
+    index: int,
+) -> dict[str, object]:
+    """Resolve a raw ``target_commit_...`` ref to its unique ``evidence_...`` binding."""
+
+    by_ev_ref: dict[str, dict[str, object]] = {}
+    for item in frozen_catalog:
+        if (
+            isinstance(item, dict)
+            and item.get("target_commit_root_ref") == target_commit_ref
+            and _nonempty_str(item.get("evidence_ref"))
+        ):
+            by_ev_ref[cast(str, item["evidence_ref"])] = deepcopy(item)
+    catalog_query = getattr(research_graph, "query_plan_evidence_catalog", None)
+    if research_graph is not None and quest_ref and callable(catalog_query):
+        try:
+            _rev, catalog = catalog_query(
+                quest_ref=quest_ref,
+                target_commit_refs=(target_commit_ref,),
+                current_only=True,
+            )
+        except OwnerConflict as error:
+            if error.code not in _TARGET_COMMIT_LOOKUP_CONFLICT_CODES:
+                raise
+            catalog = ()
+        for item in catalog:
+            if (
+                isinstance(item, dict)
+                and _nonempty_str(item.get("evidence_ref"))
+                and item.get("target_commit_root_ref") in (None, target_commit_ref)
+            ):
+                by_ev_ref.setdefault(cast(str, item["evidence_ref"]), deepcopy(item))
+    if len(by_ev_ref) == 1:
+        return target_adoption_binding(next(iter(by_ev_ref.values())))
+    reason = (
+        f"maps to {len(by_ev_ref)} evidence items (ambiguous)"
+        if len(by_ev_ref) > 1
+        else "does not resolve to a current TargetCommit evidence item in this Quest"
+    )
+    raise PlanContractError(
+        "plan_selected_evidence_unknown",
+        diagnostic=(
+            f"selected_evidence_bindings[{index}].evidence_ref={target_commit_ref!r} "
+            f"is a raw target_commit_... ref that {reason}; query TargetCommit discovery/readback "
+            "(research_graph.baselines.page / research_graph.formal_results.read / "
+            "research_graph.target_formal_results.read) and supply the exact "
+            "'evidence_<32hex>' evidence_ref instead."
+        ),
+    )
+
+
+def _apply_evidence_ref_remap(
+    document: dict[str, object],
+    remap: dict[str, str],
+    bindings: Sequence[dict[str, object]],
+) -> None:
+    """Propagate canonical ``evidence_ref`` remaps across Plan document sections."""
+
+    if not remap:
+        return
+    coverage = document.get("coverage")
+    if isinstance(coverage, list):
+        reused: list[dict[str, object]] = []
+        for item in coverage:
+            if not isinstance(item, dict):
+                continue
+            uses = item.get("evidence_uses")
+            if not isinstance(uses, list):
+                continue
+            seen_uses: set[str] = set()
+            rewritten_uses: list[dict[str, object]] = []
+            for use in uses:
+                if not isinstance(use, dict):
+                    continue
+                new_use = deepcopy(use)
+                ref = new_use.get("evidence_ref")
+                if isinstance(ref, str):
+                    new_use["evidence_ref"] = remap.get(ref, ref)
+                use_key = canonical_hash(new_use)
+                if use_key in seen_uses:
+                    continue
+                seen_uses.add(use_key)
+                rewritten_uses.append(new_use)
+            item["evidence_uses"] = rewritten_uses
+            reused.extend(deepcopy(rewritten_uses))
+        if "evidence_reuse_set" in document:
+            document["evidence_reuse_set"] = reused
+
+    briefs = document.get("experiment_briefs")
+    if isinstance(briefs, list):
+        for brief in briefs:
+            if not isinstance(brief, dict):
+                continue
+            refs = brief.get("reuse_material_refs")
+            if isinstance(refs, list):
+                brief["reuse_material_refs"] = list(
+                    dict.fromkeys(remap.get(r, r) if isinstance(r, str) else r for r in refs)
+                )
+
+    accounting = document.get("evidence_accounting")
+    if isinstance(accounting, list):
+        kept_by_ev = {
+            cast(str, entry["evidence_ref"]): entry
+            for entry in bindings
+            if entry.get("source_kind") == "TargetCommit"
+            and _nonempty_str(entry.get("evidence_ref"))
+        }
+        rewritten_acc: list[object] = []
+        seen_acc_ev: set[str] = set()
+        for row in accounting:
+            if not isinstance(row, dict):
+                rewritten_acc.append(row)
+                continue
+            new_row = dict(row)
+            ev = new_row.get("evidence_ref")
+            if isinstance(ev, str) and ev in remap:
+                mapped_ev = remap[ev]
+                new_row["evidence_ref"] = mapped_ev
+                if mapped_ev in kept_by_ev and _nonempty_str(kept_by_ev[mapped_ev].get("source_ref")):
+                    new_row["target_commit_ref"] = kept_by_ev[mapped_ev]["source_ref"]
+            ev_key = new_row.get("evidence_ref")
+            if isinstance(ev_key, str):
+                if ev_key in seen_acc_ev:
+                    continue
+                seen_acc_ev.add(ev_key)
+            rewritten_acc.append(new_row)
+        document["evidence_accounting"] = rewritten_acc
+
+
+def _assemble_selected_evidence_binding_list_with_remap(
     raw_bindings: object,
     *,
     frozen_catalog: Sequence[dict[str, object]] = (),
     research_graph: object | None = None,
     quest_ref: str | None = None,
-) -> list[dict[str, object]]:
-    """Normalize and backfill one ``selected_evidence_bindings`` list."""
+) -> tuple[list[dict[str, object]], dict[str, str]]:
+    """Normalize, backfill, and return ``(bindings, raw_ref_to_canonical_remap)``."""
 
     if not isinstance(raw_bindings, list):
         raise PlanContractError(
@@ -287,7 +421,7 @@ def assemble_selected_evidence_binding_list(
     if research_graph is not None and quest_ref:
         for entry in normalized_entries:
             ref = cast(str, entry["evidence_ref"])
-            if ref in frozen_by_ref:
+            if ref in frozen_by_ref or ref.startswith("target_commit_"):
                 continue
             if ref.startswith("evidence_") or entry.get("source_kind") == "TargetCommit":
                 target_wanted.add(ref)
@@ -306,14 +440,61 @@ def assemble_selected_evidence_binding_list(
     )
 
     assembled: list[dict[str, object]] = []
+    assembled_by_ev: dict[str, dict[str, object]] = {}
+    remap: dict[str, str] = {}
     for index, entry in enumerate(normalized_entries):
         ref = cast(str, entry["evidence_ref"])
         if ref in frozen_by_ref:
-            assembled.append(
-                _merge_and_verify_binding(
-                    entry, frozen_by_ref[ref], index=index, quest_ref=quest_ref
-                )
+            merged = _merge_and_verify_binding(
+                entry, frozen_by_ref[ref], index=index, quest_ref=quest_ref
             )
+            if ref not in assembled_by_ev:
+                assembled_by_ev[ref] = merged
+                assembled.append(merged)
+            continue
+        if ref.startswith("target_commit_"):
+            if research_graph is None or not quest_ref:
+                frozen_matches = [
+                    item
+                    for item in frozen_catalog
+                    if isinstance(item, dict)
+                    and item.get("target_commit_root_ref") == ref
+                    and _nonempty_str(item.get("evidence_ref"))
+                ]
+                if len(frozen_matches) == 1:
+                    authoritative = target_adoption_binding(deepcopy(frozen_matches[0]))
+                    canonical_ref = cast(str, authoritative["evidence_ref"])
+                    remap[ref] = canonical_ref
+                    merged = _merge_and_verify_binding(
+                        {**entry, "evidence_ref": canonical_ref},
+                        authoritative,
+                        index=index,
+                        quest_ref=quest_ref,
+                    )
+                    if canonical_ref not in assembled_by_ev:
+                        assembled_by_ev[canonical_ref] = merged
+                        assembled.append(merged)
+                    continue
+                assembled.append(entry)
+                continue
+            authoritative = _resolve_raw_target_commit_ref(
+                research_graph,
+                quest_ref=quest_ref,
+                target_commit_ref=ref,
+                frozen_catalog=frozen_catalog,
+                index=index,
+            )
+            canonical_ref = cast(str, authoritative["evidence_ref"])
+            remap[ref] = canonical_ref
+            merged = _merge_and_verify_binding(
+                {**entry, "evidence_ref": canonical_ref},
+                authoritative,
+                index=index,
+                quest_ref=quest_ref,
+            )
+            if canonical_ref not in assembled_by_ev:
+                assembled_by_ev[canonical_ref] = merged
+                assembled.append(merged)
             continue
         if research_graph is None or not quest_ref:
             # Adapter-only boundary without live RG: preserve normalized entry
@@ -333,11 +514,30 @@ def assemble_selected_evidence_binding_list(
                     "does not resolve to an accepted current source in this Quest."
                 ),
             )
-        assembled.append(
-            _merge_and_verify_binding(
-                entry, authoritative, index=index, quest_ref=quest_ref
-            )
+        merged = _merge_and_verify_binding(
+            entry, authoritative, index=index, quest_ref=quest_ref
         )
+        if ref not in assembled_by_ev:
+            assembled_by_ev[ref] = merged
+            assembled.append(merged)
+    return assembled, remap
+
+
+def assemble_selected_evidence_binding_list(
+    raw_bindings: object,
+    *,
+    frozen_catalog: Sequence[dict[str, object]] = (),
+    research_graph: object | None = None,
+    quest_ref: str | None = None,
+) -> list[dict[str, object]]:
+    """Normalize and backfill one ``selected_evidence_bindings`` list."""
+
+    assembled, _ = _assemble_selected_evidence_binding_list_with_remap(
+        raw_bindings,
+        frozen_catalog=frozen_catalog,
+        research_graph=research_graph,
+        quest_ref=quest_ref,
+    )
     return assembled
 
 
@@ -397,72 +597,7 @@ def _deduplicate_metric_result_bindings(
     if not remap:
         return bindings
 
-    coverage = document.get("coverage")
-    if isinstance(coverage, list):
-        reused: list[dict[str, object]] = []
-        for item in coverage:
-            if not isinstance(item, dict):
-                continue
-            uses = item.get("evidence_uses")
-            if not isinstance(uses, list):
-                continue
-            seen_uses: set[str] = set()
-            rewritten_uses: list[dict[str, object]] = []
-            for use in uses:
-                if not isinstance(use, dict):
-                    continue
-                new_use = deepcopy(use)
-                ref = new_use.get("evidence_ref")
-                if isinstance(ref, str):
-                    new_use["evidence_ref"] = remap.get(ref, ref)
-                use_key = canonical_hash(new_use)
-                if use_key in seen_uses:
-                    continue
-                seen_uses.add(use_key)
-                rewritten_uses.append(new_use)
-            item["evidence_uses"] = rewritten_uses
-            reused.extend(deepcopy(rewritten_uses))
-        if "evidence_reuse_set" in document:
-            document["evidence_reuse_set"] = reused
-
-    briefs = document.get("experiment_briefs")
-    if isinstance(briefs, list):
-        for brief in briefs:
-            if not isinstance(brief, dict):
-                continue
-            refs = brief.get("reuse_material_refs")
-            if isinstance(refs, list):
-                brief["reuse_material_refs"] = list(
-                    dict.fromkeys(remap.get(r, r) if isinstance(r, str) else r for r in refs)
-                )
-
-    accounting = document.get("evidence_accounting")
-    if isinstance(accounting, list):
-        kept_by_ev = {
-            cast(str, entry["evidence_ref"]): entry
-            for entry in deduped
-            if entry.get("source_kind") == "TargetCommit"
-        }
-        rewritten_acc: list[object] = []
-        seen_acc_ev: set[str] = set()
-        for row in accounting:
-            if not isinstance(row, dict):
-                rewritten_acc.append(row)
-                continue
-            new_row = dict(row)
-            ev = new_row.get("evidence_ref")
-            if isinstance(ev, str) and ev in remap:
-                mapped_ev = remap[ev]
-                new_row["evidence_ref"] = mapped_ev
-                if mapped_ev in kept_by_ev and _nonempty_str(kept_by_ev[mapped_ev].get("source_ref")):
-                    new_row["target_commit_ref"] = kept_by_ev[mapped_ev]["source_ref"]
-            ev_key = new_row.get("evidence_ref")
-            if isinstance(ev_key, str):
-                if ev_key in seen_acc_ev:
-                    continue
-                seen_acc_ev.add(ev_key)
-            rewritten_acc.append(new_row)
-        document["evidence_accounting"] = rewritten_acc
+    _apply_evidence_ref_remap(document, remap, deduped)
     return deduped
 
 
@@ -562,12 +697,13 @@ def assemble_plan_selected_evidence_bindings(
     result = deepcopy(plan)
     source_bindings = result.get("source_bindings")
     if isinstance(source_bindings, dict) and "selected_evidence_bindings" in source_bindings:
-        assembled = assemble_selected_evidence_binding_list(
+        assembled, tc_remap = _assemble_selected_evidence_binding_list_with_remap(
             source_bindings["selected_evidence_bindings"],
             frozen_catalog=frozen_catalog,
             research_graph=research_graph,
             quest_ref=quest_ref,
         )
+        _apply_evidence_ref_remap(result, tc_remap, assembled)
         assembled = _deduplicate_metric_result_bindings(
             result, assembled, research_graph=research_graph, quest_ref=quest_ref
         )
@@ -581,12 +717,13 @@ def assemble_plan_selected_evidence_bindings(
         source_bindings["selected_evidence_bindings"] = assembled
         return result
     if "selected_evidence_bindings" in result:
-        assembled = assemble_selected_evidence_binding_list(
+        assembled, tc_remap = _assemble_selected_evidence_binding_list_with_remap(
             result["selected_evidence_bindings"],
             frozen_catalog=frozen_catalog,
             research_graph=research_graph,
             quest_ref=quest_ref,
         )
+        _apply_evidence_ref_remap(result, tc_remap, assembled)
         assembled = _deduplicate_metric_result_bindings(
             result, assembled, research_graph=research_graph, quest_ref=quest_ref
         )

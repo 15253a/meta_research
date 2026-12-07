@@ -83,7 +83,8 @@ class AssetContentPageReader:
                     "entry_path": entry["path"],
                     "content_hash": description.content_hash, "entry_hash": entry["sha256"],
                     "encoding": encoding, "text": body, "offset": offset, "offset_unit": "bytes",
-                    "returned_bytes": len(data), "total_bytes": entry["size"], "next_offset": next_offset,
+                    "returned_bytes": len(data), "total_bytes": entry["size"],
+                    "next_offset": None if next_offset >= entry["size"] else next_offset,
                     "complete": next_offset >= entry["size"],
                     "custody_modes": [custody.custody_mode for custody in custodies],
                     "access_path": str(candidate)}

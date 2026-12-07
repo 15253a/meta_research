@@ -29,7 +29,7 @@
 }
 ```
 
-`paper_order` 恰好包含 `papers` 的每个 key 一次。`missing_fulltexts` 按此顺序列出全部 `fulltext_path=null` 的论文。外部发现完成时 `dimensions_used` 包含实际开展的 `text_queries`、`literature_roles`、`citation_graph`；它们是语义维度，OpenReview、OpenAlex 和 Web 均可参与，引文方向和深度由 Agent 选择。`provided_only` 没有外部发现，`dimensions_used=[]`，主动检索耗时为 0，停止理由和限制说明只处理提供材料；故障或部分工作不补造未完成维度。`limitations` 记录简短运行级证据／覆盖限制。未知标量为 `null`，未知、空或不适用集合为 `[]`。
+`paper_order` 恰好包含 `papers` 的每个 key 一次。`missing_fulltexts` 按此顺序列出全部 `fulltext_path=null` 的论文。外部发现的 `dimensions_used` 取自 `text_queries`、`literature_roles`、`citation_graph`（OpenReview、OpenAlex 与 Web 均可参与，引文方向和深度由 Agent 选择）：`complete` 须包含全部 3 个维度；`limited` 允许记录实际开展的非空维度子集（至少 1 维，不强制凑齐 3 维）；`honest_empty` 允许 `[]` 或实际尝试的维度子集。`provided_only` 没有外部发现，`dimensions_used=[]`，主动检索耗时为 0，停止理由和限制说明只处理提供材料；故障或部分工作不补造未完成维度。`limitations` 记录简短运行级证据／覆盖限制。未知标量为 `null`，未知、空或不适用集合为 `[]`。
 
 ## 论文身份与元数据
 
@@ -53,7 +53,7 @@
 
 ## 全文
 
-`fulltext_path` 为 `null`，或 `fulltext/` 下以 `.pdf`、`.html`、`.xml` 结尾的相对路径。hash 与获取诊断放私有状态；路径只证明已登记核实的本地正文。最多 10 篇可有非空路径，不限制元数据占位条目。
+`fulltext_path` 为 `null`，或 `fulltext/` 下以 `.pdf`、`.html`、`.xml` 结尾的相对路径。hash 与获取诊断放私有状态；路径只证明已登记核实的本地正文。最多 10 篇可有非空路径，不限制元数据占位条目。**硬性体积上限：单文件最大 32 MiB（33,554,432 字节），全部公开全文总计最大 96 MiB（100,663,296 字节），超出将被宿主导入拒绝。**
 
 ## 阅读
 
@@ -105,18 +105,18 @@
 }
 ```
 
-`internal_support` 为 `supported | partially_supported | unsupported | unclear`，判断论文内部支持，不宣告外部真理。局限条目为 `{"description":"...","source":"authors|reader","evidence_locators":[]}`。
+`internal_support` 为 `supported | partially_supported | unsupported | unclear`，判断论文内部支持，不宣告外部真理。**`key_claims[].evidence_locators` 必须非空（至少引用 1 个当前阅读对象内已定义的 locator ID）。** 局限条目为 `{"description":"...","source":"authors|reader","evidence_locators":[]}`。
 
-各材料类别采用 `{"reported":true|false|null,"items":[]}`，条目为 `{"name":null,"url":null,"evidence_locators":[]}`。Reader 记录论文是否报告材料，不替链接证明当前可访问性。
+各材料类别采用 `{"reported":true|false|null,"items":[]}`，条目为 `{"name":null,"url":null,"evidence_locators":[]}`（至少提供 `name` 或有效 `url` 之一）。**约束：`reported=true` 时 `items` 至少包含 1 项；`reported=false` 时 `items` 必须为空 `[]`。** Reader 记录论文是否报告材料，不替链接证明当前可访问性。
 
-定位条目为 `{"id":"loc-1","page":null,"section":null,"element":null,"description":"..."}`，主张引用同一阅读对象内的 ID；无页码时用章节或元素。
+定位条目为 `{"id":"loc-1","page":null,"section":null,"element":null,"description":"..."}`（`page` 为整数、非空字符串或 `null`），**`id` 必须匹配 `^loc-[A-Za-z0-9._-]+$` 且在同篇阅读内唯一**，主张引用同一阅读对象内的 ID；无页码时用章节或元素。
 
-`credibility.score` 是 1–5 的整数，无可辩护判断时为 `null`：1 表示核心推断存在严重方法错配或缺乏支持；2 表示重大设计威胁；3 表示可用但有重要不确定性；4 表示主要结论有强证据；5 表示证据异常稳健、透明且内部一致。内部证据优先，期刊、机构、作者、引用和年代只是弱背景。`assessment_confidence` 为 `low | medium | high | null`，表达对该评价的信心。
+`credibility.score` 是 1–5 的整数，无可辩护判断时为 `null`：1 表示核心推断存在严重方法错配或缺乏支持；2 表示重大设计威胁；3 表示可用但有重要不确定性；4 表示主要结论有强证据；5 表示证据异常稳健、透明且内部一致。内部证据优先，期刊、机构、作者、引用和年代只是弱背景。`assessment_confidence` 为 `low | medium | high | null`（`score` 非空时 `assessment_confidence` 必填），**`credibility.rationale` 恒为非空字符串（即使 `score=null` 也必须写明原因）**。
 
 终态 Reader 失败使用相同空结构，设 `status=failed` 并加一条简短失败说明，不推断理解、主张、材料或评分；成功重试可替换失败记录。
 
-## 分工与最终不变量
+## 终态输出封包与不变量
 
-主智能体拥有任务、运行、排序、身份、元数据、预理解、全文选择和运行限制；Acquisition 返回文件和简短状态，确定性工具登记路径；Reader patch 只拥有所分配论文的 `reading`，错文隔离及清路径由合并工具完成。
+主智能体拥有任务、运行、排序、身份、元数据、预理解、全文选择和运行限制；Acquisition 返回文件和简短状态，确定性工具登记路径；Reader patch 只拥有所分配论文的 `reading`，错文隔离及清路径由合并工具完成。终态回传封包仅包含 `action`（`"finalize"`）、`completion`（`complete | limited | honest_empty`）、`limitations` 与 `workflow`（`main_agent_status`、`reader_assignments`、`finalize_status`、`finalized_at`），不含已废弃的 `acquisition_request` 或 `prototype_commit`。
 
 运行内最多 10 个不同 `paper_id` 首次分配 Reader，同文重试不新增，首次分配后的失败仍占名额。无全文论文终态必为 `not_read`；有路径论文正常终态为 `complete` 或 `failed`，若因超时或未完结而保持 `not_read`（含 `pending` Reader），须如实保留并在导入时柔和降级为 `limited`、写明缺口。元数据预理解可贡献文献图景，不能建立全文实验细节、材料事实、内部支持或可信度。

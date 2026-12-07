@@ -15,11 +15,11 @@
 | `system_operation_help` | Meta Research 自身运行或校验不兼容故障需要人介入，保留错误码与绑定。 |
 | `research_time_extension` | **正式阻塞式人类审批**：调整 Quest 规划总时长，在 `condition.time_extension` 中传当前 `budget_revision` 与正数 `requested_additional_seconds`。 |
 
-提交 `human_request.open` 时填写清晰的 `obligation`、非空 `acceptance_conditions`（1..32 条字符串数组）与 `condition`（含 `background`、`attempted_work`、`problem`、`requested_delivery`、`impact`；可选 `target-bound` 授权字段由平铺可选属性提供，系统自动派生用途与页面 `safe_response` 说明，缺失必填组合时 handler 会给出人话提示）。
+提交 `human_request.open` 时顶层必填 `effect_id`、`request_kind`、`obligation`（简短标题）、`acceptance_conditions`（1..32 条非空唯一字符串数组）与 `condition`（通用请求必填 `impact`，可选 `background`、`problem`、`requested_delivery` 与 `attempted_work`——每项为 `{"action": "...", "result": "..."}` 对象数组；`target-bound` 高风险目标授权另有专属平铺字段）。仅当 `request_kind="capability_authorization"` 时必填且独占 `required_authorization`（通用授权含 `capability`、`destination`、`duration`、`exclusions`；目标授权为 `capability="execute_high_risk_target"` + `scope`），其他 `request_kind` 必须省略该字段；续接已终态请求时才传 `predecessor_request_ref`（仅重复 `system_operation_help` 沿用前驱 `effect_id`）。缺失必填组合时 handler 会给出人话提示。
 
 **立即交回死锁红线**：**发起 `human_request.open` 前先做完所有可独立推进的工作；调用 `human_request.open` 成功挂起后必须立即结束本回合交回系统等待，严禁自行轮询。** 挂起通道仅放行协议帧、工具发现与纯只读 `effects.reconcile`（误调其他工具会被拒绝但不会吊销通道）。单 Target 受阻只挂起该 Target，其他独立 Target 继续运行。
 
-恢复或结果未知时，沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id="human_request.open", effect_id=...)` 核对回执与 `resolution`，再按 `resolution.response_ref` 调用 `human_interaction.read(entry_kind="responses", ...)` 读取完整回复及 `upload_readers` 附件（无 Quest 时同用精确 `request_ref` + `response_ref`）。正式 `disposition` 才解除等待；预算调整回执及等待计费规则见[研究预算与上下文](research-guidance.md)。
+恢复或结果未知时，沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id="human_request.open", effect_id=...)`（若属续接请求则一并传入 `predecessor_request_ref`）核对回执与 `resolution`，再按 `resolution.response_ref` 调用 `human_interaction.read(entry_kind="responses", ...)` 读取完整回复及 `upload_readers` 附件（无 Quest 时同用精确 `request_ref` + `response_ref`）。正式 `disposition` 才解除等待；预算调整回执及等待计费规则见[研究预算与上下文](research-guidance.md)。
 
 ## 人类输入、指导与材料合一
 
@@ -45,7 +45,7 @@
 | `requires_evolution` | 整体目标或完成标准需改变，启动正式目标演化（或保留待对齐状态）。 |
 | `undetermined` | 目前无法确定，说明尚缺依据与可继续工作；后续解决时须先完整重读同版原文与未决回执再传 `resolves_receipts`。 |
 
-省略 `goal_impact` 时优先看 `disposition`：若 `disposition="goal_alignment_pending"` 则持久化为 `requires_evolution`（确实尚待判断时须显式传 `goal_impact="undetermined"`）；其他 `disposition` 下对已确认 Quest 范围或历史 5 档指导保持 `undetermined`。仅当 `applies_to_work=true` 且 `needs_treatment=false` 时直接继续履行，不重复反馈；撤回指导本身不停止实验或回滚目标。子智能体（包括 `review-only` 审阅子智能体）不具有指导写入权限，所有 `human_guidance.feedback` 均由当前根亲自提交。读取或反馈结果未知时，沿原 `effect_id` 调 `effects.reconcile`。
+省略 `goal_impact` 时优先看 `disposition`：若 `disposition="goal_alignment_pending"` 则持久化为 `requires_evolution`（确实尚待判断时须显式传 `goal_impact="undetermined"`）；其他 `disposition` 下对已确认 Quest 范围或历史 5 档指导保持 `undetermined`。仅当 `applies_to_work=true` 且 `needs_treatment=false` 时直接继续履行，不重复反馈；撤回指导本身不停止实验或回滚目标。原生子智能体共享根 MCP 通道与令牌（无系统侧写隔离）；委派只读审阅子智能体时须明确限定仅做只读核验、严禁调用 `human_guidance.feedback`、`human_request.open` 或其他 MCP 写口，所有 `human_guidance.feedback` 均由当前根亲自提交。读取或反馈结果未知时，沿原 `effect_id` 调 `effects.reconcile`（对 `human_guidance.read` / `human_guidance.feedback` 可条件传入 `delivery_ref`）。
 
 ## 人类材料与研究用途
 

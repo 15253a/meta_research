@@ -30,13 +30,16 @@ from meta_research.owners.agent_runtime import PlanRuntimeBinding
 from meta_research.owners.common import canonical_hash, canonical_json
 from meta_research.research_guidance import (
     BINDING_SKILLS_ROOT, SHARED_REFERENCE_PATHS, shared_reference_resources,
-    cycle_role_skill_text, prepare_cycle_role_resources, role_skill_source,
+    cycle_role_instructions, cycle_role_skill_text, prepare_cycle_role_resources,
+    role_skill_source,
 )
 from meta_research.plan_contract import (
+    MAX_PLAN_EVIDENCE_REFS,
     MAX_PLAN_EXPERIMENT_BRIEFS,
     MAX_PLAN_OBLIGATIONS,
     PLAN_DOCUMENT_SCHEMA_REF,
     PLAN_REVIEW_SCHEMA_REF,
+    PLAN_TEXT_MAX_CHARS,
     PlanContractError,
     material_plan_hash,
     validate_plan_context_pack,
@@ -466,21 +469,23 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         )
         primary_prompt = (
             stage_position_prompt(request, "plan") + stage_replacement_prompt(request) + STAGE_CONTEXT_DELIVERY_GUIDANCE +
-            f"{_plan_skill_instructions()}\n\n"
             "Discovery pages are bounded indexes, not an exhaustive history or an adopted set. "
             "Read exact sources before citing them. "
-            "Use research_memory.stage_context.read(source=...), research_graph.questions.page, "
-            "research_graph.question_history.read, human_interaction.read, "
-            "research_graph.baselines.page, research_graph.formal_results.read, "
-            "research_graph.target_formal_results.read, "
+            "Use RG six entrypoints (research_graph.questions.page, research_graph.question_history.read, "
+            "research_graph.question_relations.read, research_graph.baselines.page, "
+            "research_graph.formal_results.read, research_graph.target_formal_results.read, "
+            "research_graph.datasets.page, research_graph.environments.page, research_graph.literature.page, "
+            "research_graph.quest_goal.read, human_interaction.read), "
+            "research_memory.stage_context.read(source=...), research_memory.research_notes.read, "
+            "research_memory.creation_basis.read, research_memory.assets.page, "
             "and research_memory.content.read to discover and read "
             "frozen stage inputs, same-Quest human input, earlier ScientificOutcome, TargetCommit, "
-            "or accepted AssetVersion relevant to this Plan. "
+            "LiteratureSnapshot, or accepted AssetVersion relevant to this Plan. "
             "Return the complete actually adopted set in selected_evidence_bindings as "
             '[{"evidence_ref": "<EvidenceRef>"}]; the assembly layer will backfill the authoritative '
             "Owner binding and align adopted TargetCommits in evidence_accounting. "
             "The source kind is TargetCommit, HumanInput, ScientificOutcome, AssetVersion or LiteratureSnapshot. "
-            "Use its evidence_ref in coverage.evidence_uses with the supported claim and support boundary. "
+            "Use its evidence_ref in coverage.evidence_uses with supported_claim, support_boundary, and contributing_idea_refs. "
             "Preserve human input scope and distinguish reported opinion from observation or assessment. "
             "evidence_accounting is required (pass null unless recording explicit "
             "considered, deferred or not_used dispositions for specific TargetCommits); each supplied item "
@@ -491,13 +496,13 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             "在当前原根中连续完成研究、独立审阅和修订后再交回最终完整候选。"
             "你是 Plan 主 Agent。进展消息可用短句说明当前工作。只在最终答复中返回 {\"plan\": ...}，其中 plan 是完整、"
             "自洽且可由 Owner 验证的 PlanDocument 候选。必须从 accepted Question "
-            "选择本 Cycle 承担的 AnswerContract obligations，逐已选 obligation 交代实际相关的 Idea 候选，只引用经过 Owner 核验的精确 EvidenceRef；按需读取 ContextPack "
-            "中的精确 EvidenceRef，并且只为 gap 形成 ExperimentBrief。不得创建 "
+            "选择本 Cycle 承担的 AnswerContract obligations，逐已选 obligation 交代实际相关的 Idea 候选，只引用经过 Owner 核验与读回的精确 EvidenceRef，并且只为 gap 形成 ExperimentBrief。不得创建 "
             "FormalPlan identity、Owner receipt、StageCommit、Bundle Run、Target、DAG、"
             "Worker 或 Provider。\n"
             "AcceptedQuestionBinding 和完整 IdeaSet 都是冻结输入；不得用 latest、"
             "猜测或搜索结果替换。system 字段（schema_ref/kind/question_ref/idea_set_ref/"
-            "context_pack_ref/answer_contract_hash）由适配器自动补全。\n"
+            "context_pack_ref/answer_contract_hash/source_bindings/gap_set/bundle_disposition/idea_trace "
+            "及 evidence_uses[].obligation_key/evidence_reuse_set）由适配器自动补全或派生。\n"
             f"{lineage}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"cycle_ref={request.cycle_ref}\n"
@@ -691,13 +696,7 @@ def _plan_skill_resources() -> dict[str, str]:
 
 
 def _plan_skill_instructions(*, binding_identity_root: str | None = None) -> str:
-    return (
-        "Role skill source: " + role_skill_source(
-            "plan_stage", binding_identity_root=binding_identity_root)
-        + "\nHarness maintains this role's research method. Read references/contract.md when "
-        "forming obligations, coverage or Briefs; read references/owner-operations.md for sources, "
-        "handoff and feedback. Resolve links relative to the source directory."
-    )
+    return cycle_role_instructions("plan", binding_identity_root=binding_identity_root)
 
 
 def _schema_template_request() -> PlanSkillRequest:
@@ -744,7 +743,7 @@ def _plan_envelope_schema(request: PlanSkillRequest) -> dict[str, object]:
 
 def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
     candidate_refs = _candidate_refs(request.accepted_idea_set)
-    text = {"type": "string", "minLength": 1}
+    text = {"type": "string", "minLength": 1, "maxLength": PLAN_TEXT_MAX_CHARS}
     # Candidate/evidence membership is request-specific and remains enforced
     # by ``validate_plan_document`` after decode.  Expanding those refs into
     # repeated enums can exceed the provider's global 1,000-enum-value budget
@@ -768,7 +767,6 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "obligation_key": text,
             "evidence_ref": evidence_ref,
             "supported_claim": text,
             "support_boundary": text,
@@ -779,7 +777,6 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
             },
         },
         "required": [
-            "obligation_key",
             "evidence_ref",
             "supported_claim",
             "support_boundary",
@@ -931,6 +928,7 @@ def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
             {"type": "null"},
             {
                 "type": "array",
+                "maxItems": MAX_PLAN_EVIDENCE_REFS,
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
@@ -971,7 +969,38 @@ def _with_derived_answer_contract_hash(
         contract = plan.get("answer_contract")
         obligations = contract.get("obligations") if isinstance(contract, dict) else None
         if isinstance(coverage, list) and all(isinstance(item, dict) for item in coverage):
-            uses = [use for item in coverage for use in item.get("evidence_uses", [])] if all(isinstance(item.get("evidence_uses"), list) for item in coverage) else None
+            normalized_coverage: list[dict[str, object]] = []
+            uses: list[dict[str, object]] | None = []
+            for item in coverage:
+                item_copy = dict(item)
+                item_uses = item_copy.get("evidence_uses")
+                item_key = item_copy.get("obligation_key")
+                if isinstance(item_uses, list):
+                    normalized_uses: list[dict[str, object]] = []
+                    for raw_use in item_uses:
+                        if isinstance(raw_use, dict):
+                            use_copy = dict(raw_use)
+                            if "obligation_key" not in use_copy:
+                                if isinstance(item_key, str) and item_key:
+                                    use_copy["obligation_key"] = item_key
+                            elif isinstance(item_key, str) and use_copy["obligation_key"] != item_key:
+                                raise PlanSkillContractError(
+                                    "plan_evidence_use_invalid",
+                                    diagnostic=(
+                                        f"coverage[{item_key!r}].evidence_uses contains mismatched "
+                                        f"obligation_key={use_copy['obligation_key']!r}."
+                                    ),
+                                )
+                            normalized_uses.append(use_copy)
+                        else:
+                            normalized_uses.append(raw_use)
+                    item_copy["evidence_uses"] = normalized_uses
+                    if uses is not None:
+                        uses.extend(normalized_uses)
+                else:
+                    uses = None
+                normalized_coverage.append(item_copy)
+            plan["coverage"] = normalized_coverage
             if uses is not None:
                 plan.setdefault("evidence_reuse_set", uses)
             gaps = [item.get("obligation_key") for item in coverage if item.get("disposition") == "gap"]
@@ -1007,11 +1036,14 @@ def _with_derived_answer_contract_hash(
             and isinstance(question_binding.get("quest_ref"), str)
             else None
         )
+        tc_remap: dict[str, str] = {}
+        assembled_bindings: list[dict[str, object]] = []
         if selected is not None:
             from meta_research.plan_evidence_assembly import (
+                _assemble_selected_evidence_binding_list_with_remap,
                 assemble_selected_evidence_binding_list,
             )
-            assembled_selected = assemble_selected_evidence_binding_list(
+            assembled_selected, tc_remap = _assemble_selected_evidence_binding_list_with_remap(
                 selected, frozen_catalog=frozen_list, quest_ref=quest_ref,
             )
             existing = source.get("selected_evidence_bindings")
@@ -1022,16 +1054,22 @@ def _with_derived_answer_contract_hash(
                 if assembled_existing != assembled_selected:
                     raise PlanSkillContractError("plan_selected_evidence_bindings_conflict")
             source["selected_evidence_bindings"] = assembled_selected
+            assembled_bindings = assembled_selected
         elif "selected_evidence_bindings" in source:
             from meta_research.plan_evidence_assembly import (
-                assemble_selected_evidence_binding_list,
+                _assemble_selected_evidence_binding_list_with_remap,
             )
-            source["selected_evidence_bindings"] = assemble_selected_evidence_binding_list(
+            assembled_bindings, tc_remap = _assemble_selected_evidence_binding_list_with_remap(
                 source["selected_evidence_bindings"],
                 frozen_catalog=frozen_list,
                 quest_ref=quest_ref,
             )
+            source["selected_evidence_bindings"] = assembled_bindings
         plan["source_bindings"] = source
+        if tc_remap:
+            from meta_research.plan_evidence_assembly import _apply_evidence_ref_remap
+
+            _apply_evidence_ref_remap(plan, tc_remap, assembled_bindings)
         if "evidence_accounting" in plan:
             from meta_research.plan_evidence_assembly import _align_evidence_accounting
 

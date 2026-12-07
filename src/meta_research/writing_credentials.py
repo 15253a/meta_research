@@ -14,6 +14,42 @@ class WritingCredentials:
     def __init__(self, data_root: Path):
         self.root = data_root / "writing-credentials"
 
+    def has_any_credentials(self, *, quest_ref: str | None = None) -> bool:
+        try:
+            if not self.root.is_dir():
+                return False
+            for path in self.root.glob("writing-*.json"):
+                if not path.is_file() or not re.fullmatch(r"writing-[a-f0-9]{32}", path.stem):
+                    continue
+                try:
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if (
+                    not isinstance(value, dict)
+                    or not all(isinstance(value.get(name), str) for name in ("quest_ref", "endpoint", "model", "api_key"))
+                ):
+                    continue
+                if quest_ref is not None and value["quest_ref"] != quest_ref:
+                    continue
+                api_key = value["api_key"]
+                model = value["model"]
+                if (
+                    not model.strip()
+                    or len(model) > 256
+                    or not 1 <= len(api_key) <= 8192
+                    or any(ord(c) < 32 or ord(c) > 126 for c in api_key)
+                ):
+                    continue
+                try:
+                    validate_content_endpoint(value["endpoint"])
+                except ValueError:
+                    continue
+                return True
+            return False
+        except OSError:
+            return False
+
     def save(self, *, quest_ref: str, endpoint: str, model: str, api_key: str,
              api_key_ref: str | None = None, restore_bound_reference: bool = False) -> str:
         validate_content_endpoint(endpoint)

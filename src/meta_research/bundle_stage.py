@@ -839,9 +839,6 @@ class BundleStageWorker:
                     proposal_receipt=pending.receipt,
                 )
             except OwnerConflict as error:
-                if error.code == "completed_strategy_cell_coverage_invalid":
-                    self._observation = BundleObservation("waiting", "bundle_strategy_incomplete")
-                    return False
                 if (
                     error.code in BASELINE_METHOD_REJECTION_FEEDBACK
                     or error.code == "target_candidate_implementation_revision_unverified"

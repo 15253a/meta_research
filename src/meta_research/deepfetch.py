@@ -2552,6 +2552,14 @@ class CodexDeepFetchAdapter:
                 )
                 if execution.get("status") == "unknown_outcome":
                     raise DeepFetchUnavailable("deepfetch_provider_reconciliation_pending")
+                if execution.get("status") == "waiting_user" or (
+                    isinstance(execution.get("results"), list)
+                    and any(
+                        isinstance(item, dict) and item.get("status") == "waiting_user"
+                        for item in execution["results"]
+                    )
+                ):
+                    raise DeepFetchUnavailable("deepfetch_acquisition_waiting_user")
                 item_proofs = _semantic_acquisition_item_proofs(
                     execution,
                     effect_id=effect_id,
@@ -2604,6 +2612,16 @@ class CodexDeepFetchAdapter:
                     raise DeepFetchUnavailable(
                         "deepfetch_provider_reconciliation_pending"
                     )
+                if execution.get("status") == "waiting_user" or (
+                    isinstance(execution.get("results"), list)
+                    and any(
+                        isinstance(item, dict) and item.get("status") == "waiting_user"
+                        for item in execution["results"]
+                    )
+                ):
+                    raise DeepFetchUnavailable(
+                        "deepfetch_acquisition_waiting_user"
+                    )
                 proofs.extend(
                     _semantic_acquisition_item_proofs(
                         execution,
@@ -2654,7 +2672,10 @@ class CodexDeepFetchAdapter:
             raise DeepFetchUnavailable(error.code, details=error.details) from error
 
     def _provided_materials(self, request: DeepFetchProviderRequest) -> list[dict]:
-        if request.creation_context_kind != "quest_initialization" or not request.accepted_material_bindings:
+        if (
+            request.creation_context_kind not in {"quest_initialization", "manual_question_creation"}
+            or not request.accepted_material_bindings
+        ):
             return []
         if self._accepted_materials is None:
             raise DeepFetchUnavailable("deepfetch_material_runtime_missing")
@@ -2690,11 +2711,11 @@ class CodexDeepFetchAdapter:
         basis = ""
         if request.scope.get("creation_basis") is not None:
             basis = (
-                "Before the first query or provided-material selection, read references/creation-basis.md "
-                "and scope.creation_basis with its exact basis_ref and expected_basis_hash via "
-                "research_memory.creation_basis.read. Follow next_offset to the end; read the necessary "
-                "source originals. Read view=literature only for an explicitly retained prior snapshot; "
-                "retain its original identity and do not count it as this request's new acquisition or reading.\n"
+                "当任务依赖已有理解、适用条件或遗传文献时，按需读取 references/creation-basis.md；"
+                "使用 scope.creation_basis 的 exact basis_ref 与 expected_basis_hash 按需调用 "
+                "research_memory.creation_basis.read（仅在确需补充上下文时继续 next_offset），"
+                "挂载宿主机材料直接按 mounted_material_references 的 source.absolute_path 读取。"
+                "仅当存在显式保留的历史文献快照时可用 view=literature 读取，并保留其原始身份。\n"
             )
         mounted_refs = request.scope.get("material_references")
         mounted_note = (
@@ -2741,7 +2762,8 @@ class CodexDeepFetchAdapter:
                      "不得探测或评价机构访问可用性，不因无机构登录等待；如实说明 OA 覆盖限制，"
                      "不得虚构机构访问失败或由此被迫降级到 OA。\n")
         elif mode == "provided_only":
-            route = ("仅核实和阅读 accepted_material_bindings 内提供的材料；不进行外部发现，"
+            route = ("仅核实和阅读 accepted_material_bindings 与 mounted_material_references 内提供的材料"
+                     "（宿主机只读路径可直读）；不进行外部发现，"
                      "不调用 OpenReview、OpenAlex、Web 或补充来源，不伪造 Web 成功、发现维度或主动检索耗时。\n")
         return (
             "你是 DeepFetch v4 main agent。以下内联的是本次正式安装的完整 Skill；无需重复读取正文，"
@@ -4179,13 +4201,11 @@ def _validate_final_envelope_shape(value: dict[str, object]) -> None:
         set(value)
         != {
             "action",
-            "acquisition_request",
             "completion",
             "limitations",
             "workflow",
         }
         or value.get("action") != "finalize"
-        or value.get("acquisition_request") is not None
     ):
         raise DeepFetchUnavailable("codex_deepfetch_output_invalid")
 
@@ -4431,10 +4451,16 @@ def _import_v4_public_artifacts(
         or isinstance(run.get("active_search_elapsed_seconds"), bool)
         or cast(float, run.get("active_search_elapsed_seconds")) < 0
         or not isinstance(dimensions, list)
+        or any(
+            not isinstance(value, str)
+            or value not in {"text_queries", "literature_roles", "citation_graph"}
+            for value in dimensions
+        )
+        or len(set(dimensions)) != len(dimensions)
         or (
             (dimensions != [] or run.get("active_search_elapsed_seconds") != 0)
             if literature_access_mode == "provided_only" else
-            not {"text_queries", "literature_roles", "citation_graph"}.issubset(set(dimensions))
+            False
         )
         or not isinstance(run.get("stopping_reason"), str)
         or not run.get("stopping_reason")
@@ -4443,7 +4469,6 @@ def _import_v4_public_artifacts(
 
     workflow = envelope.get("workflow")
     if not isinstance(workflow, dict) or set(workflow) != {
-        "prototype_commit",
         "main_agent_status",
         "reader_assignments",
         "finalize_status",
@@ -4457,8 +4482,7 @@ def _import_v4_public_artifacts(
         raise DeepFetchUnavailable("deepfetch_workflow_evidence_invalid") from error
     assignments = workflow.get("reader_assignments")
     if (
-        workflow.get("prototype_commit") != DEEPFETCH_PROTOTYPE_COMMIT
-        or workflow.get("main_agent_status") != "complete"
+        workflow.get("main_agent_status") != "complete"
         or workflow.get("finalize_status") != "passed"
         or parsed_finalized_at.tzinfo is None
         or parsed_finalized_at.utcoffset() is None
@@ -4646,8 +4670,13 @@ def _import_v4_public_artifacts(
                     raise DeepFetchUnavailable("deepfetch_reader_evidence_invalid")
                 pending_readers.append(paper_id)
             else:
+                expected_reading_status = (
+                    "failed"
+                    if assignment.get("status") in {"failed", "file_invalid", "paper_mismatch"}
+                    else assignment.get("status")
+                )
                 if (
-                    assignment.get("status") != reading_status
+                    expected_reading_status != reading_status
                     or reading_status not in {"complete", "failed"}
                 ):
                     raise DeepFetchUnavailable("deepfetch_reader_evidence_invalid")
@@ -4784,14 +4813,6 @@ def _import_v4_public_artifacts(
         auto_limitations.append(
             f"部分全文阅读任务尚未终结（pending Reader）：{', '.join(pending_readers)}"
         )
-    if (
-        literature_access_mode != "provided_only"
-        and web_evidence is not None
-        and web_evidence.get("fetch_event_count", 0) == 0
-    ):
-        auto_limitations.append(
-            "网页读取未核实（本次运行未观测到成功的网页抓取事件）"
-        )
     limitations = tuple(
         dict.fromkeys([*ledger_limitations, *raw_limitations, *auto_limitations]).keys()
     )
@@ -4816,6 +4837,15 @@ def _import_v4_public_artifacts(
         raise DeepFetchUnavailable("deepfetch_limited_result_limit_missing")
     if completion == "honest_empty" and not limitations:
         raise DeepFetchUnavailable("deepfetch_empty_result_limit_missing")
+    if literature_access_mode != "provided_only":
+        if completion == "complete" and not {
+            "text_queries",
+            "literature_roles",
+            "citation_graph",
+        }.issubset(set(dimensions)):
+            raise DeepFetchUnavailable("deepfetch_papers_v4_invalid")
+        if completion == "limited" and not dimensions:
+            raise DeepFetchUnavailable("deepfetch_papers_v4_invalid")
     prototype_evidence = {
         "schema_ref": DEEPFETCH_PROTOTYPE_EVIDENCE_SCHEMA,
         "prototype_commit": DEEPFETCH_PROTOTYPE_COMMIT,
@@ -5383,7 +5413,6 @@ def _deepfetch_output_schema() -> dict[str, object]:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "prototype_commit": {"type": "string", "const": DEEPFETCH_PROTOTYPE_COMMIT},
             "main_agent_status": {
                 "type": "string",
                 "enum": ["running", "complete"],
@@ -5405,7 +5434,6 @@ def _deepfetch_output_schema() -> dict[str, object]:
             },
         },
         "required": [
-            "prototype_commit",
             "main_agent_status",
             "reader_assignments",
             "finalize_status",
@@ -5417,7 +5445,6 @@ def _deepfetch_output_schema() -> dict[str, object]:
         "additionalProperties": False,
         "properties": {
             "action": {"type": "string", "const": "finalize"},
-            "acquisition_request": {"type": "null"},
             "completion": {
                 "description": _DEEPFETCH_COMPLETION_RULES,
                 "type": "string",
@@ -5432,7 +5459,6 @@ def _deepfetch_output_schema() -> dict[str, object]:
         },
         "required": [
             "action",
-            "acquisition_request",
             "completion",
             "limitations",
             "workflow",

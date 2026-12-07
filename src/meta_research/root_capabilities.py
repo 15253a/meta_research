@@ -19,7 +19,7 @@ from meta_research.system_prompt import RESEARCH_SYSTEM_PROMPT, research_system_
 from meta_research.research_guidance import (
     BINDING_SKILLS_ROOT,
     shared_reference_bundle_hash, shared_reference_instructions, cycle_role_instructions,
-    target_role_reference_hash,
+    skills_location, target_role_reference_hash,
 )
 from meta_research.resource_preparation import prepared_resource, resource_preparation
 
@@ -76,6 +76,29 @@ ACQUISITION_SYSTEM_PROMPT = (
     "收到回应后先沿原 effect_id 调用 effects.reconcile(operation_id='human_request.open', effect_id=...) 对账、读取回应再接续。"
     "结果未知先对账，已取得文件不重复下载。普通笔记保存适用条件与失败弯路，凭据不进入笔记。"
 )
+
+DEEPFETCH_SYSTEM_PROMPT = (
+    "你负责 DeepFetch v4 文献证据梳理。按宿主确认的 literature_access_mode、请求范围与内联 Skill 自主完成发现、"
+    "台账维护（scripts/papers.py）、全文获取（agent_runtime.acquisition.request）、独立 Reader 分派与 summary.md 综合。"
+    "区分元数据线索、已获取未读、Reader 完成理解与暂定推断；不越过独立 Reader 伪造全文结论，不擅自建题。"
+    "遇到登录、验证码或缺失条件阻断必须挂起整会话时，调用 human_request.open 求助并立即让出控制权；"
+    "human_request.open 或 agent_runtime.acquisition.request 等有副作用调用超时或结果未知时，"
+    "一律沿原 effect_id 调用 effects.reconcile 核实，不盲目重发。"
+    "仅在权限与证据完全具备时标记 complete；存在缺口、未读或 pending Reader 时如实标记 limited 或 honest_empty。"
+)
+
+
+def _deepfetch_shared_reference_instructions(
+    *, binding_identity_root: str | None = None
+) -> str:
+    reference_root = skills_location(binding_identity_root=binding_identity_root)
+    return (
+        f"Shared reference root: {reference_root}\n"
+        "公共参考中的 references/... 相对此安装目录；文件内链接相对该文件。"
+        "仅履行 DeepFetch 角色及当前授权范围内的职责。\n"
+        "- **需要人协助或处理挂起恢复**：读取 `references/human-guidance.md` 的主动求助与回执对账部分。\n"
+        "- **宿主机直读与材料保管边界**：读取 `references/materials-and-custody.md` 的直读与保管部分。"
+    )
 
 # This is an availability floor, not a per-turn usage checklist.  A Root may
 # choose none of these tools in a turn and still have a conforming launch.
@@ -240,6 +263,7 @@ class RootCapabilityProfile:
             "research_system_prompt_hash": canonical_hash({
                 "prompt": RESEARCH_SYSTEM_PROMPT,
                 "acquisition_prompt": ACQUISITION_SYSTEM_PROMPT,
+                "deepfetch_prompt": DEEPFETCH_SYSTEM_PROMPT,
                 "references": shared_reference_bundle_hash(),
                 "index": _shared_reference_index_hash(),
             }),
@@ -281,11 +305,19 @@ class RootCapabilityProfile:
             "developer_instructions=" + json.dumps(
                 (ACQUISITION_SYSTEM_PROMPT + f"\n本回合输出语言：{output_language}。"
                  + ("直接使用英文" if output_language == "en" else "直接使用中文")
-                 + "说明获取结果与待办；委派时传递同一语言要求，保留原文、代码和准确标识。"
+                 + "说明获取结果与待办；委派时传递同一语言要求，保留原文、代码和准确标识。\n\n"
+                 + shared_reference_instructions(self.root_kind)
                  if self.root_kind == "acquisition"
-                 else research_system_prompt(output_language)) + "\n\n"
-                + shared_reference_instructions(self.root_kind) + "\n\n"
-                + cycle_role_instructions(self.root_kind), ensure_ascii=False
+                 else (
+                     DEEPFETCH_SYSTEM_PROMPT + f"\n本回合输出语言：{output_language}。"
+                     + ("直接使用英文" if output_language == "en" else "直接使用中文")
+                     + "撰写面向用户的综述、进度与局限说明；委派时传递同一语言要求，保留原文、代码和准确 paper_id。\n\n"
+                     + _deepfetch_shared_reference_instructions()
+                     if self.root_kind == "deepfetch"
+                     else research_system_prompt(output_language) + "\n\n"
+                     + shared_reference_instructions(self.root_kind) + "\n\n"
+                     + cycle_role_instructions(self.root_kind)
+                 )), ensure_ascii=False
             ),
         )
 
@@ -469,8 +501,14 @@ def _shared_reference_index_hash() -> str:
     # copies under different real prefixes bind the same profile.  The model
     # still receives the actual readable absolute path through codex_arguments.
     return canonical_hash({
-        "navigation": {kind: shared_reference_instructions(
-            kind, binding_identity_root=BINDING_SKILLS_ROOT) for kind in ROOT_AGENT_KINDS},
+        "navigation": {
+            kind: (
+                _deepfetch_shared_reference_instructions(binding_identity_root=BINDING_SKILLS_ROOT)
+                if kind == "deepfetch"
+                else shared_reference_instructions(kind, binding_identity_root=BINDING_SKILLS_ROOT)
+            )
+            for kind in ROOT_AGENT_KINDS
+        },
         "role_methods": {kind: cycle_role_instructions(
             kind, binding_identity_root=BINDING_SKILLS_ROOT) for kind in ROOT_AGENT_KINDS},
         "target_references": target_role_reference_hash(),

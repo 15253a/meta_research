@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 import pytest
 
-from meta_research import bundle_contract, bundle_output_assembly, idea_contract, plan_contract, reasoning_contract
+from meta_research import bundle_contract, bundle_output_assembly, creation_basis, idea_contract, plan_contract, reasoning_contract
 from meta_research import bundle_skill, idea_skill, plan_skill, reasoning_skill, target_execution_contract, target_run_finalizer
 from meta_research.composition import OperatorAttestedPowerInhibitor, build_production_runtime
 from meta_research.creation_inputs import CreationAnchor
@@ -58,6 +58,9 @@ _GATE_C_FILES = {
     "bundle": SKILLS_ROOT / "bundle_stage/references/contract.md",
     "target": SKILLS_ROOT / "target-execution/references/formal-work.md",
     "reasoning": SKILLS_ROOT / "reasoning_stage/references/contract.md",
+    "first_creation_understanding": SKILLS_ROOT / "first_creation/references/context-contract.md",
+    "first_creation_reassessment": SKILLS_ROOT / "first_creation/references/source-evidence.md",
+    "first_creation_revision": SKILLS_ROOT / "first_creation/references/literature-corrections.md",
 }
 
 
@@ -334,6 +337,20 @@ def test_gate_b2_markdown_backticked_tools_exist_and_main_skills_within_role_gra
                 continue
             assert tok in allowed_role, f"{skill_path.relative_to(SKILLS_ROOT)} references {tok} outside {role} grant"
 
+    # P2-10: Extend Gate B2 permission boundary check to first_creation/references/*.md.
+    creation_ref_allowed = grants["creation"] | {
+        "tools.call",
+        "research_memory.creation_basis.read",
+        "research_memory.content.read",
+    }
+    for ref_path in sorted((SKILLS_ROOT / "first_creation/references").glob("*.md")):
+        for tok in _extract_inline_tools(ref_path.read_text(encoding="utf-8")):
+            if tok.endswith(".*"):
+                continue
+            assert tok in creation_ref_allowed, (
+                f"{ref_path.relative_to(SKILLS_ROOT)} references {tok} outside creation reference grant"
+            )
+
 
 def test_gate_b3_markdown_retired_terms_and_per_op_reconcile_zero() -> None:
     hits: list[str] = []
@@ -399,6 +416,90 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         context_pack_hash=plan_req.context_pack_hash,
         accepted_idea_set=plan_req.accepted_idea_set,
         evidence_by_ref={},
+        evidence_reference_revision=0,
+    )
+
+    # P2-10 / P0-11: Non-empty evidence_uses without wire obligation_key passes schema, backfill, and validator.
+    plan_with_uses = json.loads(json.dumps(plan_raw))
+    ev_ref = "evidence_" + ("a" * 32)
+    tc_ref = "target_commit_" + ("b" * 32)
+    av_ref = "asset_version_" + ("c" * 32)
+    plan_with_uses["plan"]["selected_evidence_bindings"] = [
+        {"evidence_ref": ev_ref}
+    ]
+    plan_with_uses["plan"]["coverage"][0]["disposition"] = "gap"
+    plan_with_uses["plan"]["coverage"][0]["evidence_uses"] = [
+        {
+            "evidence_ref": ev_ref,
+            "supported_claim": "Baseline commit supports primary check.",
+            "support_boundary": "Single dataset split only.",
+            "contributing_idea_refs": ["__idea_ref__"],
+        }
+    ]
+    ev_catalog_entry = {
+        "schema_ref": "meta-research/evidence-ref/v1",
+        "evidence_ref": ev_ref,
+        "asset_version_ref": av_ref,
+        "asset_ref": "asset_" + ("d" * 32),
+        "content_hash": "1" * 64,
+        "manifest_hash": "2" * 64,
+        "target_commit_root_ref": tc_ref,
+        "provenance_closure_refs": ["t-1", "run-1", "ea-1"],
+        "capabilities": ["result"],
+        "eligibility_token_ref": "cur:1",
+        "integrity_receipt_ref": "int:1",
+        "availability_receipt_ref": "int:1",
+        "currentness_receipt_ref": "cur:1",
+        "asset_receipt": {
+            "status": "accepted",
+            "issuer": "research_memory",
+            "kind": "asset_acceptance",
+            "receipt_ref": "int:1",
+            "subject_ref": av_ref,
+            "payload_hash": "3" * 64,
+        },
+        "role_ref": f"role:{tc_ref}",
+        "role_receipt": {
+            "status": "accepted",
+            "issuer": "research_graph",
+            "kind": "asset_role_acceptance",
+            "receipt_ref": "cur:1",
+            "subject_ref": f"role:{tc_ref}",
+            "payload_hash": "4" * 64,
+        },
+    }
+    plan_req_with_ev = replace(
+        plan_req,
+        context_pack={
+            **plan_req.context_pack,
+            "evidence_catalog": [ev_catalog_entry],
+        },
+        context_pack_hash=canonical_hash(
+            {
+                **plan_req.context_pack,
+                "evidence_catalog": [ev_catalog_entry],
+            }
+        ),
+    )
+    plan_schema_with_ev = plan_skill._compile_codex_output_schema(
+        plan_skill._plan_envelope_schema(plan_req_with_ev)
+    )
+    Draft202012Validator(plan_schema_with_ev).validate(plan_with_uses)
+    plan_assembled_with_ev = plan_skill._with_derived_answer_contract_hash(
+        plan_with_uses["plan"], plan_req_with_ev
+    )
+    assert (
+        plan_assembled_with_ev["coverage"][0]["evidence_uses"][0]["obligation_key"]
+        == plan_assembled_with_ev["coverage"][0]["obligation_key"]
+    )
+    plan_contract.validate_plan_document(
+        plan_assembled_with_ev,
+        question_ref=plan_req_with_ev.question_ref,
+        idea_set_ref=plan_req_with_ev.idea_set_ref,
+        context_pack_ref=plan_req_with_ev.context_pack_ref,
+        context_pack_hash=plan_req_with_ev.context_pack_hash,
+        accepted_idea_set=plan_req_with_ev.accepted_idea_set,
+        evidence_by_ref={ev_ref: ev_catalog_entry},
         evidence_reference_revision=0,
     )
 
@@ -557,6 +658,35 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         frozen_evidence_closure=list(reasoning_req.frozen_evidence_closure),
         frozen_research_context=reasoning_req.context_pack["research_context"],
     )
+
+    # P2-10 / P0-21: insufficient_evidence permits support_scope: [] through wire schema + contract.
+    reasoning_empty_scope = json.loads(json.dumps(reasoning_raw))
+    if "provider_output" in reasoning_empty_scope:
+        reasoning_empty_scope["provider_output"]["scientific_outcome"]["disposition"] = "insufficient_evidence"
+        reasoning_empty_scope["provider_output"]["scientific_outcome"]["support_scope"] = []
+    else:
+        reasoning_empty_scope["scientific_outcome"]["disposition"] = "insufficient_evidence"
+        reasoning_empty_scope["scientific_outcome"]["support_scope"] = []
+    Draft202012Validator(reasoning_schema).validate(reasoning_empty_scope)
+    r_unwrapped = idea_skill._unwrap_codex_root_output(reasoning_empty_scope, raw_reasoning_schema)
+    r_decoded = idea_skill._decode_codex_provider_output(r_unwrapped, raw_reasoning_schema)
+    r_assembled = reasoning_skill._assemble_reasoning_output(reasoning_req, r_decoded)
+    reasoning_contract.validate_reasoning_stage_output(
+        r_assembled,
+        frozen_evidence_closure=list(reasoning_req.frozen_evidence_closure),
+        frozen_research_context=reasoning_req.context_pack["research_context"],
+    )
+
+    # 6. P2-10: First Creation Gate C examples (lightweight understanding, reassessment, lightweight revision).
+    Draft202012Validator(
+        creation_basis.understanding_schema(references=True, lightweight=True)
+    ).validate(_extract_gate_c_example("first_creation_understanding"))
+    Draft202012Validator(creation_basis.reassessment_schema()).validate(
+        _extract_gate_c_example("first_creation_reassessment")
+    )
+    Draft202012Validator(
+        creation_basis.revision_schema(references=True, lightweight=True)
+    ).validate(_extract_gate_c_example("first_creation_revision"))
 
 
 def test_gate_c_reasoning_turn1_developer_instructions_include_d25_s11() -> None:

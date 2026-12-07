@@ -150,7 +150,8 @@ def companion_reference_instructions(
             + "\nCreation role source: "
             + skills_location("first_creation", "SKILL.md", binding_identity_root=binding_identity_root)
             + "\n按本次业务分支读取并遵循相应主指导：日常交流及独立写作使用 Companion；"
-            "创建理解、重评、首题单会话生成及 manual_question_creation 使用 first_creation 与相应上下文合同。"
+            "创建理解、重评、首题单会话生成及 manual_question_creation 仅读取 first_creation 主文件按分支执行"
+            "（常规首次摸底跳过参考文档、浅层快扫目录与入口说明后直接收敛；仅在重评、文献综合或 manual 窗口按条件读取对应参考）。"
             "解释系统运行、阶段成果或时间线摘要时，先从 Companion role source 读取当前主指导，"
             "再按其中入口核对相关流程规则和研究事实。"
             "续轮或压缩后缺少适用规则时从这些准确入口恢复；始终使用本次实际提供的响应 schema，"
@@ -182,8 +183,8 @@ def shared_reference_instructions(
             "公共参考中的 references/... 相对此安装目录；文件内链接相对该文件。"
             "已有完整且有效的正文直接使用；按需读取与指定获取有关的部分。"
             "原件不可读时如实报告，不以其他版本替代。\n"
-            "- 需要人协助访问或收到回应时，读取 references/human-guidance.md 的正式求助、回执与回应部分。\n"
-            "- 接收全文、核实文件、交付或整理持久工作区时，读取 references/materials-and-custody.md 的材料保管部分。"
+            "- 需要人协助访问或收到回应时，读取 references/human-guidance.md 的「主动发起与接续 HumanRequest」部分。\n"
+            "- 接收全文、核实文件、交付或整理持久工作区时，读取 references/materials-and-custody.md 的「文档与读取位置」与「当前工作目录与回复材料」部分（无 Quest 时不具备 research_memory.content.read，仅可凭精确 request_ref + response_ref 经 human_interaction.read 读取回应；Acquisition 不具备 research_memory.assets.intake）。"
         )
     elif root_kind == "companion":
         purposes["cycle-work.md"] = ("解释阶段职责、跳过、轮次接续或目标变化", "理解研究流程，实际执行仍由对应研究角色承担")

@@ -60,17 +60,30 @@ class DeepFetchAcceptedMaterials:
         self.human = human_collaboration
         self.memory = research_memory
 
-    def _current(self, context):
+    def _current(self, context, *, allow_manual_question: bool = False):
         scope = self.runtime.verify_root_agent_runtime_scope(
             root_kind=context.root_kind, run_ref=context.run_ref, attempt_ref=context.attempt_ref,
             root_session_ref=context.root_session_ref, fence_ref=context.fence_ref,
             runtime_binding_hash=context.capability_binding_hash)
-        if context.root_kind != "deepfetch" or scope.get("quest_ref"):
+        if context.root_kind != "deepfetch":
+            raise OwnerConflict("content_quest_scope_required")
+        if not allow_manual_question and scope.get("quest_ref"):
             raise OwnerConflict("content_quest_scope_required")
         run = self.runtime.query_deepfetch_run_by_ref(context.run_ref)
         request = self.human.query_deepfetch_request(run.request_ref)
-        if request is None or request.creation_context_kind != "quest_initialization":
+        allowed_kinds = (
+            {"quest_initialization", "manual_question_creation"}
+            if allow_manual_question
+            else {"quest_initialization"}
+        )
+        if request is None or request.creation_context_kind not in allowed_kinds:
             raise OwnerConflict("content_source_unbound")
+        if (
+            allow_manual_question
+            and request.creation_context_kind == "manual_question_creation"
+            and scope.get("quest_ref") != request.quest_ref
+        ):
+            raise OwnerConflict("content_quest_scope_required")
         return request
 
     def _asset(self, binding):
@@ -94,11 +107,36 @@ class DeepFetchAcceptedMaterials:
         return self.memory.read_asset_content_page(asset.version_ref,
             **{key: value for key, value in arguments.items() if key not in {"source_ref", "version_ref"}})
 
+    def try_read_manual_material(self, context, arguments):
+        """Serve accepted manual-window materials for an in-Quest manual DeepFetch run."""
+        if context.root_kind != "deepfetch" or "source_quest_ref" in arguments:
+            return None
+        scope = self.runtime.verify_root_agent_runtime_scope(
+            root_kind=context.root_kind, run_ref=context.run_ref, attempt_ref=context.attempt_ref,
+            root_session_ref=context.root_session_ref, fence_ref=context.fence_ref,
+            runtime_binding_hash=context.capability_binding_hash)
+        run = self.runtime.query_deepfetch_run_by_ref(context.run_ref)
+        request = self.human.query_deepfetch_request(run.request_ref)
+        if request is None or request.creation_context_kind != "manual_question_creation":
+            return None
+        if scope.get("quest_ref") != request.quest_ref:
+            raise OwnerConflict("content_quest_scope_required")
+        source, version = arguments.get("source_ref"), arguments.get("version_ref")
+        if source != version:
+            return None
+        binding = next((item for item in request.accepted_material_bindings
+                        if item["version_ref"] == version), None)
+        if binding is None:
+            return None
+        asset = self._asset(binding)
+        return self.memory.read_asset_content_page(asset.version_ref,
+            **{key: value for key, value in arguments.items() if key not in {"source_ref", "version_ref"}})
+
     def prepare(self, request, workspace_root):
         context = SemanticCallContext(request.run_ref, request.attempt_ref, request.root_session_ref,
             request.fence_ref, canonical_hash(request.runtime_binding.as_dict()),
             "deepfetch", "primary", "research_memory.content.read")
-        current = self._current(context)
+        current = self._current(context, allow_manual_question=True)
         if (current.request_ref != request.request_ref
                 or current.accepted_material_bindings != request.accepted_material_bindings):
             raise OwnerConflict("content_source_unbound")

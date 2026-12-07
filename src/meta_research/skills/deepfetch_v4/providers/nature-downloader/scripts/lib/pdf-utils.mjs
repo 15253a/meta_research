@@ -15,7 +15,7 @@ import { evalJs } from "./cdp-utils.mjs";
 import { STATUS } from "./status-codes.mjs";
 import { classifyFullTextContent } from "./provider-utils.mjs";
 
-const DEFAULT_MAX_BYTES = 200 * 1024 * 1024; // 200 MB guard
+const DEFAULT_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB DeepFetch per-file guard
 const DEFAULT_CHUNK = 1048576; // 1 MB per base64 round-trip
 
 /**
@@ -63,11 +63,18 @@ export async function fetchToBuffer(
   const raw = await evalJs(proxy, target, js, 120000);
   const meta = JSON.parse(raw || "{}");
 
+  if (meta.err === "pdf_too_large") {
+    return {
+      ok: false,
+      status: "missing",
+      err: STATUS.PDF_TOO_LARGE,
+      size: meta.size,
+      maxBytes,
+      varName,
+    };
+  }
   if (!meta.ok || !meta.size) {
     return { ok: false, err: meta.err || "empty response", varName };
-  }
-  if (meta.err === "pdf_too_large") {
-    return { ok: false, err: STATUS.PDF_TOO_LARGE, size: meta.size, varName };
   }
   if (requirePdf) {
     const headBytes = meta.head || [];
@@ -145,7 +152,13 @@ export async function streamToDisk(
  */
 export async function fetchToFile(proxy, target, url, outPath, { onProgress, maxBytes } = {}) {
   const meta = await fetchToBuffer(proxy, target, url, { requirePdf: true, maxBytes });
-  if (!meta.ok) return { ok: false, err: meta.err };
+  if (!meta.ok) {
+    return {
+      ok: false,
+      err: meta.err,
+      ...(meta.status ? { status: meta.status, size: meta.size, maxBytes: meta.maxBytes } : {}),
+    };
+  }
   const res = await streamToDisk(
     proxy,
     target,
@@ -164,7 +177,13 @@ export async function fetchToFile(proxy, target, url, outPath, { onProgress, max
  */
 export async function fetchAnyToFile(proxy, target, url, outPath, { onProgress, maxBytes, rejectHtml = false } = {}) {
   const meta = await fetchToBuffer(proxy, target, url, { requirePdf: false, maxBytes });
-  if (!meta.ok) return { ok: false, err: meta.err };
+  if (!meta.ok) {
+    return {
+      ok: false,
+      err: meta.err,
+      ...(meta.status ? { status: meta.status, size: meta.size, maxBytes: meta.maxBytes } : {}),
+    };
+  }
   if (shouldRejectHtmlResponse(meta, rejectHtml)) {
     await evalJs(proxy, target, `delete window['${meta.varName}']`).catch(() => {});
     return { ok: false, err: "HTML response rejected" };
@@ -191,7 +210,13 @@ export async function fetchAnyToFile(proxy, target, url, outPath, { onProgress, 
 
 export async function fetchNativeToFile(proxy, target, url, outPath, { allowedFormats = ["caj", "html", "jats_xml"], onProgress, maxBytes } = {}) {
   const meta = await fetchToBuffer(proxy, target, url, { requirePdf: false, maxBytes });
-  if (!meta.ok) return { ok: false, err: meta.err };
+  if (!meta.ok) {
+    return {
+      ok: false,
+      err: meta.err,
+      ...(meta.status ? { status: meta.status, size: meta.size, maxBytes: meta.maxBytes } : {}),
+    };
+  }
   const classification = classifyFullTextContent({ contentType: meta.contentType, head: meta.head });
   if (!classification.valid || !allowedFormats.includes(classification.format)) {
     await evalJs(proxy, target, `delete window['${meta.varName}']`).catch(() => {});

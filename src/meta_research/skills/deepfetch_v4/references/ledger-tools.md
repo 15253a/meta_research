@@ -16,15 +16,20 @@ python3 "$DEEPFETCH_ROOT/scripts/papers.py" init \
 
 ## 全文与 Reader
 
-对已核实的 Acquisition 结果登记正文：
+对已核实的 Acquisition 结果登记正文，或记录获取失败：
 
 ```bash
 python3 "$DEEPFETCH_ROOT/scripts/papers.py" register-fulltext \
-  --out-dir "$OUTPUT_DIR" --paper-id "openalex:W123" \
+  --out-dir "$OUTPUT_DIR" --paper-id "openalex:W123@<12hex>" \
   --file "/absolute/provider/result.pdf"
+
+python3 "$DEEPFETCH_ROOT/scripts/papers.py" record-failure \
+  --out-dir "$OUTPUT_DIR" --paper-id "openalex:W123@<12hex>" \
+  --code "oa_not_found" --detail "不含凭据的简短失败原因" \
+  [--material-limitation "可选：写入 papers.json 的运行级局限"]
 ```
 
-单次运行最多登记 10 篇不同论文的全文；额外发现仍可作为元数据占位。替换同篇已登记／分配论文的文件不另占名额，首次 Reader 分配后的名额规则见[角色契约](agents.md)。
+`--paper-id` 必须**原样复制** `papers.py upsert` 返回的完整带 `@<12hex>` 版本哈希的 ID（不可省略后缀）；`record-failure` 用于 Acquisition 返回 `missing` 或获取失败时登记私有失败记录，并按需附加 `--material-limitation`。单次运行最多登记 10 篇不同论文的全文；额外发现仍可作为元数据占位。替换同篇已登记／分配论文的文件不另占名额，首次 Reader 分配后的名额规则见[角色契约](agents.md)。
 
 ```bash
 python3 "$DEEPFETCH_ROOT/scripts/papers.py" prepare-readers \
@@ -45,8 +50,8 @@ python3 "$DEEPFETCH_ROOT/scripts/papers.py" finalize --out-dir "$OUTPUT_DIR" \
   --literature-access-mode "$LITERATURE_ACCESS_MODE"
 ```
 
-`validate` 检查进行中的稀疏台账；`validate --final` 只检查最终门槛，不清理。仅调试或需恢复时给 `finalize` 添加 `--keep-debug-state`。完成条件是公开文件与阅读状态一致、引用可解析，工具校验通过；命令成功不替代综述内容核查。
+`validate` 检查进行中的稀疏台账；`validate --final` 只检查最终门槛，不清理。**宿主正式运行终态严禁给 `finalize` 传递 `--keep-debug-state`**：宿主导入器严格校验公开根目录仅含 `{"papers.json", "summary.md", "fulltext"}`，保留 `.deepfetch/` 会导致整包导入被拒（`deepfetch_public_artifacts_invalid`）；`--keep-debug-state` 仅限离线本地调试。完成条件是公开文件与阅读状态一致、引用可解析，工具校验通过；命令成功不替代综述内容核查。
 
-`LITERATURE_ACCESS_MODE` 使用本请求宿主确认的有效模式。`provided_only` 校验要求 `dimensions_used=[]`、`active_search_elapsed_seconds=0`，不要求不存在的外部检索概念或发现维度；外部发现模式仍保持三维检索要求。宿主导入独立使用已核验模式，不信任模型自行选择校验模式。
+`LITERATURE_ACCESS_MODE` 使用本请求宿主确认的有效模式。`provided_only` 校验要求 `dimensions_used=[]`、`active_search_elapsed_seconds=0`，不要求不存在的外部检索概念或发现维度。外部发现模式按最终完成态区分要求：`complete` 须记录全部 3 个维度（`text_queries`、`literature_roles`、`citation_graph`）；`limited` 允许记录实际开展的非空维度子集（至少 1 维，不强制凑齐 3 维）；`honest_empty` 允许 `[]` 或实际尝试过的子集。宿主导入独立使用已核验模式，不信任模型自行选择校验模式。
 
 根据覆盖与研究价值决定完成发现时，调用 `update-run --stopping-reason "实际理由"`，用重复的 `--freeze-paper-id` 指明仍在获取的目标；工具同时冻结已登记全文及已分配 Reader 的论文。`--elapsed` 如实记录累计用时，允许超出建议预算，经过时间本身不冻结目标。记录停止理由后只允许冻结目标完成获取／阅读或同文重试，不允许扩展冻结集合、晋升候补或新增发现条目。纯等人不增加 `--elapsed`。

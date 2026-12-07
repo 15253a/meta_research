@@ -1314,3 +1314,26 @@ def test_candidate_completion_requires_nonempty_milestone_basis() -> None:
             _scientific_outcome(),
             candidate_completion=completion,
         )
+
+
+def test_insufficient_evidence_allows_empty_support_scope() -> None:
+    outcome = _scientific_outcome("insufficient_evidence")
+    outcome["support_scope"] = []
+    assert validate_scientific_outcome(
+        outcome,
+        frozen_evidence_closure=_literature_closure(),
+        frozen_research_context=_research_context(),
+    )
+
+    for non_insufficient in ("affirmed", "denied", "uncertain"):
+        bad = _scientific_outcome(non_insufficient)
+        bad["support_scope"] = []
+        with pytest.raises(
+            ReasoningContractError,
+            match="scientific_outcome_support_scope_invalid",
+        ):
+            validate_scientific_outcome(
+                bad,
+                frozen_evidence_closure=_literature_closure(),
+                frozen_research_context=_research_context(),
+            )

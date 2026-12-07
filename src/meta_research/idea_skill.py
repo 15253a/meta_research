@@ -95,7 +95,8 @@ from meta_research.owners.agent_runtime import IdeaRuntimeBinding
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.research_guidance import (
     BINDING_SKILLS_ROOT, SHARED_REFERENCE_PATHS, shared_reference_resources,
-    cycle_role_skill_text, prepare_cycle_role_resources, role_skill_source,
+    cycle_role_instructions, cycle_role_skill_text, prepare_cycle_role_resources,
+    role_skill_source,
 )
 from meta_research.provider_supervisor import (
     CODEX_SUPERVISOR_REQUEST_SCHEMA_V2,
@@ -1898,7 +1899,6 @@ class CodexIdeaSkillAdapter:
     def generate_draft(self, request: IdeaSkillRequest) -> IdeaSkillDraft:
         if not idea_bindings_compatible(request.runtime_binding, self.runtime_binding()):
             raise IdeaSkillUnavailable("idea_runtime_binding_drift")
-        skill = _idea_skill_instructions()
         lineage = _idea_owner_rejection_prompt(request)
         goal_guidance = (
             "当前 Quest Goal 是本请求冻结的有效版本，可被新证据质疑；"
@@ -1908,13 +1908,15 @@ class CodexIdeaSkillAdapter:
         )
         primary_prompt = (
             stage_position_prompt(request, "idea") + stage_replacement_prompt(request) + STAGE_CONTEXT_DELIVERY_GUIDANCE +
-            f"{skill}\n\n"
             "你是 Idea 主 Agent。完成独立审阅与修订后，只在最终答复中返回 {\"outcome\": ...}，"
             "其中 outcome 是完整 IdeaSet 或 NoViableCandidate（outcome.kind 写结果种类，"
             "outcome.payload 写其余字段；仍有值得 Plan 推进的候选时交回 IdeaSet，均不可行时交回 NoViableCandidate）。"
-            "不得创建 Question、Plan、Run、receipt、selected Idea 或 StageCommit；需要检索材料时通过 "
-            "research_memory.stage_context.read / research_memory.content.read 读取，并在 evidence_boundary "
-            "中引用精确 asset version refs（合计最多100）。"
+            "不得创建 Question、Plan、Run、receipt、selected Idea 或 StageCommit；需要检索材料时按需通过 "
+            "RG 六入口（research_graph.questions.page / question_history.read / question_relations.read / "
+            "baselines.page / datasets.page / environments.page / literature.page 与 human_interaction.read）、"
+            "research_memory.stage_context.read / research_memory.research_notes.read / "
+            "research_memory.creation_basis.read / research_memory.assets.page / research_memory.content.read 读取，"
+            "并在 evidence_boundary.accepted_evidence_refs 中仅引用本 Quest 的精确 asset_version_... refs（合计最多100，其余来源写入 supported/inferred 正文）。"
             f"{lineage}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"question_ref={request.question_ref}\n"
@@ -2411,15 +2413,32 @@ class CodexIdeaSkillAdapter:
             "resume" if native_session_ref is not None else "initial"
         )
         if native_session_ref is None and workspace_binding is not None and not workspace_binding.location.cycle_ref:
-            material_hint = (
-                "Use granted material operations for registered external inputs. "
-                if self._root_agent_kind in {"creation", "quest_initialization"}
-                else 'Use human_interaction.read(entry_kind="materials") and research_memory.content.read for registered external inputs. '
+            if not authorized_operation_ids:
+                material_hint = ""
+            elif (
+                "human_interaction.read" in authorized_operation_ids
+                and "research_memory.content.read" in authorized_operation_ids
+            ):
+                material_hint = (
+                    'Use human_interaction.read(entry_kind="materials") and '
+                    "research_memory.content.read for registered external inputs. "
+                )
+            elif (
+                (provider_execution_binding or {}).get("runtime_contract") == "host-direct-v1"
+                or any(op.startswith("research_workspace.materials.") for op in authorized_operation_ids)
+            ):
+                material_hint = (
+                    "Inspect mounted host paths read-only or use granted workspace "
+                    "material operations for registered external inputs. "
+                )
+            else:
+                material_hint = ""
+            prompt += (
+                "\n\nYour working directory is " + str(workspace_binding.directory)
+                + ". Use native tools for your work files and inbox. "
+                + material_hint
+                + "File presence does not admit a formal asset."
             )
-            prompt += ("\n\nYour working directory is " + str(workspace_binding.directory)
-                       + ". Use native tools for your work files and inbox. "
-                       + material_hint
-                       + "File presence does not admit a formal asset.")
         raw_schema = schema
         if native_session_ref is None and isinstance(raw_schema.get("oneOf"), list):
             prompt = (
@@ -3441,13 +3460,7 @@ def _idea_skill_resources() -> dict[str, str]:
 
 
 def _idea_skill_instructions(*, binding_identity_root: str | None = None) -> str:
-    return (
-        "Role skill source: " + role_skill_source(
-            "idea_stage", binding_identity_root=binding_identity_root)
-        + "\nHarness maintains this role's research method. Read references/io-contract.md when "
-        "establishing inputs or handing off; read references/contract.md when forming an outcome "
-        "or handling rejection. Resolve links relative to the source directory."
-    )
+    return cycle_role_instructions("idea", binding_identity_root=binding_identity_root)
 
 
 def _outcome_schema(question_ref: str = "", context_pack_ref: str = "") -> dict[str, object]:

@@ -352,7 +352,7 @@ def test_http_task_selection_private_credential_and_actual_mcp_survive_restart_a
 def test_bound_current_model_cannot_silently_call_an_external_model(tmp_path, monkeypatch):
     from test_public_manual_question_lifecycle import _build_runtime, _accept_root_question
     from test_dataset_effect_scope_recovery import _scope
-    from test_root_workspace import _channel, _external_context, _call
+    from test_root_workspace import _channel, _external_context, _call, _accepted
     runtime = _build_runtime(tmp_path / "runtime")
     try:
         quest, _ = _accept_root_question(runtime, "current-choice")
@@ -362,13 +362,16 @@ def test_bound_current_model_cannot_silently_call_an_external_model(tmp_path, mo
         scope = _scope(runtime, quest_ref=quest, run_ref=turn["interaction_ref"],
             root_ref=human.query_companion("quest:" + quest)["session_ref"])
         channel = _channel(runtime, _external_context(scope))
+        catalog = _accepted(_call(runtime, channel, "tools.catalog.page", view="operations", limit=100))
+        assert all(item["operation_id"] != "assistant.content.generate" for item in catalog["items"])
         with observed_endpoint({}) as (url, calls):
             for key, value in restricted_environment(tmp_path, url).items():
                 monkeypatch.setenv(key, value)
             response = _call(runtime, channel, "assistant.content.generate", model=task_selection(url),
                 messages=[{"role": "user", "content": "A task the current model should write."}])
             assert response.get("isError")
-            assert "content_model_selection_mismatch" in str(response)
+            assert response["structuredContent"]["code"] == "capability_unavailable"
+            assert response["structuredContent"]["details"]["reason"] == "writing_model_unconfigured"
         assert calls == []
         assert human.query_companion_writing_model(turn["interaction_ref"]) == {"kind": "current"}
     finally:
@@ -409,25 +412,45 @@ def test_missing_private_credential_can_be_restored_only_for_the_original_task(t
 def test_retired_root_cannot_call_or_deliver_a_content_result(tmp_path, monkeypatch, retire_at):
     from test_public_manual_question_lifecycle import _build_runtime, _accept_root_question
     from test_dataset_effect_scope_recovery import _scope
-    from test_root_workspace import _channel, _external_context, _call
+    from test_root_workspace import _channel, _external_context
     runtime = _build_runtime(tmp_path / "runtime")
     try:
         quest, _ = _accept_root_question(runtime, "retired-writer")
-        scope = _scope(runtime, quest_ref=quest, run_ref="writer-retirement", root_ref="writer-root")
-        channel = _channel(runtime, _external_context(scope))
+        human = runtime.owners.human_collaboration
+        holder: dict[str, object] = {}
 
         def retire():
-            runtime.owners.agent_runtime.complete_external_root_task_scope(root_kind="companion", root_runtime_scope=scope)
+            runtime.owners.agent_runtime.complete_external_root_task_scope(
+                root_kind="companion",
+                root_runtime_scope=holder["scope"],
+            )
 
-        with observed_endpoint({"choices": [{"message": {"content": "Must not deliver after retirement."}}]},
-                after_request=retire if retire_at == "before_response" else None) as (url, calls):
+        with observed_endpoint(
+            {"choices": [{"message": {"content": "Must not deliver after retirement."}}]},
+            after_request=retire if retire_at == "before_response" else None,
+        ) as (url, calls):
             for key, value in restricted_environment(tmp_path, url).items():
                 monkeypatch.setenv(key, value)
+            selected = task_selection(url)
+            turn = human.send_companion_message(
+                "quest:" + quest,
+                "Write with selected task model.",
+                f"retired-writer-task-{retire_at}",
+                writing_request={"requirements": "Preserve limits.", "model": selected},
+            )
+            scope = _scope(
+                runtime,
+                quest_ref=quest,
+                run_ref=turn["interaction_ref"],
+                root_ref=human.query_companion("quest:" + quest)["session_ref"],
+            )
+            holder["scope"] = scope
+            channel = _channel(runtime, _external_context(scope))
             if retire_at == "before_request":
                 retire()
             status, response, _ = runtime.harnesses.dispatch_mcp_http(channel.connection.token,
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "assistant.content.generate", "arguments": {"model": task_selection(url),
+                    "name": "assistant.content.generate", "arguments": {"model": selected,
                     "messages": [{"role": "user", "content": "Selected evidence."}]}}}, mcp_session_id=None)
         if retire_at == "before_request":
             assert status == 401

@@ -43,11 +43,13 @@ def test_production_companion_reads_exact_other_quest_literature_but_cannot_writ
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, mcp_session_id=None)
         assert {item["name"] for item in listing["result"]["tools"]} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
         names = {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, companion.connection.token)}
-        assert {"research_graph.literature.page", "assistant.content.generate"} <= names
+        assert "research_graph.literature.page" in names
+        assert "assistant.content.generate" not in names
         assert "research_graph.literature.read" not in names
         assert not ({"research_graph.literature.register", "research_graph.literature.reference"} & names)
         all_names = {item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, companion.connection.token, view="all_contracts")}
-        assert {"research_graph.literature.page", "research_graph.literature.read", "assistant.content.generate"} <= all_names
+        assert {"research_graph.literature.page", "research_graph.literature.read"} <= all_names
+        assert "assistant.content.generate" not in all_names
         assert not ({"research_graph.literature.register", "research_graph.literature.reference", "effects.reconcile"} & all_names)
         assert not any(op.endswith(".reconcile") and op != "effects.reconcile" for op in all_names)
         denied_contract = _call(runtime, companion, "tools.contracts.read",

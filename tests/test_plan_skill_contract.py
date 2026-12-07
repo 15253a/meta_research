@@ -491,3 +491,38 @@ def test_context_pack_rejects_an_evidence_ref_with_receipt_mismatch() -> None:
             cycle_ref="cycle_1",
             accepted_question_binding=_QUESTION_BINDING,
         )
+
+
+def test_plan_contract_attaches_diagnostics_for_evidence_use_and_limits() -> None:
+    from meta_research.plan_contract import PLAN_TEXT_MAX_CHARS
+
+    doc = _plan_document()
+    doc["coverage"][0]["evidence_uses"][0]["obligation_key"] = "wrong"
+    with pytest.raises(PlanContractError, match="plan_evidence_use_invalid") as exc_info:
+        validate_plan_document(
+            doc,
+            question_ref="question_1",
+            idea_set_ref="idea_set_1",
+            context_pack_ref="plan_context_1",
+            context_pack_hash="6" * 64,
+            accepted_idea_set=_IDEA_SET,
+            evidence_by_ref={"evidence_1": _EVIDENCE_REF},
+            evidence_reference_revision=1,
+        )
+    assert exc_info.value.diagnostic is not None and "obligation_key" in exc_info.value.diagnostic
+
+    long_doc = _plan_document()
+    long_doc["coverage"][0]["evidence_uses"][0]["supported_claim"] = "x" * (PLAN_TEXT_MAX_CHARS + 1)
+    long_doc["evidence_reuse_set"][0]["supported_claim"] = "x" * (PLAN_TEXT_MAX_CHARS + 1)
+    with pytest.raises(PlanContractError, match="plan_evidence_use_invalid") as exc_len:
+        validate_plan_document(
+            long_doc,
+            question_ref="question_1",
+            idea_set_ref="idea_set_1",
+            context_pack_ref="plan_context_1",
+            context_pack_hash="6" * 64,
+            accepted_idea_set=_IDEA_SET,
+            evidence_by_ref={"evidence_1": _EVIDENCE_REF},
+            evidence_reference_revision=1,
+        )
+    assert exc_len.value.diagnostic is not None and str(PLAN_TEXT_MAX_CHARS) in exc_len.value.diagnostic

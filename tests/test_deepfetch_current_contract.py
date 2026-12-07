@@ -274,3 +274,293 @@ def test_signed_resume_reconciles_prior_resident_mcp_phases(tmp_path, same_nativ
     assert {scope["phase"] for scope in authority.issued} <= {"turn-0", "human_response"}
     assert "turn-0" in {scope["phase"] for scope in authority.issued}
     assert len(authority.revoked) - revoked_before == len(authority.issued) - issued_before
+
+
+def test_deepfetch_dimensions_used_subset_and_no_fetch_auto_degrade(tmp_path):
+    class SubsetCompleteRunner(SequencedPrototypeRunner):
+        def __init__(self, output, *, dimensions_used):
+            super().__init__([output], acquisition_effects=[DEFAULT_ACQUISITION_EFFECT])
+            self._dimensions_used = dimensions_used
+
+        def __call__(self, argv, prompt, timeout):
+            result = super().__call__(argv, prompt, timeout)
+            output = Path(next(line.removeprefix("public_output_root=")
+                for line in prompt.splitlines() if line.startswith("public_output_root=")))
+            path = output / "papers.json"
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+            ledger["run"]["dimensions_used"] = list(self._dimensions_used)
+            path.write_text(json.dumps(ledger), encoding="utf-8")
+            return result
+
+    # P2-08: fetch_event_count == 0 in external discovery mode must not auto-degrade complete -> limited.
+    complete_runner = SubsetCompleteRunner(
+        PROTOTYPE_FINAL,
+        dimensions_used=["text_queries", "literature_roles", "citation_graph"],
+    )
+    complete_runner.emit_web_evidence = False
+    complete_adapter = _bind_acquisition(
+        CodexDeepFetchAdapter(tmp_path / "p208", process_runner=complete_runner),
+        RecordingAcquisitionClient(tmp_path / "acq-p208"),
+    )
+    complete_res = _execute(complete_adapter)
+    assert complete_res.completion == "complete"
+    assert complete_res.web_evidence["fetch_event_count"] == 0
+
+    # P0-26: limited allows a non-empty subset of dimensions_used; complete requires all 3.
+    limited_final = copy.deepcopy(PROTOTYPE_FINAL)
+    limited_final["completion"] = "limited"
+    limited_final["limitations"] = ["citation_graph skipped due to rate limit."]
+    limited_runner = SubsetCompleteRunner(limited_final, dimensions_used=["text_queries"])
+    limited_adapter = _bind_acquisition(
+        CodexDeepFetchAdapter(tmp_path / "p026-lim", process_runner=limited_runner),
+        RecordingAcquisitionClient(tmp_path / "acq-p026-lim"),
+    )
+    limited_res = _execute(limited_adapter)
+    assert limited_res.completion == "limited"
+    assert limited_res.papers_ledger["run"]["dimensions_used"] == ["text_queries"]
+
+    missing_dim_complete = _bind_acquisition(
+        CodexDeepFetchAdapter(
+            tmp_path / "p026-comp",
+            process_runner=SubsetCompleteRunner(PROTOTYPE_FINAL, dimensions_used=["text_queries"]),
+        ),
+        RecordingAcquisitionClient(tmp_path / "acq-p026-comp"),
+    )
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_papers_v4_invalid"):
+        _execute(missing_dim_complete)
+
+    # P0-26: honest_empty allows empty dimensions_used in external discovery mode.
+    class EmptySubsetRunner(RecordingRunner):
+        def __call__(self, argv, prompt, timeout):
+            result = super().__call__(argv, prompt, timeout)
+            output = Path(next(line.removeprefix("public_output_root=")
+                for line in prompt.splitlines() if line.startswith("public_output_root=")))
+            path = output / "papers.json"
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+            ledger["run"]["dimensions_used"] = []
+            path.write_text(json.dumps(ledger), encoding="utf-8")
+            return result
+
+    empty_adapter = CodexDeepFetchAdapter(
+        tmp_path / "p026-empty",
+        process_runner=EmptySubsetRunner(PROTOTYPE_EMPTY_FINAL),
+    )
+    empty_res = _execute(empty_adapter)
+    assert empty_res.completion == "honest_empty"
+    assert empty_res.papers_ledger["run"]["dimensions_used"] == []
+
+
+def test_deepfetch_manual_provided_materials_and_mounted_prompt_and_sync_lookup(tmp_path):
+    from meta_research.deepfetch_literature_sync import _ledger_entry_for_paper
+    from meta_research.root_capabilities import DEEPFETCH_SYSTEM_PROMPT, root_capability_profile
+    from meta_research.semantic_owner_gateway import (
+        _root_acquisition_request_input_schema,
+        _root_agent_acquisition_request,
+    )
+    from jsonschema import Draft202012Validator
+
+    # P0-30: manual_question_creation triggers accepted_materials lookup + mounted_material_references prompt note.
+    class StubAcceptedMaterials:
+        def __init__(self):
+            self.calls = 0
+
+        def prepare(self, request, _workspace):
+            self.calls += 1
+            return [{"binding": request.accepted_material_bindings[0], "path": "/tmp/m.pdf", "media_type": "application/pdf", "reader": {}}]
+
+    stub = StubAcceptedMaterials()
+    adapter = CodexDeepFetchAdapter(tmp_path / "p030")
+    adapter.bind_accepted_materials(stub)
+    req = replace(
+        _request(),
+        job_ref="job-p030",
+        creation_context_kind="manual_question_creation",
+        quest_ref="quest-1",
+        literature_access_mode="provided_only",
+        accepted_material_bindings=({"version_ref": "av-1"},),
+        scope={"goal": "Check manual", "material_references": [{"reference_ref": "ref-1"}]},
+    )
+    prompt = adapter._initial_prompt(req, public_root=tmp_path / "pub", private_root=tmp_path / "priv")
+    assert stub.calls == 1
+    assert "mounted_material_references" in prompt
+
+    # P0-31: gateway schema accepts null doi and arxiv_id.
+    schema = _root_acquisition_request_input_schema()
+    args = {
+        "effect_id": "acq-null-1",
+        "targets": [{
+            "paper_id": "openalex:W1@0123456789ab",
+            "title": "Nullable IDs",
+            "doi": None,
+            "arxiv_id": None,
+            "source_urls": ["https://example.org/p.pdf"],
+        }],
+    }
+    Draft202012Validator(schema).validate(args)
+    batch_req = _root_agent_acquisition_request(session_ref="acq-s", effect_key="mcp-effect:1", arguments=args)
+    assert batch_req.papers[0].doi is None
+    assert batch_req.papers[0].arxiv_id is None
+
+    # P0-33: deepfetch_literature_sync extracts v4.1 nested identity.doi and metadata.source_urls.
+    v41_entry = {
+        "identity": {"paper_id": "doi:10.1000/abc@0123456789ab", "doi": "10.1000/abc"},
+        "metadata": {"source_urls": ["https://example.org/abc.pdf"]},
+    }
+    assert _ledger_entry_for_paper({"other": v41_entry}, record_ref="missing", doi="10.1000/abc", url="") == v41_entry
+    assert _ledger_entry_for_paper({"other": v41_entry}, record_ref="missing", doi="", url="https://example.org/abc.pdf") == v41_entry
+
+    # P1-21: deepfetch gets its own lean DEEPFETCH_SYSTEM_PROMPT without full-cycle RESEARCH_SYSTEM_PROMPT.
+    argv = root_capability_profile("deepfetch").codex_arguments()
+    dev = next(json.loads(a.split("=", 1)[1]) for a in argv if a.startswith("developer_instructions="))
+    assert dev.startswith(DEEPFETCH_SYSTEM_PROMPT)
+    assert "references/cycle-work.md" not in dev
+    assert "references/research-navigation.md" not in dev
+
+
+@pytest.mark.parametrize("reader_status", ["file_invalid", "paper_mismatch"])
+def test_deepfetch_imports_file_invalid_and_paper_mismatch_reader_assignments(tmp_path, reader_status):
+    class FailedReaderStatusRunner(SequencedPrototypeRunner):
+        def __init__(self, output):
+            super().__init__([output], acquisition_effects=[DEFAULT_ACQUISITION_EFFECT])
+
+        def __call__(self, argv, prompt, timeout):
+            result = super().__call__(argv, prompt, timeout)
+            output = Path(next(line.removeprefix("public_output_root=")
+                for line in prompt.splitlines() if line.startswith("public_output_root=")))
+            path = output / "papers.json"
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+            for paper in ledger["papers"].values():
+                paper["reading"] = {
+                    "status": "failed",
+                    "understanding_summary": None,
+                    "methods": [],
+                    "experimental_setup": {
+                        "datasets_samples": [],
+                        "protocols": [],
+                        "baselines_controls": [],
+                        "metrics": [],
+                        "hardware_software": [],
+                    },
+                    "key_claims": [],
+                    "limitations": [],
+                    "artifacts": {
+                        "code": {"reported": None, "items": []},
+                        "data": {"reported": None, "items": []},
+                        "model": {"reported": None, "items": []},
+                        "project": {"reported": None, "items": []},
+                        "supplement": {"reported": None, "items": []},
+                    },
+                    "credibility": {
+                        "score": None,
+                        "assessment_confidence": None,
+                        "rationale": None,
+                        "strengths": [],
+                        "concerns": [],
+                    },
+                    "evidence_locators": [],
+                    "notes": [f"{reader_status}: Reader flagged {reader_status}."],
+                }
+            path.write_text(json.dumps(ledger), encoding="utf-8")
+            return result
+
+    final = copy.deepcopy(PROTOTYPE_FINAL)
+    final["completion"] = "limited"
+    final["limitations"] = [f"Reader flagged {reader_status}."]
+    final["workflow"]["reader_assignments"][0]["status"] = reader_status
+    adapter = _bind_acquisition(
+        CodexDeepFetchAdapter(tmp_path / reader_status, process_runner=FailedReaderStatusRunner(final)),
+        RecordingAcquisitionClient(tmp_path / f"acq-{reader_status}"),
+    )
+    res = _execute(adapter)
+    assert res.completion == "limited"
+
+
+def test_manual_deepfetch_accepted_material_reader_routes_within_quest_scope():
+    from types import SimpleNamespace
+    from meta_research.accepted_materials import DeepFetchAcceptedMaterials
+    from meta_research.owners.common import OwnerConflict
+    from meta_research.research_content import research_content_operations
+    from meta_research.semantic_mcp import SemanticCallContext, SemanticMcpError
+
+    binding = {
+        "asset_ref": "asset-manual-1",
+        "version_ref": "av-manual-1",
+        "content_hash": "a" * 64,
+        "manifest_hash": "b" * 64,
+        "receipt": {"receipt_ref": "rcpt-1"},
+    }
+
+    class FakeAsset:
+        asset_ref = binding["asset_ref"]
+        version_ref = binding["version_ref"]
+        content_hash = binding["content_hash"]
+        manifest_hash = binding["manifest_hash"]
+        receipt = binding["receipt"]
+
+        def as_binding(self):
+            return SimpleNamespace(as_dict=lambda: dict(binding))
+
+    class FakeAgentRuntime:
+        def __init__(self, quest_ref):
+            self.quest_ref = quest_ref
+
+        def verify_root_agent_runtime_scope(self, **_kwargs):
+            return {"quest_ref": self.quest_ref}
+
+        def query_deepfetch_run_by_ref(self, _run_ref):
+            return SimpleNamespace(request_ref="df-req-manual-1")
+
+    class FakeHuman:
+        def __init__(self, *, kind="manual_question_creation", quest_ref="quest-1"):
+            self.kind = kind
+            self.quest_ref = quest_ref
+
+        def query_deepfetch_request(self, _req_ref):
+            return SimpleNamespace(
+                request_ref="df-req-manual-1",
+                creation_context_kind=self.kind,
+                quest_ref=self.quest_ref,
+                accepted_material_bindings=(binding,),
+            )
+
+    class FakeMemory:
+        def query_asset_version(self, version_ref):
+            return FakeAsset() if version_ref == binding["version_ref"] else None
+
+        def verify_asset_binding(self, **_kwargs):
+            return None
+
+        def read_asset_content_page(self, version_ref, **_kwargs):
+            return {"version_ref": version_ref, "content": "manual-material-page", "next_offset": None}
+
+    class FakeGraph:
+        def query_asset_roles(self, **_kwargs):
+            return ()
+
+    ctx = SemanticCallContext("run-1", "att-1", "sess-1", "fence-1", "h" * 64, "deepfetch", "primary", "research_memory.content.read")
+    ops = research_content_operations(
+        research_graph=FakeGraph(),
+        research_memory=FakeMemory(),
+        agent_runtime=FakeAgentRuntime("quest-1"),
+        human_collaboration=FakeHuman(quest_ref="quest-1"),
+    )
+    read_op = next(op for op in ops if op.semantic_operation_id == "research_memory.content.read")
+    page = read_op.handler(ctx, {"source_ref": "av-manual-1", "version_ref": "av-manual-1"})
+    assert page["content"] == "manual-material-page"
+
+    # Wrong quest_ref on manual DeepFetch must still fail closed.
+    wrong_quest_ops = research_content_operations(
+        research_graph=FakeGraph(),
+        research_memory=FakeMemory(),
+        agent_runtime=FakeAgentRuntime("quest-other"),
+        human_collaboration=FakeHuman(quest_ref="quest-1"),
+    )
+    wrong_read_op = next(op for op in wrong_quest_ops if op.semantic_operation_id == "research_memory.content.read")
+    with pytest.raises(SemanticMcpError) as exc_info:
+        wrong_read_op.handler(ctx, {"source_ref": "av-manual-1", "version_ref": "av-manual-1"})
+    assert exc_info.value.code == "content_quest_scope_required"
+
+    # Direct pre-Quest read() still rejects in-Quest calls.
+    materials = DeepFetchAcceptedMaterials(FakeAgentRuntime("quest-1"), FakeHuman(quest_ref="quest-1"), FakeMemory())
+    with pytest.raises(OwnerConflict, match="content_quest_scope_required"):
+        materials.read(ctx, {"source_ref": "av-manual-1", "version_ref": "av-manual-1"})

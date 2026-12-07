@@ -6,22 +6,25 @@
 
 ## 上下文与准确材料
 
-首轮必保区直接提供完整 Question 六字段（见[新问题与后继 Cycle](../../references/cycle-work.md#新问题与后继-cycle)）、有效 Goal 与持续条件、完整 FormalPlan（含全部 `selected_evidence_bindings` 与未安排 gap 的 `insufficiency`）、BundleReport、最后非空 Bundle 策略 `notes`、各 Target 关键结果（含无评价 Run-only、定性评价、失败与 `SemanticBarrier`）、重要限制、可引用叶（含 `implementation_revision_ref`）及阶段跳过原因。
+首轮**必保内联区**直接提供完整 `accepted_question` 六字段（见[新问题与后继 Cycle](../../references/cycle-work.md#新问题与后继-cycle)）、有效 Goal 与持续条件（`required_material.quest_goal_revision`）、`cycle_position`、`prior_accepted_bindings` 与 `plan_evidence_input`（完整 FormalPlan 含全部 `selected_evidence_bindings`、未安排 gap 的 `insufficiency` 及 `evidence_reuse_closure`）。
+
+以下内容位于 **64 KiB 预览区**（可能被标记为 `preview` 或 `omitted`，需要完整内容时沿对应 `reader` 补读）：`research_context`（被折叠时仍保留 `graph_binding` 指针）、`rg_overview`（7 入口）、`upstream_stage_closure` / Bundle 策略 `notes` 与 `accepted_target_commit_closures`；`accepted_measurement_closures` 无条件为 `summary_only`。
 
 历史协作沿[Human Interact](../../references/research-navigation.md#human-interact理解人类协作及其研究影响)与 `human_interaction.read` 按需展开，保留各根反馈原版。Bundle 因 `experiment_briefs=[]` 跳过时，Reasoning 一并综合全部计划义务、不安排理由与已有工作，不把跳过当履行。续轮仅传增量变化与准确绑定；替换 epoch 使用新请求的完整绑定。
 
 ## 封闭输出与字段规则
 
-主会话（`primary`）按 `oneOf` 包装于 `{"provider_output": ...}`：
+仅当对应 JSON Schema 的 `oneOf` 变体数 > 1 时外层包装 `{"provider_output": ...}`（如 `primary` 与含 2 变体的 `autonomous-resume`；单变体输出直接为顶层对象，不包装 `provider_output`）：
 - **常规闭合（`meta-research/reasoning-stage-output/v1`）**：顶层含 `schema_ref`、`scientific_outcome`、`next_cycle_proposal` 与 `candidate_completion`（后两项恰一项非 `null`）。
 - **自主建题检查点（`meta-research/reasoning-autonomous-checkpoint/v1`）**：含 `schema_ref`、`scientific_outcome` 与 `autonomous_scope`（`mode="new"|"decompose"`、`question_blueprint`、`entry_stage` 及已知预算时的 `research_time_basis`；`mode="decompose"` 时额外必填 `parent_question_ref` 与非空 `decomposition_basis_refs[]`）。
 
 `scientific_outcome` 关键规则：
-- `evidence[]`：每项恰含 `{kind, ref, finding}`（`finding = supporting | negative | partial | context`）；技术阻塞不得伪装为 `insufficient_evidence`（四档 `disposition` 权威释义见[主 Skill](../SKILL.md)）。
+- `evidence[]`：每项恰含 `{kind, ref, finding}`（`finding = supporting | negative | partial | context`）；引用 `current_target_evidence_closure` 或 `plan_evidence_input.evidence_reuse_closure` 中的 `EvidenceReuseLeaf` 时，映射为 **`ref = evidence_item_ref`、`kind = role`**；技术阻塞不得伪装为 `insufficient_evidence`（四档 `disposition` 权威释义见[主 Skill](../SKILL.md)）。
+- `support_scope[]`：`affirmed | denied | uncertain` 必填非空唯一字符串数组；`insufficient_evidence` 允许 `support_scope: []`。
 - `causal_interpretation`：可为 `null`；非 `null` 时仅填 `attribution_basis_refs`（须全数出自 `evidence[].ref`）、`statement` 与 `confounders`。
-- `research_synthesis`：`cycle.impact`、`current_question.progress`、`quest.impact` 与稀疏 `parent_questions`（**仅填本轮有实质或值得记录更新的冻结父题**，无则填 `[]`）。历史 `outcome` 绑定由系统自动注入。
+- `research_synthesis`：`cycle.impact`、`current_question.progress`、`quest.impact` 与稀疏 `parent_questions`（**仅填本轮有实质或值得记录更新的冻结 `graph_binding.parent_question_bindings` 父题**，每项固定 3 字段 `{question_ref, impact: "material"|"no_material"|"unknown", statement}`，无则填 `[]`）。历史 `outcome` 绑定由系统自动注入。
 
-`candidate_completion` 含 `rationale`、`deliverables`（`[{version_ref, path, title}]`）及已知预算时的 `research_time_basis`。已知预算时（`research_time_budget_revision != "unknown"`），`next_cycle_proposal` 与 `candidate_completion` 均须提交 `research_time_basis: {"decision": "continue" | "pause" | "redirect" | "ask_human" | "complete" | "undetermined", "decision_rationale": "..."}`（由装配层自动展开完整时间快照）。
+`candidate_completion` 含 `rationale`、`deliverables`（`[{version_ref, path, title}]`——**单文件 RM 资产填 `path: null`**，目录资产填有效相对 `path` 或 `null`）及已知预算时的 `research_time_basis`。已知预算时（`research_time_budget_revision != "unknown"`），`next_cycle_proposal` 与 `candidate_completion` 均须提交 `research_time_basis: {"decision": "continue" | "pause" | "redirect" | "ask_human" | "complete" | "undetermined", "decision_rationale": "..."}`（由装配层自动展开完整时间快照）。
 
 <!-- gate-c: reasoning -->
 ```json
@@ -70,10 +73,10 @@
 
 ## AutonomousCreation 与恢复（D14）
 
-提出 `autonomous_scope` 后系统保存初始 AR checkpoint 并触发 DeepFetch；同一 native Session 读回 `summary.md` 后决定：
-- `create`：经 HC/RM/AE/RG 建题并挂接文献后，第三回合 `autonomous-resume` 仅返回后继选择（`next_cycle_proposal` 或 `candidate_completion`，不重抄 `ScientificOutcome`）；
-- `decline`：拒绝建题并在 `decline.final_output` 返回完整常规 `meta-research/reasoning-stage-output/v1` 输出（含 `scientific_outcome` 与 `next_cycle_proposal` 或 `candidate_completion`）；
-- **`retry`（D14）**：当 DeepFetch 失败、取消或无可用 `summary` 时，允许提交 `retry` 重新派发一次 DeepFetch（或选 `decline`）。
+提出 `autonomous_scope` 后系统保存初始 AR checkpoint 并触发 DeepFetch；同一 native Session 读回 `summary.md` 后以平铺结构 `{"action": "create" | "decline" | "retry", "final_output": ...}` 返回决定（仅当存在 `create`/`retry` 与 `decline` 两个变体时外层包装 `provider_output`；若仅剩 `decline` 单变体则不包装）：
+- `create`：`final_output` 为修订后的 `meta-research/reasoning-autonomous-checkpoint/v1`；经 HC/RM/AE/RG 建题并挂接文献后，第三回合 `autonomous-resume` 仅返回后继选择（`next_cycle_proposal` 或 `candidate_completion`，不重抄 `ScientificOutcome`）；
+- `decline`：拒绝建题，将完整常规 `meta-research/reasoning-stage-output/v1`（含 `scientific_outcome` 与 `next_cycle_proposal` 或 `candidate_completion`）直接填入 `final_output`（无嵌套 `decline` 包装）；
+- **`retry`（D14）**：当 DeepFetch 失败、取消或无可用 `summary` 时，可提交 `{"action": "retry", "final_output": null}` 重新派发一次 DeepFetch（或选 `decline`）。
 
 ## 交付确认卡与完成锁
 

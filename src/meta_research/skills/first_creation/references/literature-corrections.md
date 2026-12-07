@@ -1,13 +1,58 @@
 # Literature corrections
 
-Use this reference when the supplied task uses an accepted literature snapshot, inherits earlier literature, or returns a literature revision. A direct route with no literature uses the creation and source-evidence contracts alone.
+> **Conditional reference — skip during standard first-time initial understanding and direct routes without literature.** Read only when drafting with an accepted `literature_snapshot` (or inherited literature) or when handling `prior_literature` during reassessment.
 
-The accepted snapshot predates first Question confirmation. Read `literature.json` and `papers.json` for the accepted evidence and limits. Follow `literature-reader.json` to read the summary and needed full text through the granted scoped Reader. Do not preload every original source or full text. Follow actual Reader evidence locators. Keep paper claims, cross-paper synthesis, and your inference distinct.
+## Reading the accepted literature snapshot
 
-During reassessment, return one `literature_decisions` entry for every supplied prior snapshot. Preserve its exact `snapshot_ref` and `snapshot_hash`. Choose `retain`, `needs_recheck` or `out_of_scope`, with applicable conditions, affected scope and limitations. Retained literature keeps its original run and original basis binding. Read `inherited-literature.json` and its scoped Readers when present. A deliberate direct route may use explicitly inherited accepted literature. A requested DeepFetch route still performs the focused new search. Its `literature_snapshot` represents only that real request's accepted result; inherited snapshots never replace its binding or become new runs.
+- When `context_files` delivers `literature.json`, `papers.json`, and `literature-reader.json`, read `literature.json` and `papers.json` for accepted evidence, coverage, and limits; follow `literature-reader.json` only for the specific summary or full-text sections needed through the granted scoped Reader—do not preload every paper's full text.
+- When `inherited-literature.json` is delivered in `context_files` (during post-reassessment synthesis), read it and its scoped Reader on demand; inherited literature retains its original snapshot, run, and basis binding without masquerading as a new search.
+- Keep reported paper claims, cross-paper synthesis, and your own inference distinct.
 
-Each correction names a `prior_statement_ref` and a disposition of `confirmed`, `qualified`, `contradicted`, or `unresolved`. Explain the change. `original_sources` contains material keys from the original basis. `literature_sources` contains the actual `paper_id` and `locator` present in the accepted literature. Preserve all six understanding fields, source entrances, coverage, and the exact material selection, including custody. Preserve the distinction between reported work and inference. Keep conditions with their claims. Adjust conflicts, gaps, and unfinished questions when evidence warrants it. Do not invent a correction for an honest empty result.
+## Three Branches & Output Envelopes
 
-Retain the sealed basis's `witness_ref` citations for their original content. New claims about server materials cite either the `read_witness` returned by MCP reads or a verified host-direct citation (`reference_ref` / `host:<reference_ref>` + `location`) during the current `host-direct-v1` creation operation. An ordinary scoped Reader RM page does not create an MCP witness. Previous sessions and ordinary Reader browsing do not count as this operation's input consumption.
+1. **Reassessment (`reassessment` with `prior_literature`)**:
+   - **No `inherited-literature.json` file is generated** during reassessment; read `reassessment.prior_literature` directly from the task payload (and use the granted scoped MCP reader if needed).
+   - Return one `literature_decisions` entry for each supplied prior snapshot, preserving its exact `snapshot_ref` and `snapshot_hash`, choosing `disposition` (`retain`, `needs_recheck`, or `out_of_scope`) with `applicable_conditions`, `affected_scope`, and `limitations`.
+2. **First-Question Synthesis (`first-question-synthesis`)**:
+   - Output envelope is `{"content": <6-field Proposal>, "revision": <lightweight revision or null>}`.
+   - With a new DeepFetch `literature_snapshot`: return a **lightweight `revision` delta** (`search_assessment` and required `corrections[]`)—do **not** rewrite or re-emit the entire prior `understanding`, `coverage`, or `selection`.
+   - Direct route without a new `literature_snapshot`: return `revision = null` (even when `inherited-literature.json` is present).
+3. **Manual Question Creation (`manual_question_creation`)**:
+   - With manual-window materials (`inputs` present) and an accepted DeepFetch `literature_snapshot`: output envelope is `{"reply": ..., "revision": <lightweight revision>}` (using `literature.json`, `papers.json`, `literature-reader.json` in `context_files`).
+   - Without manual-window materials (`inputs` absent) and with DeepFetch `literature_snapshot`: the bounded snapshot summary/papers are inlined directly in the prompt; output envelope is `{"reply": ...}` (no `revision` field).
 
-The first Question combines useful old work with new knowledge. It remains editable. Later literature changes use the complete revision schema and keep earlier applicability, inherited evidence and exact selected versions. The durable revision records the exact predecessor and new snapshot, even if the human edits the Question or explicitly reviews a changed draft.
+## Lightweight literature delta (`revision`)
+
+- `search_assessment` (required non-empty string): concisely summarize what the accepted literature search established, what remains open, or state honestly that the search was empty or unchanged without inventing corrections.
+- `corrections` (**required array**—pass `[]` if no prior statements need correction, and `[]` is **mandatory** when `completion == "honest_empty"`): each entry requires:
+  - `prior_statement_ref` (string; `""` if commenting on the overall starting point rather than one prior statement ref),
+  - `disposition` (`confirmed`, `qualified`, `contradicted`, or `unresolved`),
+  - `explanation` (non-empty string),
+  - `original_sources` (array of registered material keys from the original basis; `[]` if brief-only),
+  - `literature_sources` (array with **at least 1** `{paper_id, locator}` from the accepted snapshot).
+- Keep prior basis citations intact without re-reading unchanged mounted materials.
+
+## Minimal Valid Lightweight Revision Example
+
+<!-- gate-c: first_creation_revision -->
+```json
+{
+  "search_assessment": "Accepted DeepFetch snapshot identified one peer-reviewed paper qualifying the baseline assumption.",
+  "corrections": [
+    {
+      "prior_statement_ref": "c1",
+      "disposition": "qualified",
+      "explanation": "Paper reports baseline calibration degrades under cold-shift evaluation.",
+      "original_sources": [
+        "ref_example_01"
+      ],
+      "literature_sources": [
+        {
+          "paper_id": "doi:10.1000/example.one",
+          "locator": "Section 2, Table 1"
+        }
+      ]
+    }
+  ]
+}
+```

@@ -316,12 +316,13 @@ def test_new_and_existing_recorder_receive_shared_principles_with_read_only_role
             if arg == "--config":
                 configs.update(tomllib.loads(argv[i + 1]))
         developer = configs["developer_instructions"]
-        assert RESEARCH_SYSTEM_PROMPT in developer
+        assert RESEARCH_SYSTEM_PROMPT not in developer
+        assert "不具备本地文件或 Shell 工具" in developer
         assert "只读研究记录员" in developer and READ_SOURCE in developer
         role = Path(configs["model_instructions_file"]).read_text(encoding="utf-8")
         assert "上层说明下层工作合起来做了什么" in role
         assert "正式收下的结果也可能是否定或不确定" in role
-        assert "cycle_position.cycle_focus" in role
+        assert "cycle_focus" in role and "cycle_position" in role
         assert "每个 Cycle 节点的 `summary` 都必须以本轮重点开头" in role
         assert "可读性必须高，说人话" in role
         assert "每个 Cycle 的第一句先说明当前 cycle_focus" in prompt
@@ -385,7 +386,7 @@ def test_empty_stage_sentence_uses_frozen_stage_metadata_without_tool_reads(tmp_
         lambda v: v["summaries"][0].update(summary_kind="insufficient_evidence", milestone=True, source_refs=[]),
         lambda v: v.update(next_scan_seconds=300),
         lambda v: v["summaries"][0].pop("summary_kind"),
-        lambda v: v["summaries"][0].update(summary="first\nsecond"),
+        lambda v: v["summaries"][0].update(summary="   \n  "),
         lambda v: v["summaries"][0].update(milestone="true"),
         lambda v: v["summaries"][1].update(source_refs=[STAGE]),
     ],
@@ -701,3 +702,28 @@ def test_recorder_sources_read_chinese_utf8_bytes_cross_page_never_splits_multib
             pages += 1
         assert pages > 1
         assert json.loads("".join(chunks)) == {"report": chinese_text}
+
+
+def test_recorder_normalizes_harmless_newlines_and_reports_specific_validation_codes(tmp_path):
+    from meta_research.timeline_summary_provider import TimelineSummaryBatchError
+
+    value = output()
+    value["summaries"][0]["summary"] = "  第一句结论。\r\n第二句补充。\u2028第三句边界。  "
+    rows, _ = adapter(tmp_path / "newlines", RecorderRunner(value)).summarize(**job())
+    assert rows[0]["summary"] == "第一句结论。 第二句补充。 第三句边界。"
+
+    cases = [
+        (lambda v: v["summaries"][0].update(source_hash="wrong"), "source_hash_mismatch"),
+        (lambda v: v["summaries"][0].update(summary_kind="bad_kind"), "invalid_summary_kind"),
+        (lambda v: v["summaries"][0].update(source_refs=["question-1", "question-1"]), "duplicate_source_refs"),
+        (lambda v: v["summaries"][0].update(source_refs=[]), "empty_source_refs"),
+        (lambda v: v["summaries"][0].update(summary_kind="insufficient_evidence", milestone=True), "invalid_milestone"),
+        (lambda v: v["summaries"][0].update(summary="\r\n \u2029 "), "blank_summary"),
+        (lambda v: v["summaries"][0].update(summary="字" * 601), "summary_too_long"),
+    ]
+    for idx, (mutate, expected_code) in enumerate(cases):
+        bad = output()
+        mutate(bad)
+        with pytest.raises(TimelineSummaryBatchError) as exc_info:
+            adapter(tmp_path / f"case-{idx}", RecorderRunner(bad)).summarize(**job())
+        assert exc_info.value.failures[Q]["code"] == expected_code

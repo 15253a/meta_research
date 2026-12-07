@@ -81,7 +81,12 @@ def test_real_root_can_page_contracts_and_call_known_reader_first(tmp_path):
             if page["next_offset"] is None:
                 break
             args.update(offset=page["next_offset"], catalog_hash=page["catalog_hash"])
-        assert [item["operation_id"] for item in items] == sorted(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
+        # Unbound Companion sessions hide assistant.content.generate (P0-35).
+        expected_companion_ops = sorted(
+            op for op in ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"]
+            if op != "assistant.content.generate"
+        )
+        assert [item["operation_id"] for item in items] == expected_companion_ops
         default_ops = call(runtime, channel, "tools.catalog.page", view="operations", limit=100)["structuredContent"]["items"]
         assert all(item["callable_in_current_session"] is True and item["access_mode"] != "reconcile" for item in default_ops)
         contract = call(runtime, channel, "tools.contracts.read", operation_id=reader)

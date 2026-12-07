@@ -20,7 +20,7 @@ SUPPORTED_CODEX_MODEL_REFS = (
     "gpt-5.6-luna",
 )
 RESEARCH_STAGES = ("idea", "plan", "bundle", "target", "reasoning")
-DEFAULT_STAGE_MODEL = "gpt-6.1-sol"
+DEFAULT_STAGE_MODEL = "gpt-6.2-sol"
 _ENV_CODEX_MODEL = os.environ.get("META_RESEARCH_CODEX_MODEL")
 CODEX_MODEL_REF = _ENV_CODEX_MODEL or DEFAULT_STAGE_MODEL
 if CODEX_MODEL_REF not in SUPPORTED_CODEX_MODEL_REFS:

@@ -295,8 +295,9 @@ def _declared_work(result_document):
     if not measured and not failed and not unassessed:
         raise target_content_issue(
             'target_formal_work_has_no_executed_result',
-            '$.formal_runs contains no executed or failed Run (all declared entries were skipped). '
-            'Either mark the unexecuted work explicitly via unexecuted_root_evidence or include an executed Run.',
+            '$.formal_runs contains no executed or failed Run (all declared entries were blocked, cancelled, or not_executed). '
+            'Include at least one executed or failed Run, submit semantic_barrier if a scientific premise prevents any Run, '
+            'or call human_request.open and end the turn if external assistance is required.',
         )
     return [*measured, *failed, *unassessed]
 
@@ -1970,6 +1971,46 @@ def _verify_new_checkpoint_selections(items, entries, *, require_explicit=False)
             select(selected, item.get('evaluation_checkpoint_paths'), 'Evaluation', item['run_key'])
 
 
+def _declared_analysis_retention_paths(document) -> set[str]:
+    from meta_research.target_implementation_bundle import (
+        TargetImplementationBundleError, validate_bundle_relative_path,
+    )
+    declared: set[str] = set()
+    retained = document.get('retained_artifacts') if isinstance(document, dict) else None
+    if not isinstance(retained, list):
+        return declared
+    for item in retained:
+        if not isinstance(item, dict) or item.get('role') != 'analysis':
+            continue
+        rel_path = item.get('relative_path')
+        if not isinstance(rel_path, str):
+            continue
+        try:
+            declared.add(validate_bundle_relative_path(rel_path))
+        except TargetImplementationBundleError:
+            continue
+    return declared
+
+
+def _is_declared_target_analysis(entry: dict[str, object], declared_analysis: set[str]) -> bool:
+    return (
+        entry.get('role') == 'analysis'
+        and entry.get('artifact_kind') == 'file'
+        and entry.get('declared_relative_path') in declared_analysis
+    )
+
+
+def _assigned_work_paths(items) -> set[str]:
+    assigned: set[str] = set()
+    for item in items:
+        if not item['reuse_variant_run']:
+            assigned.update(item.get('artifact_paths') or [])
+            assigned.update(item.get('checkpoint_paths') or [])
+        if item['evaluation_attempt_ref'] is not None and not item['reuse_evaluation_attempt']:
+            assigned.update(item.get('evaluation_artifact_paths') or [])
+    return assigned
+
+
 def verify_retained_products(document, entries, *, work=None):
     """Every new retained scientific product has an explicitly declared producer."""
     if explicit_unexecuted_root_evidence(document) is not None:
@@ -1982,22 +2023,20 @@ def verify_retained_products(document, entries, *, work=None):
         identities={'variant_ref': 'inventory', 'evaluation_ref': 'inventory'},
         declared_runs=document.get('formal_runs') if isinstance(document, dict) else None)
     _verify_declared_subject_artifact_bindings(work, entries)
-    assigned = set()
-    for item in items:
-        if not item['reuse_variant_run']:
-            assigned.update(item.get('artifact_paths') or [])
-            assigned.update(item.get('checkpoint_paths') or [])
-        if item['evaluation_attempt_ref'] is not None and not item['reuse_evaluation_attempt']:
-            assigned.update(item.get('evaluation_artifact_paths') or [])
+    assigned = _assigned_work_paths(items)
+    declared_analysis = _declared_analysis_retention_paths(document)
     missing = [entry['declared_relative_path'] for entry in entries
-               if entry['role'] in {'analysis', 'data', 'environment', 'literature', 'checkpoint'} and not _is_target_note(entry)
+               if entry['role'] in {'analysis', 'data', 'environment', 'literature', 'checkpoint'}
+               and not _is_target_note(entry)
+               and not _is_declared_target_analysis(entry, declared_analysis)
                and entry['declared_relative_path'] not in assigned
                and not any(entry['declared_relative_path'].startswith(path + '/') for path in assigned)]
     if missing:
         error = TargetContentIssue('target_root_commit_domain_invalid')
         error.feedback = ('Retained research products need their actual Run or Evaluation owner: '
             + canonical_json(missing) + '. Assign these exact frozen paths with artifact_paths or '
-            'checkpoint_paths in formal_runs. A selected directory containing a Target note still '
+            'checkpoint_paths in formal_runs, or declare standalone Target-level reading/synthesis notes '
+            'in retained_artifacts with role="analysis". A selected directory containing a Target note still '
             'needs attribution for its other contents. A canonical note file or a verified '
             'note-only directory can remain Target content; do not invent an '
             'execution. Preserve the existing work; correct its handoff attribution.')

@@ -46,10 +46,6 @@ def _wire_proposal(entry_stage):
         "cycle_focus": "Reassess the next research direction using the accepted evidence",
         "target_question_ref": "question:1",
         "entry_stage": entry_stage,
-        "research_time_basis": {
-            "decision": "continue",
-            "decision_rationale": "The remaining budget supports the next bounded comparison.",
-        },
     }
     if entry_stage == "plan":
         proposal["reuse_idea_set_ref"] = "idea_outcome_48e40766007b43a381dacbaf1d906a92"

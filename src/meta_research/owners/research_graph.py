@@ -15,6 +15,7 @@ import json
 import math
 import time
 from dataclasses import asdict, dataclass
+from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 
@@ -12053,7 +12054,15 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                                 description = describe(version_ref)
                                 kind = getattr(description, "kind", None)
                                 if kind == "file":
-                                    raise OwnerConflict("candidate_completion_deliverable_path_invalid")
+                                    entries = tuple(getattr(description, "entries", ()))
+                                    if not (
+                                        len(entries) == 1
+                                        and (
+                                            entries[0].path == path
+                                            or PurePosixPath(entries[0].path).name == path
+                                        )
+                                    ):
+                                        raise OwnerConflict("candidate_completion_deliverable_path_invalid")
                                 if kind == "directory":
                                     valid_paths = set(getattr(description, "directories", ())) | {
                                         entry.path for entry in getattr(description, "entries", ())
@@ -13130,11 +13139,11 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             feedback = (
                 "Selected evidence does not resolve to an exact accepted source "
                 "of the declared kind in this Quest. Discover and read the source, "
-                "then correct its evidence_ref and source_ref. For "
+                "then correct its evidence_ref in selected_evidence_bindings. For "
                 "LiteratureSnapshot, use the actual literature_snapshot_ref "
-                "returned by the literature tools as both references; a DOI or "
+                "returned by the literature tools as evidence_ref; a DOI or "
                 "citation_key locates a paper within that snapshot and belongs "
-                "in the supported claim or notes, not in either reference. "
+                "in the supported claim or notes, not in evidence_ref. "
                 "Papers from the same snapshot share one source binding.",
             )
         else:
@@ -13143,17 +13152,19 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 reason_code = accounting_rejection
                 if accounting_rejection == "plan_evidence_accounting_incomplete":
                     feedback_items = [
-                        "The current question has TargetCommit evidence without a "
-                        "disposition in evidence_accounting. Add one entry per "
-                        "current TargetCommit and explain whether it is adopted, "
-                        "considered, deferred or not_used before retrying."
+                        "evidence_accounting has an incomplete TargetCommit entry. "
+                        "Adopted TargetCommits belong in selected_evidence_bindings; "
+                        "for un-adopted TargetCommits you choose to record in "
+                        "evidence_accounting, supply {evidence_ref, status "
+                        "(considered|deferred|not_used), reason}."
                     ]
                 else:
                     feedback_items = [
-                        "evidence_accounting contains an invalid, unknown, duplicate, or "
-                        "mismatched TargetCommit disposition. Verify evidence_ref, "
-                        "target_commit_ref, and status against current Quest TargetCommits "
-                        "and selected_evidence_bindings before retrying."
+                        "evidence_accounting contains an invalid, unknown, duplicate, "
+                        "or non-TargetCommit entry. Adopted TargetCommits belong in "
+                        "selected_evidence_bindings; optional evidence_accounting "
+                        "entries only accept TargetCommit evidence_ref values with "
+                        "status in (considered, deferred, not_used) and reason."
                     ]
                 if accounting_diagnostic:
                     feedback_items.append(accounting_diagnostic)

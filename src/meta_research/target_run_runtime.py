@@ -910,6 +910,7 @@ class TargetRunRuntime:
                     "dataset_candidates",
                     "environment_candidates",
                     "literature_candidates",
+                    "notes",
                 ],
                 "formal_runs_evaluation_fields": [
                     "attempt_key",
@@ -921,6 +922,7 @@ class TargetRunRuntime:
                     "checkpoint_paths",
                     "evaluation_ref",
                     "evaluation_attempt_ref",
+                    "metric_result_ref",
                 ],
                 "retained_artifact_roles": [
                     "data",
@@ -951,6 +953,8 @@ class TargetRunRuntime:
                 },
                 "system_carried_fields": [
                     "target_ref", "target_run_ref", "root_session_ref",
+                    "graph_ref", "question_ref", "target_spec_hash",
+                    "protocol_version_ref", "schema_ref",
                     "execution_attempt_ref", "execution_fence_ref",
                     "execution_input_binding_ref", "target_spec_binding",
                     "frozen_input_manifest_path", "result_schema_ref",

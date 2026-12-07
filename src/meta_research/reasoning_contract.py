@@ -1890,7 +1890,11 @@ def _validate_outcome_scope_and_synthesis(
     limitations = _require_text_list(
         outcome.get("limitations"), "scientific_outcome_limitations_invalid"
     )
-    if not support_scope or len(support_scope) != len(set(support_scope)) or len(limitations) != len(set(limitations)):
+    if (
+        (outcome.get("disposition") != "insufficient_evidence" and not support_scope)
+        or len(support_scope) != len(set(support_scope))
+        or len(limitations) != len(set(limitations))
+    ):
         raise ReasoningContractError("scientific_outcome_support_scope_invalid")
     causal = outcome.get("causal_interpretation")
     if causal is not None:

@@ -4,6 +4,7 @@ import base64
 import copy
 import hashlib
 import json
+import logging
 import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,10 +18,91 @@ from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 from meta_research.resource_preparation import prepared_resource
 
 
+logger = logging.getLogger(__name__)
+
+
 UNDERSTANDING_FIELDS = (
     "material_composition", "work_already_done", "claims_and_conditions",
     "conflicts", "gaps", "unfinished_questions",
 )
+
+_DEFAULT_UNREAD_DESCRIPTION = "未在初步摸底阶段展开读取。"
+_DEFAULT_PARTIAL_DESCRIPTION = "初步摸底阶段仅查看了关键片段，其余内容留待正式研究按需读取。"
+_DEFAULT_DIR_PARTIAL_DESCRIPTION = "初步摸底阶段仅查看了目录轮廓与关键说明文件，其余文件留待正式研究按需读取。"
+_COVERAGE_RANK = {"unread": 0, "partial": 1, "read": 2}
+_DRAFT_SELF_CITATION_PREFIXES = ("quest_init_", "manual_creation_", "initialization:")
+_DRAFT_SELF_CITATION_EXACT = frozenset({"user_draft", "draft", "brief", "user_brief"})
+
+
+class CreationValidationError(OwnerConflict):
+    """Structured validation error surfacing exact field paths."""
+
+    def __init__(self, code: str, errors: tuple[str, ...] | list[str]) -> None:
+        normalized = tuple(str(item) for item in errors if str(item).strip())
+        if not normalized:
+            normalized = (code,)
+        summary = "; ".join(normalized[:8])
+        if len(normalized) > 8:
+            summary += f"; ... ({len(normalized)} total)"
+        super().__init__(
+            code,
+            details={"validation_errors": list(normalized), "summary": summary},
+        )
+        self.validation_errors: tuple[str, ...] = normalized
+
+    def __str__(self) -> str:
+        return f"{self.code}: {'; '.join(self.validation_errors)}"
+
+
+def _is_draft_self_citation(token: object) -> bool:
+    if not isinstance(token, str):
+        return False
+    stripped = token.strip()
+    return stripped in _DRAFT_SELF_CITATION_EXACT or stripped.startswith(_DRAFT_SELF_CITATION_PREFIXES)
+
+
+def _normalize_citation_shape(citation: object) -> object:
+    if not isinstance(citation, dict):
+        return citation
+    out = dict(citation)
+    if "material_key" in out:
+        mat_key = out.pop("material_key")
+        if not out.get("witness_ref"):
+            out["witness_ref"] = mat_key
+    return out
+
+
+def _schema_validation_errors(
+    schema: dict[str, object],
+    value: object,
+    *,
+    prefix: str = "",
+) -> list[str]:
+    from jsonschema import Draft202012Validator
+
+    validator = Draft202012Validator(schema)
+    errors: list[str] = []
+    for err in sorted(
+        validator.iter_errors(value),
+        key=lambda item: ([str(part) for part in item.absolute_path], item.message),
+    ):
+        path = getattr(err, "json_path", None)
+        if not isinstance(path, str) or not path:
+            parts: list[str] = []
+            for part in err.absolute_path:
+                if isinstance(part, int):
+                    parts.append(f"[{part}]")
+                else:
+                    parts.append(f".{part}" if parts else str(part))
+            path = "".join(parts) or "$"
+        elif path.startswith("$."):
+            path = path[2:]
+        if prefix:
+            full_path = prefix.rstrip(".") if path == "$" else f"{prefix}{path}"
+        else:
+            full_path = path
+        errors.append(f"{full_path}: {err.message}")
+    return errors
 
 
 @dataclass(frozen=True)
@@ -98,7 +180,49 @@ def first_creation_instructions():
             + contents["SKILL.md"]}
 
 
-def understanding_schema(*, references=False) -> dict[str, object]:
+def understanding_schema(*, references=False, lightweight=False) -> dict[str, object]:
+    if references and lightweight:
+        citation = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "material_key": {"type": "string", "minLength": 1},
+                "location": {"type": "string", "minLength": 1},
+            },
+            "required": ["material_key", "location"],
+        }
+        statement = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "ref": {"type": "string", "minLength": 1},
+                "text": {"type": "string", "minLength": 1},
+                "kind": {"type": "string", "enum": ["reported_work", "agent_inference"]},
+                "conditions": {"type": "array", "items": {"type": "string"}},
+                "sources": {"type": "array", "items": citation, "minItems": 0},
+            },
+            "required": ["ref", "text", "kind", "conditions", "sources"],
+        }
+        coverage = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "material_key": {"type": "string", "minLength": 1},
+                "kind": {"type": "string", "enum": ["read", "partial", "unread"]},
+                "unread_description": {"type": "string"},
+            },
+            "required": ["material_key", "kind", "unread_description"],
+        }
+        statements = {key: {"type": "array", "items": statement} for key in UNDERSTANDING_FIELDS}
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                **statements,
+                "coverage": {"type": "array", "items": coverage},
+            },
+            "required": [*UNDERSTANDING_FIELDS, "coverage"],
+        }
     citation = {"type": "object", "additionalProperties": False, "properties": {
         "material_key": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
         "length": {"type": "integer", "minimum": 1, "maximum": 65536},
@@ -122,10 +246,10 @@ def understanding_schema(*, references=False) -> dict[str, object]:
     if references:
         citation = {"type": "object", "additionalProperties": False,
             "properties": {"witness_ref": {"type": "string", "minLength": 1,
-                "description": "An actual current read or an explicitly accepted inherited witness, retaining its original operation identity."},
+                "description": "An actual current read, registered reference_ref, or an explicitly accepted inherited witness."},
                            "location": {"type": "string", "minLength": 1}},
             "required": ["witness_ref", "location"]}
-        statement["properties"]["sources"]["items"] = citation
+        statement["properties"]["sources"] = {"type": "array", "items": citation, "minItems": 0}
         coverage["properties"]["read_ranges"]["items"] = citation
         original = {"type": "object", "additionalProperties": False, "properties": {
             "kind": {"const": "original_file"}, "reference_ref": {"type": "string", "minLength": 1},
@@ -139,13 +263,7 @@ def understanding_schema(*, references=False) -> dict[str, object]:
             "source": {"oneOf": [original, work]},
             "custody": {"type": "string", "enum": ["managed", "linked_local"]},
             "reason": {"type": "string", "minLength": 1}}, "required": ["source", "custody", "reason"]}
-    statements = {}
-    for key in UNDERSTANDING_FIELDS:
-        item = statement
-        if references and key not in {"material_composition", "gaps", "unfinished_questions"}:
-            item = {**statement, "properties": {**statement["properties"],
-                "sources": {**statement["properties"]["sources"], "minItems": 1}}}
-        statements[key] = {"type": "array", "items": item}
+    statements = {key: {"type": "array", "items": statement} for key in UNDERSTANDING_FIELDS}
     return {"type": "object", "additionalProperties": False, "properties": {
         **statements,
         "coverage": {"type": "array", "items": coverage},
@@ -181,20 +299,51 @@ def reassessment_schema():
             "limitations": string})}})
 
 
-def revision_schema(*, references=False) -> dict[str, object]:
-    return {"type": "object", "additionalProperties": False, "properties": {
-        "understanding": understanding_schema(references=references),
-        "corrections": {"type": "array", "items": {"type": "object", "additionalProperties": False,
-            "properties": {"prior_statement_ref": {"type": "string"},
-                "disposition": {"type": "string", "enum": ["confirmed", "qualified", "contradicted", "unresolved"]},
-                "explanation": {"type": "string", "minLength": 1},
-                "original_sources": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                "literature_sources": {"type": "array", "items": {"type": "object", "additionalProperties": False,
-                    "properties": {"paper_id": {"type": "string", "minLength": 1},
-                        "locator": {"type": "string", "minLength": 1}}, "required": ["paper_id", "locator"]}, "minItems": 1}},
-            "required": ["prior_statement_ref", "disposition", "explanation", "original_sources", "literature_sources"]}},
-        "search_assessment": {"type": "string", "minLength": 1}},
-        "required": ["understanding", "corrections", "search_assessment"]}
+def revision_schema(*, references=False, lightweight=False) -> dict[str, object]:
+    correction = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "prior_statement_ref": {"type": "string"},
+            "disposition": {"type": "string", "enum": ["confirmed", "qualified", "contradicted", "unresolved"]},
+            "explanation": {"type": "string", "minLength": 1},
+            "original_sources": {"type": "array", "items": {"type": "string"}},
+            "literature_sources": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "paper_id": {"type": "string", "minLength": 1},
+                        "locator": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["paper_id", "locator"],
+                },
+                "minItems": 1,
+            },
+        },
+        "required": ["prior_statement_ref", "disposition", "explanation", "original_sources", "literature_sources"],
+    }
+    if lightweight:
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "search_assessment": {"type": "string", "minLength": 1},
+                "corrections": {"type": "array", "items": correction},
+            },
+            "required": ["search_assessment", "corrections"],
+        }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "understanding": understanding_schema(references=references),
+            "corrections": {"type": "array", "items": correction},
+            "search_assessment": {"type": "string", "minLength": 1},
+        },
+        "required": ["understanding", "corrections", "search_assessment"],
+    }
 
 
 def validate_understanding(value, manifest, read_witness) -> dict[str, object]:
@@ -313,7 +462,7 @@ def _predecessor_host_cited_refs(predecessor):
     for field in UNDERSTANDING_FIELDS:
         for statement in understanding.get(field, []):
             for citation in statement.get("sources", []):
-                token = citation.get("witness_ref")
+                token = citation.get("witness_ref") or citation.get("material_key")
                 if token in mcp_refs:
                     continue
                 ref = _resolve_host_reference_ref(token, prior_references)
@@ -321,7 +470,7 @@ def _predecessor_host_cited_refs(predecessor):
                     cited.add(ref)
     for item in understanding.get("coverage", []):
         for citation in item.get("read_ranges", []):
-            token = citation.get("witness_ref")
+            token = citation.get("witness_ref") or citation.get("material_key")
             if token in mcp_refs:
                 continue
             ref = _resolve_host_reference_ref(token, prior_references)
@@ -331,82 +480,322 @@ def _predecessor_host_cited_refs(predecessor):
 
 
 def validate_reference_understanding(value, inputs, identity, server_files, historical=(), inherited_selection=()):
-    from jsonschema import Draft202012Validator
-    try:
-        Draft202012Validator(understanding_schema(references=True)).validate(value)
-        references = {item["reference_ref"]: item for item in inputs.references}
-        witnesses = {item.witness_ref: item for item in identity.consumed}
-        historical = {item.witness_ref: item for item in historical}
-        coverage = {item["material_key"]: item for item in value["coverage"]}
-        if len(coverage) != len(value["coverage"]) or set(coverage) != set(references):
-            raise ValueError("coverage")
+    if not isinstance(value, dict):
+        raise CreationValidationError(
+            "creation_understanding_invalid",
+            ["$: expected a JSON object"],
+        )
+    normalized = copy.deepcopy(value)
+    if "selection" not in normalized:
+        normalized["selection"] = []
+    if isinstance(normalized.get("coverage"), list):
+        for item in normalized["coverage"]:
+            if isinstance(item, dict):
+                item.setdefault("read_ranges", [])
+                item.setdefault("unread_description", "")
+                if isinstance(item.get("read_ranges"), list):
+                    item["read_ranges"] = [_normalize_citation_shape(c) for c in item["read_ranges"]]
+    for field in UNDERSTANDING_FIELDS:
+        if isinstance(normalized.get(field), list):
+            for statement in normalized[field]:
+                if isinstance(statement, dict) and isinstance(statement.get("sources"), list):
+                    statement["sources"] = [_normalize_citation_shape(c) for c in statement["sources"]]
 
-        def resolve_citation(citation):
+    schema_errors = _schema_validation_errors(
+        understanding_schema(references=True, lightweight=False),
+        normalized,
+    )
+    if schema_errors:
+        raise CreationValidationError("creation_understanding_invalid", schema_errors)
+
+    references = {item["reference_ref"]: item for item in inputs.references}
+    allowed_refs = sorted(references)
+    witnesses = {item.witness_ref: item for item in identity.consumed}
+    historical_map = {item.witness_ref: item for item in historical}
+    errors: list[str] = []
+
+    def resolve_citation(token: str):
+        if token in witnesses:
+            item = witnesses[token]
+            if item.reference_ref not in references:
+                return None, False
+            return item, False
+        host_ref = _resolve_host_reference_ref(token, references)
+        if host_ref is not None:
+            return host_ref, True
+        return None, False
+
+    def default_partial_description(ref_id: str) -> str:
+        source = references.get(ref_id, {}).get("source", {})
+        if isinstance(source, dict) and source.get("kind") == "directory":
+            return _DEFAULT_DIR_PARTIAL_DESCRIPTION
+        return _DEFAULT_PARTIAL_DESCRIPTION
+
+    merged_coverage: dict[str, dict[str, object]] = {}
+    for idx, item in enumerate(normalized["coverage"]):
+        key = item["material_key"]
+        if key not in references:
+            errors.append(
+                f"coverage[{idx}].material_key: unknown reference {key!r} (allowed: {allowed_refs})"
+            )
+            continue
+        normalized_ranges: list[dict[str, object]] = []
+        for r_idx, citation in enumerate(item["read_ranges"]):
             token = citation["witness_ref"]
-            if token in witnesses:
-                item = witnesses[token]
-                if item.reference_ref not in references:
-                    raise ValueError("witness source")
-                return item, False
-            host_ref = _resolve_host_reference_ref(token, references)
-            if host_ref is not None:
-                return host_ref, True
-            raise ValueError("witness source")
+            if _is_draft_self_citation(token):
+                continue
+            target, is_host = resolve_citation(token)
+            if target is None:
+                errors.append(
+                    f"coverage[{idx}].read_ranges[{r_idx}].witness_ref: unknown material reference {token!r} (expected one of {allowed_refs})"
+                )
+                continue
+            target_ref = target if is_host else target.reference_ref
+            if target_ref != key:
+                errors.append(
+                    f"coverage[{idx}].read_ranges[{r_idx}]: citation resolves to {target_ref!r} which does not match coverage material_key {key!r}"
+                )
+                continue
+            normalized_ranges.append({**citation, "witness_ref": target_ref} if is_host else dict(citation))
 
-        for key, item in coverage.items():
-            resolved = [resolve_citation(citation) for citation in item["read_ranges"]]
-            if any((part if is_host else part.reference_ref) != key for part, is_host in resolved):
-                raise ValueError("coverage source")
-            if item["kind"] == "unread" and resolved or item["kind"] != "unread" and not resolved:
-                raise ValueError("coverage")
-            if item["kind"] != "read" and not item["unread_description"].strip():
-                raise ValueError("unread")
-            if item["kind"] == "read":
-                if references[key]["source"]["kind"] != "file":
-                    raise ValueError("directory incomplete")
-                if not any(is_host for _, is_host in resolved):
-                    ranges = [part for part, _ in resolved]
-                    if any(part.path for part in ranges):
-                        raise ValueError("directory incomplete")
-                    with server_files._open_reference(references[key]["source"], "") as (_, details):
-                        size = int(details["size"])
-                    ordered = sorted(set((part.offset, part.offset + part.length) for part in ranges))
-                    cursor = 0
-                    for start, end in ordered:
-                        if start > cursor:
-                            raise ValueError("incomplete read")
-                        cursor = max(cursor, end)
-                    if cursor != size:
-                        raise ValueError("incomplete read")
-        statement_refs = set()
-        for field in UNDERSTANDING_FIELDS:
-            for statement in value[field]:
-                if statement["ref"] in statement_refs:
-                    raise ValueError("duplicate statement")
-                statement_refs.add(statement["ref"])
-                if field not in {"material_composition", "gaps", "unfinished_questions"} and not statement["sources"]:
-                    raise ValueError("unsupported content")
-                for citation in statement["sources"]:
-                    if citation["witness_ref"] in historical:
-                        continue
-                    target, is_host = resolve_citation(citation)
-                    target_ref = target if is_host else target.reference_ref
-                    if coverage[target_ref]["kind"] == "unread":
-                        raise ValueError("unread claim")
-        selected = set()
-        for item in value["selection"]:
-            source = item["source"]
-            key = canonical_hash(source)
-            if key in selected:
-                raise ValueError("duplicate selection")
-            selected.add(key)
-            if source["kind"] == "original_file" and source["reference_ref"] not in references and source not in inherited_selection:
-                raise ValueError("selection source")
-    except (OwnerConflict, SemanticMcpError):
-        raise
-    except Exception as error:
-        raise OwnerConflict("creation_understanding_invalid") from error
-    return value
+        desc = item["unread_description"].strip()
+        if key not in merged_coverage:
+            merged_coverage[key] = {
+                "material_key": key,
+                "kind": item["kind"],
+                "read_ranges": list(normalized_ranges),
+                "unread_description": desc,
+            }
+        else:
+            existing = merged_coverage[key]
+            if _COVERAGE_RANK[item["kind"]] > _COVERAGE_RANK[existing["kind"]]:
+                existing["kind"] = item["kind"]
+            if desc:
+                existing_desc = str(existing["unread_description"])
+                parts = [part for part in existing_desc.split("；") if part] if existing_desc else []
+                if desc not in parts:
+                    parts.append(desc)
+                    existing["unread_description"] = "；".join(parts)
+            seen_pairs = {(c["witness_ref"], c["location"]) for c in existing["read_ranges"]}
+            for entry in normalized_ranges:
+                pair = (entry["witness_ref"], entry["location"])
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    existing["read_ranges"].append(entry)
+
+    for ref_id in references:
+        if ref_id not in merged_coverage:
+            merged_coverage[ref_id] = {
+                "material_key": ref_id,
+                "kind": "unread",
+                "read_ranges": [],
+                "unread_description": _DEFAULT_UNREAD_DESCRIPTION,
+            }
+
+    for key, cov in merged_coverage.items():
+        source = references[key].get("source", {})
+        is_dir = isinstance(source, dict) and source.get("kind") == "directory"
+        if cov["kind"] == "unread" and cov["read_ranges"]:
+            cov["kind"] = "partial"
+        if cov["kind"] == "read" and is_dir:
+            cov["kind"] = "partial"
+            if not str(cov["unread_description"]).strip():
+                cov["unread_description"] = _DEFAULT_DIR_PARTIAL_DESCRIPTION
+        elif cov["kind"] == "partial" and not str(cov["unread_description"]).strip():
+            cov["unread_description"] = default_partial_description(key)
+        elif cov["kind"] == "unread" and not str(cov["unread_description"]).strip():
+            cov["unread_description"] = _DEFAULT_UNREAD_DESCRIPTION
+
+    statement_refs: set[str] = set()
+    for field in UNDERSTANDING_FIELDS:
+        for idx, statement in enumerate(normalized[field]):
+            raw_ref = statement["ref"]
+            if raw_ref in statement_refs:
+                suffix = 2
+                while f"{raw_ref}__{suffix}" in statement_refs:
+                    suffix += 1
+                statement["ref"] = f"{raw_ref}__{suffix}"
+            statement_refs.add(statement["ref"])
+
+            normalized_sources: list[dict[str, object]] = []
+            for c_idx, citation in enumerate(statement["sources"]):
+                token = citation["witness_ref"]
+                if token in historical_map:
+                    normalized_sources.append(dict(citation))
+                    continue
+                if _is_draft_self_citation(token):
+                    continue
+                target, is_host = resolve_citation(token)
+                if target is None:
+                    errors.append(
+                        f"{field}[{idx}].sources[{c_idx}]: unknown material reference {token!r} (expected one of {allowed_refs})"
+                    )
+                    continue
+                target_ref = target if is_host else target.reference_ref
+                norm_citation = {**citation, "witness_ref": target_ref} if is_host else dict(citation)
+                normalized_sources.append(norm_citation)
+                if target_ref in merged_coverage and merged_coverage[target_ref]["kind"] == "unread":
+                    cov = merged_coverage[target_ref]
+                    cov["kind"] = "partial"
+                    current_desc = str(cov["unread_description"]).strip()
+                    if not current_desc or current_desc == _DEFAULT_UNREAD_DESCRIPTION:
+                        cov["unread_description"] = default_partial_description(target_ref)
+                    seen_pairs = {(c["witness_ref"], c["location"]) for c in cov["read_ranges"]}
+                    pair = (norm_citation["witness_ref"], norm_citation["location"])
+                    if pair not in seen_pairs:
+                        cov["read_ranges"].append(dict(norm_citation))
+            statement["sources"] = normalized_sources
+
+    selected_hashes: set[str] = set()
+    deduped_selection: list[dict[str, object]] = []
+    for s_idx, item in enumerate(normalized["selection"]):
+        source = item["source"]
+        key = canonical_hash(source)
+        if key in selected_hashes:
+            continue
+        if (
+            source["kind"] == "original_file"
+            and source["reference_ref"] not in references
+            and source not in inherited_selection
+        ):
+            errors.append(
+                f"selection[{s_idx}].source.reference_ref: unknown reference {source['reference_ref']!r} (expected one of {allowed_refs})"
+            )
+            continue
+        selected_hashes.add(key)
+        deduped_selection.append(item)
+
+    if errors:
+        raise CreationValidationError("creation_understanding_invalid", errors)
+
+    normalized["coverage"] = list(merged_coverage.values())
+    normalized["selection"] = deduped_selection
+    return normalized
+
+
+def validate_revision_payload(
+    revision: object,
+    *,
+    predecessor: dict[str, object] | None = None,
+    ledger_papers: dict[str, object] | None = None,
+    completion: str | None = None,
+    prefix: str = "",
+    validate_understanding_fn=None,
+) -> tuple[dict[str, object], dict[str, object] | None]:
+    root_label = prefix.rstrip(".") if prefix else "$"
+    if not isinstance(revision, dict):
+        raise CreationValidationError(
+            "creation_revision_invalid",
+            [f"{root_label}: expected a JSON object"],
+        )
+    normalized = copy.deepcopy(revision)
+    allowed_top_keys = {"search_assessment", "corrections", "understanding"}
+    errors: list[str] = []
+    extra_keys = sorted(set(normalized) - allowed_top_keys)
+    for key in extra_keys:
+        errors.append(f"{prefix}{key}: unexpected property {key!r}")
+
+    lean_body = {
+        key: value
+        for key, value in normalized.items()
+        if key in {"search_assessment", "corrections"}
+    }
+    errors.extend(
+        _schema_validation_errors(
+            revision_schema(lightweight=True),
+            lean_body,
+            prefix=prefix,
+        )
+    )
+
+    normalized_understanding: dict[str, object] | None = None
+    if "understanding" in normalized:
+        raw_u = normalized["understanding"]
+        if not isinstance(raw_u, dict):
+            errors.append(f"{prefix}understanding: expected a JSON object")
+        else:
+            candidate_u = copy.deepcopy(raw_u)
+            if (
+                "selection" not in candidate_u
+                and isinstance(predecessor, dict)
+                and isinstance(predecessor.get("understanding"), dict)
+            ):
+                candidate_u["selection"] = copy.deepcopy(predecessor["understanding"].get("selection", []))
+            if callable(validate_understanding_fn):
+                try:
+                    normalized_understanding = validate_understanding_fn(candidate_u)
+                except CreationValidationError as err:
+                    for item in err.validation_errors:
+                        errors.append(f"{prefix}understanding.{item}")
+                except OwnerConflict as err:
+                    errors.append(f"{prefix}understanding: {err.code}")
+            else:
+                normalized_understanding = candidate_u
+            if (
+                normalized_understanding is not None
+                and isinstance(predecessor, dict)
+                and isinstance(predecessor.get("understanding"), dict)
+                and "selection" in predecessor["understanding"]
+                and normalized_understanding.get("selection") != predecessor["understanding"]["selection"]
+            ):
+                errors.append(f"{prefix}understanding.selection: selection cannot change during literature revision")
+            if normalized_understanding is not None:
+                normalized["understanding"] = normalized_understanding
+    elif isinstance(predecessor, dict) and isinstance(predecessor.get("understanding"), dict):
+        normalized_understanding = copy.deepcopy(predecessor["understanding"])
+
+    if not errors:
+        if completion == "honest_empty" and normalized["corrections"]:
+            errors.append(
+                f"{prefix}corrections: honest_empty literature search cannot assert literature corrections (expected [])"
+            )
+        prior_references = {}
+        valid_keys: set[str] = set()
+        if isinstance(predecessor, dict):
+            prior_references = {
+                entry["reference_ref"]: entry
+                for entry in predecessor.get("material_references", {}).get("references", [])
+                if isinstance(entry, dict) and isinstance(entry.get("reference_ref"), str)
+            }
+            valid_keys = {
+                item["material_key"]
+                for item in predecessor.get("sources", [])
+                if isinstance(item, dict) and isinstance(item.get("material_key"), str)
+            } | set(prior_references)
+        allowed_keys = sorted(valid_keys)
+        known_papers = ledger_papers if isinstance(ledger_papers, dict) else {}
+        allowed_papers = sorted(known_papers)
+
+        for idx, correction in enumerate(normalized["corrections"]):
+            norm_orig: list[str] = []
+            for s_idx, src_key in enumerate(correction["original_sources"]):
+                if _is_draft_self_citation(src_key):
+                    continue
+                if valid_keys:
+                    if src_key in valid_keys:
+                        norm_orig.append(src_key)
+                    else:
+                        resolved = _resolve_host_reference_ref(src_key, prior_references)
+                        if resolved is not None and resolved in valid_keys:
+                            norm_orig.append(resolved)
+                        else:
+                            errors.append(
+                                f"{prefix}corrections[{idx}].original_sources[{s_idx}]: unknown material key {src_key!r} (expected one of {allowed_keys})"
+                            )
+                else:
+                    norm_orig.append(src_key)
+            correction["original_sources"] = norm_orig
+
+            for l_idx, citation in enumerate(correction["literature_sources"]):
+                paper_id = citation["paper_id"]
+                if known_papers and paper_id not in known_papers:
+                    errors.append(
+                        f"{prefix}corrections[{idx}].literature_sources[{l_idx}].paper_id: unknown paper_id {paper_id!r} (expected one of {allowed_papers})"
+                    )
+
+    if errors:
+        raise CreationValidationError("creation_revision_invalid", errors)
+    return normalized, normalized_understanding
 
 
 class CreationBasisMemory:
@@ -731,7 +1120,7 @@ class CreationBasisMemory:
         live = tuple(ReadWitness(**item["witness"]) for item in inherited if item["kind"] == "live_source")
         historical = tuple(ReadWitness(**item["witness"]) for item in inherited if item["kind"] == "managed_history")
         effective = CreationInputIdentity(identity.anchor, identity.material_set_hash, identity.consumed + live)
-        validate_reference_understanding(understanding, inputs, effective, self.workspaces.server_files, historical)
+        understanding = validate_reference_understanding(understanding, inputs, effective, self.workspaces.server_files, historical)
         new_selection = list(understanding["selection"])
         understanding = copy.deepcopy(understanding)
         understanding["selection"].extend({"source": source["source"], "custody": source["custody"],
@@ -788,64 +1177,79 @@ class CreationBasisMemory:
         return accepted
 
     def accept_revision(self, predecessor, snapshot, revision, result=None):
-        from jsonschema import Draft202012Validator
-        from meta_research.creation_inputs import CreationInputIdentity, MaterialSet
+        from meta_research.creation_inputs import CreationInputIdentity, MaterialSet, ReadWitness
         references = predecessor.get("input_identity") is not None
         identity = None
         try:
             self.require_current(predecessor)
-            Draft202012Validator(revision_schema(references=references)).validate(revision)
             if references:
                 identity = CreationInputIdentity.from_dict(predecessor["input_identity"])
                 if result is not None and result.input_identity is not None:
                     current = result.input_identity
                     if (result.work is None or result.work.sealed_identity != current or current.anchor != identity.anchor
                         or current.material_set_hash != identity.material_set_hash):
-                        raise ValueError("revision identity")
+                        raise CreationValidationError(
+                            "creation_revision_invalid",
+                            ["input_identity: revision input_identity does not match sealed work or predecessor anchor"],
+                        )
                     consumed = {item.witness_ref: item for item in (*identity.consumed, *current.consumed)}
                     identity = CreationInputIdentity(identity.anchor, identity.material_set_hash, tuple(consumed.values()))
                 inputs = MaterialSet(identity.anchor, tuple(predecessor["material_references"]["references"]))
-                from meta_research.creation_inputs import ReadWitness
                 live = tuple(ReadWitness(**item["witness"]) for item in predecessor.get("inherited_evidence", []) if item["kind"] == "live_source")
                 historical = tuple(ReadWitness(**item["witness"]) for item in predecessor.get("inherited_evidence", []) if item["kind"] == "managed_history")
-                validate_reference_understanding(revision["understanding"], inputs,
-                    CreationInputIdentity(identity.anchor, identity.material_set_hash, identity.consumed + live),
-                    self.workspaces.server_files, historical,
-                    tuple(item["source"] for item in predecessor["sources"] if item.get("inherited_from") is not None))
+                inherited_selection = tuple(item["source"] for item in predecessor["sources"] if item.get("inherited_from") is not None)
+                effective_identity = CreationInputIdentity(identity.anchor, identity.material_set_hash, identity.consumed + live)
+
+                def _validate_u(candidate_u):
+                    return validate_reference_understanding(
+                        candidate_u,
+                        inputs,
+                        effective_identity,
+                        self.workspaces.server_files,
+                        historical,
+                        inherited_selection,
+                    )
             else:
-                validate_understanding(revision["understanding"], predecessor["manifest"],
-                    lambda entry, offset, length: self.read_source(predecessor, entry["material_key"], offset, length)["content"])
-            if revision["understanding"]["selection"] != predecessor["understanding"]["selection"]:
-                raise ValueError("selection changed")
+                def _validate_u(candidate_u):
+                    return validate_understanding(
+                        candidate_u,
+                        predecessor["manifest"],
+                        lambda entry, offset, length: self.read_source(predecessor, entry["material_key"], offset, length)["content"],
+                    )
+
             metadata = self._owner.read_literature_snapshot_metadata(snapshot["snapshot_ref"])
             ledger = self._owner.read_literature_proposal_evidence(snapshot["snapshot_ref"])
             ledger_body = metadata.get("papers_ledger") or ledger.get("papers_ledger") or {}
             ledger_papers = ledger_body.get("papers", {}) if isinstance(ledger_body, dict) else {}
-            refs = {statement["ref"] for key in UNDERSTANDING_FIELDS for statement in predecessor["understanding"][key]}
-            keys = {item["material_key"] for item in predecessor["sources"]}
-            for correction in revision["corrections"]:
-                if correction["prior_statement_ref"] not in refs or not set(correction["original_sources"]).issubset(keys):
-                    raise ValueError("correction source")
-                for citation in correction["literature_sources"]:
-                    paper = ledger_papers.get(citation["paper_id"])
-                    if paper is None:
-                        raise ValueError("paper")
-                    locators = paper.get("reading", {}).get("evidence_locators", [])
-                    if not any(citation["locator"] == item.get("id") for item in locators):
-                        raise ValueError("locator")
-            if metadata["completion"] == "honest_empty" and revision["corrections"]:
-                raise ValueError("empty correction")
+
+            normalized_revision, normalized_understanding = validate_revision_payload(
+                revision,
+                predecessor=predecessor,
+                ledger_papers=ledger_papers,
+                completion=metadata.get("completion"),
+                validate_understanding_fn=_validate_u,
+            )
+            if normalized_understanding is None:
+                normalized_understanding = copy.deepcopy(predecessor["understanding"])
         except OwnerConflict:
             raise
         except Exception as error:
-            raise OwnerConflict("creation_revision_invalid") from error
-        coverage = {item["material_key"]: item for item in revision["understanding"]["coverage"]}
+            raise CreationValidationError(
+                "creation_revision_invalid",
+                [f"$: {error}"],
+            ) from error
+        coverage = {item["material_key"]: item for item in normalized_understanding["coverage"]}
         body = {key: value for key, value in predecessor.items() if key not in {"basis_ref", "basis_hash"}}
-        body.update(kind="literature_revised", predecessor=self.reference(predecessor),
-            literature_snapshot=snapshot, literature_original_binding=self.reference(predecessor),
-            understanding=revision["understanding"], corrections=revision["corrections"],
+        body.update(
+            kind="literature_revised",
+            predecessor=self.reference(predecessor),
+            literature_snapshot=snapshot,
+            literature_original_binding=self.reference(predecessor),
+            understanding=normalized_understanding,
+            corrections=normalized_revision["corrections"],
             sources=[{**source, "coverage": coverage.get(source["material_key"], source["coverage"])} for source in predecessor["sources"]],
-            search_assessment={"assessment": revision["search_assessment"], "completion": metadata["completion"], "limitations": metadata["limitations"]})
+            search_assessment={"assessment": normalized_revision["search_assessment"], "completion": metadata["completion"], "limitations": metadata["limitations"]},
+        )
         if identity is not None:
             body["input_identity"] = identity.as_dict()
         accepted = self._accept(body)
@@ -981,11 +1385,12 @@ class CreationBasisMemory:
         return views
 
     def citation_view(self, basis, citation):
-        item = next((item for item in basis["input_identity"]["consumed"] if item["witness_ref"] == citation["witness_ref"]), None)
+        token = citation.get("witness_ref") or citation.get("material_key")
+        item = next((item for item in basis["input_identity"]["consumed"] if item["witness_ref"] == token), None)
         provenance = {"kind": "current_operation"}
         if item is None:
             inherited = next((item for item in basis.get("inherited_evidence", [])
-                if item["witness"]["witness_ref"] == citation["witness_ref"]), None)
+                if item["witness"]["witness_ref"] == token), None)
             if inherited is not None:
                 item = inherited["witness"]
                 provenance = {key: value for key, value in inherited.items() if key != "witness"}
@@ -994,11 +1399,11 @@ class CreationBasisMemory:
                     entry["reference_ref"]: entry
                     for entry in basis.get("material_references", {}).get("references", [])
                 }
-                host_ref = _resolve_host_reference_ref(citation["witness_ref"], references)
+                host_ref = _resolve_host_reference_ref(token, references)
                 if host_ref is not None:
                     source = references[host_ref]["source"]
                     return {
-                        "witness_ref": citation["witness_ref"],
+                        "witness_ref": token,
                         "reference_ref": host_ref,
                         "material_key": host_ref,
                         "path": source["absolute_path"],

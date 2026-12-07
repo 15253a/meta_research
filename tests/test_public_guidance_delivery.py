@@ -201,7 +201,7 @@ def test_harness_maintains_role_scoped_reference_access(tmp_path, root_kind, ent
     from meta_research.harness_adapters import CodexHarnessAdapter, HarnessInvocation
     from meta_research.root_resident_mcp import RootResidentMcpChannels
     from test_root_capability_floor import _NoActivityCodexRunner
-    names = ("human-guidance.md", "materials-and-custody.md") if root_kind == "acquisition" else tuple(
+    names = ("human-guidance.md", "materials-and-custody.md") if root_kind in {"acquisition", "deepfetch"} else tuple(
         name for name in SHARED_NAMES if name != "cycle-work.md" or root_kind in {"idea", "plan", "bundle", "target", "reasoning", "companion"})
     session = f"session:{root_kind}"
     reading = _ReadingRunner(_NoActivityCodexRunner(session), names)

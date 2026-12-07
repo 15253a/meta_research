@@ -32,7 +32,7 @@ Question 承载需明确推进的研究议题或重要交付节点（可一轮�
 
 Idea、Plan、Bundle、Reasoning 与 Target 根均可在职责内依据研究证据或覆盖 Quest 的人类正式指导调用 `research_graph.quest_goal.read` 与 `research_graph.quest_goal.evolve` 正式演化整体目标：
 - `read` 返回当前完整目标、完成标准、持续条件及本次操作冻结的工作切面（新工作使切面过期时保留 `stale`，由新根操作取得新切面）。
-- `evolve` 提交替换的 `goal` 与 `completion_criteria`、`cause`（精确 Quest 级指导或已接纳且在本 Quest 有用途的证据版本）、`conditions` 与 `arrangements`。**采用差异声明语义**：`conditions.assessments` 与 `arrangements.decisions` 只需显式声明发生改变或需处置的项，未变持续条件由系统按有效基准与 `constraint_ref` + `revision` 自动继承（防旧指导重投误取代）。
+- `evolve` 顶层提交 `{"effect_id": "...", "decision": ...}`；`decision` 必填 7 项：`expected_revision`（来自 `read`）、`cause`（`{kind: "human_guidance", delivery_ref}` 或 `{kind: "evidence", evidence: [{version_ref}]}`）、`replacement`（`{goal, completion_criteria}`）、`criteria_review`、`judgment`、`conditions` 与 `following_direction`（可选 `arrangements: {decisions}`）。**采用差异声明语义**：`conditions.assessments` 与 `arrangements.decisions` 只需显式声明发生改变或需处置的项，未变持续条件由系统按有效基准与 `constraint_ref` + `revision` 自动继承（防旧指导重投误取代）。新增持续条件 `conditions.newly_identified[]` 每项传 `{delivery_ref, text, meaning}`，`start`/`end` 可选（同时省略时由系统按 `text` 在 `original_text` 中唯一子串精确定位，或成对提供准确字符下标）。
 - 停止在途 Target 时必填产物保留判断（`selected` 引已入库资产、`pending` 标后续审查工作区、`inspected_none` 说明无需保留）；`evolve` 成功后由 AR 异步执行实际停止/阻止。
 - 效果未知时沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id="research_graph.quest_goal.evolve", effect_id=...)`（**不重传整包 payload，也不换 `effect_id` 重做**）。
 

@@ -250,3 +250,63 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
         assert graph.query_quest_goal_revision_detail("quest_goal_revision_absent") is None
     finally:
         runtime.close()
+
+
+def test_newly_identified_clauses_locate_unique_substring_without_offsets() -> None:
+    import pytest
+    from jsonschema import Draft202012Validator, ValidationError
+    from meta_research.owners.common import OwnerConflict
+    from meta_research.quest_goal import _parse_assessments_and_clauses, evolution_input_schema
+
+    schema = evolution_input_schema()
+    validator = Draft202012Validator(schema)
+    payload_base = {
+        "effect_id": "eff-1",
+        "decision": {
+            "expected_revision": "rev-1",
+            "cause": {"kind": "human_guidance", "delivery_ref": "del-1"},
+            "replacement": {"goal": "g", "completion_criteria": "c"},
+            "criteria_review": "r",
+            "judgment": "j",
+            "conditions": {
+                "assessments": [],
+                "newly_identified": [
+                    {
+                        "delivery_ref": "del-1",
+                        "text": "Keep the device audit.",
+                        "meaning": "Device audit required.",
+                    }
+                ],
+            },
+            "following_direction": "f",
+        },
+    }
+    validator.validate(payload_base)
+    _, parsed = _parse_assessments_and_clauses(
+        [], payload_base["decision"]["conditions"]["newly_identified"]
+    )
+    assert parsed == payload_base["decision"]["conditions"]["newly_identified"]
+
+    partial_offsets = {
+        **payload_base,
+        "decision": {
+            **payload_base["decision"],
+            "conditions": {
+                "assessments": [],
+                "newly_identified": [
+                    {
+                        "delivery_ref": "del-1",
+                        "start": 0,
+                        "text": "Keep",
+                        "meaning": "m",
+                    }
+                ],
+            },
+        },
+    }
+    with pytest.raises(ValidationError):
+        validator.validate(partial_offsets)
+    with pytest.raises(OwnerConflict, match="goal_conditions_review_invalid"):
+        _parse_assessments_and_clauses(
+            [], partial_offsets["decision"]["conditions"]["newly_identified"]
+        )

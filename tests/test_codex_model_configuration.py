@@ -100,17 +100,17 @@ print(json.dumps({'model':CODEX_MODEL_REF, 'cli':CODEX_LOCKED_VERSION,
 
 
 @pytest.mark.parametrize(("model", "catalog_file", "legacy_hash"), [
-    (None, "codex_drafting_model_catalog.json", "591c4d314dec8c8f2ff0102ba193ae42478f7bf7f0e6e07f4e5180f49ba6af77"),
+    (None, "codex_drafting_model_catalog_gpt_6_2_sol.json", "b751e15ada2e36a46a93e38f586d0e83ec05243d58ca0902ec9943b6450bdc03"),
     ("gpt-6.1-sol", "codex_drafting_model_catalog.json", "591c4d314dec8c8f2ff0102ba193ae42478f7bf7f0e6e07f4e5180f49ba6af77"),
     ("gpt-5.6-sol", "codex_drafting_model_catalog_gpt_5_6_sol.json", "9d9b4936f927a6a855625bbbe0f52241d044d0d271c8fe2def611a7188cd5c9b"),
-    ("gpt-6.2-sol", "codex_drafting_model_catalog_gpt_6_2_sol.json", None),
+    ("gpt-6.2-sol", "codex_drafting_model_catalog_gpt_6_2_sol.json", "b751e15ada2e36a46a93e38f586d0e83ec05243d58ca0902ec9943b6450bdc03"),
     ("gpt-6.2-astra", "generated", None),
 ], ids=["default", "6.1", "5.6", "6.2", "6.2-astra"])
 def test_selected_model_reaches_all_roots_catalog_and_diagnostic(model, catalog_file, legacy_hash):
     result = _isolated_model_check(model)
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
-    assert observed["model"] == (model or "gpt-6.1-sol")
+    assert observed["model"] == (model or "gpt-6.2-sol")
     assert observed["cli"] == "0.159.0"
     if catalog_file == "generated":
         assert observed["catalog_file"].startswith("gpt-6.2-astra-")
@@ -160,19 +160,8 @@ def test_stage_models_keep_idea_and_reasoning_on_astra_while_other_stages_follow
 
     default_state = read_stage_models()
     assert isinstance(default_state, dict)
-    assert default_state["model"] == "gpt-6.1-sol"
+    assert default_state["model"] == "gpt-6.2-sol"
     assert default_state["stages"] == {
-        "idea": "gpt-6.2-astra",
-        "plan": "gpt-6.1-sol",
-        "bundle": "gpt-6.1-sol",
-        "target": "gpt-6.1-sol",
-        "reasoning": "gpt-6.2-astra",
-    }
-
-    sol_override = read_stage_models(model="gpt-6.2-sol")
-    assert isinstance(sol_override, dict)
-    assert sol_override["model"] == "gpt-6.2-sol"
-    assert sol_override["stages"] == {
         "idea": "gpt-6.2-astra",
         "plan": "gpt-6.2-sol",
         "bundle": "gpt-6.2-sol",
@@ -180,9 +169,20 @@ def test_stage_models_keep_idea_and_reasoning_on_astra_while_other_stages_follow
         "reasoning": "gpt-6.2-astra",
     }
 
-    stage_override = read_stage_models(model="gpt-6.2-sol", stage_model="gpt-6-astra")
+    sol_override = read_stage_models(model="gpt-6.1-sol")
+    assert isinstance(sol_override, dict)
+    assert sol_override["model"] == "gpt-6.1-sol"
+    assert sol_override["stages"] == {
+        "idea": "gpt-6.2-astra",
+        "plan": "gpt-6.1-sol",
+        "bundle": "gpt-6.1-sol",
+        "target": "gpt-6.1-sol",
+        "reasoning": "gpt-6.2-astra",
+    }
+
+    stage_override = read_stage_models(model="gpt-6.1-sol", stage_model="gpt-6-astra")
     assert isinstance(stage_override, dict)
-    assert stage_override["model"] == "gpt-6.2-sol"
+    assert stage_override["model"] == "gpt-6.1-sol"
     assert stage_override["stages"] == {
         "idea": "gpt-6.2-astra",
         "plan": "gpt-6-astra",

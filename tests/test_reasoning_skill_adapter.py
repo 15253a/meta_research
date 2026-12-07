@@ -515,8 +515,21 @@ def test_large_legal_graph_context_keeps_all_actual_schemas_within_budget() -> N
 
 def test_live_reasoning_routes_require_research_time_basis() -> None:
     request = _request()
-    closed = _reasoning_stage_output_schema(request)
-    for variant in closed["anyOf"]:
+    closed_unknown = _reasoning_stage_output_schema(request)
+    for variant in closed_unknown["anyOf"]:
+        transition_key = (
+            "next_cycle_proposal"
+            if variant["properties"]["candidate_completion"].get("type") == "null"
+            else "candidate_completion"
+        )
+        transition_schema = variant["properties"][transition_key]
+        transition_variants = transition_schema.get("anyOf", [transition_schema])
+        for transition in transition_variants:
+            assert "research_time_basis" not in transition["properties"]
+
+    live_request = replace(request, research_time_budget_revision="1" * 64)
+    closed_live = _reasoning_stage_output_schema(live_request)
+    for variant in closed_live["anyOf"]:
         transition_key = (
             "next_cycle_proposal"
             if variant["properties"]["candidate_completion"].get("type") == "null"
@@ -527,11 +540,11 @@ def test_live_reasoning_routes_require_research_time_basis() -> None:
         for transition in transition_variants:
             assert "research_time_basis" in transition["properties"]
             assert "research_time_basis" in transition["required"]
+
     legacy_autonomous = _reasoning_autonomous_checkpoint_schema(request)
     for scope in legacy_autonomous["properties"]["autonomous_scope"]["anyOf"]:
         assert "research_time_basis" not in scope["properties"]
 
-    live_request = replace(request, research_time_budget_revision="1" * 64)
     live_autonomous = _reasoning_autonomous_checkpoint_schema(live_request)
     for scope in live_autonomous["properties"]["autonomous_scope"]["anyOf"]:
         assert "research_time_basis" in scope["properties"]
@@ -1116,10 +1129,9 @@ def test_production_adapter_uses_one_session_and_scoped_resident_mcp(
     assert len(runner.calls) == 1
     primary_prompt = runner.calls[0][1]
     assert "graph_binding.active_question_refs" in primary_prompt
-    assert "research_graph.question_relations.read" in primary_prompt
-    assert "research_graph.question_history.read" in primary_prompt
-    assert "机会成本" in primary_prompt
-    assert "暂缓代价" in primary_prompt
+    assert "64 KiB" in primary_prompt
+    assert "graph_binding.reader" in primary_prompt
+    assert "Bundle notes" in primary_prompt
     assert "reuse_idea_set_ref" in primary_prompt
     assert 'model_reasoning_effort="ultra"' in runner.calls[0][0]
     assert len(authority.issued) == 1
@@ -1195,7 +1207,7 @@ def test_production_adapter_uses_one_session_and_scoped_resident_mcp(
     assert isinstance(candidate_schema, dict)
     completion_properties = candidate_schema["properties"]
     assert isinstance(completion_properties, dict)
-    assert set(completion_properties) == {"rationale", "deliverables", "research_time_basis"}
+    assert set(completion_properties) == {"rationale", "deliverables"}
     assert completion_properties["deliverables"]["maxItems"] == 64
     assert set(completion_properties["deliverables"]["items"]["properties"]) == {
         "version_ref",
@@ -1402,10 +1414,16 @@ def _autonomous_resume_fixture(
             "cycle_focus": "Reassess the next research direction using the accepted evidence",
             "target_question_ref": "question:autonomous:1",
             "entry_stage": "idea",
-            "research_time_basis": {
-                "decision": "continue",
-                "decision_rationale": "The remaining budget supports the next bounded comparison.",
-            },
+            **(
+                {}
+                if request.research_time_budget_revision in (None, RESEARCH_TIME_BUDGET_UNKNOWN)
+                else {
+                    "research_time_basis": {
+                        "decision": "continue",
+                        "decision_rationale": "The remaining budget supports the next bounded comparison.",
+                    },
+                }
+            ),
         },
         "candidate_completion": None,
     }
@@ -1584,3 +1602,29 @@ def test_restart_reconciles_cancelled_autonomous_resume_operation(
 
     restarted = configured()
     assert restarted.reconcile_cancelled_job(job_ref) is True
+
+
+def test_reasoning_schema_allows_empty_support_scope_and_none_budget_revision() -> None:
+    from meta_research.reasoning_skill import _reasoning_primary_output_schema
+
+    req = replace(_request(), research_time_budget_revision=None, research_time_snapshot=None)
+    schema = _reasoning_primary_output_schema(req)
+    next_cycle_variant = next(
+        variant
+        for variant in schema["oneOf"]
+        if variant["properties"].get("schema_ref", {}).get("const")
+        == REASONING_STAGE_OUTPUT_SCHEMA_REF
+        and variant["properties"]["candidate_completion"].get("type") == "null"
+    )
+    support_scope = next_cycle_variant["properties"]["scientific_outcome"]["properties"]["support_scope"]
+    assert "minItems" not in support_scope
+    for sub in next_cycle_variant["properties"]["next_cycle_proposal"]["anyOf"]:
+        assert "research_time_basis" not in sub["properties"]
+    completion_variant = next(
+        variant
+        for variant in schema["oneOf"]
+        if variant["properties"].get("schema_ref", {}).get("const")
+        == REASONING_STAGE_OUTPUT_SCHEMA_REF
+        and variant["properties"]["next_cycle_proposal"].get("type") == "null"
+    )
+    assert "research_time_basis" not in completion_variant["properties"]["candidate_completion"]["properties"]

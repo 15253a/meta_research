@@ -9,15 +9,26 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { evaluate, openCdpSession } from "./direct_cdp_proxy.mjs";
 
+function usage() {
+  console.log(`Usage:
+  node browser_cdp_stream_downloader.mjs --target <targetId> --url <pdf-url> --out <file.pdf> [--expect-title <title>] [--chrome http://127.0.0.1:9222] [--timeout 120] [--max-bytes 33554432]
+  node browser_cdp_stream_downloader.mjs --help
+
+Streams an institution-authorized PDF through Chrome CDP Network.loadNetworkResource.
+Default --max-bytes is 33554432 (32 MiB, matching DeepFetch per-file import limit).`);
+}
+
 export function parseArgs(argv) {
   const args = {
     chrome: "http://127.0.0.1:9222",
     timeout: 120,
-    maxBytes: 100 * 1024 * 1024,
+    maxBytes: 32 * 1024 * 1024,
+    help: false,
   };
   for (let index = 2; index < argv.length; index += 1) {
     const value = argv[index];
-    if (value === "--target") args.target = argv[++index];
+    if (value === "--help" || value === "-h") args.help = true;
+    else if (value === "--target") args.target = argv[++index];
     else if (value === "--url") args.url = argv[++index];
     else if (value === "--out") args.out = argv[++index];
     else if (value === "--expect-title") args.expectTitle = argv[++index];
@@ -26,6 +37,7 @@ export function parseArgs(argv) {
     else if (value === "--max-bytes") args.maxBytes = Number(argv[++index]);
     else throw new Error(`unknown arg ${value}`);
   }
+  if (args.help) return args;
   for (const key of ["target", "url", "out"]) {
     if (!args[key]) throw new Error(`--${key} is required`);
   }
@@ -60,6 +72,10 @@ export function titleMatches(actual, expected) {
 
 async function main() {
   const args = parseArgs(process.argv);
+  if (args.help) {
+    usage();
+    return;
+  }
   const actualTitle = await evaluate(args.chrome, args.target, "document.title", args.timeout * 1000);
   if (!titleMatches(actualTitle, args.expectTitle)) {
     throw new Error(`browser page title mismatch: ${actualTitle || "unknown"}`);
@@ -89,6 +105,7 @@ async function main() {
   const hash = crypto.createHash("sha256");
   let bytes = 0;
   let head = Buffer.alloc(0);
+  let sizeExceeded = false;
   try {
     while (true) {
       const part = await session.call("IO.read", {
@@ -97,7 +114,10 @@ async function main() {
       }, args.timeout * 1000);
       const chunk = Buffer.from(part.data || "", part.base64Encoded ? "base64" : "utf8");
       bytes += chunk.length;
-      if (bytes > args.maxBytes) throw new Error("browser response exceeds --max-bytes");
+      if (bytes > args.maxBytes) {
+        sizeExceeded = true;
+        break;
+      }
       if (head.length < 8) head = Buffer.concat([head, chunk]).subarray(0, 8);
       fs.writeSync(descriptor, chunk);
       hash.update(chunk);
@@ -106,6 +126,21 @@ async function main() {
   } finally {
     fs.closeSync(descriptor);
     if (resource?.stream) await session.call("IO.close", { handle: resource.stream }, 10000).catch(() => {});
+  }
+  if (sizeExceeded) {
+    console.log(JSON.stringify({
+      ok: false,
+      status: "missing",
+      failure: {
+        code: "pdf_too_large",
+        detail: `browser response exceeds --max-bytes (${bytes} > ${args.maxBytes})`,
+      },
+      bytes,
+      maxBytes: args.maxBytes,
+      sourceUrl: args.url,
+    }, null, 2));
+    process.exitCode = 1;
+    return;
   }
   if (!head.toString("ascii").startsWith("%PDF")) {
     throw new Error(`browser response is not PDF: ${head.toString("ascii")}`);

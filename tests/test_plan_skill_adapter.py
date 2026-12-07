@@ -1043,3 +1043,176 @@ def test_plan_assembly_deduplicates_shared_metric_result_and_aligns_accounting()
             research_graph=_FakeRg(),
             quest_ref="quest:1",
         )
+
+
+def test_plan_wire_schema_omits_obligation_key_and_backfills_from_coverage() -> None:
+    from meta_research.plan_contract import PLAN_TEXT_MAX_CHARS
+
+    request = _request()
+    schema = _compile_codex_output_schema(_plan_envelope_schema(request))
+    plan_props = schema["properties"]["plan"]["properties"]
+    use_schema = plan_props["coverage"]["items"]["properties"]["evidence_uses"]["items"]
+    assert "obligation_key" not in use_schema["properties"]
+    assert "obligation_key" not in use_schema["required"]
+    assert set(use_schema["required"]) == {
+        "evidence_ref",
+        "supported_claim",
+        "support_boundary",
+        "contributing_idea_refs",
+    }
+    assert use_schema["properties"]["supported_claim"]["maxLength"] == PLAN_TEXT_MAX_CHARS
+
+    wire_plan = _plan()
+    for key in ("source_bindings", "evidence_reuse_set", "gap_set", "idea_trace", "bundle_disposition"):
+        wire_plan.pop(key)
+    wire_plan["notes"] = ""
+    wire_plan["experiment_briefs"] = []
+    wire_plan["selected_evidence_bindings"] = [{"evidence_ref": "asset_version_1"}]
+    wire_plan["coverage"] = [
+        {
+            "obligation_key": "cross-device",
+            "disposition": "covered",
+            "evidence_uses": [
+                {
+                    "evidence_ref": "asset_version_1",
+                    "supported_claim": "Supported claim.",
+                    "support_boundary": "Bound.",
+                    "contributing_idea_refs": ["topology"],
+                }
+            ],
+            "insufficiency": None,
+        }
+    ]
+    assembled = _with_derived_answer_contract_hash(wire_plan, request)
+    assert assembled["coverage"][0]["evidence_uses"][0]["obligation_key"] == "cross-device"
+    assert assembled["evidence_reuse_set"][0]["obligation_key"] == "cross-device"
+
+    wire_plan["coverage"][0]["evidence_uses"][0]["obligation_key"] = "wrong-key"
+    with pytest.raises(PlanSkillContractError, match="plan_evidence_use_invalid") as exc_info:
+        _with_derived_answer_contract_hash(wire_plan, request)
+    assert exc_info.value.diagnostic is not None and "wrong-key" in exc_info.value.diagnostic
+
+
+def test_plan_assembly_maps_unique_raw_target_commit_ref_and_diagnoses_ambiguous() -> None:
+    from meta_research.plan_evidence_assembly import assemble_plan_selected_evidence_bindings
+
+    ev_a = "evidence_" + "a" * 32
+    ev_b = "evidence_" + "b" * 32
+    tc_unique = "target_commit_" + "1" * 32
+    tc_ambig = "target_commit_" + "2" * 32
+
+    def _entry(ev: str, tc: str) -> dict[str, object]:
+        return {
+            "schema_ref": "meta-research/evidence-ref/v1",
+            "evidence_ref": ev,
+            "asset_version_ref": "asset_version_" + ev[-4:],
+            "asset_ref": "asset_" + ev[-4:],
+            "content_hash": "1" * 64,
+            "manifest_hash": "2" * 64,
+            "target_commit_root_ref": tc,
+            "provenance_closure_refs": ["prov:1"],
+            "capabilities": ["read"],
+            "eligibility_token_ref": "role_receipt_" + ev[-4:],
+            "integrity_receipt_ref": "asset_receipt_" + ev[-4:],
+            "availability_receipt_ref": "asset_receipt_" + ev[-4:],
+            "currentness_receipt_ref": "role_receipt_" + ev[-4:],
+            "asset_receipt": {
+                "status": "accepted",
+                "issuer": "research_memory",
+                "kind": "asset_acceptance",
+                "receipt_ref": "asset_receipt_" + ev[-4:],
+                "subject_ref": "asset_version_" + ev[-4:],
+                "payload_hash": "3" * 64,
+            },
+            "role_ref": "role_" + ev[-4:],
+            "role_receipt": {
+                "status": "accepted",
+                "issuer": "research_graph",
+                "kind": "asset_role_acceptance",
+                "receipt_ref": "role_receipt_" + ev[-4:],
+                "subject_ref": "role_" + ev[-4:],
+                "payload_hash": "4" * 64,
+            },
+        }
+
+    class _FakeRg:
+        def query_plan_evidence_catalog(self, *, quest_ref: str, target_commit_refs=None, current_only=True):
+            del quest_ref, current_only
+            if target_commit_refs == (tc_unique,):
+                return 1, (_entry(ev_a, tc_unique),)
+            if target_commit_refs == (tc_ambig,):
+                return 1, (_entry(ev_a, tc_ambig), _entry(ev_b, tc_ambig))
+            return 1, ()
+
+    plan = _plan()
+    plan["coverage"][0]["evidence_uses"] = [
+        {
+            "obligation_key": "cross-device",
+            "evidence_ref": tc_unique,
+            "supported_claim": "claim",
+            "support_boundary": "bound",
+            "contributing_idea_refs": ["topology"],
+        }
+    ]
+    plan["evidence_reuse_set"] = deepcopy(plan["coverage"][0]["evidence_uses"])
+    plan["experiment_briefs"][0]["reuse_material_refs"] = [tc_unique]
+    plan["source_bindings"]["selected_evidence_bindings"] = [{"evidence_ref": tc_unique}]
+    plan["evidence_accounting"] = []
+
+    assembled = assemble_plan_selected_evidence_bindings(
+        plan, frozen_catalog=[], research_graph=_FakeRg(), quest_ref="quest:1",
+    )
+    assert [b["evidence_ref"] for b in assembled["source_bindings"]["selected_evidence_bindings"]] == [ev_a]
+    assert assembled["coverage"][0]["evidence_uses"][0]["evidence_ref"] == ev_a
+    assert assembled["evidence_reuse_set"][0]["evidence_ref"] == ev_a
+    assert assembled["experiment_briefs"][0]["reuse_material_refs"] == [ev_a]
+    assert assembled["evidence_accounting"][0]["evidence_ref"] == ev_a
+
+    ambig_plan = _plan()
+    ambig_plan["source_bindings"]["selected_evidence_bindings"] = [{"evidence_ref": tc_ambig}]
+    with pytest.raises(PlanSkillContractError, match="plan_selected_evidence_unknown") as exc_info:
+        assemble_plan_selected_evidence_bindings(
+            ambig_plan, frozen_catalog=[], research_graph=_FakeRg(), quest_ref="quest:1",
+        )
+    assert exc_info.value.diagnostic is not None
+    assert "evidence_<32hex>" in exc_info.value.diagnostic
+
+    # Adapter path (_with_derived_answer_contract_hash) must propagate raw target_commit_* remap across all plan fields.
+    req = _request()
+    req.context_pack["evidence_catalog"] = [_entry(ev_a, tc_unique)]
+    wire_plan = _plan()
+    wire_plan["coverage"][0]["evidence_uses"] = [
+        {
+            "evidence_ref": tc_unique,
+            "supported_claim": "claim via adapter",
+            "support_boundary": "bound",
+            "contributing_idea_refs": ["topology"],
+        }
+    ]
+    wire_plan["evidence_reuse_set"] = [
+        {
+            "obligation_key": "cross-device",
+            "evidence_ref": tc_unique,
+            "supported_claim": "claim via adapter",
+            "support_boundary": "bound",
+            "contributing_idea_refs": ["topology"],
+        }
+    ]
+    wire_plan["experiment_briefs"][0]["reuse_material_refs"] = [tc_unique]
+    wire_plan["evidence_accounting"] = [
+        {
+            "evidence_ref": tc_unique,
+            "target_commit_ref": tc_unique,
+            "status": "adopted",
+            "reason": "Adopted raw target_commit ref.",
+        }
+    ]
+    wire_plan["source_bindings"].pop("selected_evidence_bindings", None)
+    wire_plan["selected_evidence_bindings"] = [{"evidence_ref": tc_unique}]
+    out_plan = _with_derived_answer_contract_hash(wire_plan, req)
+    assert [b["evidence_ref"] for b in out_plan["source_bindings"]["selected_evidence_bindings"]] == [ev_a]
+    assert out_plan["coverage"][0]["evidence_uses"][0]["evidence_ref"] == ev_a
+    assert out_plan["coverage"][0]["evidence_uses"][0]["obligation_key"] == "cross-device"
+    assert out_plan["evidence_reuse_set"][0]["evidence_ref"] == ev_a
+    assert out_plan["experiment_briefs"][0]["reuse_material_refs"] == [ev_a]
+    assert out_plan["evidence_accounting"][0]["evidence_ref"] == ev_a

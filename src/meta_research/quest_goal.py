@@ -458,8 +458,12 @@ def evolution_input_schema() -> dict[str, object]:
                         "text": text,
                         "meaning": text,
                     },
-                    "required": ["delivery_ref", "start", "end", "text", "meaning"],
+                    "required": ["delivery_ref", "text", "meaning"],
                     "additionalProperties": False,
+                    "oneOf": [
+                        {"required": ["start", "end"]},
+                        {"not": {"anyOf": [{"required": ["start"]}, {"required": ["end"]}]}},
+                    ],
                 },
             },
         },
@@ -636,10 +640,14 @@ def _parse_assessments_and_clauses(
         raise OwnerConflict("goal_conditions_review_invalid")
     normalized_clauses = []
     for item in clauses:
-        required_clause = {"delivery_ref", "start", "end", "text", "meaning"}
-        if not isinstance(item, dict) or set(item) != required_clause:
+        if not isinstance(item, dict):
             raise OwnerConflict("goal_conditions_review_invalid")
-        if (
+        required_clause = {"delivery_ref", "text", "meaning"}
+        with_offsets = {"delivery_ref", "start", "end", "text", "meaning"}
+        keys = set(item)
+        if keys not in (required_clause, with_offsets):
+            raise OwnerConflict("goal_conditions_review_invalid")
+        if "start" in keys and (
             type(item.get("start")) is not int
             or type(item.get("end")) is not int
             or item["start"] < 0

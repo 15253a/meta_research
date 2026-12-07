@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass
 from typing import cast
@@ -50,6 +51,8 @@ from meta_research.runtime_protection import (
 
 
 MANUAL_CREATION_SCHEMA = "meta-research/manual-question-creation/v1"
+
+logger = logging.getLogger(__name__)
 MANUAL_SEED_SCHEMA = "meta-research/manual-creation-seed/v1"
 MANUAL_RESEARCH_BASIS_SCHEMA = "meta-research/manual-research-basis/v1"
 MANUAL_QUESTION_ANCHOR_SCHEMA = "meta-research/question-anchor/v1"
@@ -71,6 +74,14 @@ _PSEUDO_VALUES = {
     "not applicable",
     "n/a",
     "na",
+    "tbd",
+    "none",
+    "null",
+    "-",
+    "无",
+    "暂无",
+    "待定",
+    "略",
 }
 _ACTIVE_STATUSES = {
     "draft",
@@ -779,11 +790,21 @@ class ManualQuestionCreation:
                 empty_manifest(), "manual_understanding_" + canonical_hash({"context": context_ref, "inputs": inputs.as_dict(), "key": idempotency_key}),
                 str(session.session_ref), session.native_session_ref, "manual_question_creation", context_ref, int(row.generation), inputs,
                 memory.reassessment_context(inputs))
+            from meta_research.creation_basis import CreationValidationError
             try:
                 result = understand(request)
+                basis = memory.accept_reference_prepared(request, result)
             except DraftingUnavailable as error:
                 raise OwnerConflict(error.code) from error
-            basis = memory.accept_reference_prepared(request, result)
+            except CreationValidationError as error:
+                logger.warning(
+                    "Manual creation understanding validation failed (context=%s, job=%s, code=%s): %s",
+                    context_ref,
+                    request.job_ref,
+                    error.code,
+                    "; ".join(error.validation_errors),
+                )
+                raise
             if result.companion_native_session_ref is not None:
                 with self._database.write() as connection:
                     connection.execute(text("UPDATE hc_manual_drafting_sessions SET native_session_ref=:native WHERE session_ref=:session AND status='open'"),
@@ -2635,10 +2656,17 @@ class ManualQuestionCreation:
                 raise DraftingUnavailable("intent_reply_invalid")
             if bool(drafting_context.get("generate_proposal")):
                 parsed_proposal = _extract_suggested_proposal(reply)
-                if parsed_proposal is None or any(
-                    not isinstance(parsed_proposal.get(key), str)
-                    or not str(parsed_proposal.get(key)).strip()
-                    for key in QUESTION_FIELDS
+                if (
+                    parsed_proposal is None
+                    or any(
+                        not isinstance(parsed_proposal.get(key), str)
+                        for key in QUESTION_FIELDS
+                    )
+                    or any(
+                        not str(parsed_proposal.get(key)).strip()
+                        or str(parsed_proposal.get(key)).strip().casefold() in _PSEUDO_VALUES
+                        for key in REQUIRED_QUESTION_FIELDS
+                    )
                 ):
                     raise DraftingUnavailable("manual_proposal_draft_invalid")
             if (
@@ -2648,6 +2676,15 @@ class ManualQuestionCreation:
             ):
                 raise DraftingUnavailable("intent_session_ref_invalid")
         except (DraftingUnavailable, OwnerConflict) as error:
+            from meta_research.creation_basis import CreationValidationError
+            if isinstance(error, CreationValidationError):
+                logger.warning(
+                    "Manual drafting turn validation failed (context=%s, turn=%s, code=%s): %s",
+                    creation.context_ref,
+                    turn.turn_ref,
+                    error.code,
+                    "; ".join(error.validation_errors),
+                )
             if error.code == "codex_cli_stopped":
                 return self._requeue_interrupted_drafting_turn(
                     str(turn.turn_ref),

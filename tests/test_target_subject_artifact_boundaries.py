@@ -170,3 +170,51 @@ def test_file_as_intermediate_directory_gets_signed_revision_feedback(tmp_path):
             assert db.execute(text('SELECT COUNT(*) FROM rg_variant_runs')).scalar_one() == 0
     finally:
         runtime.close()
+
+
+def test_verify_retained_products_allows_declared_target_analysis_but_keeps_candidate_and_data_strict():
+    entries = [
+        {'role': 'analysis', 'artifact_kind': 'file', 'declared_relative_path': 'outputs/analysis/reading-notes.md'},
+        {'role': 'analysis', 'artifact_kind': 'file', 'declared_relative_path': 'outputs/analysis/undeclared.md'},
+        {'role': 'data', 'artifact_kind': 'file', 'declared_relative_path': 'outputs/data/table.csv'},
+    ]
+    base_run = {'run_key': 'r1', 'artifact_paths': ['outputs/data/table.csv'], 'evaluations': []}
+
+    # Undeclared analysis fails without Run attribution.
+    with pytest.raises(OwnerConflict) as undeclared_err:
+        verify_retained_products({
+            'formal_runs': [base_run],
+            'retained_artifacts': [{'relative_path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
+        }, entries)
+    assert undeclared_err.value.code == 'target_root_commit_domain_invalid'
+
+    # Declared Target-level analysis file passes without Run attribution once undeclared file is absent.
+    entries_clean = [entries[0], entries[2]]
+    verify_retained_products({
+        'formal_runs': [base_run],
+        'retained_artifacts': [{'relative_path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
+    }, entries_clean)
+
+    # A mixed analysis directory declared in retained_artifacts is NOT exempt without Run/Evaluation attribution.
+    mixed_dir_entries = [
+        {'role': 'analysis', 'artifact_kind': 'directory', 'declared_relative_path': 'outputs/analysis'},
+        entries[2],
+    ]
+    with pytest.raises(OwnerConflict) as dir_err:
+        verify_retained_products({
+            'formal_runs': [base_run],
+            'retained_artifacts': [{'relative_path': 'outputs/analysis', 'role': 'analysis'}],
+        }, mixed_dir_entries)
+    assert dir_err.value.code == 'target_root_commit_domain_invalid'
+
+    # Literature/Dataset candidates referencing an analysis path still require Run/Evaluation ownership.
+    with pytest.raises(OwnerConflict) as cand_err:
+        verify_retained_products({
+            'formal_runs': [base_run],
+            'retained_artifacts': [{'relative_path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
+            'literature_candidates': [{
+                'title': 'Paper', 'source': 'arXiv:1', 'fulltext_status': 'obtained',
+                'artifact_path': 'outputs/analysis/reading-notes.md', 'reading_summary': 'Summary.',
+            }],
+        }, entries_clean)
+    assert cand_err.value.code == 'target_root_commit_domain_invalid'

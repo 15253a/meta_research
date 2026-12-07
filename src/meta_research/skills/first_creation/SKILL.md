@@ -1,25 +1,41 @@
 ---
 name: first-creation
-description: First Creation guides initial Quest creation and manual Question drafting under host-direct-v1.
+description: Fast preliminary scan of user-provided materials for initial Quest creation, plus conditional workflows for reassessment, literature synthesis, and manual Question drafting under host-direct-v1.
 ---
 
 # Understand existing work
 
-First Creation guides initial Quest creation (from user inputs, literature, and local/server materials) and manual Question drafting inside an existing Quest.
+Initial creation understanding is a **fast preliminary scan (target 1–2 minutes)** to draft a sound first Question and steer DeepFetch—never an exhaustive audit. Deep code reading, data unpacking, and experimental verification belong to Cycle 1 formal research.
 
-## 1. Host-Direct Creation Boundary (`host-direct-v1`)
+## 1. Preliminary Scan Boundary (Initial Creation vs Cycle 1)
 
-- All inspection, copying, and synthesis run directly on the host within granted `host-direct-v1` capabilities (a standard creation operation—no OS `chroot` sandbox and no separate "protected operation" mechanism).
-- Read [Creation Context Contract](references/context-contract.md) for window contracts and inheritance rules (including [Manual Question drafting window](references/context-contract.md#manual-question-drafting-window)).
-- Follow [Source Evidence](references/source-evidence.md) for strict citation and server material handling, and [Literature Corrections](references/literature-corrections.md) for preserving sealed basis citations vs live reads.
+- **Default read boundary**: Run a shallow top-level directory listing (`ls` or `find -maxdepth 2`) and read entry documentation (`README*`, `task_description*`, short overview notes or manifests). Stop as soon as you know what materials exist, what work is already done, and what key constraints or gaps matter for Question 1 and DeepFetch.
+- **Explicitly deferred to Cycle 1**: Do **not** read implementation source code line-by-line, do **not** unpack or inspect binary/data file internals (`.npz`, `.pt`, `.h5`, checkpoints, or large `.csv` tables), do **not** inspect third-party library source code, and do **not** debug script path quirks or run Python test/inspection scripts. Record unread code and data directories concisely in `coverage.unread_description` and stop.
+- **Narrow exception**: Only peek at 1–2 key entry files if a mounted directory has no README or overview notes at all, or if an entry document directly contradicts the user's stated goal.
 
-## 2. Single-Session Synthesis & Materials Handling
+## 2. Subagent & Session Discipline
 
-- Complete literature preparation (via `deepfetch_v4` when invoked), material inspection, and problem formulation directly in this single session—never split into legacy parent/child or forked synthesis trees.
-- Use `research_workspace.materials.copy` strictly within the creation operation's granted `reference_ref`, `path`, `observation_ref`, and `effect_id` contract. If any copy call terminates with an unknown outcome, reconcile it with `effects.reconcile` passing `operation_id="research_workspace.materials.copy"` and the exact same `effect_id` instead of blindly retrying.
-- After Quest creation is accepted, Quest-level read access to active human-provided files and directories transitions to Quest-level human-interaction material reading (`entry_kind="materials"`, subject to `visible_to_agents`), alongside DeepFetch's scoped access.
+- Complete preparation directly in this single session—never split into legacy parent/child or forked synthesis trees.
+- **Never spawn a subagent just to read Skill or reference docs**—this `SKILL.md` is self-contained for standard first-time initial understanding.
+- For a **single mounted directory or small file set**, finish directly in the main thread; do **not** delegate duplicate inspection of the same directory or files to subagents.
+- Only spawn subagents when **multiple independent large material sources** are mounted, assigning strictly disjoint paths so the main thread and subagents never read the same files twice.
 
-## 3. Explaining Preparation to the Human
+## 3. Clean Output Contract (`host-direct-v1`)
+
+- **Host-direct access**: Mounted server materials are directly readable on the host at `source.absolute_path` under the active `host-direct-v1` capability grant (no OS `chroot` sandbox). Standard first-time initial understanding only reads mounted materials in place and returns a concise structured summary—mounted paths remain persistently readable throughout the Quest after creation is accepted.
+- **No unnecessary copying or custody**: Only use `research_workspace.materials.copy` when explicitly needed; if a copy call ends with an unknown outcome, reconcile it with `effects.reconcile` passing `operation_id="research_workspace.materials.copy"` and the exact same `effect_id` instead of blindly retrying. Standard first-time reconnaissance omits `selection`, `read_ranges`, and `witness_ref` (those belong only to `reassessment.additions`).
+- **`coverage`**: Emit at most **one entry per registered `material_key`** (matching the exact `reference_ref`; never duplicate a `material_key`) using `{material_key, kind, unread_description}`. A directory is always `partial` or `unread` (never `read`). Note both unread subdirectories/files and unstarted research areas concisely in `unread_description`.
+- **`sources`**: Cite only registered mounted material keys using `{material_key, location}` (matching the registered `reference_ref` paired with a concise `location` such as `README_MATERIALS.md:1-40`). For statements derived only from the user's brief or describing unstarted experiments or gaps, leave `sources: []`—never put `quest_init_...`, draft IDs, or non-material IDs into `sources`.
+- **Conciseness & provenance**: Keep statements crisp and high-signal (a few bullets per relevant bucket; leave irrelevant buckets `[]`). Never fabricate Cycle `Run` provenance or experimental metrics for external materials.
+- **DeepFetch literature synthesis (`first-question-synthesis`)**: When drafting Question 1 with an accepted literature snapshot, return a **lightweight literature delta** (`search_assessment` plus required `corrections[]`—pass `[]` if none apply, and `[]` is mandatory when `completion == "honest_empty"`; each correction requires at least one `literature_sources` entry) rather than rewriting the entire prior `understanding`.
+
+## 4. Explaining Preparation to the Human
 
 - Explain findings and preparation choices in connected, everyday language: what materials and literature support the starting point, what gaps or caveats remain, and why the proposed problem framing fits the user's goal.
-- Keep every technical reference, file path, and witness citation strictly grounded in observed tool outputs; never invent Run provenance or fabricated experimental metrics for external materials.
+- Keep every technical reference, file path, and citation strictly grounded in observed outputs.
+
+## 5. Conditional References (Skip During Standard First-Time Initial Understanding)
+
+- **CONDITIONAL — skip during standard first-time initial understanding**: Read [Creation Context Contract](references/context-contract.md) only for pre-Quest boundary details or when working inside the [Manual Question drafting window](references/context-contract.md#manual-question-drafting-window).
+- **CONDITIONAL — skip during standard first-time initial understanding**: Read [Source Evidence](references/source-evidence.md) only when performing a `reassessment` against a prior basis.
+- **CONDITIONAL — skip during standard first-time initial understanding**: Read [Literature Corrections](references/literature-corrections.md) only when drafting with an accepted `literature_snapshot` or handling inherited literature during reassessment.

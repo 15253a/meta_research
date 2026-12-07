@@ -19,10 +19,17 @@ from meta_research.bundle_target_contract import measurement_contract_to_dict
 from meta_research.owners.common import OwnerConflict, canonical_json
 from meta_research.target_content_issue import TargetContentIssue, check_copied_target_identity
 from meta_research.target_implementation_bundle import (
-    IMPLEMENTATION_ENTRY_MAX_BYTES, IMPLEMENTATION_ENTRY_MAX_COUNT,
-    IMPLEMENTATION_TOTAL_MAX_BYTES, IMPLEMENTATION_BUNDLE_MAX_BYTES,
     TargetImplementationBundleError, validate_bundle_relative_path,
 )
+
+_RETAINED_PRODUCT_DIRS = (
+    ("outputs/analysis", "analysis"),
+    ("outputs/data", "data"),
+    ("outputs/environments", "environment"),
+    ("outputs/literature", "literature"),
+    ("outputs/checkpoints", "checkpoint"),
+)
+_ATTRIBUTED_PRODUCT_ROLES = frozenset({"analysis", "data", "environment", "literature", "checkpoint"})
 
 TARGET_NOTE_ARTIFACT_PATHS = frozenset({
     "outputs/analysis/research-note.md",
@@ -101,6 +108,131 @@ def qualifying_manifest_artifact_bytes(entry: dict[str, object]) -> int | None:
     return byte_count if type(byte_count) is int and byte_count > 0 else None
 
 
+def _effective_workspace_role(relative_path: str, role_overrides: dict[str, str]) -> str | None:
+    if relative_path in role_overrides:
+        return role_overrides[relative_path]
+    parts = relative_path.split("/")
+    for end in range(len(parts) - 1, 0, -1):
+        parent = "/".join(parts[:end])
+        if parent in role_overrides:
+            return role_overrides[parent]
+    return _workspace_artifact_role(relative_path, role_overrides)
+
+
+def _check_workspace_retained_product_attribution(
+    workspace_root: Path,
+    document: dict[str, object],
+    work: Sequence[tuple[dict[str, object], dict[str, object] | None]],
+) -> list[DraftDeclarationIssue]:
+    from meta_research.formal_entities import (
+        _assigned_work_paths,
+        _declared_analysis_retention_paths,
+        _root_work_items_from_declared,
+    )
+
+    primary = work[0][0]
+    try:
+        items = _root_work_items_from_declared(
+            work=work,
+            payload={
+                "measurement_ref": "inventory",
+                "variant_run_ref": primary.get("variant_run_ref", "primary"),
+                "evaluation_attempt_ref": "assessment",
+                "metric_result_ref": "result",
+            },
+            identities={"variant_ref": "inventory", "evaluation_ref": "inventory"},
+            declared_runs=document.get("formal_runs"),
+        )
+    except OwnerConflict as error:
+        return [DraftDeclarationIssue(
+            error.code,
+            "$.formal_runs",
+            "formal work declaration",
+            getattr(error, "feedback", error.code),
+        )]
+
+    assigned = _assigned_work_paths(items)
+    declared_analysis = _declared_analysis_retention_paths(document)
+    retained_raw = document.get("retained_artifacts", [])
+    role_overrides: dict[str, str] = {}
+    if isinstance(retained_raw, list):
+        for item in retained_raw:
+            if not isinstance(item, dict):
+                continue
+            rel = item.get("relative_path")
+            role = item.get("role")
+            if isinstance(rel, str) and isinstance(role, str) and role in RETAINED_ARTIFACT_ROLES:
+                try:
+                    role_overrides[validate_bundle_relative_path(rel)] = role
+                except TargetImplementationBundleError:
+                    continue
+
+    candidates_on_disk: dict[str, str] = {}
+    for rel_dir, default_role in _RETAINED_PRODUCT_DIRS:
+        dir_path = workspace_root / rel_dir
+        try:
+            if dir_path.is_symlink() or not dir_path.is_dir():
+                continue
+            for child in sorted(dir_path.rglob("*")):
+                if child.is_symlink() or not child.is_file():
+                    continue
+                if child.stat().st_size <= 0:
+                    continue
+                rel_path = child.relative_to(workspace_root).as_posix()
+                effective_role = _effective_workspace_role(rel_path, role_overrides) or default_role
+                candidates_on_disk[rel_path] = effective_role
+        except OSError:
+            continue
+
+    for rel_path, role in sorted(role_overrides.items()):
+        if role not in _ATTRIBUTED_PRODUCT_ROLES:
+            continue
+        target_path = workspace_root / rel_path
+        try:
+            if target_path.is_symlink() or not target_path.exists():
+                continue
+            if target_path.is_file():
+                if target_path.stat().st_size > 0:
+                    candidates_on_disk[rel_path] = role
+            elif target_path.is_dir():
+                for child in sorted(target_path.rglob("*")):
+                    if child.is_symlink() or not child.is_file():
+                        continue
+                    if child.stat().st_size <= 0:
+                        continue
+                    child_rel = child.relative_to(workspace_root).as_posix()
+                    candidates_on_disk[child_rel] = _effective_workspace_role(child_rel, role_overrides) or role
+        except OSError:
+            continue
+
+    declared_analysis_files = {
+        rel_path
+        for rel_path in declared_analysis
+        if (workspace_root / rel_path).is_file() and not (workspace_root / rel_path).is_symlink()
+    }
+    unattributed: list[str] = []
+    for rel_path, role in sorted(candidates_on_disk.items()):
+        if rel_path in TARGET_NOTE_ARTIFACT_PATHS:
+            continue
+        if role not in _ATTRIBUTED_PRODUCT_ROLES:
+            continue
+        if role == "analysis" and rel_path in declared_analysis_files:
+            continue
+        if rel_path in assigned or any(rel_path.startswith(path + "/") for path in assigned):
+            continue
+        unattributed.append(rel_path)
+
+    if not unattributed:
+        return []
+    return [DraftDeclarationIssue(
+        "target_root_commit_domain_invalid",
+        "$.formal_runs",
+        unattributed[:8],
+        "Retained research products need their actual Run or Evaluation owner: "
+        + canonical_json(unattributed[:8])
+        + ". Assign these exact paths with artifact_paths or checkpoint_paths in $.formal_runs, "
+        + "or declare standalone Target-level reading/synthesis notes in $.retained_artifacts with role='analysis'.",
+    )]
 def _workspace_artifact_role(relative_path: str, role_overrides: dict[str, str]) -> str | None:
     if relative_path in role_overrides:
         return role_overrides[relative_path]
@@ -407,7 +539,9 @@ def validate_target_result_draft_core(
                     disposition,
                     "expected a nonempty string of at most 256 UTF-8 bytes, or omission",
                 ))
-        from meta_research.formal_entities import _declared_work, check_primary_metric_keys
+        from meta_research.formal_entities import (
+            _declared_work, check_primary_metric_keys, explicit_unexecuted_root_evidence,
+        )
 
         metrics = value.get("metrics")
         explicit_work = False
@@ -555,6 +689,14 @@ def validate_target_result_draft_core(
                         artifact_path,
                         "expected artifact_path to be omitted or null unless fulltext_status is 'obtained'",
                     ))
+
+        if (
+            workspace_root is not None
+            and work
+            and not formal_runs_had_error
+            and explicit_unexecuted_root_evidence(value) is None
+        ):
+            issues.extend(_check_workspace_retained_product_attribution(workspace_root, value, work))
 
         if work and check_metrics_against_protocol:
             check = check_primary_metric_keys(
@@ -810,12 +952,6 @@ def target_execution_context(
             "scientific_tree_depth": TARGET_METRIC_MAX_DEPTH,
             "storage": "RM streams selected files and directory trees into managed storage; available disk space and actual I/O govern large data and checkpoints.",
             "supported_entries": "regular files and directories, no links",
-            "legacy_implementation_bundle": {
-                "directory_entry_count": IMPLEMENTATION_ENTRY_MAX_COUNT,
-                "directory_file_bytes": IMPLEMENTATION_ENTRY_MAX_BYTES,
-                "directory_uncompressed_bytes": IMPLEMENTATION_TOTAL_MAX_BYTES,
-                "directory_bundle_bytes": IMPLEMENTATION_BUNDLE_MAX_BYTES,
-            },
         },
         "result_encoding": "UTF-8 JSON; source bytes retained, semantic hash normalized; JSON integers retain their exact integer type and value, with no fixed 53/63-bit scientific magnitude limit",
         "result_schema_policy": "Initial result_schema guides structure; evolved domain fields and types are allowed. Protocol metric keys, exact identities, provenance, valid JSON and finite numeric safety remain binding.",

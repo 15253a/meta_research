@@ -437,8 +437,9 @@ def test_every_native_session_can_page_the_complete_live_catalog(root_kind):
     if root_kind == "deepfetch":
         expected.remove("deepfetch_source_action")
     # _gateway() binds credentials=None and leaves writing env vars unset, so
-    # assistant.content.generate reports writing_model_unconfigured for target.
-    if root_kind == "target":
+    # assistant.content.generate reports writing_model_unconfigured for target
+    # and companion_writing_session_unbound for unbound companion sessions.
+    if root_kind in {"target", "companion"}:
         expected.remove("assistant.content.generate")
     assert seen == expected
     default_page = _call(gateway, connection, "tools.catalog.page", {"view": "operations", "limit": 100})

@@ -21,6 +21,7 @@ def test_writing_preserves_free_requirements_and_uses_ordinary_assistant():
     assert '"config_ref": "my-model"' in message
     assert "writing-report/SKILL.md" in message
     assert "不向 Cycle 派工" in message
+    assert "研究内显式选择时传 config_ref 或完整 model 对象" not in message
 
 
 @pytest.mark.parametrize("directory", ["../escape", "/tmp/escape", "C:/outside", ".creation-context", "dir/../outside"])
@@ -145,7 +146,19 @@ def test_configured_model_is_callable_through_the_actual_assistant_grant(tmp_pat
     runtime = _build_runtime(tmp_path / "runtime")
     try:
         quest_ref, _ = _accept_root_question(runtime, "external-content")
-        scope = _scope(runtime, quest_ref=quest_ref, run_ref="content-call", root_ref="assistant-content")
+        human = runtime.owners.human_collaboration
+        turn = human.send_companion_message(
+            "quest:" + quest_ref,
+            "Write with configured model.",
+            "configured-content-call",
+            writing_request={"requirements": "Use configured model.", "model": {"kind": "configured_api", "config_ref": "selected"}},
+        )
+        scope = _scope(
+            runtime,
+            quest_ref=quest_ref,
+            run_ref=turn["interaction_ref"],
+            root_ref=human.query_companion("quest:" + quest_ref)["session_ref"],
+        )
         channel = _channel(runtime, _external_context(scope))
         endpoint, provider = content_model_endpoint
         config = tmp_path / "content-models.json"
@@ -167,6 +180,8 @@ def test_configured_model_is_callable_through_the_actual_assistant_grant(tmp_pat
             config_ref="selected", messages=messages)
         assert failure["isError"] is True
         assert "content_model_configuration_unavailable" in str(failure)
+        assert failure["structuredContent"]["details"]["reason_code"] == "content_model_configuration_unavailable"
+        assert failure["structuredContent"]["details"]["correction"]
         explanation = failure["structuredContent"]["details"]["message"]
         assert "config_ref" in explanation
         assert "configuration owner" in explanation
@@ -198,3 +213,58 @@ def test_configured_model_is_callable_through_the_actual_assistant_grant(tmp_pat
         assert runtime.owners.research_graph.query_snapshot() == before
     finally:
         runtime.close()
+
+
+def test_target_hides_content_generate_without_actual_credentials_and_preflight_details(tmp_path, monkeypatch):
+    from meta_research.writing_credentials import WritingCredentials
+    from meta_research.writing_content import content_model_operation
+    from meta_research.semantic_mcp import SemanticCallContext, SemanticMcpGateway
+
+    creds = WritingCredentials(tmp_path)
+    assert creds.has_any_credentials() is False
+
+    class FakeAgentRuntime:
+        def verify_root_agent_runtime_scope(self, **_kwargs):
+            return {"quest_ref": "q-1"}
+
+    op = content_model_operation(FakeAgentRuntime(), credentials=creds)
+    target_ctx = SemanticCallContext("r-1", "a-1", "s-1", "f-1", "h" * 64, "target", "primary", "assistant.content.generate")
+    companion_ctx = SemanticCallContext("r-1", "a-1", "s-1", "f-1", "h" * 64, "companion", "primary", "assistant.content.generate")
+    assert op.unavailable_reason(target_ctx) == "writing_model_unconfigured"
+    assert op.unavailable_reason(companion_ctx) == "writing_model_unconfigured"
+
+    # Corrupt credential file or another Quest's credential must NOT expose the tool to q-1.
+    creds.root.mkdir(parents=True, exist_ok=True)
+    (creds.root / ("writing-" + "0" * 32 + ".json")).write_text("{corrupt", encoding="utf-8")
+    assert creds.has_any_credentials(quest_ref="q-1") is False
+    assert op.unavailable_reason(target_ctx) == "writing_model_unconfigured"
+
+    creds.save(quest_ref="q-other", endpoint="https://writer.example/v1/chat/completions", model="m1", api_key="k1")
+    assert creds.has_any_credentials(quest_ref="q-1") is False
+    assert op.unavailable_reason(target_ctx) == "writing_model_unconfigured"
+
+    # Empty/invalid META_RESEARCH_CONTENT_MODELS file must NOT expose the tool.
+    empty_models = tmp_path / "empty-models.json"
+    empty_models.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("META_RESEARCH_CONTENT_MODELS", str(empty_models))
+    assert op.unavailable_reason(target_ctx) == "writing_model_unconfigured"
+    monkeypatch.delenv("META_RESEARCH_CONTENT_MODELS")
+
+    creds.save(quest_ref="q-1", endpoint="https://writer.example/v1/chat/completions", model="m1", api_key="k1")
+    assert creds.has_any_credentials(quest_ref="q-1") is True
+    assert op.unavailable_reason(target_ctx) is None
+
+    gateway = SemanticMcpGateway((op,))
+    conn, _ = gateway.issue_channel(
+        run_ref="r-1", attempt_ref="a-1", root_session_ref="s-1",
+        fence_ref="f-1", capability_binding_hash="h" * 64,
+        operation_ids=("assistant.content.generate",), root_kind="target", phase="primary",
+    )
+    status, resp = gateway.dispatch(conn.token, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "assistant.content.generate", "arguments": {"messages": [{"role": "user", "content": "hi"}]}},
+    })
+    assert status == 200 and resp["result"]["isError"] is True
+    details = resp["result"]["structuredContent"]["details"]
+    assert details["reason_code"] == "content_model_configuration_invalid"
+    assert details["correction"]

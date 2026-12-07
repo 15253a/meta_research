@@ -1211,8 +1211,8 @@ def validate_failed_reading(value: Any) -> Dict[str, Any]:
     notes = value["notes"]
     if not isinstance(notes, list) or len(notes) != 1 or not isinstance(notes[0], str):
         raise PapersError("failed reading requires exactly one concise note")
-    if not re.fullmatch(r"(?:reader_failed|timeout|invalid_output): .+", notes[0], flags=re.S):
-        raise PapersError("failed reading note must start with its retryable error type")
+    if not re.fullmatch(r"(?:reader_failed|timeout|invalid_output|file_invalid|paper_mismatch): .+", notes[0], flags=re.S):
+        raise PapersError("failed reading note must start with its error type")
     expected = empty_reading()
     expected["status"] = "failed"
     expected["notes"] = notes
@@ -1372,8 +1372,14 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
                 errors.append("run: duplicate search dimensions")
             if literature_access_mode == "provided_only" and (dimensions or elapsed != 0):
                 errors.append("run: provided_only must not claim external discovery or active search time")
-            if final and literature_access_mode != "provided_only" and not set(SEARCH_DIMENSIONS).issubset(dimensions):
-                errors.append("run: final output must record all three search dimensions")
+            if (
+                final
+                and literature_access_mode != "provided_only"
+                and isinstance(ledger.get("paper_order"), list)
+                and ledger["paper_order"]
+                and not dimensions
+            ):
+                errors.append("run: final non-empty output must record at least one search dimension")
         if final:
             check(lambda: nonempty_string(run["stopping_reason"], "run.stopping_reason"), "run")
         else:

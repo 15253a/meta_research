@@ -5,6 +5,7 @@ from meta_research.owners.human_guidance import HumanGuidanceMixin
 import json
 import base64
 import hashlib
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +59,8 @@ from meta_research.owners.common import (
     new_ref,
 )
 from meta_research.owners.research_graph import ResearchGraphInterface
+
+logger = logging.getLogger(__name__)
 from meta_research.owners.research_memory import (
     AcceptedLiteratureSnapshot,
     PROPOSAL_LITERATURE_EVIDENCE_SCHEMA,
@@ -5652,10 +5655,21 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             inputs=inputs if inputs.references else None,
             reassessment=memory.reassessment_context(inputs) if inputs.references else None)
         if manifest["entries"] or inputs.references:
+            from meta_research.creation_basis import CreationValidationError
             understand = getattr(self._proposal_drafter, "understand_initialization", None)
             if not callable(understand):
                 raise OwnerConflict("creation_understanding_provider_unavailable")
-            result = understand(request)
+            try:
+                result = understand(request)
+            except CreationValidationError as error:
+                logger.warning(
+                    "Creation understanding validation failed (initialization=%s, job=%s, code=%s): %s",
+                    initialization_id,
+                    request.job_ref,
+                    error.code,
+                    "; ".join(error.validation_errors),
+                )
+                raise
             understanding = result.understanding
             if result.companion_native_session_ref is not None:
                 with self._database.fenced_write() as connection:
@@ -5663,7 +5677,18 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         else:
             understanding = empty_understanding()
         if inputs.references:
-            return memory.accept_reference_prepared(request, result)
+            from meta_research.creation_basis import CreationValidationError
+            try:
+                return memory.accept_reference_prepared(request, result)
+            except CreationValidationError as error:
+                logger.warning(
+                    "Creation basis acceptance validation failed (initialization=%s, job=%s, code=%s): %s",
+                    initialization_id,
+                    request.job_ref,
+                    error.code,
+                    "; ".join(error.validation_errors),
+                )
+                raise
         return memory.accept_prepared(request, understanding)
 
     def prepare_deepfetch_creation_basis(self, request):
@@ -7408,6 +7433,14 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             )
             return True
         except OwnerConflict as error:
+            from meta_research.creation_basis import CreationValidationError
+            if isinstance(error, CreationValidationError):
+                logger.warning(
+                    "Proposal generation validation failed (generation=%s, code=%s): %s",
+                    job.generation_ref,
+                    error.code,
+                    "; ".join(error.validation_errors),
+                )
             self._fail_proposal_job(job.generation_ref, claim_attempt, error.code)
             return True
         except (TypeError, ValueError):

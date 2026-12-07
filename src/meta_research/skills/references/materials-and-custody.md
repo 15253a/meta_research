@@ -15,8 +15,8 @@
 
 | 方式 | 选择时理解的事实 |
 | :--- | :--- |
-| `managed` | RM 管理独立副本及精确版本，承担相应存储成本。 |
-| `linked_local` | RM 保管本地读取位置与精确版本关系（支持 >64 MiB 大文件/目录流式同步入库），原件漂移或失效如实呈现。 |
+| `managed` | RM 管理独立副本及精确版本（同样支持 >64 MiB 大文件/目录流式入库），承担相应存储成本。 |
+| `linked_local` | RM 保管本地读取位置与精确版本关系（同样支持 >64 MiB 大文件/目录流式入库），原件漂移或失效如实呈现。 |
 
 编辑 `linked_local` 原件会触发漂移；需要改动时在可写工作区另建新文件后再按研究产物或 `assets.intake` 入库。
 
@@ -38,7 +38,7 @@
 ### Stage 自产材料、正式阶段正文与独立保管归属
 
 Idea、Plan、Bundle、Reasoning 的论证与判断沿阶段正式输出和 `StageCommit` 交接，无须普遍另行入库。确需独立长期保存的非 Target 文件或挂载材料，仅**上游 4 阶段**可调用 `research_memory.assets.intake`（Target 一律走 `outputs/result.json` 的 6 角色 `retained_artifacts` → Finalizer）：
-- 顶层传 `{"effect_id": "...", "intake": {"source_kind": "directory" | "local_path", "custody_mode": "managed" | "linked_local", "display_name": "...", "source": ...}}`：工作区文件/目录填 `source: {kind: "workspace", workspace_ref, path}`，挂载材料填 `source: {kind: "material", reference_ref, path}`（单文件设 `source_kind="local_path"`、目录设 `source_kind="directory"`；仅纯 UTF-8 文本可用行内 `source_kind="text"`、`custody_mode="managed"` 与 `text`，二进制文件须走工作区或材料文件选择器；`material` 入库会在尾部同步幂等挂接 `quest_source_material` 角色）。
+- 顶层传 `{"effect_id": "...", "intake": {"source_kind": "local_path" | "directory" | "text" | "file", "custody_mode": "managed" | "linked_local", "display_name": "...", ...}}`：工作区文件/目录填 `source_kind="local_path"|"directory"` 与 `source: {kind: "workspace", workspace_ref, path}`，挂载材料填 `source: {kind: "material", reference_ref, path}`；纯 UTF-8 文本可用 `source_kind="text"|"file"` + `custody_mode="managed"` + `text`，入库 Target 笔记可用 `source_kind="text"|"file"` + `custody_mode="managed"` + `target_workspace_note: {target_ref, target_run_ref, workspace_ref, relative_path, expected_content_hash}`（二进制文件须走工作区或材料选择器；`material` 入库会在尾部同步幂等挂接 `quest_source_material` 角色）。同一资产演进传 `asset_ref` 与 `change: {kind: "supplement"|"substantive_change"|"correction", predecessor_version_ref, expected_revision, explanation}`（`correction` 另必填 `error`、`scope`、`evidence_bindings`，以及 `impact` 或 `no_affected_work_explanation`）。
 - 结果未知时沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id="research_memory.assets.intake", effect_id=...)` 查 `rm_asset_intakes` 状态，不重传整包文件。
 
 ### Target 过程中积累的资源
@@ -47,7 +47,7 @@ Target 沿[正式工作交接](../target-execution/references/formal-work.md)提
 
 ## 交接与工作区收尾
 
-宿主按 Quest 正式 Cycle 序列保留**当前 Cycle 与前两轮**的近期工作区窗口；退出三轮窗口后由系统自动安全清理，**只在原位保留 RM 正式以 `linked_local` 保管的资产原件及必要父目录**（语义退役或原件暂时离线均不解除位置保护），其余临时文件整目录删除。人提供的只读原目录与 Companion/Acquisition/Recorder 持久工作区不受此 3 轮窗口清理影响。Agent 无需遍历或代为清理目录。
+宿主按 Quest 前台序列（跨不同 Question 与重激活统一滑窗计数）保留**最近 3 个不同 Cycle** 的近期工作区窗口；退出三轮窗口后由系统自动安全清理，**只在原位保留 RM 正式以 `linked_local` 保管的资产原件及必要父目录**（语义退役或原件暂时离线均不解除位置保护），其余临时文件整目录删除。人提供的只读原目录与 Companion/Acquisition/Recorder 持久工作区不受此 3 轮窗口清理影响。Agent 无需遍历或代为清理目录。
 
 ## 工作资料的当前处理与后继交接
 
@@ -62,6 +62,6 @@ HumanRequest 回复交回后，原根用原 `effect_id` 调 `effects.reconcile(o
 ## 准确读取与错误
 
 - **`research_memory.stage_context.read`（仅上游 4 阶段，纯 `utf8_bytes`）**：必填 `context_pack_ref` 与 `source`，恰好涵盖 **8 个冻结切面**——5 个四阶段共享（`context_pack`、`question`、`literature_records`、`scientific_outcome`、`predecessor_closure`）+ 3 个 Bundle 专有（`bundle_initial_target_plan`、`bundle_target`、`bundle_target_commit`）。
-- **`research_memory.research_notes.read`（五阶段通用）**：独立读取阶段或 Target 笔记列表（`source="research_notes"`，以 `index_offset` 翻页）与单版本正文（`source="research_note_body"`，`source_ref`）。**角色差异**：上游四阶段（Idea/Plan/Bundle/Reasoning）必传当前 `context_pack_ref`；Target 必须省略 `context_pack_ref` 与 `predecessor_ref`。`summary_only` 为外层展示标志，不作为参数传入。
-- **`research_memory.assets.page` / `content.read`**：JSON 字节分页按 `utf8_bytes` 以 `next_offset=null` 结束；文件资产按 `bytes` 以 `complete=true` 结束；目录页按 `items` 以 `next_offset=null` / `next_cursor=null` 结束。
-- **错误与对账**：按 `isError`、`code` 与 `details.correction` 判断（`capability_unavailable` 表未注册/未授权/不可用；`content_version_unbound` 表版本不匹配）。**`effects.reconcile` 仅适用于本根实际发起、持有原 `effect_id` 且支持对账的 MCP 写操作（宿主编排的阶段 submission 或 Target dispatch 由宿主 frontier/submission 状态核实）；效果未知时沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id, effect_id, ...)` 查真实回执，无需重传整包 payload。**
+- **`research_memory.research_notes.read`（五阶段通用）**：独立读取阶段或 Target 笔记列表（`source="research_notes"`，以 `index_offset` 翻页；翻动 `index_offset` 时须将字节 `offset` 重置为 `0`）与单版本正文（`source="research_note_body"`，`source_ref`）。**角色差异**：上游四阶段（Idea/Plan/Bundle/Reasoning）必传当前 `context_pack_ref`，可选传 `predecessor_ref` 读取同 Quest 已接纳前驱的冻结笔记；Target 必须省略 `context_pack_ref` 与 `predecessor_ref`。`summary_only` 为外层展示标志，不作为参数传入。
+- **`research_memory.assets.page` / `content.read`**：JSON 字节分页按 `offset_unit="utf8_bytes"` 以 `next_offset=null` 结束；资产文件按 `offset_unit="bytes"` 以 `complete=true`（及 `next_offset=null`）结束；资产目录按 `offset_unit="entries"` 以 `next_offset=null` 结束；发现目录页（`assets.page` 等）按 `items` 以 `next_offset=null` / `next_cursor=null` 结束。
+- **错误与对账**：按 `isError`、`code` 与 `details.correction` 判断（`capability_unavailable` 表未注册/未授权/不可用；`content_version_unbound` 表版本不匹配）。**`effects.reconcile` 仅适用于本根实际发起、持有原 `effect_id` 且支持对账的 MCP 写操作（宿主编排的阶段 submission 或 Target dispatch 由宿主 frontier/submission 状态核实）；效果未知时沿原 `effect_id` 调用纯只读 `effects.reconcile(operation_id, effect_id, ...)` 查真实回执（续接 `human_request.open` 可条件传 `predecessor_request_ref`，`human_guidance.read`/`.feedback` 可条件传 `delivery_ref`），无需重传整包 payload。**

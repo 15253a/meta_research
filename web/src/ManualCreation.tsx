@@ -381,6 +381,9 @@ function errorDetail(caught: unknown): { code: string; message: string } {
     const messages: Record<string, string> = {
       creation_input_stale: "材料集合或已读内容已经变化，请刷新理解后复核问题草案。",
       creation_understanding_required: "请先阅读当前材料并形成理解，再继续保存或确认。",
+      creation_understanding_invalid: "资料初步理解结果格式校验未通过，系统未能保存该次理解。请重试。",
+      creation_revision_invalid: "结合文献更新课题理解时校验未通过。请重试。",
+      creation_reassessment_invalid: "重新评估资料变更时校验未通过。请重试。",
       creation_source_not_accepted: "选中材料尚未完成正式接纳，请刷新状态后重试。",
       manual_proposal_basis_stale: "问题草案依据已变化，请复核并保存当前版本后再确认。",
     };

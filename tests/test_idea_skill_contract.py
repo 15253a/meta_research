@@ -2805,3 +2805,120 @@ def test_result_limit_does_not_limit_native_session_files(
 
     assert draft.primary_session_ref == "large-session-primary"
     assert session_file.stat().st_size == PROVIDER_RESULT_MAX_BYTES * 2
+
+
+def test_invoke_material_hint_follows_authorized_operations_and_host_contract(
+    tmp_path: Path,
+) -> None:
+    from meta_research.root_workspace import WorkspaceBinding, WorkspaceLocation
+
+    workspace = tmp_path / "idea-material-hint"
+    work_dir = tmp_path / "work-dir"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    binding = WorkspaceBinding(
+        location=WorkspaceLocation(
+            workspace_ref="ws:1",
+            root_kind="idea",
+            root_session_ref="root:1",
+            work_ref="work:1",
+            directory=work_dir,
+            quest_ref="quest:1",
+            cycle_ref=None,
+        ),
+        scope_hash="a" * 64,
+    )
+    prompts: list[str] = []
+
+    def _capture_runner(argv, prompt, timeout, environment=None):
+        del argv, timeout, environment
+        prompts.append(prompt)
+        raise RuntimeError("captured_prompt")
+
+    fake_exe = tmp_path / "codex-material-hint"
+    fake_exe.write_text("#!/usr/bin/env python3\nprint('codex-test 1')\n", encoding="utf-8")
+    fake_exe.chmod(0o700)
+    adapter = CodexIdeaSkillAdapter(
+        workspace,
+        executable=str(fake_exe),
+        process_runner=_capture_runner,
+    )
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }
+
+    for kwargs in (
+        {"authorized_operation_ids": ()},
+        {
+            "authorized_operation_ids": ("tools.catalog.page",),
+            "provider_execution_binding": {"runtime_contract": "host-direct-v1"},
+        },
+        {
+            "authorized_operation_ids": (
+                "human_interaction.read",
+                "research_memory.content.read",
+            ),
+        },
+    ):
+        with pytest.raises(RuntimeError, match="captured_prompt"):
+            adapter._invoke(
+                operation_name="test-hint",
+                prompt="Base prompt.",
+                schema=schema,
+                native_session_ref=None,
+                job_ref=None,
+                workspace_binding=binding,
+                **kwargs,
+            )
+
+    no_mcp_prompt, host_prompt, stage_prompt = prompts
+    assert "human_interaction.read" not in no_mcp_prompt
+    assert "research_memory.content.read" not in no_mcp_prompt
+    assert "granted material operations" not in no_mcp_prompt
+    assert "human_interaction.read" not in host_prompt
+    assert "research_memory.content.read" not in host_prompt
+    assert "mounted host paths read-only" in host_prompt
+    assert 'Use human_interaction.read(entry_kind="materials") and research_memory.content.read' in stage_prompt
+
+
+def test_idea_primary_prompt_avoids_duplicate_role_skill_source_injection(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+    fake_exe = tmp_path / "codex-no-dup-skill-source"
+    fake_exe.write_text("#!/usr/bin/env python3\nprint('codex-test 1')\n", encoding="utf-8")
+    fake_exe.chmod(0o700)
+
+    def _sequence_runner(argv, prompt, timeout, environment=None):
+        del timeout, environment
+        calls.append(prompt)
+        msg = _provider_idea_message(_idea_set())
+        result_path = Path(argv[argv.index("--output-last-message") + 1])
+        result_path.write_text(
+            json.dumps(msg, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(
+            ["codex"],
+            0,
+            stdout=json.dumps({"type": "thread.started", "thread_id": "idea-no-dup-session"})
+            + "\n"
+            + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(msg, ensure_ascii=False)}}),
+            stderr="",
+        )
+
+    adapter = CodexIdeaSkillAdapter(
+        tmp_path / "idea-no-dup-skill-source",
+        executable=str(fake_exe),
+        process_runner=_sequence_runner,
+    )
+    request = _request(runtime_binding=adapter.runtime_binding())
+    adapter.generate_draft(request)
+
+    assert len(calls) == 1
+    primary_prompt = calls[0]
+    assert "Role skill source:" not in primary_prompt
+    assert "Read references/io-contract.md" not in primary_prompt
+    assert "asset_version_..." in primary_prompt

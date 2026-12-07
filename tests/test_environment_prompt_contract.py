@@ -77,6 +77,31 @@ def test_every_root_launch_pairs_six_discovery_entries_with_actual_tools(root_ki
         assert "human_request.open" in human
         assert "human_request.open" in ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind]
         return
+    if root_kind == "deepfetch":
+        # DeepFetch receives a dedicated literature synthesis prompt (not Cycle six-entry navigation).
+        instructions = _root_instructions(root_kind, entry_path)
+        assert "references/research-navigation.md" not in instructions
+        assert "references/cycle-work.md" not in instructions
+        human = _root_reference(root_kind, "human-guidance.md", entry_path)
+        _root_reference(root_kind, "materials-and-custody.md", entry_path)
+        assert "human_request.open" in human
+        available = ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind]
+        for operation in (
+            "research_graph.questions.page",
+            "research_graph.literature.page",
+            "human_interaction.read",
+            "research_memory.content.read",
+            "human_request.open",
+        ):
+            assert operation in available
+        assert "human_request.read" not in available
+        for operation in (
+            "research_graph.baselines.page",
+            "research_graph.datasets.page",
+            "research_graph.environments.page",
+        ):
+            assert operation not in available
+        return
     instructions = _root_reference(root_kind, "research-navigation.md", entry_path)
     available = ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind]
     for operation in (

@@ -944,7 +944,6 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_graph.question_relations.record",
         }
         target_tools_must_be_visible = {
-            "assistant.content.generate",
             "agent_runtime.target_run.progress",
             "research_memory.creation_basis.read",
             "research_memory.research_notes.read",
@@ -994,6 +993,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                             role,
                             target_tools_must_be_visible - ids,
                         )
+                        assert "assistant.content.generate" not in ids
                         assert "research_memory.stage_context.read" not in ids
                         assert "research_graph.question_relations.record" not in ids
                         for forbidden in unrelated_writes_denied:
@@ -1039,7 +1039,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                         assert denied["structuredContent"]["details"]["reason"] == "not_granted"
 
                 elif role == "companion":
-                    assert "assistant.content.generate" in ids
+                    assert "assistant.content.generate" not in ids
                     assert "research_memory.creation_basis.read" in ids
                     assert "research_graph.datasets.read" in ids
                     assert "research_graph.environments.read" in ids
@@ -1051,7 +1051,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                         _call(gateway, conn.token, "tools.catalog.page", {"view": "all_contracts", "limit": 100})
                     )
                     all_ids = {item["operation_id"] for item in all_page["items"]}
-                    assert all_ids == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
+                    assert all_ids == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"]) - {"assistant.content.generate"}
                     assert all(item["access_mode"] != "reconcile" for item in all_page["items"])
                     # Companion effects remain denied!
                     denied = _call(gateway, conn.token, "human_request.open", {})

@@ -41,23 +41,29 @@ def test_an_unread_source_can_be_selected_but_cannot_support_a_content_claim():
 
 
 @pytest.mark.parametrize("field", ["work_already_done", "claims_and_conditions", "conflicts"])
-def test_reference_schema_rejects_uncited_runtime_facts_like_content_validator(field):
-    from jsonschema import Draft202012Validator, ValidationError
-    from meta_research.creation_basis import understanding_schema, validate_reference_understanding
+def test_reference_schema_allows_uncited_brief_statements_and_rejects_forged_sources(field):
+    from jsonschema import Draft202012Validator
+    from meta_research.creation_basis import (
+        CreationValidationError,
+        understanding_schema,
+        validate_reference_understanding,
+    )
     from meta_research.creation_inputs import CreationAnchor, CreationInputIdentity, MaterialSet
 
     value = empty_understanding()
-    value[field] = [{"ref": "work-parent-boundary", "text": "The native parent ran a program and rejected external writes.",
-        "kind": "reported_work", "conditions": ["Runtime receipt only."], "sources": []}]
-    schema = Draft202012Validator(understanding_schema(references=True))
-    with pytest.raises(ValidationError):
-        schema.validate(value)
+    value[field] = [{"ref": "work-parent-boundary", "text": "No experimental work has started yet per the user brief.",
+        "kind": "reported_work", "conditions": ["User brief only."], "sources": []}]
+    full_schema = Draft202012Validator(understanding_schema(references=True))
+    full_schema.validate(value)
+    lightweight_value = {key: val for key, val in value.items() if key != "selection"}
+    Draft202012Validator(understanding_schema(references=True, lightweight=True)).validate(lightweight_value)
     anchor = CreationAnchor("quest_initialization", "initialization", None, 1, "a" * 64)
     inputs = MaterialSet(anchor, ())
-    with pytest.raises(OwnerConflict, match="creation_understanding_invalid"):
+    accepted = validate_reference_understanding(value, inputs, CreationInputIdentity(anchor, inputs.set_hash, ()), None)
+    assert accepted[field][0]["sources"] == []
+
+    # Forged / unrecognized material citations must still be rejected with exact field paths.
+    value[field][0]["sources"] = [{"witness_ref": "material:forged", "location": "notes.md:1"}]
+    with pytest.raises(CreationValidationError, match="creation_understanding_invalid") as exc_info:
         validate_reference_understanding(value, inputs, CreationInputIdentity(anchor, inputs.set_hash, ()), None)
-    value[field] = []
-    value["gaps"] = [{"ref": "gap", "text": "No research evidence supports this runtime observation.",
-        "kind": "agent_inference", "conditions": [], "sources": []}]
-    schema.validate(value)
-    validate_reference_understanding(value, inputs, CreationInputIdentity(anchor, inputs.set_hash, ()), None)
+    assert any(f"{field}[0].sources[0]" in err for err in exc_info.value.validation_errors)

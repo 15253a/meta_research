@@ -352,7 +352,7 @@ export type CreationResearchBasis = {
   };
   understanding: Record<"material_composition" | "work_already_done" | "claims_and_conditions" | "conflicts" | "gaps" | "unfinished_questions", Array<{
     ref: string; text: string; kind: "reported_work" | "agent_inference"; conditions: string[];
-    sources: Array<{ material_key: string; location: string; offset: number; length: number } & Partial<CreationReadWitness>>;
+    sources: Array<{ material_key: string; location: string; offset?: number; length?: number } & Partial<CreationReadWitness>>;
   }>>;
   sources: Array<{ material_key: string; relative_path: string; selection_reason: string | null;
     source?: CreationMaterialSource;
@@ -361,7 +361,7 @@ export type CreationResearchBasis = {
     binding?: AssetEvidenceBinding | null;
     intake_state?: "pending" | "accepted" | "failed" | null;
     coverage: { kind: "read" | "partial" | "unread"; unread_description: string;
-      read_ranges?: Array<{ material_key: string; location: string; offset: number; length: number } & Partial<CreationReadWitness>> } }>;
+      read_ranges?: Array<{ material_key: string; location: string; offset?: number; length?: number } & Partial<CreationReadWitness>> } }>;
   corrections: Array<{ prior_statement_ref: string; disposition: string; explanation: string;
     original_sources: string[]; literature_sources: Array<{ paper_id: string; locator: string }> }>;
   search_assessment: { assessment: string; completion: string; limitations: string[] } | null;

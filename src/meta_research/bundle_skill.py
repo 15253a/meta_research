@@ -1380,7 +1380,8 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
             "本回合按角色方法及 references/contract.md 的正式输出合同形成完整候选，"
             f"{_bundle_output_assembly_prompt()}"
-            "完成必要审阅后，返回 target_plan（派发首批 Target）或 replan_required（当前轮零 Target 科学重规划）。"
+            "核对合同后返回 target_plan（派发首批 Target）或 replan_required（当前轮零 Target 科学重规划）；"
+            "是否委派只读审阅子智能体由本根按复杂度与风险自主判断。"
             "区分工程问题与科学问题：工程问题尽量自行解决或求助，仅当确认属于科学前提/设计不可行时才走 replan_required。"
             "保持本请求绑定的准确 FormalPlan 与当前反馈。\n"
             f"{lineage}\n"
@@ -1707,7 +1708,8 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             "仅在确实缺失材料时用当前 context_pack_ref 定向补读。\n"
             + goal_section
             + f"{_bundle_output_assembly_prompt()}"
-            "完成独立审阅与必要综合后交接，保留未解决事项，不重复已完成工作。\n"
+            "完成必要综合后交接，保留未解决事项，不重复已完成工作；"
+            "是否委派只读审阅子智能体由本根按本批复杂度、风险或最终封口需要自主判断。\n"
             f"batch_context={canonical_json(reading_context)}"
         )
         if len(prompt.encode("utf-8")) > BUNDLE_TARGET_BATCH_PROMPT_MAX_BYTES:

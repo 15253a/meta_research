@@ -1,6 +1,6 @@
 # 任务上下文与交接
 
-Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件只说明写作所需的信息与结果归属；普通会话的创建、恢复、工具权限和文件保管沿平台既有职责。入口与旧实现的调整见[已定 Writing 设计](https://github.com/15253a/meta_research/issues/259#issuecomment-6470600076)。
+Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件说明写作所需的信息边界、模型调用与产物归属；普通会话的创建、恢复、工具权限和文件保管沿平台既有职责。
 
 ## 调用方提供什么
 
@@ -24,10 +24,10 @@ Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件�
 
 人类独立入口默认由当前 Codex 助手写作。人选用自带 API 时，同一助手依据传入的地址、模型、协议和调用说明取得模型内容，再核对、修订和生成文件；任务携带凭据引用，实际凭据由普通会话可用的环境或配置提供。模型调用错误如实返回给人，不悄悄换成另一模型后声称按指定模型完成。
 
-外部内容通过 `assistant.content.generate` 调用（仅面向 Companion 与显式配置该功能的 Target 开放，Target 未配置时由目录自动隐藏；上游研究阶段不持有该操作）；按当前用途目录发现操作并取得合同。界面 Writing 的模型选择已绑定普通会话，调用只传本次需要的 `messages:[{role,content}]`，同根修订沿原选择继续。研究内仅当 Target 显式获授时，提供非密钥 `config_ref`，或任务的 `model` 对象（`kind:task_api`、完整 `endpoint`、`model` 名、`protocol`、`api_key_ref` 与可选 `instructions`）。支持 `openai_chat_completions`、`openai_responses`、`anthropic_messages` 三种非流式文本协议；调用说明是非秘密内容要求，不是任意 HTTP 参数、代码或新协议。密钥通过界面独立保存或受限环境引用提供，不能读取密钥文件、在原生 shell 重建请求或把密钥放进消息与文件。主文和修订内容均由所选内容模型承担，助手保留核对、排版和文件制作职责。
+外部内容通过 `assistant.content.generate` 调用（仅面向绑定了外部写作模型的 Companion 会话，以及已配置凭据文件或内容模型环境变量的 Target 开放；未配置或 Companion 处于默认对话/`kind="current"` 时由目录自动隐藏并返回 `writing_model_unconfigured`，上游研究阶段不持有该操作）；按当前用途目录发现操作并取得合同。界面 Writing 的模型选择已绑定普通会话，Companion 调用只传本次需要的 `messages:[{role,content}]`，同根修订沿原选择继续。Target 任务合同没有结构化 `model` 槽位；当 Target 显式获授且已配置时，直接传入非密钥 `config_ref`，或完整 `task_api` `model` 对象（`kind:task_api`、完整 `endpoint`、`model` 名、`protocol`、`api_key_ref` 与可选 `instructions`）。支持 `openai_chat_completions`、`openai_responses`、`anthropic_messages` 三种非流式文本协议；调用说明是非秘密内容要求，不是任意 HTTP 参数、代码或新协议。密钥通过界面独立保存（`writing-*.json`）或受限环境变量（`META_RESEARCH_CONTENT_MODELS` / `META_RESEARCH_CONTENT_CREDENTIALS`）提供，不能读取密钥文件、在原生 shell 重建请求或把密钥放进消息与文件。主文和修订内容均由所选内容模型承担，助手保留核对、排版和文件制作职责。
 
-失败读取工具的 `details.reason_code` 和 `correction`：凭据或权限拒绝需要修正凭据/授权；限流要先查额度或等待条件；服务故障查服务；超时或结果未知先查服务记录和已有产物，不盲重试；协议不符、拒绝或不完整正文不能当作成功稿件。保留原稿、准确材料、任务和模型选择，简短向用户说明实际影响及下一步。界面的“保存密钥”可更新原引用后继续同根任务；更改模型属于人的新选择，不自行代换。配置缺失不表示材料错误，也不要求用户重填所有写作要求。
+失败读取工具的 `details.reason_code` 和 `correction`（包括远端 HTTP/响应失败以及 7 类前置配置、凭据与请求校验错误，均结构化返回 `reason_code` 与 `correction`）：凭据或权限拒绝需要修正凭据/授权；限流要先查额度或等待条件；服务故障查服务；超时或结果未知先查服务记录和已有产物，不盲重试；协议不符、拒绝或不完整正文不能当作成功稿件。保留原稿、准确材料、任务和模型选择，简短向用户说明实际影响及下一步。界面的“保存密钥”可更新原引用后继续同根任务；更改模型属于人的新选择，不自行代换。配置缺失不表示材料错误，也不要求用户重填所有写作要求。
 
 使用用户所选模型时只传写作需要的相关要求、稿件、模板说明和来源。普通助手仍负责工具调用、准确事实与文件交付；外部 API 的文本回复不代表来源已核对或文件已生成。
 
-Companion 独立写作把成稿保存在普通会话可持续访问的助手输出目录并直接交付用户；研究内 Target 写作须把成稿落入 `outputs/result.json` 的 `retained_artifacts`（`role="analysis"`），经 Finalizer 登记并回传给上级调用方。多份稿件各有明确版本和依赖。修订继续使用准确前稿，保留已有交付版本。交付给用户与投稿、公开发布或发送第三方分别按实际授权执行。科研来源关系和需长期保存的研究产物继续使用现有材料保管能力。
+Companion 独立写作的对话输出须符合精确双键 `{"reply", "agent_proposal"}`（`reply` 上限 12,000 字），长稿、长提纲和正式文件写入普通会话输出目录（默认 `deliverables/`，路径不含 `.` 开头分段，单文件下载上限 64 MiB）并直接交付用户；不得原地改写 `writing-inputs/` 中的输入副本。研究内 Target 写作须把成稿写入 `outputs/` 下的独立文件（避开 `outputs/analysis/research-note.md` 与 `handoff/final-message.md` 等笔记路径，且禁入 `inputs/`、`implementation/`、`handoff/`、`outputs`、`outputs/result.json`），并在 `outputs/result.json` 的 `retained_artifacts` 登记（6 种合法角色：`log`、`analysis`、`data`、`checkpoint`、`environment`、`literature`；成稿使用 `role="analysis"`），经 Finalizer 登记并回传上级调用方。多份稿件各有明确版本和依赖。修订继续使用准确前稿，保留已有交付版本。交付给用户与投稿、公开发布或发送第三方分别按实际授权执行。科研来源关系和需长期保存的研究产物继续使用现有材料保管能力。

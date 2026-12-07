@@ -127,7 +127,11 @@ def _assert_role_denies_goal_writes(runtime, root_kind, scope, arguments):
             item["operation_id"]
             for item in catalog_operations(runtime.harnesses.dispatch_mcp, token, view="all_contracts")
         }
-        assert names == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind])
+        expected = set(ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind])
+        # Unbound Companion sessions (kind="current") hide assistant.content.generate (P0-35).
+        if root_kind == "companion":
+            expected.discard("assistant.content.generate")
+        assert names == expected
         assert "research_graph.questions.page" in names
         # The operation exists in this production gateway; its absence from the
         # real helper grant, rather than a nonexistent tool, must cause denial.

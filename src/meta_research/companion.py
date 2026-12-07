@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -42,10 +43,16 @@ from meta_research.quest_drafting import (
 from meta_research.root_capabilities import RootCapabilityProfile, root_capability_profile
 from meta_research.resource_preparation import resource_preparation
 from meta_research.creation_basis import (
+    CreationValidationError,
     InitializationUnderstandingRequest, InitializationUnderstandingResult,
     FirstQuestionSynthesisRequest, FirstQuestionSynthesisResult,
+    _schema_validation_errors,
     first_creation_instructions, understanding_schema, revision_schema, reassessment_schema,
+    validate_reference_understanding, validate_revision_payload,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 _CREATION_DIRECT_MCP_SHAPES: dict[str, dict[str, object]] = {
@@ -94,16 +101,12 @@ _CREATION_UNKNOWN_OUTCOME_CODES = frozenset({
 class CodexCompanionAdapter(
     CodexIdeaSkillAdapter, ProposalDrafter, IntentDraftingProvider
 ):
-    """One complete, persistent Companion Root and its short-lived proposal forks.
+    """One persistent Companion Root serving creation, synthesis, and conversation turns.
 
     Companion turns resume their generation's native Root Session; `/new`
-    starts a fresh generation in the same workspace. A Proposal generation
-    is not another narrow provider: the Companion must spawn exactly one fresh
-    child with inherited context, wait for it, and return its schema-constrained
-    draft.  A short child message points to the exact current materials already
-    inherited.  The child identifier returned by spawn is terminal provenance
-    only; a provider's canonical task path is retained when that is the exposed
-    identifier, and is never used for resume.
+    starts a fresh generation in the same workspace. First-creation
+    understanding, reassessment, synthesis, and manual-question drafting run
+    directly in this persistent session under host-direct-v1.
     """
 
     _root_agent_kind = "companion"
@@ -210,7 +213,11 @@ class CodexCompanionAdapter(
                 / "provider-operations"
                 / canonical_hash({"job_ref": target_ref})
             )
-            if operation_root.exists() and cancel_result is not True:
+            if (
+                operation_root.exists()
+                and cancel_result is not True
+                and self.reconcile_job(target_ref) != "terminal"
+            ):
                 ok = False
         return ok
 
@@ -255,7 +262,160 @@ class CodexCompanionAdapter(
             return reconciled_all and all(state in {"sealed", "failed"} for state in db_states)
         return reconciled_all
 
-    def _protected_creation_invoke(self, request, *, operation_name, prompt, schema, native_session_ref, inputs):
+    def _extract_literature_validation_context(
+        self, literature_snapshot: dict[str, object] | None
+    ) -> tuple[dict[str, object], str | None]:
+        ledger_papers: dict[str, object] = {}
+        completion: str | None = None
+        if not isinstance(literature_snapshot, dict):
+            return ledger_papers, completion
+        if isinstance(literature_snapshot.get("completion"), str):
+            completion = str(literature_snapshot["completion"])
+        ledger_body = literature_snapshot.get("papers_ledger")
+        if isinstance(ledger_body, dict) and isinstance(ledger_body.get("papers"), dict):
+            ledger_papers = dict(ledger_body["papers"])
+        source_snap = literature_snapshot.get("source_snapshot")
+        snap_ref = source_snap.get("snapshot_ref") if isinstance(source_snap, dict) else None
+        if isinstance(snap_ref, str) and snap_ref and self._workspaces is not None:
+            try:
+                memory = self._workspaces._hc._research_memory
+                metadata = memory.read_literature_snapshot_metadata(snap_ref)
+                if isinstance(metadata.get("completion"), str):
+                    completion = str(metadata["completion"])
+                meta_ledger = metadata.get("papers_ledger")
+                if isinstance(meta_ledger, dict) and isinstance(meta_ledger.get("papers"), dict):
+                    ledger_papers = dict(meta_ledger["papers"])
+            except Exception:
+                pass
+        return ledger_papers, completion
+
+    def _build_revision_understanding_validator(self, basis: dict[str, object] | None, work):
+        if (
+            not isinstance(basis, dict)
+            or basis.get("input_identity") is None
+            or self._workspaces is None
+        ):
+            return None
+        from meta_research.creation_inputs import CreationInputIdentity, MaterialSet, ReadWitness
+
+        prior = CreationInputIdentity.from_dict(basis["input_identity"])
+        current_consumed = work.operation.identity().consumed if work is not None else ()
+        consumed = {item.witness_ref: item for item in (*prior.consumed, *current_consumed)}
+        live = tuple(
+            ReadWitness(**item["witness"])
+            for item in basis.get("inherited_evidence", [])
+            if item["kind"] == "live_source"
+        )
+        historical = tuple(
+            ReadWitness(**item["witness"])
+            for item in basis.get("inherited_evidence", [])
+            if item["kind"] == "managed_history"
+        )
+        inherited_selection = tuple(
+            item["source"]
+            for item in basis.get("sources", [])
+            if item.get("inherited_from") is not None
+        )
+        inputs = MaterialSet(prior.anchor, tuple(basis["material_references"]["references"]))
+        effective = CreationInputIdentity(
+            prior.anchor,
+            prior.material_set_hash,
+            tuple(consumed.values()) + live,
+        )
+
+        def _validate_u(candidate_u):
+            return validate_reference_understanding(
+                candidate_u,
+                inputs,
+                effective,
+                self._workspaces.server_files,
+                historical,
+                inherited_selection,
+            )
+
+        return _validate_u
+
+    def _build_synthesis_validator(self, request: FirstQuestionSynthesisRequest):
+        def _validate(raw: dict[str, object], work) -> dict[str, object]:
+            if not isinstance(raw, dict):
+                raise CreationValidationError(
+                    "proposal_output_invalid",
+                    ["$: expected a JSON object with keys 'content' and 'revision'"],
+                )
+            errors: list[str] = []
+            extra = sorted(set(raw) - {"content", "revision"})
+            for key in extra:
+                errors.append(f"{key}: unexpected property {key!r}")
+            if "content" not in raw:
+                errors.append("content: required property missing")
+            if "revision" not in raw:
+                errors.append("revision: required property missing")
+
+            validated_content: dict[str, str] | None = None
+            if "content" in raw:
+                content_errors = _schema_validation_errors(
+                    _proposal_schema(),
+                    raw["content"],
+                    prefix="content.",
+                )
+                if content_errors:
+                    errors.extend(content_errors)
+                else:
+                    try:
+                        validated_content = _validated_question(raw["content"])
+                    except (TypeError, ValueError) as exc:
+                        errors.append(f"content: {exc}")
+
+            revision_failed = False
+            normalized_revision = raw.get("revision")
+            if "revision" in raw:
+                if request.literature_snapshot is None:
+                    if raw["revision"] is not None:
+                        revision_failed = True
+                        errors.append("revision: expected null on direct route")
+                else:
+                    ledger_papers, completion = self._extract_literature_validation_context(
+                        request.literature_snapshot
+                    )
+                    try:
+                        normalized_revision, _ = validate_revision_payload(
+                            raw["revision"],
+                            predecessor=request.basis,
+                            ledger_papers=ledger_papers,
+                            completion=completion,
+                            prefix="revision.",
+                            validate_understanding_fn=self._build_revision_understanding_validator(
+                                request.basis, work
+                            ),
+                        )
+                    except CreationValidationError as err:
+                        revision_failed = True
+                        errors.extend(err.validation_errors)
+
+            if errors:
+                code = (
+                    "creation_revision_invalid"
+                    if revision_failed and validated_content is not None
+                    else "proposal_output_invalid"
+                )
+                raise CreationValidationError(code, errors)
+            return {"content": validated_content, "revision": normalized_revision}
+
+        return _validate
+
+    def _protected_creation_invoke(
+        self,
+        request,
+        *,
+        operation_name,
+        prompt,
+        schema,
+        native_session_ref,
+        inputs,
+        guidance_keys: tuple[str, ...] | None = None,
+        include_direct_mcp: bool = True,
+        validator: Callable[[dict[str, object], object], dict[str, object]] | None = None,
+    ):
         from meta_research.runtime_conditions import render_runtime_conditions
         if self._workspaces is None or not request.job_ref:
             raise IdeaSkillUnavailable("protected_creation_runtime_unavailable")
@@ -273,7 +433,11 @@ class CodexCompanionAdapter(
         elif getattr(request, "reassessment", None) is not None:
             work.bind_reassessment_readers(request.reassessment)
             extra = ("research_memory.creation_basis.read", "research_memory.content.read")
-        guidance = first_creation_instructions()["paths"]
+        all_guidance = first_creation_instructions()["paths"]
+        if guidance_keys is None:
+            guidance = dict(all_guidance)
+        else:
+            guidance = {key: all_guidance[key] for key in guidance_keys if key in all_guidance}
         context = getattr(request, "context", None)
         context_files = {}
         if context is not None:
@@ -284,6 +448,7 @@ class CodexCompanionAdapter(
             self._workspace, initialization_id=request.initialization_id
         )
         precancelled = False
+        repair_job_ref: str | None = None
         with self._creation_call_lock:
             if request.job_ref in self._creation_calls:
                 raise IdeaSkillUnavailable("protected_creation_active")
@@ -306,30 +471,40 @@ class CodexCompanionAdapter(
                 }
                 for item in inputs.references
             ]
-            direct_mcp = {
-                op_id: _CREATION_DIRECT_MCP_SHAPES[op_id]
-                for op_id in access.operation_ids
-                if op_id in _CREATION_DIRECT_MCP_SHAPES
-            }
-            prompt += "\n\nProtected creation binding and explicit guidance file locations:\n" + _canonical_json({
+            binding_payload: dict[str, object] = {
                 "execution": work.execution_binding,
                 "mounted_references_summary": mounted_summary,
                 "material_references": inputs.as_dict(),
-                "direct_mcp_operations": direct_mcp,
                 "guidance_files": guidance,
                 "context_files": context_files,
-            })
-            prompt += (
-                "\nYou run directly on the host with full shell/Python tools and granted MCP operations. "
-                "Registered mounted_references_summary / material_references are directly accessible at their host absolute_path "
-                "(read-only originals; never modify originals in place) and also through direct_mcp_operations. "
-                "You may call any listed MCP operation directly via tools.call(operation_id=..., arguments=...) without calling "
-                "tools.catalog.page or tools.contracts.read first. "
-                "Read guidance through guidance_files (exact host paths) and sealed context through context_files "
-                "(keys preserve canonical manifest paths; values are host paths). "
-                "You may freely inspect files directly on the host (ls, head, tail, wc, grep, python, etc.) "
-                "or temporarily copy files into execution.work_directory to run inspection scripts (use-and-discard)."
-            )
+            }
+            if include_direct_mcp:
+                direct_mcp = {
+                    op_id: _CREATION_DIRECT_MCP_SHAPES[op_id]
+                    for op_id in access.operation_ids
+                    if op_id in _CREATION_DIRECT_MCP_SHAPES
+                }
+                binding_payload["direct_mcp_operations"] = direct_mcp
+            prompt += "\n\nProtected creation binding and explicit guidance file locations:\n" + _canonical_json(binding_payload)
+            if include_direct_mcp:
+                prompt += (
+                    "\nYou run directly on the host with full shell/Python tools and granted MCP operations. "
+                    "Registered mounted_references_summary / material_references are directly accessible at their host absolute_path "
+                    "(read-only originals; never modify originals in place) and also through direct_mcp_operations. "
+                    "You may call any listed MCP operation directly via tools.call(operation_id=..., arguments=...) without calling "
+                    "tools.catalog.page or tools.contracts.read first. "
+                    "Read guidance through guidance_files (exact host paths) and sealed context through context_files "
+                    "(keys preserve canonical manifest paths; values are host paths). "
+                    "You may freely inspect files directly on the host (ls, head, tail, wc, grep, python, etc.); "
+                    "use execution.work_directory only for scratch output if needed."
+                )
+            else:
+                prompt += (
+                    "\nYou run directly on the host with shell tools. "
+                    "Registered mounted_references_summary / material_references are directly accessible at their host absolute_path "
+                    "(read-only originals; never modify originals in place). "
+                    "Do only the shallow preliminary scan defined in the inlined first_creation skill."
+                )
             raw, native_ref, stdout = self._invoke(
                 operation_name=operation_name,
                 prompt=prompt,
@@ -345,12 +520,70 @@ class CodexCompanionAdapter(
                 authorized_operation_ids=access.operation_ids,
                 extra_runtime_conditions=extra_runtime_conditions,
             )
+            if validator is not None:
+                try:
+                    raw = validator(raw, work)
+                except CreationValidationError as first_error:
+                    logger.warning(
+                        "Creation validation failed on attempt 1 (operation=%s, job_ref=%s, code=%s): %s",
+                        operation_name,
+                        request.job_ref,
+                        first_error.code,
+                        "; ".join(first_error.validation_errors),
+                    )
+                    if not isinstance(native_ref, str) or not native_ref:
+                        raise
+                    with self._creation_call_lock:
+                        repair_cancelled = any(
+                            request.job_ref == key or request.job_ref.startswith(key + ":")
+                            for key in self._creation_stops
+                        )
+                        if repair_cancelled:
+                            raise IdeaSkillUnavailable("codex_cli_stopped")
+                        repair_job_ref = f"{request.job_ref}:repair:1"
+                        self._creation_calls[repair_job_ref] = work
+                    bullet_errors = "\n".join(f"- {item}" for item in first_error.validation_errors)
+                    repair_prompt = (
+                        "Your previous JSON output failed minimal schema/reference validation on these exact fields:\n"
+                        f"{bullet_errors}\n"
+                        "Return ONLY the corrected JSON object fixing these fields (do not re-read files unless needed)."
+                    )
+                    raw, repaired_native_ref, stdout = self._invoke(
+                        operation_name=operation_name,
+                        prompt=repair_prompt,
+                        schema=schema,
+                        native_session_ref=native_ref,
+                        job_ref=repair_job_ref,
+                        workspace_binding=work.binding,
+                        invocation_runner=None,
+                        provider_execution_binding=work.execution_binding,
+                        mcp_url=access.url,
+                        mcp_token=access.token,
+                        mcp_scope_binding_hash=access.scope_binding_hash,
+                        authorized_operation_ids=access.operation_ids,
+                        extra_runtime_conditions=extra_runtime_conditions,
+                    )
+                    if isinstance(repaired_native_ref, str) and repaired_native_ref:
+                        native_ref = repaired_native_ref
+                    try:
+                        raw = validator(raw, work)
+                    except CreationValidationError as second_error:
+                        logger.warning(
+                            "Creation validation failed after 1-shot repair (operation=%s, job_ref=%s, code=%s): %s",
+                            operation_name,
+                            repair_job_ref,
+                            second_error.code,
+                            "; ".join(second_error.validation_errors),
+                        )
+                        raise
             work.completed_handoff()
             identity = work.seal()
             final_outcome = work.request_stop()
             return raw, native_ref, stdout, identity, work
         except (IdeaSkillUnavailable, OwnerConflict) as error:
             reconciled = self._stop_and_reconcile_target(request.job_ref, is_durable=is_durable)
+            if repair_job_ref is not None:
+                reconciled = self._stop_and_reconcile_target(repair_job_ref, is_durable=is_durable) and reconciled
             outcome = work.request_stop()
             unknown = (
                 not outcome["descendants_ended"]
@@ -368,11 +601,15 @@ class CodexCompanionAdapter(
                 work._revoke()
             if unknown:
                 raise IdeaSkillUnavailable("protected_creation_unknown_outcome") from error
+            if isinstance(error, CreationValidationError):
+                raise
             raise IdeaSkillUnavailable(error.code) from error
         except Exception as error:
             # A transport/programming error still owns the granted material
             # channel. Close only after the host supervisor/runtime proves its tree ended.
             reconciled = self._stop_and_reconcile_target(request.job_ref, is_durable=is_durable)
+            if repair_job_ref is not None:
+                reconciled = self._stop_and_reconcile_target(repair_job_ref, is_durable=is_durable) and reconciled
             outcome = work.request_stop()
             unknown = not outcome["descendants_ended"] or not reconciled
             final_outcome = (
@@ -390,8 +627,12 @@ class CodexCompanionAdapter(
         finally:
             with self._creation_call_lock:
                 self._creation_outcomes[request.job_ref] = final_outcome
+                if repair_job_ref is not None:
+                    self._creation_outcomes[repair_job_ref] = final_outcome
                 if final_outcome["descendants_ended"]:
                     self._creation_calls.pop(request.job_ref, None)
+                    if repair_job_ref is not None:
+                        self._creation_calls.pop(repair_job_ref, None)
 
     def _transport_contract_failure_code(self, operation_name: str) -> str:
         if operation_name in {"proposal-fork", "first-question-synthesis"}:
@@ -472,21 +713,62 @@ class CodexCompanionAdapter(
         )
         try:
             if request.inputs is not None:
-                prompt = (
-                    "You are performing lightweight initialization-understanding directly on the host. "
-                    "Your sole purpose is to understand what the user has already done and how it relates to the research topic and direction to assist drafting the first Question — do NOT exhaustively read every file. "
-                    "Leave selection empty ([]) by default: do NOT copy or ingest files into RM/RG just for understanding, because all mounted server paths stay persistently accessible throughout the Quest; only populate selection if the user explicitly asks to formally retain or ingest a specific file or artifact. "
-                    "You have full host shell and Python tools plus granted MCP material tools; decide autonomously based on the actual files whether to inspect directly on the host, browse directories, or temporarily copy files into work_directory to run inspection scripts (use-and-discard). "
-                    + (
-                        "Return the reference understanding schema using either an MCP witness_ref or the registered reference_ref (or host:<reference_ref>) with a concrete location such as relative_path:lines. "
-                        if request.reassessment is None
-                        else "Return the reassessment delta using either an MCP witness_ref or the registered reference_ref (or host:<reference_ref>) for new reads. "
+                if request.reassessment is None:
+                    first_time_bundle = {
+                        "bundle_hash": instructions["bundle_hash"],
+                        "instructions": instructions["instructions"],
+                    }
+                    prompt = (
+                        "You are performing lightweight initial material reconnaissance directly on the host. "
+                        "Your sole purpose is to understand what the user has already done and how it relates to the research goal "
+                        "to help draft the first Question — do NOT exhaustively read every file. "
+                        "Inspect key READMEs, directory layout, or result summaries directly at each mounted absolute_path "
+                        "(read-only; never modify originals). "
+                        "Return ONLY the lightweight JSON schema: fill the six understanding buckets concisely, cite mounted files "
+                        "using their registered material_key (from mounted_references_summary) and a concrete location such as relative_path:lines "
+                        "(leave sources as [] for points drawn only from the user's brief or describing unstarted work), "
+                        "and emit one coverage entry per registered material_key (a directory is always kind='partial' or 'unread', never 'read').\n"
+                        + _canonical_json({"instruction_bundle": first_time_bundle, "draft": request.draft})
                     )
-                    + "Preserve unread and partial entrances. A directory is never marked read merely because some children were inspected.\n"
-                    + _canonical_json({"instruction_bundle": instructions, "draft": request.draft,
-                        "reassessment": request.reassessment}))
-                if request.reassessment is not None:
-                    prompt += ("\nJudge each prior statement's applicability and conditions. "
+                    schema = understanding_schema(references=True, lightweight=True)
+                    guidance_keys: tuple[str, ...] = ("SKILL.md",)
+                    include_direct_mcp = False
+
+                    def _validate_initial(raw: dict[str, object], work) -> dict[str, object]:
+                        return validate_reference_understanding(
+                            raw,
+                            request.inputs,
+                            work.operation.identity(),
+                            self._workspaces.server_files,
+                        )
+
+                    validator = _validate_initial
+                else:
+                    has_prior_lit = bool(request.reassessment.get("prior_literature"))
+                    guidance_keys = (
+                        ("SKILL.md", "references/source-evidence.md", "references/literature-corrections.md")
+                        if has_prior_lit
+                        else ("SKILL.md", "references/source-evidence.md")
+                    )
+                    reassessment_bundle = {
+                        "bundle_hash": instructions["bundle_hash"],
+                        "paths": {
+                            key: instructions["paths"][key]
+                            for key in guidance_keys
+                            if key in instructions["paths"]
+                        },
+                        "instructions": instructions["instructions"],
+                    }
+                    prompt = (
+                        "You are reassessing existing creation understanding directly on the host. "
+                        "Return the reassessment delta using either an MCP witness_ref or the registered reference_ref (or host:<reference_ref>) for new reads. "
+                        "Preserve unread and partial entrances. A directory is never marked read merely because some children were inspected.\n"
+                        + _canonical_json({
+                            "instruction_bundle": reassessment_bundle,
+                            "draft": request.draft,
+                            "reassessment": request.reassessment,
+                        })
+                        + "\nJudge each prior statement's applicability and conditions. "
                         "Read only affected content. Explicitly inherit eligible MCP witnesses from evidence_facts with their original operation identity. "
                         "Host-direct citations (listed in host_cited_references) do not require inherited_evidence entries; "
                         "for retained statements on unchanged mounted references, preserve their host-direct citation in additions.coverage[ref].read_ranges (partial or read) rather than marking the reference unread. "
@@ -495,15 +777,100 @@ class CodexCompanionAdapter(
                         "managed custody does not require a managed_history entry for a live witness. "
                         "Managed history supports historical statements, never current read coverage. Mark necessary first-Question "
                         "checks versus future research without a global waiting gate. Decide separately for every old literature snapshot. "
-                        "Reuse selected exact versions instead of selecting them for intake again.")
-                raw, native_ref, _stdout, identity, work = self._protected_creation_invoke(request,
-                    operation_name="initialization-understanding", prompt=prompt,
-                    schema=reassessment_schema() if request.reassessment is not None else understanding_schema(references=True),
-                    native_session_ref=request.companion_native_session_ref, inputs=request.inputs)
+                        "Reuse selected exact versions instead of selecting them for intake again."
+                    )
+                    schema = reassessment_schema()
+                    include_direct_mcp = True
+
+                    def _validate_reassessment(raw: dict[str, object], work) -> dict[str, object]:
+                        errors = _schema_validation_errors(schema, raw)
+                        if errors:
+                            raise CreationValidationError("creation_reassessment_invalid", errors)
+                        if raw.get("predecessor") != request.reassessment.get("predecessor"):
+                            raise CreationValidationError(
+                                "creation_reassessment_invalid",
+                                ["predecessor: must match reassessment.predecessor exactly"],
+                            )
+                        creation_bases = getattr(
+                            getattr(getattr(self._workspaces, "_hc", None), "_research_memory", None),
+                            "creation_bases",
+                            None,
+                        )
+                        if creation_bases is not None and hasattr(creation_bases, "_compose_reassessment"):
+                            from meta_research.creation_inputs import CreationInputIdentity, ReadWitness
+
+                            try:
+                                understanding, inherited, _inherited_sources, _literature, _app = (
+                                    creation_bases._compose_reassessment(request.inputs, raw)
+                                )
+                                live = tuple(
+                                    ReadWitness(**item["witness"])
+                                    for item in inherited
+                                    if item["kind"] == "live_source"
+                                )
+                                historical = tuple(
+                                    ReadWitness(**item["witness"])
+                                    for item in inherited
+                                    if item["kind"] == "managed_history"
+                                )
+                                identity = work.operation.identity()
+                                effective = CreationInputIdentity(
+                                    identity.anchor,
+                                    identity.material_set_hash,
+                                    identity.consumed + live,
+                                )
+                                validate_reference_understanding(
+                                    understanding,
+                                    request.inputs,
+                                    effective,
+                                    self._workspaces.server_files,
+                                    historical,
+                                )
+                            except CreationValidationError:
+                                raise
+                            except OwnerConflict as err:
+                                reason = str(err.__cause__) if err.__cause__ is not None else err.code
+                                hint_map = {
+                                    "statement decisions": "decisions: cover every prior statement_ref exactly once without duplicates",
+                                    "new statement refs": "additions: new statement ref must not duplicate any prior statement ref",
+                                    "retain replacement": "decisions: disposition='retain' requires replacement_refs=[]",
+                                    "replacement refs": "decisions: disposition='replace' requires non-empty replacement_refs present in additions",
+                                    "excluded scope": "decisions: disposition='needs_recheck' or 'out_of_scope' requires replacement_refs=[], non-empty affected_scope, and creation_limit in {'required_first_question','future_research'}",
+                                    "inherited selection": "inherited_selection_keys: must be unique keys from prior selected sources",
+                                    "existing selection must be inherited": "additions.selection: do not re-select existing selections; use inherited_selection_keys",
+                                    "duplicate inherited evidence": "inherited_evidence: list each witness_ref at most once",
+                                    "live binding": "inherited_evidence: kind='live_source' requires selected_material_key=null",
+                                    "history selection": "inherited_evidence: kind='managed_history' requires selected_material_key in inherited_selection_keys",
+                                    "literature decisions": "literature_decisions: cover every snapshot_ref in prior_literature exactly once",
+                                }
+                                raise CreationValidationError(
+                                    "creation_reassessment_invalid",
+                                    [hint_map.get(reason, f"reassessment: {reason}")],
+                                ) from err
+                        return raw
+
+                    validator = _validate_reassessment
+
+                raw, native_ref, _stdout, identity, work = self._protected_creation_invoke(
+                    request,
+                    operation_name="initialization-understanding",
+                    prompt=prompt,
+                    schema=schema,
+                    native_session_ref=request.companion_native_session_ref,
+                    inputs=request.inputs,
+                    guidance_keys=guidance_keys,
+                    include_direct_mcp=include_direct_mcp,
+                    validator=validator,
+                )
                 if native_ref is None:
                     raise DraftingUnavailable("companion_native_session_missing")
-                return InitializationUnderstandingResult({} if request.reassessment is not None else raw, native_ref, identity, work,
-                    raw if request.reassessment is not None else None)
+                return InitializationUnderstandingResult(
+                    {} if request.reassessment is not None else raw,
+                    native_ref,
+                    identity,
+                    work,
+                    raw if request.reassessment is not None else None,
+                )
             raw, native_ref, _stdout = self._invoke(operation_name="initialization-understanding", prompt=prompt,
                 schema=understanding_schema(), native_session_ref=request.companion_native_session_ref,
                 job_ref=request.job_ref, workspace_binding=self._creation_workspace(request))
@@ -515,9 +882,32 @@ class CodexCompanionAdapter(
 
     def synthesize_first_question(self, request: FirstQuestionSynthesisRequest) -> FirstQuestionSynthesisResult:
         instructions = first_creation_instructions()
-        schema = {"type": "object", "additionalProperties": False, "properties": {
-            "content": _proposal_schema(), "revision": revision_schema(references=request.basis.get("input_identity") is not None) if request.literature_snapshot is not None else {"type": "null"}},
-            "required": ["content", "revision"]}
+        guidance_keys: tuple[str, ...] = (
+            ("SKILL.md", "references/literature-corrections.md")
+            if request.literature_snapshot is not None or bool(request.basis.get("inherited_literature"))
+            else ("SKILL.md",)
+        )
+        synthesis_bundle = {
+            "bundle_hash": instructions["bundle_hash"],
+            "paths": {key: instructions["paths"][key] for key in guidance_keys if key in instructions["paths"]},
+            "instructions": instructions["instructions"],
+        }
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "content": _proposal_schema(),
+                "revision": (
+                    revision_schema(
+                        references=request.basis.get("input_identity") is not None,
+                        lightweight=True,
+                    )
+                    if request.literature_snapshot is not None
+                    else {"type": "null"}
+                ),
+            },
+            "required": ["content", "revision"],
+        }
         prompt = (
             "You are the persistent Companion drafting the first Question directly in this single session. "
             "Read the small exact context projection through context_files (real host paths). "
@@ -528,31 +918,50 @@ class CodexCompanionAdapter(
             "A direct route may use explicitly inherited literature without presenting it as a new search. "
             "Return the six proposal fields and the route-specific revision. A direct route returns revision=null. "
             f"{QUESTION_CONTENT_GUIDANCE}\n"
-            "A DeepFetch route returns a complete literature revision with explicit corrections or an honest unchanged/empty assessment. "
+            "A DeepFetch route returns a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically by the system) with explicit corrections or an honest unchanged/empty assessment. "
             "No Owner writes, receipts, human confirmation, or invented Quest Run.\n"
-            + _canonical_json({"instruction_bundle": instructions, "draft": request.draft,
+            + _canonical_json({
+                "instruction_bundle": synthesis_bundle,
+                "draft": request.draft,
                 "prepared_basis": {key: request.basis[key] for key in ("basis_ref", "basis_hash", "kind")},
-                "sealed_context": request.context, "output_schema": schema})
+                "sealed_context": request.context,
+                "output_schema": schema,
+            })
         )
+        validator = self._build_synthesis_validator(request)
         try:
             identity, work = None, None
             if request.basis.get("input_identity") is not None:
                 from meta_research.creation_inputs import CreationInputIdentity, MaterialSet
                 prior = CreationInputIdentity.from_dict(request.basis["input_identity"])
                 inputs = MaterialSet(prior.anchor, tuple(request.basis["material_references"]["references"]))
-                raw, native_ref, _stdout, identity, work = self._protected_creation_invoke(request,
-                    operation_name="first-question-synthesis", prompt=prompt, schema=schema,
-                    native_session_ref=request.companion_native_session_ref, inputs=inputs)
+                raw, native_ref, _stdout, identity, work = self._protected_creation_invoke(
+                    request,
+                    operation_name="first-question-synthesis",
+                    prompt=prompt,
+                    schema=schema,
+                    native_session_ref=request.companion_native_session_ref,
+                    inputs=inputs,
+                    guidance_keys=guidance_keys,
+                    include_direct_mcp=True,
+                    validator=validator,
+                )
             else:
                 raw, native_ref, _stdout = self._invoke(operation_name="first-question-synthesis", prompt=prompt, schema=schema,
                     native_session_ref=request.companion_native_session_ref, job_ref=request.job_ref,
                     workspace_binding=self._creation_workspace(request))
-            from jsonschema import Draft202012Validator
-            Draft202012Validator(schema).validate(raw)
+                raw = validator(raw, None)
             if not isinstance(native_ref, str) or not native_ref:
                 raise DraftingUnavailable("companion_proposal_fork_invalid")
-            return FirstQuestionSynthesisResult(_validated_question(raw["content"]), "codex_companion_root",
-                native_ref, None, raw["revision"], identity, work)
+            return FirstQuestionSynthesisResult(
+                raw["content"],
+                "codex_companion_root",
+                native_ref,
+                None,
+                raw["revision"],
+                identity,
+                work,
+            )
         except IdeaSkillUnavailable as error:
             raise DraftingUnavailable(error.code) from error
 
@@ -562,13 +971,25 @@ class CodexCompanionAdapter(
             request.creation_context_kind != "manual_question_creation"
             and request.draft.get("interaction_kind") == "conversation"
         )
+        is_manual_proposal = (
+            request.creation_context_kind == "manual_question_creation"
+            and bool(request.draft.get("generate_proposal"))
+        )
         if request.creation_context_kind == "manual_question_creation":
-            if bool(request.draft.get("generate_proposal")):
+            if is_manual_proposal:
+                has_lit_revision = request.inputs is not None and request.literature_snapshot is not None
+                envelope_hint = (
+                    '{"reply": "<6字段Proposal JSON字符串>", "revision": ...}'
+                    if has_lit_revision
+                    else '{"reply": "<6字段Proposal JSON字符串>"}'
+                )
                 role_instruction = (
                     "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
-                    "请直接返回一个完整的六字段 Proposal JSON 对象（仅含字符串字段 title、"
-                    "unknown_statement、answer_shape、applicability_scope、background_context、"
-                    "requirements_constraints），供用户在表单审阅编辑；不得确认、创建问题或签发 receipt。"
+                    f"请严格按输出 schema 返回 {envelope_hint}，其中 reply 字段必须是可解析的六字段 Proposal JSON 字符串"
+                    "（仅含字符串字段 title、unknown_statement、answer_shape、applicability_scope、"
+                    "background_context、requirements_constraints；前 4 项核心字段必须具体非空且禁填 N/A、TBD、"
+                    "none、null、-、无、暂无、待定、略 等占位值，后 2 项无需补充时填空字符串 \"\"），"
+                    "供用户在表单审阅编辑；不得确认、创建问题或签发 receipt。"
                 )
             else:
                 role_instruction = (
@@ -598,19 +1019,31 @@ class CodexCompanionAdapter(
                     "旧对话可沿 companion_context.prior_conversations 中的工作区路径按需读取；"
                     "新会话不自动导入旧对话全文。"
                 )
-        prompt = (
-            role_instruction
-            + "对话说明默认面向不熟悉领域的用户，直接连贯回答当前问题；"
-            "必要术语简短解释，技术追问再展开。保留关键限制、准确来源和待确认全文，"
-            "缺资料时说明不知道的部分。"
-            + CHAT_REPLY_PROGRESS_INSTRUCTION
-            + "\n\n"
-            + context_identity
-            + f"current_draft_revision={request.draft_revision}\n"
-            f"current_draft_hash={request.draft_hash}\n"
-            f"current_draft={_canonical_json(request.draft)}\n"
-            f"user_message={request.message}"
-        )
+        if is_manual_proposal:
+            prompt = (
+                role_instruction
+                + "\n\n"
+                + context_identity
+                + f"current_draft_revision={request.draft_revision}\n"
+                f"current_draft_hash={request.draft_hash}\n"
+                f"current_draft={_canonical_json(request.draft)}\n"
+                f"user_message={request.message}"
+            )
+        else:
+            prompt = (
+                role_instruction
+                + "对话说明默认面向不熟悉领域的用户，直接连贯回答当前问题；"
+                "必要术语简短解释，技术追问再展开。保留关键限制、准确来源和待确认全文，"
+                "缺资料时说明不知道的部分。"
+                + CHAT_REPLY_PROGRESS_INSTRUCTION
+                + "\n\n"
+                + context_identity
+                + f"current_draft_revision={request.draft_revision}\n"
+                f"current_draft_hash={request.draft_hash}\n"
+                f"current_draft={_canonical_json(request.draft)}\n"
+                f"user_message={request.message}"
+            )
+        reply_guidance_keys: tuple[str, ...] | None = None
         if companion:
             source = Path(__file__).parent / "skills" / "companion-work.md"
             prompt += "\n\nCompanion role source: " + str(source.resolve())
@@ -618,14 +1051,27 @@ class CodexCompanionAdapter(
                 prompt += "\n<!-- bundled resource: companion-work.md -->\n" + source.read_text(encoding="utf-8")
         else:
             instructions = first_creation_instructions()
-            prompt += "\n\nCreation guidance paths: " + _canonical_json(instructions["paths"])
+            if request.creation_context_kind == "manual_question_creation":
+                reply_guidance_keys = (
+                    ("SKILL.md", "references/context-contract.md", "references/literature-corrections.md")
+                    if request.inputs is not None and request.literature_snapshot is not None
+                    else ("SKILL.md", "references/context-contract.md")
+                )
+                shown_paths = {
+                    key: instructions["paths"][key]
+                    for key in reply_guidance_keys
+                    if key in instructions["paths"]
+                }
+            else:
+                shown_paths = instructions["paths"]
+            prompt += "\n\nCreation guidance paths: " + _canonical_json(shown_paths)
             if request.native_session_ref is None:
                 prompt += "\n" + instructions["instructions"]
         reply_schema = _reply_schema(include_agent_proposal=companion)
         if request.inputs is not None and request.literature_snapshot is not None:
-            reply_schema["properties"]["revision"] = revision_schema(references=True)
+            reply_schema["properties"]["revision"] = revision_schema(references=True, lightweight=True)
             reply_schema["required"].append("revision")
-            prompt += "\nRead the accepted literature through the exact scoped Reader. Return a complete understanding revision and honest source-backed corrections; keep the Seed and source selection immutable."
+            prompt += "\nRead the accepted literature through the exact scoped Reader. Return a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically) and keep the Seed and source selection immutable."
         elif request.literature_snapshot is not None and isinstance(request.literature_snapshot, dict):
             source_snap = request.literature_snapshot.get("source_snapshot")
             bounded_literature = {
@@ -667,10 +1113,57 @@ class CodexCompanionAdapter(
         try:
             identity, work = None, None
             if request.inputs is not None:
-                raw, native_session_ref, _stdout, identity, work = self._protected_creation_invoke(request,
-                    operation_name="companion-turn", prompt=prompt,
-                    schema=reply_schema, native_session_ref=request.native_session_ref,
-                    inputs=request.inputs)
+                reply_validator = None
+                if request.literature_snapshot is not None:
+                    def _validate_reply_with_revision(raw_turn: dict[str, object], work_obj) -> dict[str, object]:
+                        if not isinstance(raw_turn, dict):
+                            raise CreationValidationError(
+                                "creation_revision_invalid",
+                                ["$: expected a JSON object with 'reply' and 'revision'"],
+                            )
+                        errors: list[str] = []
+                        allowed_reply_keys = {"reply", "agent_proposal", "revision"} if companion else {"reply", "revision"}
+                        for extra_key in sorted(set(raw_turn) - allowed_reply_keys):
+                            errors.append(f"{extra_key}: unexpected property {extra_key!r}")
+                        reply_val = raw_turn.get("reply")
+                        if not isinstance(reply_val, str) or not reply_val.strip() or len(reply_val.strip()) > INTENT_REPLY_MAX_LENGTH:
+                            errors.append("reply: expected a non-empty string within reply length limit")
+                        if "revision" not in raw_turn:
+                            errors.append("revision: required property missing")
+                            raise CreationValidationError("creation_revision_invalid", errors)
+                        ledger_papers, completion = self._extract_literature_validation_context(
+                            request.literature_snapshot
+                        )
+                        try:
+                            normalized_rev, _ = validate_revision_payload(
+                                raw_turn["revision"],
+                                predecessor=request.creation_basis,
+                                ledger_papers=ledger_papers,
+                                completion=completion,
+                                prefix="revision.",
+                                validate_understanding_fn=self._build_revision_understanding_validator(
+                                    request.creation_basis, work_obj
+                                ),
+                            )
+                        except CreationValidationError as err:
+                            errors.extend(err.validation_errors)
+                            raise CreationValidationError("creation_revision_invalid", errors) from err
+                        if errors:
+                            raise CreationValidationError("creation_revision_invalid", errors)
+                        return {**raw_turn, "revision": normalized_rev}
+
+                    reply_validator = _validate_reply_with_revision
+                raw, native_session_ref, _stdout, identity, work = self._protected_creation_invoke(
+                    request,
+                    operation_name="companion-turn",
+                    prompt=prompt,
+                    schema=reply_schema,
+                    native_session_ref=request.native_session_ref,
+                    inputs=request.inputs,
+                    guidance_keys=reply_guidance_keys,
+                    include_direct_mcp=True,
+                    validator=reply_validator,
+                )
             else:
                 raw, native_session_ref, _stdout = (
                     self._invoke_optional_root_task_operation(

@@ -5,7 +5,12 @@ import tomllib
 
 import pytest
 
-from meta_research.root_capabilities import ROOT_AGENT_KINDS, ROOT_CAPABILITY_ENTRY_PATHS, root_capability_profile
+from meta_research.root_capabilities import (
+    DEEPFETCH_SYSTEM_PROMPT,
+    ROOT_AGENT_KINDS,
+    ROOT_CAPABILITY_ENTRY_PATHS,
+    root_capability_profile,
+)
 from meta_research.system_prompt import RESEARCH_SYSTEM_PROMPT
 from test_root_capability_floor import _invoke_root_without_tool_activity
 
@@ -21,6 +26,9 @@ def test_real_root_adapter_passes_human_request_instructions(tmp_path, root_kind
     if root_kind == "acquisition":
         assert "指定文献的获取与文件核实" in actual
         assert "Cycle" not in actual
+    elif root_kind == "deepfetch":
+        assert actual.startswith(DEEPFETCH_SYSTEM_PROMPT)
+        assert "Cycle" not in actual
     else:
         assert actual.startswith(RESEARCH_SYSTEM_PROMPT)
     assert "Shared reference root:" in actual
@@ -28,7 +36,7 @@ def test_real_root_adapter_passes_human_request_instructions(tmp_path, root_kind
     assert "references/materials-and-custody.md" in actual
     from meta_research.research_guidance import shared_reference_resources
     assert all(body not in actual for body in shared_reference_resources().values())
-    language_instructions = actual if root_kind == "acquisition" else actual[len(RESEARCH_SYSTEM_PROMPT):]
+    language_instructions = actual if root_kind in {"acquisition", "deepfetch"} else actual[len(RESEARCH_SYSTEM_PROMPT):]
     assert "本回合输出语言：zh。" in language_instructions
     assert "直接使用中文" in language_instructions
     assert "委派时传递同一语言要求" in language_instructions

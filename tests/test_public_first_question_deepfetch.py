@@ -81,11 +81,9 @@ PROTOTYPE_EMPTY_LEDGER = {
 }
 PROTOTYPE_EMPTY_FINAL = {
     "action": "finalize",
-    "acquisition_request": None,
     "completion": "honest_empty",
     "limitations": ["检索未形成可纳入的精确论文。"],
     "workflow": {
-        "prototype_commit": PROTOTYPE_COMMIT,
         "main_agent_status": "complete",
         "reader_assignments": [],
         "finalize_status": "passed",

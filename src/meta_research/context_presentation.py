@@ -329,6 +329,15 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     # A few large current obligations can still exceed the aggregate budget.
     # Replace the largest previews by exact read pointers, never silently trim
     # the Owner's source or pretend the preview satisfies an evidence gate.
+    def folded_section(key: str) -> dict[str, object]:
+        folded: dict[str, object] = {"omitted_from_preview": True, "reader": reader([key])}
+        if stage == "reasoning" and key == "research_context":
+            folded["graph_binding"] = {
+                "omitted_from_preview": True,
+                "reader": reader([key, "graph_binding"]),
+            }
+        return folded
+
     def optional_view_bytes():
         return len(_json({**view, "sections": {key: value for key, value in sections.items()
                                              if key not in scientific_inputs}}).encode())
@@ -337,7 +346,7 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
         candidates = [(len(_json(v).encode()), k) for k, v in sections.items()
                       if k not in scientific_inputs
                       and not (isinstance(v, dict) and v.get("omitted_from_preview"))
-                      and len(_json(v).encode()) > len(_json({"omitted_from_preview": True, "reader": reader([k])}).encode())]
+                      and len(_json(v).encode()) > len(_json(folded_section(k)).encode())]
         if not candidates:
             handoff_notes = view.get("current_handoff_notes")
             if isinstance(handoff_notes, list) and handoff_notes:
@@ -394,7 +403,7 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 continue
             raise ValueError("context_presentation_identity_too_large")
         _, key = max(candidates)
-        sections[key] = {"omitted_from_preview": True, "reader": reader([key])}
+        sections[key] = folded_section(key)
         view["section_delivery"][key] = "omitted"
     # The context budget covers optional reading views. Current contracts and
     # selected actual input manifests retain every byte even when individually

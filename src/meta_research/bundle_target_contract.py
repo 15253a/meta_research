@@ -453,7 +453,7 @@ def measurement_contract_from_dict(
             document["experiment_keys"], "measurement contract ExperimentKeys"
         ),
         measurement_unit_key=_ref(
-            document["measurement_unit_key"], "measurement contract cell"
+            document["measurement_unit_key"], "measurement contract unit"
         ),
         baseline_forward_contract=_domain_document(
             document["baseline_forward_contract"], "baseline forward contract"
@@ -1086,7 +1086,7 @@ def _validate_measurement_contract(
         contract.experiment_keys,
         "measurement contract ExperimentKeys",
     )
-    _ref(contract.measurement_unit_key, "measurement contract cell")
+    _ref(contract.measurement_unit_key, "measurement contract unit")
     for value, name in (
         (contract.baseline_forward_contract, "baseline forward contract"),
         (contract.variant_recipe, "variant recipe"),

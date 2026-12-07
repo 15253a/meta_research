@@ -8,7 +8,10 @@ from fastapi.testclient import TestClient
 import pytest
 
 from meta_research.companion import CodexCompanionAdapter
-from meta_research.creation_basis import FirstQuestionSynthesisRequest, InitializationUnderstandingRequest, empty_manifest, empty_understanding, first_creation_instructions
+from meta_research.creation_basis import (
+    FirstQuestionSynthesisRequest, InitializationUnderstandingRequest,
+    empty_manifest, empty_understanding, first_creation_instructions, understanding_schema,
+)
 from meta_research.quest_drafting import DraftingUnavailable
 from meta_research.owners.common import OwnerConflict
 from meta_research.web import create_app
@@ -40,14 +43,14 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
         marker = "Protected creation binding and explicit guidance file locations:\n"
         binding_payload = json.JSONDecoder().raw_decode(arguments["prompt"].split(marker, 1)[1])[0]
         guidance = [Path(path) for path in binding_payload["guidance_files"].values()]
-        assert len(guidance) >= 3
+        assert len(guidance) >= 1 and "SKILL.md" in binding_payload["guidance_files"]
         combined_guidance = "\n".join(path.read_text(encoding="utf-8") for path in guidance)
         assert "# Understand existing work" in combined_guidance
         (work.work_directory / "trial.txt").write_text("trial 25\n", encoding="utf-8")
         if arguments["operation_name"] == "initialization-understanding":
             prompt = arguments["prompt"]
             loaded = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])[0]
-            assert loaded["instruction_bundle"] == first_creation_instructions()
+            assert loaded["instruction_bundle"]["bundle_hash"] == first_creation_instructions()["bundle_hash"]
         assert arguments["operation_name"] in {"initialization-understanding", "first-question-synthesis", "companion-turn"}
         assert "extra_runtime_conditions" in arguments
         assert "protected_creation" not in str(self._runner)
@@ -128,7 +131,8 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
                         for ref, item in reassessment["prior_literature"].items()]}
                 Draft202012Validator(arguments["schema"]).validate(delta)
                 return delta, "native-parent", ""
-            Draft202012Validator(arguments["schema"]).validate(understanding)
+            assert arguments["schema"] == understanding_schema(references=True, lightweight=True)
+            Draft202012Validator(understanding_schema(references=True)).validate(understanding)
             return understanding, "native-parent", ""
         if arguments["operation_name"] == "companion-turn" and work.read_basis is None:
             return {"reply": "The bounded notes support an editable calibration comparison."}, "native-parent", ""

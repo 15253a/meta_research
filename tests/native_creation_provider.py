@@ -50,7 +50,16 @@ elif 'proposal_fork_native_session_ref' in schema['properties']:
     value = {'proposal_fork_native_session_ref': 'native-child-' + work.name, 'result': {'content': QUESTION, 'revision': None}}
 elif 'coverage' in schema['properties']:
     value = {key: [] for key in schema['properties']}
-    value['coverage'] = [{'material_key': item['reference_ref'], 'kind': 'unread', 'read_ranges': [], 'unread_description': 'Recorded for subsequent research; no source read claimed.'} for item in bound['material_references']['references']]
+    cov_props = schema['properties']['coverage']['items']['properties']
+    value['coverage'] = [
+        {
+            'material_key': item['reference_ref'],
+            'kind': 'unread',
+            **({'read_ranges': []} if 'read_ranges' in cov_props else {}),
+            'unread_description': 'Recorded for subsequent research; no source read claimed.',
+        }
+        for item in bound['material_references']['references']
+    ]
 else:
     value = {'reply': 'Checked pending observations.'}
 Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))

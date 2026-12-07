@@ -52,7 +52,7 @@ def _unassessed_inventory(document):
             raise OwnerConflict("target_formal_work_inventory_invalid")
         for evaluation in evaluations:
             if not isinstance(evaluation, dict) or evaluation.get("status", "executed") not in {
-                "executed", "blocked", "cancelled", "not_executed"
+                "executed", "failed", "blocked", "cancelled", "not_executed"
             }:
                 raise OwnerConflict("target_formal_work_inventory_invalid")
             has_assessment |= evaluation.get("status", "executed") == "executed"

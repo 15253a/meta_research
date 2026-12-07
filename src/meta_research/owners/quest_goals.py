@@ -1400,9 +1400,16 @@ class QuestGoalOwnerMixin:
             if scope is not None and scope.get("kind") != "quest":
                 raise OwnerConflict("guidance_goal_scope_confirmation_required")
             original = source["original_text"]
-            start, end = int(clause["start"]), int(clause["end"])
-            if end > len(original) or original[start:end] != clause["text"]:
-                raise OwnerConflict("goal_condition_source_invalid")
+            if "start" in clause and "end" in clause:
+                start, end = int(clause["start"]), int(clause["end"])
+                if end > len(original) or original[start:end] != clause["text"]:
+                    raise OwnerConflict("goal_condition_source_invalid")
+            else:
+                needle = clause["text"]
+                first_idx = original.find(needle)
+                if first_idx < 0 or original.find(needle, first_idx + 1) >= 0:
+                    raise OwnerConflict("goal_condition_source_invalid")
+                start, end = first_idx, first_idx + len(needle)
             condition_identity = {
                 "kind": "human_guidance",
                 "guide_ref": source["guide_ref"],

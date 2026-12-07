@@ -172,7 +172,12 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     assert limits["artifact_bytes"] is None
     assert limits["artifact_set_bytes"] is None
     assert limits["result_document_bytes"] == 256 * 1024
-    assert limits["legacy_implementation_bundle"]["directory_file_bytes"] == 16 * 1024 * 1024
+    assert "legacy_implementation_bundle" not in limits
+    binding = context["completion_binding"]
+    assert "notes" in binding["result_document_fields"]
+    assert "metric_result_ref" in binding["formal_runs_evaluation_fields"]
+    for carried in ("graph_ref", "question_ref", "target_spec_hash", "protocol_version_ref", "schema_ref"):
+        assert carried in binding["system_carried_fields"]
     source = Path(prompt.split("Skill source: ", 1)[1].splitlines()[0])
     skill = source.read_text(encoding="utf-8")
     _, argv = _invoke_root_without_tool_activity(tmp_path, root_kind="target")
@@ -288,3 +293,43 @@ def test_checkpoint_directory_outgrows_legacy_zip_without_research_limit(tmp_pat
         assert (frozen.source_path / 'weights.bin').stat().st_size == frozen.byte_count
     finally:
         os.close(descriptor)
+
+
+def test_check_result_enforces_retained_product_attribution_and_exempts_declared_analysis(tmp_path, monkeypatch, capsys):
+    from meta_research.target_execution_contract import main
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "outputs/analysis").mkdir(parents=True)
+    (tmp_path / "outputs/data").mkdir(parents=True)
+    (tmp_path / "outputs/analysis/research-note.md").write_text("# Target Note\n", encoding="utf-8")
+    (tmp_path / "outputs/analysis/reading-notes.md").write_text("# Paper Reading\n", encoding="utf-8")
+    (tmp_path / "outputs/data/derived.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+
+    protocol = canonical_json({
+        "protocol_version_ref": "protocol-a",
+        "required_metric_keys": [],
+        "optional_metric_keys": [],
+    })
+    draft = tmp_path / "outputs/result.json"
+
+    # Unattributed data + analysis products fail --check-result with exit 1.
+    doc = {
+        "formal_runs": [{
+            "run_key": "r1",
+            "status": "executed",
+            "evaluations": [{"attempt_key": "a1", "status": "executed", "metrics": {}, "summary": "Checked."}],
+        }],
+    }
+    draft.write_text(canonical_json(doc), encoding="utf-8")
+    assert main(["--check-result", protocol]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "declaration_invalid"
+    assert out["code"] == "target_root_commit_domain_invalid"
+    assert out["path"] == "$.formal_runs"
+
+    # Attributing derived.csv to Run and declaring reading-notes.md as Target-level analysis passes exit 0.
+    doc["formal_runs"][0]["artifact_paths"] = ["outputs/data/derived.csv"]
+    doc["retained_artifacts"] = [{"relative_path": "outputs/analysis/reading-notes.md", "role": "analysis"}]
+    draft.write_text(canonical_json(doc), encoding="utf-8")
+    assert main(["--check-result", protocol]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "keys_match"

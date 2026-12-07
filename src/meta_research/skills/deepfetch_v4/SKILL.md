@@ -6,27 +6,28 @@ DeepFetch 按研究请求完成论文发现、台账维护、全文获取、独�
 
 - **输入与范围核查**：实际授权边界由 `creation_context_kind`、`quest_ref` 与绑定请求共同决定；不可仅因存在 `scope.creation_basis` 推断权限。`quest_ref=null`（建 Quest 前）静态不授予一般 Quest 读者工具（`research_graph.questions.page`、`research_graph.literature.page`、`research_graph.literature.read`）。`autonomous_question_creation` 默认只聚焦 Reasoning 指定范围，不默认读取 Quest 初始 `creation_basis`（除非显式传入或确有需要）。详见 [创建基准范围](references/creation-basis.md)。
 - **默认外部渠道与补充来源**：OpenReview、OpenAlex 与原生 Web 是默认外部发现通道，不要求首轮或特定触发条件后才打开，也无需额外的 Turn-0 Web 门禁。补充来源清单为空时，宿主自动隐藏 `deepfetch_source_action`。
-- **模式区分**：`provided_only` 仅围绕受权提供的本地/托管材料运行（宿主机直读，无 OS 沙箱），不开展外部发现（`dimensions_used=[]`）；外部发现模式按语义维度检索并保留真实局限。
+- **模式区分**：`provided_only` 仅围绕受权提供的本地/托管材料（`accepted_material_bindings` 与 `mounted_material_references` 宿主机只读路径）运行，不开展外部发现（`dimensions_used=[]`、`active_search_elapsed_seconds=0`、`discovery_origins=[]`）；**凡需作为论文全文纳入 `papers.json` / `fulltext/` / 独立 Reader 的本地材料，仍须以精确 `file://` URL 通过 `agent_runtime.acquisition.request` 交由 Acquisition 与 Owner 完成 `file://` 托管证明后，再行登记阅读。** 外部发现模式按语义维度检索并保留真实局限。
 - **人类协作与幂等恢复**：确实被登录/验证码/权限/缺失条件阻断且需挂起整会话等待人类时，通过 `human_request.open` 求助并**立即让出控制权**，详见 [Human Interact 指南](../references/human-guidance.md#主动发起与接续-humanrequest)。若 `human_request.open`、`agent_runtime.acquisition.request` 等有副作用 MCP 调用出现超时或结果未知，一律使用相同 `effect_id` 调用 `effects.reconcile` 核实，不盲目重发。
 
 ## 2. 发现
 
 - 先用简洁文本查询覆盖目标主题、方法族、基准与相反证据；按角色需要结合 [OpenAlex 发现](references/openalex.md) 与 [多源发现契约](references/search-sources.md)。
 - 每录一条稳定论文前须核实 DOI / arXiv / OpenAlex 标识与明确 `paper_version`（未知填 `unverified`）；仅标题或网页线索未核实身份前留在研究笔记。
-- 收到补充来源回执时，须核对同一身份与同一版本后填入 `discovery_origins`。
+- 收到补充来源回执时，须核对同一身份与同一版本后填入 `discovery_origins`（缺少 `version` 的回执不写入 `discovery_origins`）。
 
 ## 3. 维护台账并选择全文
 
 - 使用 `scripts/papers.py upsert` 维护运行台账，在结束发现并冻结已选篇目时使用 `scripts/papers.py update-run --stopping-reason ... --freeze-paper-id ...`；子命令契约见 [台账工具参考](references/ledger-tools.md)，字段与合并规则见 [论文台账契约](references/papers-json.md)。
-- 优先为关键基线、争议结论、支撑本轮研究决策的候选论文选择全文获取（`select_for_fulltext`）；受运行上限约束，聚焦高价值篇目。
+- 从候选篇目中筛选高价值篇目（关键基线、争议结论、支撑本轮研究决策的论文，受运行上限约束最多 10 篇），发起全文获取并在取得后用 `scripts/papers.py register-fulltext` 登记正文；结束发现时以 `--freeze-paper-id` 冻结仍在获取中的目标。
 
 ## 4. 并行获取和阅读
 
-- **Acquisition 获取全文**：通过原生 MCP 调用 `tools.call(operation_id="agent_runtime.acquisition.request", ...)` 请求获取全文，不传本地拼造路径或非契约字段；逐项结果按 `obtained`、`missing`、`waiting_user` 如实回流，详见 [子代理分工与调用契约](references/agents.md) 与 [Nature 下载器](providers/nature-downloader/SKILL.md)。
+- **Acquisition 获取全文**：通过原生 MCP 调用 `tools.call` 传入 `operation_id="agent_runtime.acquisition.request"` 请求获取全文，不传本地拼造路径或非契约字段；若 Acquisition 遇到登录/验证码等阻塞需用户处理，由 **Acquisition 根自身直接调用 `human_request.open`** 并返回 `waiting_user`，整条会话与 DeepFetch 将同步挂起等待恢复（不会跳过该项继续推进同会话其他论文）。获取成功后按 `obtained` / `missing` 如实回流，详见 [子代理分工与调用契约](references/agents.md) 与 [Nature 下载器](providers/nature-downloader/SKILL.md)。
 - **独立 Reader 负责全文科学阅读**：严禁主代理越过独立 Reader 直接充当全文精读结论生产者；每篇新分派论文按标准结构记录局部定位证据、材料声明、可信度评分（1–5 或 `null`）与失败说明。
 - **柔和降级不硬卡死**：若运行内确实无法取得全文（`not_read`）或部分篇目 Reader 超时/未完结（保持 `not_read`、允许 `pending` Reader 且 `reader_agent_ref: null`），须如实保留状态并在最终导入时柔和降级为 `completion="limited"`、写明缺口，禁止伪造 `complete` 或空白填充结论。
 
 ## 5. 综合并验证
 
 - 按 [综合输出规范](references/summary.md) 撰写 `summary.md`，清晰区分全文已验证结论、仅摘要/元数据线索、否定/相反证据、逐篇局限与未解决问题。
-- 运行结束前必须执行 `scripts/papers.py finalize` 完成台账确定性校验与收敛；仅在全量核心产物真实完备时宣称 `complete`，存在 `not_read` 或 `pending` Reader 时如实标记 `limited` 并说明影响。
+- 运行结束前必须执行 `scripts/papers.py finalize` 完成台账确定性校验与收敛（宿主终态严禁携带 `--keep-debug-state`），并按终态封包契约输出 `{"action":"finalize","completion":...,"limitations":...,"workflow":{"main_agent_status":"complete","reader_assignments":[...],"finalize_status":"passed","finalized_at":...}}`（见 [论文台账契约](references/papers-json.md) 与 [子代理分工与调用契约](references/agents.md)）。
+- 仅在 **`papers` 非空、每篇均取得全文且独立 Reader 均成功完成（`reading.status="complete"`）、运行级与封包 `limitations` 均为空（外部发现模式须完整记录全部 3 个 `dimensions_used`）** 时标记 `complete`；存在 `not_read`、`pending` Reader 或任何局限时如实标记 `limited` 并说明影响；0 篇有效论文时如实标记 `honest_empty` 并写明 `limitations`。

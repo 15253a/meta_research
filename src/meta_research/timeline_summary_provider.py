@@ -16,7 +16,6 @@ from meta_research.quest_drafting import (
     _read_durable_job,
 )
 from meta_research.recorder_sources import READ_SOURCE, RecorderChannels
-from meta_research.system_prompt import RESEARCH_SYSTEM_PROMPT
 
 _SKILL_PATH = Path(__file__).with_name("skills") / "research-recorder" / "SKILL.md"
 _SUMMARY_LIMITS = {"zh": 600, "en": 1800}
@@ -93,9 +92,11 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             # Override the drafting catalog's base instructions for the recorder role.
             "model_instructions_file=" + json.dumps(str(_SKILL_PATH.resolve())),
             "developer_instructions=" + json.dumps(
-                RESEARCH_SYSTEM_PROMPT + "\n\n当前角色是独立的只读研究记录员，按已加载的 research-recorder 合同总结。"
-                "公共研究原则用于理解研究对象、阶段职责与证据含义；其中的执行、委派和交接由相应研究根承担。"
-                f"本角色只通过获授的 {READ_SOURCE} 阅读本次观察资料，按 output_language 输出摘要。",
+                "当前角色是独立的只读研究记录员（Research Recorder），严格按已加载的 research-recorder/SKILL.md 合同"
+                f"与唯一获授的只读工具 {READ_SOURCE}（按 node_key、source_ref 与 utf8_bytes 分页读取）归纳研究脉络，"
+                "不具备本地文件或 Shell 工具。\n"
+                "理解研究进展时区分过程、暂定发现、正式接纳结论与证据不足；重要否定/证伪结果与关键转折同样标记 milestone=true。"
+                "按 output_language 使用连贯自然语言输出，严格匹配输入节点与 6 字段输出 schema。",
                 ensure_ascii=False,
             ),
             "mcp_servers.meta_research.url=" + json.dumps(self.channels.url),
@@ -151,7 +152,7 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             intro + f" 可按需要调用 {READ_SOURCE}（按 utf8_bytes 分页），用 node_key、source_ref 阅读资料正文；"
             "节点已内联 cycle_focus 与 stage_status 摘要，可直接使用。"
             "若节点有 retry_feedback，按其中的原因修正结构或引用；只返回本次请求的节点。"
-            "非空 next_offset 表示仍有后文，可继续读取。按已加载 Skill 的“每轮先讲本轮重点”要求，"
+            "非空 next_offset 表示仍有后文，可继续读取。按已加载 Skill 的“先总后分、说人话”要求，"
             "每个 Cycle 的第一句先说明当前 cycle_focus，再讲工作和结果。"
             "允许将重要否定/证伪发现或关键过程转折标为 milestone=true。"
             "按 output_language 用自然连贯的人话讲清楚，让非专业读者一遍读懂；"
@@ -291,32 +292,72 @@ def _validate(raw, basis, native):
 
 def _validate_node(row, node, language):
     if set(row) != _OUTPUT_KEYS:
-        raise _NodeValidationError("invalid_node", "Return all required summary fields without extra fields.")
+        raise _NodeValidationError(
+            "invalid_node",
+            "Return exact required keys without extras: node_key, source_hash, summary, summary_kind, source_refs, milestone.",
+        )
     key = node["node_key"]
     kind, refs, sentence = row["summary_kind"], row["source_refs"], row["summary"]
     allowed = {s["ref"]: s["binding"] for s in node["sources"]}
-    if isinstance(refs, list) and all(isinstance(ref, str) for ref in refs):
-        foreign = [ref for ref in refs if ref not in allowed]
-        if foreign:
-            raise _NodeValidationError("unallowed_source_refs",
-                "Cite only source_refs listed for this requested node.", foreign)
-    if (
-        not refs and kind != "insufficient_evidence"
-        or row["source_hash"] != node["source_hash"]
-        or kind not in _SUMMARY_KINDS
-        or not isinstance(refs, list)
-        or any(not isinstance(ref, str) or ref not in allowed for ref in refs)
-        or len(refs) != len(set(refs))
-        or bool(allowed) and not refs
-        or type(row["milestone"]) is not bool
-        or row["milestone"] and kind not in {"process", "tentative_finding", "accepted_conclusion"}
-        or not isinstance(sentence, str)
-        or not sentence.strip()
-        or len(sentence.strip()) > _SUMMARY_LIMITS[language]
-        or any(c in sentence for c in "\r\n\u2028\u2029")
-    ):
-        raise _NodeValidationError("invalid_node",
-            "Match the requested source_hash, allowed source_refs, summary_kind and output schema.")
+    if row["source_hash"] != node["source_hash"]:
+        raise _NodeValidationError(
+            "source_hash_mismatch",
+            f"source_hash mismatch for {key}: expected {node['source_hash']!r}.",
+        )
+    if kind not in _SUMMARY_KINDS:
+        raise _NodeValidationError(
+            "invalid_summary_kind",
+            f"summary_kind must be one of {list(_SUMMARY_KINDS)}.",
+        )
+    if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
+        raise _NodeValidationError(
+            "invalid_source_refs",
+            "source_refs must be a list of source ref strings.",
+        )
+    foreign = [ref for ref in refs if ref not in allowed]
+    if foreign:
+        raise _NodeValidationError(
+            "unallowed_source_refs",
+            "Cite only source_refs listed for this requested node.",
+            foreign,
+        )
+    if len(refs) != len(set(refs)):
+        raise _NodeValidationError(
+            "duplicate_source_refs",
+            "Deduplicate source_refs; each ref may appear at most once.",
+            refs,
+        )
+    if (not refs and kind != "insufficient_evidence") or (bool(allowed) and not refs):
+        raise _NodeValidationError(
+            "empty_source_refs",
+            "source_refs must be non-empty and cite at least one allowed ref from this node's sources.",
+        )
+    if type(row["milestone"]) is not bool:
+        raise _NodeValidationError(
+            "invalid_milestone",
+            "milestone must be a JSON boolean (true or false).",
+        )
+    if row["milestone"] and kind == "insufficient_evidence":
+        raise _NodeValidationError(
+            "invalid_milestone",
+            "milestone must be false when summary_kind is insufficient_evidence.",
+        )
+    if not isinstance(sentence, str):
+        raise _NodeValidationError(
+            "invalid_summary",
+            "summary must be a string.",
+        )
+    normalized_sentence = re.sub(r"[\r\n\u2028\u2029]+", " ", sentence).strip()
+    if not normalized_sentence:
+        raise _NodeValidationError(
+            "blank_summary",
+            "summary must be a non-empty string.",
+        )
+    if len(normalized_sentence) > _SUMMARY_LIMITS[language]:
+        raise _NodeValidationError(
+            "summary_too_long",
+            f"summary exceeds {_SUMMARY_LIMITS[language]} chars for language={language} (got {len(normalized_sentence)}).",
+        )
     # The source reader freezes these identities independently of model tool use.
     stage = allowed.get(key)
     has_work_sources = any(
@@ -329,7 +370,7 @@ def _validate_node(row, node, language):
             and "current" in stage and stage["current"] is None):
         return dict(row, summary=_EMPTY_SENTENCE[language], summary_kind="insufficient_evidence",
                     milestone=False, source_refs=[node["cycle_ref"]] if node["cycle_ref"] in allowed else [key])
-    if sentence.strip() in _EMPTY_SENTENCE.values():
+    if normalized_sentence in _EMPTY_SENTENCE.values():
         raise _NodeValidationError("invalid_node", "The frozen stage metadata does not identify an empty stage.")
     if kind == "accepted_conclusion":
         eligible = (
@@ -347,5 +388,5 @@ def _validate_node(row, node, language):
             for ref in refs
         ):
             raise _NodeValidationError("unsupported_conclusion",
-                "Use accepted_conclusion only for this Cycle or Reasoning, citing its completed Reasoning outcome with a committed artifact identity.", refs)
-    return dict(row, summary=sentence.strip())
+                "Use accepted_conclusion only for this Cycle or Reasoning (not reassessment_pending), citing its completed latest-epoch Reasoning outcome_ref with a committed commit_ref.", refs)
+    return dict(row, summary=normalized_sentence)

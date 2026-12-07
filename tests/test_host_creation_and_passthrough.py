@@ -14,6 +14,7 @@ from meta_research.creation_basis import (
     InitializationUnderstandingResult,
     empty_manifest,
     empty_understanding,
+    understanding_schema,
     validate_reference_understanding,
 )
 from meta_research.creation_inputs import CreationAnchor, CreationInputIdentity, MaterialSet
@@ -128,10 +129,15 @@ def test_pillar1_companion_uses_unified_host_invoke_and_open_prompt(tmp_path):
             assert captured["provider_execution_binding"]["runtime_contract"] == "host-direct-v1"
             prompt = captured["prompt"]
             assert "unreadable external originals" not in prompt.lower()
-            # Pillar 2: lightweight framing, selection=[], direct MCP operation IDs, open host tools
-            assert "selection" in prompt and "[]" in prompt
-            assert "research_workspace.materials.discover" in prompt
-            assert "research_workspace.materials.read" in prompt
+            # Lean first-time understanding prompt & lightweight schema (no selection/reassessment/copy bloat).
+            assert captured["schema"] == understanding_schema(references=True, lightweight=True)
+            marker = "Protected creation binding and explicit guidance file locations:\n"
+            binding_payload = json.JSONDecoder().raw_decode(prompt.split(marker, 1)[1])[0]
+            task_payload = json.JSONDecoder().raw_decode(prompt[prompt.index("\n{") + 1:])[0]
+            assert list(binding_payload["guidance_files"]) == ["SKILL.md"]
+            assert "direct_mcp_operations" not in binding_payload
+            assert "reassessment" not in task_payload
+            assert "temporarily copy files into" not in prompt
             assert str(source) in prompt
             # Pillar 2: accept host-direct citations with selection == []
             memory = runtime.owners.research_memory.creation_bases
@@ -201,7 +207,11 @@ def test_pillar2_dual_citations_accept_host_direct_and_reject_forged(tmp_path):
                 "sources": [{"witness_ref": "host:material:file1", "location": "single.txt:1"}],
             },
         ]
-        assert validate_reference_understanding(valid, inputs, identity, server_files) == valid
+        normalized = validate_reference_understanding(valid, inputs, identity, server_files)
+        assert normalized["coverage"][0]["read_ranges"][0]["witness_ref"] == "material:dir1"
+        assert normalized["coverage"][1]["read_ranges"][0]["witness_ref"] == "material:file1"
+        assert normalized["claims_and_conditions"][0]["sources"][0]["witness_ref"] == "material:dir1"
+        assert normalized["claims_and_conditions"][1]["sources"][0]["witness_ref"] == "material:file1"
 
         # Reject forged / outside witness_ref values.
         for forged in ("fake-witness", "host:material:unknown", "/etc/passwd", str(tmp_path / "outside.txt")):

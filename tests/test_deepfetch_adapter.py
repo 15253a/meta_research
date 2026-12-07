@@ -180,11 +180,9 @@ PROTOTYPE_LEDGER = {
 
 PROTOTYPE_FINAL = {
     "action": "finalize",
-    "acquisition_request": None,
     "completion": "complete",
     "limitations": [],
     "workflow": {
-        "prototype_commit": PROTOTYPE_COMMIT,
         "main_agent_status": "complete",
         "reader_assignments": [
             {
@@ -221,11 +219,9 @@ PROTOTYPE_EMPTY_LEDGER = {
 
 PROTOTYPE_EMPTY_FINAL = {
     "action": "finalize",
-    "acquisition_request": None,
     "completion": "honest_empty",
     "limitations": ["检索未形成可纳入的精确论文。"],
     "workflow": {
-        "prototype_commit": PROTOTYPE_COMMIT,
         "main_agent_status": "complete",
         "reader_assignments": [],
         "finalize_status": "passed",
@@ -2374,11 +2370,9 @@ def test_codex_deepfetch_routes_one_batch_through_the_common_acquisition_effect(
 def _acquire_envelope(request: dict[str, object]) -> dict[str, object]:
     return {
         "action": "acquire",
-        "acquisition_request": request,
         "completion": None,
         "limitations": [],
         "workflow": {
-            "prototype_commit": PROTOTYPE_COMMIT,
             "main_agent_status": "running",
             "reader_assignments": [],
             "finalize_status": "pending",
@@ -2915,7 +2909,7 @@ def test_codex_deepfetch_replays_the_exact_pending_batch_after_user_login(
     with pytest.raises(DeepFetchUnavailable) as interrupted:
         _execute(adapter)
 
-    assert interrupted.value.code == "deepfetch_acquisition_result_invalid"
+    assert interrupted.value.code == "deepfetch_acquisition_waiting_user"
     assert interrupted.value.durable_outcome == "pending"
     assert len(runner.calls) == 1
     checkpoint_path = next((tmp_path / "provider" / "runs").glob("*/private/protocol.json"))
@@ -3274,7 +3268,7 @@ def test_codex_deepfetch_uses_live_web_in_a_dedicated_full_access_root_session(
         if value == "--enable"
     }
     assert {"multi_agent", "plugins", "remote_plugin", "hooks"} <= enabled
-    assert argv[argv.index("--model") + 1] == "gpt-6.1-sol"
+    assert argv[argv.index("--model") + 1] == "gpt-6.2-sol"
     assert argv[-1] == "-"
     assert "draft_revision=3" in prompt
     assert timeout is None
@@ -3594,7 +3588,7 @@ else:
         if value == "--config"
     ]
     assert 'model_reasoning_effort="ultra"' in durable_config_values
-    assert durable_argv[durable_argv.index("--model") + 1] == "gpt-6.1-sol"
+    assert durable_argv[durable_argv.index("--model") + 1] == "gpt-6.2-sol"
 
 
 def test_durable_stop_before_thread_start_allows_a_new_provider_operation(

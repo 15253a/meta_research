@@ -121,7 +121,7 @@ def test_only_changed_child_is_read_and_original_operation_is_preserved(scenario
     assert view["applicability"]["decisions"][1]["replacement_refs"] == ["b-new"]
 
 
-@pytest.mark.parametrize("invalid", ["predecessor", "witness", "missing_decision", "changed_inheritance", "directory_read", "race",
+@pytest.mark.parametrize("invalid", ["predecessor", "witness", "missing_decision", "changed_inheritance", "race",
     "needs_recheck_replacement", "out_of_scope_replacement", "duplicate_inheritance"])
 def test_reassessment_rejects_forgery_and_racing_changes(scenario, invalid):
     runtime, _, source, _, _, _, predecessor, citations = scenario
@@ -136,8 +136,6 @@ def test_reassessment_rejects_forgery_and_racing_changes(scenario, invalid):
         delta["decisions"].pop()
     elif invalid == "changed_inheritance":
         delta["inherited_evidence"][0]["witness_ref"] = citations["b.txt"]["witness_ref"]
-    elif invalid == "directory_read":
-        delta["additions"]["coverage"][0]["kind"] = "read"
     elif invalid == "duplicate_inheritance":
         selected = next(item for item in predecessor["sources"] if item["binding"] is not None)
         delta["inherited_selection_keys"] = [selected["material_key"]]
@@ -154,6 +152,21 @@ def test_reassessment_rejects_forgery_and_racing_changes(scenario, invalid):
     if invalid == "duplicate_inheritance":
         assert str(failure.value.__cause__) == "duplicate inherited evidence"
     assert memory.query(predecessor["basis_ref"], predecessor["basis_hash"])["understanding"]["claims_and_conditions"][0]["text"] == "A reports 16."
+
+
+def test_reassessment_auto_downgrades_directory_read_to_partial(scenario):
+    runtime, _, _, _, _, _, _, _ = scenario
+    memory = runtime.owners.research_memory.creation_bases
+    request, result = changed_result(scenario)
+    delta = copy.deepcopy(result.reassessment)
+    delta["additions"]["coverage"][0]["kind"] = "read"
+    delta["additions"]["coverage"][0]["unread_description"] = ""
+    accepted = memory.accept_reference_prepared(
+        request,
+        InitializationUnderstandingResult({}, input_identity=result.input_identity, work=result.work, reassessment=delta),
+    )
+    assert accepted["understanding"]["coverage"][0]["kind"] == "partial"
+    assert accepted["understanding"]["coverage"][0]["unread_description"].strip()
 
 
 @pytest.mark.parametrize("scenario", ["managed", "linked_local"], indirect=True)

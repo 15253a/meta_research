@@ -196,6 +196,17 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
 
 
 
+_PREFLIGHT_ERROR_DESCRIPTIONS: dict[str, str] = {
+    "content_model_selection_mismatch": "The call does not match the user's original Writing selection. Keep the same model and task; do not substitute a model or credential. A new choice requires the user to start a Writing request with that choice.",
+    "content_model_credential_unavailable": "No usable restricted credential is available. No provider call ran. Add or repair the credential through the Writing form or restricted environment, preserving task/model and draft.",
+    "content_model_credential_scope_denied": "This credential does not authorize this Quest, exact endpoint or model. No provider call ran. Obtain an authorized reference for this selection; do not change destinations to bypass it.",
+    "content_model_configuration_invalid": "config_ref must name the selected model using 1–64 letters, digits, underscores or hyphens; do not substitute another model.",
+    "content_model_configuration_unavailable": "config_ref has no usable configuration; no provider call ran. Verify the reference or ask the configuration owner to restore META_RESEARCH_CONTENT_MODELS, endpoint/model and api_key_env; keep the draft.",
+    "content_model_request_invalid": "messages must be nonempty, with only role (system/user/assistant) and text content. Correct the message shape, preserving evidence.",
+    "content_model_request_too_large": "The model/messages JSON exceeds 8 MiB. Send smaller authorized excerpts or split the writing task; retain the draft and original evidence.",
+}
+
+
 def content_model_operation(agent_runtime, human_collaboration=None, credentials=None):
     """The daemon retains credentials; the native assistant receives only text."""
     from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
@@ -225,9 +236,17 @@ def content_model_operation(agent_runtime, human_collaboration=None, credentials
             result = generate(selection, {"messages": arguments["messages"]},
                 credentials=credentials, quest_ref=scope.get("quest_ref"))
         except ValidationError:
-            raise SemanticMcpError("content_model_configuration_invalid") from None
+            code = "content_model_configuration_invalid"
+            raise SemanticMcpError(
+                code,
+                {"reason_code": code, "correction": _PREFLIGHT_ERROR_DESCRIPTIONS[code]},
+            ) from None
         except ValueError as error:
-            raise SemanticMcpError(str(error), getattr(error, "details", None)) from None
+            code = str(error)
+            details = getattr(error, "details", None)
+            if details is None and code in _PREFLIGHT_ERROR_DESCRIPTIONS:
+                details = {"reason_code": code, "correction": _PREFLIGHT_ERROR_DESCRIPTIONS[code]}
+            raise SemanticMcpError(code, details) from None
         # Cancellation/recovery can rotate the fence while a provider responds.
         # Its external work may have happened; never deliver it under a stale task.
         agent_runtime.verify_root_agent_runtime_scope(root_kind=context.root_kind,
@@ -235,13 +254,84 @@ def content_model_operation(agent_runtime, human_collaboration=None, credentials
             root_session_ref=context.root_session_ref, fence_ref=context.fence_ref,
             runtime_binding_hash=context.capability_binding_hash)
         return {**({"config_ref": selection} if isinstance(selection, str) else {"model": selection}), "content": result}
+    def _has_usable_env_config(quest_ref):
+        models_path = os.environ.get("META_RESEARCH_CONTENT_MODELS")
+        if models_path:
+            try:
+                configs = json.loads(Path(models_path).read_text(encoding="utf-8"))
+                if isinstance(configs, dict):
+                    for config_ref in configs:
+                        if not isinstance(config_ref, str):
+                            continue
+                        try:
+                            _configuration(config_ref, os.environ, None, quest_ref)
+                            return True
+                        except ValueError:
+                            continue
+            except (OSError, ValueError):
+                pass
+        creds_path = os.environ.get("META_RESEARCH_CONTENT_CREDENTIALS")
+        if creds_path:
+            try:
+                entries = json.loads(Path(creds_path).read_text(encoding="utf-8"))
+                if isinstance(entries, dict):
+                    for entry in entries.values():
+                        if (
+                            not isinstance(entry, dict)
+                            or not isinstance(entry.get("endpoints"), list)
+                            or not entry["endpoints"]
+                            or any(name in entry and not isinstance(entry[name], list) for name in ("models", "quest_refs"))
+                        ):
+                            continue
+                        if quest_ref is not None and "quest_refs" in entry and quest_ref not in entry["quest_refs"]:
+                            continue
+                        api_key_env = entry.get("api_key_env")
+                        key = os.environ.get(api_key_env) if isinstance(api_key_env, str) else None
+                        if not isinstance(key, str) or not key or any(ord(c) < 32 or ord(c) > 126 for c in key):
+                            continue
+                        for endpoint in entry["endpoints"]:
+                            if not isinstance(endpoint, str):
+                                continue
+                            try:
+                                validate_content_endpoint(endpoint)
+                                return True
+                            except ValueError:
+                                continue
+            except (OSError, ValueError):
+                pass
+        return False
+
     def unavailable_reason(context):
-        if context.root_kind == "target" and not (
-            credentials is not None
-            or os.environ.get("META_RESEARCH_CONTENT_MODELS")
-            or os.environ.get("META_RESEARCH_CONTENT_CREDENTIALS")
-        ):
-            return "writing_model_unconfigured"
+        if context.root_kind == "target":
+            quest_ref = None
+            try:
+                scope = agent_runtime.verify_root_agent_runtime_scope(
+                    root_kind=context.root_kind,
+                    run_ref=context.run_ref,
+                    attempt_ref=context.attempt_ref,
+                    root_session_ref=context.root_session_ref,
+                    fence_ref=context.fence_ref,
+                    runtime_binding_hash=context.capability_binding_hash,
+                )
+                quest_ref = scope.get("quest_ref") if isinstance(scope, dict) else None
+            except Exception:
+                quest_ref = None
+            if not (
+                (credentials is not None and credentials.has_any_credentials(quest_ref=quest_ref))
+                or _has_usable_env_config(quest_ref)
+            ):
+                return "writing_model_unconfigured"
+        if context.root_kind == "companion":
+            if human_collaboration is None:
+                return "writing_model_unconfigured"
+            bound = human_collaboration.query_companion_writing_model(context.run_ref)
+            if bound is None:
+                return "writing_model_unconfigured"
+            try:
+                if ContentModel.model_validate(bound).kind == "current":
+                    return "writing_model_unconfigured"
+            except ValidationError:
+                return "writing_model_unconfigured"
         return None
 
     return SemanticOperation(semantic_operation_id="assistant.content.generate",
@@ -265,12 +355,4 @@ def content_model_operation(agent_runtime, human_collaboration=None, credentials
                 "required": ["role", "content"], "additionalProperties": False}}},
             "required": ["messages"], "additionalProperties": False},
         output_schema={"type": "object"}, handler=call,
-        error_descriptions={
-            "content_model_selection_mismatch": "The call does not match the user's original Writing selection. Keep the same model and task; do not substitute a model or credential. A new choice requires the user to start a Writing request with that choice.",
-            "content_model_credential_unavailable": "No usable restricted credential is available. No provider call ran. Add or repair the credential through the Writing form or restricted environment, preserving task/model and draft.",
-            "content_model_credential_scope_denied": "This credential does not authorize this Quest, exact endpoint or model. No provider call ran. Obtain an authorized reference for this selection; do not change destinations to bypass it.",
-            "content_model_configuration_invalid": "config_ref must name the selected model using 1–64 letters, digits, underscores or hyphens; do not substitute another model.",
-            "content_model_configuration_unavailable": "config_ref has no usable configuration; no provider call ran. Verify the reference or ask the configuration owner to restore META_RESEARCH_CONTENT_MODELS, endpoint/model and api_key_env; keep the draft.",
-            "content_model_request_invalid": "messages must be nonempty, with only role (system/user/assistant) and text content. Correct the message shape, preserving evidence.",
-            "content_model_request_too_large": "The model/messages JSON exceeds 8 MiB. Send smaller authorized excerpts or split the writing task; retain the draft and original evidence.",
-        })
+        error_descriptions=_PREFLIGHT_ERROR_DESCRIPTIONS)

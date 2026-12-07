@@ -28,6 +28,9 @@ export function preparationReconciliationCopy(deepfetch: QuestCreationView["deep
 function generationFailureCopy(code: string) {
   const messages: Record<string, string> = {
     proposal_output_invalid: "系统未能完成本次准备结果的接纳，尚未形成可确认的问题草稿。",
+    creation_understanding_invalid: "资料初步理解结果格式校验未通过，系统未能保存该次理解。请重试生成第一问。",
+    creation_revision_invalid: "结合文献更新课题理解时校验未通过。请重试生成第一问。",
+    creation_reassessment_invalid: "重新评估资料变更时校验未通过。请重试生成第一问。",
     protected_creation_input_linked: "资料读取保护检查未通过，请先检查运行环境后再重试。",
     protected_creation_launch_failed: "资料准备环境未能启动，请检查运行环境后再重试。",
     codex_cli_unavailable: "起草服务暂时不可用，请在服务恢复后重试。",

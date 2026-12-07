@@ -2942,8 +2942,8 @@ def _root_acquisition_request_input_schema() -> dict[str, object]:
                     {
                         "paper_id": _string(max_length=512),
                         "title": _string(max_length=2000),
-                        "doi": _string(max_length=512),
-                        "arxiv_id": _string(max_length=512),
+                        "doi": {"anyOf": [_string(max_length=512), {"type": "null"}]},
+                        "arxiv_id": {"anyOf": [_string(max_length=512), {"type": "null"}]},
                         "source_urls": {
                             "type": "array",
                             "maxItems": 20,

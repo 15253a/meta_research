@@ -75,10 +75,23 @@ def _ledger_entry_for_paper(
     for entry in ledger_papers.values():
         if not isinstance(entry, dict):
             continue
-        if doi and str(entry.get("doi") or "").strip().lower() == doi:
+        identity = entry.get("identity")
+        entry_doi = (
+            identity.get("doi")
+            if isinstance(identity, dict) and identity.get("doi") is not None
+            else entry.get("doi")
+        )
+        if doi and str(entry_doi or "").strip().lower() == doi:
             return entry
-        if url and str(entry.get("url") or "").strip() == url:
-            return entry
+        metadata = entry.get("metadata")
+        source_urls = metadata.get("source_urls") if isinstance(metadata, dict) else None
+        if url:
+            if isinstance(source_urls, list) and any(
+                str(candidate or "").strip() == url for candidate in source_urls
+            ):
+                return entry
+            if str(entry.get("url") or "").strip() == url:
+                return entry
     return {}
 
 

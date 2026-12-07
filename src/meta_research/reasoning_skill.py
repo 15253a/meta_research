@@ -1214,39 +1214,23 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         prompt = (
             stage_position_prompt(request, "reasoning") + stage_replacement_prompt(request) + STAGE_CONTEXT_DELIVERY_GUIDANCE +
             f"{_reasoning_skill_instructions(request)}\n\n"
-            "在当前原根连续完成研究、自主组织独立子智能体审阅、聚合反馈并修订后，"
-            "交回最终完整候选；根承担最终判断，不提前返回草稿等待系统再次启动审阅。"
-            "你是当前 Reasoning 根 Agent，而不是 State Owner。可按当前内容需要通过 resident "
-            "Semantic MCP 读取所需事实；不要为证明 capability 可用而"
-            "仪式化地全部调用，也不要依赖固定工具顺序。"
-            "核对 exact request/run/attempt/fence、Foreground epoch、Question/Quest/Goal "
-            "binding 与冻结 evidence closure；任何 missing、stale、unknown 或不一致都停止，"
-            "不得输出看似成功的候选。若目标是已存在且可选择的 Question，或提出完成，"
-            "返回闭合 reasoning-stage-output：ScientificOutcomeCandidate 必须是 "
-            "affirmed | denied | uncertain | insufficient_evidence 之一，并且恰有一个 "
-            "NextCycleProposal | CandidateCompletion。按上述 Skill 评估 Bundle 统一交接的"
-            "建题推荐，也可从本轮结果与历史自主形成候选；保留项不逐个升级为新题。"
-            "当 provider_context_view.sections.research_context.graph_binding.active_question_refs 包含当前 Question 之外的有效题目时，"
-            "先沿 research_graph.question_relations.read 或 research_graph.question_history.read 核对至少一条最有据的竞争路线；"
-            "若没有可比较的有效路线，明确记录这一判断。把候选路线的依赖、剩余工作与时间成本、"
-            "可取得的区分信息、暂缓代价及其机会成本写入 notes 或 research_synthesis，说明这些比较如何决定是否建题、"
-            "进入哪个入口以及下一轮 focus。比较已有题覆盖范围与独立研究价值后，若需要"
-            "新建或分解 Question，"
-            "返回非终态 reasoning-autonomous-checkpoint：同一 scientific_outcome 加"
-            "一个 internal AutonomousQuestionScope；它只用于 DeepFetch 前提出新建/分解"
-            "Question 候选（包含 reviewed question blueprint、mode 与 entry_stage），"
-            "绝不能与 NextCycleProposal 同时出现或伪装成 outward transition。"
+            "在当前原根连续完成研究并交回最终完整候选；是否委派只读独立子智能体核验由你按复杂度与风险自主判断，"
+            "根承担最终判断，不提前返回草稿。"
+            "你是当前 Reasoning 根 Agent，而不是 State Owner；按需要通过 resident Semantic MCP 读回事实，无需仪式化调用。"
+            "核对 request/run/attempt/fence、Foreground epoch、Question/Quest/Goal binding 与冻结 evidence closure；"
+            "任何 missing、stale、unknown 或不一致即停止，不得伪装成功。"
+            "常规闭合返回 reasoning-stage-output（ScientificOutcomeCandidate 选定四档之一 + 互斥 NextCycleProposal | CandidateCompletion）；"
+            "阅读 Bundle notes 线索并结合本轮结果自主判断是否需要提出新建/分解 Question——确有必要时返回非终态 reasoning-autonomous-checkpoint"
+            "（同一 scientific_outcome 加 internal AutonomousQuestionScope，仅用于 DeepFetch 前提案）。\n"
+            "注意 `provider_context_view.sections.research_context` 位于 64 KiB 预览区（可能为 preview 或 omitted）；"
+            "需要完整 `graph_binding.active_question_refs`、竞争/父子路线或历史综合时，沿其 `reader`（或 `graph_binding.reader`）"
+            "及 `research_graph.questions.page` / `question_relations.read` / `question_history.read` 补读，再决定是否建题与下一轮入口。\n"
             f"{QUESTION_CONTENT_GUIDANCE}"
-            "正式建题必须先经现有 AutonomousCreation 的 DeepFetch 了解当前研究现状，"
-            "再按上述 Skill 调整候选并决定建题或在拒绝建题后改出终态 NextCycleProposal。"
-            "下一 Cycle 只能进入 idea、plan 或 reasoning，不能直接进入 bundle；"
-            "继续实施前由 Plan 根据最新证据重新选择本轮工作，进入 plan 时通过 "
-            "reuse_idea_set_ref（idea_outcome_*）复用已接纳 IdeaSet。\n"
+            "正式建题须先经 AutonomousCreation DeepFetch，再决定建题（create）或改出常规闭合（decline）。"
+            "下一 Cycle 只能进入 idea、plan 或 reasoning，不能直接进入 bundle；选 plan 时通过 reuse_idea_set_ref（idea_outcome_*）复用已接纳 IdeaSet。\n"
             f"{reuse_hint_text}"
-            "不得自称接纳内容、领域语义、创建 Question/Cycle、结束 "
-            "Quest 或形成 StageCommit。科研证据的判断与引用按上述 Skill 完成。"
-            "Provider 是此 managed root Session 内的研究执行角色，不得创建第二个顶层 "
-            "supervisor 或 Session。"
+            "不得自称接纳内容或领域语义、自建 Question/Cycle、关闭 Quest 或签发 StageCommit。"
+            "不得在此 managed root Session 内创建第二个顶层 supervisor 或 Session。"
             f"{lineage}{completion_rejection_hint}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"run_ref={request.run_ref}\n"
@@ -1439,7 +1423,7 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         if previous is not None and "summary" not in previous:
             previous = None
         prompt = (
-            "在原 Reasoning Session 中阅读下面精确 DeepFetch summary；当前 checkpoint 只是执行草稿，尚未接纳科学判断。继续评估已进入本次 DeepFetch 的唯一候选，保留其实际交接来源；候选可来自 Bundle 推荐或本根综合判断。依据摘要中的当前研究现状、已有题覆盖范围及后续可开展的研究，判断其是否值得独立追踪，可调整结论及拟题六字段，再决定是否创建，不扩为多个问题或轮流启动其余保留项。已有题足以承载且无需独立追踪，或独立价值不成立时选择 decline，检索完成本身不要求建题。委派独立子智能体审查后由你完成决定。create 返回修订后的完整 checkpoint；decline 返回普通最终 Reasoning output，不创建问题。若事实明确失败/取消且没有摘要，可 retry（final_output=null）或 decline，禁止伪造摘要。\n"
+            "在原 Reasoning Session 中阅读下面精确 DeepFetch summary；当前 checkpoint 只是执行草稿，尚未接纳科学判断。继续评估已进入本次 DeepFetch 的唯一候选，保留其实际交接来源；候选可来自 Bundle notes 线索或本根综合判断。依据摘要中的当前研究现状、已有题覆盖范围及后续可开展的研究，判断其是否值得独立追踪，可调整结论及拟题六字段，再决定是否创建，不扩为多个问题或轮流启动其余保留项。已有题足以承载且无需独立追踪，或独立价值不成立时选择 decline，检索完成本身不要求建题；是否委托只读独立子智能体辅助复核由你按需自主决定。create 返回修订后的完整 checkpoint；decline 返回普通最终 Reasoning output，不创建问题。若事实明确失败/取消且没有摘要，可 retry（final_output=null）或 decline，禁止伪造摘要。\n"
             if previous is None else "继续本次 DeepFetch summary 的决定，修正本次反馈并交回完整结果。\n"
         )
         feedback = (request.continuation_feedback if request.current_continuation_feedback is None
@@ -1996,7 +1980,7 @@ def _scientific_outcome_schema(
             "missing_evidence": {"type": "array", "items": text},
             "uncertainty_basis": {"type": "array", "items": text},
             "support_scope": {
-                "type": "array", "items": text, "minItems": 1, "uniqueItems": True
+                "type": "array", "items": text, "uniqueItems": True
             },
             "limitations": text_array,
             "causal_interpretation": {"anyOf": [causal_object, {"type": "null"}]},
@@ -2071,7 +2055,7 @@ def _next_cycle_proposal_schema(
         "target_question_ref": {"type": "string", "minLength": 1},
         **(
             {}
-            if request.research_time_budget_revision == RESEARCH_TIME_BUDGET_UNKNOWN
+            if request.research_time_budget_revision in (None, RESEARCH_TIME_BUDGET_UNKNOWN)
             else {"research_time_basis": _research_time_basis_schema(request)}
         ),
     }
@@ -2213,7 +2197,7 @@ def _candidate_completion_schema(
         },
         **(
             {}
-            if request.research_time_budget_revision == RESEARCH_TIME_BUDGET_UNKNOWN
+            if request.research_time_budget_revision in (None, RESEARCH_TIME_BUDGET_UNKNOWN)
             else {"research_time_basis": _research_time_basis_schema(request)}
         ),
     }
