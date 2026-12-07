@@ -2772,7 +2772,8 @@ class CodexDeepFetchAdapter:
             else (
                 "外部发现提醒：MCP 目录仅承载宿主台账、全文获取与人机协作操作，不含外部搜索工具；"
                 "请直接使用 Codex 原生 web_search 与 Shell 命令行运行 "
-                f"{self._skill_root / 'scripts' / 'openalex.py'} 及访问 OpenReview / arXiv 公开接口开展外部发现，"
+                f"{self._skill_root / 'scripts' / 'openalex.py'} 与 "
+                f"{self._skill_root / 'scripts' / 'arxiv.py'}，并访问 OpenReview / Crossref 公开接口开展外部发现，"
                 "本地参考笔记线索仅作起点并须经外部检索或下载核验真实论文 ID 与标题。\n"
             )
         )

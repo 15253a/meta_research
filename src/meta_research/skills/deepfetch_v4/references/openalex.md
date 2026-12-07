@@ -30,7 +30,16 @@ python3 "$DEEPFETCH_ROOT/scripts/openalex.py" citations \
 
 明确维度需要时使用 `--from-year`、`--to-year`、重复 `--work-type` 或 `--sort FIELD:asc|desc`，精确参数查 `--help`。search／get 信封为 `deepfetch.openalex.v4`；向 `papers.py upsert` 传精确 get 或筛选后保留的 works，不把整页噪声直接登记。最终交接前补足有限预理解，引文邻域仍是供选择的线索。
 
-已有 `OPENALEX_API_KEY` 时由运行环境提供，客户端在输出和错误中隐去；不要把密钥写进研究材料。
+已有 `OPENALEX_API_KEY` 时由运行环境提供，客户端在输出和错误中隐去；不要把密钥写进研究材料。若 OpenAlex 仍返回 429 或需要秒级核验预印本编号，可直接使用免密钥的 `scripts/arxiv.py` 并发检索或批量校验 arXiv ID 与标题：
+
+```bash
+python3 "$DEEPFETCH_ROOT/scripts/arxiv.py" search \
+  --query "time series explainability dynamic masks" --limit 10 \
+  --output "$OUTPUT_DIR/.deepfetch/arxiv-search.json"
+
+python3 "$DEEPFETCH_ROOT/scripts/arxiv.py" get 1703.01365 2106.05303 \
+  --output "$OUTPUT_DIR/.deepfetch/arxiv-works.json"
+```
 
 ## Web 覆盖检查
 

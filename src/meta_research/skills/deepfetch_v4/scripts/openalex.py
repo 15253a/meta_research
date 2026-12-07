@@ -231,8 +231,29 @@ def _request_json(
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
-        reason = _redact(exc.reason or "request failed", api_key)
-        raise OpenAlexNetworkError("OpenAlex HTTP %s: %s" % (exc.code, reason)) from None
+        detail_parts = [_redact(exc.reason or "request failed", api_key)]
+        try:
+            body_raw = exc.read(512)
+        except Exception:
+            body_raw = b""
+        if isinstance(body_raw, (bytes, bytearray)) and body_raw:
+            body_text = bytes(body_raw).decode("utf-8", errors="replace").strip()
+            try:
+                body_json = json.loads(body_text)
+                if isinstance(body_json, dict) and isinstance(body_json.get("message"), str):
+                    body_text = body_json["message"]
+            except Exception:
+                pass
+            if body_text:
+                detail_parts.append(_redact(body_text, api_key))
+        if exc.code == 429:
+            hint = (
+                "OPENALEX_API_KEY unset; shared IP quota exhausted — switch to scripts/arxiv.py, Crossref API, or native web_search instead of retrying OpenAlex"
+                if api_key is None
+                else "API key rate/budget limit reached — switch to scripts/arxiv.py or native web_search instead of retrying OpenAlex"
+            )
+            detail_parts.append(hint)
+        raise OpenAlexNetworkError("OpenAlex HTTP %s: %s" % (exc.code, " | ".join(detail_parts))) from None
     except urllib.error.URLError as exc:
         raise OpenAlexNetworkError(
             "OpenAlex network error: %s" % _redact(exc.reason, api_key)

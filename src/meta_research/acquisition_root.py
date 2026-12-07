@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -16,7 +17,11 @@ from meta_research.acquisition import (
     validate_item_results,
     validate_preflight_result,
 )
-from meta_research.codex_runtime import CODEX_MODEL_REF
+from meta_research.acquisition_fastpath import try_deterministic_oa_fast_path
+from meta_research.codex_runtime import (
+    CODEX_ACQUISITION_REASONING_EFFORT_CONFIG,
+    CODEX_MODEL_REF,
+)
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.common import canonical_hash, canonical_json
 from meta_research.provider_supervisor import (
@@ -63,10 +68,16 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
             [list[str], str, float | None], subprocess.CompletedProcess[str]
         ]
         | None = None,
+        oa_fast_path: Callable[
+            [AcquisitionBatchRequest],
+            tuple[dict[str, AcquisitionItemResult], tuple[object, ...]],
+        ]
+        | None = None,
     ) -> None:
         self._workspace = workspace
         self._workspace.mkdir(parents=True, exist_ok=True)
         self._delegate = delegate
+        self._oa_fast_path = oa_fast_path or try_deterministic_oa_fast_path
         self._root = _AcquisitionCodexAdapter(
             workspace / "codex-root",
             executable=executable,
@@ -174,6 +185,11 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
         if (request.session_mode not in {"oa_only", "provided_only", "oa_then_institution"}
             or not request.session_ref or not Path(request.target_dir).is_absolute()):
             raise AcquisitionUnavailable("acquisition_provider_binding_invalid", durable_outcome="terminal")
+        fast_resolved, remaining_papers = self._oa_fast_path(request)
+        if not remaining_papers:
+            fast_results = tuple(fast_resolved[paper.paper_id] for paper in request.papers)
+            return validate_item_results(request, fast_results)
+        fallback_request = replace(request, papers=remaining_papers)
         failure = {"type": "object", "additionalProperties": False,
                    "properties": {"code": {"type": "string"}, "detail": {"type": "string"}},
                    "required": ["code", "detail"]}
@@ -195,13 +211,16 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
                   "route_policy": request.route_policy, "target_dir": request.target_dir,
                   "provider_state_dir": request.provider_state_dir,
                   "browser_context_ref": request.browser_context_ref,
-                  "papers": [paper.as_dict() for paper in request.papers]})
+                  "papers": [paper.as_dict() for paper in remaining_papers]})
         try:
-            results = tuple(AcquisitionItemResult(**item) for item in raw["results"])
+            fallback_results = tuple(AcquisitionItemResult(**item) for item in raw["results"])
         except (KeyError, TypeError) as error:
             raise AcquisitionUnavailable("acquisition_root_result_invalid", durable_outcome="terminal") from error
         try:
-            return validate_item_results(request, results)
+            validated_fallback = validate_item_results(fallback_request, fallback_results)
+            by_id = {**fast_resolved, **{result.paper_id: result for result in validated_fallback}}
+            merged = tuple(by_id[paper.paper_id] for paper in request.papers)
+            return validate_item_results(request, merged)
         except AcquisitionUnavailable as error:
             raise AcquisitionUnavailable(error.code, durable_outcome="terminal") from error
 
@@ -480,6 +499,10 @@ class CodexAcquisitionRootAdapter(AcquisitionProvider):
 
 class _AcquisitionCodexAdapter(CodexIdeaSkillAdapter):
     _root_agent_kind = "acquisition"
+
+    def _reasoning_preset_config(self, model_ref: str) -> str:
+        del model_ref
+        return CODEX_ACQUISITION_REASONING_EFFORT_CONFIG
 
     def _session_workspace(self, session_ref):
         if self._workspaces is None:

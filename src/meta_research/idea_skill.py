@@ -2815,6 +2815,9 @@ class CodexIdeaSkillAdapter:
             raise IdeaSkillUnavailable("codex_operation_spool_invalid")
         return (*result, diagnostics_for_projection)
 
+    def _reasoning_preset_config(self, model_ref: str) -> str:
+        return codex_root_reasoning_preset_config(model_ref)
+
     def _invoke_once(
         self,
         *,
@@ -2892,7 +2895,7 @@ class CodexIdeaSkillAdapter:
             "--config",
             'approval_policy="never"',
             "--config",
-            codex_root_reasoning_preset_config(model_ref),
+            self._reasoning_preset_config(model_ref),
             "--config",
             CODEX_REASONING_SUMMARY_CONFIG,
             *codex_service_tier_arguments(self._workspace),

@@ -80,10 +80,33 @@ import { writeManifest } from "./lib/manifest.mjs";
 // Core Collection only: journal articles that carry DOIs (avoids Derwent/patent records).
 const WOS = DEFAULT_DISCOVERY_URL;
 
+export function printHelp() {
+  console.log(`Usage: batch_download.mjs (--topic <query> | --title <title> | --pdf-url <url> | --dois <d1,d2>) --out <dir> (--no-si | --si) [options]
+
+Options:
+  --topic <query>                 Institutional discovery query (requires browser)
+  --title <exact title>           Exact paper title (or accompany --topic / --pdf-url)
+  --pdf-url <url>                 Direct PDF or publisher URL
+  --dois <d1,d2>                  Comma-separated DOIs
+  --out <dir>                     Output directory (default: .)
+  --no-si | --si                  Skip or include supporting information (required)
+  --no-institutional-access       OA-only mode (no institutional web fallback)
+  --open-access                   Prefer open-access routing
+  --route <name>                  cnki | open_access | elsevier | springer_nature | ieee | web_access
+  --source-url <url>              Source URL hint
+  --count <n>                     Max DOIs for --topic (default: 10)
+  --proxy <url>                   CDP proxy URL
+  --help, -h                      Show this help message and exit`);
+}
+
 export function parseArgs(argv) {
-  const a = { out: ".", si: false, noSi: false, proxy: DEFAULT_PROXY, debug: false, legacyStatus: false };
+  const a = { out: ".", si: false, noSi: false, proxy: DEFAULT_PROXY, debug: false, legacyStatus: false, help: false };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
+    if (k === "--help" || k === "-h") {
+      a.help = true;
+      return a;
+    }
     if (k === "--topic") a.topic = argv[++i];
     else if (k === "--title") a.title = argv[++i];
     else if (k === "--pdf-url") a.pdfUrl = argv[++i];
@@ -800,6 +823,10 @@ function outputAndManifest(args, results, t0) {
 
 async function main() {
   const args = parseArgs(process.argv);
+  if (args.help) {
+    printHelp();
+    return;
+  }
   const siChoice = parseSiChoice(args);
   if (!siChoice.confirmed) {
     console.log(JSON.stringify({

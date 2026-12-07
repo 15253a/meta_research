@@ -180,11 +180,11 @@ def shared_reference_instructions(
     if root_kind == "acquisition":
         return (
             f"Shared reference root: {reference_root}\n"
-            "公共参考中的 references/... 相对此安装目录；文件内链接相对该文件。"
+            f"公共参考直接位于 {reference_root}/references/ 下；文件内链接相对该文件。"
             "已有完整且有效的正文直接使用；按需读取与指定获取有关的部分。"
             "原件不可读时如实报告，不以其他版本替代。\n"
-            "- 需要人协助访问或收到回应时，读取 references/human-guidance.md 的「主动发起与接续 HumanRequest」部分。\n"
-            "- 接收全文、核实文件、交付或整理持久工作区时，读取 references/materials-and-custody.md 的「文档与读取位置」与「当前工作目录与回复材料」部分（无 Quest 时不具备 research_memory.content.read，仅可凭精确 request_ref + response_ref 经 human_interaction.read 读取回应；Acquisition 不具备 research_memory.assets.intake）。"
+            f"- 需要人协助访问或收到回应时，直接读取 `{reference_root}/references/human-guidance.md` 的「主动发起与接续 HumanRequest」部分。\n"
+            f"- 接收全文、核实文件、交付或整理持久工作区时，直接读取 `{reference_root}/references/materials-and-custody.md` 的「文档与读取位置」与「当前工作目录与回复材料」部分（无 Quest 时不具备 research_memory.content.read，仅可凭精确 request_ref + response_ref 经 human_interaction.read 读取回应；Acquisition 不具备 research_memory.assets.intake）。"
         )
     elif root_kind == "companion":
         purposes["cycle-work.md"] = ("解释阶段职责、跳过、轮次接续或目标变化", "理解研究流程，实际执行仍由对应研究角色承担")

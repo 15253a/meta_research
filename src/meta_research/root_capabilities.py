@@ -99,10 +99,10 @@ def _deepfetch_shared_reference_instructions(
     reference_root = skills_location(binding_identity_root=binding_identity_root)
     return (
         f"Shared reference root: {reference_root}\n"
-        "公共参考中的 references/... 相对此安装目录；文件内链接相对该文件。"
-        "仅履行 DeepFetch 角色及当前授权范围内的职责。\n"
-        "- **需要人协助或处理挂起恢复**：读取 `references/human-guidance.md` 的主动求助与回执对账部分。\n"
-        "- **宿主机直读与材料保管边界**：读取 `references/materials-and-custody.md` 的直读与保管部分。"
+        f"注意：公共参考直接位于 {reference_root}/references/（即 deepfetch_skill_root 的上一级，不在 deepfetch_v4/references/ 下）；"
+        "切勿因目录层级混淆而用 find 扫描宿主机父目录或旧部署副本。仅履行 DeepFetch 角色及当前授权范围内的职责。\n"
+        f"- **需要人协助或处理挂起恢复**：直接读取 `{reference_root}/references/human-guidance.md` 的主动求助与回执对账部分。\n"
+        f"- **宿主机直读与材料保管边界**：直接读取 `{reference_root}/references/materials-and-custody.md` 的直读与保管部分。"
     )
 
 # This is an availability floor, not a per-turn usage checklist.  A Root may
