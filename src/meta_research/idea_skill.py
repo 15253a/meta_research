@@ -77,7 +77,6 @@ from meta_research.codex_runtime import (
     CODEX_LOCKED_VERSION,
     CODEX_REASONING_EFFORT_BINDING,
     CODEX_REASONING_SUMMARY_CONFIG,
-    CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG,
     codex_root_reasoning_preset_config,
     codex_service_tier_arguments,
 )
@@ -2886,8 +2885,6 @@ class CodexIdeaSkillAdapter:
                         "mcp_servers.meta_research."
                         'default_tools_approval_mode="approve"'
                     ),
-                    "--config",
-                    CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG,
                 )
                 if semantic_mcp_enabled
                 else ()

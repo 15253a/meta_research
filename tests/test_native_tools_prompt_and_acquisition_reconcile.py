@@ -130,15 +130,15 @@ def test_deepfetch_initial_prompt_includes_openalex_path_for_oa_only_not_provide
     assert "不含外部搜索工具" not in provided_prompt
 
 
-def test_codex_argv_sets_resident_mcp_tool_timeout_1800(tmp_path: Path) -> None:
-    assert codex_runtime.CODEX_RESIDENT_MCP_TOOL_TIMEOUT_SECONDS == 1800
+def test_codex_argv_sets_deepfetch_only_mcp_tool_timeout_1800(tmp_path: Path) -> None:
+    assert codex_runtime.CODEX_DEEPFETCH_MCP_TOOL_TIMEOUT_SECONDS == 1800
     assert (
-        codex_runtime.CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG
+        codex_runtime.CODEX_DEEPFETCH_MCP_TOOL_TIMEOUT_CONFIG
         == "mcp_servers.meta_research.tool_timeout_sec=1800"
     )
-    expected_cfg = codex_runtime.CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG
+    expected_cfg = codex_runtime.CODEX_DEEPFETCH_MCP_TOOL_TIMEOUT_CONFIG
 
-    # 1. DeepFetch _durable_argv
+    # 1. DeepFetch _durable_argv MUST set tool_timeout_sec=1800
     df_adapter = CodexDeepFetchAdapter(tmp_path / "df", model_ref="gpt-test")
     df_argv = df_adapter._durable_argv(
         job_ref="job-1",
@@ -150,7 +150,7 @@ def test_codex_argv_sets_resident_mcp_tool_timeout_1800(tmp_path: Path) -> None:
     )
     assert expected_cfg in df_argv
 
-    # 2. Idea/Stage/Acquisition root adapter (_invoke_optional_root_task_operation)
+    # 2. Idea/Stage/Acquisition root adapter stays on default 300s MCP timeout
     captured_argvs: list[list[str]] = []
 
     def _idea_runner(argv, prompt, timeout, environment=None):
@@ -184,9 +184,9 @@ def test_codex_argv_sets_resident_mcp_tool_timeout_1800(tmp_path: Path) -> None:
         transport_limits=ProviderTransportLimits(1024 * 1024, 1024 * 1024, 1024 * 1024),
     )
     assert captured_argvs
-    assert expected_cfg in captured_argvs[-1]
+    assert not any("tool_timeout_sec" in arg for arg in captured_argvs[-1])
 
-    # 3. Target Harness adapter
+    # 3. Target Harness adapter stays on default 300s MCP timeout
     harness_runner = _RecordedRunner(
         "codex",
         (
@@ -196,7 +196,7 @@ def test_codex_argv_sets_resident_mcp_tool_timeout_1800(tmp_path: Path) -> None:
     )
     harness_adapter = CodexHarnessAdapter(tmp_path / "harness", runner=harness_runner)
     harness_adapter.invoke(_invocation("codex"))
-    assert expected_cfg in harness_runner.calls[-1][0]
+    assert not any("tool_timeout_sec" in arg for arg in harness_runner.calls[-1][0])
 
 
 def test_live_effects_reconcile_returns_running_while_acquisition_executes(tmp_path: Path) -> None:
