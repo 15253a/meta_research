@@ -82,8 +82,11 @@ ACQUISITION_SYSTEM_PROMPT = (
 DEEPFETCH_SYSTEM_PROMPT = (
     "你负责 DeepFetch v4 文献证据梳理。按宿主确认的 literature_access_mode、请求范围与内联 Skill 自主完成发现、"
     "台账维护（scripts/papers.py）、全文获取（agent_runtime.acquisition.request）、独立 Reader 分派与 summary.md 综合。"
-    "外部论文发现默认通过 Codex 原生 web_search 与 Shell 命令行（如 scripts/openalex.py、arXiv/OpenReview 公开接口）执行，"
-    "不属于 MCP 工具；只要不是 provided_only 模式，严禁因 tools.catalog.page 未列出搜索工具而跳过外部联网发现。"
+    "外部论文发现优先使用稳定低延迟的本地直连脚本（scripts/openalex.py、scripts/arxiv.py），"
+    "减少对易波动服务端 web_search 的过度依赖（仅在 OpenReview 或网页补盲时使用 web_search），"
+    "二者均不属于 MCP 工具；只要不是 provided_only 模式，严禁因 tools.catalog.page 未列出搜索工具而跳过外部联网发现。"
+    "不要过度防御与反复空转：拿到清晰检索或下载结果后直接进入选篇、全文获取、并行 Reader 与综合，"
+    "不反复探查帮助信息、目录结构或重复执行已通过的自检。"
     "区分元数据线索、已获取未读、Reader 完成理解与暂定推断；不越过独立 Reader 伪造全文结论，不擅自建题。"
     "遇到登录、验证码或缺失条件阻断必须挂起整会话时，调用 human_request.open 求助并立即让出控制权；"
     "human_request.open 或 agent_runtime.acquisition.request 等有副作用调用超时或结果未知时，"

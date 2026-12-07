@@ -49,7 +49,7 @@
 - `why_included`：与本任务的关联及保留理由。
 - `uncertainty`：尚未核实之处。
 
-较弱更新不能替换较强摘要或不确定性记录。最终校验要求摘要、依据、纳入理由及与证据级别匹配的 basis；`abstract_supported` 还需实际存储摘要。
+较弱更新不能替换较强摘要或不确定性记录。`upsert` 阶段即要求 `evidence_level="abstract_supported"` 对应的合并后 `metadata.abstract` 非空；最终校验还要求摘要、依据、纳入理由及与证据级别匹配的 basis。
 
 ## 全文
 
@@ -92,7 +92,15 @@
 }
 ```
 
-成功 Reader 设置 `status=complete`，填写全文支持的内容，`understanding_summary` 必填；未涉及或未报告的项目保留空数组。`experimental_setup` 记录数据／样本、协议／划分、基准／对照、指标及报告的硬件软件。
+成功 Reader 设置 `status=complete`，填写全文支持的内容，`understanding_summary` 必填。`prepare-readers` 生成的 `patch_template` 默认仅包含 7 个核心字段：
+- `status`（`"complete"`）与 `understanding_summary`（`string`，必填）
+- `methods`（`string[]`，未涉及留 `[]`）
+- `key_claims`（`object[]`）
+- `limitations`（`object[]`）
+- `credibility`（`object`，完整保留 `score`、`assessment_confidence`、`rationale`、`strengths`、`concerns`；`rationale` 必填，省略 `strengths`/`concerns` 自动补 `[]`）
+- `evidence_locators`（`object[]`）
+
+`experimental_setup`（5 项子数组）、`artifacts`（5 组制品记录）与 `notes`（`string[]`）为**按需可选字段**：仅当论文确有与本任务直接相关的关键实验设定或可复用代码/数据/模型/项目/补充材料链接时才选填，无相关内容直接省略即可，严禁为填表凑内容；`apply-reader` 门后会自动补齐标准 `v4.1` 空默认值再写入 `papers.json`。`methods`、`experimental_setup.*`、`credibility.strengths`、`credibility.concerns`、`notes` 若传入无害结构化对象（如 `{"name": "...", "description": "..."}`），会确定性展平为 `"name：description"` 字符串（协议标识字段 `evidence_locators` / `source_urls` 仍严格校验字符串）；提交前可用 `papers.py apply-reader --result <patch.json> --dry-run` 一次性查看全部校验错误。
 
 每个关键主张：
 

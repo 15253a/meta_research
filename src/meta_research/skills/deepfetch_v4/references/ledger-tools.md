@@ -1,6 +1,6 @@
 # 台账工具
 
-示例中 `DEEPFETCH_ROOT` 为 `deepfetch_v4/` 的绝对目录，`OUTPUT_DIR` 为本次运行的绝对目录。具体参数以各子命令 `--help` 为准。
+示例中 `DEEPFETCH_ROOT` 为 `deepfetch_v4/` 的绝对目录，`OUTPUT_DIR` 为本次运行宿主动态指定的 `public_output_root`（**严禁把 `$PWD` 当作交付目录**）。宿主运行时会自动设置 `META_RESEARCH_DEEPFETCH_PUBLIC_OUTPUT_ROOT=public_output_root`：设置该环境变量时 `--out-dir` 为可选（省略默认取该环境变量），若显式传入 `--out-dir` 且解析后与该环境变量不一致，所有子命令会在入口立刻报错退出；未设置该环境变量时 `--out-dir` 必填。具体参数以各子命令 `--help` 为准。
 
 ## 初始化与发现登记
 
@@ -36,14 +36,14 @@ python3 "$DEEPFETCH_ROOT/scripts/papers.py" prepare-readers \
   --out-dir "$OUTPUT_DIR" --task "当前研究问题"
 
 python3 "$DEEPFETCH_ROOT/scripts/papers.py" apply-reader \
-  --out-dir "$OUTPUT_DIR" --result "/absolute/reader-patch.json"
+  --out-dir "$OUTPUT_DIR" --result "/absolute/reader-patch.json" [--dry-run]
 ```
 
-任务带精确 `patch_template` 和绝对 `reading_contract_path`。各 Reader 只修改自身 patch，由合并命令负责并发写入。
+任务带精确 `patch_template` 和绝对 `reading_contract_path`。各 Reader 只修改自身 patch，由合并命令负责并发写入；提交前可传 `--dry-run` 做无副作用自检（一次性返回全部校验错误，不修改 `papers.json` 或私有状态）。
 
 ## 完成验证
 
-主智能体写完 `summary.md` 后运行：
+主智能体将 `summary.md` 写入 `$OUTPUT_DIR`（即 `public_output_root`，严禁写在 `$PWD`）后运行：
 
 ```bash
 python3 "$DEEPFETCH_ROOT/scripts/papers.py" finalize --out-dir "$OUTPUT_DIR" \

@@ -92,11 +92,11 @@ test("deriveCurrentWorkSummary covers queued, running, completed, failed, accept
   );
   assert.equal(
     deriveCurrentWorkSummary(
-      [{ sequence: 3, category: "web_search", status: "failed", label: "OpenAlex 检索受限，正在切换方式" }],
+      [{ sequence: 3, category: "web_search", status: "failed", label: "OpenAlex 命令未成功，正在调整检索方式" }],
       "running",
       true,
     ),
-    "OpenAlex 检索受限，正在切换方式，正在调整策略",
+    "OpenAlex 命令未成功，正在调整检索方式，正在调整策略",
   );
   assert.equal(
     deriveCurrentWorkSummary(

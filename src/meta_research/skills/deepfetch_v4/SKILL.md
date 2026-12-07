@@ -5,19 +5,20 @@ DeepFetch 按研究请求完成论文发现、台账维护、全文获取、独�
 ## 1. 边界、上下文与恢复
 
 - **输入与范围核查**：实际授权边界由 `creation_context_kind`、`quest_ref` 与绑定请求共同决定；不可仅因存在 `scope.creation_basis` 推断权限。`quest_ref=null`（建 Quest 前）静态不授予一般 Quest 读者工具（`research_graph.questions.page`、`research_graph.literature.page`、`research_graph.literature.read`）。`autonomous_question_creation` 默认只聚焦 Reasoning 指定范围，不默认读取 Quest 初始 `creation_basis`（除非显式传入或确有需要）。详见 [创建基准范围](references/creation-basis.md)。
-- **默认外部渠道与工具边界**：MCP 目录（`tools.catalog.page` / `tools.call`）仅承载宿主台账、全文获取（`agent_runtime.acquisition.request`）、人机协作（`human_request.open`、`effects.reconcile`）与 `research_memory.*` / `research_graph.*` 等系统账本操作；外部发现默认使用非 MCP 的 Codex 原生能力——原生 `web_search` 与 Shell 运行 `scripts/openalex.py` 及访问 OpenReview / arXiv 公开接口，不要求特定触发条件，补充来源清单为空时宿主自动隐藏 `deepfetch_source_action`。
+- **默认外部渠道与工具边界**：MCP 目录（`tools.catalog.page` / `tools.call`）仅承载宿主台账、全文获取（`agent_runtime.acquisition.request`）、人机协作（`human_request.open`、`effects.reconcile`）与 `research_memory.*` / `research_graph.*` 等系统账本操作；外部发现优先使用非 MCP 的稳定低延迟本地直连脚本（Shell 运行 `scripts/openalex.py`、`scripts/arxiv.py`），必要时结合原生 `web_search` 与 OpenReview 公开接口补盲，不要求特定触发条件，补充来源清单为空时宿主自动隐藏 `deepfetch_source_action`。
 - **模式区分**：`provided_only` 仅围绕受权提供的本地/托管材料（`accepted_material_bindings` 与 `mounted_material_references` 宿主机只读路径）运行，不开展外部发现（`dimensions_used=[]`、`active_search_elapsed_seconds=0`、`discovery_origins=[]`）；**凡需作为论文全文纳入 `papers.json` / `fulltext/` / 独立 Reader 的本地材料，仍须以精确 `file://` URL 通过 `agent_runtime.acquisition.request` 交由 Acquisition 与 Owner 完成 `file://` 托管证明后，再行登记阅读。** 外部发现模式按语义维度检索并保留真实局限。
 - **人类协作与幂等恢复**：确实被登录/验证码/权限/缺失条件阻断且需挂起整会话等待人类时，通过 `human_request.open` 求助并**立即让出控制权**，详见 [Human Interact 指南](../references/human-guidance.md#主动发起与接续-humanrequest)。若 `human_request.open`、`agent_runtime.acquisition.request` 等有副作用 MCP 调用出现超时或结果未知，一律使用相同 `effect_id` 调用 `effects.reconcile` 核实，不盲目重发；若对账返回 `status="running"`，说明后台 Acquisition 仍在获取，应短暂等待后沿同一 `effect_id` 再次对账，切勿直接按 0 全文放弃。
 
 ## 2. 发现
 
-- 先用简洁文本查询覆盖目标主题、方法族、基准与相反证据；按角色需要结合 [OpenAlex 发现](references/openalex.md) 与 [多源发现契约](references/search-sources.md)。在 `oa_only` / 机构访问模式下，**不得因 MCP 清单无搜索接口或本地挂载了参考笔记就停止外部发现**；本地笔记线索只能作种子起点，必须主动运行原生 `web_search` 与 Shell `scripts/openalex.py` 补充检索，且对笔记中提及的 arXiv / DOI 编号与标题须通过外部检索或下载核验真实性。
+- 先用简洁文本查询覆盖目标主题、方法族、基准与相反证据；按角色需要结合 [OpenAlex 发现](references/openalex.md) 与 [多源发现契约](references/search-sources.md)。在 `oa_only` / 机构访问模式下，**不得因 MCP 清单无搜索接口或本地挂载了参考笔记就停止外部发现**；本地笔记线索只能作种子起点，必须主动运行 Shell `scripts/openalex.py`、`scripts/arxiv.py`（必要时结合原生 `web_search`）补充检索，且对笔记中提及的 arXiv / DOI 编号与标题须通过外部检索或下载核验真实性。
 - 每录一条稳定论文前须核实 DOI / arXiv / OpenAlex 标识与明确 `paper_version`（未知填 `unverified`）；仅标题或网页线索未核实身份前留在研究笔记。
 - 收到补充来源回执时，须核对同一身份与同一版本后填入 `discovery_origins`（缺少 `version` 的回执不写入 `discovery_origins`）。
 
 ## 3. 维护台账并选择全文
 
 - 使用 `scripts/papers.py upsert` 维护运行台账，在结束发现并冻结已选篇目时使用 `scripts/papers.py update-run --stopping-reason ... --freeze-paper-id ...`；子命令契约见 [台账工具参考](references/ledger-tools.md)，字段与合并规则见 [论文台账契约](references/papers-json.md)。
+- **交付目录边界（严禁用 `$PWD`）**：当前工作目录 `$PWD` 仅用于临时脚本与受权输入材料；所有 `scripts/papers.py` 命令、`papers.json`、`fulltext/` 与 `summary.md` 均必须面向宿主动态指定的 `public_output_root`（宿主同时已注入 `META_RESEARCH_DEEPFETCH_PUBLIC_OUTPUT_ROOT`，省略 `--out-dir` 时默认写入该目录，传入不一致的 `--out-dir` 会立即报错）。
 - 从候选篇目中筛选高价值篇目（关键基线、争议结论、支撑本轮研究决策的论文，受运行上限约束最多 10 篇），发起全文获取并在取得后用 `scripts/papers.py register-fulltext` 登记正文；结束发现时以 `--freeze-paper-id` 冻结仍在获取中的目标。
 
 ## 4. 并行获取和阅读
@@ -28,6 +29,6 @@ DeepFetch 按研究请求完成论文发现、台账维护、全文获取、独�
 
 ## 5. 综合并验证
 
-- 按 [综合输出规范](references/summary.md) 撰写 `summary.md`，清晰区分全文已验证结论、仅摘要/元数据线索、否定/相反证据、逐篇局限与未解决问题。
-- 运行结束前必须执行 `scripts/papers.py finalize` 完成台账确定性校验与收敛（宿主终态严禁携带 `--keep-debug-state`），并按终态封包契约输出 `{"action":"finalize","completion":...,"limitations":...,"workflow":{"main_agent_status":"complete","reader_assignments":[...],"finalize_status":"passed","finalized_at":...}}`（见 [论文台账契约](references/papers-json.md) 与 [子代理分工与调用契约](references/agents.md)）。
+- 按 [综合输出规范](references/summary.md) 将 `summary.md` 写入 `public_output_root`（严禁写入 `$PWD`），清晰区分全文已验证结论、仅摘要/元数据线索、否定/相反证据、逐篇局限与未解决问题。
+- 运行结束前必须执行 `scripts/papers.py finalize --out-dir "<public_output_root>" --literature-access-mode <mode>` 完成台账确定性校验与收敛（宿主终态严禁携带 `--keep-debug-state`），并按终态封包契约输出 `{"action":"finalize","completion":...,"limitations":...,"workflow":{"main_agent_status":"complete","reader_assignments":[...],"finalize_status":"passed","finalized_at":...}}`（见 [论文台账契约](references/papers-json.md) 与 [子代理分工与调用契约](references/agents.md)）。
 - 仅在 **`papers` 非空、每篇均取得全文且独立 Reader 均成功完成（`reading.status="complete"`）、运行级与封包 `limitations` 均为空（外部发现模式须完整记录全部 3 个 `dimensions_used`）** 时标记 `complete`；存在 `not_read`、`pending` Reader 或任何局限时如实标记 `limited` 并说明影响；0 篇有效论文时如实标记 `honest_empty` 并写明 `limitations`。

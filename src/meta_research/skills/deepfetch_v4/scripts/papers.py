@@ -25,6 +25,7 @@ LEDGER_SCHEMA = "deepfetch.papers.v4.1"
 READER_JOB_SCHEMA = "deepfetch.reader.job.v4"
 READER_PATCH_SCHEMA = "deepfetch.reader.patch.v4"
 STATE_SCHEMA = "deepfetch.private.v4"
+PUBLIC_OUTPUT_ROOT_ENV = "META_RESEARCH_DEEPFETCH_PUBLIC_OUTPUT_ROOT"
 
 INTENSITY_BUDGETS = {"low": 8, "medium": 13, "high": 20}
 MAX_FULLTEXT_PAPERS = 10
@@ -747,13 +748,31 @@ def failed_reading(error_type: str, detail: str) -> Dict[str, Any]:
     return reading
 
 
+def resolve_out_dir(cli_out_dir: Optional[str]) -> Path:
+    raw_env = (os.environ.get(PUBLIC_OUTPUT_ROOT_ENV) or "").strip()
+    if raw_env:
+        expected = Path(raw_env).resolve()
+        if cli_out_dir is None or not str(cli_out_dir).strip():
+            return expected
+        provided = Path(cli_out_dir).resolve()
+        if provided != expected:
+            raise PapersError(
+                "--out-dir (%s) does not match host-bound %s (%s); omit --out-dir or pass the exact public_output_root path"
+                % (provided, PUBLIC_OUTPUT_ROOT_ENV, expected)
+            )
+        return expected
+    if cli_out_dir is None or not str(cli_out_dir).strip():
+        raise PapersError("--out-dir is required when %s is not set" % PUBLIC_OUTPUT_ROOT_ENV)
+    return Path(cli_out_dir).resolve()
+
+
 def output(value: Any) -> None:
     json.dump(value, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
 
 
 def command_init(args: argparse.Namespace) -> None:
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = resolve_out_dir(args.out_dir)
     if args.topic_file:
         try:
             topic_input = Path(args.topic_file).read_text(encoding="utf-8")
@@ -794,9 +813,9 @@ def command_init(args: argparse.Namespace) -> None:
 
 
 def command_update_run(args: argparse.Namespace) -> None:
+    out_dir = resolve_out_dir(args.out_dir)
     if args.elapsed is None and not args.dimensions and args.stopping_reason is None:
         raise PapersError("provide --elapsed, --dimension, or --stopping-reason")
-    out_dir = Path(args.out_dir).resolve()
     with ledger_lock(out_dir):
         ledger = load_ledger(out_dir)
         state = load_state(out_dir)
@@ -858,8 +877,8 @@ def load_upsert_payload(source: str) -> Tuple[List[Any], List[str]]:
 
 
 def command_upsert(args: argparse.Namespace) -> None:
+    out_dir = resolve_out_dir(args.out_dir)
     items, limitations = load_upsert_payload(args.input)
-    out_dir = Path(args.out_dir).resolve()
     with ledger_lock(out_dir):
         ledger = load_ledger(out_dir)
         state = load_state(out_dir)
@@ -876,6 +895,16 @@ def command_upsert(args: argparse.Namespace) -> None:
                 ledger["papers"][paper_id] = new_paper(paper_id, item["title"])
                 ledger["paper_order"].append(paper_id)
             merge_intake(ledger["papers"][paper_id], item)
+            merged_paper = ledger["papers"][paper_id]
+            if (
+                merged_paper["pre_understanding"]["evidence_level"] == "abstract_supported"
+                and not merged_paper["metadata"]["abstract"]
+            ):
+                raise PapersError(
+                    "%s: pre_understanding.evidence_level=abstract_supported requires a non-empty metadata.abstract "
+                    "(provide abstract or set evidence_level to title_only/citation_context)"
+                    % paper_id
+                )
             if paper_id not in changed:
                 changed.append(paper_id)
         ledger["limitations"] = merge_unique(ledger["limitations"], limitations)
@@ -885,7 +914,7 @@ def command_upsert(args: argparse.Namespace) -> None:
 
 
 def command_register_fulltext(args: argparse.Namespace) -> None:
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = resolve_out_dir(args.out_dir)
     source = Path(args.file).resolve()
     fulltext_format = inspect_fulltext(source)
     digest = sha256_file(source)
@@ -939,7 +968,7 @@ def command_register_fulltext(args: argparse.Namespace) -> None:
 
 
 def command_record_failure(args: argparse.Namespace) -> None:
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = resolve_out_dir(args.out_dir)
     detail = credential_free_detail(args.detail)
     code = nonempty_string(args.code, "failure code")
     with ledger_lock(out_dir):
@@ -957,8 +986,15 @@ def command_record_failure(args: argparse.Namespace) -> None:
 
 
 def reader_patch_template(assignment_id: str, paper_id: str, digest: str) -> Dict[str, Any]:
-    reading = empty_reading()
-    reading["status"] = "complete"
+    reading = {
+        "status": "complete",
+        "understanding_summary": None,
+        "methods": [],
+        "key_claims": [],
+        "limitations": [],
+        "credibility": empty_credibility(),
+        "evidence_locators": [],
+    }
     return {
         "schema_version": READER_PATCH_SCHEMA,
         "assignment_id": assignment_id,
@@ -993,7 +1029,11 @@ def build_reader_job(assignment: Dict[str, Any], out_dir: Path) -> Dict[str, Any
         "reading_contract_path": str(reading_contract),
         "instructions": (
             "先完整读取 reading_contract_path 的阅读部分，再只读本任务分配的论文全文。"
-            "填写全文实际支持的各字段，未知保留 null/[]，仅提交一份 patch。"
+            "仅填写全文实际支持的核心字段（understanding_summary: string 必填；methods: string[]；"
+            "key_claims: object[]；limitations: object[]；credibility: object 必填含 rationale；"
+            "evidence_locators: object[]）；experimental_setup、artifacts、notes 为按需可选字段，"
+            "仅在论文确有与本任务直接相关的关键实验设定或可复用制品时选填，省略即可、严禁凑数。"
+            "提交前可用 papers.py apply-reader --result <patch.json> --dry-run 自检格式。"
             "说明按任务指定的 zh/en 偏好直接撰写；未指定时使用任务输入语言。"
             "原文、引用与协议标识保持原貌。"
         ),
@@ -1004,7 +1044,7 @@ def build_reader_job(assignment: Dict[str, Any], out_dir: Path) -> Dict[str, Any
 
 
 def command_prepare_readers(args: argparse.Namespace) -> None:
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = resolve_out_dir(args.out_dir)
     task = nonempty_string(args.task, "Reader task")
     jobs_dir = Path(args.jobs_dir).resolve() if args.jobs_dir else out_dir / ".deepfetch" / "reader-jobs"
     with ledger_lock(out_dir):
@@ -1072,23 +1112,199 @@ def command_prepare_readers(args: argparse.Namespace) -> None:
     output({"job_count": len(paths), "jobs": paths})
 
 
-def validate_locator(value: Any, index: int) -> Dict[str, Any]:
-    value = exact_object(value, ("id", "page", "section", "element", "description"), "evidence_locators[%d]" % index)
-    locator_id = nonempty_string(value["id"], "evidence locator id")
-    if not re.fullmatch(r"loc-[A-Za-z0-9._-]+", locator_id):
-        raise PapersError("evidence locator id must start with loc-")
-    page = value["page"]
+_TEXT_LABEL_KEYS = ("name", "title", "label", "method", "metric", "dataset", "baseline", "key", "topic")
+_TEXT_DETAIL_KEYS = ("description", "detail", "summary", "value", "rationale", "text", "content", "note", "notes")
+
+
+def _scalar_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, bool):
+        raise ValueError("unsupported boolean value")
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        parts: List[str] = []
+        for item in value:
+            if item is None:
+                continue
+            if isinstance(item, (list, dict)):
+                raise ValueError("nested non-scalar list item")
+            rendered = _scalar_text(item)
+            if rendered is not None:
+                parts.append(rendered)
+        return ", ".join(parts) or None
+    raise ValueError("nested object is not supported")
+
+
+def _flatten_text_item(item: Any, field: str, *, allow_dict: bool) -> str:
+    if isinstance(item, str):
+        normalized = item.strip()
+        if not normalized:
+            raise PapersError("%s must be a non-empty string" % field)
+        return normalized
+    if allow_dict and isinstance(item, dict):
+        pairs: List[Tuple[str, str]] = []
+        for raw_key, raw_value in item.items():
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                raise PapersError("%s object has invalid key" % field)
+            try:
+                rendered = _scalar_text(raw_value)
+            except ValueError as exc:
+                raise PapersError("%s.%s: %s" % (field, raw_key, exc)) from exc
+            if rendered is not None:
+                pairs.append((raw_key.strip(), rendered))
+        if not pairs:
+            raise PapersError("%s object must not be empty" % field)
+        pair_map = {key: val for key, val in pairs}
+        head_key = next((key for key in _TEXT_LABEL_KEYS if key in pair_map), None)
+        body_key = next((key for key in _TEXT_DETAIL_KEYS if key in pair_map and key != head_key), None)
+        if head_key is not None and body_key is not None:
+            base = "%s：%s" % (pair_map[head_key], pair_map[body_key])
+            extras = ["%s：%s" % (key, val) for key, val in pairs if key not in {head_key, body_key}]
+        elif head_key is not None:
+            base = pair_map[head_key]
+            extras = ["%s：%s" % (key, val) for key, val in pairs if key != head_key]
+        elif body_key is not None:
+            base = pair_map[body_key]
+            extras = ["%s：%s" % (key, val) for key, val in pairs if key != body_key]
+        else:
+            base = "；".join("%s：%s" % (key, val) for key, val in pairs)
+            extras = []
+        if extras:
+            base = "%s（%s）" % (base, "；".join(extras))
+        return base
+    raise PapersError("%s must be a non-empty string" % field)
+
+
+def _coerced_text_list_collect(
+    value: Any,
+    field: str,
+    errors: List[str],
+    *,
+    allow_dict: bool,
+) -> List[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        errors.append("%s must be an array" % field)
+        return []
+    result: List[str] = []
+    for index, item in enumerate(value):
+        try:
+            normalized = _flatten_text_item(item, "%s[%d]" % (field, index), allow_dict=allow_dict)
+        except PapersError as exc:
+            errors.append(str(exc))
+            continue
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def _locator_refs_collect(
+    value: Any,
+    field: str,
+    known: set,
+    errors: List[str],
+    *,
+    required: bool = False,
+) -> List[str]:
+    try:
+        refs = string_list(value, field)
+    except PapersError as exc:
+        errors.append(str(exc))
+        return []
+    if required and not refs:
+        errors.append("%s must contain at least one locator" % field)
+        return []
+    unknown = [ref for ref in refs if ref not in known]
+    if unknown:
+        errors.append("%s contains unknown locators: %s" % (field, ", ".join(unknown)))
+    return refs
+
+
+def _validate_locator_collect(
+    value: Any,
+    index: int,
+    errors: List[str],
+    *,
+    strict: bool,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    context = "evidence_locators[%d]" % index
+    if not isinstance(value, dict):
+        errors.append("%s must be an object" % context)
+        return None, None
+    allowed = ("id", "page", "section", "element", "description")
+    required_keys = allowed if strict else ("id", "description")
+    missing = [key for key in required_keys if key not in value]
+    extra = [key for key in value if key not in allowed]
+    if missing or extra:
+        details = []
+        if missing:
+            details.append("missing: %s" % ", ".join(missing))
+        if extra:
+            details.append("extra: %s" % ", ".join(extra))
+        errors.append("%s has invalid fields (%s)" % (context, "; ".join(details)))
+
+    locator_id: Optional[str] = None
+    if "id" in value:
+        try:
+            candidate_id = nonempty_string(value["id"], "%s.id" % context)
+        except PapersError as exc:
+            errors.append(str(exc))
+        else:
+            if not re.fullmatch(r"loc-[A-Za-z0-9._-]+", candidate_id):
+                errors.append("%s.id must start with loc-" % context)
+            else:
+                locator_id = candidate_id
+
+    page = value.get("page")
     if isinstance(page, bool) or not (page is None or isinstance(page, (str, int))):
-        raise PapersError("evidence locator page must be a string, integer, or null")
-    if isinstance(page, str):
-        page = nonempty_string(page, "evidence locator page")
-    return {
+        errors.append("%s.page must be a string, integer, or null" % context)
+    elif isinstance(page, str):
+        try:
+            page = nonempty_string(page, "%s.page" % context)
+        except PapersError as exc:
+            errors.append(str(exc))
+
+    section: Optional[str] = None
+    try:
+        section = nullable_string(value.get("section"), "%s.section" % context)
+    except PapersError as exc:
+        errors.append(str(exc))
+
+    element: Optional[str] = None
+    try:
+        element = nullable_string(value.get("element"), "%s.element" % context)
+    except PapersError as exc:
+        errors.append(str(exc))
+
+    description: Optional[str] = None
+    if "description" in value:
+        try:
+            description = nonempty_string(value["description"], "%s.description" % context)
+        except PapersError as exc:
+            errors.append(str(exc))
+
+    if missing or extra or locator_id is None or description is None:
+        return locator_id, None
+    return locator_id, {
         "id": locator_id,
         "page": page,
-        "section": nullable_string(value["section"], "locator.section"),
-        "element": nullable_string(value["element"], "locator.element"),
-        "description": nonempty_string(value["description"], "locator.description"),
+        "section": section,
+        "element": element,
+        "description": description,
     }
+
+
+def validate_locator(value: Any, index: int) -> Dict[str, Any]:
+    errors: List[str] = []
+    _, locator = _validate_locator_collect(value, index, errors, strict=True)
+    if errors or locator is None:
+        raise PapersError(errors[0] if errors else "invalid evidence locator")
+    return locator
 
 
 def locator_refs(value: Any, field: str, known: set, *, required: bool = False) -> List[str]:
@@ -1101,109 +1317,354 @@ def locator_refs(value: Any, field: str, known: set, *, required: bool = False) 
     return refs
 
 
-def validate_complete_reading(value: Any) -> Dict[str, Any]:
-    value = exact_object(value, READING_KEYS, "reading")
-    if value["status"] != "complete":
-        raise PapersError("successful Reader patch requires reading.status=complete")
-    raw_locators = value["evidence_locators"]
-    if not isinstance(raw_locators, list):
-        raise PapersError("reading.evidence_locators must be an array")
-    locators = [validate_locator(item, index) for index, item in enumerate(raw_locators)]
-    locator_ids = [item["id"] for item in locators]
-    if len(locator_ids) != len(set(locator_ids)):
-        raise PapersError("evidence locator ids must be unique")
-    known = set(locator_ids)
+def _validate_complete_reading_collect(
+    value: Any,
+    errors: List[str],
+    *,
+    strict: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(value, dict):
+        errors.append("reading must be an object")
+        return None
+    required_top = READING_KEYS if strict else ("status", "understanding_summary", "credibility")
+    missing_top = [key for key in required_top if key not in value]
+    extra_top = [key for key in value if key not in READING_KEYS]
+    if missing_top or extra_top:
+        details = []
+        if missing_top:
+            details.append("missing: %s" % ", ".join(missing_top))
+        if extra_top:
+            details.append("extra: %s" % ", ".join(extra_top))
+        errors.append("reading has invalid fields (%s)" % "; ".join(details))
 
-    experiment = exact_object(value["experimental_setup"], EXPERIMENT_KEYS, "experimental_setup")
-    experiment = {key: string_list(experiment[key], "experimental_setup.%s" % key) for key in EXPERIMENT_KEYS}
+    if "status" in value and value["status"] != "complete":
+        errors.append("successful Reader patch requires reading.status=complete")
 
-    if not isinstance(value["key_claims"], list):
-        raise PapersError("reading.key_claims must be an array")
-    claims = []
-    for index, claim in enumerate(value["key_claims"]):
-        claim = exact_object(
-            claim, ("claim", "evidence_locators", "internal_support", "support_rationale"),
-            "key_claims[%d]" % index,
-        )
-        if claim["internal_support"] not in INTERNAL_SUPPORT:
-            raise PapersError("invalid key claim internal_support")
-        claims.append({
-            "claim": nonempty_string(claim["claim"], "key claim"),
-            "evidence_locators": locator_refs(claim["evidence_locators"], "key_claim.evidence_locators", known, required=True),
-            "internal_support": claim["internal_support"],
-            "support_rationale": nonempty_string(claim["support_rationale"], "key claim support_rationale"),
-        })
+    understanding_summary = ""
+    if "understanding_summary" in value:
+        try:
+            understanding_summary = nonempty_string(
+                value["understanding_summary"], "reading.understanding_summary"
+            )
+        except PapersError as exc:
+            errors.append(str(exc))
 
-    if not isinstance(value["limitations"], list):
-        raise PapersError("reading.limitations must be an array")
-    limitations = []
-    for index, limitation in enumerate(value["limitations"]):
-        limitation = exact_object(
-            limitation, ("description", "source", "evidence_locators"),
-            "reading.limitations[%d]" % index,
-        )
-        if limitation["source"] not in ("authors", "reader"):
-            raise PapersError("limitation source must be authors or reader")
-        limitations.append({
-            "description": nonempty_string(limitation["description"], "limitation.description"),
-            "source": limitation["source"],
-            "evidence_locators": locator_refs(limitation["evidence_locators"], "limitation.evidence_locators", known),
-        })
+    methods = (
+        _coerced_text_list_collect(value.get("methods"), "reading.methods", errors, allow_dict=not strict)
+        if "methods" in value
+        else []
+    )
+    notes = (
+        _coerced_text_list_collect(value.get("notes"), "reading.notes", errors, allow_dict=not strict)
+        if "notes" in value
+        else []
+    )
 
-    artifacts_value = exact_object(value["artifacts"], ARTIFACT_TYPES, "artifacts")
-    artifacts = {}
-    for category in ARTIFACT_TYPES:
-        group = exact_object(artifacts_value[category], ("reported", "items"), "artifacts.%s" % category)
-        if group["reported"] not in (True, False, None):
-            raise PapersError("artifacts.%s.reported must be true, false, or null" % category)
-        if not isinstance(group["items"], list):
-            raise PapersError("artifacts.%s.items must be an array" % category)
-        if group["reported"] is False and group["items"]:
-            raise PapersError("an artifact reported=false group cannot contain items")
-        items = []
-        for index, item in enumerate(group["items"]):
-            item = exact_object(item, ("name", "url", "evidence_locators"), "artifacts.%s.items[%d]" % (category, index))
-            name = nullable_string(item["name"], "artifact.name")
-            url = normalize_url(item["url"], "artifact.url")
-            if name is None and url is None:
-                raise PapersError("artifact item requires a name or URL")
-            items.append({
-                "name": name,
-                "url": url,
-                "evidence_locators": locator_refs(item["evidence_locators"], "artifact.evidence_locators", known),
-            })
-        if group["reported"] is True and not items:
-            raise PapersError("an artifact reported=true group requires at least one item")
-        artifacts[category] = {"reported": group["reported"], "items": items}
+    locators: List[Dict[str, Any]] = []
+    known: set = set()
+    seen_locators: Dict[str, Dict[str, Any]] = {}
+    if "evidence_locators" in value:
+        raw_locators = value["evidence_locators"]
+        if not isinstance(raw_locators, list):
+            errors.append("reading.evidence_locators must be an array")
+        else:
+            for index, raw_locator in enumerate(raw_locators):
+                before_count = len(errors)
+                locator_id, normalized_locator = _validate_locator_collect(
+                    raw_locator, index, errors, strict=strict
+                )
+                if locator_id is not None:
+                    known.add(locator_id)
+                if normalized_locator is None or len(errors) > before_count:
+                    continue
+                if locator_id in seen_locators:
+                    if not strict and seen_locators[locator_id] == normalized_locator:
+                        continue
+                    errors.append(
+                        "evidence_locators[%d]: duplicate locator id %s with conflicting content"
+                        % (index, locator_id)
+                        if seen_locators[locator_id] != normalized_locator
+                        else "evidence_locators[%d]: evidence locator ids must be unique (%s)" % (index, locator_id)
+                    )
+                    continue
+                seen_locators[locator_id] = normalized_locator
+                locators.append(normalized_locator)
 
-    credibility_value = exact_object(value["credibility"], CREDIBILITY_KEYS, "credibility")
-    score = credibility_value["score"]
-    if score is not None and (isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 5):
-        raise PapersError("credibility.score must be null or an integer from 1 to 5")
-    confidence = credibility_value["assessment_confidence"]
-    if confidence is not None and confidence not in ASSESSMENT_CONFIDENCE:
-        raise PapersError("invalid credibility assessment_confidence")
-    if score is not None and confidence is None:
-        raise PapersError("a credibility score requires assessment_confidence")
-    credibility = {
-        "score": score,
-        "assessment_confidence": confidence,
-        "rationale": nonempty_string(credibility_value["rationale"], "credibility.rationale"),
-        "strengths": string_list(credibility_value["strengths"], "credibility.strengths"),
-        "concerns": string_list(credibility_value["concerns"], "credibility.concerns"),
-    }
+    experiment = empty_experimental_setup()
+    if "experimental_setup" in value and not (not strict and value["experimental_setup"] is None):
+        raw_experiment = value["experimental_setup"]
+        if not isinstance(raw_experiment, dict):
+            errors.append("experimental_setup must be an object")
+        else:
+            missing_exp = [key for key in EXPERIMENT_KEYS if strict and key not in raw_experiment]
+            extra_exp = [key for key in raw_experiment if key not in EXPERIMENT_KEYS]
+            if missing_exp or extra_exp:
+                details = []
+                if missing_exp:
+                    details.append("missing: %s" % ", ".join(missing_exp))
+                if extra_exp:
+                    details.append("extra: %s" % ", ".join(extra_exp))
+                errors.append("experimental_setup has invalid fields (%s)" % "; ".join(details))
+            for key in EXPERIMENT_KEYS:
+                if key in raw_experiment:
+                    experiment[key] = _coerced_text_list_collect(
+                        raw_experiment[key], "experimental_setup.%s" % key, errors, allow_dict=not strict
+                    )
+
+    claims: List[Dict[str, Any]] = []
+    if "key_claims" in value:
+        raw_claims = value["key_claims"]
+        if not isinstance(raw_claims, list):
+            errors.append("reading.key_claims must be an array")
+        else:
+            claim_keys = ("claim", "evidence_locators", "internal_support", "support_rationale")
+            for index, raw_claim in enumerate(raw_claims):
+                context = "key_claims[%d]" % index
+                if not isinstance(raw_claim, dict):
+                    errors.append("%s must be an object" % context)
+                    continue
+                missing_c = [key for key in claim_keys if key not in raw_claim]
+                extra_c = [key for key in raw_claim if key not in claim_keys]
+                if missing_c or extra_c:
+                    details = []
+                    if missing_c:
+                        details.append("missing: %s" % ", ".join(missing_c))
+                    if extra_c:
+                        details.append("extra: %s" % ", ".join(extra_c))
+                    errors.append("%s has invalid fields (%s)" % (context, "; ".join(details)))
+                claim_text = ""
+                if "claim" in raw_claim:
+                    try:
+                        claim_text = nonempty_string(raw_claim["claim"], "%s.claim" % context)
+                    except PapersError as exc:
+                        errors.append(str(exc))
+                internal_support = raw_claim.get("internal_support")
+                if "internal_support" in raw_claim and internal_support not in INTERNAL_SUPPORT:
+                    errors.append("%s.internal_support is invalid" % context)
+                rationale_text = ""
+                if "support_rationale" in raw_claim:
+                    try:
+                        rationale_text = nonempty_string(
+                            raw_claim["support_rationale"], "%s.support_rationale" % context
+                        )
+                    except PapersError as exc:
+                        errors.append(str(exc))
+                refs = (
+                    _locator_refs_collect(
+                        raw_claim["evidence_locators"], "%s.evidence_locators" % context, known, errors, required=True
+                    )
+                    if "evidence_locators" in raw_claim
+                    else []
+                )
+                claims.append({
+                    "claim": claim_text,
+                    "evidence_locators": refs,
+                    "internal_support": internal_support,
+                    "support_rationale": rationale_text,
+                })
+
+    limitations: List[Dict[str, Any]] = []
+    if "limitations" in value:
+        raw_limitations = value["limitations"]
+        if not isinstance(raw_limitations, list):
+            errors.append("reading.limitations must be an array")
+        else:
+            lim_allowed = ("description", "source", "evidence_locators")
+            lim_required = lim_allowed if strict else ("description", "source")
+            for index, raw_lim in enumerate(raw_limitations):
+                context = "reading.limitations[%d]" % index
+                if not isinstance(raw_lim, dict):
+                    errors.append("%s must be an object" % context)
+                    continue
+                missing_l = [key for key in lim_required if key not in raw_lim]
+                extra_l = [key for key in raw_lim if key not in lim_allowed]
+                if missing_l or extra_l:
+                    details = []
+                    if missing_l:
+                        details.append("missing: %s" % ", ".join(missing_l))
+                    if extra_l:
+                        details.append("extra: %s" % ", ".join(extra_l))
+                    errors.append("%s has invalid fields (%s)" % (context, "; ".join(details)))
+                desc = ""
+                if "description" in raw_lim:
+                    try:
+                        desc = nonempty_string(raw_lim["description"], "%s.description" % context)
+                    except PapersError as exc:
+                        errors.append(str(exc))
+                source = raw_lim.get("source")
+                if "source" in raw_lim and source not in ("authors", "reader"):
+                    errors.append("%s.source must be authors or reader" % context)
+                refs = (
+                    _locator_refs_collect(
+                        raw_lim["evidence_locators"], "%s.evidence_locators" % context, known, errors, required=False
+                    )
+                    if "evidence_locators" in raw_lim
+                    else []
+                )
+                limitations.append({
+                    "description": desc,
+                    "source": source,
+                    "evidence_locators": refs,
+                })
+
+    artifacts = empty_artifacts()
+    if "artifacts" in value and not (not strict and value["artifacts"] is None):
+        raw_artifacts = value["artifacts"]
+        if not isinstance(raw_artifacts, dict):
+            errors.append("artifacts must be an object")
+        else:
+            missing_art = [key for key in ARTIFACT_TYPES if strict and key not in raw_artifacts]
+            extra_art = [key for key in raw_artifacts if key not in ARTIFACT_TYPES]
+            if missing_art or extra_art:
+                details = []
+                if missing_art:
+                    details.append("missing: %s" % ", ".join(missing_art))
+                if extra_art:
+                    details.append("extra: %s" % ", ".join(extra_art))
+                errors.append("artifacts has invalid fields (%s)" % "; ".join(details))
+            for category in ARTIFACT_TYPES:
+                if category not in raw_artifacts or (not strict and raw_artifacts[category] is None):
+                    continue
+                group = raw_artifacts[category]
+                group_ctx = "artifacts.%s" % category
+                if not isinstance(group, dict):
+                    errors.append("%s must be an object" % group_ctx)
+                    continue
+                grp_allowed = ("reported", "items")
+                grp_required = grp_allowed if strict else ()
+                missing_g = [key for key in grp_required if key not in group]
+                extra_g = [key for key in group if key not in grp_allowed]
+                if missing_g or extra_g:
+                    details = []
+                    if missing_g:
+                        details.append("missing: %s" % ", ".join(missing_g))
+                    if extra_g:
+                        details.append("extra: %s" % ", ".join(extra_g))
+                    errors.append("%s has invalid fields (%s)" % (group_ctx, "; ".join(details)))
+                reported = group.get("reported")
+                if not (reported is None or isinstance(reported, bool)):
+                    errors.append("%s.reported must be true, false, or null" % group_ctx)
+                raw_items = group.get("items") if "items" in group else ([] if not strict else None)
+                if not isinstance(raw_items, list):
+                    errors.append("%s.items must be an array" % group_ctx)
+                    continue
+                if reported is False and raw_items:
+                    errors.append("an artifact reported=false group cannot contain items (%s)" % group_ctx)
+                items: List[Dict[str, Any]] = []
+                item_allowed = ("name", "url", "evidence_locators")
+                item_required = item_allowed if strict else ()
+                for index, raw_item in enumerate(raw_items):
+                    item_ctx = "%s.items[%d]" % (group_ctx, index)
+                    if not isinstance(raw_item, dict):
+                        errors.append("%s must be an object" % item_ctx)
+                        continue
+                    missing_i = [key for key in item_required if key not in raw_item]
+                    extra_i = [key for key in raw_item if key not in item_allowed]
+                    if missing_i or extra_i:
+                        details = []
+                        if missing_i:
+                            details.append("missing: %s" % ", ".join(missing_i))
+                        if extra_i:
+                            details.append("extra: %s" % ", ".join(extra_i))
+                        errors.append("%s has invalid fields (%s)" % (item_ctx, "; ".join(details)))
+                    name = None
+                    try:
+                        name = nullable_string(raw_item.get("name"), "%s.name" % item_ctx)
+                    except PapersError as exc:
+                        errors.append(str(exc))
+                    url = None
+                    try:
+                        url = normalize_url(raw_item.get("url"), "%s.url" % item_ctx)
+                    except PapersError as exc:
+                        errors.append(str(exc))
+                    if name is None and url is None:
+                        errors.append("%s requires a name or URL" % item_ctx)
+                    refs = (
+                        _locator_refs_collect(
+                            raw_item["evidence_locators"], "%s.evidence_locators" % item_ctx, known, errors, required=False
+                        )
+                        if "evidence_locators" in raw_item
+                        else []
+                    )
+                    items.append({"name": name, "url": url, "evidence_locators": refs})
+                if reported is True and not items:
+                    errors.append("an artifact reported=true group requires at least one item (%s)" % group_ctx)
+                artifacts[category] = {"reported": reported, "items": items}
+
+    credibility = empty_credibility()
+    if "credibility" in value:
+        raw_cred = value["credibility"]
+        if not isinstance(raw_cred, dict):
+            errors.append("credibility must be an object")
+        else:
+            cred_required = CREDIBILITY_KEYS if strict else ("rationale",)
+            missing_cred = [key for key in cred_required if key not in raw_cred]
+            extra_cred = [key for key in raw_cred if key not in CREDIBILITY_KEYS]
+            if missing_cred or extra_cred:
+                details = []
+                if missing_cred:
+                    details.append("missing: %s" % ", ".join(missing_cred))
+                if extra_cred:
+                    details.append("extra: %s" % ", ".join(extra_cred))
+                errors.append("credibility has invalid fields (%s)" % "; ".join(details))
+            score = raw_cred.get("score")
+            if score is not None and (isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 5):
+                errors.append("credibility.score must be null or an integer from 1 to 5")
+            confidence = raw_cred.get("assessment_confidence")
+            if confidence is not None and confidence not in ASSESSMENT_CONFIDENCE:
+                errors.append("invalid credibility.assessment_confidence")
+            if score is not None and confidence is None:
+                errors.append("credibility.score requires credibility.assessment_confidence")
+            rationale = ""
+            if "rationale" in raw_cred:
+                try:
+                    rationale = nonempty_string(raw_cred["rationale"], "credibility.rationale")
+                except PapersError as exc:
+                    errors.append(str(exc))
+            strengths = (
+                _coerced_text_list_collect(
+                    raw_cred["strengths"], "credibility.strengths", errors, allow_dict=not strict
+                )
+                if "strengths" in raw_cred
+                else []
+            )
+            concerns = (
+                _coerced_text_list_collect(
+                    raw_cred["concerns"], "credibility.concerns", errors, allow_dict=not strict
+                )
+                if "concerns" in raw_cred
+                else []
+            )
+            credibility = {
+                "score": score,
+                "assessment_confidence": confidence,
+                "rationale": rationale,
+                "strengths": strengths,
+                "concerns": concerns,
+            }
+
+    if errors:
+        return None
     return {
         "status": "complete",
-        "understanding_summary": nonempty_string(value["understanding_summary"], "reading.understanding_summary"),
-        "methods": string_list(value["methods"], "reading.methods"),
+        "understanding_summary": understanding_summary,
+        "methods": methods,
         "experimental_setup": experiment,
         "key_claims": claims,
         "limitations": limitations,
         "artifacts": artifacts,
         "credibility": credibility,
         "evidence_locators": locators,
-        "notes": string_list(value["notes"], "reading.notes"),
+        "notes": notes,
     }
+
+
+def validate_complete_reading(value: Any, *, strict: bool = False) -> Dict[str, Any]:
+    errors: List[str] = []
+    normalized = _validate_complete_reading_collect(value, errors, strict=strict)
+    if errors or normalized is None:
+        raise PapersError("reading validation failed:\n- " + "\n- ".join(errors or ["invalid reading"]))
+    return normalized
 
 
 def validate_failed_reading(value: Any) -> Dict[str, Any]:
@@ -1222,35 +1683,93 @@ def validate_failed_reading(value: Any) -> Dict[str, Any]:
 
 
 def validate_patch(value: Any) -> Dict[str, Any]:
-    value = exact_object(value, PATCH_KEYS, "Reader patch")
-    if value["schema_version"] != READER_PATCH_SCHEMA:
-        raise PapersError("Reader patch schema_version must be %s" % READER_PATCH_SCHEMA)
-    assignment_id = nonempty_string(value["assignment_id"], "assignment_id")
-    paper_id = nonempty_string(value["paper_id"], "paper_id")
-    digest = nonempty_string(value["expected_fulltext_sha256"], "expected_fulltext_sha256")
-    if not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise PapersError("expected_fulltext_sha256 must be a lowercase SHA-256")
-    if value["status"] == "success":
-        if value["error"] is not None:
-            raise PapersError("successful Reader patch error must be null")
-        reading = validate_complete_reading(value["reading"])
-        error = None
-    elif value["status"] == "failure":
-        if value["reading"] is not None:
-            raise PapersError("failed Reader patch reading must be null")
-        raw_error = exact_object(value["error"], ("type", "detail"), "Reader error")
-        if raw_error["type"] not in READER_ERRORS:
-            raise PapersError("invalid Reader error type")
-        reading = None
-        error = {"type": raw_error["type"], "detail": credential_free_detail(raw_error["detail"])}
-    else:
-        raise PapersError("Reader patch status must be success or failure")
+    if not isinstance(value, dict):
+        raise PapersError("Reader patch must be an object")
+    errors: List[str] = []
+    missing = [key for key in PATCH_KEYS if key not in value]
+    extra = [key for key in value if key not in PATCH_KEYS]
+    if missing or extra:
+        details = []
+        if missing:
+            details.append("missing: %s" % ", ".join(missing))
+        if extra:
+            details.append("extra: %s" % ", ".join(extra))
+        errors.append("Reader patch has invalid fields (%s)" % "; ".join(details))
+
+    if "schema_version" in value and value["schema_version"] != READER_PATCH_SCHEMA:
+        errors.append("Reader patch schema_version must be %s" % READER_PATCH_SCHEMA)
+
+    assignment_id = ""
+    if "assignment_id" in value:
+        try:
+            assignment_id = nonempty_string(value["assignment_id"], "assignment_id")
+        except PapersError as exc:
+            errors.append(str(exc))
+
+    paper_id = ""
+    if "paper_id" in value:
+        try:
+            paper_id = nonempty_string(value["paper_id"], "paper_id")
+        except PapersError as exc:
+            errors.append(str(exc))
+
+    digest = ""
+    if "expected_fulltext_sha256" in value:
+        try:
+            digest = nonempty_string(value["expected_fulltext_sha256"], "expected_fulltext_sha256")
+        except PapersError as exc:
+            errors.append(str(exc))
+        else:
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                errors.append("expected_fulltext_sha256 must be a lowercase SHA-256")
+
+    status = value.get("status")
+    reading: Optional[Dict[str, Any]] = None
+    error: Optional[Dict[str, Any]] = None
+    if status == "success":
+        if value.get("error") is not None:
+            errors.append("successful Reader patch error must be null")
+        if "reading" in value:
+            reading = _validate_complete_reading_collect(value["reading"], errors, strict=False)
+    elif status == "failure":
+        if value.get("reading") is not None:
+            errors.append("failed Reader patch reading must be null")
+        if "error" in value:
+            raw_error = value["error"]
+            if not isinstance(raw_error, dict):
+                errors.append("Reader error must be an object")
+            else:
+                missing_e = [key for key in ("type", "detail") if key not in raw_error]
+                extra_e = [key for key in raw_error if key not in ("type", "detail")]
+                if missing_e or extra_e:
+                    details = []
+                    if missing_e:
+                        details.append("missing: %s" % ", ".join(missing_e))
+                    if extra_e:
+                        details.append("extra: %s" % ", ".join(extra_e))
+                    errors.append("Reader error has invalid fields (%s)" % "; ".join(details))
+                err_type = raw_error.get("type")
+                if "type" in raw_error and err_type not in READER_ERRORS:
+                    errors.append("invalid Reader error type")
+                err_detail = ""
+                if "detail" in raw_error:
+                    try:
+                        err_detail = credential_free_detail(raw_error["detail"])
+                    except PapersError as exc:
+                        errors.append(str(exc))
+                if not missing_e and not extra_e and err_type in READER_ERRORS and err_detail:
+                    error = {"type": err_type, "detail": err_detail}
+    elif "status" in value:
+        errors.append("Reader patch status must be success or failure")
+
+    if errors:
+        raise PapersError("Reader patch validation failed:\n- " + "\n- ".join(errors))
     return {
         "schema_version": READER_PATCH_SCHEMA,
         "assignment_id": assignment_id,
         "paper_id": paper_id,
         "expected_fulltext_sha256": digest,
-        "status": value["status"],
+        "status": status,
         "reading": reading,
         "error": error,
     }
@@ -1270,9 +1789,11 @@ def quarantine_fulltext(out_dir: Path, paper_id: str, path: Path, digest: str, f
 
 
 def command_apply_reader(args: argparse.Namespace) -> None:
+    out_dir = resolve_out_dir(args.out_dir)
     patch = validate_patch(read_json(Path(args.result)))
-    out_dir = Path(args.out_dir).resolve()
-    with ledger_lock(out_dir):
+    dry_run = bool(getattr(args, "dry_run", False))
+    lock_ctx = validation_lock(out_dir) if dry_run else ledger_lock(out_dir)
+    with lock_ctx:
         ledger = load_ledger(out_dir)
         state = load_state(out_dir, allow_missing=False)
         assignment = state["assignments"].get(patch["assignment_id"])
@@ -1294,6 +1815,16 @@ def command_apply_reader(args: argparse.Namespace) -> None:
         path = safe_public_fulltext(out_dir, relative)
         if path is None or not path.is_file() or sha256_file(path) != patch["expected_fulltext_sha256"]:
             raise PapersError("registered full text is missing or has a mismatched hash")
+        if dry_run:
+            output({
+                "valid": True,
+                "dry_run": True,
+                "paper_id": patch["paper_id"],
+                "status": patch["status"],
+                "assignment_id": patch["assignment_id"],
+                "error": patch["error"],
+            })
+            return
 
         if patch["status"] == "success":
             paper["reading"] = patch["reading"]
@@ -1544,7 +2075,7 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
         if reading == empty_reading():
             pass
         elif isinstance(reading, dict) and reading.get("status") == "complete":
-            check(lambda reading=reading: validate_complete_reading(reading), prefix)
+            check(lambda reading=reading: validate_complete_reading(reading, strict=True), prefix)
             if relative is None:
                 errors.append("%s: complete reading requires fulltext_path" % prefix)
         elif isinstance(reading, dict) and reading.get("status") == "failed":
@@ -1610,7 +2141,7 @@ def collect_validation_errors(out_dir: Path, *, final: bool, literature_access_m
 
 
 def command_validate(args: argparse.Namespace) -> None:
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = resolve_out_dir(args.out_dir)
     with validation_lock(out_dir):
         ledger, _, errors = collect_validation_errors(out_dir, final=args.final, literature_access_mode=args.literature_access_mode)
     if errors:
@@ -1619,7 +2150,7 @@ def command_validate(args: argparse.Namespace) -> None:
 
 
 def command_finalize(args: argparse.Namespace) -> None:
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = resolve_out_dir(args.out_dir)
     with ledger_lock(out_dir):
         ledger, _, errors = collect_validation_errors(out_dir, final=True, literature_access_mode=args.literature_access_mode)
         if errors:
@@ -1644,9 +2175,10 @@ def add_selector(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Manage DeepFetch v4 papers.json and Reader patches")
     commands = parser.add_subparsers(dest="command", required=True)
+    out_dir_required = not bool((os.environ.get(PUBLIC_OUTPUT_ROOT_ENV) or "").strip())
 
     init = commands.add_parser("init")
-    init.add_argument("--out-dir", required=True)
+    init.add_argument("--out-dir", required=out_dir_required)
     topic = init.add_mutually_exclusive_group(required=True)
     topic.add_argument("--topic")
     topic.add_argument("--topic-file")
@@ -1657,7 +2189,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.set_defaults(function=command_init)
 
     update = commands.add_parser("update-run")
-    update.add_argument("--out-dir", required=True)
+    update.add_argument("--out-dir", required=out_dir_required)
     update.add_argument("--elapsed", type=int)
     update.add_argument("--dimension", action="append", dest="dimensions", choices=SEARCH_DIMENSIONS, default=[])
     update.add_argument("--stopping-reason")
@@ -1665,18 +2197,18 @@ def build_parser() -> argparse.ArgumentParser:
     update.set_defaults(function=command_update_run)
 
     upsert = commands.add_parser("upsert")
-    upsert.add_argument("--out-dir", required=True)
+    upsert.add_argument("--out-dir", required=out_dir_required)
     upsert.add_argument("--input", required=True, help="JSON file or - for stdin")
     upsert.set_defaults(function=command_upsert)
 
     register = commands.add_parser("register-fulltext")
-    register.add_argument("--out-dir", required=True)
+    register.add_argument("--out-dir", required=out_dir_required)
     add_selector(register)
     register.add_argument("--file", required=True)
     register.set_defaults(function=command_register_fulltext)
 
     failure = commands.add_parser("record-failure")
-    failure.add_argument("--out-dir", required=True)
+    failure.add_argument("--out-dir", required=out_dir_required)
     add_selector(failure)
     failure.add_argument("--code", default="download_failed")
     failure.add_argument("--detail", required=True)
@@ -1684,24 +2216,25 @@ def build_parser() -> argparse.ArgumentParser:
     failure.set_defaults(function=command_record_failure)
 
     prepare = commands.add_parser("prepare-readers")
-    prepare.add_argument("--out-dir", required=True)
+    prepare.add_argument("--out-dir", required=out_dir_required)
     prepare.add_argument("--task", required=True)
     prepare.add_argument("--jobs-dir")
     prepare.set_defaults(function=command_prepare_readers)
 
     apply_reader = commands.add_parser("apply-reader")
-    apply_reader.add_argument("--out-dir", required=True)
+    apply_reader.add_argument("--out-dir", required=out_dir_required)
     apply_reader.add_argument("--result", required=True)
+    apply_reader.add_argument("--dry-run", action="store_true")
     apply_reader.set_defaults(function=command_apply_reader)
 
     validate = commands.add_parser("validate")
-    validate.add_argument("--out-dir", required=True)
+    validate.add_argument("--out-dir", required=out_dir_required)
     validate.add_argument("--final", action="store_true")
     validate.add_argument("--literature-access-mode", choices=("oa_only", "oa_then_institution", "provided_only"), default="oa_then_institution")
     validate.set_defaults(function=command_validate)
 
     finalize = commands.add_parser("finalize")
-    finalize.add_argument("--out-dir", required=True)
+    finalize.add_argument("--out-dir", required=out_dir_required)
     finalize.add_argument("--keep-debug-state", action="store_true")
     finalize.add_argument("--literature-access-mode", choices=("oa_only", "oa_then_institution", "provided_only"), default="oa_then_institution")
     finalize.set_defaults(function=command_finalize)

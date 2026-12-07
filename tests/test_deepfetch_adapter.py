@@ -3260,7 +3260,7 @@ def test_codex_deepfetch_uses_live_web_in_a_dedicated_full_access_root_session(
     ]
     assert "mcp_servers={}" not in config_values
     assert 'approval_policy="never"' in config_values
-    assert 'model_reasoning_effort="ultra"' in config_values
+    assert 'model_reasoning_effort="high"' in config_values
     assert 'web_search="live"' in config_values
     enabled = {
         argv[index + 1]
@@ -3587,7 +3587,7 @@ else:
         for index, value in enumerate(durable_argv)
         if value == "--config"
     ]
-    assert 'model_reasoning_effort="ultra"' in durable_config_values
+    assert 'model_reasoning_effort="high"' in durable_config_values
     assert durable_argv[durable_argv.index("--model") + 1] == "gpt-6.2-sol"
 
 

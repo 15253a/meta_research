@@ -9,6 +9,7 @@ from meta_research.search_sources import SearchSourceError, SearchSourceRegistry
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import secrets
@@ -35,7 +36,7 @@ from meta_research.codex_runtime import (
     CODEX_REASONING_EFFORT_BINDING,
     CODEX_REASONING_SUMMARY_CONFIG,
     CODEX_DEEPFETCH_MCP_TOOL_TIMEOUT_CONFIG,
-    codex_root_reasoning_preset_config,
+    CODEX_DEEPFETCH_REASONING_EFFORT_CONFIG,
     codex_service_tier_arguments,
 )
 from meta_research.native_guidance import live_native_argv, sealed_native_cli_version
@@ -125,6 +126,7 @@ MAX_DEEPFETCH_FULLTEXT_TOTAL_BYTES = 96 * 1024 * 1024
 DEEPFETCH_PROVIDER_STREAM_MAX_BYTES = 64 * 1024 * 1024
 DEEPFETCH_ACTIVITY_TAIL_MAX_BYTES = 512 * 1024
 DEEPFETCH_ACTIVITY_MAX_EVENTS = 12
+DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV = "META_RESEARCH_DEEPFETCH_PUBLIC_OUTPUT_ROOT"
 _DEEPFETCH_COMPLETION_RULES = (
     "最终 action=finalize 时，completion 描述证据完备性，不是流程是否执行完："
     "complete：papers 非空、每篇均取得全文且 Reader 成功，并且 limitations 为空；"
@@ -148,6 +150,23 @@ def canonical_json(value: object) -> str:
 
 def canonical_hash(value: object) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _callable_accepts_positional_count(fn: object, count: int) -> bool:
+    try:
+        signature = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for parameter in signature.parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= count
 
 
 def _public_deepfetch_activity_event(
@@ -341,7 +360,7 @@ def _public_deepfetch_activity_event(
             cmd_labels = (
                 "正在通过 OpenAlex 检索文献",
                 "OpenAlex 文献检索完成",
-                "OpenAlex 检索受限，正在切换方式",
+                "OpenAlex 命令未成功，正在调整检索方式",
             )
         elif "arxiv.py" in cmd or "export.arxiv.org" in cmd:
             cmd_category = "web_search"
@@ -427,7 +446,7 @@ _DEEPFETCH_PUBLIC_ACTIVITY_LABELS = frozenset(
         ("web_search", "failed", "Web Search 遇到问题"),
         ("web_search", "running", "正在通过 OpenAlex 检索文献"),
         ("web_search", "completed", "OpenAlex 文献检索完成"),
-        ("web_search", "failed", "OpenAlex 检索受限，正在切换方式"),
+        ("web_search", "failed", "OpenAlex 命令未成功，正在调整检索方式"),
         ("web_search", "running", "正在通过 arXiv 检索与核验论文"),
         ("web_search", "completed", "arXiv 文献核验完成"),
         ("web_search", "failed", "arXiv 检索遇到问题"),
@@ -2694,6 +2713,7 @@ class CodexDeepFetchAdapter:
                 phase=f"turn-{turn_number}",
                 output_schema=_deepfetch_output_schema(),
                 timeout_seconds=None,
+                public_root=public_root,
             )
             if checkpoint.native_session_ref is None:
                 # A terminal provider call can establish the native session even
@@ -3025,9 +3045,10 @@ class CodexDeepFetchAdapter:
             if mode == "provided_only"
             else (
                 "外部发现提醒：MCP 目录仅承载宿主台账、全文获取与人机协作操作，不含外部搜索工具；"
-                "请直接使用 Codex 原生 web_search 与 Shell 命令行运行 "
+                "请优先使用稳定低延迟的 Shell 命令行脚本 "
                 f"{self._skill_root / 'scripts' / 'openalex.py'} 与 "
-                f"{self._skill_root / 'scripts' / 'arxiv.py'}，并访问 OpenReview / Crossref 公开接口开展外部发现，"
+                f"{self._skill_root / 'scripts' / 'arxiv.py'} 开展外部检索与论文核验，"
+                "必要时结合 Codex 原生 web_search 与 OpenReview / Crossref 公开接口补充覆盖，"
                 "本地参考笔记线索仅作起点并须经外部检索或下载核验真实论文 ID 与标题。\n"
             )
         )
@@ -3039,8 +3060,12 @@ class CodexDeepFetchAdapter:
             f"deepfetch_skill_root={self._skill_root}\n"
             f"public_output_root={public_root}\n"
             f"private_work_root={private_root}\n"
+            "目录边界：当前工作目录 $PWD 仅用于临时脚本与受权输入材料，严禁当作交付目录；"
+            f"所有台账（papers.json）、fulltext/ 与 summary.md 必须写入 public_output_root={public_root}"
+            f"（宿主同时已注入 {DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV}，省略 --out-dir 时默认写入该目录，"
+            "显式传入不一致的 --out-dir 会立即报错）。\n"
             f"phase=substantive\n{scientific_input}{route}{native_tools_note}"
-            f"最终调用 scripts/papers.py finalize --literature-access-mode {mode}。"
+            f'最终调用 scripts/papers.py finalize --out-dir "{public_root}" --literature-access-mode {mode}。'
         )
 
     def _human_request_resume_prompt(
@@ -3070,8 +3095,12 @@ class CodexDeepFetchAdapter:
                if request.native_session_ref is None else
                f"request_ref={request.request_ref}\nliterature_access_mode={_effective_access_mode(request)}\n"
                f"deepfetch_skill_root={self._skill_root}\npublic_output_root={public_root}\n"
+               "目录边界：当前工作目录 $PWD 仅用于临时脚本与受权输入材料，所有 papers.json、fulltext/ 与 summary.md "
+               f"必须写入 public_output_root={public_root}（已绑定 {DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV}）。\n"
                "沿原已冻结科学输入继续；缺材时读取原准确来源，不取 latest 或从摘要重建。"
-               "先对账已有获取与 Reader，已完成工作不重做。\n" + self._context_reference(request))
+               "先对账已有获取与 Reader，已完成工作不重做。\n"
+               + self._context_reference(request)
+               + f'最终调用 scripts/papers.py finalize --out-dir "{public_root}" --literature-access-mode {_effective_access_mode(request)}。')
         )
 
     def _invoke(
@@ -3082,6 +3111,7 @@ class CodexDeepFetchAdapter:
         phase: str,
         output_schema: dict[str, object] | None = None,
         timeout_seconds: float | None = None,
+        public_root: Path | None = None,
     ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...]]:
         if not self._root_resident_mcp.enabled:
             return self._invoke_with_access(
@@ -3090,6 +3120,7 @@ class CodexDeepFetchAdapter:
                 output_schema=output_schema,
                 timeout_seconds=timeout_seconds,
                 access=None,
+                public_root=public_root,
             )
         try:
             channel_phase = _resident_mcp_phase(request, phase)
@@ -3114,6 +3145,7 @@ class CodexDeepFetchAdapter:
                 output_schema=output_schema,
                 timeout_seconds=timeout_seconds,
                 access=access,
+                public_root=public_root,
             )
         except DeepFetchUnavailable as error:
             if error.durable_outcome != "pending":
@@ -3142,6 +3174,7 @@ class CodexDeepFetchAdapter:
         output_schema: dict[str, object] | None,
         timeout_seconds: float | None,
         access: RootResidentMcpAccess | None,
+        public_root: Path | None = None,
     ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...]]:
         with ExitStack() as external_channels:
             external_mcp_access = None
@@ -3197,6 +3230,7 @@ class CodexDeepFetchAdapter:
                     timeout_seconds=timeout_seconds,
                     access=access,
                     external_mcp_access=external_mcp_access,
+                    public_root=public_root,
                 )
             root_job_ref = request.job_ref or f"{request.run_ref}:direct"
             agent_workspace = self._agent_workspace_for(
@@ -3257,7 +3291,7 @@ class CodexDeepFetchAdapter:
                     "--config",
                     'approval_policy="never"',
                     "--config",
-                    codex_root_reasoning_preset_config(self._model_ref),
+                    CODEX_DEEPFETCH_REASONING_EFFORT_CONFIG,
                     "--config",
                     CODEX_REASONING_SUMMARY_CONFIG,
                     *codex_service_tier_arguments(self._workspace),
@@ -3281,15 +3315,21 @@ class CodexDeepFetchAdapter:
                 else:
                     argv.extend(["resume", request.native_session_ref, "-"])
                 try:
-                    environment = (
-                        semantic_mcp_environment(access.token)
+                    environment: dict[str, str] = (
+                        dict(semantic_mcp_environment(access.token))
                         if access is not None
-                        else None
+                        else {}
                     )
                     if external_mcp_access is not None:
-                        environment = {**(environment or {}), **external_mcp_access.environment()}
+                        environment.update(external_mcp_access.environment())
+                    if public_root is not None:
+                        environment[DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV] = str(public_root)
+                    has_required_env = access is not None or external_mcp_access is not None
                     run_job = getattr(self._runner, "run_job", None)
                     if request.job_ref is not None and callable(run_job):
+                        pass_env = bool(environment) and (
+                            has_required_env or _callable_accepts_positional_count(run_job, 5)
+                        )
                         completed = (
                             run_job(
                                 request.job_ref,
@@ -3298,17 +3338,20 @@ class CodexDeepFetchAdapter:
                                 timeout_seconds,
                                 environment,
                             )
-                            if environment is not None
+                            if pass_env
                             else run_job(
                                 request.job_ref, argv, prompt, timeout_seconds
                             )
                         )
                     else:
+                        pass_env = bool(environment) and (
+                            has_required_env or _callable_accepts_positional_count(self._runner, 4)
+                        )
                         completed = (
                             self._runner(
                                 argv, prompt, timeout_seconds, environment
                             )
-                            if environment is not None
+                            if pass_env
                             else self._runner(argv, prompt, timeout_seconds)
                         )
                 except _ProcessStopped as error:
@@ -3377,6 +3420,7 @@ class CodexDeepFetchAdapter:
         timeout_seconds: float | None,
         access: RootResidentMcpAccess | None = None,
         external_mcp_access: ExternalMcpAccess | None = None,
+        public_root: Path | None = None,
     ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...]]:
         """Reconcile one logical provider operation across daemon Attempts."""
 
@@ -3409,6 +3453,7 @@ class CodexDeepFetchAdapter:
                 transport_key=transport_key,
                 access=access,
                 external_mcp_access=external_mcp_access,
+                public_root=public_root,
             )
             trace_parts.append(outcome[2])
             if outcome[0] == "completed":
@@ -3454,6 +3499,7 @@ class CodexDeepFetchAdapter:
         transport_key: bytes,
         access: RootResidentMcpAccess | None = None,
         external_mcp_access: ExternalMcpAccess | None = None,
+        public_root: Path | None = None,
     ) -> tuple[str, dict[str, object] | None, str, str | None]:
         directory.mkdir(parents=True, exist_ok=True)
         invocation_path = directory / "invocation.json"
@@ -3626,7 +3672,12 @@ class CodexDeepFetchAdapter:
                 environment = semantic_mcp_environment(access.token) if access is not None else {}
                 if external_mcp_access is not None:
                     environment.update(external_mcp_access.environment())
-                if environment:
+                if public_root is not None:
+                    environment[DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV] = str(public_root)
+                has_required_env = access is not None or external_mcp_access is not None
+                if environment and (
+                    has_required_env or _callable_accepts_positional_count(durable_job, 8)
+                ):
                     durable_arguments = (
                         *durable_arguments,
                         environment,
@@ -3719,7 +3770,7 @@ class CodexDeepFetchAdapter:
             "--config",
             'approval_policy="never"',
             "--config",
-            codex_root_reasoning_preset_config(self._model_ref),
+            CODEX_DEEPFETCH_REASONING_EFFORT_CONFIG,
             "--config",
             CODEX_REASONING_SUMMARY_CONFIG,
             *codex_service_tier_arguments(self._workspace),
@@ -4493,6 +4544,7 @@ def _run_exact_papers_validator(skill_root: Path, public_root: Path, *, literatu
                 "--literature-access-mode", literature_access_mode,
             ],
             cwd=skill_root,
+            env={**os.environ, DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV: str(public_root)},
             text=True,
             capture_output=True,
             check=False,
