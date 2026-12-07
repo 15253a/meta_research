@@ -1150,7 +1150,8 @@ def _root_agent_acquisition_operations(
                 "Acquisition Session. Provider, route, Session and private storage "
                 "are selected by the server. New or waiting batches require a configured Provider; "
                 "otherwise acquisition_provider_unavailable is returned. An already recorded result "
-                "can still be replayed without a Provider; effects.reconcile never invokes one."
+                "can still be replayed without a Provider; effects.reconcile never invokes one "
+                "and returns status='running' while an active batch is still executing."
             ),
             input_schema=_root_acquisition_request_input_schema(),
             output_schema=_root_acquisition_output_schema(),
@@ -1223,13 +1224,18 @@ def _reconcile_root_agent_acquisition(
     request_id = _root_agent_acquisition_request_id(effect_key)
     try:
         execution = owner.query_acquisition_request(session_ref, request_id)
+        row_status = (
+            owner.query_acquisition_request_status(session_ref, request_id)
+            if execution is None and hasattr(owner, "query_acquisition_request_status")
+            else None
+        )
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
     if execution is None:
         return {
             "effect_id": effect_id,
             "request_id": request_id,
-            "status": "unknown_outcome",
+            "status": "running" if row_status == "running" else "unknown_outcome",
         }
     return _root_agent_acquisition_result(
         effect_id=effect_id,
@@ -2969,6 +2975,7 @@ def _root_acquisition_output_schema() -> dict[str, object]:
                     "partial",
                     "waiting_user",
                     "missing",
+                    "running",
                     "unknown_outcome",
                 )
             ),

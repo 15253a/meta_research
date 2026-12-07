@@ -33,6 +33,7 @@ from meta_research.codex_runtime import (
     CODEX_MODEL_REF,
     CODEX_REASONING_EFFORT_BINDING,
     CODEX_REASONING_SUMMARY_CONFIG,
+    CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG,
     codex_root_reasoning_preset_config,
     codex_service_tier_arguments,
 )
@@ -2550,7 +2551,7 @@ class CodexDeepFetchAdapter:
                         "effect_id": effect_id,
                     },
                 )
-                if execution.get("status") == "unknown_outcome":
+                if execution.get("status") in {"unknown_outcome", "running"}:
                     raise DeepFetchUnavailable("deepfetch_provider_reconciliation_pending")
                 if execution.get("status") == "waiting_user" or (
                     isinstance(execution.get("results"), list)
@@ -2608,7 +2609,7 @@ class CodexDeepFetchAdapter:
                         "effect_id": effect_id,
                     },
                 )
-                if execution.get("status") == "unknown_outcome":
+                if execution.get("status") in {"unknown_outcome", "running"}:
                     raise DeepFetchUnavailable(
                         "deepfetch_provider_reconciliation_pending"
                     )
@@ -2765,6 +2766,16 @@ class CodexDeepFetchAdapter:
             route = ("仅核实和阅读 accepted_material_bindings 与 mounted_material_references 内提供的材料"
                      "（宿主机只读路径可直读）；不进行外部发现，"
                      "不调用 OpenReview、OpenAlex、Web 或补充来源，不伪造 Web 成功、发现维度或主动检索耗时。\n")
+        native_tools_note = (
+            ""
+            if mode == "provided_only"
+            else (
+                "外部发现提醒：MCP 目录仅承载宿主台账、全文获取与人机协作操作，不含外部搜索工具；"
+                "请直接使用 Codex 原生 web_search 与 Shell 命令行运行 "
+                f"{self._skill_root / 'scripts' / 'openalex.py'} 及访问 OpenReview / arXiv 公开接口开展外部发现，"
+                "本地参考笔记线索仅作起点并须经外部检索或下载核验真实论文 ID 与标题。\n"
+            )
+        )
         return (
             "你是 DeepFetch v4 main agent。以下内联的是本次正式安装的完整 Skill；无需重复读取正文，"
             "长参考按 Skill 指定时机从 deepfetch_skill_root 读取。\n"
@@ -2773,7 +2784,7 @@ class CodexDeepFetchAdapter:
             f"deepfetch_skill_root={self._skill_root}\n"
             f"public_output_root={public_root}\n"
             f"private_work_root={private_root}\n"
-            f"phase=substantive\n{scientific_input}{route}"
+            f"phase=substantive\n{scientific_input}{route}{native_tools_note}"
             f"最终调用 scripts/papers.py finalize --literature-access-mode {mode}。"
         )
 
@@ -2981,6 +2992,8 @@ class CodexDeepFetchAdapter:
                             "--config",
                             "mcp_servers.meta_research."
                             'default_tools_approval_mode="approve"',
+                            "--config",
+                            CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG,
                         )
                         if access is not None
                         else ()
@@ -3441,6 +3454,8 @@ class CodexDeepFetchAdapter:
                     "--config",
                     "mcp_servers.meta_research."
                     'default_tools_approval_mode="approve"',
+                    "--config",
+                    CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG,
                 )
                 if mcp_url is not None
                 else ()

@@ -1182,6 +1182,12 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         request_id: str,
     ) -> AcquisitionBatchExecution | None: ...
 
+    def query_acquisition_request_status(
+        self,
+        session_ref: str,
+        request_id: str,
+    ) -> str | None: ...
+
     def query_acquisition_execution(
         self,
         session_ref: str,
@@ -13540,6 +13546,29 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 },
             )
         return execution
+
+    def query_acquisition_request_status(
+        self,
+        session_ref: str,
+        request_id: str,
+    ) -> str | None:
+        """Return the durable row status (e.g. 'running') without invoking a Provider."""
+
+        if not session_ref or not request_id:
+            raise OwnerConflict("acquisition_request_query_invalid")
+        with self._database.read() as connection:
+            request_row = connection.execute(
+                text(
+                    "SELECT session_ref, status FROM ar_acquisition_requests "
+                    "WHERE request_id = :request_id"
+                ),
+                {"request_id": request_id},
+            ).first()
+        if request_row is None:
+            return None
+        if request_row.session_ref != session_ref:
+            raise OwnerConflict("acquisition_request_identity_conflict")
+        return str(request_row.status)
 
     def query_acquisition_execution(
         self,

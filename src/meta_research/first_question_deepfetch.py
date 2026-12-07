@@ -111,7 +111,7 @@ class FirstQuestionDeepFetchWorker:
                     session = self._agent_runtime.query_acquisition_session(
                         session_ref=request.acquisition_session_ref
                     )
-                    if session is not None and session.status in {"waiting_user", "probing"}:
+                    if session is not None and session.status in {"waiting_user", "probing", "acquiring", "ready"}:
                         blocked_request_refs.add(request.request_ref)
                         continue
                 if error.code in {

@@ -71,6 +71,8 @@ CODEX_FEATURE_INVENTORY_TIMEOUT_SECONDS = 2.0
 ACQUISITION_SYSTEM_PROMPT = (
     "你负责指定文献的获取与文件核实。按本请求明确的访问模式、论文线索、保存位置和必要身份工作。"
     "使用实际获取工具，逐篇交付真实状态、准确路径、格式与失败原因；获取成功不代表科学理解。"
+    "除内置下载脚本外，在当前访问模式允许范围内可直接使用原生 Shell 联网下载与文件校验命令"
+    "（如 curl 与 Python PDF 核验），不受限于 MCP 目录。"
     "复用持久工作区及已验证路径，当前权限仍须有效；仅修复失效环节。"
     "需要人协助时调用 human_request.open 发出请求，以正式回执确认投递；"
     "收到回应后先沿原 effect_id 调用 effects.reconcile(operation_id='human_request.open', effect_id=...) 对账、读取回应再接续。"
@@ -80,10 +82,13 @@ ACQUISITION_SYSTEM_PROMPT = (
 DEEPFETCH_SYSTEM_PROMPT = (
     "你负责 DeepFetch v4 文献证据梳理。按宿主确认的 literature_access_mode、请求范围与内联 Skill 自主完成发现、"
     "台账维护（scripts/papers.py）、全文获取（agent_runtime.acquisition.request）、独立 Reader 分派与 summary.md 综合。"
+    "外部论文发现默认通过 Codex 原生 web_search 与 Shell 命令行（如 scripts/openalex.py、arXiv/OpenReview 公开接口）执行，"
+    "不属于 MCP 工具；只要不是 provided_only 模式，严禁因 tools.catalog.page 未列出搜索工具而跳过外部联网发现。"
     "区分元数据线索、已获取未读、Reader 完成理解与暂定推断；不越过独立 Reader 伪造全文结论，不擅自建题。"
     "遇到登录、验证码或缺失条件阻断必须挂起整会话时，调用 human_request.open 求助并立即让出控制权；"
     "human_request.open 或 agent_runtime.acquisition.request 等有副作用调用超时或结果未知时，"
-    "一律沿原 effect_id 调用 effects.reconcile 核实，不盲目重发。"
+    "一律沿原 effect_id 调用 effects.reconcile 核实（若返回 running 表示后台仍在获取，"
+    "应短暂等待后再对账，切勿直接按 0 全文放弃），不盲目重发。"
     "仅在权限与证据完全具备时标记 complete；存在缺口、未读或 pending Reader 时如实标记 limited 或 honest_empty。"
 )
 

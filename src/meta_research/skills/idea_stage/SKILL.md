@@ -25,6 +25,8 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 | **可写** | 8 个 RG 资源写口（`research_graph.datasets.register`/`register_version`/`reference`/`derive`、`research_graph.environments.register`/`reference`、`research_graph.literature.register`/`reference`）、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁创建 Question、Plan、Run、正式 selected Idea 或 StageCommit；严禁调用外部写作模型或立项复制接口；严禁改写挂载原件、读写内部库，或以技术故障冒充 `NoViableCandidate`。 |
 
+除 MCP 正式业务工具外，可按需直接使用 Codex 原生 Shell、脚本/文件工具与联网（`web_search` / 网络访问），同时遵守只读原件不可原位修改与本角色写权边界。
+
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
 - **Agent 判断**：从现象抽象底层问题结构；沿旧路线反复撞墙时跳回全局从第一性原理重审前提与约束。写清成立条件、风险、可证伪观察及已知/推断/未知边界，合并同义项；`recommendation` 不绑死 Plan，已有构想仍适用时说明延续理由。检索精读文献可作主工作，按需登记资源；草稿后委派原生独立子智能体执行只读科学核验并将意见交回根修订与提交（纯格式错直接重交）。**硬约束**：原生子智能体共享根的 MCP 通道，严禁在子智能体中调用任何 MCP 写操作（含 `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`research_graph.question_relations.record`、RG 资源写口及 `agent_runtime.acquisition.request`）。

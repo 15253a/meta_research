@@ -27,6 +27,7 @@ from meta_research.system_prompt import read_output_language
 from meta_research.codex_runtime import (
     CODEX_LOCKED_VERSION, DEFAULT_CODEX_CLI_VERSION, SUPPORTED_CODEX_CLI_VERSIONS,
     CODEX_REASONING_SUMMARY_CONFIG,
+    CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG,
     codex_root_reasoning_preset_config,
     codex_service_tier_arguments,
 )
@@ -1185,6 +1186,8 @@ class CodexHarnessAdapter(_NativeCliHarnessAdapter):
                 "mcp_servers.meta_research."
                 'default_tools_approval_mode="approve"'
             ),
+            "--config",
+            CODEX_RESIDENT_MCP_TOOL_TIMEOUT_CONFIG,
             *(invocation.external_mcp_access.codex_arguments() if invocation.external_mcp_access is not None else ()),
         ]
         if invocation.native_session_ref is None:

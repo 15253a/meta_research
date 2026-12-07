@@ -4,7 +4,7 @@
 
 ## 1. Acquisition 子代理
 
-- **入口与幂等恢复**：主智能体通过原生 MCP `tools.call` 调用 `operation_id="agent_runtime.acquisition.request"`（禁止旧式自定义 `action=acquire` 文本外壳）派发获取请求，并显式携带稳定 `effect_id`。若调用返回超时或结果未知，必须使用相同 `effect_id` 与 `operation_id="agent_runtime.acquisition.request"` 调用 `effects.reconcile` 查清真实结果，禁止直接重复下单。
+- **入口与幂等恢复**：主智能体通过原生 MCP `tools.call` 调用 `operation_id="agent_runtime.acquisition.request"`（禁止旧式自定义 `action=acquire` 文本外壳）派发获取请求，并显式携带稳定 `effect_id`。若调用返回超时或结果未知，必须使用相同 `effect_id` 与 `operation_id="agent_runtime.acquisition.request"` 调用 `effects.reconcile` 查清真实结果，禁止直接重复下单；若对账返回 `status="running"` 表示后台仍在获取，应短暂等待后再用同一 `effect_id` 对账。
 - **结构化请求字段**：
 
 ```json

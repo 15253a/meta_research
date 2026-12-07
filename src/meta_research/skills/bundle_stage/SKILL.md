@@ -22,11 +22,13 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 | :--- | :--- |
 | **可读（26 项）** | `tools.catalog.page`、`tools.contracts.read`、`effects.reconcile`、`advancement_engine.research_time.read`、`human_interaction.read`（`materials` 首页 8 条按页续读）、`human_guidance.read`；RG 只读（`questions.page`/`question_history.read`/`question_relations.read`、`baselines.*`、`formal_results.read`/`target_formal_results.read`、`datasets.*`、`environments.*`、`literature.*`、`quest_goal.read`）；RM 与工作区（`content.read`、`stage_context.read`、`creation_basis.read`、`research_notes.read`、`assets.page`/`.lifecycle`、挂载目录与 3 轮工作区）。 |
 | **可写（14 项）** | `research_memory.assets.intake`、RG 写口（`datasets.register`/`register_version`/`reference`/`derive`、`environments.register`/`reference`、`literature.register`/`reference`、`question_relations.record`、`quest_goal.evolve`）、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
-| **严禁** | 严禁替未安排 gap 虚构 Target；严禁把工作区临时路径充当冻结输入；严禁在途未结时封口；严禁篡改 Plan/Commit，或调外部写作模型、Target 进度观察与立项复制接口。 |
+| **严禁** | 严禁替未安排 gap 虚构 Target、把工作区临时路径当冻结输入、在途未结时封口、篡改 Plan/Commit，或调外部写作模型、Target 进度观察与立项复制接口。 |
+
+除 MCP 正式业务工具外，可按需直接使用 Codex 原生 Shell、脚本/文件工具与联网（`web_search` / 网络访问），同时遵守只读原件不可原位修改与本角色写权边界。
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
-- **Agent 判断**：围绕 Brief 责任与独立执行/复现边界多对多拆分 Target（支持多 Run 对照），填 `risk_class`（`normal | high`）与 `candidate.implementation_revision_ref`（键必传，值为 `null` 或精确指纹）。Target 结算后决定追加、重规划或封口：**工程排障、等人类答复、技术阻塞与负结果均如实处理；仅科学依据要求改变冻结 Plan 承诺时走 `replan_required`**。`SemanticBarrier` 不可进 `requires_accepted_labels`，其下游未启动依赖会自动撤回。正式 `TargetCommit` 接纳后整理登记可复用资源并读回确认；后续新 Question 线索写入 `notes` 交 Reasoning 判断。按复杂度与风险自主决定是否委派原生只读子智能体核验 Target 输出与指标语义；**原生子智能体共享根通道、无系统写隔离，严禁调用任何 MCP 写口**（`human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`research_graph.question_relations.record`、`agent_runtime.acquisition.request` 与 RG 资源写口）。
+- **Agent 判断**：围绕 Brief 与独立执行/复现边界拆分 Target（支持多 Run 对照），填 `risk_class`（`normal | high`）与 `candidate.implementation_revision_ref`（键必传，值为 `null` 或精确指纹）。Target 结算后决定追加、重规划或封口：**工程排障、等人类答复、技术阻塞与负结果均如实处理；仅科学依据要求改变冻结 Plan 承诺时走 `replan_required`**。`SemanticBarrier` 不可进 `requires_accepted_labels`，其下游未启动依赖会自动撤回。正式 `TargetCommit` 后登记可复用资源并读回确认；后续新 Question 线索写入 `notes` 交 Reasoning。按需委派原生只读子智能体核验输出与指标；**原生子智能体共享根通道、无写隔离，严禁调任何 MCP 写口**（`human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`research_graph.question_relations.record`、`agent_runtime.acquisition.request` 与 RG 写口）。
 - **系统判断**：仅守 3 底线（合法 Brief 映射、DAG 无环、封口无在途）；执行后计算代码指纹、协调派发并确定性建 `BundleReport`。
 
 ## 4. 关键路由与输出合同直链

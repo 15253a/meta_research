@@ -23,6 +23,8 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 | **可写（4 项）** | `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁直接向研究图谱登记资产或问题关系、调用研究记忆入库、阶段上下文读取、工作区材料复制或立项复制接口；严禁改写冻结输入或编造未执行结果（留存产物走 `outputs/result.json`）。 |
 
+除 MCP 正式业务工具外，可按需直接使用 Codex 原生 Shell、脚本/文件工具与联网（`web_search` / 网络访问），同时遵守只读原件不可原位修改与本角色写权边界。
+
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
 - **Agent 判断**：按科学边界拆分 `formal_runs`，在 `outputs/analysis/research-note.md` 开头写清摘要、认识、局限与新线索；声明复用或新 `baseline_forward_contract`。长任务用 `agent_runtime.target_run.progress` 增量观察，可委派原生子智能体按文件并行。初始 `result_schema` 仅作引导；未测量指标保留 `null`，无指标协议在 `evaluations[]` 写非空 `summary` 或核查产物；按 6 角色列 `retained_artifacts` 并交三类候选。工程阻塞做完独立工作后调 `human_request.open` 交回等待；仅科学前提障碍交 `semantic_barrier`。交卷前按复杂度与风险自主决定是否派原生子智能体只读核验 `outputs/result.json` 与原始输出；**原生子智能体共享根通道、无系统写隔离，严禁调用任何 MCP 写口**（`human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request` 与 `assistant.content.generate`）。

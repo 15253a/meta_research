@@ -6,7 +6,8 @@
 
 脚本位于本 Skill 目录下的 `scripts/`（所有脚本均须设置 `LIT_DL_CONFIG_DIR=<provider_state_dir>/nature-downloader-config`）：
 
-- **主批量下载器**：`scripts/batch_download.mjs`（需环境变量代理时用 `scripts/run_batch_download.py`）。支持 `--dois`、`--title`、`--pdf-url`、`--topic` 与 `--out <dir>`，**必须二选一传入 `--no-si` 或 `--si`**（DeepFetch 绑定请求一律传 `--no-si`）；`oa_only` 模式必传 `--no-institutional-access`，可选 `--route`、`--open-access`、`--source-url`、`--proxy`。
+- **主批量下载器**：环境存在 `HTTP_PROXY` / `HTTPS_PROXY` 时必须调用 `scripts/run_batch_download.py`（自动启用 Node `--use-env-proxy`），勿直接裸跑 `batch_download.mjs`。支持 `--dois`、`--title`、`--pdf-url`、`--topic` 与 `--out <dir>`，**必须二选一传入 `--no-si` 或 `--si`**（DeepFetch 绑定请求一律传 `--no-si`）；`oa_only` 模式必传 `--no-institutional-access`，可选 `--route`、`--open-access`、`--source-url`、`--proxy`。
+- **原生 Shell 下载与快速回退**：在当前访问模式允许范围内，原生 Shell 联网下载与本地校验命令（如 `curl --connect-timeout 15 --max-time 60`、`file`、Python PDF 校验）均可直接使用，不受限于 MCP 目录。对 `arxiv.org`、OpenReview、PMC 等已知直接 OA PDF 链接，优先走轻量快速下载与文件头/文本核验；批量脚本遇超时或失败时应立即回退至直接 OA 传输，避免单批拖满调用超时。
 - **配置与健康检查**：`scripts/configure_school.py`（`preset | url | show | health`）与 `scripts/configure_credentials.py`（`set | show`）。
 - **CDP 浏览器传输（仅受权机构页面直取失败时）**：`scripts/direct_cdp_proxy.mjs`、`scripts/browser_pdf_downloader.mjs`、`scripts/browser_cdp_stream_downloader.mjs`（均支持 `--help` / `-h`，单文件默认上限 `--max-bytes 33554432`，即 32 MiB）。
 - **`preflight` 阶段输出**：返回 `{"status": "ready|waiting_user|unavailable", "browser_context_ref": "<str|null>", "reason_code": "<str|null>", "evidence": {"configuration_health": "...", "browser_control": "...", "authorized_resource": "..."}}`。`ready` 时 `browser_context_ref` 必须非空；`oa_only` 与 `provided_only` 无需机构浏览器预检。
