@@ -574,13 +574,29 @@ export function QuestCreationWorkbench({
     timeoutMs: number | null = 190_000,
   ): Promise<QuestCreationView> => {
     const deadline = timeoutMs === null ? null : Date.now() + timeoutMs;
+    let consecutiveFailures = 0;
     while (
       mountedRef.current &&
       (deadline === null || Date.now() < deadline)
     ) {
-      const latest = normalizeQuestCreationView(
-        await fetchQuestCreation(initializationId),
-      );
+      let latest: NormalizedQuestCreationView;
+      try {
+        latest = normalizeQuestCreationView(
+          await fetchQuestCreation(initializationId),
+        );
+        consecutiveFailures = 0;
+      } catch (caught) {
+        const transient = caught instanceof ProductError && (
+          caught.code === "network_unavailable"
+          || /^quest_initialization_unavailable:(502|503|504)$/.test(caught.code)
+        );
+        if (!transient || consecutiveFailures >= 12) {
+          throw caught;
+        }
+        consecutiveFailures += 1;
+        await delay(Math.min(5000, 1000 * consecutiveFailures));
+        continue;
+      }
       if (!mountedRef.current) throw new ProductError("quest_initialization_poll_cancelled");
       applyView(latest, { notify: false });
       if (complete(latest)) return latest;
@@ -2544,6 +2560,17 @@ function previewStatusRank(
   return ["current", "stale", "consumed"].indexOf(status);
 }
 
+function maxNullableMetric(
+  previous?: number | null,
+  next?: number | null,
+): number | null {
+  const prevValue = typeof previous === "number" && Number.isFinite(previous) ? previous : null;
+  const nextValue = typeof next === "number" && Number.isFinite(next) ? next : null;
+  if (prevValue === null) return nextValue;
+  if (nextValue === null) return prevValue;
+  return Math.max(prevValue, nextValue);
+}
+
 function preserveMonotonicDeepFetchEvents(
   previous: NormalizedQuestCreationView | null,
   next: NormalizedQuestCreationView,
@@ -2562,15 +2589,31 @@ function preserveMonotonicDeepFetchEvents(
   }
   const prevEvents = prevFetch.recent_events ?? [];
   const nextEvents = nextFetch.recent_events ?? [];
-  if (!prevEvents.length) return next;
   const prevLast = prevEvents.at(-1)?.sequence ?? -1;
   const nextLast = nextEvents.at(-1)?.sequence ?? -1;
-  if (nextLast >= prevLast) return next;
+  const keepPrevEvents = prevEvents.length > 0 && nextLast < prevLast;
+  const lastActivityAt = maxNullableMetric(prevFetch.last_activity_at, nextFetch.last_activity_at);
+  const lastStdoutAt = maxNullableMetric(prevFetch.last_stdout_at, nextFetch.last_stdout_at);
+  const heartbeatAt = maxNullableMetric(prevFetch.heartbeat_at, nextFetch.heartbeat_at);
+  const stdoutBytes = maxNullableMetric(prevFetch.stdout_bytes, nextFetch.stdout_bytes);
+  if (
+    !keepPrevEvents &&
+    lastActivityAt === (nextFetch.last_activity_at ?? null) &&
+    lastStdoutAt === (nextFetch.last_stdout_at ?? null) &&
+    heartbeatAt === (nextFetch.heartbeat_at ?? null) &&
+    stdoutBytes === (nextFetch.stdout_bytes ?? null)
+  ) {
+    return next;
+  }
   return {
     ...next,
     deepfetch: {
       ...nextFetch,
-      recent_events: prevEvents,
+      recent_events: keepPrevEvents ? prevEvents : nextEvents,
+      last_activity_at: lastActivityAt,
+      last_stdout_at: lastStdoutAt,
+      heartbeat_at: heartbeatAt,
+      stdout_bytes: stdoutBytes,
     },
   };
 }
@@ -2879,6 +2922,9 @@ function messageFor(code: string): string {
     idempotency_conflict: "该操作的重试内容与原请求不一致，已安全停止。",
     compute_device_selection_stale: "本机设备快照已变化，请重新检测并选择。",
     host_compute_unavailable: "本机计算 Provider 当前不可用。",
+    network_unavailable: "与后台服务连接暂时中断，可稍候或点击刷新重试。当前 durable 草案与已接纳事实不会回滚。",
+    invalid_server_response: "服务返回了不完整的数据，请稍后重试。当前 durable 草案与已接纳事实不会回滚。",
+    quest_initialization_not_found: "未找到该创建草稿记录，请刷新页面或重新打开创建弹窗。",
     quest_initialization_poll_timeout: "后台操作仍未收敛；可以关闭窗口，稍后从同一入口恢复。",
   };
   return messages[code] ?? `操作未完成（${code}）。当前 durable 草案与已接纳事实不会回滚。`;

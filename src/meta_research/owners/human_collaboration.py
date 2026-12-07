@@ -12978,6 +12978,10 @@ def _public_deepfetch(
         "recent_events": (
             [] if run is None else list(run.recent_activity_events)
         ),
+        "last_activity_at": None if run is None else run.last_activity_at,
+        "last_stdout_at": None if run is None else run.last_stdout_at,
+        "heartbeat_at": None if run is None else run.heartbeat_at,
+        "stdout_bytes": None if run is None else run.stdout_bytes,
         "freshness": "current" if basis_current else "stale",
         "authorization_receipt": AcceptanceReceipt(
             issuer=HC_OWNER,

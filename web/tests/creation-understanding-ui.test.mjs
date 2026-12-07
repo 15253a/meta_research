@@ -305,7 +305,7 @@ test("FirstQuestionProgress failureBannerDetails merges notice and failure into 
 
 test("mergeDeepFetchLedger stays reference-stable when evicted or >60 events do not alter the visible window", () => {
   const { normalizeDeepFetchEvents, mergeDeepFetchLedger } = loadDeclarations(
-    "../src/FirstQuestionProgress.tsx",
+    "../src/deepfetchActivity.ts",
     ["MAX_DEEPFETCH_DISPLAY_EVENTS", "normalizeDeepFetchEvents", "mergeDeepFetchLedger"],
   );
   const events65 = Array.from({ length: 65 }, (_, i) => ({

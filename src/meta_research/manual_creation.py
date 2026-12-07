@@ -4648,6 +4648,26 @@ class ManualQuestionCreation:
                             if deepfetch_run is None
                             else list(deepfetch_run.recent_activity_events)
                         ),
+                        "last_activity_at": (
+                            None
+                            if deepfetch_run is None
+                            else deepfetch_run.last_activity_at
+                        ),
+                        "last_stdout_at": (
+                            None
+                            if deepfetch_run is None
+                            else deepfetch_run.last_stdout_at
+                        ),
+                        "heartbeat_at": (
+                            None
+                            if deepfetch_run is None
+                            else deepfetch_run.heartbeat_at
+                        ),
+                        "stdout_bytes": (
+                            None
+                            if deepfetch_run is None
+                            else deepfetch_run.stdout_bytes
+                        ),
                         "run": (
                             None
                             if deepfetch_run is None

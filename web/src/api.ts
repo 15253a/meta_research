@@ -539,6 +539,10 @@ export type DeepFetchProjection = {
     | "cancelled";
   progress: { completed: number; total: number };
   recent_events: DeepFetchActivityEvent[];
+  last_activity_at?: number | null;
+  last_stdout_at?: number | null;
+  heartbeat_at?: number | null;
+  stdout_bytes?: number | null;
   freshness: "current" | "stale";
   authorization_receipt: Extract<ReceiptState, { status: "accepted" }>;
   run: DeepFetchRun | null;
@@ -926,6 +930,10 @@ export type ManualQuestionCreationRawView = {
       started_at?: number | null;
       updated_at?: number | null;
       recent_events?: DeepFetchActivityEvent[];
+      last_activity_at?: number | null;
+      last_stdout_at?: number | null;
+      heartbeat_at?: number | null;
+      stdout_bytes?: number | null;
       snapshot_ref: string | null;
       literature_snapshot?: null | {
         snapshot_ref?: string;
@@ -2056,6 +2064,10 @@ export function adaptManualQuestionCreation(
         updated_at: rawDeepFetch.updated_at ?? null,
         phase: rawDeepFetch.status === "accepting" ? "整理并接纳检索结果" : undefined,
         recent_events: rawDeepFetch.recent_events ?? [],
+        last_activity_at: rawDeepFetch.last_activity_at ?? null,
+        last_stdout_at: rawDeepFetch.last_stdout_at ?? null,
+        heartbeat_at: rawDeepFetch.heartbeat_at ?? null,
+        stdout_bytes: rawDeepFetch.stdout_bytes ?? null,
         receipt: adaptManualReceipt(
           rawDeepFetch.literature_snapshot?.receipt
             ?? labels.research_receipt
@@ -3998,11 +4010,39 @@ export function startNewIntentSession(initializationId: string): Promise<QuestCr
   );
 }
 
+async function _safeFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch (error) {
+    if (
+      (error instanceof DOMException && error.name === "AbortError") ||
+      (error &&
+        typeof error === "object" &&
+        "name" in error &&
+        (error as { name?: unknown }).name === "AbortError")
+    ) {
+      throw error;
+    }
+    throw new ProductError("network_unavailable");
+  }
+}
+
+async function _safeJson<T>(response: Response): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new ProductError("invalid_server_response");
+  }
+}
+
 export async function fetchQuestCreation(
   initializationId: string,
   signal?: AbortSignal,
 ): Promise<QuestCreationView> {
-  const response = await fetch(
+  const response = await _safeFetch(
     `/api/v1/quest-initializations/${initializationId}`,
     {
       credentials: "same-origin",
@@ -4013,7 +4053,7 @@ export async function fetchQuestCreation(
   if (!response.ok) {
     throw new ProductError(`quest_initialization_unavailable:${response.status}`);
   }
-  return (await response.json()) as QuestCreationView;
+  return await _safeJson<QuestCreationView>(response);
 }
 
 export function confirmQuest(
@@ -4041,7 +4081,7 @@ export function cancelQuest(creation: QuestCreationView): Promise<QuestCreationV
 }
 
 async function readJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(path, {
+  const response = await _safeFetch(path, {
     credentials: "same-origin",
     headers: { Accept: "application/json" },
     signal,
@@ -4049,7 +4089,7 @@ async function readJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   if (!response.ok) {
     throw new ProductError(`request_failed:${response.status}`);
   }
-  return (await response.json()) as T;
+  return await _safeJson<T>(response);
 }
 
 export async function writeJson<T>(
@@ -4074,7 +4114,7 @@ export async function writeJson<T>(
     options?.idempotencyScope,
   );
   options?.onReserved?.(pendingWrite);
-  const response = await fetch(path, {
+  const response = await _safeFetch(path, {
     method,
     credentials: "same-origin",
     headers: {
@@ -4100,7 +4140,7 @@ export async function writeJson<T>(
     }
     throw new ProductError(code, details, response.status);
   }
-  const payload = (await response.json()) as T;
+  const payload = await _safeJson<T>(response);
   if (options?.retainPending(payload)) await options.onRetained(payload, pendingWrite);
   else pendingWrite.clear();
   return payload;
@@ -4545,6 +4585,36 @@ function isPermanentScopedAssetIntakeRejection(error: unknown): boolean {
   ]).has(error.code);
 }
 
+function fallbackFingerprint(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}_${input.length.toString(16)}`;
+}
+
+function fallbackUuid(): string {
+  const cryptoObj = globalThis.crypto;
+  if (typeof cryptoObj?.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof cryptoObj?.getRandomValues === "function") {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 async function reserveIdempotencyKey(
   method: string,
   path: string,
@@ -4554,14 +4624,20 @@ async function reserveIdempotencyKey(
   const fingerprintInput = scopeIdentity
     ? `${method}\n${path}\n${scopeIdentity}\n${bodyJson}`
     : `${method}\n${path}\n${bodyJson}`;
-  const bytes = new TextEncoder().encode(fingerprintInput);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  const fingerprint = Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
+  let fingerprint: string;
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle && typeof subtle.digest === "function") {
+    const bytes = new TextEncoder().encode(fingerprintInput);
+    const digest = await subtle.digest("SHA-256", bytes);
+    fingerprint = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+  } else {
+    fingerprint = fallbackFingerprint(fingerprintInput);
+  }
   const slot = `meta_research_pending_write:${fingerprint}`;
   const existing = inMemoryPendingWrites.get(slot) ?? readSessionValue(slot);
-  const key = existing ?? crypto.randomUUID();
+  const key = existing ?? fallbackUuid();
   inMemoryPendingWrites.set(slot, key);
   writeSessionValue(slot, key);
   return {
@@ -5671,7 +5747,13 @@ function readCookie(name: string): string | null {
     .split(";")
     .map((item) => item.trim())
     .find((item) => item.startsWith(prefix));
-  return value ? decodeURIComponent(value.slice(prefix.length)) : null;
+  if (!value) return null;
+  const raw = value.slice(prefix.length);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 export function followProjection(

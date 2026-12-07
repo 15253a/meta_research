@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import logging
 import os
@@ -180,6 +181,15 @@ def _public_deepfetch_activity_event(
             "status": "completed",
             "label": "DeepFetch 当前检索轮次已完成",
         }
+    if event_type == "error":
+        if "reconnect" in str(value.get("message") or "").lower():
+            return {
+                "sequence": sequence,
+                "category": "session",
+                "status": "running",
+                "label": "上游连接波动，正在自动重连",
+            }
+        return None
     if event_type not in {"item.started", "item.completed"}:
         return None
     item = value.get("item")
@@ -263,18 +273,129 @@ def _public_deepfetch_activity_event(
                 else "Web 资料读取完成"
             ),
         }
+    if item_type == "reasoning":
+        return {
+            "sequence": sequence,
+            "category": "analysis",
+            "status": status,
+            "label": (
+                "正在分析与规划下一步"
+                if started
+                else "分析推理遇到问题"
+                if failed
+                else "分析推理已完成"
+            ),
+        }
+    if item_type == "collab_tool_call":
+        tool_name = item.get("tool")
+        collab_labels = {
+            "spawn_agent": (
+                "正在分派独立阅读子任务",
+                "已分派独立阅读子任务",
+                "分派独立阅读子任务遇到问题",
+            ),
+            "wait": (
+                "正在等待独立阅读子任务完成",
+                "独立阅读子任务已返回结果",
+                "等待独立阅读子任务遇到问题",
+            ),
+            "wait_agent": (
+                "正在等待独立阅读子任务完成",
+                "独立阅读子任务已返回结果",
+                "等待独立阅读子任务遇到问题",
+            ),
+            "send_input": (
+                "正在向独立阅读子任务补充指令",
+                "已向独立阅读子任务补充指令",
+                "向独立阅读子任务补充指令遇到问题",
+            ),
+            "close_agent": (
+                "正在收尾独立阅读子任务",
+                "独立阅读子任务已收尾",
+                "收尾独立阅读子任务遇到问题",
+            ),
+        }.get(
+            tool_name if isinstance(tool_name, str) else "",
+            (
+                "研究子任务正在执行",
+                "研究子任务已返回",
+                "研究子任务遇到问题",
+            ),
+        )
+        return {
+            "sequence": sequence,
+            "category": "analysis",
+            "status": status,
+            "label": (
+                collab_labels[0]
+                if started
+                else collab_labels[2]
+                if failed
+                else collab_labels[1]
+            ),
+        }
+    if item_type == "command_execution":
+        cmd = str(item.get("command") or "")
+        if "openalex.py" in cmd:
+            cmd_category = "web_search"
+            cmd_labels = (
+                "正在通过 OpenAlex 检索文献",
+                "OpenAlex 文献检索完成",
+                "OpenAlex 检索受限，正在切换方式",
+            )
+        elif "arxiv.py" in cmd or "export.arxiv.org" in cmd:
+            cmd_category = "web_search"
+            cmd_labels = (
+                "正在通过 arXiv 检索与核验论文",
+                "arXiv 文献核验完成",
+                "arXiv 检索遇到问题",
+            )
+        elif "papers.py" in cmd and "finalize" in cmd:
+            cmd_category = "analysis"
+            cmd_labels = (
+                "正在校验并收敛文献台账",
+                "文献台账校验完成",
+                "文献台账校验遇到问题",
+            )
+        elif "papers.py" in cmd and (
+            "prepare-readers" in cmd or "apply-reader" in cmd
+        ):
+            cmd_category = "analysis"
+            cmd_labels = (
+                "正在整理独立阅读任务与结果",
+                "阅读结果已合入台账",
+                "整理阅读结果遇到问题",
+            )
+        elif "papers.py" in cmd:
+            cmd_category = "analysis"
+            cmd_labels = (
+                "正在更新文献台账",
+                "文献台账已更新",
+                "更新文献台账遇到问题",
+            )
+        else:
+            cmd_category = "analysis"
+            cmd_labels = (
+                "正在处理研究资料",
+                "研究资料处理完成",
+                "研究资料处理遇到问题",
+            )
+        return {
+            "sequence": sequence,
+            "category": cmd_category,
+            "status": status,
+            "label": (
+                cmd_labels[0]
+                if started
+                else cmd_labels[2]
+                if failed
+                else cmd_labels[1]
+            ),
+        }
     labels = {
-        "command_execution": (
-            "正在处理研究资料",
-            "研究资料处理遇到问题" if failed else "研究资料处理完成",
-        ),
         "file_change": (
             "正在整理研究记录",
             "研究记录整理遇到问题" if failed else "研究记录已更新",
-        ),
-        "collab_tool_call": (
-            "研究子任务正在执行",
-            "研究子任务遇到问题" if failed else "研究子任务已返回",
         ),
         "agent_message": (
             "正在更新研究判断",
@@ -296,19 +417,50 @@ _DEEPFETCH_PUBLIC_ACTIVITY_LABELS = frozenset(
     {
         ("session", "completed", "DeepFetch 会话已启动"),
         ("session", "completed", "DeepFetch 当前检索轮次已完成"),
+        ("session", "running", "上游连接波动，正在自动重连"),
         ("analysis", "running", "正在规划研究步骤"),
+        ("analysis", "running", "正在分析与规划下一步"),
+        ("analysis", "completed", "分析推理已完成"),
+        ("analysis", "failed", "分析推理遇到问题"),
         ("web_search", "running", "正在执行 Web Search"),
         ("web_search", "completed", "Web Search 已完成"),
         ("web_search", "failed", "Web Search 遇到问题"),
+        ("web_search", "running", "正在通过 OpenAlex 检索文献"),
+        ("web_search", "completed", "OpenAlex 文献检索完成"),
+        ("web_search", "failed", "OpenAlex 检索受限，正在切换方式"),
+        ("web_search", "running", "正在通过 arXiv 检索与核验论文"),
+        ("web_search", "completed", "arXiv 文献核验完成"),
+        ("web_search", "failed", "arXiv 检索遇到问题"),
         ("web_fetch", "running", "正在读取 Web 资料"),
         ("web_fetch", "completed", "Web 资料读取完成"),
         ("web_fetch", "failed", "Web 资料读取遇到问题"),
         ("analysis", "running", "正在处理研究资料"),
         ("analysis", "completed", "研究资料处理完成"),
         ("analysis", "failed", "研究资料处理遇到问题"),
+        ("analysis", "running", "正在校验并收敛文献台账"),
+        ("analysis", "completed", "文献台账校验完成"),
+        ("analysis", "failed", "文献台账校验遇到问题"),
+        ("analysis", "running", "正在整理独立阅读任务与结果"),
+        ("analysis", "completed", "阅读结果已合入台账"),
+        ("analysis", "failed", "整理阅读结果遇到问题"),
+        ("analysis", "running", "正在更新文献台账"),
+        ("analysis", "completed", "文献台账已更新"),
+        ("analysis", "failed", "更新文献台账遇到问题"),
         ("analysis", "running", "正在整理研究记录"),
         ("analysis", "completed", "研究记录已更新"),
         ("analysis", "failed", "研究记录整理遇到问题"),
+        ("analysis", "running", "正在分派独立阅读子任务"),
+        ("analysis", "completed", "已分派独立阅读子任务"),
+        ("analysis", "failed", "分派独立阅读子任务遇到问题"),
+        ("analysis", "running", "正在等待独立阅读子任务完成"),
+        ("analysis", "completed", "独立阅读子任务已返回结果"),
+        ("analysis", "failed", "等待独立阅读子任务遇到问题"),
+        ("analysis", "running", "正在向独立阅读子任务补充指令"),
+        ("analysis", "completed", "已向独立阅读子任务补充指令"),
+        ("analysis", "failed", "向独立阅读子任务补充指令遇到问题"),
+        ("analysis", "running", "正在收尾独立阅读子任务"),
+        ("analysis", "completed", "独立阅读子任务已收尾"),
+        ("analysis", "failed", "收尾独立阅读子任务遇到问题"),
         ("analysis", "running", "研究子任务正在执行"),
         ("analysis", "completed", "研究子任务已返回"),
         ("analysis", "failed", "研究子任务遇到问题"),
@@ -936,6 +1088,58 @@ class CodexDeepFetchAdapter:
             except RootResidentMcpError as error:
                 raise DeepFetchUnavailable(error.code) from error
 
+    def _activity_source_directories(
+        self,
+        job_ref: str,
+        runtime_binding_hash: str,
+    ) -> list[tuple[int, int, Path]]:
+        root_operation = self._provider_operation_root(
+            job_ref, runtime_binding_hash
+        )
+        if root_operation.is_symlink() or not root_operation.is_dir():
+            return []
+        provider_jobs = self._registered_provider_jobs(
+            job_ref,
+            operation_roots=(root_operation,),
+        )
+        sources: list[tuple[int, int, Path]] = []
+        for provider_job_ref in provider_jobs:
+            root_ref, separator, turn = provider_job_ref.rpartition(
+                ":v4-turn:"
+            )
+            turn_sequence = (
+                int(turn) + 1
+                if separator and root_ref == job_ref and turn.isdigit()
+                else 0
+            )
+            operation_root = self._provider_operation_root(
+                provider_job_ref, runtime_binding_hash
+            )
+            if operation_root.is_symlink() or not operation_root.is_dir():
+                continue
+            directories = [operation_root / "deepfetch-initial"]
+            directories.extend(
+                sorted(
+                    (
+                        path
+                        for path in operation_root.glob(
+                            "deepfetch-resume-*"
+                        )
+                        if path.name.removeprefix(
+                            "deepfetch-resume-"
+                        ).isdigit()
+                    ),
+                    key=lambda path: int(
+                        path.name.removeprefix("deepfetch-resume-")
+                    ),
+                )
+            )
+            for segment, directory in enumerate(directories):
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                sources.append((turn_sequence, segment, directory))
+        return sources
+
     def recent_activity_events(
         self,
         job_ref: str,
@@ -952,57 +1156,17 @@ class CodexDeepFetchAdapter:
         if limit < 1:
             return ()
         try:
-            root_operation = self._provider_operation_root(
+            sources = self._activity_source_directories(
                 job_ref, runtime_binding_hash
             )
-            if root_operation.is_symlink() or not root_operation.is_dir():
+            if not sources:
                 return ()
-            provider_jobs = self._registered_provider_jobs(
-                job_ref,
-                operation_roots=(root_operation,),
-            )
-            sources: list[tuple[int, int, Path]] = []
-            for provider_job_ref in provider_jobs:
-                root_ref, separator, turn = provider_job_ref.rpartition(
-                    ":v4-turn:"
-                )
-                turn_sequence = (
-                    int(turn) + 1
-                    if separator and root_ref == job_ref and turn.isdigit()
-                    else 0
-                )
-                operation_root = self._provider_operation_root(
-                    provider_job_ref, runtime_binding_hash
-                )
-                if operation_root.is_symlink() or not operation_root.is_dir():
-                    continue
-                directories = [operation_root / "deepfetch-initial"]
-                directories.extend(
-                    sorted(
-                        (
-                            path
-                            for path in operation_root.glob(
-                                "deepfetch-resume-*"
-                            )
-                            if path.name.removeprefix(
-                                "deepfetch-resume-"
-                            ).isdigit()
-                        ),
-                        key=lambda path: int(
-                            path.name.removeprefix("deepfetch-resume-")
-                        ),
-                    )
-                )
-                for segment, directory in enumerate(directories):
-                    sources.append(
-                        (turn_sequence, segment, directory / "stdout.jsonl")
-                    )
 
             public_limit = min(limit, DEEPFETCH_ACTIVITY_MAX_EVENTS)
             remaining = public_limit
             reverse_batches: list[list[dict[str, object]]] = []
-            for turn_sequence, segment, stdout_path in reversed(sources):
-                directory = stdout_path.parent
+            for turn_sequence, segment, directory in reversed(sources):
+                stdout_path = directory / "stdout.jsonl"
                 if (
                     directory.is_symlink()
                     or not directory.is_dir()
@@ -1062,6 +1226,96 @@ class CodexDeepFetchAdapter:
             )
         except OSError:
             return ()
+
+    def recent_activity_snapshot(
+        self,
+        job_ref: str,
+        runtime_binding_hash: str,
+        *,
+        limit: int = DEEPFETCH_ACTIVITY_MAX_EVENTS,
+    ) -> dict[str, object]:
+        """Return allowlisted activity events alongside byte/heartbeat liveness."""
+
+        events = self.recent_activity_events(
+            job_ref, runtime_binding_hash, limit=limit
+        )
+        last_stdout_at: float | None = None
+        stdout_bytes = 0
+        heartbeat_at: float | None = None
+        transport_key: bytes | None = None
+        try:
+            sources = self._activity_source_directories(
+                job_ref, runtime_binding_hash
+            )
+            for _turn_sequence, _segment, directory in sources:
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                for filename in (
+                    "stdout.jsonl",
+                    "stderr.log",
+                    "provider-stderr.log",
+                ):
+                    candidate = directory / filename
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    stat = candidate.stat()
+                    if stat.st_size > 0:
+                        mtime = float(stat.st_mtime)
+                        if last_stdout_at is None or mtime > last_stdout_at:
+                            last_stdout_at = mtime
+                    if filename == "stdout.jsonl":
+                        stdout_bytes += int(stat.st_size)
+                heartbeat_path = directory / "supervisor-heartbeat.json"
+                if (
+                    not heartbeat_path.is_symlink()
+                    and heartbeat_path.is_file()
+                ):
+                    try:
+                        if transport_key is None:
+                            _key_path, transport_key = ensure_transport_key(
+                                self._workspace
+                            )
+                        envelope = read_transport_envelope(
+                            heartbeat_path, transport_key
+                        )
+                        observed_at = envelope.get("observed_at")
+                        if (
+                            isinstance(observed_at, (int, float))
+                            and not isinstance(observed_at, bool)
+                            and math.isfinite(float(observed_at))
+                        ):
+                            observed_float = float(observed_at)
+                            if (
+                                heartbeat_at is None
+                                or observed_float > heartbeat_at
+                            ):
+                                heartbeat_at = observed_float
+                    except (
+                        OSError,
+                        ProviderSupervisorError,
+                        ValueError,
+                        TypeError,
+                    ):
+                        continue
+        except OSError:
+            return {
+                "events": events,
+                "last_stdout_at": None,
+                "stdout_bytes": 0,
+                "heartbeat_at": None,
+                "last_activity_at": None,
+            }
+        last_activity_at = max(
+            (t for t in (last_stdout_at, heartbeat_at) if t is not None),
+            default=None,
+        )
+        return {
+            "events": events,
+            "last_stdout_at": last_stdout_at,
+            "stdout_bytes": stdout_bytes,
+            "heartbeat_at": heartbeat_at,
+            "last_activity_at": last_activity_at,
+        }
 
     def reconcile_cancelled_job(self, job_ref: str) -> bool:
         """Stop and verify all durable DeepFetch segments for a terminal Run."""

@@ -840,6 +840,10 @@ class DeepFetchRun:
     attempt_started_at: float | None = None
     attempt_completed_at: float | None = None
     recent_activity_events: tuple[dict[str, object], ...] = ()
+    last_activity_at: float | None = None
+    last_stdout_at: float | None = None
+    stdout_bytes: int | None = None
+    heartbeat_at: float | None = None
     failure_details: dict[str, object] | None = None
 
     def as_public_dict(self) -> dict[str, object]:
@@ -17634,6 +17638,35 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         if provider is None:
             with self._provider_quiescence_lock:
                 provider = self._provider_quiescence_drivers.get("deepfetch")
+        observe_snapshot = getattr(provider, "recent_activity_snapshot", None)
+        if callable(observe_snapshot):
+            try:
+                snapshot = observe_snapshot(
+                    run.provider_operation_ref, run.runtime_binding_hash
+                )
+                if not isinstance(snapshot, dict):
+                    return run
+                events = validate_deepfetch_activity_events(
+                    snapshot.get("events", ())
+                )
+            except Exception:
+                return run
+            return replace(
+                run,
+                recent_activity_events=events,
+                last_activity_at=_coerce_optional_timestamp(
+                    snapshot.get("last_activity_at")
+                ),
+                last_stdout_at=_coerce_optional_timestamp(
+                    snapshot.get("last_stdout_at")
+                ),
+                stdout_bytes=_coerce_optional_nonneg_int(
+                    snapshot.get("stdout_bytes")
+                ),
+                heartbeat_at=_coerce_optional_timestamp(
+                    snapshot.get("heartbeat_at")
+                ),
+            )
         observe = getattr(provider, "recent_activity_events", None)
         if not callable(observe):
             return run
@@ -23107,6 +23140,20 @@ def _deepfetch_runtime_binding(
         DeepFetchUnavailable,
     ) as error:
         raise OwnerConflict("deepfetch_runtime_binding_invalid") from error
+
+
+def _coerce_optional_timestamp(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return None
+
+
+def _coerce_optional_nonneg_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
 
 
 def _deepfetch_run_from_row(row) -> DeepFetchRun:

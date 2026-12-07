@@ -79,6 +79,10 @@ export type ManualCreationDeepFetchView = {
   started_at?: number | null;
   updated_at?: number | null;
   recent_events?: DeepFetchActivityEvent[];
+  last_activity_at?: number | null;
+  last_stdout_at?: number | null;
+  heartbeat_at?: number | null;
+  stdout_bytes?: number | null;
   receipt: ManualCreationReceiptState;
   reason?: { code: string } | null;
 };

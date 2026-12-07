@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DeepFetchActivityEvent, QuestCreationView } from "./api";
+import {
+  deriveCurrentWorkSummary,
+  formatClock,
+  formatDeepFetchFreshness,
+  mergeDeepFetchLedger,
+  normalizeDeepFetchEvents,
+  type DeepFetchLedger,
+} from "./deepfetchActivity";
 import { ProposalOutput } from "./ProposalOutput";
 import { useSmoothFollowScroll } from "./useSmoothFollowScroll";
 import "./first-question-progress.css";
@@ -142,71 +150,6 @@ function failureBannerDetails({
   };
 }
 
-const MAX_DEEPFETCH_DISPLAY_EVENTS = 60;
-
-type DeepFetchLedger = {
-  streamKey: string;
-  items: DeepFetchActivityEvent[];
-  entering: number[];
-};
-
-function normalizeDeepFetchEvents(events: DeepFetchActivityEvent[]): DeepFetchActivityEvent[] {
-  if (!events.length) return [];
-  const bySeq = new Map<number, DeepFetchActivityEvent>();
-  for (const event of events) bySeq.set(event.sequence, event);
-  return [...bySeq.values()].sort((a, b) => a.sequence - b.sequence).slice(-MAX_DEEPFETCH_DISPLAY_EVENTS);
-}
-
-function mergeDeepFetchLedger(
-  previous: DeepFetchLedger,
-  streamKey: string,
-  incoming: DeepFetchActivityEvent[],
-): DeepFetchLedger {
-  if (previous.streamKey !== streamKey) {
-    return {
-      streamKey,
-      items: normalizeDeepFetchEvents(incoming),
-      entering: [],
-    };
-  }
-  const normalizedIncoming = normalizeDeepFetchEvents(incoming);
-  if (!normalizedIncoming.length) return previous;
-  const bySeq = new Map<number, DeepFetchActivityEvent>();
-  for (const event of previous.items) bySeq.set(event.sequence, event);
-  const added: number[] = [];
-  for (const event of normalizedIncoming) {
-    const existing = bySeq.get(event.sequence);
-    if (!existing) {
-      bySeq.set(event.sequence, event);
-      added.push(event.sequence);
-    } else if (
-      existing.label !== event.label
-      || existing.status !== event.status
-      || existing.category !== event.category
-    ) {
-      bySeq.set(event.sequence, event);
-    }
-  }
-  const merged = [...bySeq.values()]
-    .sort((a, b) => a.sequence - b.sequence)
-    .slice(-MAX_DEEPFETCH_DISPLAY_EVENTS);
-  const unchanged = merged.length === previous.items.length
-    && merged.every((event, index) => {
-      const prior = previous.items[index];
-      return prior.sequence === event.sequence
-        && prior.label === event.label
-        && prior.status === event.status
-        && prior.category === event.category;
-    });
-  if (unchanged) return previous;
-  const kept = new Set(merged.map((event) => event.sequence));
-  const entering = [
-    ...previous.entering.filter((sequence) => kept.has(sequence)),
-    ...added.filter((sequence) => kept.has(sequence)),
-  ];
-  return { streamKey, items: merged, entering };
-}
-
 function DeepFetchActivityPanel({
   requestRef,
   attemptRef,
@@ -214,6 +157,10 @@ function DeepFetchActivityPanel({
   active,
   status,
   enabled,
+  lastActivityAt,
+  lastStdoutAt,
+  heartbeatAt,
+  stdoutBytes,
 }: {
   requestRef: string;
   attemptRef: string | null;
@@ -221,6 +168,10 @@ function DeepFetchActivityPanel({
   active: boolean;
   status: string;
   enabled: boolean;
+  lastActivityAt: number | null;
+  lastStdoutAt: number | null;
+  heartbeatAt: number | null;
+  stdoutBytes: number | null;
 }) {
   const logRef = useRef<HTMLDivElement>(null);
   const streamKey = `${requestRef}:${attemptRef ?? ""}`;
@@ -228,12 +179,75 @@ function DeepFetchActivityPanel({
     streamKey,
     items: normalizeDeepFetchEvents(events),
     entering: [],
+    observedAtMsBySequence: {},
   }));
   const currentLedger = mergeDeepFetchLedger(ledger, streamKey, events);
   if (currentLedger !== ledger) setLedger(currentLedger);
   const displayedEvents = currentLedger.items;
   const enteringSet = useMemo(() => new Set(currentLedger.entering), [currentLedger.entering]);
   const lastSequence = displayedEvents.at(-1)?.sequence ?? null;
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active || !enabled) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active, enabled, streamKey]);
+
+  const [clientLastActivityMs, setClientLastActivityMs] = useState<number | null>(null);
+  const activityWatermarkRef = useRef<{
+    streamKey: string;
+    lastSequence: number | null;
+    stdoutBytes: number | null;
+    lastStdoutAt: number | null;
+    lastActivityAt: number | null;
+  }>({
+    streamKey,
+    lastSequence,
+    stdoutBytes,
+    lastStdoutAt,
+    lastActivityAt,
+  });
+  useEffect(() => {
+    const prev = activityWatermarkRef.current;
+    if (prev.streamKey !== streamKey) {
+      activityWatermarkRef.current = {
+        streamKey,
+        lastSequence,
+        stdoutBytes,
+        lastStdoutAt,
+        lastActivityAt,
+      };
+      setClientLastActivityMs(null);
+      return;
+    }
+    const advanced =
+      (lastSequence !== null && (prev.lastSequence === null || lastSequence > prev.lastSequence)) ||
+      (stdoutBytes !== null && stdoutBytes > 0 && (prev.stdoutBytes === null || stdoutBytes > prev.stdoutBytes)) ||
+      (lastStdoutAt !== null && (prev.lastStdoutAt === null || lastStdoutAt > prev.lastStdoutAt)) ||
+      (lastActivityAt !== null && (prev.lastActivityAt === null || lastActivityAt > prev.lastActivityAt));
+    activityWatermarkRef.current = {
+      streamKey,
+      lastSequence,
+      stdoutBytes,
+      lastStdoutAt,
+      lastActivityAt,
+    };
+    if (advanced) {
+      setClientLastActivityMs(Date.now());
+    }
+  }, [streamKey, lastSequence, stdoutBytes, lastStdoutAt, lastActivityAt]);
+
+  const freshnessLabel = formatDeepFetchFreshness({
+    active,
+    lastActivityAt,
+    lastStdoutAt,
+    heartbeatAt,
+    clientLastActivityMs,
+    nowMs,
+  });
+  const currentWorkSummary = deriveCurrentWorkSummary(displayedEvents, status, active);
 
   const { handleScroll, hasUnseen, jumpToLatest } = useSmoothFollowScroll({
     logRef,
@@ -272,11 +286,21 @@ function DeepFetchActivityPanel({
           最近活动
         </b>
         <span className="first-question-activity-meta">
+          {freshnessLabel ? (
+            <span className="first-question-activity-freshness">{freshnessLabel}</span>
+          ) : null}
           {displayedEvents.length ? <span>{displayedEvents.length} 条</span> : null}
           <span>{statusText}</span>
         </span>
       </header>
       <div className="first-question-activity-body">
+        {active ? (
+          <div className="first-question-current-work" data-testid="deepfetch-current-work">
+            <i className="first-question-live-dot is-live" aria-hidden="true" />
+            <b>当前工作</b>
+            <span>{currentWorkSummary}</span>
+          </div>
+        ) : null}
         <div
           ref={logRef}
           onScroll={handleScroll}
@@ -287,17 +311,22 @@ function DeepFetchActivityPanel({
           aria-relevant="additions"
           aria-atomic="false"
         >
-          {displayedEvents.length ? displayedEvents.map((event, index) => (
-            <div
-              key={`${streamKey}:${event.sequence}`}
-              className={`first-question-activity-row ${event.status} cat-${event.category} ${active && index === displayedEvents.length - 1 ? "is-latest" : ""}`}
-              data-sequence={event.sequence}
-              data-entering={enteringSet.has(event.sequence) ? "true" : undefined}
-            >
-              <i aria-hidden="true" />
-              <span>{event.label}</span>
-            </div>
-          )) : (
+          {displayedEvents.length ? displayedEvents.map((event, index) => {
+            const observedAtMs = currentLedger.observedAtMsBySequence?.[event.sequence];
+            const clock = typeof observedAtMs === "number" ? formatClock(observedAtMs) : "";
+            return (
+              <div
+                key={`${streamKey}:${event.sequence}`}
+                className={`first-question-activity-row ${event.status} cat-${event.category} ${active && index === displayedEvents.length - 1 ? "is-latest" : ""}`}
+                data-sequence={event.sequence}
+                data-entering={enteringSet.has(event.sequence) ? "true" : undefined}
+              >
+                <i aria-hidden="true" />
+                {clock ? <time className="first-question-activity-time">{clock}</time> : null}
+                <span>{event.label}</span>
+              </div>
+            );
+          }) : (
             <p className="first-question-activity-empty">
               {active
                 ? "正在启动检索活动…"
@@ -469,6 +498,10 @@ export function FirstQuestionProgress({ creation, pending, enabled }: {
         active={["queued", "running", "accepting"].includes(deepfetch.status)}
         status={deepfetch.status}
         enabled={enabled}
+        lastActivityAt={deepfetch.last_activity_at ?? null}
+        lastStdoutAt={deepfetch.last_stdout_at ?? null}
+        heartbeatAt={deepfetch.heartbeat_at ?? null}
+        stdoutBytes={deepfetch.stdout_bytes ?? null}
       />
     ) : deepfetch ? (
       <ProposalOutput
