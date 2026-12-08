@@ -898,20 +898,26 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         native_session_ref: str,
         failure_code: str,
         detail_code: str | None = None,
+        detail_path: str | None = None,
+        diagnostic: str | None = None,
         rejected_candidate: dict[str, object] | None = None,
     ) -> ReasoningSkillUnavailable:
-        diagnostic = ReasoningContractError(detail_code or failure_code)
-        failure = super()._sealed_result_failure(
+        contract_error = ReasoningContractError(detail_code or failure_code)
+        effective_diagnostic = (
+            diagnostic
+            if diagnostic is not None
+            else (contract_error.diagnostic if rejected_candidate is not None else None)
+        )
+        return super()._sealed_result_failure(
             job_ref=job_ref,
             operation_name=operation_name,
             native_session_ref=native_session_ref,
             failure_code=failure_code,
-            detail_code=diagnostic.detail_code,
+            detail_code=contract_error.detail_code,
+            detail_path=detail_path,
+            diagnostic=effective_diagnostic,
             rejected_candidate=rejected_candidate,
         )
-        if rejected_candidate is not None:
-            failure.rejected_feedback = (diagnostic.diagnostic,)
-        return failure
 
     def _assemble_provider_output(
         self,

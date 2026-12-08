@@ -631,45 +631,6 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             draft,
         )
 
-    def _sealed_result_failure(
-        self,
-        *,
-        job_ref: str | None,
-        operation_name: str,
-        native_session_ref: str,
-        failure_code: str,
-        detail_code: str | None = None,
-        rejected_candidate: dict[str, object] | None = None,
-        diagnostic: str | None = None,
-    ) -> PlanSkillUnavailable:
-        checkpoint = None
-        if job_ref is not None:
-            checkpoint = self.terminal_contract_failure_checkpoint(
-                job_ref=job_ref,
-                operation_name=operation_name,
-                native_session_ref=native_session_ref,
-                failure_code=failure_code,
-                detail_code=detail_code or failure_code,
-            )
-        return PlanSkillUnavailable(
-            failure_code,
-            recovery_checkpoint=checkpoint,
-            rejected_candidate=rejected_candidate,
-            rejected_native_session_ref=(
-                native_session_ref if rejected_candidate is not None else None
-            ),
-            rejected_detail_code=(
-                (detail_code or failure_code)
-                if rejected_candidate is not None
-                else None
-            ),
-            rejected_feedback=(
-                (diagnostic,)
-                if diagnostic and rejected_candidate is not None
-                else ()
-            ),
-        )
-
 
 @prepared_resource
 def _plan_skill_resources() -> dict[str, str]:

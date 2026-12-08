@@ -71,11 +71,23 @@ def _completed_operation(adapter, request, operation_name, raw_schema):
     return operation_input, output, session
 
 
-def _correction(adapter, request, operation_name, detail, verified_native_session_ref):
+def _correction(
+    adapter,
+    request,
+    operation_name,
+    detail,
+    verified_native_session_ref,
+    *,
+    detail_path: str | None = None,
+    diagnostic: str | None = None,
+    rejected_candidate: dict[str, object] | None = None,
+):
     raise adapter._sealed_result_failure(
         job_ref=request.job_ref, operation_name=operation_name,
         native_session_ref=verified_native_session_ref,
         failure_code="bundle_review_result_contract_invalid", detail_code=detail,
+        detail_path=detail_path, diagnostic=diagnostic,
+        rejected_candidate=rejected_candidate,
     )
 
 
@@ -236,7 +248,16 @@ def recover_rejected_target_batch(
                 revision=original.base_generation + 2,
             )
     except BundleTargetContractError as error:
-        _correction(adapter, request, operation_name, str(error), session)
+        _correction(
+            adapter,
+            request,
+            operation_name,
+            error.code,
+            session,
+            detail_path=error.detail_path,
+            diagnostic=error.diagnostic,
+            rejected_candidate=output,
+        )
     result = BundleTargetBatchResult(
         strategy_update=strategy_update, rationale=rationale,
         native_session_ref=session, adapter_kind="codex_cli",
@@ -245,7 +266,16 @@ def recover_rejected_target_batch(
     try:
         validate_bundle_target_batch_result(original, result)
     except BundleSkillContractError as error:
-        _correction(adapter, request, operation_name, str(error), session)
+        cause = error.__cause__
+        _correction(
+            adapter,
+            request,
+            operation_name,
+            cause.code if isinstance(cause, BundleTargetContractError) else str(error),
+            session,
+            detail_path=cause.detail_path if isinstance(cause, BundleTargetContractError) else None,
+            diagnostic=cause.diagnostic if isinstance(cause, BundleTargetContractError) else None,
+        )
     inbox_equivalent = _inbox_checkpoint_equivalent(
         original.inbox_checkpoint,
         request.inbox_checkpoint,

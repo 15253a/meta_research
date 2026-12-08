@@ -2990,6 +2990,7 @@ class BundleStageWorker:
                             candidate=error.rejected_candidate,
                             failure_code=error.code,
                             detail_code=error.rejected_detail_code,
+                            feedback=error.rejected_feedback or None,
                         )
                         provider_safe = False
                         self._observation = BundleObservation("failure", error.code, classification=getattr(error, "upstream_classification", None))

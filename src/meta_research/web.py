@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit, quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -228,42 +229,261 @@ class _TargetRunFlight:
     operation: asyncio.Future[bool]
 
 
+class _StreamShutdownSignal:
+    """Thread-safe shutdown signal that wakes active SSE generators immediately."""
+
+    def __init__(self) -> None:
+        self._closed = threading.Event()
+        self._lock = threading.Lock()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def is_set(self) -> bool:
+        return self._closed.is_set()
+
+    def trigger(self) -> None:
+        self._closed.set()
+        with self._lock:
+            waiters = tuple(self._waiters)
+            self._waiters.clear()
+        for loop, event in waiters:
+            if not loop.is_closed():
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
+                    event.set()
+                else:
+                    loop.call_soon_threadsafe(event.set)
+
+    async def wait(self, timeout: float | None = None) -> bool:
+        if self._closed.is_set():
+            return True
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        entry = (loop, event)
+        with self._lock:
+            if self._closed.is_set():
+                return True
+            self._waiters.append(entry)
+        try:
+            if timeout is None:
+                await event.wait()
+            else:
+                await asyncio.wait_for(event.wait(), timeout=timeout)
+            return self._closed.is_set()
+        except TimeoutError:
+            return self._closed.is_set()
+        finally:
+            with self._lock:
+                try:
+                    self._waiters.remove(entry)
+                except ValueError:
+                    pass
+
+
+def _stream_shutting_down(shutdown: _StreamShutdownSignal | None) -> bool:
+    return shutdown is not None and shutdown.is_set()
+
+
+async def _send_until_shutdown(
+    send: Send,
+    message: Message,
+    shutdown: _StreamShutdownSignal | None,
+) -> bool:
+    if _stream_shutting_down(shutdown):
+        return False
+    if shutdown is None:
+        await send(message)
+        return True
+    send_task = asyncio.create_task(send(message))
+    shutdown_task = asyncio.create_task(shutdown.wait(None))
+    try:
+        await asyncio.wait(
+            (send_task, shutdown_task),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        for task in (send_task, shutdown_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(send_task, shutdown_task, return_exceptions=True)
+    if _stream_shutting_down(shutdown):
+        return False
+    if send_task.done() and not send_task.cancelled():
+        send_task.result()
+        return True
+    return False
+
+
+class _ShutdownAwareStreamingResponse(StreamingResponse):
+    """StreamingResponse that aborts stalled SSE writes on daemon shutdown."""
+
+    def __init__(
+        self,
+        *args: object,
+        shutdown: _StreamShutdownSignal | None = None,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._shutdown = shutdown
+
+    async def stream_response(self, send: Send) -> None:
+        started = await _send_until_shutdown(
+            send,
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+            },
+            self._shutdown,
+        )
+        if not started:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                await aclose()
+            return
+        interrupted = False
+        try:
+            async for chunk in self.body_iterator:
+                if _stream_shutting_down(self._shutdown):
+                    interrupted = True
+                    break
+                if not isinstance(chunk, (bytes, memoryview)):
+                    chunk = chunk.encode(self.charset)
+                sent = await _send_until_shutdown(
+                    send,
+                    {"type": "http.response.body", "body": chunk, "more_body": True},
+                    self._shutdown,
+                )
+                if not sent:
+                    interrupted = True
+                    break
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                await aclose()
+        if not interrupted and not _stream_shutting_down(self._shutdown):
+            await _send_until_shutdown(
+                send,
+                {"type": "http.response.body", "body": b"", "more_body": False},
+                self._shutdown,
+            )
+
+
+class _ShutdownAwareSseMiddleware:
+    """Wrap BaseHTTPMiddleware so stalled SSE writes exit cleanly on shutdown."""
+
+    def __init__(self, app: ASGIApp, *, shutdown: _StreamShutdownSignal) -> None:
+        self.app = app
+        self.shutdown = shutdown
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        is_sse = False
+        aborted = False
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal is_sse, aborted
+            if message.get("type") == "http.response.start":
+                headers = message.get("headers") or ()
+                is_sse = any(
+                    name.lower() == b"content-type"
+                    and b"text/event-stream" in value.lower()
+                    for name, value in headers
+                )
+                await send(message)
+                return
+            if not is_sse:
+                await send(message)
+                return
+            if aborted:
+                return
+            sent = await _send_until_shutdown(send, message, self.shutdown)
+            if not sent:
+                aborted = True
+
+        await self.app(scope, receive, guarded_send)
+
+
 @dataclass
 class WorkerHealthUpdates:
     _revision: int = 0
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def revision(self) -> int:
         return self._revision
 
     def publish(self) -> None:
-        self._revision += 1
-        loop = self._loop
+        with self._lock:
+            self._revision += 1
+            previous = self._changed
+            self._changed = asyncio.Event()
+            loop = self._loop
         if loop is not None and not loop.is_closed():
             try:
                 running = asyncio.get_running_loop()
             except RuntimeError:
                 running = None
             if running is loop:
-                self._changed.set()
+                previous.set()
             else:
-                loop.call_soon_threadsafe(self._changed.set)
+                loop.call_soon_threadsafe(previous.set)
         else:
-            self._changed.set()
+            previous.set()
 
-    async def wait_after(self, revision: int, timeout: float) -> int | None:
-        self._loop = asyncio.get_running_loop()
-        while self._revision <= revision:
-            self._changed.clear()
-            if self._revision > revision:
-                break
-            try:
-                await asyncio.wait_for(self._changed.wait(), timeout=timeout)
-            except TimeoutError:
+    async def wait_after(
+        self,
+        revision: int,
+        timeout: float,
+        *,
+        shutdown: _StreamShutdownSignal | None = None,
+    ) -> int | None:
+        if _stream_shutting_down(shutdown):
+            return None
+        deadline = time.monotonic() + max(0.0, timeout)
+        loop = asyncio.get_running_loop()
+        while True:
+            if _stream_shutting_down(shutdown):
                 return None
-        return self._revision
+            with self._lock:
+                self._loop = loop
+                if self._revision > revision:
+                    return self._revision
+                event = self._changed
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if shutdown is None:
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                except TimeoutError:
+                    return None
+            else:
+                changed_task = asyncio.create_task(event.wait())
+                shutdown_task = asyncio.create_task(shutdown.wait(remaining))
+                try:
+                    await asyncio.wait(
+                        (changed_task, shutdown_task),
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (changed_task, shutdown_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(
+                        changed_task, shutdown_task, return_exceptions=True
+                    )
+                if _stream_shutting_down(shutdown):
+                    return None
+                if not changed_task.done() or changed_task.cancelled():
+                    return None
 
 
 class BootstrapExchange(BaseModel):
@@ -963,11 +1183,16 @@ def create_app(
         await operation()
     recorder = getattr(runtime, 'timeline_summaries', None)
     worker_health_updates = WorkerHealthUpdates()
+    stream_shutdown = _StreamShutdownSignal()
     asset_intake_slots = asyncio.Semaphore(MAX_CONCURRENT_ASSET_INTAKE_REQUESTS)
     asset_io_slots = asyncio.Semaphore(MAX_CONCURRENT_ASSET_IO_OPERATIONS)
     asset_intake_recovery_slots = asyncio.Semaphore(1)
     asset_handoff_singleflight = _AssetIOSingleFlight()
     codex_account = CodexAccountService(runtime.data_root)
+
+    def request_shutdown() -> None:
+        stream_shutdown.trigger()
+        worker_health_updates.publish()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -1002,6 +1227,7 @@ def create_app(
         try:
             yield
         finally:
+            request_shutdown()
             # Cancel only this app's pending sign-in, never the research account.
             try:
                 await asyncio.to_thread(codex_account.close)
@@ -1045,6 +1271,8 @@ def create_app(
 
     app.state.worker_health = worker_health
     app.state.unpark_workers = unpark_workers
+    app.state.stream_shutdown = stream_shutdown
+    app.state.request_shutdown = request_shutdown
 
     def account_response(operation: Callable[[], dict[str, object]]) -> CodexAccountView:
         try:
@@ -1342,6 +1570,8 @@ def create_app(
             return await dispatch()
         finally:
             asset_intake_slots.release()
+
+    app.add_middleware(_ShutdownAwareSseMiddleware, shutdown=stream_shutdown)
 
     @app.exception_handler(OwnerConflict)
     async def owner_conflict(_request: Request, error: OwnerConflict) -> JSONResponse:
@@ -1835,14 +2065,15 @@ def create_app(
     ) -> StreamingResponse:
         # Resolve the exact Owner identity before committing the HTTP status.
         initial = await asyncio.to_thread(query)
-        return StreamingResponse(
-            _chat_reply_stream(runtime, request, query, initial),
+        return _ShutdownAwareStreamingResponse(
+            _chat_reply_stream(runtime, request, query, initial, shutdown=stream_shutdown),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-store",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+            shutdown=stream_shutdown,
         )
 
     @app.get("/api/v1/companion/messages/{interaction_ref}/stream")
@@ -3890,12 +4121,13 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail={"code": "last_event_id_invalid"}
             ) from error
-        return StreamingResponse(
+        return _ShutdownAwareStreamingResponse(
             _event_stream(
                 runtime,
                 request,
                 last_revision,
                 worker_health_updates,
+                shutdown=stream_shutdown,
             ),
             media_type="text/event-stream",
             headers={
@@ -3903,6 +4135,7 @@ def create_app(
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+            shutdown=stream_shutdown,
         )
 
     @app.get("/")
@@ -3930,15 +4163,21 @@ async def _chat_reply_stream(
     request: Request,
     query: Callable[[], dict[str, object]],
     initial: dict[str, object],
+    *,
+    shutdown: _StreamShutdownSignal | None = None,
 ) -> AsyncIterator[str]:
     """Replay the current reply on reconnect, then send real changed snapshots."""
     current = initial
     previous: str | None = None
     last_keepalive = time.monotonic()
     while True:
+        if _stream_shutting_down(shutdown):
+            return
         if await request.is_disconnected():
             return
         if not await _sse_session_is_valid(runtime, request):
+            return
+        if _stream_shutting_down(shutdown):
             return
         payload = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
         if payload != previous:
@@ -3950,7 +4189,12 @@ async def _chat_reply_stream(
             last_keepalive = time.monotonic()
         if current["status"] not in {"queued", "processing", "running"}:
             return
-        await asyncio.sleep(0.25)
+        if shutdown is None:
+            await asyncio.sleep(0.25)
+        elif await shutdown.wait(0.25):
+            return
+        if _stream_shutting_down(shutdown):
+            return
         if not await _sse_session_is_valid(runtime, request):
             return
         try:
@@ -3969,6 +4213,8 @@ async def _event_stream(
     request: Request,
     last_revision: int,
     worker_health_updates: WorkerHealthUpdates | None = None,
+    *,
+    shutdown: _StreamShutdownSignal | None = None,
 ) -> AsyncIterator[str]:
     cursor = last_revision
     first_page = True
@@ -3976,7 +4222,7 @@ async def _event_stream(
         worker_health_updates.revision if worker_health_updates is not None else 0
     )
     if worker_health_updates is not None and health_revision > 0:
-        if not await _sse_session_is_valid(runtime, request):
+        if _stream_shutting_down(shutdown) or not await _sse_session_is_valid(runtime, request):
             return
         payload = json.dumps(
             {
@@ -3988,9 +4234,13 @@ async def _event_stream(
         )
         yield (f"event: snapshot.required\ndata: {payload}\n\n")
     while True:
+        if _stream_shutting_down(shutdown):
+            return
         if not await _sse_session_is_valid(runtime, request):
             return
         page = await asyncio.to_thread(runtime.feed.read_after, cursor)
+        if _stream_shutting_down(shutdown):
+            return
         if not await _sse_session_is_valid(runtime, request):
             return
         if page.revision_gap:
@@ -4009,11 +4259,11 @@ async def _event_stream(
             )
             return
         for event in page.events:
-            if not await _sse_session_is_valid(runtime, request):
+            if _stream_shutting_down(shutdown) or not await _sse_session_is_valid(runtime, request):
                 return
             payload = json.dumps(event.payload, separators=(",", ":"))
             yield (f"event: {event.event_type}\ndata: {payload}\n\n")
-            if not await _sse_session_is_valid(runtime, request):
+            if _stream_shutting_down(shutdown) or not await _sse_session_is_valid(runtime, request):
                 return
             projection_payload = json.dumps(
                 {"revision": event.revision, "event_type": event.event_type},
@@ -4029,17 +4279,24 @@ async def _event_stream(
             first_page = False
             continue
         first_page = False
+        if _stream_shutting_down(shutdown):
+            return
         if await request.is_disconnected():
             return
         if not await _sse_session_is_valid(runtime, request):
             return
         if worker_health_updates is None:
             yield ": keep-alive\n\n"
-            await asyncio.sleep(1)
+            if shutdown is None:
+                await asyncio.sleep(1)
+            elif await shutdown.wait(1):
+                return
             continue
         next_health_revision = await worker_health_updates.wait_after(
-            health_revision, timeout=1.0
+            health_revision, timeout=1.0, shutdown=shutdown
         )
+        if _stream_shutting_down(shutdown):
+            return
         if not await _sse_session_is_valid(runtime, request):
             return
         if next_health_revision is None:

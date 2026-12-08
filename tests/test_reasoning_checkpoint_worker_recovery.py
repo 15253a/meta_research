@@ -77,6 +77,7 @@ def _worker(runtime, provider):
 @pytest.mark.parametrize("rejections", [1, 2])
 def test_worker_revises_candidate_then_reads_summary_and_accepts_science(setup, rejections):
     runtime, request, initial_run, monkeypatch = setup
+    monkeypatch.setenv("META_RESEARCH_REJECTION_BACKOFF_BASE_SECONDS", "0")
     ar = runtime.owners.agent_runtime
     memory = runtime.owners.research_memory
     graph = runtime.owners.research_graph

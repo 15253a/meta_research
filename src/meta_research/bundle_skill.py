@@ -1440,9 +1440,16 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 context_pack_hash=request.context_pack_hash,
             )
         except BundleTargetContractError as error:
-            raise self._sealed_result_failure(job_ref=request.job_ref, operation_name="primary",
-                native_session_ref=session_ref, failure_code="bundle_primary_result_contract_invalid",
-                detail_code=str(error), rejected_candidate=output) from error
+            raise self._sealed_result_failure(
+                job_ref=request.job_ref,
+                operation_name="primary",
+                native_session_ref=session_ref,
+                failure_code="bundle_primary_result_contract_invalid",
+                detail_code=error.code,
+                detail_path=error.detail_path,
+                diagnostic=error.diagnostic,
+                rejected_candidate=output,
+            ) from error
         # Collaboration trace is advisory provenance. TargetPlan / replan_required
         # acceptance stays with the Skill-defined structural/domain validators.
         if set(output) == {"target_plan"} and isinstance(
@@ -1772,9 +1779,16 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                     revision=request.base_generation + 2,
                 )
         except BundleTargetContractError as error:
-            raise self._sealed_result_failure(job_ref=request.job_ref, operation_name=operation_name,
-                native_session_ref=session_ref, failure_code="bundle_review_result_contract_invalid",
-                detail_code=str(error), rejected_candidate=output) from error
+            raise self._sealed_result_failure(
+                job_ref=request.job_ref,
+                operation_name=operation_name,
+                native_session_ref=session_ref,
+                failure_code="bundle_review_result_contract_invalid",
+                detail_code=error.code,
+                detail_path=error.detail_path,
+                diagnostic=error.diagnostic,
+                rejected_candidate=output,
+            ) from error
         result = BundleTargetBatchResult(
             strategy_update=cast(dict[str, object], strategy_update),
             rationale=rationale,
@@ -1786,12 +1800,24 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         try:
             validate_bundle_target_batch_result(request, result)
         except BundleSkillContractError as error:
+            cause = error.__cause__
+            detail_code = (
+                cause.code if isinstance(cause, BundleTargetContractError) else str(error)
+            )
+            detail_path = (
+                cause.detail_path if isinstance(cause, BundleTargetContractError) else None
+            )
+            diagnostic = (
+                cause.diagnostic if isinstance(cause, BundleTargetContractError) else None
+            )
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name=operation_name,
                 native_session_ref=session_ref,
                 failure_code="bundle_review_result_contract_invalid",
-                detail_code=str(error),
+                detail_code=detail_code,
+                detail_path=detail_path,
+                diagnostic=diagnostic,
             ) from error
         return result
 

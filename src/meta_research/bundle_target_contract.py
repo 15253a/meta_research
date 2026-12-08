@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
@@ -111,8 +112,81 @@ _TARGET_CANDIDATE_FIELDS = frozenset(
 )
 
 
+_DETAIL_CODE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,95}")
+_KNOWN_ERROR_CODES: dict[str, str] = {
+    "FormalStrategyUpdate has oversized text": "formal_strategy_update_text_too_large",
+    "FormalStrategyUpdate exceeds byte budget": "formal_strategy_update_byte_budget_exceeded",
+}
+
+
+def _normalize_bundle_error_code(
+    raw: str, *, fallback: str = "bundle_target_contract_invalid"
+) -> str:
+    head = raw.partition(":")[0].strip()
+    if head in _KNOWN_ERROR_CODES:
+        return _KNOWN_ERROR_CODES[head]
+    if _DETAIL_CODE_PATTERN.fullmatch(head):
+        return head
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", head)
+    snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", snake)
+    snake = re.sub(r"[^a-zA-Z0-9]+", "_", snake).strip("_").lower()
+    snake = re.sub(r"_+", "_", snake)
+    if not snake or not ("a" <= snake[0] <= "z"):
+        return fallback
+    return snake[:96].rstrip("_") or fallback
+
+
+def _validate_projection(value: object, name: str) -> str:
+    try:
+        return validate_closed_bundle_projection(value, name)
+    except BundleTargetContractError:
+        raise
+    except BundleProtocolError as error:
+        details = error.details if isinstance(error.details, dict) else None
+        raw_path = details.get("path") if details is not None else None
+        detail_path = (
+            raw_path.strip()
+            if isinstance(raw_path, str) and raw_path.strip()
+            else None
+        )
+        message = str(error)
+        raise BundleTargetContractError(
+            message,
+            details=details,
+            code=_normalize_bundle_error_code(message),
+            detail_path=detail_path,
+            diagnostic=message,
+        ) from error
+
+
 class BundleTargetContractError(BundleProtocolError):
     """The formal Target candidate or its completion contract is incomplete."""
+
+    def __init__(
+        self,
+        message: str,
+        details: dict[str, object] | None = None,
+        *,
+        code: str | None = None,
+        diagnostic: str | None = None,
+        detail_path: str | None = None,
+    ) -> None:
+        super().__init__(message, details=details)
+        self.code = _normalize_bundle_error_code(
+            code if code is not None else message
+        )
+        raw_path = detail_path
+        if raw_path is None and isinstance(details, dict):
+            path_value = details.get("path")
+            if isinstance(path_value, str) and path_value.strip():
+                raw_path = path_value.strip()
+        self.detail_path = raw_path
+        if diagnostic is not None:
+            self.diagnostic: str | None = diagnostic
+        elif message != self.code:
+            self.diagnostic = message
+        else:
+            self.diagnostic = None
 
 
 METRIC_SET_REPAIR = (
@@ -751,7 +825,7 @@ def strategy_update_from_dict(
         requires_accepted_labels=required,
         strategy_complete=complete,
     )
-    validate_closed_bundle_projection(update, "StrategyUpdate")
+    _validate_projection(update, "StrategyUpdate")
     result = FormalStrategyUpdate(update=update, candidates=candidates, notes=document.get("notes"))
     _validate_json_root(
         value, "FormalStrategyUpdate", free_text_fields=frozenset({"notes"}),
@@ -1007,7 +1081,7 @@ def _validate_completion_contract(
         if key in by_key:
             raise BundleTargetContractError("completion_contract_experiment_duplicate")
         by_key[key] = item
-        validate_closed_bundle_projection(item.brief, "ExperimentBrief")
+        _validate_projection(item.brief, "ExperimentBrief")
         plan_brief = plan_briefs.get(key)
         if plan_brief is None:
             raise BundleTargetContractError("completion_contract_experiment_unknown")
@@ -1210,7 +1284,7 @@ def _validate_update_pair(
     )
     for item in update.candidates:
         _validate_formal_candidate(item, contract)
-    validate_closed_bundle_projection(update.update, "StrategyUpdate")
+    _validate_projection(update.update, "StrategyUpdate")
 
 
 def _validate_state(
@@ -1240,7 +1314,7 @@ def _verify_candidate(
 ) -> dict[str, str]:
     """Verify Target candidate basics without legacy cell/held-fixed locks."""
 
-    validate_closed_bundle_projection(candidate, "TargetCandidate")
+    _validate_projection(candidate, "TargetCandidate")
     _exact_bool(candidate.code_changed, "code_changed")
     _ref(candidate.local_label, "Target local label")
     experiment_keys = _canonical_string_tuple(

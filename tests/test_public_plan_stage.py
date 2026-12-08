@@ -5,6 +5,8 @@ from meta_research.creation_basis import FirstQuestionSynthesisRequest, FirstQue
 
 from pathlib import Path
 
+import pytest
+
 from meta_research.composition import build_production_runtime
 from meta_research.idea_skill import (
     IdeaSkillDraft,
@@ -678,7 +680,9 @@ class _DomainThenCompletionRejectedPlanSkill(_DeterministicPlanSkill):
 
 def test_domain_and_completion_rejections_compose_in_the_same_native_session(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("META_RESEARCH_REJECTION_BACKOFF_BASE_SECONDS", "0")
     plan_skill = _DomainThenCompletionRejectedPlanSkill()
     runtime = _runtime(
         tmp_path / "plan-rejection",

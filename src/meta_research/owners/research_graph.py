@@ -8246,9 +8246,14 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
             self.verify_reasoning_outcome_decision(prior.request_ref, prior.submission_ref, "accepted", prior.outcome_ref, receipt)
             return {"kind": "ScientificOutcome", "ref": ref, "source_subject_ref": prior.reasoning_content_ref, "owner_acceptance_receipt_ref": receipt.receipt_ref}
         if ref.startswith("asset_version_"):
-            binding=self.verify_asset_quest_scope(ref,quest_ref=quest_ref)
-            self._asset_verifier.verify_asset_receipt(asset_ref=binding.asset_ref,version_ref=binding.version_ref,
-                content_hash=binding.content_hash,manifest_hash=binding.manifest_hash,receipt=binding.receipt)
+            try:
+                binding=self.verify_asset_quest_scope(ref,quest_ref=quest_ref)
+                self._asset_verifier.verify_asset_receipt(asset_ref=binding.asset_ref,version_ref=binding.version_ref,
+                    content_hash=binding.content_hash,manifest_hash=binding.manifest_hash,receipt=binding.receipt)
+            except OwnerConflict as error:
+                if error.code != "asset_quest_scope_invalid":
+                    raise
+                return None
             return {"kind":"AssetVersion","ref":ref,"source_subject_ref":binding.asset_ref,
                     "owner_acceptance_receipt_ref":binding.receipt.receipt_ref}
         with self._database.read() as connection:
@@ -18030,7 +18035,9 @@ class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, Bas
                 run_ref = cast(str, run["variant_run_ref"])
                 break
         if run_ref is None:
-            raise OwnerConflict("target_formal_entity_missing")
+            if self._query_target_root_commit_transition(cast(str, row["target_ref"])) is not None:
+                raise OwnerConflict("target_formal_entity_missing")
+            return None
         # Same normalized closure shape as an unmeasured current-Cycle leaf.
         return {
             "kind": "WorkProduct",

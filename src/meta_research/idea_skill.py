@@ -227,6 +227,46 @@ _SEALED_TRANSPORT_CONTRACT_FAILURES = frozenset(
         "codex_native_session_mismatch",
     }
 )
+_CONTRACT_FAILURE_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,95}")
+_CONTRACT_FAILURE_DETAIL_FALLBACK = "provider_result_contract_invalid"
+
+
+def _sanitize_contract_detail_code(
+    detail_code: str | None, *, failure_code: str
+) -> tuple[str, str | None]:
+    fallback = (
+        failure_code
+        if _CONTRACT_FAILURE_CODE_RE.fullmatch(failure_code) is not None
+        else _CONTRACT_FAILURE_DETAIL_FALLBACK
+    )
+    if not isinstance(detail_code, str) or not detail_code.strip():
+        return fallback, None
+    raw = detail_code.strip()
+    if _CONTRACT_FAILURE_CODE_RE.fullmatch(raw) is not None:
+        return raw, None
+    head = raw.partition(":")[0].strip()
+    if _CONTRACT_FAILURE_CODE_RE.fullmatch(head) is not None:
+        return head, raw
+    return fallback, raw
+
+
+def _bound_feedback_item(text: str, *, limit: int = 4096) -> str:
+    stripped = text.strip()
+    if len(stripped) <= limit:
+        return stripped
+    prefix = stripped[: max(0, limit - 3)].rstrip()
+    if not prefix:
+        return stripped[:limit]
+    return f"{prefix}..."
+
+
+def _sanitize_contract_detail_path(detail_path: str | None) -> str | None:
+    if not isinstance(detail_path, str):
+        return None
+    cleaned = detail_path.replace("\x00", " ").replace("\r", " ").replace("\n", " ").strip()
+    if not cleaned:
+        return None
+    return cleaned[:512]
 
 
 DEFAULT_PROVIDER_TRANSPORT_LIMITS = ProviderTransportLimits(
@@ -1657,14 +1697,10 @@ class CodexIdeaSkillAdapter:
 
         if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", failure_code) is None:
             raise IdeaSkillUnavailable("codex_contract_failure_code_invalid")
-        if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", detail_code) is None:
-            raise IdeaSkillUnavailable("codex_contract_failure_detail_code_invalid")
-        if detail_path is not None and (
-            not isinstance(detail_path, str)
-            or not 1 <= len(detail_path.strip()) <= 512
-            or any(char in detail_path for char in ("\x00", "\r", "\n"))
-        ):
-            raise IdeaSkillUnavailable("codex_contract_failure_detail_code_invalid")
+        detail_code, _ = _sanitize_contract_detail_code(
+            detail_code, failure_code=failure_code
+        )
+        detail_path = _sanitize_contract_detail_path(detail_path)
         directory = (
             self._workspace
             / "provider-operations"
@@ -2129,8 +2165,19 @@ class CodexIdeaSkillAdapter:
         native_session_ref: str,
         failure_code: str,
         detail_code: str | None = None,
+        detail_path: str | None = None,
+        diagnostic: str | None = None,
         rejected_candidate: dict[str, object] | None = None,
     ) -> IdeaSkillUnavailable:
+        safe_detail_code, degraded_raw = _sanitize_contract_detail_code(
+            detail_code, failure_code=failure_code
+        )
+        safe_detail_path = _sanitize_contract_detail_path(detail_path)
+        feedback_items: list[str] = []
+        if isinstance(diagnostic, str) and diagnostic.strip():
+            feedback_items.append(_bound_feedback_item(diagnostic))
+        if degraded_raw and all(degraded_raw not in item for item in feedback_items):
+            feedback_items.append(_bound_feedback_item(degraded_raw))
         checkpoint = None
         if job_ref is not None:
             checkpoint = self.terminal_contract_failure_checkpoint(
@@ -2138,7 +2185,8 @@ class CodexIdeaSkillAdapter:
                 operation_name=operation_name,
                 native_session_ref=native_session_ref,
                 failure_code=failure_code,
-                detail_code=detail_code or failure_code,
+                detail_code=safe_detail_code,
+                detail_path=safe_detail_path,
             )
         return IdeaSkillUnavailable(
             failure_code,
@@ -2149,10 +2197,9 @@ class CodexIdeaSkillAdapter:
                 native_session_ref if rejected_candidate is not None else None
             ),
             rejected_detail_code=(
-                (detail_code or failure_code)
-                if rejected_candidate is not None
-                else None
+                safe_detail_code if rejected_candidate is not None else None
             ),
+            rejected_feedback=tuple(feedback_items),
         )
 
     @native_guidance_operation

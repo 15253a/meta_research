@@ -237,6 +237,17 @@ def _serve(args: argparse.Namespace, data_root: DataRoot) -> int:
                 timeout_graceful_shutdown=DAEMON_CONNECTION_DRAIN_SECONDS,
             )
         )
+        request_app_shutdown = getattr(
+            getattr(app, "state", None), "request_shutdown", None
+        )
+        if callable(request_app_shutdown):
+            original_shutdown = getattr(server, "shutdown", None)
+            if callable(original_shutdown):
+                async def _shutdown_with_stream_shutdown(*sargs: Any, **skwargs: Any) -> Any:
+                    request_app_shutdown()
+                    return await original_shutdown(*sargs, **skwargs)
+
+                server.shutdown = _shutdown_with_stream_shutdown
         original_shutdown_signal_handlers = (
             _install_uvicorn_signal_replay_guard(
                 server,

@@ -7228,12 +7228,12 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 ), {"draft": old.primary_draft_json, "hash": old.primary_draft_hash,
                     "adapter": old.primary_adapter_kind, "recorded": old.primary_recorded_at,
                     "unit": old.primary_provider_unit_ref, "attempt": control.attempt_ref})
+                now = time.time()
                 primary = connection.execute(text("SELECT * FROM ar_stage_provider_invocations "
                     "WHERE attempt_ref=:ref AND phase='primary'"), {"ref": old.attempt_ref}).one()
                 connection.execute(text("UPDATE ar_stage_provider_invocations SET status='completed', "
-                    "response_hash=:hash, completed_at=:completed WHERE attempt_ref=:ref AND phase='primary'"),
-                    {"hash": primary.response_hash, "completed": primary.completed_at, "ref": control.attempt_ref})
-                now = time.time()
+                    "response_hash=:hash, completed_at=MAX(prepared_at, :completed) WHERE attempt_ref=:ref AND phase='primary'"),
+                    {"hash": primary.response_hash, "completed": now, "ref": control.attempt_ref})
                 connection.execute(text("UPDATE ar_stage_sessions SET native_session_ref=:native, "
                     "updated_at=:now WHERE session_ref=:ref"),
                     {"native": native, "now": now, "ref": control.root_session_ref})
@@ -9703,6 +9703,14 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             )
             connection.execute(
                 text(
+                    "UPDATE ar_stage_attempts SET status = 'rejected', "
+                    "closed_at = :now WHERE attempt_ref = :attempt_ref AND "
+                    "status = 'running'"
+                ),
+                {"now": now, "attempt_ref": attempt_ref},
+            )
+            connection.execute(
+                text(
                     "INSERT INTO ar_stage_completion_rejections "
                     "(rejection_ref, request_ref, run_ref, stage, attempt_ref, "
                     "fence_ref, root_session_ref, provider_invocation_ref, "
@@ -9882,7 +9890,8 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             or rejected_attempt.run_ref != row.run_ref
             or rejected_attempt.root_session_ref != row.root_session_ref
             or rejected_attempt.fence_ref != row.fence_ref
-            or rejected_attempt.status != "running"
+            or rejected_attempt.status != "rejected"
+            or rejected_attempt.closed_at is None
             or rejected_attempt.submission_ref is not None
             or rejected_attempt.payload_json is not None
             or rejected_attempt.execution_receipt_ref is not None
@@ -10196,6 +10205,12 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     if provider_exit.get("schema_ref") == "meta-research/provider-native-turn-terminal/v1" else path_prefix + {
                     **BASELINE_METHOD_REJECTION_FEEDBACK,
                     "protocol_metric_sets_overlap": METRIC_SET_REPAIR,
+                    "formal_target_candidate_experiment_invalid": (
+                        "experiment_keys must only list unique experiment_key values declared in the accepted Plan's experiment_briefs; do not invent new experiment_key strings."
+                    ),
+                    "formal_target_candidate_semantic_conflict": (
+                        "omit semantic_inputs or match the accepted Plan ExperimentBrief prose verbatim for each referenced experiment_key."
+                    ),
                     "bundle_propose_targets_replan_basis_not_null": (
                         "preserve strategy_update and set replan_basis=null when action=propose_targets"
                     ),
@@ -12206,6 +12221,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 connection,
                 source_attempt=old_attempt,
                 target_attempt_ref=attempt_ref,
+                completed_at=now,
             )
         if not preserve_native_session:
             # The logical root Session survives a foreground rebind, but a native
@@ -21490,6 +21506,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         connection,
                         source_attempt=attempt,
                         target_attempt_ref=successor_ref,
+                        completed_at=now,
                     )
                 connection.execute(
                     text(
@@ -23661,6 +23678,7 @@ def _copy_completed_primary_invocation(
     *,
     source_attempt,
     target_attempt_ref: str,
+    completed_at: float | None = None,
 ) -> None:
     old_primary = connection.execute(
         text(
@@ -23671,16 +23689,18 @@ def _copy_completed_primary_invocation(
     ).first()
     if old_primary is None:
         raise OwnerConflict("idea_provider_invocation_invalid")
+    effective_completed_at = time.time() if completed_at is None else float(completed_at)
     connection.execute(
         text(
             "UPDATE ar_stage_provider_invocations SET status = 'completed', "
-            "response_hash = :response_hash, completed_at = :completed_at "
+            "response_hash = :response_hash, "
+            "completed_at = MAX(prepared_at, :completed_at) "
             "WHERE attempt_ref = :attempt_ref AND phase = 'primary' AND "
             "status = 'prepared'"
         ),
         {
             "response_hash": old_primary.response_hash,
-            "completed_at": source_attempt.primary_recorded_at,
+            "completed_at": effective_completed_at,
             "attempt_ref": target_attempt_ref,
         },
     )
@@ -25888,6 +25908,7 @@ def _target_frontier_dispatch_lineage_is_current(
     cursor_fence_ref = stage_run.current_fence_ref
     visited: set[str] = set()
     head = True
+    via_reason: str | None = None
     while cursor_attempt_ref not in visited:
         visited.add(cursor_attempt_ref)
         attempt = connection.execute(
@@ -25935,7 +25956,11 @@ def _target_frontier_dispatch_lineage_is_current(
             or (
                 not head
                 and (
-                    attempt.status not in {"running", "executed"}
+                    (
+                        attempt.status != "rejected" or attempt.closed_at is None
+                        if via_reason == "root_completion_rejected"
+                        else attempt.status not in {"running", "executed"}
+                    )
                     or fence.status != "rejected"
                 )
             )
@@ -25989,6 +26014,7 @@ def _target_frontier_dispatch_lineage_is_current(
             return False
         cursor_attempt_ref = retired.attempt_ref
         cursor_fence_ref = retired.fence_ref
+        via_reason = str(replacement.reason_code)
         head = False
     return False
 

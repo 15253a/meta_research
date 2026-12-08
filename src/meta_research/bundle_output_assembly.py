@@ -46,14 +46,28 @@ def assemble_strategy_update(value, plan_document, *, revision=None):
                  for brief in plan_document["experiment_briefs"]}
     for index, candidate_wrapper in enumerate(result["candidates"]):
         if not isinstance(candidate_wrapper, dict) or not isinstance(candidate_wrapper.get("candidate"), dict):
-            raise BundleTargetContractError("formal_target_candidate_invalid")
+            raise BundleTargetContractError(
+                "formal_target_candidate_invalid",
+                code="formal_target_candidate_invalid",
+                detail_path=f"candidates[{index}]",
+                diagnostic=f"candidates[{index}] must be an object containing a 'candidate' object.",
+            )
         candidate_wrapper.setdefault("schema_ref", FORMAL_TARGET_CANDIDATE_SCHEMA_REF)
         candidate = candidate_wrapper["candidate"]
         local_label = candidate.get("local_label")
         keys = candidate.get("experiment_keys")
         if (not isinstance(keys, list) or not keys or any(not isinstance(key, str) or key not in semantics for key in keys)
                 or len(keys) != len(set(keys))):
-            raise BundleTargetContractError(f"formal_target_candidate_experiment_invalid:candidates[{index}].candidate.experiment_keys")
+            raise BundleTargetContractError(
+                f"formal_target_candidate_experiment_invalid:candidates[{index}].candidate.experiment_keys",
+                code="formal_target_candidate_experiment_invalid",
+                detail_path=f"candidates[{index}].candidate.experiment_keys",
+                diagnostic=(
+                    f"candidates[{index}].candidate.experiment_keys must be a non-empty list "
+                    f"of unique experiment_key values declared in the accepted Plan {sorted(semantics)!r}; "
+                    f"got {keys!r}."
+                ),
+            )
         if isinstance(local_label, str) and local_label.strip():
             candidate["measurement_unit_keys"] = [local_label]
         candidate["held_fixed_bindings"] = []
@@ -76,7 +90,15 @@ def assemble_strategy_update(value, plan_document, *, revision=None):
             if (not isinstance(supplied, list) or len(supplied) != len(frozen)
                     or any(not isinstance(item, dict) or item not in frozen for item in supplied)
                     or any(item not in supplied for item in frozen)):
-                raise BundleTargetContractError(f"formal_target_candidate_semantic_conflict:candidates[{index}].semantic_inputs")
+                raise BundleTargetContractError(
+                    f"formal_target_candidate_semantic_conflict:candidates[{index}].semantic_inputs",
+                    code="formal_target_candidate_semantic_conflict",
+                    detail_path=f"candidates[{index}].semantic_inputs",
+                    diagnostic=(
+                        f"candidates[{index}].semantic_inputs conflicts with the frozen Plan ExperimentBrief "
+                        f"prose for experiment_keys={keys!r}; omit semantic_inputs or match the accepted Plan verbatim."
+                    ),
+                )
         else:
             candidate_wrapper["semantic_inputs"] = frozen
     return result
