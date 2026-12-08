@@ -62,18 +62,13 @@ PROTOCOL_VERSION_CANDIDATE_SCHEMA_REF = (
 LEGACY_TARGET_PLAN_SCHEMA_REF = "meta-research/target-plan/v2"
 
 _BUNDLE_ROOT_MAX_DEPTH = 64
+_REFERENCE_BASELINE_REF_MAX_CHARS = 96
+_REFERENCE_BASELINE_REFS_MAX_ITEMS = 32
 _DOMAIN_ROUTING_FIELDS = frozenset(
     {
-        "adapter",
         "adapter_kind",
-        "argv",
-        "command",
         "container_image",
-        "entrypoint",
-        "execution",
         "execution_payload",
-        "image",
-        "provider",
         "provider_registry",
         "runtime_binding",
     }
@@ -307,8 +302,6 @@ class TargetMeasurementContractCandidate:
 
     experiment_keys: tuple[str, ...]
     measurement_unit_key: str
-    baseline_forward_contract: FrozenJsonObject
-    variant_recipe: FrozenJsonObject
     evaluation_protocol_lineage: FrozenJsonObject
     protocol_version: FrozenProtocolVersionCandidate
     checkpoint_policy: str
@@ -328,6 +321,8 @@ class FormalTargetCandidate:
     # Missing/unknown risk must fail closed; it is never defaulted to normal.
     risk_class: str
     schema_ref: str = FORMAL_TARGET_CANDIDATE_SCHEMA_REF
+    reference_baseline_refs: tuple[str, ...] = ()
+    organization_guidance: str | dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,8 +505,6 @@ def measurement_contract_from_dict(
             "schema_ref",
             "experiment_keys",
             "measurement_unit_key",
-            "baseline_forward_contract",
-            "variant_recipe",
             "evaluation_protocol_lineage",
             "protocol_version",
             "checkpoint_policy",
@@ -528,12 +521,6 @@ def measurement_contract_from_dict(
         ),
         measurement_unit_key=_ref(
             document["measurement_unit_key"], "measurement contract unit"
-        ),
-        baseline_forward_contract=_domain_document(
-            document["baseline_forward_contract"], "baseline forward contract"
-        ),
-        variant_recipe=_domain_document(
-            document["variant_recipe"], "variant recipe"
         ),
         evaluation_protocol_lineage=_domain_document(
             document["evaluation_protocol_lineage"],
@@ -569,8 +556,6 @@ def _measurement_contract_to_unvalidated_dict(
         "schema_ref": contract.schema_ref,
         "experiment_keys": list(contract.experiment_keys),
         "measurement_unit_key": contract.measurement_unit_key,
-        "baseline_forward_contract": contract.baseline_forward_contract.as_dict(),
-        "variant_recipe": contract.variant_recipe.as_dict(),
         "evaluation_protocol_lineage": (
             contract.evaluation_protocol_lineage.as_dict()
         ),
@@ -735,17 +720,20 @@ def formal_target_candidate_from_dict(
     *,
     completion_contract: NormalizedCompletionContract,
 ) -> FormalTargetCandidate:
-    document = _exact_dict(
-        value,
-        {
-            "schema_ref",
-            "candidate",
-            "semantic_inputs",
-            "measurement_contract",
-            "risk_class",
-        },
-        "formal_target_candidate_invalid",
-    )
+    required_fields = {
+        "schema_ref",
+        "candidate",
+        "semantic_inputs",
+        "measurement_contract",
+        "risk_class",
+    }
+    optional_fields = {"reference_baseline_refs", "organization_guidance"}
+    if type(value) is not dict:
+        raise BundleTargetContractError("formal_target_candidate_invalid")
+    raw_keys = set(value)
+    if not (required_fields <= raw_keys <= (required_fields | optional_fields)):
+        raise BundleTargetContractError("formal_target_candidate_invalid")
+    document = cast(dict[str, object], value)
     if document["schema_ref"] != FORMAL_TARGET_CANDIDATE_SCHEMA_REF:
         raise BundleTargetContractError("formal_target_candidate_schema_invalid")
     semantic_inputs = tuple(
@@ -754,6 +742,16 @@ def formal_target_candidate_from_dict(
             document["semantic_inputs"], "formal_target_candidate_invalid"
         )
     )
+    reference_baseline_refs = (
+        _reference_baseline_refs_from_list(document["reference_baseline_refs"])
+        if "reference_baseline_refs" in document
+        else ()
+    )
+    organization_guidance = (
+        _validate_organization_guidance(document["organization_guidance"])
+        if "organization_guidance" in document
+        else None
+    )
     result = FormalTargetCandidate(
         candidate=_candidate_from_dict(document["candidate"]),
         semantic_inputs=semantic_inputs,
@@ -761,6 +759,8 @@ def formal_target_candidate_from_dict(
             document["measurement_contract"]
         ),
         risk_class=_risk_class(document["risk_class"]),
+        reference_baseline_refs=reference_baseline_refs,
+        organization_guidance=organization_guidance,
     )
     _validate_json_root(value, "FormalTargetCandidate", plan_projection=True)
     _validate_formal_candidate(result, completion_contract)
@@ -773,7 +773,7 @@ def formal_target_candidate_to_dict(
     completion_contract: NormalizedCompletionContract,
 ) -> dict[str, object]:
     _validate_formal_candidate(candidate, completion_contract)
-    value = {
+    value: dict[str, object] = {
         "schema_ref": candidate.schema_ref,
         "candidate": projection_plain_value(candidate.candidate),
         "semantic_inputs": [
@@ -784,6 +784,18 @@ def formal_target_candidate_to_dict(
         ),
         "risk_class": candidate.risk_class,
     }
+    if candidate.reference_baseline_refs:
+        value["reference_baseline_refs"] = list(candidate.reference_baseline_refs)
+    if candidate.organization_guidance is not None:
+        value["organization_guidance"] = (
+            json.loads(
+                _canonical_json(
+                    candidate.organization_guidance, "organization_guidance"
+                )
+            )
+            if type(candidate.organization_guidance) is dict
+            else candidate.organization_guidance
+        )
     _validate_json_root(value, "FormalTargetCandidate", plan_projection=True)
     return value
 
@@ -1121,6 +1133,8 @@ def _validate_formal_candidate(
     if formal.schema_ref != FORMAL_TARGET_CANDIDATE_SCHEMA_REF:
         raise BundleTargetContractError("formal_target_candidate_schema_invalid")
     _risk_class(formal.risk_class)
+    _validate_reference_baseline_refs_tuple(formal.reference_baseline_refs)
+    _validate_organization_guidance(formal.organization_guidance)
     contract_by_key = {
         item.brief.experiment_key: item for item in contract.experiments
     }
@@ -1161,12 +1175,10 @@ def _validate_measurement_contract(
         "measurement contract ExperimentKeys",
     )
     _ref(contract.measurement_unit_key, "measurement contract unit")
-    for value, name in (
-        (contract.baseline_forward_contract, "baseline forward contract"),
-        (contract.variant_recipe, "variant recipe"),
-        (contract.evaluation_protocol_lineage, "evaluation protocol lineage"),
-    ):
-        _validate_frozen_domain_document(value, name)
+    _validate_frozen_domain_document(
+        contract.evaluation_protocol_lineage,
+        "evaluation protocol lineage",
+    )
     _validate_protocol_version(contract.protocol_version)
     _checkpoint_policy(contract.checkpoint_policy)
     _ref(contract.result_schema_ref, "measurement result schema")
@@ -1653,32 +1665,176 @@ def _validate_domain_document_root(
 ) -> None:
     if not document:
         raise BundleTargetContractError(f"{name}_invalid")
-    # JSON Schema property names and annotations describe domain content. A
-    # result field named image, command, or provider is not execution routing.
-    # Retain the root envelope guard and all recursive guards for other domain
-    # documents; result-schema validation still checks its supported syntax.
+    # Only exact system runtime routing keys are forbidden. Ordinary scientific
+    # terms (image, adapter, execution, command, provider, etc.) remain allowed.
+    # For result_schema, only root keys and list elements are checked so schema
+    # property names stay free.
     schema_document = name == "measurement result schema"
-    pending: list[object] = [document]
+    pending: list[tuple[object, str]] = [(document, name)]
     while pending:
-        value = pending.pop()
+        value, path = pending.pop()
         if type(value) is dict:
             nested = cast(dict[str, object], value)
-            if any(
-                key.casefold().replace("-", "_") in _DOMAIN_ROUTING_FIELDS
-                for key in nested
-            ):
-                raise BundleTargetContractError(
-                    f"{name}_contains_runtime_routing"
-                )
+            for raw_key in nested:
+                if raw_key.casefold().replace("-", "_") in _DOMAIN_ROUTING_FIELDS:
+                    field_path = f"{path}.{raw_key}"
+                    raise BundleTargetContractError(
+                        "domain_document_contains_runtime_routing",
+                        details={"path": field_path, "key": raw_key, "document": name},
+                        code="domain_document_contains_runtime_routing",
+                        detail_path=field_path,
+                        diagnostic=(
+                            f"{name} contains forbidden system runtime routing key "
+                            f"{raw_key!r} at {field_path}. Remove system routing keys "
+                            f"({sorted(_DOMAIN_ROUTING_FIELDS)}) from measurement protocol documents."
+                        ),
+                    )
             if not schema_document:
-                pending.extend(nested.values())
+                for raw_key, child in nested.items():
+                    pending.append((child, f"{path}.{raw_key}"))
         elif type(value) is list:
-            pending.extend(cast(list[object], value))
+            for idx, child in enumerate(cast(list[object], value)):
+                pending.append((child, f"{path}[{idx}]"))
+
+
+def _reference_baseline_refs_from_list(value: object) -> tuple[str, ...]:
+    if type(value) is not list:
+        raise BundleTargetContractError(
+            "reference_baseline_refs_invalid",
+            details={"path": "reference_baseline_refs"},
+            code="reference_baseline_refs_invalid",
+            detail_path="reference_baseline_refs",
+            diagnostic=(
+                "reference_baseline_refs must be a list of distinct non-empty "
+                f"baseline reference strings (1..{_REFERENCE_BASELINE_REF_MAX_CHARS} chars)."
+            ),
+        )
+    return _validate_reference_baseline_refs_items(value)
+
+
+def _validate_reference_baseline_refs_tuple(value: object) -> tuple[str, ...]:
+    if type(value) is not tuple:
+        raise BundleTargetContractError(
+            "reference_baseline_refs_invalid",
+            details={"path": "reference_baseline_refs"},
+            code="reference_baseline_refs_invalid",
+            detail_path="reference_baseline_refs",
+            diagnostic=(
+                "reference_baseline_refs must be a tuple of distinct non-empty "
+                f"baseline reference strings (1..{_REFERENCE_BASELINE_REF_MAX_CHARS} chars)."
+            ),
+        )
+    return _validate_reference_baseline_refs_items(value)
+
+
+def _validate_reference_baseline_refs_items(
+    items: list[object] | tuple[object, ...],
+) -> tuple[str, ...]:
+    if len(items) > _REFERENCE_BASELINE_REFS_MAX_ITEMS:
+        raise BundleTargetContractError(
+            "reference_baseline_refs_invalid",
+            details={"path": "reference_baseline_refs"},
+            code="reference_baseline_refs_invalid",
+            detail_path="reference_baseline_refs",
+            diagnostic=(
+                f"reference_baseline_refs exceeds maximum length "
+                f"({_REFERENCE_BASELINE_REFS_MAX_ITEMS}); got {len(items)}."
+            ),
+        )
+    seen: set[str] = set()
+    result: list[str] = []
+    for index, item in enumerate(items):
+        item_path = f"reference_baseline_refs[{index}]"
+        if (
+            type(item) is not str
+            or not item
+            or item != item.strip()
+            or len(item) > _REFERENCE_BASELINE_REF_MAX_CHARS
+            or any(char in item for char in ("\x00", "\r", "\n"))
+        ):
+            raise BundleTargetContractError(
+                "reference_baseline_refs_invalid",
+                details={"path": item_path},
+                code="reference_baseline_refs_invalid",
+                detail_path=item_path,
+                diagnostic=(
+                    f"{item_path} must be a trimmed non-empty string of "
+                    f"1..{_REFERENCE_BASELINE_REF_MAX_CHARS} characters without control line breaks; "
+                    f"got {item!r}."
+                ),
+            )
+        _utf8(item, item_path)
+        if item in seen:
+            raise BundleTargetContractError(
+                "reference_baseline_refs_invalid",
+                details={"path": item_path},
+                code="reference_baseline_refs_invalid",
+                detail_path=item_path,
+                diagnostic=f"Duplicate baseline_ref {item!r} at {item_path}.",
+            )
+        seen.add(item)
+        result.append(item)
+    return tuple(result)
+
+
+def _contains_nul_char(value: object) -> bool:
+    if type(value) is str:
+        return "\x00" in value
+    if type(value) is dict:
+        return any(
+            _contains_nul_char(k) or _contains_nul_char(v)
+            for k, v in value.items()
+        )
+    if type(value) is list:
+        return any(_contains_nul_char(item) for item in value)
+    return False
+
+
+def _validate_organization_guidance(
+    value: object,
+) -> str | dict[str, object] | None:
+    if value is None:
+        return None
+    if type(value) is str:
+        if "\x00" in value:
+            raise BundleTargetContractError(
+                "organization_guidance_invalid",
+                details={"path": "organization_guidance"},
+                code="organization_guidance_invalid",
+                detail_path="organization_guidance",
+                diagnostic="organization_guidance must not contain NUL characters.",
+            )
+        _utf8(value, "organization_guidance")
+        return value
+    if type(value) is dict:
+        _validate_json_root(
+            value,
+            "organization_guidance",
+            free_text_subtree=True,
+        )
+        if _contains_nul_char(value):
+            raise BundleTargetContractError(
+                "organization_guidance_invalid",
+                details={"path": "organization_guidance"},
+                code="organization_guidance_invalid",
+                detail_path="organization_guidance",
+                diagnostic="organization_guidance must not contain NUL characters.",
+            )
+        canonical = _canonical_json(value, "organization_guidance")
+        return cast(dict[str, object], json.loads(canonical))
+    raise BundleTargetContractError(
+        "organization_guidance_invalid",
+        details={"path": "organization_guidance"},
+        code="organization_guidance_invalid",
+        detail_path="organization_guidance",
+        diagnostic="organization_guidance must be a string, JSON object, or null.",
+    )
 
 
 def _validate_json_root(
     value: object, name: str, *, free_text_fields: frozenset[str] = frozenset(),
     plan_document: bool = False, plan_projection: bool = False,
+    free_text_subtree: bool = False,
 ) -> str:
     state = {"nodes": 0}
 
@@ -1699,13 +1855,21 @@ def _validate_json_root(
             plan_prose = plan_projection and set(item) in (
                 _PLAN_SEMANTIC_FIELDS, _NORMALIZED_BRIEF_FIELDS
             )
+            formal_candidate = (
+                plan_projection
+                and item.get("schema_ref") == FORMAL_TARGET_CANDIDATE_SCHEMA_REF
+            )
             for key, nested in item.items():
                 if type(key) is not str:
                     raise BundleTargetContractError(f"{name} has non-string key")
                 _utf8(key, name)
                 visit(
                     nested, depth + 1,
-                    free_text=(depth == 0 and key in free_text_fields),
+                    free_text=(
+                        free_text
+                        or (depth == 0 and key in free_text_fields)
+                        or (formal_candidate and key == "organization_guidance")
+                    ),
                     plan_text=(plan_prose and key in _PLAN_PROSE_FIELDS),
                 )
             return
@@ -1713,13 +1877,14 @@ def _validate_json_root(
             if len(item) > BUNDLE_PROJECTION_MAX_TUPLE_ITEMS:
                 raise BundleTargetContractError(f"{name} has oversized list")
             for nested in item:
-                visit(nested, depth + 1)
+                visit(nested, depth + 1, free_text=free_text)
             return
         if type(item) is str:
             if plan_text and len(item) > PLAN_TEXT_MAX_CHARS:
                 raise BundleTargetContractError(f"{name} has oversized Plan text")
-            # Research notes are free prose, not short projection identifiers.
-            # They still count towards this document's complete UTF-8 budget.
+            # Research notes and organization_guidance are free prose, not short
+            # projection identifiers. They still count towards this document's
+            # complete UTF-8 budget.
             if (
                 len(_utf8(item, name)) > BUNDLE_PROJECTION_STRING_MAX_UTF8_BYTES
                 and not free_text and not plan_document and not plan_text
@@ -1739,7 +1904,7 @@ def _validate_json_root(
         raise BundleTargetContractError(f"{name} has non-canonical value")
 
     try:
-        visit(value, 0)
+        visit(value, 0, free_text=free_text_subtree)
         encoded = _canonical_json(value, name).encode("utf-8")
     except RecursionError as error:
         raise BundleTargetContractError(f"{name} is recursive") from error

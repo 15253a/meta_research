@@ -9,6 +9,7 @@ from meta_research.sealed_provider_operations import (
     _provider_hard_ceiling_error,
     native_session_unavailable as _provider_native_session_unavailable,
     _provider_terminal_contract_checkpoint,
+    _sanitize_contract_diagnostic,
     read_completed_operation as _read_completed_operation,
     _read_result_text as _read_idea_result,
     read_business_input as _read_operation_business_input,
@@ -48,6 +49,7 @@ from meta_research.semantic_mcp import SemanticCallContext, SemanticMcpError
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import secrets
 from copy import copy
@@ -158,6 +160,16 @@ _CODEX_JSON_OBJECT_STRING_MARKER = (
     "x-meta-research-canonical-json-object-string"
 )
 _CODEX_TRANSPORT_DECODE_FAILURE_KEY = "provider_transport_decode_failure"
+_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY = "provider_transport_decode_diagnostic"
+_CODEX_TRANSPORT_DECODE_PATH_KEY = "provider_transport_decode_path"
+_DEFAULT_JSON_OBJECT_LIMITS: dict[str, int] = {
+    "max_collection_items": 10_000,
+    "max_depth": 64,
+    "max_integer_abs": 10**18,
+    "max_nodes": 100_000,
+    "max_serialized_bytes": 16 * 1024 * 1024,
+    "max_string_bytes": 1024 * 1024,
+}
 _CODEX_FORBIDDEN_OUTPUT_SCHEMA_KEYWORDS = frozenset(
     {
         "allOf",
@@ -557,9 +569,24 @@ def _schema_contains_json_object_transport(node: object) -> bool:
 
 def _decode_canonical_json_object(
     value: object,
-    schema: dict[str, object],
+    schema: dict[str, object] | None = None,
+    *,
+    path: str = "$",
 ) -> dict[str, object]:
-    limits = _codex_json_object_limits(schema)
+    limits = (
+        _DEFAULT_JSON_OBJECT_LIMITS
+        if schema is None
+        else _codex_json_object_limits(schema)
+    )
+
+    def _fail(reason: str, fail_path: str = path) -> IdeaSkillUnavailable:
+        diag = f"{fail_path}: {reason}"
+        return IdeaSkillUnavailable(
+            "codex_json_object_transport_invalid",
+            detail_path=fail_path,
+            diagnostic=diag,
+            rejected_feedback=(_bound_feedback_item(diag),),
+        )
 
     def reject_duplicate_keys(
         pairs: list[tuple[str, object]],
@@ -567,7 +594,7 @@ def _decode_canonical_json_object(
         decoded: dict[str, object] = {}
         for key, nested in pairs:
             if key in decoded:
-                raise ValueError("duplicate key")
+                raise ValueError(f"duplicate key {key!r}")
             decoded[key] = nested
         return decoded
 
@@ -576,102 +603,141 @@ def _decode_canonical_json_object(
         def parse_finite_float(encoded: str) -> float:
             decoded_float = float(encoded)
             if not math.isfinite(decoded_float):
-                raise ValueError("non-finite JSON number")
+                raise ValueError(f"non-finite JSON number {encoded!r}")
             return decoded_float
 
         try:
-            if len(value.encode("utf-8")) > limits["max_serialized_bytes"]:
-                raise ValueError("oversized JSON object string")
+            raw_bytes = value.encode("utf-8")
+            if len(raw_bytes) > limits["max_serialized_bytes"]:
+                raise _fail(
+                    f"JSON object string exceeds max_serialized_bytes "
+                    f"({len(raw_bytes)} > {limits['max_serialized_bytes']})"
+                )
             decoded = json.loads(
                 value,
                 object_pairs_hook=reject_duplicate_keys,
-                parse_constant=lambda _constant: (_ for _ in ()).throw(
-                    ValueError("non-finite JSON number")
+                parse_constant=lambda constant: (_ for _ in ()).throw(
+                    ValueError(f"non-finite JSON constant {constant!r}")
                 ),
                 parse_float=parse_finite_float,
             )
-            if not isinstance(decoded, dict) or canonical_json(decoded) != value:
-                raise ValueError("non-canonical JSON object string")
-        except (
-            RecursionError,
-            UnicodeError,
-            ValueError,
-            json.JSONDecodeError,
-        ) as error:
-            raise IdeaSkillUnavailable(
-                "codex_json_object_transport_invalid"
+            if not isinstance(decoded, dict):
+                raise _fail(
+                    f"expected JSON object root, got {type(decoded).__name__}"
+                )
+            if canonical_json(decoded) != value:
+                raise _fail(
+                    "non-canonical JSON object string (keys must be sorted with compact "
+                    "',' and ':' separators and no surrounding whitespace)"
+                )
+        except IdeaSkillUnavailable:
+            raise
+        except json.JSONDecodeError as error:
+            raise _fail(
+                f"malformed JSON ({error.msg} at line {error.lineno}, column {error.colno})"
             ) from error
+        except RecursionError as error:
+            raise _fail(
+                f"JSON nesting exceeded recursion limit (max_depth={limits['max_depth']})"
+            ) from error
+        except UnicodeError as error:
+            raise _fail(f"invalid UTF-8 in JSON object string ({error})") from error
+        except ValueError as error:
+            raise _fail(str(error)) from error
     else:
-        raise IdeaSkillUnavailable("codex_json_object_transport_invalid")
+        raise _fail(
+            f"expected canonical JSON object string, got {type(value).__name__}"
+        )
 
     state = {"nodes": 0}
 
-    def visit(item: object, depth: int) -> None:
+    def visit(item: object, depth: int, item_path: str) -> None:
         if depth > limits["max_depth"]:
-            raise IdeaSkillUnavailable("codex_json_object_transport_invalid")
+            raise _fail(
+                f"nesting depth {depth} exceeds max_depth ({limits['max_depth']})",
+                item_path,
+            )
         state["nodes"] += 1
         if state["nodes"] > limits["max_nodes"]:
-            raise IdeaSkillUnavailable("codex_json_object_transport_invalid")
+            raise _fail(
+                f"JSON node count exceeds max_nodes ({limits['max_nodes']})",
+                item_path,
+            )
         if isinstance(item, dict):
-            if (depth == 0 and not item) or len(item) > limits[
-                "max_collection_items"
-            ]:
-                raise IdeaSkillUnavailable(
-                    "codex_json_object_transport_invalid"
+            if depth == 0 and not item:
+                raise _fail("canonical JSON object must not be empty", item_path)
+            if len(item) > limits["max_collection_items"]:
+                raise _fail(
+                    f"object has {len(item)} entries, exceeding max_collection_items "
+                    f"({limits['max_collection_items']})",
+                    item_path,
                 )
             for key, nested in item.items():
-                if (
-                    not isinstance(key, str)
-                    or len(key.encode("utf-8")) > limits["max_string_bytes"]
-                ):
-                    raise IdeaSkillUnavailable(
-                        "codex_json_object_transport_invalid"
+                child_path = f"{item_path}.{key}"
+                if not isinstance(key, str):
+                    raise _fail(
+                        f"object key must be a string, got {type(key).__name__}",
+                        child_path,
                     )
-                visit(nested, depth + 1)
+                key_bytes = len(key.encode("utf-8"))
+                if key_bytes > limits["max_string_bytes"]:
+                    raise _fail(
+                        f"object key byte length {key_bytes} exceeds max_string_bytes "
+                        f"({limits['max_string_bytes']})",
+                        child_path,
+                    )
+                visit(nested, depth + 1, child_path)
             return
         if isinstance(item, list):
             if len(item) > limits["max_collection_items"]:
-                raise IdeaSkillUnavailable(
-                    "codex_json_object_transport_invalid"
+                raise _fail(
+                    f"array has {len(item)} items, exceeding max_collection_items "
+                    f"({limits['max_collection_items']})",
+                    item_path,
                 )
-            for nested in item:
-                visit(nested, depth + 1)
+            for index, nested in enumerate(item):
+                visit(nested, depth + 1, f"{item_path}[{index}]")
             return
         if isinstance(item, str):
-            if len(item.encode("utf-8")) > limits["max_string_bytes"]:
-                raise IdeaSkillUnavailable(
-                    "codex_json_object_transport_invalid"
+            item_bytes = len(item.encode("utf-8"))
+            if item_bytes > limits["max_string_bytes"]:
+                raise _fail(
+                    f"string byte length {item_bytes} exceeds max_string_bytes "
+                    f"({limits['max_string_bytes']})",
+                    item_path,
                 )
             return
         if type(item) is int:
             if abs(item) > limits["max_integer_abs"]:
-                raise IdeaSkillUnavailable(
-                    "codex_json_object_transport_invalid"
+                raise _fail(
+                    f"integer magnitude exceeds max_integer_abs ({limits['max_integer_abs']})",
+                    item_path,
                 )
             return
         if isinstance(item, float):
             if not math.isfinite(item):
-                raise IdeaSkillUnavailable(
-                    "codex_json_object_transport_invalid"
-                )
+                raise _fail("non-finite floating-point value", item_path)
             return
         if item is None or isinstance(item, bool):
             return
-        raise IdeaSkillUnavailable("codex_json_object_transport_invalid")
+        raise _fail(
+            f"unsupported JSON value type {type(item).__name__}",
+            item_path,
+        )
 
     try:
-        visit(decoded, 0)
-        if (
-            len(canonical_json(decoded).encode("utf-8"))
-            > limits["max_serialized_bytes"]
-        ):
-            raise IdeaSkillUnavailable(
-                "codex_json_object_transport_invalid"
+        visit(decoded, 0, path)
+        encoded_bytes = len(canonical_json(decoded).encode("utf-8"))
+        if encoded_bytes > limits["max_serialized_bytes"]:
+            raise _fail(
+                f"canonical JSON byte length {encoded_bytes} exceeds "
+                f"max_serialized_bytes ({limits['max_serialized_bytes']})",
+                path,
             )
+    except IdeaSkillUnavailable:
+        raise
     except (RecursionError, UnicodeError) as error:
-        raise IdeaSkillUnavailable(
-            "codex_json_object_transport_invalid"
-        ) from error
+        raise _fail(f"failed to validate JSON object ({error})", path) from error
     return decoded
 
 
@@ -723,28 +789,141 @@ def _schema_may_match(value: object, schema: dict[str, object]) -> bool:
     return True
 
 
-def _decode_codex_schema_value(value: object, schema: dict[str, object]) -> object:
+def _detail_path_depth(detail_path: str | None) -> int:
+    if not detail_path:
+        return 0
+    return len(re.findall(r"\.[^.\[]+|\[\d+\]", detail_path))
+
+
+def _schema_branch_match_quality(
+    value: object, schema: dict[str, object]
+) -> tuple[bool, bool]:
+    """Return ``(type_matched, required_matched)`` for shallow union-branch ranking."""
     if _CODEX_JSON_OBJECT_STRING_MARKER in schema:
-        return _decode_canonical_json_object(value, schema)
+        return (isinstance(value, str), False)
+    if "const" in schema:
+        matched = value == schema["const"]
+        return (matched, matched)
+    schema_type = schema.get("type")
+    if schema_type == "object":
+        if not isinstance(value, dict):
+            return (False, False)
+        required = schema.get("required")
+        req_ok = (
+            not isinstance(required, list)
+            or (set(required) - {"notes"}) <= set(value)
+        )
+        return (True, req_ok)
+    if schema_type == "array":
+        return (isinstance(value, list), False)
+    if schema_type == "string":
+        return (isinstance(value, str), False)
+    if schema_type == "integer":
+        return (type(value) is int, False)
+    if schema_type == "number":
+        return (
+            not isinstance(value, bool) and isinstance(value, (int, float)),
+            False,
+        )
+    if schema_type == "boolean":
+        return (isinstance(value, bool), False)
+    if schema_type == "null":
+        return (value is None, False)
     for union_key in ("oneOf", "anyOf"):
         union = schema.get(union_key)
         if isinstance(union, list):
+            best = (False, False)
+            for child in union:
+                if isinstance(child, dict):
+                    quality = _schema_branch_match_quality(value, child)
+                    if quality > best:
+                        best = quality
+            return best
+    return (True, False)
+
+
+def _decode_codex_schema_value(
+    value: object, schema: dict[str, object], *, path: str = "$"
+) -> object:
+    if _CODEX_JSON_OBJECT_STRING_MARKER in schema:
+        return _decode_canonical_json_object(value, schema, path=path)
+    for union_key in ("oneOf", "anyOf"):
+        union = schema.get(union_key)
+        if isinstance(union, list):
+            dict_branches = [child for child in union if isinstance(child, dict)]
             matching = [
                 child
-                for child in union
-                if isinstance(child, dict) and _schema_may_match(value, child)
+                for child in dict_branches
+                if _schema_may_match(value, child)
             ]
-            if not matching:
-                raise IdeaSkillUnavailable(
-                    "codex_json_object_transport_invalid"
-                )
-            return _decode_codex_schema_value(value, matching[0])
+            branch_failures: list[
+                tuple[bool, int, int, bool, bool, IdeaSkillUnavailable]
+            ] = []
+            if matching:
+                for child in matching:
+                    try:
+                        return _decode_codex_schema_value(value, child, path=path)
+                    except IdeaSkillUnavailable as error:
+                        type_ok, req_ok = _schema_branch_match_quality(value, child)
+                        err_path = error.detail_path or ""
+                        deeper = err_path.startswith((f"{path}.", f"{path}["))
+                        branch_failures.append(
+                            (
+                                deeper,
+                                _detail_path_depth(err_path),
+                                len(err_path),
+                                req_ok,
+                                type_ok,
+                                error,
+                            )
+                        )
+                best = max(branch_failures, key=lambda item: item[:5])
+                raise best[5]
+
+            # No branch passed _schema_may_match; probe type-compatible branches
+            # solely to preserve the deepest nested child transport failure
+            # (never returning a non-matching branch as valid).
+            for child in dict_branches:
+                type_ok, req_ok = _schema_branch_match_quality(value, child)
+                if not type_ok:
+                    continue
+                try:
+                    _decode_codex_schema_value(value, child, path=path)
+                except IdeaSkillUnavailable as error:
+                    err_path = error.detail_path or ""
+                    deeper = err_path.startswith((f"{path}.", f"{path}["))
+                    if deeper:
+                        branch_failures.append(
+                            (
+                                deeper,
+                                _detail_path_depth(err_path),
+                                len(err_path),
+                                req_ok,
+                                type_ok,
+                                error,
+                            )
+                        )
+            if branch_failures:
+                best = max(branch_failures, key=lambda item: item[:5])
+                raise best[5]
+            diag = (
+                f"{path}: value did not match any expected schema variant "
+                f"(got {type(value).__name__})"
+            )
+            raise IdeaSkillUnavailable(
+                "codex_json_object_transport_invalid",
+                detail_path=path,
+                diagnostic=diag,
+                rejected_feedback=(_bound_feedback_item(diag),),
+            )
     if isinstance(value, dict):
         properties = schema.get("properties")
         if isinstance(properties, dict):
             return {
                 key: (
-                    _decode_codex_schema_value(nested, properties[key])
+                    _decode_codex_schema_value(
+                        nested, properties[key], path=f"{path}.{key}"
+                    )
                     if key in properties and isinstance(properties[key], dict)
                     else nested
                 )
@@ -754,7 +933,10 @@ def _decode_codex_schema_value(value: object, schema: dict[str, object]) -> obje
         items = schema.get("items")
         if isinstance(items, dict):
             return [
-                _decode_codex_schema_value(nested, items) for nested in value
+                _decode_codex_schema_value(
+                    nested, items, path=f"{path}[{index}]"
+                )
+                for index, nested in enumerate(value)
             ]
     return value
 
@@ -763,9 +945,15 @@ def _decode_codex_provider_output(
     output: dict[str, object],
     raw_schema: dict[str, object],
 ) -> dict[str, object]:
-    decoded = _decode_codex_schema_value(output, raw_schema)
+    decoded = _decode_codex_schema_value(output, raw_schema, path="$")
     if not isinstance(decoded, dict):
-        raise IdeaSkillUnavailable("codex_json_object_transport_invalid")
+        diag = f"$: decoded provider output must be a JSON object, got {type(decoded).__name__}"
+        raise IdeaSkillUnavailable(
+            "codex_json_object_transport_invalid",
+            detail_path="$",
+            diagnostic=diag,
+            rejected_feedback=(_bound_feedback_item(diag),),
+        )
     return decoded
 
 
@@ -780,7 +968,21 @@ def _unwrap_codex_root_output(
     wrapped = output.get(_CODEX_ROOT_OUTPUT_KEY)
     if set(output) == {_CODEX_ROOT_OUTPUT_KEY} and isinstance(wrapped, dict):
         return cast(dict[str, object], wrapped)
-    raise IdeaSkillUnavailable("codex_json_object_transport_invalid")
+    actual_desc = (
+        f"keys={sorted(output)}"
+        if isinstance(output, dict)
+        else f"type={type(output).__name__}"
+    )
+    diag = (
+        f"$: root transport envelope must be {{{_CODEX_ROOT_OUTPUT_KEY!r}: <object>}}, "
+        f"got {actual_desc}"
+    )
+    raise IdeaSkillUnavailable(
+        "codex_json_object_transport_invalid",
+        detail_path="$",
+        diagnostic=diag,
+        rejected_feedback=(_bound_feedback_item(diag),),
+    )
 
 
 @dataclass(frozen=True)
@@ -807,6 +1009,7 @@ class IdeaSkillRequest:
     replayable_primary_attempts: tuple[tuple[str, str, int], ...] = ()
     creation_understanding: dict[str, object] | None = None
     rg_overview: dict[str, object] | None = None
+    provider_feedback: dict[str, object] | None = None
 
 
 def stage_operation_input(request, stage: str, *, extra=None) -> dict[str, object]:
@@ -947,7 +1150,11 @@ def validate_idea_skill_draft(
             accepted_evidence_refs=idea_validation_evidence_refs(request.context_pack),
         )
     except IdeaSkillContractError as error:
-        raise RecoverableIdeaSkillCandidateError(str(error)) from error
+        raise RecoverableIdeaSkillCandidateError(
+            str(error),
+            detail_path=error.detail_path,
+            diagnostic=error.diagnostic,
+        ) from error
 
 
 def validate_idea_skill_result(
@@ -996,7 +1203,11 @@ def validate_idea_skill_result(
             accepted_evidence_refs=evidence_refs,
         )
     except IdeaSkillContractError as error:
-        raise RecoverableIdeaSkillCandidateError(str(error)) from error
+        raise RecoverableIdeaSkillCandidateError(
+            str(error),
+            detail_path=error.detail_path,
+            diagnostic=error.diagnostic,
+        ) from error
 
     feedback_revision = request.owner_rejection_kind is not None
     if request.owner_rejection_kind not in {None, "domain", "completion"}:
@@ -1029,7 +1240,11 @@ def validate_idea_skill_result(
             review_payload, outcome_hash=outcome_hash
         )
     except IdeaSkillContractError as error:
-        raise RecoverableIdeaSkillCandidateError(str(error)) from error
+        raise RecoverableIdeaSkillCandidateError(
+            str(error),
+            detail_path=error.detail_path,
+            diagnostic=error.diagnostic,
+        ) from error
     return draft_hash, outcome_hash, review_hash
 
 
@@ -1049,6 +1264,29 @@ def review_record(
 def _require_text(value: object, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise IdeaSkillContractError(f"{label}_invalid")
+
+
+def stage_provider_correction_prompt(feedback: dict[str, object] | None) -> str:
+    """Render Channel-B provider_result_correction feedback for stage retries."""
+    if not feedback:
+        return ""
+    lines = [
+        "上一份输出因合同/传输校验未通过而未被接纳。请结合当前冻结上下文与下列反馈修正后重新提交：",
+    ]
+    detail_code = feedback.get("detail_code")
+    if isinstance(detail_code, str) and detail_code.strip():
+        lines.append(f"- detail_code: {detail_code.strip()}")
+    detail_path = feedback.get("detail_path")
+    if isinstance(detail_path, str) and detail_path.strip():
+        lines.append(f"- detail_path: {detail_path.strip()}")
+    diagnostic = feedback.get("diagnostic")
+    if isinstance(diagnostic, str) and diagnostic.strip():
+        lines.append(f"- diagnostic: {diagnostic.strip()}")
+    repair_hint = feedback.get("repair_hint")
+    if isinstance(repair_hint, str) and repair_hint.strip():
+        lines.append(f"- repair_hint: {repair_hint.strip()}")
+    lines.append(f"provider_correction_feedback={canonical_json(feedback)}")
+    return "\n" + "\n".join(lines) + "\n"
 
 
 def _idea_owner_rejection_prompt(request: IdeaSkillRequest) -> str:
@@ -1692,6 +1930,7 @@ class CodexIdeaSkillAdapter:
         failure_code: str,
         detail_code: str,
         detail_path: str | None = None,
+        diagnostic: str | None = None,
     ) -> dict[str, object]:
         """Bind a terminal contract failure to the already-sealed operation."""
 
@@ -1701,6 +1940,7 @@ class CodexIdeaSkillAdapter:
             detail_code, failure_code=failure_code
         )
         detail_path = _sanitize_contract_detail_path(detail_path)
+        clean_diagnostic = _sanitize_contract_diagnostic(diagnostic, max_chars=2048)
         directory = (
             self._workspace
             / "provider-operations"
@@ -1759,16 +1999,66 @@ class CodexIdeaSkillAdapter:
             or marker.get("termination_reason") != "completed"
         ):
             raise IdeaSkillUnavailable("codex_operation_spool_invalid")
-        return self._terminal_contract_checkpoint(
-            marker=marker, operation_name=operation_name, failure_code=failure_code,
-            detail_code=detail_code, verified_native_session_ref=recovered_session,
+        return self._invoke_terminal_contract_checkpoint(
+            marker=marker,
+            operation_name=operation_name,
+            failure_code=failure_code,
+            detail_code=detail_code,
+            verified_native_session_ref=recovered_session,
             detail_path=detail_path,
+            diagnostic=clean_diagnostic,
         )
 
-    def _terminal_contract_checkpoint(self, *, marker, operation_name, failure_code,
-            detail_code, verified_native_session_ref, detail_path: str | None = None):
+    def _invoke_terminal_contract_checkpoint(
+        self,
+        *,
+        marker: dict[str, object],
+        operation_name: str,
+        failure_code: str,
+        detail_code: str,
+        verified_native_session_ref: str | None,
+        detail_path: str | None = None,
+        diagnostic: str | None = None,
+    ) -> dict[str, object]:
+        clean_diagnostic = _sanitize_contract_diagnostic(diagnostic, max_chars=2048)
+        kwargs: dict[str, object] = {
+            "marker": marker,
+            "operation_name": operation_name,
+            "failure_code": failure_code,
+            "detail_code": detail_code,
+            "verified_native_session_ref": verified_native_session_ref,
+            "detail_path": detail_path,
+        }
+        try:
+            params = inspect.signature(self._terminal_contract_checkpoint).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "diagnostic" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["diagnostic"] = clean_diagnostic
+        checkpoint = self._terminal_contract_checkpoint(**kwargs)
+        if clean_diagnostic is not None and "contract_failure_diagnostic" not in checkpoint:
+            checkpoint = {**checkpoint, "contract_failure_diagnostic": clean_diagnostic}
+        return checkpoint
+
+    def _terminal_contract_checkpoint(
+        self,
+        *,
+        marker,
+        operation_name,
+        failure_code,
+        detail_code,
+        verified_native_session_ref,
+        detail_path: str | None = None,
+        diagnostic: str | None = None,
+    ):
         return _provider_terminal_contract_checkpoint(
-            marker, failure_code, detail_code, detail_path=detail_path
+            marker,
+            failure_code,
+            detail_code,
+            detail_path=detail_path,
+            diagnostic=diagnostic,
         )
 
     def _sealed_transport_contract_failure(
@@ -1857,9 +2147,16 @@ class CodexIdeaSkillAdapter:
             if len(raw_result) > transport_limits.result_max_bytes:
                 raise IdeaSkillUnavailable("codex_output_too_large")
             rejected_candidate: dict[str, object] | None = None
+            decode_diagnostic: str | None = None
+            decode_path: str | None = None
             try:
                 result_text = raw_result.decode("utf-8")
-            except UnicodeDecodeError:
+            except UnicodeDecodeError as decode_error:
+                decode_path = "$"
+                decode_diagnostic = (
+                    f"$: provider output is not valid UTF-8 "
+                    f"({decode_error.reason} at byte {decode_error.start})."
+                )
                 rejected_candidate = {
                     "schema_ref": "meta-research/raw-provider-candidate/v1",
                     "encoding": "base64",
@@ -1872,7 +2169,24 @@ class CodexIdeaSkillAdapter:
                         result_text,
                         parse_constant=_reject_non_finite_json_constant,
                     )
-                except (json.JSONDecodeError, ValueError):
+                except json.JSONDecodeError as decode_error:
+                    decode_path = "$"
+                    decode_diagnostic = (
+                        f"$: provider output is malformed JSON "
+                        f"({decode_error.msg} at line {decode_error.lineno}, "
+                        f"column {decode_error.colno})."
+                    )
+                    rejected_candidate = {
+                        "schema_ref": "meta-research/raw-provider-candidate/v1",
+                        "encoding": "utf-8",
+                        "content": result_text,
+                        "content_hash": marker["result_file_hash"],
+                    }
+                except ValueError as decode_error:
+                    decode_path = "$"
+                    decode_diagnostic = (
+                        f"$: provider output JSON parse failed ({decode_error})."
+                    )
                     rejected_candidate = {
                         "schema_ref": "meta-research/raw-provider-candidate/v1",
                         "encoding": "utf-8",
@@ -1881,6 +2195,11 @@ class CodexIdeaSkillAdapter:
                     }
                 else:
                     if not isinstance(decoded, dict):
+                        decode_path = "$"
+                        decode_diagnostic = (
+                            f"$: provider output root must be a JSON object, "
+                            f"got {type(decoded).__name__}."
+                        )
                         rejected_candidate = {
                             "schema_ref": "meta-research/raw-provider-candidate/v1",
                             "encoding": "json",
@@ -1905,6 +2224,8 @@ class CodexIdeaSkillAdapter:
                 detail_code = error.code
                 rejected_candidate = None
                 observed_session_ref = None
+                decode_path = None
+                decode_diagnostic = f"Native session verification failed ({error.code})."
             else:
                 if rejected_candidate is None:
                     raise IdeaSkillUnavailable("codex_operation_spool_invalid")
@@ -1914,9 +2235,14 @@ class CodexIdeaSkillAdapter:
         except (OSError, ProviderSupervisorError) as error:
             raise IdeaSkillUnavailable("codex_operation_spool_invalid") from error
         failure_code = self._transport_contract_failure_code(operation_name)
-        checkpoint = self._terminal_contract_checkpoint(
-            marker=marker, operation_name=operation_name, failure_code=failure_code,
-            detail_code=detail_code, verified_native_session_ref=observed_session_ref,
+        checkpoint = self._invoke_terminal_contract_checkpoint(
+            marker=marker,
+            operation_name=operation_name,
+            failure_code=failure_code,
+            detail_code=detail_code,
+            verified_native_session_ref=observed_session_ref,
+            detail_path=decode_path,
+            diagnostic=decode_diagnostic,
         )
         return IdeaSkillUnavailable(
             failure_code,
@@ -1929,6 +2255,13 @@ class CodexIdeaSkillAdapter:
             rejected_detail_code=(
                 detail_code if rejected_candidate is not None else None
             ),
+            rejected_feedback=(
+                (_bound_feedback_item(decode_diagnostic),)
+                if rejected_candidate is not None and decode_diagnostic
+                else ()
+            ),
+            detail_path=decode_path,
+            diagnostic=decode_diagnostic,
         )
 
     @resource_preparation
@@ -1936,6 +2269,7 @@ class CodexIdeaSkillAdapter:
         if not idea_bindings_compatible(request.runtime_binding, self.runtime_binding()):
             raise IdeaSkillUnavailable("idea_runtime_binding_drift")
         lineage = _idea_owner_rejection_prompt(request)
+        provider_correction = stage_provider_correction_prompt(request.provider_feedback)
         goal_guidance = (
             "当前 Quest Goal 是本请求冻结的有效版本，可被新证据质疑；"
             "不得静默改写，正式变化只能通过 research_graph.quest_goal.evolve。"
@@ -1953,7 +2287,7 @@ class CodexIdeaSkillAdapter:
             "research_memory.stage_context.read / research_memory.research_notes.read / "
             "research_memory.creation_basis.read / research_memory.assets.page / research_memory.content.read 读取，"
             "并在 evidence_boundary.accepted_evidence_refs 中仅引用本 Quest 的精确 asset_version_... refs（合计最多100，其余来源写入 supported/inferred 正文）。"
-            f"{lineage}\n"
+            f"{lineage}{provider_correction}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"question_ref={request.question_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
@@ -1964,7 +2298,7 @@ class CodexIdeaSkillAdapter:
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "idea") +
             "继续当前原生会话的 Idea 工作。处理本次反馈，交回完整候选。\n"
-            f"{lineage}"
+            f"{lineage}{provider_correction}"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
             "如缺少完成本次修正所需的材料，沿此冻结引用定向补读。\n"
@@ -2001,12 +2335,22 @@ class CodexIdeaSkillAdapter:
         outcome = primary_output.get("outcome")
         if (not isinstance(outcome, dict) or set(outcome) != {"kind", "payload"}
                 or not isinstance(outcome["payload"], dict) or "kind" in outcome["payload"]):
+            is_decode_failure = (
+                isinstance(primary_output, dict)
+                and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
+            )
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name="primary",
                 native_session_ref=primary_session,
                 failure_code="idea_primary_result_contract_invalid",
                 detail_code="codex_outcome_invalid",
+                detail_path=None if is_decode_failure else "$.outcome",
+                diagnostic=(
+                    None
+                    if is_decode_failure
+                    else "$.outcome must be {\"kind\": \"IdeaSet\" | \"NoViableCandidate\", \"payload\": {...}} without nested 'kind' in payload."
+                ),
                 rejected_candidate=primary_output,
             )
         payload = dict(outcome["payload"])
@@ -2122,6 +2466,10 @@ class CodexIdeaSkillAdapter:
             if error.code != "codex_json_object_transport_invalid":
                 raise
             decoded = {_CODEX_TRANSPORT_DECODE_FAILURE_KEY: error.code}
+            if error.diagnostic:
+                decoded[_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY] = error.diagnostic
+            if error.detail_path:
+                decoded[_CODEX_TRANSPORT_DECODE_PATH_KEY] = error.detail_path
         return decoded, session, invocation
 
     @resource_preparation
@@ -2169,6 +2517,22 @@ class CodexIdeaSkillAdapter:
         diagnostic: str | None = None,
         rejected_candidate: dict[str, object] | None = None,
     ) -> IdeaSkillUnavailable:
+        if (
+            isinstance(rejected_candidate, dict)
+            and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in rejected_candidate
+        ):
+            if diagnostic is None and isinstance(
+                rejected_candidate.get(_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY), str
+            ):
+                diagnostic = cast(
+                    str, rejected_candidate[_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY]
+                )
+            if detail_path is None and isinstance(
+                rejected_candidate.get(_CODEX_TRANSPORT_DECODE_PATH_KEY), str
+            ):
+                detail_path = cast(
+                    str, rejected_candidate[_CODEX_TRANSPORT_DECODE_PATH_KEY]
+                )
         safe_detail_code, degraded_raw = _sanitize_contract_detail_code(
             detail_code, failure_code=failure_code
         )
@@ -2178,6 +2542,9 @@ class CodexIdeaSkillAdapter:
             feedback_items.append(_bound_feedback_item(diagnostic))
         if degraded_raw and all(degraded_raw not in item for item in feedback_items):
             feedback_items.append(_bound_feedback_item(degraded_raw))
+        checkpoint_diagnostic = (
+            feedback_items[0] if feedback_items else None
+        )
         checkpoint = None
         if job_ref is not None:
             checkpoint = self.terminal_contract_failure_checkpoint(
@@ -2187,6 +2554,7 @@ class CodexIdeaSkillAdapter:
                 failure_code=failure_code,
                 detail_code=safe_detail_code,
                 detail_path=safe_detail_path,
+                diagnostic=checkpoint_diagnostic,
             )
         return IdeaSkillUnavailable(
             failure_code,
@@ -2200,6 +2568,8 @@ class CodexIdeaSkillAdapter:
                 safe_detail_code if rejected_candidate is not None else None
             ),
             rejected_feedback=tuple(feedback_items),
+            detail_path=safe_detail_path,
+            diagnostic=checkpoint_diagnostic,
         )
 
     @native_guidance_operation
@@ -2630,6 +3000,10 @@ class CodexIdeaSkillAdapter:
                 # Make the stage's existing top-level shape check fail so its
                 # stage-specific sealed terminal contract remains authoritative.
                 decoded = {_CODEX_TRANSPORT_DECODE_FAILURE_KEY: error.code}
+                if error.diagnostic:
+                    decoded[_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY] = error.diagnostic
+                if error.detail_path:
+                    decoded[_CODEX_TRANSPORT_DECODE_PATH_KEY] = error.detail_path
             return decoded, result[1], result[2]
 
     def _invoke_durable(

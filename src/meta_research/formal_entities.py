@@ -15,6 +15,116 @@ from meta_research.target_content_issue import TargetContentIssue, target_conten
 _REUSED_EVALUATION_SOURCES = ContextVar('reused_evaluation_sources', default=frozenset())
 
 
+def _bound_feedback(text_value: str, max_len: int = 4096) -> str:
+    cleaned = text_value.strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    suffix = '...[truncated]'
+    if max_len <= len(suffix):
+        return cleaned[:max_len]
+    return cleaned[:max_len - len(suffix)].rstrip() + suffix
+
+
+def _bounded_refs_preview(
+    value: object, *, item_limit: int = 160, max_items: int = 8, total_limit: int = 600
+) -> str:
+    if isinstance(value, list):
+        shown: list[str] = []
+        for entry in value[:max_items]:
+            rendered = repr(entry)
+            if len(rendered) > item_limit:
+                rendered = rendered[:max(0, item_limit - 14)] + '...[truncated]'
+            shown.append(rendered)
+        preview = '[' + ', '.join(shown) + ']'
+        if len(value) > max_items:
+            preview += f' (+{len(value) - max_items} more)'
+    else:
+        preview = repr(value)
+    if len(preview) > total_limit:
+        return preview[:max(0, total_limit - 14)] + '...[truncated]'
+    return preview
+
+
+def combine_target_content_issues(issues: list[TargetContentIssue]) -> TargetContentIssue:
+    """Combine one or more TargetContentIssues into a bounded rejection feedback."""
+    if not issues:
+        raise ValueError('combine_target_content_issues requires at least one issue')
+    max_len = 4096
+    seen: set[str] = set()
+    messages: list[str] = []
+    for issue in issues:
+        raw = getattr(issue, 'feedback', None)
+        text_msg = raw.strip() if isinstance(raw, str) and raw.strip() else issue.code
+        if text_msg not in seen:
+            seen.add(text_msg)
+            messages.append(text_msg)
+    if len(messages) == 1:
+        combined = TargetContentIssue(issues[0].code, issues[0].details)
+        combined.feedback = _bound_feedback(messages[0], max_len=max_len)
+        return combined
+    selected: list[str] = []
+    used = 0
+    for idx, msg in enumerate(messages, start=1):
+        entry = f'[{idx}] {msg}'
+        remaining = len(messages) - idx
+        footer_reserve = len(f'\n({remaining} additional issues omitted)') if remaining > 0 else 0
+        sep = 1 if selected else 0
+        if used + sep + len(entry) + footer_reserve > max_len:
+            if not selected:
+                budget = max(0, max_len - footer_reserve)
+                selected.append(_bound_feedback(entry, max_len=budget))
+            break
+        selected.append(entry)
+        used += sep + len(entry)
+    omitted = len(messages) - len(selected)
+    feedback = '\n'.join(selected)
+    if omitted > 0:
+        feedback += f'\n({omitted} additional issues omitted)'
+    combined = TargetContentIssue(issues[0].code, issues[0].details)
+    combined.feedback = _bound_feedback(feedback, max_len=max_len)
+    return combined
+
+
+def _dedup_checkpoint_artifact_paths(artifact_paths, checkpoint_paths, entries):
+    """Remove paths from artifact_paths ONLY when they are also in checkpoint_paths AND have manifest role 'checkpoint'."""
+    if artifact_paths is None:
+        return None
+    if not artifact_paths or not checkpoint_paths:
+        return list(artifact_paths)
+    checkpoint_entry_paths = {
+        entry['declared_relative_path']
+        for entry in entries
+        if entry.get('role') == 'checkpoint'
+    }
+    ckpt_set = set(checkpoint_paths)
+    return [
+        path for path in artifact_paths
+        if not (path in ckpt_set and path in checkpoint_entry_paths)
+    ]
+
+
+def _run_uses_single_key_eval_reuse(run) -> bool:
+    """Whether an active run reuses an accepted evaluation_attempt_ref without needing inline variant attribution."""
+    if not isinstance(run, dict):
+        return False
+    evaluations = run.get('evaluations')
+    if not isinstance(evaluations, list):
+        return False
+    return any(
+        isinstance(attempt, dict)
+        and attempt.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
+        and bool(attempt.get('evaluation_attempt_ref'))
+        for attempt in evaluations
+    )
+
+
+def _bounded_json_snippet(value: object, limit: int = 120) -> str:
+    rendered = canonical_json(value)
+    if len(rendered) <= limit:
+        return rendered
+    return rendered[:max(0, limit - 14)] + '...[truncated]'
+
+
 def verified_target_input_asset_refs(owner, *, target_ref, proofs, target_commit_refs=()):
     """Resolve exact input proofs, their selected aliases, and frozen commits."""
     from meta_research.bundle_protocol import projection_plain_value
@@ -155,10 +265,14 @@ def _declaration_value_summary(value):
     return type(value).__name__ + ' ' + (rendered[:120] + '...' if len(rendered) > 120 else rendered)
 
 
-def _declared_work(result_document):
+def _declared_work(result_document, *, verify_only=False):
     if 'formal_runs' not in result_document:
-        declared = [{'run_key': 'primary', 'evaluations': [
-            {'attempt_key': 'primary', 'metrics': result_document.get('metrics')}]}]
+        primary_run = {'run_key': 'primary', 'evaluations': [
+            {'attempt_key': 'primary', 'metrics': result_document.get('metrics')}]}
+        for field in ('baseline_forward_contract', 'variant_recipe', 'variant_ref', 'variant_run_ref'):
+            if field in result_document:
+                primary_run[field] = result_document[field]
+        declared = [primary_run]
     else:
         declared = result_document.get('formal_runs')
     problems = []
@@ -187,8 +301,7 @@ def _declared_work(result_document):
             selected.append(message)
             used += len(message) + 1
         omitted = len(problems) - len(selected)
-        error = TargetContentIssue(problem_code)
-        error.feedback = ('\n'.join(selected)
+        feedback = ('\n'.join(selected)
             + (f'\n{omitted} additional declaration errors omitted from this bounded feedback.' if omitted else '')
             + '\nCorrect the declaration and finish another normal turn in the same Root. '
             'For lists over the limit of 100, merge overly fine Run or Evaluation declarations only '
@@ -196,7 +309,7 @@ def _declared_work(result_document):
             'and sources; do not invent Runs, discard evidence or arbitrarily average results. '
             'The whole declaration is rejected without truncation or partial acceptance. '
             'Keep existing artifacts and checkpoints; this correction does not require repeating the research.')
-        raise error
+        raise target_content_issue(problem_code, feedback, verify_only=verify_only)
 
     if not isinstance(declared, list) or not declared:
         problem('$.formal_runs', declared, 'must be a nonempty list of actual Runs; limit 100')
@@ -272,10 +385,14 @@ def _declared_work(result_document):
                 problem(attempt_path + '.metrics', metrics,
                     'must be an object or omitted for a failed assessment')
             if status == 'failed' and (attempt.get('evaluation_attempt_ref') or attempt.get('metric_result_ref')):
-                raise target_content_issue(
-                    'target_formal_reused_evaluation_invalid',
-                    f"{attempt_path}: a failed evaluation must not specify evaluation_attempt_ref or metric_result_ref. "
-                    "Omit those reused refs or record status='executed' when reusing an accepted evaluation.",
+                if not problems:
+                    problem_code = 'target_formal_reused_evaluation_invalid'
+                problem(
+                    attempt_path,
+                    {'evaluation_attempt_ref': attempt.get('evaluation_attempt_ref'),
+                     'metric_result_ref': attempt.get('metric_result_ref')},
+                    "a failed evaluation must not specify evaluation_attempt_ref or metric_result_ref; "
+                    "omit those reused refs or record status='executed' when reusing an accepted evaluation",
                 )
             from meta_research.target_execution_contract import (
                 qualifying_assessment_summary, qualifying_assessment_verdict,
@@ -298,6 +415,7 @@ def _declared_work(result_document):
             '$.formal_runs contains no executed or failed Run (all declared entries were blocked, cancelled, or not_executed). '
             'Include at least one executed or failed Run, submit semantic_barrier if a scientific premise prevents any Run, '
             'or call human_request.open and end the turn if external assistance is required.',
+            verify_only=verify_only,
         )
     return [*measured, *failed, *unassessed]
 
@@ -305,40 +423,70 @@ def _declared_work(result_document):
 def has_variant_declaration(result_document, run_key):
     """Whether one declared run carries its own method identity declaration."""
     declared = result_document.get('formal_runs') if isinstance(result_document, dict) else None
+    default_forward = result_document.get('baseline_forward_contract') if isinstance(result_document, dict) else None
+    default_recipe = result_document.get('variant_recipe') if isinstance(result_document, dict) else None
     if not isinstance(declared, list):
         return False
     for run in declared:
         if (isinstance(run, dict)
                 and run.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
                 and run.get('run_key') == run_key):
-            return bool(run.get('variant_ref')) or _variant_declaration(run) is not None
+            return bool(run.get('variant_ref')) or _variant_declaration(
+                run, default_forward=default_forward, default_recipe=default_recipe
+            ) is not None
     return False
 
 
-def _variant_declaration(run, *, path=None):
-    """A run may carry its actual method identity instead of the bundle draft.
+def _variant_declaration(run, *, path=None, default_forward=None, default_recipe=None, verify_only=False):
+    """Resolve one Run's inline or top-level Baseline/Variant declaration.
 
-    ``baseline_forward_contract`` follows the same envelope the Bundle
-    acceptance path already uses (an exact ``baseline_ref`` or a named
-    method_key/version/contract); ``variant_recipe`` is the concrete recipe.
-    Both are optional and independent of run/attempt identity fields.
+    ``baseline_forward_contract`` may be supplied per-run or inherited from the
+    top-level result document (except when the Run explicitly supplies
+    ``variant_ref``, ``variant_run_ref``, or single-key ``evaluation_attempt_ref``
+    reuse, in which case top-level defaults are never inherited and explicit
+    per-run ``baseline_forward_contract`` / ``variant_recipe`` is rejected as
+    mutually exclusive). Optional top-level ``variant_recipe`` is inherited only
+    when the Run omits both per-run ``baseline_forward_contract`` and per-run
+    ``variant_recipe``.
     """
-    forward = run.get('baseline_forward_contract')
+    run_key = run.get('run_key')
+    location = path or '$.formal_runs entry'
+    explicit_forward = run.get('baseline_forward_contract')
     recipe = run.get('variant_recipe')
+    is_reused_or_explicit = bool(
+        run.get('variant_ref')
+        or run.get('variant_run_ref')
+        or _run_uses_single_key_eval_reuse(run)
+    )
+    if is_reused_or_explicit:
+        if explicit_forward is not None or recipe is not None:
+            raise target_content_issue(
+                'target_formal_variant_declaration_invalid',
+                f"{location} (Run {run_key!r}) combines an inline variant declaration "
+                "(baseline_forward_contract/variant_recipe) with an explicit variant_ref, "
+                "variant_run_ref, or reused evaluation_attempt_ref. Supply either the "
+                "explicit/reused reference or the inline declaration, not both. Correct this "
+                "formal_runs entry, preserve the actual work and artifacts, and finish "
+                "another normal turn in the same Root.",
+                verify_only=verify_only,
+            )
+        return None
+    forward = explicit_forward if explicit_forward is not None else default_forward
+    if recipe is None and explicit_forward is None and 'variant_recipe' not in run:
+        recipe = default_recipe
     if forward is None and recipe is None:
         return None
     if not isinstance(forward, dict) or not isinstance(recipe, dict) or not recipe:
-        error = TargetContentIssue('target_formal_variant_declaration_invalid')
-        run_key = run.get('run_key')
-        location = path or '$.formal_runs entry'
-        error.feedback = (
+        raise target_content_issue(
+            'target_formal_variant_declaration_invalid',
             f"{location} (Run {run_key!r}) has an incomplete variant declaration. "
-            "baseline_forward_contract and variant_recipe must be supplied together. "
-            "baseline_forward_contract must be an object and variant_recipe must be a "
-            "nonempty object. Correct this formal_runs entry, preserve the actual "
-            "work and artifacts, and finish another normal turn in the same Root."
+            "baseline_forward_contract and variant_recipe must be supplied together "
+            "(baseline_forward_contract may be on this Run or at top-level of outputs/result.json; "
+            "variant_recipe must be a nonempty object), or supply an existing variant_ref or variant_run_ref. "
+            "Correct this formal_runs entry, preserve the actual work and artifacts, and finish "
+            "another normal turn in the same Root.",
+            verify_only=verify_only,
         )
-        raise error
     return {'forward': forward, 'recipe': recipe}
 
 
@@ -383,38 +531,77 @@ def _declared_method_content_conflict(connection, *, run_key, forward, error, se
 
     Only the live registration of a declared method name/version is revisable.
     Integrity, unknown-identity and verification-only faults stay OwnerConflict.
-    The Owner rejection signs this text alone, so the declared identity, the
-    registered contract hash and the exact declaration path live in it.
+    The Owner rejection signs this text alone, so the declared identity, key-by-key
+    diff, bounded registered contract and two explicit fix options live in it.
     """
     from meta_research.baseline_identity import BASELINE_METHOD_REJECTION_FEEDBACK
 
     method_key = forward.get('method_key')
     method_version = forward.get('method_version')
-    # The conflict is raised only for an already verified envelope, so a supplied
-    # contract is a nonempty object and the registry row was verified moments ago
-    # in this same transaction: read its hash as it stands. A reference-only
-    # declaration may name its version only by reference, and a legacy row may
-    # have no registered method version at all.
-    submitted = (canonical_hash(forward['method_contract'])
-                 if 'method_contract' in forward else None)
+    submitted_contract = forward.get('method_contract') if isinstance(forward.get('method_contract'), dict) else None
+    submitted = (canonical_hash(submitted_contract)
+                 if submitted_contract is not None else None)
     if method_key is None:
         row = connection.execute(text(
-            'SELECT method_key, method_version, method_contract_hash '
+            'SELECT method_key, method_version, method_contract_json, method_contract_hash '
             'FROM rg_baseline_method_versions WHERE baseline_ref = :ref'),
             {'ref': forward['baseline_ref']}).first()
     else:
         row = connection.execute(text(
-            'SELECT method_key, method_version, method_contract_hash '
+            'SELECT method_key, method_version, method_contract_json, method_contract_hash '
             'FROM rg_baseline_method_versions WHERE method_key = :method_key '
             'AND method_version = :method_version'),
             {'method_key': method_key, 'method_version': method_version}).first()
     registered = None if row is None else row.method_contract_hash
+    registered_json = None if row is None else row.method_contract_json
     if row is None and 'baseline_ref' in forward:
         # A byte-addressed legacy Baseline keeps its contract in the Baseline
         # itself; that stored hash is the one the declaration must match.
-        registered = connection.execute(text(
-            'SELECT forward_contract_hash FROM rg_experiment_baselines '
-            'WHERE baseline_ref = :ref'), {'ref': forward['baseline_ref']}).scalar_one_or_none()
+        legacy_row = connection.execute(text(
+            'SELECT forward_contract_json, forward_contract_hash FROM rg_experiment_baselines '
+            'WHERE baseline_ref = :ref'), {'ref': forward['baseline_ref']}).first()
+        if legacy_row is not None:
+            registered = legacy_row.forward_contract_hash
+            registered_json = legacy_row.forward_contract_json
+    registered_contract = None
+    if isinstance(registered_json, str) and registered_json:
+        try:
+            parsed_registered = json.loads(registered_json)
+            if isinstance(parsed_registered, dict):
+                registered_contract = parsed_registered
+        except (TypeError, ValueError):
+            registered_contract = None
+    missing_keys: list[str] = []
+    extra_keys: list[str] = []
+    changed_keys: list[str] = []
+    diff_parts: list[str] = []
+    if registered_contract is not None and submitted_contract is not None:
+        missing_keys = sorted(set(registered_contract) - set(submitted_contract))
+        extra_keys = sorted(set(submitted_contract) - set(registered_contract))
+        changed_keys = sorted(
+            key for key in (set(registered_contract) & set(submitted_contract))
+            if canonical_json(registered_contract[key]) != canonical_json(submitted_contract[key])
+        )
+        if missing_keys:
+            shown = missing_keys[:16]
+            suffix = f' (+{len(missing_keys) - 16} more)' if len(missing_keys) > 16 else ''
+            diff_parts.append(f'missing_keys={shown!r}{suffix}')
+        if extra_keys:
+            shown = extra_keys[:16]
+            suffix = f' (+{len(extra_keys) - 16} more)' if len(extra_keys) > 16 else ''
+            diff_parts.append(f'extra_keys={shown!r}{suffix}')
+        if changed_keys:
+            changed_snippets = [
+                f"{key}: registered={_bounded_json_snippet(registered_contract[key], 120)}, "
+                f"submitted={_bounded_json_snippet(submitted_contract[key], 120)}"
+                for key in changed_keys[:6]
+            ]
+            suffix = f' (+{len(changed_keys) - 6} more)' if len(changed_keys) > 6 else ''
+            diff_parts.append('changed_keys=[' + '; '.join(changed_snippets) + ']' + suffix)
+    registered_preview = (
+        (registered_json if len(registered_json) <= 700 else registered_json[:686] + '...[truncated]')
+        if isinstance(registered_json, str) and registered_json else 'unavailable'
+    )
     issue = TargetContentIssue(error.code, {
         'run_key': run_key,
         'selector': selector,
@@ -422,6 +609,9 @@ def _declared_method_content_conflict(connection, *, run_key, forward, error, se
         'method_version': method_version if row is None else row.method_version,
         'registered_method_contract_hash': registered,
         'submitted_method_contract_hash': submitted,
+        'missing_keys': missing_keys,
+        'extra_keys': extra_keys,
+        'changed_keys': changed_keys,
     })
     declared = ', '.join(part for part in (
         f'method_key {method_key!r}' if method_key is not None else None,
@@ -431,15 +621,59 @@ def _declared_method_content_conflict(connection, *, run_key, forward, error, se
     if row is not None and method_key is None:
         declared += (f', registered as method_key {row.method_key!r} '
                      f'method_version {row.method_version!r}')
-    issue.feedback = (
+    max_len = 3800
+    submitted_clause = f" Submitted hash: {submitted or 'unavailable'}."
+    fix_options = (
+        " Fix options: (1) If keeping the same method semantics, omit method_contract when reusing "
+        "this (method_key, method_version) (or select its registered baseline_ref / exact registered "
+        "method_contract); (2) If method semantics actually changed, declare a new method_version "
+        "(e.g. v2)."
+    )
+    reserved_tail = submitted_clause + fix_options
+    prefix = (
         f"{selector} (Run {run_key!r}) declares {declared}, a method version that is "
         f"already registered with different immutable semantics. "
-        f"{BASELINE_METHOD_REJECTION_FEEDBACK[error.code]} "
-        f"Registered method_contract hash: {registered or 'unavailable'}; "
-        f"submitted method_contract hash: {submitted or 'unavailable'}. "
-        "Reuse the registered contract exactly for this run, or finish this Root "
-        "with a new method_version when the meaning differs."
+        f"{BASELINE_METHOD_REJECTION_FEEDBACK[error.code]}"
     )
+    max_prefix_len = max(0, max_len - len(reserved_tail) - 400)
+    if len(prefix) > max_prefix_len:
+        prefix = _bound_feedback(prefix, max_len=max_prefix_len)
+    middle_budget = max(0, max_len - len(prefix) - len(reserved_tail))
+    diff_raw = (
+        ' Diff vs registered method_contract: ' + '; '.join(diff_parts) + '.'
+        if diff_parts else ''
+    )
+    reg_header = f" Registered method_contract (hash={registered or 'unavailable'}): "
+    reg_footer = "."
+    reg_raw = reg_header + registered_preview + reg_footer
+    if len(diff_raw) + len(reg_raw) <= middle_budget:
+        middle = diff_raw + reg_raw
+    else:
+        if diff_raw:
+            reg_floor = min(
+                len(reg_raw),
+                middle_budget,
+                max(len(reg_header) + len(reg_footer) + 40, middle_budget // 3),
+            )
+            diff_budget = max(0, middle_budget - reg_floor)
+            if len(diff_raw) <= diff_budget:
+                diff_part = diff_raw
+            elif diff_budget > 1:
+                diff_part = ' ' + _bound_feedback(diff_raw.lstrip(), max_len=diff_budget - 1)
+            else:
+                diff_part = ''
+        else:
+            diff_part = ''
+        reg_budget = max(0, middle_budget - len(diff_part))
+        preview_budget = reg_budget - len(reg_header) - len(reg_footer)
+        if preview_budget >= 20:
+            reg_part = reg_header + _bound_feedback(registered_preview, max_len=preview_budget) + reg_footer
+        elif preview_budget >= 3:
+            reg_part = reg_header + '...' + reg_footer
+        else:
+            reg_part = ''
+        middle = diff_part + reg_part
+    issue.feedback = prefix + middle + reserved_tail
     return issue
 
 
@@ -485,27 +719,245 @@ def _declared_method_identity_issue(*, run_key, forward, error, selector):
     return issue
 
 
-def _resolve_declared_variants(connection, *, items, result_document, root, accepted_at, verify_only):
+def _hydrate_reused_work_items(connection, *, items, verify_only=False, issues=None):
+    """Hydrate reused evaluation_attempt_ref and variant_run_ref items identically in live & verify_only."""
+    invalid_ordinals: set[int] = set()
+    hydrated_runs_by_key: dict[str, tuple[str, str]] = {}
+
+    def record_issue(issue: OwnerConflict, ordinal: int) -> None:
+        if issues is not None and not verify_only and isinstance(issue, TargetContentIssue):
+            issues.append(issue)
+            invalid_ordinals.add(ordinal)
+            return
+        raise issue
+
+    # Pass 1: hydrate ALL items reusing an accepted evaluation_attempt_ref.
+    for item in items:
+        if not item['reuse_evaluation_attempt']:
+            continue
+        previous = connection.execute(text(
+            'SELECT a.evaluation_attempt_ref, a.evaluation_ref, a.variant_run_ref, a.status, '
+            'a.checkpoint_role_refs_json, a.checkpoint_role_refs_hash, '
+            'e.variant_ref, e.protocol_version_ref, '
+            'r.status AS variant_run_status, '
+            'm.metric_result_ref, m.metrics_json, '
+            'b.inputs_json AS eval_inputs_json '
+            'FROM rg_evaluation_attempts a '
+            'JOIN rg_evaluations e USING (evaluation_ref) '
+            'JOIN rg_variant_runs r ON r.variant_run_ref = a.variant_run_ref '
+            'JOIN rg_metric_results m USING (evaluation_attempt_ref) '
+            'LEFT JOIN rg_experiment_input_bindings b ON b.binding_ref = a.input_binding_ref '
+            'WHERE a.evaluation_attempt_ref = :ref'),
+            {'ref': item['evaluation_attempt_ref']}).mappings().first()
+        if previous is None or previous['status'] != 'measurement_accepted':
+            record_issue(
+                target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                    f"{item['evaluation_attempt_ref']!r}, which does not resolve to an accepted measurement.",
+                    verify_only=verify_only,
+                ),
+                item['ordinal'],
+            )
+            continue
+        if item['reuse_variant_run'] and previous['variant_run_ref'] != item['variant_run_ref']:
+            record_issue(
+                target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                    f"{item['evaluation_attempt_ref']!r}, which belongs to variant_run_ref={previous['variant_run_ref']!r}, "
+                    f"not {item['variant_run_ref']!r}.",
+                    verify_only=verify_only,
+                ),
+                item['ordinal'],
+            )
+            continue
+        if item.get('metric_result_ref') is not None and previous['metric_result_ref'] != item['metric_result_ref']:
+            record_issue(
+                target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                    f"{item['evaluation_attempt_ref']!r} with mismatched metric_result_ref={item['metric_result_ref']!r}.",
+                    verify_only=verify_only,
+                ),
+                item['ordinal'],
+            )
+            continue
+        if item.get('variant_ref_explicit') and item['variant_ref'] != previous['variant_ref']:
+            record_issue(
+                target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                    f"{item['evaluation_attempt_ref']!r} with mismatched variant_ref={item['variant_ref']!r}.",
+                    verify_only=verify_only,
+                ),
+                item['ordinal'],
+            )
+            continue
+        if item.get('evaluation_ref_explicit') and item['evaluation_ref'] != previous['evaluation_ref']:
+            record_issue(
+                target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                    f"{item['evaluation_attempt_ref']!r} with mismatched evaluation_ref={item['evaluation_ref']!r}.",
+                    verify_only=verify_only,
+                ),
+                item['ordinal'],
+            )
+            continue
+        hydrated_checkpoints = json.loads(previous['checkpoint_role_refs_json'])
+        if canonical_hash(hydrated_checkpoints) != previous['checkpoint_role_refs_hash']:
+            raise OwnerConflict('target_formal_reused_evaluation_invalid')
+        prev_run_ref = str(previous['variant_run_ref'])
+        prev_variant_ref = str(previous['variant_ref'])
+        existing_for_run = hydrated_runs_by_key.get(item['run_key'])
+        if existing_for_run is not None and existing_for_run[0] != prev_run_ref:
+            record_issue(
+                target_content_issue(
+                    'target_formal_reused_evaluation_invalid',
+                    f"Run {item['run_key']!r} reuses evaluation attempts belonging to different VariantRuns "
+                    f"({existing_for_run[0]!r} vs {prev_run_ref!r}).",
+                    verify_only=verify_only,
+                ),
+                item['ordinal'],
+            )
+            continue
+        hydrated_runs_by_key[item['run_key']] = (prev_run_ref, prev_variant_ref)
+        item['variant_run_ref'] = prev_run_ref
+        item['reuse_variant_run'] = True
+        if not item.get('variant_ref_explicit'):
+            item['variant_ref'] = prev_variant_ref
+        if not item.get('evaluation_ref_explicit'):
+            item['evaluation_ref'] = str(previous['evaluation_ref'])
+        if item['metric_result_ref'] is None:
+            item['metric_result_ref'] = str(previous['metric_result_ref'])
+        if item['metrics'] is None:
+            item['metrics'] = json.loads(previous['metrics_json'])
+        if item.get('frozen_checkpoint_role_refs') is None:
+            scope_refs = None
+            if previous['eval_inputs_json']:
+                try:
+                    eval_inputs = json.loads(previous['eval_inputs_json'])
+                    if isinstance(eval_inputs, dict) and isinstance(eval_inputs.get('checkpoint_scope_role_refs'), list):
+                        scope_refs = eval_inputs['checkpoint_scope_role_refs']
+                except (TypeError, ValueError):
+                    scope_refs = None
+            item['frozen_checkpoint_role_refs'] = scope_refs if scope_refs is not None else hydrated_checkpoints
+
+    # Propagate single-key reused Run identity to sibling evaluations of the same Run.
+    for item in items:
+        if item['ordinal'] in invalid_ordinals or item['reuse_evaluation_attempt']:
+            continue
+        hydrated = hydrated_runs_by_key.get(item['run_key'])
+        if hydrated is not None:
+            prev_run_ref, prev_variant_ref = hydrated
+            if item['reuse_variant_run'] and item['variant_run_ref'] != prev_run_ref:
+                record_issue(
+                    target_content_issue(
+                        'target_formal_reused_evaluation_invalid',
+                        f"Run {item['run_key']!r} mixes variant_run_ref={item['variant_run_ref']!r} "
+                        f"with a reused evaluation belonging to {prev_run_ref!r}.",
+                        verify_only=verify_only,
+                    ),
+                    item['ordinal'],
+                )
+                continue
+            item['variant_run_ref'] = prev_run_ref
+            item['reuse_variant_run'] = True
+            if not item.get('variant_ref_explicit'):
+                item['variant_ref'] = prev_variant_ref
+
+    # Pass 2: hydrate variant_ref for ALL reused variant_run_ref items that omitted variant_ref.
+    seen_missing_runs: set[str] = set()
+    for item in items:
+        if item['ordinal'] in invalid_ordinals:
+            continue
+        if not item['reuse_variant_run'] or item['reuse_evaluation_attempt'] or item.get('variant_ref_explicit'):
+            continue
+        row = connection.execute(
+            text('SELECT variant_ref, status FROM rg_variant_runs WHERE variant_run_ref = :ref'),
+            {'ref': item['variant_run_ref']},
+        ).mappings().first()
+        if row is None:
+            if item['variant_run_ref'] not in seen_missing_runs:
+                seen_missing_runs.add(item['variant_run_ref'])
+                record_issue(
+                    target_content_issue(
+                        'target_formal_reused_run_invalid',
+                        f"Run {item['run_key']!r} reuses variant_run_ref={item['variant_run_ref']!r}, "
+                        "which does not exist in Research Graph.",
+                        verify_only=verify_only,
+                    ),
+                    item['ordinal'],
+                )
+            else:
+                invalid_ordinals.add(item['ordinal'])
+            continue
+        item['variant_ref'] = str(row['variant_ref'])
+    return invalid_ordinals
+
+
+def _resolve_declared_variants(connection, *, items, result_document, root, accepted_at, verify_only,
+                               issues=None, invalid_ordinals=()):
     """Give declared work items their real Baseline/Variant identity.
 
-    The Target, not the Bundle draft, owns the actual method attribution: a
-    declared contract resolves or registers the Baseline through the same RG
-    seam the Bundle uses, then gets-or-creates the Variant by recipe hash.
+    The Target owns the actual method attribution: a declared contract
+    (per-run or top-level) resolves or registers the Baseline through the RG
+    seam, then gets-or-creates the Variant by recipe hash. Returns
+    (created_baselines, created_variants, invalid_run_keys).
     """
-    declared = result_document.get('formal_runs')
-    if not isinstance(declared, list):
-        declared = []
-    declarations = {}
-    for ordinal, run in enumerate(declared):
-        if isinstance(run, dict) and run.get('status') in {'blocked', 'cancelled', 'not_executed'}:
-            continue
-        if isinstance(run, dict) and run.get('run_key'):
-            declarations[run['run_key']] = (
+    default_forward = result_document.get('baseline_forward_contract') if isinstance(result_document, dict) else None
+    default_recipe = result_document.get('variant_recipe') if isinstance(result_document, dict) else None
+    declarations: dict[str, tuple[dict[str, object] | None, str, bool]] = {}
+    invalid_run_keys: set[str] = set()
+
+    def record_issue(issue: OwnerConflict, run_key: str) -> None:
+        if issues is not None and not verify_only and isinstance(issue, TargetContentIssue):
+            issues.append(issue)
+            invalid_run_keys.add(run_key)
+            return
+        raise issue
+
+    if 'formal_runs' not in result_document:
+        primary_run = {'run_key': 'primary', 'evaluations': [
+            {'attempt_key': 'primary', 'metrics': result_document.get('metrics')}]}
+        for field in ('baseline_forward_contract', 'variant_recipe', 'variant_ref', 'variant_run_ref'):
+            if field in result_document:
+                primary_run[field] = result_document[field]
+        try:
+            declarations['primary'] = (
                 _variant_declaration(
-                    run, path='$.formal_runs[' + str(ordinal) + ']'),
-                '$.formal_runs[' + str(ordinal) + ']')
-    if not any(declaration is not None for declaration, _ in declarations.values()):
-        return
+                    primary_run, path='$', default_forward=default_forward,
+                    default_recipe=default_recipe, verify_only=verify_only),
+                '$',
+                False,
+            )
+        except TargetContentIssue as error:
+            record_issue(error, 'primary')
+    else:
+        declared = result_document.get('formal_runs')
+        if not isinstance(declared, list):
+            declared = []
+        for ordinal, run in enumerate(declared):
+            if isinstance(run, dict) and run.get('status') in {'blocked', 'cancelled', 'not_executed'}:
+                continue
+            if isinstance(run, dict) and run.get('run_key'):
+                run_path = '$.formal_runs[' + str(ordinal) + ']'
+                explicit_per_run = (
+                    run.get('baseline_forward_contract') is not None
+                    or run.get('variant_recipe') is not None
+                )
+                try:
+                    declarations[run['run_key']] = (
+                        _variant_declaration(
+                            run, path=run_path, default_forward=default_forward,
+                            default_recipe=default_recipe, verify_only=verify_only),
+                        run_path,
+                        explicit_per_run,
+                    )
+                except TargetContentIssue as error:
+                    record_issue(error, run['run_key'])
+
     from meta_research.baseline_identity import (
         BASELINE_METHOD_REJECTION_FEEDBACK, resolve_baseline_method_identity,
     )
@@ -515,20 +967,48 @@ def _resolve_declared_variants(connection, *, items, result_document, root, acce
         'WHERE t.target_ref=:ref'), {'ref': root['target_ref']}).scalar_one_or_none()
     if not isinstance(quest_ref, str) or not quest_ref:
         raise OwnerConflict('target_formal_variant_declaration_invalid')
+
+    created_baselines = 0
+    created_variants = 0
+    resolved_by_run_key: dict[str, str] = {}
     for item in items:
-        selected = declarations.get(item['run_key'])
-        if selected is None:
+        run_key = item['run_key']
+        if run_key in invalid_run_keys or item.get('ordinal') in invalid_ordinals:
             continue
-        declaration, selector = selected
+        if run_key in resolved_by_run_key:
+            item['variant_ref'] = resolved_by_run_key[run_key]
+            continue
+        selected = declarations.get(run_key)
+        declaration, selector, explicit_per_run = (
+            selected if selected is not None else (None, '$.formal_runs', False)
+        )
         if declaration is None:
+            if item['variant_ref'] is None and not item['reuse_variant_run'] and not item['reuse_evaluation_attempt']:
+                record_issue(
+                    target_content_issue(
+                        'target_formal_variant_declaration_invalid',
+                        f"{selector} (Run {run_key!r}) has no Baseline/Variant attribution. "
+                        "Declare baseline_forward_contract (on this Run or at top-level of outputs/result.json) "
+                        "together with a nonempty variant_recipe, or supply an existing variant_ref or variant_run_ref. "
+                        "Preserve existing work and artifacts, update outputs/result.json, and finish another normal turn.",
+                        verify_only=verify_only,
+                    ),
+                    run_key,
+                )
             continue
         if item['reuse_variant_run']:
-            raise target_content_issue(
-                'target_formal_variant_declaration_invalid',
-                f"{selector} (Run {item['run_key']!r}) combines variant_run_ref reuse with an inline variant "
-                "declaration (baseline_forward_contract/variant_recipe). Remove the inline declaration when reusing a VariantRun.",
-                verify_only=verify_only,
+            if not explicit_per_run:
+                continue
+            record_issue(
+                target_content_issue(
+                    'target_formal_variant_declaration_invalid',
+                    f"{selector} (Run {run_key!r}) combines variant_run_ref reuse with an inline variant "
+                    "declaration (baseline_forward_contract/variant_recipe). Remove the inline declaration when reusing a VariantRun.",
+                    verify_only=verify_only,
+                ),
+                run_key,
             )
+            continue
         forward, recipe = declaration['forward'], declaration['recipe']
         if verify_only:
             # Verification only resolves what live acceptance registered;
@@ -541,46 +1021,66 @@ def _resolve_declared_variants(connection, *, items, result_document, root, acce
             if row is None:
                 raise OwnerConflict('target_formal_entity_missing')
             item['variant_ref'] = str(row[0])
+            resolved_by_run_key[run_key] = item['variant_ref']
             continue
         try:
-            baseline_ref, _created = resolve_baseline_method_identity(
+            baseline_ref, baseline_created = resolve_baseline_method_identity(
                 connection, forward=forward, quest_ref=quest_ref, accepted_at=accepted_at)
         except OwnerConflict as error:
             if error.code == 'baseline_method_version_content_conflict':
-                raise _declared_method_content_conflict(
-                    connection, run_key=item['run_key'], forward=forward, error=error,
-                    selector=selector) from None
+                record_issue(
+                    _declared_method_content_conflict(
+                        connection, run_key=run_key, forward=forward, error=error,
+                        selector=selector),
+                    run_key,
+                )
+                continue
             if error.code in BASELINE_METHOD_REJECTION_FEEDBACK:
-                raise _declared_method_identity_issue(
-                    run_key=item['run_key'], forward=forward, error=error,
-                    selector=selector) from None
+                record_issue(
+                    _declared_method_identity_issue(
+                        run_key=run_key, forward=forward, error=error,
+                        selector=selector),
+                    run_key,
+                )
+                continue
             raise
-        variant_ref, _variant_created = _get_or_create_target_measurement_identity(
+        if baseline_created:
+            created_baselines += 1
+        variant_ref, variant_created = _get_or_create_target_measurement_identity(
             connection, table='rg_experiment_variants', ref_column='variant_ref',
             ref_prefix='variant', natural={'baseline_ref': baseline_ref,
                                             'recipe_hash': canonical_hash(recipe)},
             immutable={'recipe_json': canonical_json(recipe)},
             insert_only={'accepted_at': accepted_at})
+        if variant_created:
+            created_variants += 1
         item['variant_ref'] = variant_ref
+        resolved_by_run_key[run_key] = variant_ref
+    return created_baselines, created_variants, invalid_run_keys
 
 
-def _derive_variant_evaluations(connection, *, items, identities, root, accepted_at, verify_only):
+def _derive_variant_evaluations(connection, *, items, identities, root, accepted_at, verify_only,
+                                invalid_run_keys=(), invalid_variant_refs=()):
     """Pair each evaluated item's real Variant with the authority protocol.
 
-    An item whose actual Variant differs from the Bundle draft cannot reuse the
-    draft's Evaluation (that pair belongs to another Variant). The Evaluation
-    for (item Variant x authority ProtocolVersion) is get-or-created instead;
-    an explicitly supplied evaluation_ref keeps its own pairing and is
-    validated by the definition join as before.
+    Because Target dispatch no longer pre-registers a Baseline, Variant, or
+    Evaluation, every non-reused evaluation without an explicit evaluation_ref
+    derives its Evaluation from (item Variant x authority ProtocolVersion).
+    Returns count of newly created rg_evaluations rows (0 when verify_only=True).
     """
-    pending = [item for item in items
-               if item['evaluation_ref'] == identities['evaluation_ref']
-               and item['evaluation_attempt_ref'] is not None
-               and not item.get('evaluation_ref_explicit')
-               and item['variant_ref'] != identities['variant_ref']]
+    pending = [
+        item for item in items
+        if item['evaluation_attempt_ref'] is not None
+        and not item.get('evaluation_ref_explicit')
+        and not item['reuse_evaluation_attempt']
+        and item['variant_ref'] is not None
+        and item['run_key'] not in invalid_run_keys
+        and item['variant_ref'] not in invalid_variant_refs
+    ]
     if not pending:
-        return
+        return 0
     from meta_research.owners.research_graph import _get_or_create_target_measurement_identity
+    created_evaluations = 0
     for item in pending:
         natural = {'variant_ref': item['variant_ref'],
                    'protocol_version_ref': identities['protocol_version_ref']}
@@ -594,50 +1094,63 @@ def _derive_variant_evaluations(connection, *, items, identities, root, accepted
                 raise OwnerConflict('target_formal_entity_missing')
             item['evaluation_ref'] = str(row[0])
             continue
-        item['evaluation_ref'], _created = _get_or_create_target_measurement_identity(
+        eval_ref, created = _get_or_create_target_measurement_identity(
             connection, table='rg_evaluations', ref_column='evaluation_ref',
             ref_prefix='evaluation', natural=natural, immutable={},
             insert_only={'accepted_at': accepted_at})
+        if created:
+            created_evaluations += 1
+        item['evaluation_ref'] = eval_ref
+    return created_evaluations
 
 
-def root_work_items(*, payload, identities, result_document):
+def root_work_items(*, payload, identities, result_document, verify_only=False, issues=None):
     """Resolve real executions and assessments independently of Target grain.
 
     A measured fact leads the handoff when present. Otherwise an actual failed
     attempt or an unassessed execution is sufficient to finish this work unit.
     """
-    return _root_work_items_from_declared(
-        work=_declared_work(result_document),
-        payload=payload,
-        identities=identities,
-        declared_runs=result_document.get('formal_runs') if isinstance(result_document, dict) else None,
-    )
+    try:
+        return _root_work_items_from_declared(
+            work=_declared_work(result_document, verify_only=verify_only),
+            payload=payload,
+            identities=identities,
+            declared_runs=result_document.get('formal_runs') if isinstance(result_document, dict) else None,
+            default_forward=result_document.get('baseline_forward_contract') if isinstance(result_document, dict) else None,
+            default_recipe=result_document.get('variant_recipe') if isinstance(result_document, dict) else None,
+            verify_only=verify_only,
+            issues=issues,
+        )
+    except TargetContentIssue as error:
+        if verify_only:
+            raise OwnerConflict(error.code, error.details) from error
+        raise
 
 
-def _root_work_items_from_declared(*, work, payload, identities, declared_runs=None):
+def _root_work_items_from_declared(*, work, payload, identities, declared_runs=None,
+                                   default_forward=None, default_recipe=None, verify_only=False, issues=None):
     primary_key = work[0][0]['run_key']
     run_paths = (
         {id(run): '$.formal_runs[' + str(index) + ']' for index, run in enumerate(declared_runs)}
         if isinstance(declared_runs, list) else {}
     )
     items = []
+    checked_runs: set[int] = set()
     for ordinal, (run, attempt) in enumerate(work):
         run_key = run['run_key']
         run_path = run_paths.get(id(run))
-        declaration = _variant_declaration(run, path=run_path)
-        if declaration is not None and (run.get('variant_ref') or run.get('variant_run_ref')):
-            # A reused run keeps its original Variant; an explicit variant_ref
-            # needs no separate declaration for the same fact.
-            error = TargetContentIssue('target_formal_variant_declaration_invalid')
-            location = run_path or '$.formal_runs entry'
-            error.feedback = (
-                f"{location} (Run {run_key!r}) combines an inline variant declaration "
-                "(baseline_forward_contract/variant_recipe) with an explicit variant_ref or "
-                "variant_run_ref. Supply either the explicit reference or the inline declaration, "
-                "not both. Correct this formal_runs entry, preserve the actual work and artifacts, "
-                "and finish another normal turn in the same Root."
-            )
-            raise error
+        if id(run) not in checked_runs:
+            checked_runs.add(id(run))
+            try:
+                _variant_declaration(
+                    run, path=run_path, default_forward=default_forward,
+                    default_recipe=default_recipe, verify_only=verify_only
+                )
+            except TargetContentIssue as error:
+                if issues is not None and not verify_only:
+                    issues.append(error)
+                else:
+                    raise
         run_ref = run.get('variant_run_ref') or (payload['variant_run_ref'] if run_key == primary_key
             else _ref('variant_run', payload['measurement_ref'], run_key))
         status = 'pending' if attempt is None else ('failed' if attempt.get('status') == 'failed' else 'completed')
@@ -645,17 +1158,22 @@ def _root_work_items_from_declared(*, work, payload, identities, declared_runs=N
         reused_attempt = attempt.get('evaluation_attempt_ref') if attempt is not None else None
         reused_metric = attempt.get('metric_result_ref') if attempt is not None else None
         if reused_metric and not reused_attempt:
-            raise target_content_issue(
+            err = target_content_issue(
                 'target_formal_reused_evaluation_invalid',
                 f"Run {run_key!r}, Evaluation {attempt_key!r} must supply evaluation_attempt_ref "
                 "when metric_result_ref is supplied.",
+                verify_only=verify_only,
             )
+            if issues is not None and not verify_only and isinstance(err, TargetContentIssue):
+                issues.append(err)
+            else:
+                raise err
         items.append({
             'ordinal': ordinal, 'run_key': run_key, 'attempt_key': attempt_key,
             'run_status': run.get('status', 'executed'), 'evaluation_status': status,
-            'variant_ref': run.get('variant_ref', identities['variant_ref']),
+            'variant_ref': run.get('variant_ref', identities.get('variant_ref')),
             'variant_ref_explicit': 'variant_ref' in run,
-            'evaluation_ref': attempt.get('evaluation_ref', identities['evaluation_ref']) if attempt is not None else None,
+            'evaluation_ref': attempt.get('evaluation_ref', identities.get('evaluation_ref')) if attempt is not None else None,
             'variant_run_ref': run_ref, 'reuse_variant_run': bool(run.get('variant_run_ref')),
             'evaluation_attempt_ref': None if attempt is None else (reused_attempt or (
                 payload['evaluation_attempt_ref'] if ordinal == 0 else
@@ -759,12 +1277,12 @@ def check_primary_metric_keys(document, *, required_metric_keys, optional_metric
     )
 
 
-def verify_report_only_assessments(document, entries, *, work=None):
+def verify_report_only_assessments(document, entries, *, work=None, issues=None):
     """Check report attribution before Owner acceptance can issue correction feedback."""
     from meta_research.target_execution_contract import qualifying_assessment_summary
 
     work = _declared_work(document) if work is None else work
-    _verify_declared_subject_artifact_bindings(work, entries)
+    _verify_declared_subject_artifact_bindings(work, entries, issues=issues)
     new_attempts = [attempt for _, attempt in work
                     if attempt is not None and not attempt.get('evaluation_attempt_ref')]
     for attempt in new_attempts:
@@ -772,14 +1290,30 @@ def verify_report_only_assessments(document, entries, *, work=None):
             continue
         if qualifying_assessment_summary(attempt.get('summary')):
             continue
-        paths = attempt.get('artifact_paths')
-        _require_assessment_report(entries, paths or [])
+        paths = _dedup_checkpoint_artifact_paths(
+            attempt.get('artifact_paths'), attempt.get('checkpoint_paths'), entries
+        ) or []
+        try:
+            _require_assessment_report(entries, paths)
+        except OwnerConflict as error:
+            if issues is not None and error.code in {'target_formal_evaluation_report_required', 'target_formal_artifact_path_not_bound'}:
+                correction = TargetContentIssue('target_root_commit_domain_invalid')
+                correction.feedback = (
+                    'The executed report-only assessment needs either a nonempty summary on that evaluation '
+                    'or its nonempty assessment artifact (analysis, data, environment, literature, or log) in the completion artifacts, '
+                    'explicitly assigned to that evaluation through artifact_paths. '
+                    'Preserve the actual research and supply summary or assign the assessment artifact in another root turn. '
+                    'If no assessment was performed, record its actual pending, blocked or failed status instead.'
+                )
+                issues.append(correction)
+                continue
+            raise
 
 
-def _require_assessment_report(entries, paths):
+def _require_assessment_report(entries, paths, *, verify_only=False):
     from meta_research.target_execution_contract import qualifying_manifest_artifact_bytes
 
-    reports = _selected_subject_artifacts(entries, paths)
+    reports = _selected_subject_artifacts(entries, paths, verify_only=verify_only)
     for entry in reports:
         if qualifying_manifest_artifact_bytes(entry) is not None:
             return
@@ -803,14 +1337,59 @@ def primary_reused_references(result_document, *, work=None):
 
 
 def register_root_entities(connection, *, root, authority, manifest, completion, commit_ref,
-                           work_items=None, verify_only=False, source_owner=None):
+                           work_items=None, verify_only=False, source_owner=None,
+                           issues=None, dry_run=False, skip_new_layer1_artifact_checks=False,
+                           skip_primary_metric_check=False,
+                           pre_invalid_ordinals=(), pre_invalid_run_keys=(), pre_invalid_variant_refs=()):
     """Persist or verify native entities from one immutable issuer-verified completion.
 
     Used by live acceptance and historical backfill. Never creates an AR phase,
     training run, synthetic checkpoint, or independent reviewer.
     """
+    try:
+        return _register_root_entities_impl(
+            connection,
+            root=root,
+            authority=authority,
+            manifest=manifest,
+            completion=completion,
+            commit_ref=commit_ref,
+            work_items=work_items,
+            verify_only=verify_only,
+            source_owner=source_owner,
+            issues=issues,
+            dry_run=dry_run,
+            skip_new_layer1_artifact_checks=skip_new_layer1_artifact_checks,
+            skip_primary_metric_check=skip_primary_metric_check,
+            pre_invalid_ordinals=pre_invalid_ordinals,
+            pre_invalid_run_keys=pre_invalid_run_keys,
+            pre_invalid_variant_refs=pre_invalid_variant_refs,
+        )
+    except TargetContentIssue as error:
+        if verify_only:
+            raise OwnerConflict(error.code, error.details) from error
+        raise
+
+
+def _register_root_entities_impl(connection, *, root, authority, manifest, completion, commit_ref,
+                                 work_items=None, verify_only=False, source_owner=None,
+                                 issues=None, dry_run=False, skip_new_layer1_artifact_checks=False,
+                                 skip_primary_metric_check=False,
+                                 pre_invalid_ordinals=(), pre_invalid_run_keys=(), pre_invalid_variant_refs=()):
+    collect_mode = not verify_only
+    collected_issues: list[TargetContentIssue] = issues if (issues is not None and collect_mode) else []
+
+    def record_issue(issue: OwnerConflict) -> None:
+        if collect_mode and isinstance(issue, TargetContentIssue):
+            collected_issues.append(issue)
+            return
+        raise issue
+
     payload = json.loads(root['measurement_payload_json'])
-    identities = {key: authority[key] for key in ('baseline_ref', 'variant_ref', 'evaluation_ref', 'protocol_version_ref')}
+    identities = {
+        'evaluation_protocol_ref': authority['evaluation_protocol_ref'],
+        'protocol_version_ref': authority['protocol_version_ref'],
+    }
     result = json.loads(manifest['result_document_json'])
     from meta_research.formal_run_bindings import db_manifest_selection_entries
     entries = db_manifest_selection_entries(manifest)
@@ -820,72 +1399,84 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
     result_binding = result_entries[0]['binding']
     non_execution = explicit_unexecuted_root_evidence(result)
     if non_execution is not None:
-        _ensure_execution_registration(connection, root=root, manifest=manifest, commit_ref=commit_ref,
-                                       result_entry=result_entries[0], items=[],
-                                       non_execution=non_execution, verify_only=verify_only)
-        links = connection.execute(text('SELECT count(*) FROM rg_target_root_formal_entities '
-                                        'WHERE measurement_ref=:ref'), {'ref': root['measurement_ref']}).scalar_one()
-        if links:
-            raise OwnerConflict('target_formal_unexecuted_work_has_entities')
+        if not dry_run:
+            _ensure_execution_registration(connection, root=root, manifest=manifest, commit_ref=commit_ref,
+                                           result_entry=result_entries[0], items=[],
+                                           non_execution=non_execution, verify_only=verify_only)
+            links = connection.execute(text('SELECT count(*) FROM rg_target_root_formal_entities '
+                                            'WHERE measurement_ref=:ref'), {'ref': root['measurement_ref']}).scalar_one()
+            if links:
+                raise OwnerConflict('target_formal_unexecuted_work_has_entities')
         return []
-    items = work_items or root_work_items(payload=payload, identities=identities, result_document=result)
-    for item in items:
-        if not item['reuse_evaluation_attempt']:
-            continue
-        previous = connection.execute(text(
-            'SELECT a.evaluation_ref,a.variant_run_ref,a.status,e.variant_ref,'
-            'm.metric_result_ref,m.metrics_json '
-            'FROM rg_evaluation_attempts a '
-            'JOIN rg_evaluations e USING (evaluation_ref) '
-            'JOIN rg_metric_results m USING (evaluation_attempt_ref) '
-            'WHERE a.evaluation_attempt_ref=:ref'),
-            {'ref': item['evaluation_attempt_ref']}).mappings().first()
-        if previous is None or previous['status'] != 'measurement_accepted':
-            raise target_content_issue(
-                'target_formal_reused_evaluation_invalid',
-                f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
-                f"{item['evaluation_attempt_ref']!r}, which does not resolve to an accepted measurement.",
-                verify_only=verify_only,
-            )
-        if item['reuse_variant_run']:
-            if previous['variant_run_ref'] != item['variant_run_ref']:
-                raise target_content_issue(
-                    'target_formal_reused_evaluation_invalid',
-                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
-                    f"{item['evaluation_attempt_ref']!r}, which belongs to variant_run_ref={previous['variant_run_ref']!r}, "
-                    f"not {item['variant_run_ref']!r}.",
-                    verify_only=verify_only,
-                )
-            if not item.get('variant_ref_explicit'):
-                item['variant_ref'] = previous['variant_ref']
-        else:
-            if item.get('variant_ref_explicit') and item['variant_ref'] != previous['variant_ref']:
-                raise target_content_issue(
-                    'target_formal_reused_evaluation_invalid',
-                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
-                    f"{item['evaluation_attempt_ref']!r} with mismatched variant_ref.",
-                    verify_only=verify_only,
-                )
-            item['variant_run_ref'] = previous['variant_run_ref']
-            item['reuse_variant_run'] = True
-            item['variant_ref'] = previous['variant_ref']
-        if not item.get('evaluation_ref_explicit'):
-            item['evaluation_ref'] = previous['evaluation_ref']
-        if item['metric_result_ref'] is None:
-            item['metric_result_ref'] = previous['metric_result_ref']
-        if item['metrics'] is None:
-            item['metrics'] = json.loads(previous['metrics_json'])
+    items = (
+        work_items
+        if work_items is not None
+        else root_work_items(
+            payload=payload,
+            identities=identities,
+            result_document=result,
+            verify_only=verify_only,
+            issues=collected_issues if collect_mode else None,
+        )
+    )
     at = root['accepted_at']
-    # The Target owns the actual method attribution of its work items: declared
-    # method contracts resolve here, and evaluated items pair their real
-    # Variant with the authority protocol when the Bundle draft differs.
-    _resolve_declared_variants(connection, items=items, result_document=result,
-                               root=root, accepted_at=at, verify_only=verify_only)
-    verify_formal_variant_scope(connection, target_ref=root['target_ref'],
-                                variant_refs=[item['variant_ref'] for item in items],
-                                verify_only=verify_only)
-    _derive_variant_evaluations(connection, items=items, identities=identities,
-                                root=root, accepted_at=at, verify_only=verify_only)
+    invalid_ordinals: set[int] = set(pre_invalid_ordinals)
+    invalid_run_keys: set[str] = set(pre_invalid_run_keys)
+    invalid_variant_refs: set[str] = set(pre_invalid_variant_refs)
+    created_baselines = 0
+    created_variants = 0
+    created_evaluations = 0
+    if not dry_run:
+        invalid_ordinals |= _hydrate_reused_work_items(
+            connection,
+            items=items,
+            verify_only=verify_only,
+            issues=collected_issues if collect_mode else None,
+        )
+        # The Target owns the actual method attribution of its work items: declared
+        # method contracts resolve here, and evaluated items pair their real
+        # Variant with the authority protocol.
+        created_baselines, created_variants, resolved_invalid_runs = _resolve_declared_variants(
+            connection,
+            items=items,
+            result_document=result,
+            root=root,
+            accepted_at=at,
+            verify_only=verify_only,
+            issues=collected_issues if collect_mode else None,
+            invalid_ordinals=invalid_ordinals,
+        )
+        invalid_run_keys |= resolved_invalid_runs
+        scoped_variants = [
+            item['variant_ref'] for item in items
+            if item['variant_ref'] is not None
+            and item['ordinal'] not in invalid_ordinals
+            and item['run_key'] not in invalid_run_keys
+        ]
+        invalid_variant_refs |= verify_formal_variant_scope(
+            connection,
+            target_ref=root['target_ref'],
+            variant_refs=scoped_variants,
+            verify_only=verify_only,
+            issues=collected_issues if collect_mode else None,
+        )
+        created_evaluations = _derive_variant_evaluations(
+            connection,
+            items=items,
+            identities=identities,
+            root=root,
+            accepted_at=at,
+            verify_only=verify_only,
+            invalid_run_keys=invalid_run_keys,
+            invalid_variant_refs=invalid_variant_refs,
+        )
+    invalid_variant_items = {
+        item['ordinal'] for item in items
+        if item['ordinal'] in invalid_ordinals
+        or item['run_key'] in invalid_run_keys
+        or item['variant_ref'] is None
+        or item['variant_ref'] in invalid_variant_refs
+    }
     variant_proof = json.loads(root['variant_input_binding_json'])
     evaluation_proof = json.loads(root['evaluation_input_binding_json'])
     handle = json.loads(completion['handle_json'])
@@ -903,6 +1494,7 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
             source_owner, target_ref=root['target_ref'], proofs=[],
             target_commit_refs=handle.get('accepted_input_target_commit_refs', ()))
     written_runs = set()
+    validated_runs: set[str] = set()
     inserted = {}
     checkpoint_entries = [entry for entry in entries if entry['role'] == 'checkpoint']
     run_checkpoint_cache = {}
@@ -910,17 +1502,37 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
     # The immutable completion document names new production selections.
     # Historical replays use authenticated recorded productions, including
     # earlier accepted default selections and later attribution corrections.
-    documented_items = items if work_items is None else root_work_items(
-        payload=payload, identities=identities, result_document=result)
-    checkpoint_defaults = _default_checkpoint_paths(
-        {item['variant_run_ref']: item.get('checkpoint_paths') for item in documented_items
-         if not item['reuse_variant_run']}, checkpoint_entries,
-        require_explicit=not verify_only, verify_only=verify_only)
+    documented_items = (
+        items
+        if (work_items is None or dry_run)
+        else root_work_items(
+            payload=payload,
+            identities=identities,
+            result_document=result,
+            verify_only=verify_only,
+            issues=None if verify_only else ([] if skip_new_layer1_artifact_checks else collected_issues),
+        )
+    )
+    reused_doc_run_keys = {
+        item['run_key'] for item in documented_items
+        if item['reuse_variant_run'] or item['reuse_evaluation_attempt']
+    }
+    try:
+        checkpoint_defaults = _default_checkpoint_paths(
+            {item['variant_run_ref']: item.get('checkpoint_paths') for item in documented_items
+             if item['run_key'] not in reused_doc_run_keys}, checkpoint_entries,
+            require_explicit=not verify_only, verify_only=verify_only)
+    except TargetContentIssue as error:
+        if not skip_new_layer1_artifact_checks:
+            record_issue(error)
+        checkpoint_defaults = []
     artifact_defaults = (_recorded_subject_artifacts(connection, documented_items, entries)
                          if verify_only else {})
     verified_artifact_rows = {}
 
     def ensure(table, key, values, writer=None):
+        if not verify_only and (dry_run or collected_issues):
+            return
         if verify_only and table == 'rg_experiment_asset_roles':
             # Accepted readback checks the same exact fields, but one subject
             # read covers all retained states and outputs. Per-artifact SELECTs
@@ -968,233 +1580,320 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
             inserted[table] = inserted.get(table, 0) + 1
 
     for item in items:
+        run_key = item['run_key']
+        first_run_visit = run_key not in validated_runs
         run_without_evaluation = item['evaluation_attempt_ref'] is None
-        if run_without_evaluation:
-            definition = connection.execute(text(
-                'SELECT variant_ref,baseline_ref,recipe_json,recipe_hash FROM rg_experiment_variants '
-                'WHERE variant_ref=:ref'), {'ref': item['variant_ref']}).mappings().first()
-        else:
-            definition = connection.execute(text(
-                'SELECT e.*, p.required_metrics_json, p.required_metrics_hash, p.protocol_json, p.protocol_hash, '
-                'v.baseline_ref,v.recipe_json,v.recipe_hash '
-                'FROM rg_evaluations e JOIN rg_protocol_versions p USING (protocol_version_ref) '
-                'JOIN rg_experiment_variants v USING (variant_ref) WHERE e.evaluation_ref=:ref'),
-                {'ref': item['evaluation_ref']}).mappings().first()
-        if definition is None or definition['variant_ref'] != item['variant_ref']:
-            code = ('target_formal_variant_definition_invalid' if run_without_evaluation
-                    else 'target_formal_evaluation_definition_invalid')
-            raise target_content_issue(
-                code,
-                f"Run {item['run_key']!r}: variant_ref={item['variant_ref']!r} or evaluation_ref={item['evaluation_ref']!r} "
-                "does not resolve to a matching accepted RG definition. Use a registered Variant/Evaluation ref for this Quest "
-                "or omit overrides to inherit the authority binding.",
-                verify_only=verify_only,
-            )
-        # The Variant must resolve to a registered Baseline, but it does not
-        # have to be the Bundle draft's Baseline: the Target may reuse or
-        # register any real method for its actual work.
+        item_variant_invalid = item['ordinal'] in invalid_variant_items
+        definition = None
+        if not item_variant_invalid:
+            if run_without_evaluation:
+                definition = connection.execute(text(
+                    'SELECT variant_ref,baseline_ref,recipe_json,recipe_hash FROM rg_experiment_variants '
+                    'WHERE variant_ref=:ref'), {'ref': item['variant_ref']}).mappings().first()
+            elif item['evaluation_ref'] is not None:
+                definition = connection.execute(text(
+                    'SELECT e.*, p.required_metrics_json, p.required_metrics_hash, p.protocol_json, p.protocol_hash, '
+                    'v.baseline_ref,v.recipe_json,v.recipe_hash '
+                    'FROM rg_evaluations e JOIN rg_protocol_versions p USING (protocol_version_ref) '
+                    'JOIN rg_experiment_variants v USING (variant_ref) WHERE e.evaluation_ref=:ref'),
+                    {'ref': item['evaluation_ref']}).mappings().first()
+            if definition is None or definition['variant_ref'] != item['variant_ref']:
+                code = ('target_formal_variant_definition_invalid' if run_without_evaluation
+                        else 'target_formal_evaluation_definition_invalid')
+                record_issue(target_content_issue(
+                    code,
+                    f"Run {run_key!r}: variant_ref={item['variant_ref']!r} or evaluation_ref={item['evaluation_ref']!r} "
+                    "does not resolve to a matching accepted RG definition. Use a registered Variant/Evaluation ref for this Quest "
+                    "or declare baseline_forward_contract/variant_recipe.",
+                    verify_only=verify_only,
+                ))
+                definition = None
         metrics = item['metrics']
-        if canonical_hash(json.loads(definition['recipe_json'])) != definition['recipe_hash']:
-            raise OwnerConflict('target_formal_definition_integrity_invalid')
-        if not run_without_evaluation:
-            from meta_research.target_execution_contract import valid_target_metric_value
-            required = json.loads(definition['required_metrics_json'])
-            protocol = json.loads(definition['protocol_json'])
-            if (canonical_hash(required) != definition['required_metrics_hash'] or
-                    canonical_hash(protocol) != definition['protocol_hash']):
+        if definition is not None:
+            if canonical_hash(json.loads(definition['recipe_json'])) != definition['recipe_hash']:
                 raise OwnerConflict('target_formal_definition_integrity_invalid')
-            # Required metrics are names in both native and current authority schema.
-            names = set(required) if isinstance(required, (list, dict)) else set()
-            optional = protocol.get('optional_metrics', [])
-            optional_names = {entry['metric_key'] for entry in optional if isinstance(entry, dict) and 'metric_key' in entry}
-            if metrics is not None:
-                metric_keys = set(metrics)
-                invalid_values = [str(key) for key, value in metrics.items()
-                                  if not isinstance(key, str) or not valid_target_metric_value(value)]
-                if not names <= metric_keys <= names | optional_names or invalid_values:
-                    conflict = TargetContentIssue('target_formal_metric_definition_invalid')
-                    conflict.feedback = (
-                        f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} has "
-                        f"missing required metric keys {sorted(names - metric_keys)!r}, "
-                        f"unexpected metric keys {sorted(str(key) for key in metric_keys - names - optional_names)!r} "
-                        f"and invalid JSON metric values at {sorted(invalid_values)!r} under "
-                        f"ProtocolVersion {definition['protocol_version_ref']!r}. Correct only "
-                        "that evaluation's metric declaration or add its genuinely missing "
-                        "research evidence; preserve the other valid evaluations, artifacts "
-                        "and actual work, which need no rerun for this declaration error. "
-                        "Finish another normal turn in this Root."
-                    )
-                    raise conflict
-            if metrics == {} and not item['reuse_evaluation_attempt']:
-                from meta_research.target_execution_contract import qualifying_assessment_summary
-                if not qualifying_assessment_summary(item.get('summary')):
-                    report_paths = item.get('evaluation_artifact_paths')
-                    if report_paths is None:
-                        report_paths = artifact_defaults.get(('evaluation_attempt', item['evaluation_attempt_ref']), [])
-                    _require_assessment_report(entries, report_paths)
+            if not run_without_evaluation:
+                from meta_research.target_execution_contract import valid_target_metric_value
+                required = json.loads(definition['required_metrics_json'])
+                protocol = json.loads(definition['protocol_json'])
+                if (canonical_hash(required) != definition['required_metrics_hash'] or
+                        canonical_hash(protocol) != definition['protocol_hash']):
+                    raise OwnerConflict('target_formal_definition_integrity_invalid')
+                # Required metrics are names in both native and current authority schema.
+                names = set(required) if isinstance(required, (list, dict)) else set()
+                optional = protocol.get('optional_metrics', [])
+                optional_names = {entry['metric_key'] for entry in optional if isinstance(entry, dict) and 'metric_key' in entry}
+                if metrics is not None and not (skip_primary_metric_check and item['ordinal'] == 0):
+                    metric_keys = set(metrics)
+                    invalid_values = [str(key) for key, value in metrics.items()
+                                      if not isinstance(key, str) or not valid_target_metric_value(value)]
+                    if not names <= metric_keys <= names | optional_names or invalid_values:
+                        if verify_only:
+                            raise OwnerConflict('target_formal_metric_definition_invalid')
+                        conflict = TargetContentIssue('target_formal_metric_definition_invalid')
+                        conflict.feedback = (
+                            f"Run {run_key!r}, Evaluation {item['attempt_key']!r} has "
+                            f"missing required metric keys {sorted(names - metric_keys)!r}, "
+                            f"unexpected metric keys {sorted(str(key) for key in metric_keys - names - optional_names)!r} "
+                            f"and invalid JSON metric values at {sorted(invalid_values)!r} under "
+                            f"ProtocolVersion {definition['protocol_version_ref']!r}. Correct only "
+                            "that evaluation's metric declaration or add its genuinely missing "
+                            "research evidence; preserve the other valid evaluations, artifacts "
+                            "and actual work, which need no rerun for this declaration error. "
+                            "Finish another normal turn in this Root."
+                        )
+                        record_issue(conflict)
+                if metrics == {} and not item['reuse_evaluation_attempt'] and not skip_new_layer1_artifact_checks:
+                    from meta_research.target_execution_contract import qualifying_assessment_summary
+                    if not qualifying_assessment_summary(item.get('summary')):
+                        report_paths = item.get('evaluation_artifact_paths')
+                        if report_paths is None:
+                            report_paths = artifact_defaults.get(('evaluation_attempt', item['evaluation_attempt_ref']), [])
+                        else:
+                            report_paths = _dedup_checkpoint_artifact_paths(
+                                report_paths, item.get('evaluation_checkpoint_paths'), entries
+                            ) or []
+                        try:
+                            _require_assessment_report(entries, report_paths, verify_only=verify_only)
+                        except OwnerConflict as error:
+                            if collect_mode and error.code in {'target_formal_evaluation_report_required', 'target_formal_artifact_path_not_bound'}:
+                                record_issue(target_content_issue(
+                                    'target_root_commit_domain_invalid',
+                                    f"Run {run_key!r}, Evaluation {item['attempt_key']!r}: report-only assessment "
+                                    "needs a nonempty summary or an attributed assessment artifact in artifact_paths.",
+                                    verify_only=verify_only,
+                                ))
+                            else:
+                                raise
         run_ref, attempt_ref = item['variant_run_ref'], item['evaluation_attempt_ref']
         vb = variant_proof['binding_ref'] if item['ordinal'] == 0 else _ref('variant_input', run_ref)
         eb = None if attempt_ref is None else (evaluation_proof['binding_ref'] if item['ordinal'] == 0 else _ref('evaluation_input', attempt_ref))
         from meta_research.formal_run_bindings import implementation_binding, resolve_local_inputs
-        local_inputs, selected_local = resolve_local_inputs(result, entries, item)
-        input_selection_recorded = item['input_refs'] is not None
-        legacy_input_selection = False
-        if verify_only and not item['reuse_variant_run']:
-            recorded = connection.execute(text(
-                'SELECT b.inputs_json FROM rg_variant_runs r JOIN rg_experiment_input_bindings b '
-                'ON b.binding_ref=r.input_binding_ref WHERE r.variant_run_ref=:ref'),
-                {'ref': run_ref}).scalar_one_or_none()
-            # Old frozen bindings keep their original receipt and selections.
-            # Only new admissions stop inferring use from available sources.
-            legacy_input_selection = (recorded is not None
-                                      and 'input_selection_recorded' not in json.loads(recorded))
-        input_refs = (item['input_refs'] if item['input_refs'] is not None else
-                      (variant_proof['input_refs'] if legacy_input_selection else []))
-        if (not isinstance(input_refs, list) or any(not isinstance(ref, str) for ref in input_refs)
-                or len(set(input_refs)) != len(input_refs)
-                or not item['reuse_variant_run'] and not set(input_refs) <= allowed_inputs):
-            raise TargetContentIssue('target_formal_input_reference_invalid')
-        input_refs = list(dict.fromkeys([*input_refs, *local_inputs]))
-        if item['reuse_variant_run']:
-            if item.get('implementation_paths') is not None or local_inputs:
-                raise target_content_issue(
-                    'target_formal_reused_run_input_mismatch',
-                    f"Run {item['run_key']!r} reuses variant_run_ref={run_ref!r} and must omit "
-                    "implementation_paths and local_inputs because a reused Run keeps its original frozen inputs.",
+        local_inputs: list[str] = []
+        selected_local: list[dict[str, object]] = []
+        implementation_revision_ref = None
+        implementation_tree_hash = None
+        run_inputs_ok = True
+        if first_run_visit or verify_only:
+            try:
+                local_inputs, selected_local = resolve_local_inputs(result, entries, item, verify_only=verify_only)
+            except TargetContentIssue as error:
+                record_issue(error)
+                run_inputs_ok = False
+            input_selection_recorded = item['input_refs'] is not None
+            legacy_input_selection = False
+            if verify_only and not item['reuse_variant_run']:
+                recorded = connection.execute(text(
+                    'SELECT b.inputs_json FROM rg_variant_runs r JOIN rg_experiment_input_bindings b '
+                    'ON b.binding_ref=r.input_binding_ref WHERE r.variant_run_ref=:ref'),
+                    {'ref': run_ref}).scalar_one_or_none()
+                # Old frozen bindings keep their original receipt and selections.
+                # Only new admissions stop inferring use from available sources.
+                legacy_input_selection = (recorded is not None
+                                          and 'input_selection_recorded' not in json.loads(recorded))
+            input_refs = (item['input_refs'] if item['input_refs'] is not None else
+                          (variant_proof['input_refs'] if legacy_input_selection else []))
+            if (not isinstance(input_refs, list) or any(not isinstance(ref, str) for ref in input_refs)
+                    or len(set(input_refs)) != len(input_refs)
+                    or not item['reuse_variant_run'] and not set(input_refs) <= allowed_inputs):
+                if isinstance(input_refs, list):
+                    seen_refs: set[str] = set()
+                    bad_refs = []
+                    for ref in input_refs:
+                        if not isinstance(ref, str) or (not item['reuse_variant_run'] and ref not in allowed_inputs):
+                            bad_refs.append(ref)
+                        elif ref in seen_refs:
+                            bad_refs.append(ref)
+                        else:
+                            seen_refs.add(ref)
+                else:
+                    bad_refs = input_refs
+                bad_refs_preview = _bounded_refs_preview(bad_refs)
+                record_issue(target_content_issue(
+                    'target_formal_input_reference_invalid',
+                    f"Run {run_key!r} declares invalid input_refs ({bad_refs_preview}). "
+                    "Use only the exact admitted input asset, version, or Evidence references supplied by the Owner; "
+                    "each reference must be a unique string. Correct the affected formal_runs input_refs "
+                    "and finish a normal turn in the same Root. The frozen rejected artifacts remain saved in RM.",
                     verify_only=verify_only,
-                )
-            implementation_revision_ref = implementation_tree_hash = None
-        else:
-            implementation_revision_ref, implementation_tree_hash = implementation_binding(
-                entries, item.get('implementation_paths'), item.get('implementation_revision_ref'),
-                declared_runs=result.get('formal_runs', ()), run_key=item['run_key'])
-        inputs = {
-            'schema_ref': 'meta-research/formal-execution-inputs/v1',
-            'input_refs': input_refs, 'target_ref': root['target_ref'],
-            'target_run_ref': root['target_run_ref'], 'completion_ref': root['completion_ref'],
-            'manifest_ref': root['manifest_ref'], 'manifest_payload_hash': root['manifest_payload_hash'],
-            'implementation_revision_ref': implementation_revision_ref,
-            'implementation_tree_hash': implementation_tree_hash,
-            'accepted_input_asset_proofs': handle.get('accepted_input_asset_proofs', []),
-            'accepted_input_target_commit_refs': handle.get('accepted_input_target_commit_refs', []),
-            'run_key': item['run_key'],
-        }
-        inputs['produced_selections'] = produced_selections(entries,
-            [*(item.get('artifact_paths') or []), *(item.get('checkpoint_paths') or [])])
-        if selected_local:
-            inputs['local_input_selections'] = selected_local
-        if not legacy_input_selection:
-            inputs['input_selection_recorded'] = input_selection_recorded
-        if item['reuse_variant_run']:
-            old = connection.execute(text('SELECT variant_ref,status,input_binding_ref FROM rg_variant_runs WHERE variant_run_ref=:ref'), {'ref': run_ref}).mappings().first()
-            if old is None or old['variant_ref'] != item['variant_ref'] or old['status'] != item['run_status']:
-                raise target_content_issue(
-                    'target_formal_reused_run_invalid',
-                    f"Run {item['run_key']!r} reuses variant_run_ref={run_ref!r}, which does not exist or "
-                    f"differs in variant_ref ({item['variant_ref']!r}) or status ({item['run_status']!r}).",
-                    verify_only=verify_only,
-                )
-            vb = old['input_binding_ref']
-            from types import SimpleNamespace
-            from meta_research.owners.research_graph import _accepted_experiment_input_binding
-            old_input = connection.execute(text('SELECT * FROM rg_experiment_input_bindings WHERE binding_ref=:ref'),
-                                           {'ref': vb}).mappings().first()
-            if old_input is None:
-                raise OwnerConflict('target_formal_reused_run_invalid')
-            accepted_input = _accepted_experiment_input_binding(SimpleNamespace(**old_input))
-            if accepted_input.subject_kind != 'variant_run' or accepted_input.subject_ref != run_ref:
-                raise OwnerConflict('target_formal_reused_run_invalid')
-            if item['input_refs'] is not None and item['input_refs'] != accepted_input.inputs.get('input_refs'):
-                raise target_content_issue(
-                    'target_formal_reused_run_input_mismatch',
-                    f"Run {item['run_key']!r} reuses variant_run_ref={run_ref!r} with input_refs={item['input_refs']!r}, "
-                    f"which mismatches the frozen inputs {accepted_input.inputs.get('input_refs')!r}. Omit input_refs or match them.",
-                    verify_only=verify_only,
-                )
-            if (item.get('implementation_revision_ref') is not None
-                    and item['implementation_revision_ref'] != accepted_input.inputs.get('implementation_revision_ref')):
-                raise target_content_issue(
-                    'target_formal_implementation_revision_mismatch',
-                    f"Run {item['run_key']!r} reuses variant_run_ref={run_ref!r} with implementation_revision_ref="
-                    f"{item.get('implementation_revision_ref')!r}, which differs from frozen revision "
-                    f"{accepted_input.inputs.get('implementation_revision_ref')!r}. Omit implementation_revision_ref or match it.",
-                    verify_only=verify_only,
-                )
-            if source_owner is not None:
-                from meta_research.run_only_registration import _verify_original_binding_source
-                _verify_original_binding_source(source_owner, accepted_input, run_ref)
-                source_target = accepted_input.inputs.get('target_ref')
-                if source_target and source_target != root['target_ref']:
-                    source_owner.query_target_root_commit_transition(source_target)
-        elif run_ref not in written_runs:
-            _ensure_input(ensure, vb, 'variant_run', run_ref, inputs, at)
-            ensure('rg_variant_runs', 'variant_run_ref', {
-                'variant_run_ref': run_ref, 'variant_ref': item['variant_ref'], 'input_binding_ref': vb,
+                ))
+                run_inputs_ok = False
+                input_refs = []
+            input_refs = list(dict.fromkeys([*input_refs, *local_inputs]))
+            if item['reuse_variant_run']:
+                if item.get('implementation_paths') is not None or local_inputs or (item.get('local_inputs') and not run_inputs_ok):
+                    record_issue(target_content_issue(
+                        'target_formal_reused_run_input_mismatch',
+                        f"Run {run_key!r} reuses variant_run_ref={run_ref!r} and must omit "
+                        "implementation_paths and local_inputs because a reused Run keeps its original frozen inputs.",
+                        verify_only=verify_only,
+                    ))
+                    run_inputs_ok = False
+                implementation_revision_ref = implementation_tree_hash = None
+            else:
+                try:
+                    implementation_revision_ref, implementation_tree_hash = implementation_binding(
+                        entries, item.get('implementation_paths'), item.get('implementation_revision_ref'),
+                        declared_runs=result.get('formal_runs', ()), run_key=run_key,
+                        verify_only=verify_only)
+                except TargetContentIssue as error:
+                    record_issue(error)
+                    run_inputs_ok = False
+            inputs = {
+                'schema_ref': 'meta-research/formal-execution-inputs/v1',
+                'input_refs': input_refs, 'target_ref': root['target_ref'],
+                'target_run_ref': root['target_run_ref'], 'completion_ref': root['completion_ref'],
+                'manifest_ref': root['manifest_ref'], 'manifest_payload_hash': root['manifest_payload_hash'],
                 'implementation_revision_ref': implementation_revision_ref,
-                'status': item['run_status'], 'created_at': at, 'updated_at': at}, insert_variant_run)
+                'implementation_tree_hash': implementation_tree_hash,
+                'accepted_input_asset_proofs': handle.get('accepted_input_asset_proofs', []),
+                'accepted_input_target_commit_refs': handle.get('accepted_input_target_commit_refs', []),
+                'run_key': run_key,
+            }
+            dedup_run_artifacts = _dedup_checkpoint_artifact_paths(
+                item.get('artifact_paths'), item.get('checkpoint_paths'), entries
+            )
+            inputs['produced_selections'] = produced_selections(entries,
+                [*(dedup_run_artifacts or []), *(item.get('checkpoint_paths') or [])])
+            if selected_local:
+                inputs['local_input_selections'] = selected_local
+            if not legacy_input_selection:
+                inputs['input_selection_recorded'] = input_selection_recorded
+            if item['reuse_variant_run']:
+                if item['ordinal'] not in invalid_ordinals:
+                    old = connection.execute(text('SELECT variant_ref,status,input_binding_ref FROM rg_variant_runs WHERE variant_run_ref=:ref'), {'ref': run_ref}).mappings().first()
+                    if old is None or (item['variant_ref'] is not None and old['variant_ref'] != item['variant_ref']) or old['status'] != item['run_status']:
+                        record_issue(target_content_issue(
+                            'target_formal_reused_run_invalid',
+                            f"Run {run_key!r} reuses variant_run_ref={run_ref!r}, which does not exist or "
+                            f"differs in variant_ref ({item['variant_ref']!r}) or status ({item['run_status']!r}).",
+                            verify_only=verify_only,
+                        ))
+                    else:
+                        vb = old['input_binding_ref']
+                        from types import SimpleNamespace
+                        from meta_research.owners.research_graph import _accepted_experiment_input_binding
+                        old_input = connection.execute(text('SELECT * FROM rg_experiment_input_bindings WHERE binding_ref=:ref'),
+                                                       {'ref': vb}).mappings().first()
+                        if old_input is None:
+                            raise OwnerConflict('target_formal_reused_run_invalid')
+                        accepted_input = _accepted_experiment_input_binding(SimpleNamespace(**old_input))
+                        if accepted_input.subject_kind != 'variant_run' or accepted_input.subject_ref != run_ref:
+                            raise OwnerConflict('target_formal_reused_run_invalid')
+                        if item['input_refs'] is not None and item['input_refs'] != accepted_input.inputs.get('input_refs'):
+                            record_issue(target_content_issue(
+                                'target_formal_reused_run_input_mismatch',
+                                f"Run {run_key!r} reuses variant_run_ref={run_ref!r} with input_refs={item['input_refs']!r}, "
+                                f"which mismatches the frozen inputs {accepted_input.inputs.get('input_refs')!r}. Omit input_refs or match them.",
+                                verify_only=verify_only,
+                            ))
+                        if (item.get('implementation_revision_ref') is not None
+                                and item['implementation_revision_ref'] != accepted_input.inputs.get('implementation_revision_ref')):
+                            record_issue(target_content_issue(
+                                'target_formal_implementation_revision_mismatch',
+                                f"Run {run_key!r} reuses variant_run_ref={run_ref!r} with implementation_revision_ref="
+                                f"{item.get('implementation_revision_ref')!r}, which differs from frozen revision "
+                                f"{accepted_input.inputs.get('implementation_revision_ref')!r}. Omit implementation_revision_ref or match it.",
+                                verify_only=verify_only,
+                            ))
+                        if source_owner is not None:
+                            from meta_research.run_only_registration import _verify_original_binding_source
+                            _verify_original_binding_source(source_owner, accepted_input, run_ref)
+                            source_target = accepted_input.inputs.get('target_ref')
+                            if source_target and source_target != root['target_ref']:
+                                source_owner.query_target_root_commit_transition(source_target)
+            elif run_ref not in written_runs and not dry_run and not collected_issues and run_inputs_ok:
+                _ensure_input(ensure, vb, 'variant_run', run_ref, inputs, at)
+                ensure('rg_variant_runs', 'variant_run_ref', {
+                    'variant_run_ref': run_ref, 'variant_ref': item['variant_ref'], 'input_binding_ref': vb,
+                    'implementation_revision_ref': implementation_revision_ref,
+                    'status': item['run_status'], 'created_at': at, 'updated_at': at}, insert_variant_run)
+            validated_runs.add(run_key)
         written_runs.add(run_ref)
         run_paths = item.get('artifact_paths')
         if run_paths is None and not item['reuse_variant_run']:
             run_paths = artifact_defaults.get(('variant_run', run_ref), [])
-        artifact_key = (run_ref, None if run_paths is None else tuple(run_paths))
+        run_ckpt_paths = item.get('checkpoint_paths')
+        artifact_key = (
+            run_ref,
+            None if run_paths is None else tuple(run_paths),
+            None if run_ckpt_paths is None else tuple(run_ckpt_paths),
+        )
         if artifact_key not in run_artifact_cache:
-            _register_subject_artifacts(connection, ensure=ensure, subject_kind='variant_run',
-                subject_ref=run_ref, paths=run_paths, entries=entries,
-                accepted_at=at, reused=item['reuse_variant_run'], verify_only=verify_only)
+            if not (skip_new_layer1_artifact_checks and not item['reuse_variant_run']):
+                if not (item['reuse_variant_run'] and item['ordinal'] in invalid_ordinals):
+                    try:
+                        _register_subject_artifacts(connection, ensure=ensure, subject_kind='variant_run',
+                            subject_ref=run_ref, paths=run_paths, entries=entries,
+                            accepted_at=at, reused=item['reuse_variant_run'], verify_only=verify_only,
+                            checkpoint_paths=run_ckpt_paths, dry_run=(dry_run or bool(collected_issues)))
+                    except TargetContentIssue as error:
+                        record_issue(error)
             run_artifact_cache.add(artifact_key)
         if item['reuse_evaluation_attempt']:
-            previous = connection.execute(text(
-                'SELECT a.evaluation_ref,a.variant_run_ref,a.status,a.input_binding_ref, '
-                'a.checkpoint_role_refs_json,a.checkpoint_role_refs_hash,m.* '
-                'FROM rg_evaluation_attempts a JOIN rg_metric_results m USING (evaluation_attempt_ref) '
-                'WHERE a.evaluation_attempt_ref=:ref'), {'ref': attempt_ref}).mappings().first()
-            if (previous is None or previous['evaluation_ref'] != item['evaluation_ref']
-                    or previous['variant_run_ref'] != run_ref or previous['status'] != 'measurement_accepted'
-                    or previous['metric_result_ref'] != item['metric_result_ref']
-                    or previous['metrics_json'] != canonical_json(metrics)
-                    or previous['metrics_hash'] != canonical_hash(metrics)):
-                raise target_content_issue(
-                    'target_formal_reused_evaluation_invalid',
-                    f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
-                    f"{attempt_ref!r} / metric_result_ref={item['metric_result_ref']!r} does not match accepted RG facts "
-                    "(variant_run_ref, evaluation_ref, metrics, or measurement_accepted status).",
-                    verify_only=verify_only,
-                )
-            from types import SimpleNamespace
-            from meta_research.owners.research_graph import _accepted_experiment_input_binding
-            old_binding = connection.execute(text('SELECT * FROM rg_experiment_input_bindings WHERE binding_ref=:ref'),
-                                             {'ref': previous['input_binding_ref']}).mappings().first()
-            if old_binding is None:
-                raise OwnerConflict('target_formal_reused_evaluation_invalid')
-            accepted_binding = _accepted_experiment_input_binding(SimpleNamespace(**old_binding))
-            if accepted_binding.subject_kind != 'evaluation_attempt' or accepted_binding.subject_ref != attempt_ref:
-                raise OwnerConflict('target_formal_reused_evaluation_invalid')
-            _verify_reused_evaluation_source(connection, attempt_ref=attempt_ref,
-                metric_ref=item['metric_result_ref'], binding=accepted_binding, source_owner=source_owner)
-            _register_subject_artifacts(connection, ensure=ensure, subject_kind='evaluation_attempt',
-                subject_ref=attempt_ref, paths=item.get('evaluation_artifact_paths'), entries=entries,
-                accepted_at=at, reused=True, verify_only=verify_only)
-            old_checkpoints = json.loads(previous['checkpoint_role_refs_json'])
-            if canonical_hash(old_checkpoints) != previous['checkpoint_role_refs_hash']:
-                raise OwnerConflict('target_formal_reused_evaluation_invalid')
-            item['frozen_checkpoint_role_refs'] = accepted_binding.inputs['checkpoint_scope_role_refs']
-            if any(item.get(key) is not None for key in ('checkpoint_paths', 'checkpoint_role_refs',
-                    'checkpoint_version_refs', 'evaluation_checkpoint_paths',
-                    'evaluation_checkpoint_role_refs', 'evaluation_checkpoint_version_refs')):
-                available = _register_run_checkpoints(connection, ensure=ensure, item=item,
-                    entries=checkpoint_entries, accepted_at=at, default_paths=checkpoint_defaults,
-                    verify_only=verify_only)
-                selected = _select_checkpoint_records(available, item.get('evaluation_checkpoint_paths'),
-                    item.get('evaluation_checkpoint_role_refs'), item.get('evaluation_checkpoint_version_refs'),
-                    verify_only=verify_only)
-                if [record['role_ref'] for record in selected] != old_checkpoints:
-                    raise target_content_issue(
-                        'target_formal_reused_evaluation_checkpoint_mismatch',
-                        f"Run {item['run_key']!r}, Evaluation {item['attempt_key']!r} checkpoint selection does not "
-                        f"match reused EvaluationAttempt frozen checkpoint roles {old_checkpoints!r}. Omit checkpoint overrides or match them.",
+            if item['ordinal'] not in invalid_ordinals:
+                previous = connection.execute(text(
+                    'SELECT a.evaluation_ref,a.variant_run_ref,a.status,a.input_binding_ref, '
+                    'a.checkpoint_role_refs_json,a.checkpoint_role_refs_hash,m.* '
+                    'FROM rg_evaluation_attempts a JOIN rg_metric_results m USING (evaluation_attempt_ref) '
+                    'WHERE a.evaluation_attempt_ref=:ref'), {'ref': attempt_ref}).mappings().first()
+                if (previous is None or previous['evaluation_ref'] != item['evaluation_ref']
+                        or previous['variant_run_ref'] != run_ref or previous['status'] != 'measurement_accepted'
+                        or previous['metric_result_ref'] != item['metric_result_ref']
+                        or previous['metrics_json'] != canonical_json(metrics)
+                        or previous['metrics_hash'] != canonical_hash(metrics)):
+                    record_issue(target_content_issue(
+                        'target_formal_reused_evaluation_invalid',
+                        f"Run {run_key!r}, Evaluation {item['attempt_key']!r} reused evaluation_attempt_ref="
+                        f"{attempt_ref!r} / metric_result_ref={item['metric_result_ref']!r} does not match accepted RG facts "
+                        "(variant_run_ref, evaluation_ref, metrics, or measurement_accepted status).",
                         verify_only=verify_only,
-                    )
-            _ensure_link(ensure, root, item, commit_ref)
+                    ))
+                else:
+                    from types import SimpleNamespace
+                    from meta_research.owners.research_graph import _accepted_experiment_input_binding
+                    old_binding = connection.execute(text('SELECT * FROM rg_experiment_input_bindings WHERE binding_ref=:ref'),
+                                                     {'ref': previous['input_binding_ref']}).mappings().first()
+                    if old_binding is None:
+                        raise OwnerConflict('target_formal_reused_evaluation_invalid')
+                    accepted_binding = _accepted_experiment_input_binding(SimpleNamespace(**old_binding))
+                    if accepted_binding.subject_kind != 'evaluation_attempt' or accepted_binding.subject_ref != attempt_ref:
+                        raise OwnerConflict('target_formal_reused_evaluation_invalid')
+                    _verify_reused_evaluation_source(connection, attempt_ref=attempt_ref,
+                        metric_ref=item['metric_result_ref'], binding=accepted_binding, source_owner=source_owner)
+                    try:
+                        _register_subject_artifacts(connection, ensure=ensure, subject_kind='evaluation_attempt',
+                            subject_ref=attempt_ref, paths=item.get('evaluation_artifact_paths'), entries=entries,
+                            accepted_at=at, reused=True, verify_only=verify_only,
+                            checkpoint_paths=item.get('evaluation_checkpoint_paths'),
+                            dry_run=(dry_run or bool(collected_issues)))
+                    except TargetContentIssue as error:
+                        record_issue(error)
+                    old_checkpoints = json.loads(previous['checkpoint_role_refs_json'])
+                    if canonical_hash(old_checkpoints) != previous['checkpoint_role_refs_hash']:
+                        raise OwnerConflict('target_formal_reused_evaluation_invalid')
+                    item['frozen_checkpoint_role_refs'] = accepted_binding.inputs['checkpoint_scope_role_refs']
+                    if any(item.get(key) is not None for key in ('checkpoint_paths', 'checkpoint_role_refs',
+                            'checkpoint_version_refs', 'evaluation_checkpoint_paths',
+                            'evaluation_checkpoint_role_refs', 'evaluation_checkpoint_version_refs')):
+                        try:
+                            available = _register_run_checkpoints(connection, ensure=ensure, item=item,
+                                entries=checkpoint_entries, accepted_at=at, default_paths=checkpoint_defaults,
+                                verify_only=verify_only)
+                            selected = _select_checkpoint_records(available, item.get('evaluation_checkpoint_paths'),
+                                item.get('evaluation_checkpoint_role_refs'), item.get('evaluation_checkpoint_version_refs'),
+                                verify_only=verify_only)
+                            if [record['role_ref'] for record in selected] != old_checkpoints:
+                                record_issue(target_content_issue(
+                                    'target_formal_reused_evaluation_checkpoint_mismatch',
+                                    f"Run {run_key!r}, Evaluation {item['attempt_key']!r} checkpoint selection does not "
+                                    f"match reused EvaluationAttempt frozen checkpoint roles {old_checkpoints!r}. Omit checkpoint overrides or match them.",
+                                    verify_only=verify_only,
+                                ))
+                        except TargetContentIssue as error:
+                            record_issue(error)
+            if not dry_run and not collected_issues:
+                _ensure_link(ensure, root, item, commit_ref)
             continue
         if verify_only and item['reuse_variant_run'] and attempt_ref is not None:
             prior = connection.execute(text('SELECT b.inputs_json FROM rg_evaluation_attempts a '
@@ -1206,19 +1905,45 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
             # Freeze both selections so later attribution corrections do not
             # change either historical Run scope or actual assessment inputs.
             item['frozen_checkpoint_role_refs'] = json.loads(prior.inputs_json)['checkpoint_scope_role_refs']
-        checkpoint_cache_key = (run_ref, canonical_json({key: item.get(key) for key in
-            ('checkpoint_paths', 'checkpoint_role_refs', 'checkpoint_version_refs', 'frozen_checkpoint_role_refs')}))
-        if checkpoint_cache_key not in run_checkpoint_cache:
-            run_checkpoint_cache[checkpoint_cache_key] = _register_run_checkpoints(
-                connection, ensure=ensure, item=item, entries=checkpoint_entries, accepted_at=at,
-                default_paths=checkpoint_defaults, verify_only=verify_only)
-        run_checkpoints = run_checkpoint_cache[checkpoint_cache_key]
+        run_checkpoints = None
+        if not (skip_new_layer1_artifact_checks and not item['reuse_variant_run']) and not (
+            item['reuse_variant_run'] and item['ordinal'] in invalid_ordinals
+        ):
+            checkpoint_cache_key = (run_ref, canonical_json({key: item.get(key) for key in
+                ('checkpoint_paths', 'checkpoint_role_refs', 'checkpoint_version_refs', 'frozen_checkpoint_role_refs')}))
+            if checkpoint_cache_key not in run_checkpoint_cache:
+                try:
+                    run_checkpoint_cache[checkpoint_cache_key] = _register_run_checkpoints(
+                        connection, ensure=ensure, item=item, entries=checkpoint_entries, accepted_at=at,
+                        default_paths=checkpoint_defaults, verify_only=verify_only)
+                except TargetContentIssue as error:
+                    record_issue(error)
+                    run_checkpoint_cache[checkpoint_cache_key] = None
+            run_checkpoints = run_checkpoint_cache[checkpoint_cache_key]
         if run_without_evaluation:
-            _ensure_link(ensure, root, item, commit_ref)
+            if not dry_run and not collected_issues:
+                _ensure_link(ensure, root, item, commit_ref)
             continue
-        selected_checkpoints = _select_checkpoint_records(run_checkpoints, item.get('evaluation_checkpoint_paths'),
-            item.get('evaluation_checkpoint_role_refs'), item.get('evaluation_checkpoint_version_refs'),
-            verify_only=verify_only)
+        selected_checkpoints = None
+        if run_checkpoints is not None:
+            try:
+                selected_checkpoints = _select_checkpoint_records(run_checkpoints, item.get('evaluation_checkpoint_paths'),
+                    item.get('evaluation_checkpoint_role_refs'), item.get('evaluation_checkpoint_version_refs'),
+                    verify_only=verify_only)
+            except TargetContentIssue as error:
+                record_issue(error)
+        eval_artifact_paths = _dedup_checkpoint_artifact_paths(
+            item.get('evaluation_artifact_paths'),
+            item.get('evaluation_checkpoint_paths'),
+            entries,
+        )
+        if dry_run or collected_issues or definition is None or selected_checkpoints is None:
+            if not skip_new_layer1_artifact_checks and eval_artifact_paths is not None:
+                try:
+                    _selected_subject_artifacts(entries, eval_artifact_paths, verify_only=verify_only)
+                except TargetContentIssue as error:
+                    record_issue(error)
+            continue
         checkpoint_roles = [entry['role_ref'] for entry in selected_checkpoints]
         evaluation_inputs = {'schema_ref': 'meta-research/formal-evaluation-inputs/v1',
                              'input_refs': [run_ref, definition['protocol_version_ref']],
@@ -1226,7 +1951,7 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
                              'attempt_key': item['attempt_key'], 'result_asset': result_binding,
                              'checkpoint_refs': [entry['version_ref'] for entry in selected_checkpoints],
                              'checkpoint_scope_role_refs': [entry['role_ref'] for entry in run_checkpoints]}
-        evaluation_inputs['produced_selections'] = produced_selections(entries, item.get('evaluation_artifact_paths'))
+        evaluation_inputs['produced_selections'] = produced_selections(entries, eval_artifact_paths)
         _ensure_input(ensure, eb, 'evaluation_attempt', attempt_ref, evaluation_inputs, at)
         checkpoints = checkpoint_roles
         ensure('rg_evaluation_attempts', 'evaluation_attempt_ref', {
@@ -1236,10 +1961,16 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
             'checkpoint_role_refs_hash': canonical_hash(checkpoints),
             'status': 'measurement_accepted' if metrics is not None else 'failed',
             'formal_rejection_code': None, 'created_at': at, 'updated_at': at}, insert_evaluation_attempt)
-        _register_subject_artifacts(connection, ensure=ensure, subject_kind='evaluation_attempt',
-            subject_ref=attempt_ref, paths=(item.get('evaluation_artifact_paths') if item.get('evaluation_artifact_paths') is not None
-                else artifact_defaults.get(('evaluation_attempt', attempt_ref), [])), entries=entries,
-            accepted_at=at, verify_only=verify_only)
+        try:
+            _register_subject_artifacts(connection, ensure=ensure, subject_kind='evaluation_attempt',
+                subject_ref=attempt_ref, paths=(item.get('evaluation_artifact_paths') if item.get('evaluation_artifact_paths') is not None
+                    else artifact_defaults.get(('evaluation_attempt', attempt_ref), [])), entries=entries,
+                accepted_at=at, verify_only=verify_only,
+                checkpoint_paths=item.get('evaluation_checkpoint_paths'),
+                dry_run=(dry_run or bool(collected_issues)))
+        except TargetContentIssue as error:
+            record_issue(error)
+            continue
         verified_checkpoints = None
         if verify_only:
             verified_checkpoints = dict(connection.execute(text(
@@ -1292,6 +2023,12 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
             'execution_receipt_hash': root['completion_receipt_hash'],
             'receipt_ref': receipt_ref, 'receipt_hash': receipt_hash, 'accepted_at': at}, insert_metric_result)
         _ensure_link(ensure, root, item, commit_ref)
+    if collected_issues:
+        if dry_run and issues is not None:
+            return items
+        raise combine_target_content_issues(collected_issues)
+    if dry_run:
+        return items
     links = connection.execute(text('SELECT count(*) FROM rg_target_root_formal_entities WHERE measurement_ref=:ref'),
                                {'ref': root['measurement_ref']}).scalar_one()
     if links != len(items):
@@ -1299,15 +2036,22 @@ def register_root_entities(connection, *, root, authority, manifest, completion,
     _ensure_execution_registration(connection, root=root, manifest=manifest, commit_ref=commit_ref,
                                    result_entry=result_entries[0], items=items,
                                    non_execution=None, verify_only=verify_only)
-    for table, counter in (
-        ('rg_variant_runs', 'variant_run_count'),
-        ('rg_evaluation_attempts', 'evaluation_attempt_count'),
-        ('rg_metric_results', 'formal_measurement_count'),
-        ('rg_experiment_input_bindings', 'experiment_input_binding_count'),
-        ('rg_experiment_asset_roles', 'experiment_asset_role_count'),
-    ):
-        if inserted.get(table):
-            connection.execute(text(f"UPDATE research_graph_state SET {counter}={counter}+:count WHERE singleton='owner'"), {'count': inserted[table]})
+    if not verify_only:
+        for counter, count in (
+            ('experiment_baseline_count', created_baselines),
+            ('experiment_variant_count', created_variants),
+            ('evaluation_count', created_evaluations),
+            ('variant_run_count', inserted.get('rg_variant_runs', 0)),
+            ('evaluation_attempt_count', inserted.get('rg_evaluation_attempts', 0)),
+            ('formal_measurement_count', inserted.get('rg_metric_results', 0)),
+            ('experiment_input_binding_count', inserted.get('rg_experiment_input_bindings', 0)),
+            ('experiment_asset_role_count', inserted.get('rg_experiment_asset_roles', 0)),
+        ):
+            if count:
+                connection.execute(
+                    text(f"UPDATE research_graph_state SET {counter}={counter}+:count WHERE singleton='owner'"),
+                    {'count': count},
+                )
     return items
 
 
@@ -1350,7 +2094,8 @@ def _verify_reused_evaluation_source(connection, *, attempt_ref, metric_ref, bin
             # AR/RM source receipts before the same native-entity verifier.
             _verify_reused_root_source_rows(source, authority, manifest, completion, commit)
         items = root_work_items(payload=json.loads(source['measurement_payload_json']),
-            identities=authority, result_document=json.loads(manifest['result_document_json']))
+            identities=authority, result_document=json.loads(manifest['result_document_json']),
+            verify_only=True)
         originals = [item for item in items if item['evaluation_attempt_ref'] == attempt_ref
                      and item['metric_result_ref'] == metric_ref and not item['reuse_evaluation_attempt']]
         if len(originals) != 1:
@@ -1580,7 +2325,8 @@ def _artifact_role_ref(kind, subject, entry):
     return _ref('formal_artifact_parent_role', kind, subject, entry['role'], entry['binding']['version_ref'])
 
 def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref,
-                                paths, entries, accepted_at, reused=False, verify_only=False):
+                                paths, entries, accepted_at, reused=False, verify_only=False,
+                                checkpoint_paths=None, dry_run=False):
     """Assign exact RM versions to the execution or assessment that produced them.
 
     Unassigned artifacts stay in the completion manifest. Reusing a subject
@@ -1609,7 +2355,8 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
                 'WHERE manifest_ref=:ref'), {'ref': manifest_ref}).first()
             from meta_research.formal_run_bindings import db_manifest_selection_entries
             original_entries = db_manifest_selection_entries(manifest._mapping) if manifest else []
-            selected = _selected_subject_artifacts(original_entries, paths, verify_only=verify_only)
+            effective_paths = _dedup_checkpoint_artifact_paths(paths, checkpoint_paths, original_entries)
+            selected = _selected_subject_artifacts(original_entries, effective_paths, verify_only=verify_only)
             # Current roles under this subject minus later corrections in both
             # directions: roles moved away and roles moved in by an Owner
             # adjustment no longer witness this original manifest selection.
@@ -1635,7 +2382,10 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
                     verify_only=verify_only,
                 )
         return
-    selected = _selected_subject_artifacts(entries, paths, verify_only=verify_only)
+    effective_paths = _dedup_checkpoint_artifact_paths(paths, checkpoint_paths, entries)
+    selected = _selected_subject_artifacts(entries, effective_paths, verify_only=verify_only)
+    if dry_run and not verify_only:
+        return
     ordinals, retained = {}, set()
     for entry in selected:
         binding = entry['binding']
@@ -1892,11 +2642,13 @@ def query_target_formal_results(connection, target_ref):
     return tuple(results)
 
 
-def _verify_declared_subject_artifact_bindings(work, entries):
+def _verify_declared_subject_artifact_bindings(work, entries, *, issues=None):
     """Reject revisable new-work selections before the formal write transaction."""
     available = {entry['declared_relative_path'] for entry in entries
                  if entry['role'] in {'log', 'analysis', 'data', 'environment', 'literature'}
                  and entry['declared_relative_path'] != 'handoff/final-message.md'}
+    collected: list[TargetContentIssue] = issues if issues is not None else []
+    checked_runs: set[int] = set()
     for run, attempt in work:
         for kind, producer, reuse_key in (
             ('Run', run, 'variant_run_ref'),
@@ -1904,7 +2656,16 @@ def _verify_declared_subject_artifact_bindings(work, entries):
         ):
             if producer is None or producer.get(reuse_key):
                 continue
-            missing = [path for path in producer.get('artifact_paths') or [] if path not in available]
+            if kind == 'Run':
+                if id(run) in checked_runs or _run_uses_single_key_eval_reuse(run):
+                    continue
+                checked_runs.add(id(run))
+            effective_paths = _dedup_checkpoint_artifact_paths(
+                producer.get('artifact_paths'),
+                producer.get('checkpoint_paths'),
+                entries,
+            ) or []
+            missing = [path for path in effective_paths if path not in available]
             if not missing:
                 continue
             related = sorted(path for path in available if any(
@@ -1926,21 +2687,35 @@ def _verify_declared_subject_artifact_bindings(work, entries):
                 + 'Preserve existing results; do not rerun the research or broaden a selected '
                   'artifact to unrelated contents. The previous manifest remains unchanged.'
             )
-            raise error
+            collected.append(error)
+    if issues is None and collected:
+        raise combine_target_content_issues(collected)
 
 
-def _verify_new_checkpoint_selections(items, entries, *, require_explicit=False):
+def _verify_new_checkpoint_selections(items, entries, *, require_explicit=False, issues=None):
     """Return new-work path mistakes through the existing revision boundary."""
+    collected: list[TargetContentIssue] = issues if issues is not None else []
     checkpoints = [entry for entry in entries if entry['role'] == 'checkpoint']
+    reused_run_keys = {
+        item['run_key'] for item in items
+        if item['reuse_variant_run'] or item['reuse_evaluation_attempt']
+    }
     new_runs = {item['variant_run_ref']: item.get('checkpoint_paths')
-                for item in items if not item['reuse_variant_run']}
-    defaults = _default_checkpoint_paths(new_runs, checkpoints, require_explicit=require_explicit)
+                for item in items if item['run_key'] not in reused_run_keys}
+    try:
+        defaults = _default_checkpoint_paths(new_runs, checkpoints, require_explicit=require_explicit)
+    except TargetContentIssue as error:
+        collected.append(error)
+        defaults = []
 
     def select(records, paths, kind, run_key):
         try:
             return _select_checkpoint_records(records, paths)
         except OwnerConflict as cause:
             if cause.code != 'target_formal_checkpoint_path_not_bound':
+                if isinstance(cause, TargetContentIssue):
+                    collected.append(cause)
+                    return []
                 raise
             available = {record['declared_relative_path'] for record in records}
             missing = [path for path in paths if path not in available]
@@ -1958,17 +2733,25 @@ def _verify_new_checkpoint_selections(items, entries, *, require_explicit=False)
                 'owner. Finish another normal root turn to freeze the corrected completion; the previous '
                 'manifest remains unchanged.'
             )
-            raise error from cause
+            collected.append(error)
+            return []
 
+    checked_run_keys: set[str] = set()
+    selected_by_run: dict[str, list] = {}
     for item in items:
         # Reused state is authenticated against its historical role receipts by
         # registration/replay, not against this completion's new manifest.
-        if item['reuse_variant_run']:
+        rk = item['run_key']
+        if rk in reused_run_keys:
             continue
-        paths = item.get('checkpoint_paths')
-        selected = select(checkpoints, defaults if paths is None else paths, 'Run', item['run_key'])
+        if rk not in checked_run_keys:
+            checked_run_keys.add(rk)
+            paths = item.get('checkpoint_paths')
+            selected_by_run[rk] = select(checkpoints, defaults if paths is None else paths, 'Run', rk)
         if item['evaluation_attempt_ref'] is not None and not item['reuse_evaluation_attempt']:
-            select(selected, item.get('evaluation_checkpoint_paths'), 'Evaluation', item['run_key'])
+            select(selected_by_run[rk], item.get('evaluation_checkpoint_paths'), 'Evaluation', rk)
+    if issues is None and collected:
+        raise combine_target_content_issues(collected)
 
 
 def _declared_analysis_retention_paths(document) -> set[str]:
@@ -2001,9 +2784,13 @@ def _is_declared_target_analysis(entry: dict[str, object], declared_analysis: se
 
 
 def _assigned_work_paths(items) -> set[str]:
+    reused_run_keys = {
+        item['run_key'] for item in items
+        if item['reuse_variant_run'] or item['reuse_evaluation_attempt']
+    }
     assigned: set[str] = set()
     for item in items:
-        if not item['reuse_variant_run']:
+        if item['run_key'] not in reused_run_keys:
             assigned.update(item.get('artifact_paths') or [])
             assigned.update(item.get('checkpoint_paths') or [])
         if item['evaluation_attempt_ref'] is not None and not item['reuse_evaluation_attempt']:
@@ -2011,18 +2798,24 @@ def _assigned_work_paths(items) -> set[str]:
     return assigned
 
 
-def verify_retained_products(document, entries, *, work=None):
+def verify_retained_products(document, entries, *, work=None, issues=None):
     """Every new retained scientific product has an explicitly declared producer."""
     if explicit_unexecuted_root_evidence(document) is not None:
         return
+    collected: list[TargetContentIssue] = issues if issues is not None else []
     work = _declared_work(document) if work is None else work
     primary = work[0][0]
-    items = _root_work_items_from_declared(work=work,
+    items = _root_work_items_from_declared(
+        work=work,
         payload={'measurement_ref': 'inventory', 'variant_run_ref': primary.get('variant_run_ref', 'primary'),
-        'evaluation_attempt_ref': 'assessment', 'metric_result_ref': 'result'},
+                 'evaluation_attempt_ref': 'assessment', 'metric_result_ref': 'result'},
         identities={'variant_ref': 'inventory', 'evaluation_ref': 'inventory'},
-        declared_runs=document.get('formal_runs') if isinstance(document, dict) else None)
-    _verify_declared_subject_artifact_bindings(work, entries)
+        declared_runs=document.get('formal_runs') if isinstance(document, dict) else None,
+        default_forward=document.get('baseline_forward_contract') if isinstance(document, dict) else None,
+        default_recipe=document.get('variant_recipe') if isinstance(document, dict) else None,
+        issues=collected,
+    )
+    _verify_declared_subject_artifact_bindings(work, entries, issues=collected)
     assigned = _assigned_work_paths(items)
     declared_analysis = _declared_analysis_retention_paths(document)
     missing = [entry['declared_relative_path'] for entry in entries
@@ -2040,27 +2833,34 @@ def verify_retained_products(document, entries, *, work=None):
             'needs attribution for its other contents. A canonical note file or a verified '
             'note-only directory can remain Target content; do not invent an '
             'execution. Preserve the existing work; correct its handoff attribution.')
-        raise error
-    _verify_new_checkpoint_selections(items, entries, require_explicit=True)
+        collected.append(error)
+    _verify_new_checkpoint_selections(items, entries, require_explicit=True, issues=collected)
     implementation = [entry['declared_relative_path'] for entry in entries
                       if entry['role'] == 'implementation']
     default_implementation = [entry['declared_relative_path'] for entry in entries
         if entry['role'] == 'implementation' and entry.get('path') is None]
+    reused_run_keys = {
+        item['run_key'] for item in items
+        if item['reuse_variant_run'] or item['reuse_evaluation_attempt']
+    }
     for item in items:
-        if not item['reuse_variant_run']:
+        if item['run_key'] not in reused_run_keys:
             paths = item.get('implementation_paths')
             assigned.update(path for path in implementation
                             if (paths is None and len(default_implementation) == 1 and path in default_implementation)
                             or (isinstance(paths, list) and path in paths))
-    _verify_reusable_candidates(document, entries, assigned)
+    _verify_reusable_candidates(document, entries, assigned, issues=collected)
+    if issues is None and collected:
+        raise combine_target_content_issues(collected)
 
 
-def _verify_reusable_candidates(document, entries, assigned):
+def _verify_reusable_candidates(document, entries, assigned, *, issues=None):
     """Index candidates refer to the same exact, attributed completion assets."""
     from meta_research.target_implementation_bundle import (
         TargetImplementationBundleError, validate_bundle_relative_path,
     )
 
+    collected: list[TargetContentIssue] = issues if issues is not None else []
     declarations = []
     for field, label, roles in (
         ('dataset_candidates', 'Dataset', {'data', 'analysis'}),
@@ -2073,7 +2873,8 @@ def _verify_reusable_candidates(document, entries, assigned):
                 + '; must be a list of declarations, each with '
                 'nonempty artifact_path, name and purpose. Preserve the retained research products, '
                 'correct this declaration in the result document and finish another normal root turn.')
-            raise error
+            collected.append(error)
+            continue
         for ordinal, candidate in enumerate(candidates):
             if (not isinstance(candidate, dict) or any(not isinstance(candidate.get(key), str)
                     or not candidate[key].strip() for key in ('artifact_path', 'name', 'purpose'))):
@@ -2082,16 +2883,18 @@ def _verify_reusable_candidates(document, entries, assigned):
                     + _declaration_value_summary(candidate) + '; each entry needs nonempty artifact_path, name and '
                     'purpose. Preserve the retained research products, correct the incomplete declaration '
                     'and finish another normal root turn.')
-                raise error
+                collected.append(error)
+                continue
             try:
                 validate_bundle_relative_path(candidate['artifact_path'])
-            except TargetImplementationBundleError as cause:
+            except TargetImplementationBundleError:
                 error = TargetContentIssue('target_root_commit_domain_invalid')
                 error.feedback = (label + ' candidate artifact_path must be a canonical relative workspace '
                     'path without traversal, absolute prefixes or unsupported characters: '
                     + repr(candidate['artifact_path']) + '. Correct the declaration to an existing exact '
                     'retained path, preserve all files and finish another normal root turn.')
-                raise error from cause
+                collected.append(error)
+                continue
             declarations.append((field, label, roles, candidate))
     lit_candidates = document.get('literature_candidates', [])
     if not isinstance(lit_candidates, list):
@@ -2101,45 +2904,50 @@ def _verify_reusable_candidates(document, entries, assigned):
             'fulltext_status (obtained/missing/waiting_user) and optional artifact_path when obtained. '
             'Preserve the retained research products, correct this declaration in the result document '
             'and finish another normal root turn.')
-        raise error
-    for ordinal, candidate in enumerate(lit_candidates):
-        if (not isinstance(candidate, dict)
-                or any(not isinstance(candidate.get(key), str) or not candidate[key].strip()
-                       for key in ('title', 'source', 'reading_summary'))
-                or candidate.get('fulltext_status') not in {'obtained', 'missing', 'waiting_user'}
-                or ('record_ref' in candidate and candidate['record_ref'] is not None
-                    and (not isinstance(candidate['record_ref'], str) or not candidate['record_ref'].strip()))):
-            error = TargetContentIssue('target_root_commit_domain_invalid')
-            error.feedback = ('$.literature_candidates[' + str(ordinal) + '] received '
-                + _declaration_value_summary(candidate) + '; each entry needs nonempty title, source, '
-                'reading_summary and fulltext_status (obtained/missing/waiting_user). Preserve the retained '
-                'research products, correct the incomplete declaration and finish another normal root turn.')
-            raise error
-        status = candidate['fulltext_status']
-        artifact_path = candidate.get('artifact_path')
-        if status == 'obtained':
-            if not isinstance(artifact_path, str) or not artifact_path.strip():
+        collected.append(error)
+    else:
+        for ordinal, candidate in enumerate(lit_candidates):
+            if (not isinstance(candidate, dict)
+                    or any(not isinstance(candidate.get(key), str) or not candidate[key].strip()
+                           for key in ('title', 'source', 'reading_summary'))
+                    or candidate.get('fulltext_status') not in {'obtained', 'missing', 'waiting_user'}
+                    or ('record_ref' in candidate and candidate['record_ref'] is not None
+                        and (not isinstance(candidate['record_ref'], str) or not candidate['record_ref'].strip()))):
                 error = TargetContentIssue('target_root_commit_domain_invalid')
-                error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path is required when '
-                    'fulltext_status is obtained. Preserve the retained research products, correct the incomplete '
+                error.feedback = ('$.literature_candidates[' + str(ordinal) + '] received '
+                    + _declaration_value_summary(candidate) + '; each entry needs nonempty title, source, '
+                    'reading_summary and fulltext_status (obtained/missing/waiting_user). Preserve the retained '
+                    'research products, correct the incomplete declaration and finish another normal root turn.')
+                collected.append(error)
+                continue
+            status = candidate['fulltext_status']
+            artifact_path = candidate.get('artifact_path')
+            if status == 'obtained':
+                if not isinstance(artifact_path, str) or not artifact_path.strip():
+                    error = TargetContentIssue('target_root_commit_domain_invalid')
+                    error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path is required when '
+                        'fulltext_status is obtained. Preserve the retained research products, correct the incomplete '
+                        'declaration and finish another normal root turn.')
+                    collected.append(error)
+                    continue
+                try:
+                    validate_bundle_relative_path(artifact_path)
+                except TargetImplementationBundleError:
+                    error = TargetContentIssue('target_root_commit_domain_invalid')
+                    error.feedback = ('Literature candidate artifact_path must be a canonical relative workspace '
+                        'path without traversal, absolute prefixes or unsupported characters: '
+                        + repr(artifact_path) + '. Correct the declaration to an existing exact '
+                        'retained path, preserve all files and finish another normal root turn.')
+                    collected.append(error)
+                    continue
+                declarations.append(('literature_candidates', 'Literature', {'literature', 'analysis'}, candidate))
+            elif artifact_path is not None:
+                error = TargetContentIssue('target_root_commit_domain_invalid')
+                error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path must be omitted or null '
+                    'when fulltext_status is ' + status + '. Preserve the retained research products, correct the '
                     'declaration and finish another normal root turn.')
-                raise error
-            try:
-                validate_bundle_relative_path(artifact_path)
-            except TargetImplementationBundleError as cause:
-                error = TargetContentIssue('target_root_commit_domain_invalid')
-                error.feedback = ('Literature candidate artifact_path must be a canonical relative workspace '
-                    'path without traversal, absolute prefixes or unsupported characters: '
-                    + repr(artifact_path) + '. Correct the declaration to an existing exact '
-                    'retained path, preserve all files and finish another normal root turn.')
-                raise error from cause
-            declarations.append(('literature_candidates', 'Literature', {'literature', 'analysis'}, candidate))
-        elif artifact_path is not None:
-            error = TargetContentIssue('target_root_commit_domain_invalid')
-            error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path must be omitted or null '
-                'when fulltext_status is ' + status + '. Preserve the retained research products, correct the '
-                'declaration and finish another normal root turn.')
-            raise error
+                collected.append(error)
+                continue
     for field, label, roles, candidate in declarations:
         path = candidate['artifact_path']
         resolved = resolve_artifact_selection(entries, path)
@@ -2167,30 +2975,44 @@ def _verify_reusable_candidates(document, entries, assigned):
                    'the path and producer declaration before finishing another normal root turn. ')
                 + 'The previous manifest and accepted content remain unchanged.'
             )
-            raise error
+            collected.append(error)
+    if issues is None and collected:
+        raise combine_target_content_issues(collected)
 
 
-def verify_formal_variant_scope(connection, *, target_ref, variant_refs, verify_only=False):
+def verify_formal_variant_scope(connection, *, target_ref, variant_refs, verify_only=False, issues=None):
     quest = connection.execute(text('SELECT g.quest_ref FROM rg_targets t JOIN rg_target_graphs g '
         'ON g.graph_ref=t.graph_ref WHERE t.target_ref=:ref'), {'ref': target_ref}).scalar_one_or_none()
     if quest is None:
         raise OwnerConflict('target_formal_variant_scope_invalid')
-    for ref in set(variant_refs):
+    invalid_refs: set[str] = set()
+    for ref in sorted(set(variant_refs)):
         row = connection.execute(text('SELECT b.quest_ref FROM rg_experiment_variants v JOIN '
             'rg_experiment_baselines b USING(baseline_ref) WHERE v.variant_ref=:ref'), {'ref': ref}).first()
         if row is None:
-            raise target_content_issue(
+            issue = target_content_issue(
                 'target_formal_variant_definition_invalid',
                 f'Declared variant_ref {ref!r} is not registered in Research Graph.',
                 verify_only=verify_only,
             )
+            if issues is not None and not verify_only and isinstance(issue, TargetContentIssue):
+                issues.append(issue)
+                invalid_refs.add(ref)
+                continue
+            raise issue
         if row.quest_ref != quest:
-            raise target_content_issue(
+            issue = target_content_issue(
                 'target_formal_variant_scope_invalid',
                 f'Declared variant_ref {ref!r} belongs to another Quest ({row.quest_ref!r}), not {quest!r}. '
                 'Select a Variant registered in the current Quest or declare baseline_forward_contract/variant_recipe.',
                 verify_only=verify_only,
             )
+            if issues is not None and not verify_only and isinstance(issue, TargetContentIssue):
+                issues.append(issue)
+                invalid_refs.add(ref)
+                continue
+            raise issue
+    return invalid_refs
 
 
 def resolve_artifact_selection(entries, artifact_path):

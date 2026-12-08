@@ -187,15 +187,6 @@ def _measurement_contract(
         "schema_ref": MEASUREMENT_CONTRACT_CANDIDATE_SCHEMA_REF,
         "experiment_keys": list(experiment_keys),
         "measurement_unit_key": cell,
-        "baseline_forward_contract": {
-            "schema_ref": "test/baseline-forward/v1",
-            "input_role": "accepted baseline",
-            "output_role": "frozen prediction",
-        },
-        "variant_recipe": {
-            "schema_ref": "test/variant-recipe/v1",
-            "semantic_delta": f"delta:{label}",
-        },
         "evaluation_protocol_lineage": {
             "schema_ref": "test/evaluation-lineage/v1",
             "parent_ref": f"protocol-family:{label}",
@@ -554,10 +545,11 @@ def test_multi_experiment_target_has_one_contract_with_the_exact_key_order() -> 
 @pytest.mark.parametrize(
     ("document_key", "routing_key"),
     [
-        ("baseline_forward_contract", "execution"),
-        ("variant_recipe", "provider"),
         ("evaluation_protocol_lineage", "adapter_kind"),
-        ("result_schema", "command"),
+        ("evaluation_protocol_lineage", "runtime_binding"),
+        ("result_schema", "container_image"),
+        ("result_schema", "provider_registry"),
+        ("result_schema", "execution_payload"),
     ],
 )
 def test_measurement_domain_documents_reject_runtime_routing_at_the_root(
@@ -573,7 +565,7 @@ def test_measurement_domain_documents_reject_runtime_routing_at_the_root(
 
 @pytest.mark.parametrize(
     "routing_key",
-    ["provider", "adapter_kind", "image", "command", "execution"],
+    ["adapter_kind", "container_image", "execution_payload", "provider_registry", "runtime_binding"],
 )
 def test_measurement_domain_documents_reject_nested_runtime_routing_keys(
     routing_key: str,

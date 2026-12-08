@@ -1195,7 +1195,8 @@ def test_production_adapter_uses_one_session_and_scoped_resident_mcp(
     assert isinstance(evidence_item, dict)
     evidence_properties = evidence_item["properties"]
     assert isinstance(evidence_properties, dict)
-    assert evidence_properties["kind"] == {"type": "string", "minLength": 1}
+    from meta_research.reasoning_contract import VALID_CITATION_KINDS
+    assert evidence_properties["kind"] == {"type": "string", "enum": list(VALID_CITATION_KINDS)}
     assert evidence_properties["ref"] == {"type": "string", "minLength": 1}
     assert evidence_properties["finding"]["enum"] == [
         "supporting",

@@ -77,7 +77,7 @@ def _method_envelope(forward, *, allow_extra_keys: bool = False):
                 "baseline_method_contract_required",
                 {"path": "baseline_forward_contract.method_contract"},
             )
-    elif "baseline_ref" not in forward:
+    elif "baseline_ref" not in forward and not named:
         raise OwnerConflict(
             "baseline_method_contract_required",
             {"path": "baseline_forward_contract.method_contract"},
@@ -120,16 +120,16 @@ def verify_baseline_method_identity(forward, baseline_row, method_row=None, *, d
                 or method_row.baseline_ref != baseline_row.baseline_ref
                 or method_row.method_contract_json != canonical_json(semantic)
                 or method_row.method_contract_hash != canonical_hash(semantic)
-                or stored != expected):
+                or canonical_json(stored) != canonical_json(expected)):
             raise OwnerConflict("baseline_method_version_integrity_invalid")
     elif isinstance(stored, dict) and stored.get("schema_ref") == METHOD_SCHEMA:
         raise OwnerConflict("baseline_method_version_integrity_invalid")
-    if method_row is None and forward == stored:
+    if method_row is None and canonical_json(forward) == canonical_json(stored):
         return
     envelope = _method_envelope(forward, allow_extra_keys=draft)
     if envelope is None:
         # The exact original contract remains authoritative for historical rows.
-        if stored != forward:
+        if canonical_json(stored) != canonical_json(forward):
             raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
         return
     if "baseline_ref" in forward and forward["baseline_ref"] != baseline_row.baseline_ref:
@@ -146,13 +146,14 @@ def verify_baseline_method_identity(forward, baseline_row, method_row=None, *, d
         )
     if "method_contract" in forward and not draft:
         semantic = stored if method_row is None else json.loads(method_row.method_contract_json)
-        if semantic != forward["method_contract"]:
+        submitted_contract = forward["method_contract"]
+        if canonical_json(semantic) != canonical_json(submitted_contract):
             diff_keys = sorted(
-                (set(semantic) ^ set(forward["method_contract"]))
+                (set(semantic) ^ set(submitted_contract))
                 | {
                     key
-                    for key in set(semantic) & set(forward["method_contract"])
-                    if semantic[key] != forward["method_contract"][key]
+                    for key in set(semantic) & set(submitted_contract)
+                    if canonical_json(semantic[key]) != canonical_json(submitted_contract[key])
                 }
             )
             first_path = (
@@ -207,6 +208,11 @@ def resolve_baseline_method_identity(connection, *, forward, quest_ref, accepted
             {"ref": method_row.baseline_ref}).one()
         verify_baseline_method_identity(forward, baseline_row, method_row, draft=draft)
         return baseline_row.baseline_ref, False
+    if "method_contract" not in envelope:
+        raise OwnerConflict(
+            "baseline_method_contract_required",
+            {"path": "baseline_forward_contract.method_contract"},
+        )
     stored = _stored_method(envelope)
     digest = canonical_hash(stored)
     existing = connection.execute(text(

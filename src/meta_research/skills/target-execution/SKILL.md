@@ -9,10 +9,10 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 
 ## 1. 角色、输入与输出 Union
 
-首轮收冻结 `research_context`、`execution_contract`、`inputs/manifest.json`（仅指针索引，可用 `read_frozen_manifest_argv` 校验并读取只读冻结原件）与 `rg_overview`；工作区 `inputs/` 只读、`implementation/` 存实现、`outputs/` 存产物与 `outputs/analysis/research-note.md`。
+首轮收冻结 `research_context`（含可选 `reference_baselines` 与软引导 `organization_guidance`，仅供参考、可自由调整）、`execution_contract`（评价协议）、`inputs/manifest.json`（只读原件指针索引，可用 `read_frozen_manifest_argv` 校验读取）与 `rg_overview`；工作区 `inputs/` 只读、`implementation/` 存实现、`outputs/` 存产物与 `outputs/analysis/research-note.md`。
 
-交接写入 **`outputs/result.json`**，呈互斥二选一 Union（省略系统自带的 `target_ref`、`graph_ref`、`protocol_version_ref`、`target_spec_hash`、`question_ref`、`schema_ref` 等标识字段，切勿伪造或抄错）：
-- **正常产出**：非空 `formal_runs`（`formal_runs: []` 拒收；支持定量或定性 `evaluations`）+ 6 角色 `retained_artifacts`（`log | analysis | data | checkpoint | environment | literature`）+ 对称三类候选（`dataset_candidates`、`environment_candidates`、`literature_candidates`）+ `notes`。Run/Evaluation 产出的 `data`/`environment`/`literature`/`checkpoint` 与未声明 `analysis` 文件归属 `formal_runs[*].artifact_paths` 或 `checkpoint_paths`；独立 Target 级阅读笔记/综合说明通过在 `retained_artifacts` 显式声明 `role="analysis"` 留存而无需绑定单条 Run。
+交接写入 **`outputs/result.json`**，呈互斥二选一 Union（省略系统自带的 `target_ref`、`graph_ref`、`protocol_version_ref`、`target_spec_hash`、`question_ref`、`schema_ref` 等标识字段，切勿抄错）：
+- **正常产出**：Target 归属真实 `Baseline / Variant`（顶层或逐 Run `baseline_forward_contract` + `variant_recipe`，或复用 `variant_ref`/`variant_run_ref`；复用已登记基线可省略 `method_contract`）+ 非空 `formal_runs`（`[]` 拒收；定量/定性 `evaluations`，单键复用 `evaluation_attempt_ref` 省略 `metrics`）+ 6 角色 `retained_artifacts`（`log | analysis | data | checkpoint | environment | literature`）+ 三类候选（`dataset_candidates`、`environment_candidates`、`literature_candidates`）+ `notes`。Run 产物归 `artifact_paths`/`checkpoint_paths`；Target 级笔记通过 `retained_artifacts` 声明 `role="analysis"` 留存。
 - **`semantic_barrier`**：仅当确认科学前提障碍致零 Run 可行时提交（与 `formal_runs`、`metrics` 及三类候选互斥）。
 
 ## 2. 本阶段权限与负边界（31 项获授操作）
@@ -27,7 +27,7 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
-- **Agent 判断**：按科学边界拆分 `formal_runs`，在 `outputs/analysis/research-note.md` 开头写清摘要、认识、局限与新线索；声明复用或新 `baseline_forward_contract`。长任务用 `agent_runtime.target_run.progress` 增量观察，可委派原生子智能体按文件并行。初始 `result_schema` 仅作引导；未测量指标保留 `null`，无指标协议在 `evaluations[]` 写非空 `summary` 或核查产物；按 6 角色列 `retained_artifacts` 并交三类候选。工程阻塞做完独立工作后调 `human_request.open` 交回等待；仅科学前提障碍交 `semantic_barrier`。交卷前按复杂度与风险自主决定是否派原生子智能体只读核验 `outputs/result.json` 与原始输出；**原生子智能体共享根通道、无系统写隔离，严禁调用任何 MCP 写口**（`human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request` 与 `assistant.content.generate`）。
+- **Agent 判断**：结合评价协议与可选软引导（`reference_baselines`、`organization_guidance`，可自由调整）按科学边界拆 `formal_runs` 并归属真实 `Baseline / Variant`（详规见 `references/formal-work.md`），在 `outputs/analysis/research-note.md` 开头写清摘要、认识、局限与新线索。长任务用 `agent_runtime.target_run.progress` 增量观察，可派原生子智能体并行。初始 `result_schema` 仅作引导；未测量指标留 `null`，无指标协议写非空 `summary` 或核查产物；按 6 角色列 `retained_artifacts` 并交三类候选。工程阻塞做完独立工作后调 `human_request.open` 交回等待；仅科学前提障碍交 `semantic_barrier`。交卷前可派原生子智能体只读核验 `outputs/result.json` 与原始输出；**原生子智能体无写隔离，严禁调任何 MCP 写口**（`human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request` 与 `assistant.content.generate`）。
 - **系统判断**：以冻结合同 `--check-result`（`0/1/2`）与 `Finalizer` + RG 校验键名、归属、100 条上限与互斥性并冻结入 RM/RG。
 
 ## 4. 关键路由与输出合同直链

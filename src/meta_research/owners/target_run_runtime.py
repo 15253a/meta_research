@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -2741,6 +2742,82 @@ class SQLiteTargetRunGraphAuthority:
             "operation": "research_memory.research_notes.read", "source": "research_notes",
             "path": [], "offset": 0, "limit": 8192, "index_offset": 0,
         }
+        raw_ref_baselines = spec.get("reference_baseline_refs")
+        if isinstance(raw_ref_baselines, list) and raw_ref_baselines:
+            reference_baselines: list[dict[str, object]] = []
+            seen_baseline_refs: set[str] = set()
+            has_query_baseline = hasattr(self._domain_reader, "query_baseline") and callable(
+                self._domain_reader.query_baseline
+            )
+            query_baseline = self._domain_reader.query_baseline if has_query_baseline else None
+            query_accepts_quest_ref = False
+            if query_baseline is not None:
+                try:
+                    params = inspect.signature(query_baseline).parameters
+                except (TypeError, ValueError):
+                    query_accepts_quest_ref = True
+                else:
+                    query_accepts_quest_ref = "quest_ref" in params or any(
+                        param.kind == inspect.Parameter.VAR_KEYWORD
+                        for param in params.values()
+                    )
+            baseline_db = getattr(self._domain_reader, "_database", self._database)
+            for raw_ref in raw_ref_baselines:
+                if not isinstance(raw_ref, str) or not raw_ref.strip():
+                    continue
+                ref = raw_ref.strip()
+                if ref in seen_baseline_refs:
+                    continue
+                seen_baseline_refs.add(ref)
+                reader = {
+                    "operation_id": "research_graph.baselines.read",
+                    "arguments": {"baseline_ref": ref},
+                }
+                record = None
+                if query_baseline is not None:
+                    record = (
+                        query_baseline(ref, quest_ref=graph.quest_ref)
+                        if query_accepts_quest_ref
+                        else query_baseline(ref)
+                    )
+                if isinstance(record, dict):
+                    with baseline_db.read() as connection:
+                        variant_count = int(
+                            connection.execute(
+                                text(
+                                    "SELECT COUNT(*) FROM rg_experiment_variants "
+                                    "WHERE baseline_ref = :baseline_ref"
+                                ),
+                                {"baseline_ref": ref},
+                            ).scalar_one()
+                        )
+                    reference_baselines.append(
+                        {
+                            "baseline_ref": ref,
+                            "identity_kind": record.get("identity_kind"),
+                            "method_key": record.get("method_key"),
+                            "method_version": record.get("method_version"),
+                            "method_contract": record.get("method_contract"),
+                            "variant_count": variant_count,
+                            "reader": reader,
+                        }
+                    )
+                else:
+                    reference_baselines.append(
+                        {
+                            "baseline_ref": ref,
+                            "identity_kind": None,
+                            "method_key": None,
+                            "method_version": None,
+                            "method_contract": None,
+                            "variant_count": 0,
+                            "reader": reader,
+                        }
+                    )
+            if reference_baselines:
+                result["reference_baselines"] = reference_baselines
+        if "organization_guidance" in spec and spec["organization_guidance"] is not None:
+            result["organization_guidance"] = spec["organization_guidance"]
         if include_rg_overview:
             from meta_research.rg_overview import RG_OVERVIEW_SCHEMA_REF, build_rg_overview
             overview_graph = (
@@ -7791,54 +7868,57 @@ class SQLiteTargetRunAgentAuthority:
             if len(measurement_authorities) == 1
             else None
         )
+        evaluation_attempt_row = (
+            evaluation_attempts[0]
+            if len(evaluation_attempts) == 1
+            else None
+        )
         authority_native_rows: dict[str, list[object]] = {}
         if authority is not None:
-            for name, statement, value in (
-                (
-                    "baseline",
-                    text(
-                        "SELECT * FROM rg_experiment_baselines WHERE "
-                        "baseline_ref = :value"
-                    ),
-                    authority.baseline_ref,
+            authority_native_rows["evaluation_protocol"] = connection.execute(
+                text(
+                    "SELECT * FROM rg_evaluation_protocols WHERE "
+                    "evaluation_protocol_ref = :value"
                 ),
-                (
-                    "variant",
-                    text(
-                        "SELECT * FROM rg_experiment_variants WHERE "
-                        "variant_ref = :value"
-                    ),
-                    authority.variant_ref,
+                {"value": authority.evaluation_protocol_ref},
+            ).all()
+            authority_native_rows["protocol_version"] = connection.execute(
+                text(
+                    "SELECT * FROM rg_protocol_versions WHERE "
+                    "protocol_version_ref = :value"
                 ),
-                (
-                    "evaluation_protocol",
-                    text(
-                        "SELECT * FROM rg_evaluation_protocols WHERE "
-                        "evaluation_protocol_ref = :value"
-                    ),
-                    authority.evaluation_protocol_ref,
-                ),
-                (
-                    "protocol_version",
-                    text(
-                        "SELECT * FROM rg_protocol_versions WHERE "
-                        "protocol_version_ref = :value"
-                    ),
-                    authority.protocol_version_ref,
-                ),
-                (
-                    "evaluation",
+                {"value": authority.protocol_version_ref},
+            ).all()
+            if evaluation_attempt_row is not None:
+                eval_ref = evaluation_attempt_row.evaluation_ref
+                authority_native_rows["evaluation"] = connection.execute(
                     text(
                         "SELECT * FROM rg_evaluations WHERE "
-                        "evaluation_ref = :value"
+                        "evaluation_ref = :evaluation_ref"
                     ),
-                    authority.evaluation_ref,
-                ),
-            ):
-                authority_native_rows[name] = connection.execute(
-                    statement,
-                    {"value": value},
+                    {"evaluation_ref": eval_ref},
                 ).all()
+                authority_native_rows["variant"] = connection.execute(
+                    text(
+                        "SELECT v.* FROM rg_experiment_variants v "
+                        "JOIN rg_evaluations e ON e.variant_ref = v.variant_ref "
+                        "WHERE e.evaluation_ref = :evaluation_ref"
+                    ),
+                    {"evaluation_ref": eval_ref},
+                ).all()
+                authority_native_rows["baseline"] = connection.execute(
+                    text(
+                        "SELECT b.* FROM rg_experiment_baselines b "
+                        "JOIN rg_experiment_variants v ON v.baseline_ref = b.baseline_ref "
+                        "JOIN rg_evaluations e ON e.variant_ref = v.variant_ref "
+                        "WHERE e.evaluation_ref = :evaluation_ref"
+                    ),
+                    {"evaluation_ref": eval_ref},
+                ).all()
+            else:
+                authority_native_rows["evaluation"] = []
+                authority_native_rows["variant"] = []
+                authority_native_rows["baseline"] = []
         target_rows = connection.execute(
             text("SELECT * FROM rg_targets WHERE target_ref = :target_ref"),
             native_parameters,

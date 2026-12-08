@@ -58,7 +58,7 @@ def test_canonical_hash_serializes_once_and_preserves_digest(monkeypatch):
 
 
 @pytest.mark.parametrize('canonical', [
-    '{bad', '[]', '{}', '{"safe": 1}', '{"command":"run"}',
+    '{bad', '[]', '{}', '{"safe": 1}', '{"container_image":"ubuntu:22.04"}',
     '{"nested":[{"Runtime-Binding":1}]}', '{"safe":NaN}',
     '{"safe":"\\ud800"}', [], 1, b'{"safe":1}',
 ])
@@ -82,7 +82,7 @@ def test_exact_frozen_type_is_checked_even_after_same_value_succeeded():
             contract._validate_frozen_domain_document(value, 'domain')
 
 
-@pytest.mark.parametrize('bad_value', ['{"command":"run"}', '{bad', []])
+@pytest.mark.parametrize('bad_value', ['{"container_image":"ubuntu:22.04"}', '{bad', []])
 def test_forced_mutation_of_successful_object_still_revalidates(bad_value):
     value = contract.FrozenJsonObject('{"safe":1}')
     contract._validate_frozen_domain_document(value, 'domain')

@@ -10184,12 +10184,76 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             if not isinstance(provider_exit, dict):
                 raise OwnerConflict("stage_provider_feedback_invalid")
             code = provider_exit.get("contract_failure_detail_code")
-            detail_path = provider_exit.get("contract_failure_detail_path")
-            path_prefix = (
-                f"{detail_path}: "
-                if isinstance(detail_path, str) and detail_path.strip()
-                else ""
+            raw_detail_path = provider_exit.get("contract_failure_detail_path")
+            detail_path = (
+                raw_detail_path.strip()
+                if isinstance(raw_detail_path, str) and raw_detail_path.strip()
+                else None
             )
+            raw_diagnostic = provider_exit.get("contract_failure_diagnostic")
+            diagnostic = (
+                raw_diagnostic.strip()
+                if isinstance(raw_diagnostic, str) and raw_diagnostic.strip()
+                else None
+            )
+            path_prefix = f"{detail_path}: " if detail_path is not None else ""
+            hint_map = {
+                **BASELINE_METHOD_REJECTION_FEEDBACK,
+                "protocol_metric_sets_overlap": METRIC_SET_REPAIR,
+                "target_candidate_implementation_revision_unverified": (
+                    "Omit implementation_revision_ref (or set it to null) unless reusing an exact accepted "
+                    "asset_version_* / implementation_revision_ref already verified in the current Quest."
+                ),
+                "formal_target_candidate_experiment_invalid": (
+                    "experiment_keys must only list unique experiment_key values declared in the accepted Plan's experiment_briefs; do not invent new experiment_key strings."
+                ),
+                "formal_target_candidate_semantic_conflict": (
+                    "omit semantic_inputs or match the accepted Plan ExperimentBrief prose verbatim for each referenced experiment_key."
+                ),
+                "bundle_propose_targets_replan_basis_not_null": (
+                    "preserve strategy_update and set replan_basis=null when action=propose_targets"
+                ),
+                "strategy_consumed_unaccepted_result": (
+                    "match each actual consumption by target_ref from target_commits[].target_ref "
+                    "to current_targets[].spec.candidate.local_label; requires_accepted_labels "
+                    "must be those labels and not global commit_ref; each included real dependency "
+                    "must also be in each proposed candidate's depends_on_labels"
+                ),
+                "bundle_replan_work_already_complete": "当前 Plan 的工作已全部完成。研究问题尚未解决，不代表本轮工作未完成。请整理结果、局限和后续建议，正常结束 Bundle，交给 Reasoning 综合。",
+                "bundle_completion_synthesis_missing": "本轮工作已全部完成，但仍缺少完整收尾说明。请在正常收尾的 notes 中说明结果、局限和后续建议，再交给 Reasoning 综合；保留已接纳的结果，不重复 Target。",
+                "bundle_operation_inputs_changed": "旧输出针对旧 frontier/state/commit 快照；根据当前快照重新判断并保留已接纳事实。这表示决策输入已变化，不表示科学证据无效或输出格式错误。",
+                "quest_time_budget_exhausted": "这是旧版把建议预算当作门槛的历史拒绝，保留原记录。当前预算仅供规划；读取 advancement_engine.research_time.read 如实记录用时与偏差，按研究价值在既有资源和权限内继续，不需先申请延期，也不因此强制等待或收口。原操作先对账，避免重复已发工作。",
+                "quest_time_budget_unconfirmed": "这是旧版因计时缺证而拒绝研究的历史记录。保留未知区间，不猜测余额；读取 advancement_engine.research_time.read 并在既有资源和权限内继续。计时未知本身不要求延期批准、等待或收口；原操作先对账，避免重复已发工作。",
+                "reuse_receipt_invalid": "candidate.route.reuse_receipt: use the verified reuse-eligibility receipt for this candidate; TargetCommit acceptance is a different receipt.",
+                "candidate_measurement_cell_not_required": "candidate.measurement_contract: select a measurement cell present in the frozen NormalizedCompletionContract.",
+                "candidate_held_fixed_binding_incomplete": "candidate.held_fixed: provide the bindings for every declared controlled variable.",
+                "bundle_dispatch_target_not_in_frontier": "For dispatch, list unique frontier Targets with current authorization and prepared launch inputs in selected_target_refs. Use an empty array for the other actions. revise_strategy requires an open strategy with every existing Target committed.",
+                "bundle_strategy_revision_not_ready": "revise_strategy: wait for actual outstanding work or evidence; only an open strategy with no frontier and every existing Target committed can return to the next target batch.",
+            }
+            if provider_exit.get("schema_ref") == "meta-research/provider-native-turn-terminal/v1":
+                repair_hint = (
+                    "The original native turn ended " + provider_exit["native_turn_status"]
+                    + "; continue the exact work in the same native session. Native error: "
+                    + canonical_json(provider_exit["native_error"])
+                    + ". Reconcile original external effects before repeating them."
+                )
+            elif diagnostic is not None:
+                diag_text = (
+                    diagnostic
+                    if (detail_path is None or diagnostic.startswith(detail_path))
+                    else path_prefix + diagnostic
+                )
+                static_hint = hint_map.get(code)
+                repair_hint = (
+                    f"{diag_text} {static_hint}"
+                    if static_hint and static_hint not in diag_text
+                    else diag_text
+                )
+            else:
+                repair_hint = path_prefix + hint_map.get(
+                    code,
+                    "Correct the reported contract failure in the retained previous output; preserve accepted facts and current source bindings.",
+                )
             return {
                 "safe_point_ref": row.safe_point_ref,
                 "rejected_attempt_ref": row.attempt_ref,
@@ -10197,40 +10261,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "provider_unit_ref": checkpoint.get("provider_unit_ref"),
                 "failure_code": checkpoint.get("failure", {}).get("code"),
                 "detail_code": code,
-                "repair_hint": (
-                    "The original native turn ended " + provider_exit["native_turn_status"]
-                    + "; continue the exact work in the same native session. Native error: "
-                    + canonical_json(provider_exit["native_error"])
-                    + ". Reconcile original external effects before repeating them."
-                    if provider_exit.get("schema_ref") == "meta-research/provider-native-turn-terminal/v1" else path_prefix + {
-                    **BASELINE_METHOD_REJECTION_FEEDBACK,
-                    "protocol_metric_sets_overlap": METRIC_SET_REPAIR,
-                    "formal_target_candidate_experiment_invalid": (
-                        "experiment_keys must only list unique experiment_key values declared in the accepted Plan's experiment_briefs; do not invent new experiment_key strings."
-                    ),
-                    "formal_target_candidate_semantic_conflict": (
-                        "omit semantic_inputs or match the accepted Plan ExperimentBrief prose verbatim for each referenced experiment_key."
-                    ),
-                    "bundle_propose_targets_replan_basis_not_null": (
-                        "preserve strategy_update and set replan_basis=null when action=propose_targets"
-                    ),
-                    "strategy_consumed_unaccepted_result": (
-                        "match each actual consumption by target_ref from target_commits[].target_ref "
-                        "to current_targets[].spec.candidate.local_label; requires_accepted_labels "
-                        "must be those labels and not global commit_ref; each included real dependency "
-                        "must also be in each proposed candidate's depends_on_labels"
-                    ),
-                    "bundle_replan_work_already_complete": "当前 Plan 的工作已全部完成。研究问题尚未解决，不代表本轮工作未完成。请整理结果、局限和后续建议，正常结束 Bundle，交给 Reasoning 综合。",
-                    "bundle_completion_synthesis_missing": "本轮工作已全部完成，但仍缺少完整收尾说明。请在正常收尾的 notes 中说明结果、局限和后续建议，再交给 Reasoning 综合；保留已接纳的结果，不重复 Target。",
-                    "bundle_operation_inputs_changed": "旧输出针对旧 frontier/state/commit 快照；根据当前快照重新判断并保留已接纳事实。这表示决策输入已变化，不表示科学证据无效或输出格式错误。",
-                    "quest_time_budget_exhausted": "这是旧版把建议预算当作门槛的历史拒绝，保留原记录。当前预算仅供规划；读取 advancement_engine.research_time.read 如实记录用时与偏差，按研究价值在既有资源和权限内继续，不需先申请延期，也不因此强制等待或收口。原操作先对账，避免重复已发工作。",
-                    "quest_time_budget_unconfirmed": "这是旧版因计时缺证而拒绝研究的历史记录。保留未知区间，不猜测余额；读取 advancement_engine.research_time.read 并在既有资源和权限内继续。计时未知本身不要求延期批准、等待或收口；原操作先对账，避免重复已发工作。",
-                    "reuse_receipt_invalid": "candidate.route.reuse_receipt: use the verified reuse-eligibility receipt for this candidate; TargetCommit acceptance is a different receipt.",
-                    "candidate_measurement_cell_not_required": "candidate.measurement_contract: select a measurement cell present in the frozen NormalizedCompletionContract.",
-                    "candidate_held_fixed_binding_incomplete": "candidate.held_fixed: provide the bindings for every declared controlled variable.",
-                    "bundle_dispatch_target_not_in_frontier": "For dispatch, list unique frontier Targets with current authorization and prepared launch inputs in selected_target_refs. Use an empty array for the other actions. revise_strategy requires an open strategy with every existing Target committed.",
-                    "bundle_strategy_revision_not_ready": "revise_strategy: wait for actual outstanding work or evidence; only an open strategy with no frontier and every existing Target committed can return to the next target batch.",
-                }.get(code, "Correct the reported contract failure in the retained previous output; preserve accepted facts and current source bindings.")),
+                "detail_path": detail_path,
+                "diagnostic": diagnostic,
+                "repair_hint": repair_hint,
             }
 
     def _record_stage_provider_correction(
@@ -30202,6 +30235,16 @@ def _validated_stage_provider_hard_ceiling(
             ):
                 raise OwnerConflict("stage_provider_hard_ceiling_invalid")
             expected_fields.add("contract_failure_detail_path")
+        if "contract_failure_diagnostic" in provider_exit:
+            raw_diagnostic = provider_exit.get("contract_failure_diagnostic")
+            if (
+                not isinstance(raw_diagnostic, str)
+                or not 1 <= len(raw_diagnostic.strip()) <= 4096
+                or len(raw_diagnostic) > 4096
+                or any(ord(char) < 32 or ord(char) == 127 for char in raw_diagnostic)
+            ):
+                raise OwnerConflict("stage_provider_hard_ceiling_invalid")
+            expected_fields.add("contract_failure_diagnostic")
         contract_failure_code = provider_exit.get("contract_failure_code")
         contract_failure_detail_code = provider_exit.get(
             "contract_failure_detail_code"
@@ -30232,6 +30275,7 @@ def _validated_stage_provider_hard_ceiling(
         "contract_failure_code",
         "contract_failure_detail_code",
         "contract_failure_detail_path",
+        "contract_failure_diagnostic",
         "native_session_ref",
     }
     result_hash = provider_exit.get("result_file_hash")

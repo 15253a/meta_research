@@ -1,6 +1,7 @@
 """Regression coverage for 0093 schema slimming, 6-role artifacts, flat literature candidates, and 2 fixes."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
@@ -23,9 +24,8 @@ from meta_research.target_run_finalizer import (
     TargetRootCompletionEvidence,
     TargetRunFinalizer,
 )
-from test_baseline_method_identity import _StableMethodSkill
 from test_dataset_effect_scope_recovery import _scope
-from test_public_bundle_stage import _bundle_runtime
+from test_public_bundle_stage import _ParallelTwoTargetBundleSkill, _bundle_runtime
 from test_root_formal_entities import _accept
 from test_stage_resource_handoff import _accepted, _bundle_channel, _call
 from test_target_launch_admission import _ready_launch
@@ -392,7 +392,22 @@ def test_failed_evaluation_workproduct_receipt_3way_consistency(tmp_path: Path) 
 
 
 def test_cross_commit_shared_variant_run_runs_distinct_evaluations(tmp_path: Path) -> None:
-    runtime = _bundle_runtime(tmp_path / "shared-run", bundle_skill_provider=_StableMethodSkill())
+    class _SharedProtocolParallelSkill(_ParallelTwoTargetBundleSkill):
+        def _target_plan(self, request):
+            document = super()._target_plan(request)
+            candidates = document["initial_strategy_update"]["candidates"]
+            first = candidates[0]["measurement_contract"]
+            for candidate in candidates[1:]:
+                measurement = candidate["measurement_contract"]
+                measurement["evaluation_protocol_lineage"] = deepcopy(
+                    first["evaluation_protocol_lineage"]
+                )
+                measurement["protocol_version"] = deepcopy(first["protocol_version"])
+            return document
+
+    runtime = _bundle_runtime(
+        tmp_path / "shared-run", bundle_skill_provider=_SharedProtocolParallelSkill()
+    )
     try:
         _current, graph = _accept_initial_graph(runtime)
         t0, t1 = graph.targets
@@ -472,6 +487,20 @@ def test_cross_commit_shared_variant_run_runs_distinct_evaluations(tmp_path: Pat
                 "formal_runs": [run_decl],
                 "retained_artifacts": retained,
             }
+            if shared_run_ref is None:
+                doc["baseline_forward_contract"] = {
+                    "method_key": "test/accepted-baseline-prediction",
+                    "method_version": "1",
+                    "method_contract": {
+                        "schema_ref": "test/baseline-forward/v1",
+                        "input_role": "accepted baseline",
+                        "output_role": "frozen prediction",
+                    },
+                }
+                doc["variant_recipe"] = {
+                    "schema_ref": "test/variant-recipe/v1",
+                    "semantic_delta": "fixture-primary-run",
+                }
             (ws / "outputs/result.json").write_text(canonical_json(doc), encoding="utf-8")
             ev = TargetRootCompletionEvidence(
                 target_ref=handle.target_ref, target_run_ref=handle.target_run_ref,

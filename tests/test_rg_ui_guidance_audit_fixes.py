@@ -1506,8 +1506,13 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
         _accept(runtime, lifecycle, memory, handle, evidence)
         graph = runtime.owners.research_graph
         quest_ref = graph.query_target_graph(authority.stage_request_ref).quest_ref
-        baseline_ref = authority.identities.baseline_ref
-        variant_ref = authority.identities.variant_ref
+        facts = graph.query_target_formal_results(handle.target_ref)
+        variant_ref = facts[0]["variant_run"]["variant_ref"]
+        with runtime._database.read() as connection:
+            baseline_ref = connection.execute(
+                text("SELECT baseline_ref FROM rg_experiment_variants WHERE variant_ref = :ref"),
+                {"ref": variant_ref},
+            ).scalar_one()
 
         _variant(runtime, baseline_ref, "extra")
         _evaluation(

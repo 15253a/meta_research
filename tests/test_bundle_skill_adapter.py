@@ -218,15 +218,6 @@ def _measurement_contract(label: str, cell: str) -> dict[str, object]:
         "schema_ref": MEASUREMENT_CONTRACT_CANDIDATE_SCHEMA_REF,
         "experiment_keys": ["experiment:structure"],
         "measurement_unit_key": cell,
-        "baseline_forward_contract": {
-            "schema_ref": "test/baseline-forward/v1",
-            "input_role": "accepted baseline",
-            "output_role": "prediction",
-        },
-        "variant_recipe": {
-            "schema_ref": "test/variant-recipe/v1",
-            "semantic_delta": "freeze structure",
-        },
         "evaluation_protocol_lineage": {
             "schema_ref": "test/protocol-lineage/v1",
             "parent_ref": "protocol-family:structure",
@@ -1425,7 +1416,7 @@ def test_invalid_provider_transport_is_terminal_and_never_replayed(
     if encoded_document is not None:
         target_plan["initial_strategy_update"]["candidates"][0][
             "measurement_contract"
-        ]["baseline_forward_contract"] = encoded_document
+        ]["evaluation_protocol_lineage"] = encoded_document
     workspace = tmp_path / (
         "bundle-transport-"
         + provider_wire_mode

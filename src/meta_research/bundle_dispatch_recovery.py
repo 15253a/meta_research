@@ -11,6 +11,9 @@ if TYPE_CHECKING:
     )
 
 from meta_research.idea_skill import (
+    _CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY,
+    _CODEX_TRANSPORT_DECODE_FAILURE_KEY,
+    _CODEX_TRANSPORT_DECODE_PATH_KEY,
     _compile_codex_output_schema,
     _decode_codex_provider_output,
     _unwrap_codex_root_output,
@@ -65,9 +68,33 @@ def _completed_operation(adapter, request, operation_name, raw_schema):
         directory, invocation_hash=invocation_hash,
         native_session_ref=request.native_session_ref, transport_limits=limits,
     )
-    output = _decode_codex_provider_output(
-        _unwrap_codex_root_output(output, raw_schema), raw_schema,
-    )
+    try:
+        output = _decode_codex_provider_output(
+            _unwrap_codex_root_output(output, raw_schema), raw_schema,
+        )
+    except ProviderOperationUnavailable as error:
+        if error.code != "codex_json_object_transport_invalid":
+            raise
+        decode_error: dict[str, object] = {
+            _CODEX_TRANSPORT_DECODE_FAILURE_KEY: error.code,
+        }
+        detail_path = getattr(error, "detail_path", None)
+        if isinstance(detail_path, str) and detail_path.strip():
+            decode_error[_CODEX_TRANSPORT_DECODE_PATH_KEY] = detail_path.strip()
+        diagnostic = getattr(error, "diagnostic", None)
+        if not (isinstance(diagnostic, str) and diagnostic.strip()):
+            feedback = getattr(error, "rejected_feedback", ())
+            if isinstance(feedback, (tuple, list)):
+                joined = "; ".join(
+                    item.strip()
+                    for item in feedback
+                    if isinstance(item, str) and item.strip()
+                )
+                if joined:
+                    diagnostic = joined
+        if isinstance(diagnostic, str) and diagnostic.strip():
+            decode_error[_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY] = diagnostic.strip()
+        output = decode_error
     return operation_input, output, session
 
 
@@ -141,6 +168,7 @@ def recover_rejected_dispatch(
     """Preserve a completed result; superseded inputs require a new Attempt."""
     from meta_research.bundle_skill import (
         BundleSkillContractError, _bundle_dispatch_result_from_output, _dispatch_schema,
+        _error_detail_fields, _extract_transport_decode_failure,
         validate_bundle_dispatch_result,
     )
     if request.job_ref is None:
@@ -174,7 +202,23 @@ def recover_rejected_dispatch(
         result = _bundle_dispatch_result_from_output(output, session)
         validate_bundle_dispatch_result(original, result)
     except BundleSkillContractError as error:
-        _correction(adapter, request, operation_name, str(error), session)
+        detail_code, detail_path, diagnostic = _error_detail_fields(error)
+        decode_failure = _extract_transport_decode_failure(output)
+        if decode_failure is not None:
+            if detail_path is None:
+                detail_path = decode_failure[1]
+            if diagnostic is None:
+                diagnostic = decode_failure[2]
+        _correction(
+            adapter,
+            request,
+            operation_name,
+            detail_code,
+            session,
+            detail_path=detail_path,
+            diagnostic=diagnostic,
+            rejected_candidate=None,
+        )
     inbox_equivalent = _inbox_checkpoint_equivalent(
         original.inbox_checkpoint,
         request.inbox_checkpoint,
@@ -197,7 +241,8 @@ def recover_rejected_target_batch(
     """Use the original batch closure for validation before Owner correction."""
     from meta_research.bundle_output_assembly import assemble_strategy_update
     from meta_research.bundle_skill import (
-        BundleSkillContractError, BundleTargetBatchResult, _target_batch_schema,
+        BundleSkillContractError, BundleTargetBatchResult, _error_detail_fields,
+        _extract_transport_decode_failure, _target_batch_schema,
         validate_bundle_target_batch_result,
     )
     from meta_research.bundle_target_contract import BundleTargetContractError
@@ -236,6 +281,18 @@ def recover_rejected_target_batch(
         raise
     except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as error:
         raise ProviderOperationUnavailable("codex_operation_spool_invalid") from error
+    decode_failure = _extract_transport_decode_failure(output)
+    if decode_failure is not None:
+        _correction(
+            adapter,
+            request,
+            operation_name,
+            "codex_bundle_target_batch_invalid",
+            session,
+            detail_path=decode_failure[1],
+            diagnostic=decode_failure[2],
+            rejected_candidate=None,
+        )
     strategy_update = output.get("strategy_update")
     action = output.get("action", "propose_targets")
     replan_basis = output.get("replan_basis")
@@ -266,15 +323,15 @@ def recover_rejected_target_batch(
     try:
         validate_bundle_target_batch_result(original, result)
     except BundleSkillContractError as error:
-        cause = error.__cause__
+        detail_code, detail_path, diagnostic = _error_detail_fields(error)
         _correction(
             adapter,
             request,
             operation_name,
-            cause.code if isinstance(cause, BundleTargetContractError) else str(error),
+            detail_code,
             session,
-            detail_path=cause.detail_path if isinstance(cause, BundleTargetContractError) else None,
-            diagnostic=cause.diagnostic if isinstance(cause, BundleTargetContractError) else None,
+            detail_path=detail_path,
+            diagnostic=diagnostic,
         )
     inbox_equivalent = _inbox_checkpoint_equivalent(
         original.inbox_checkpoint,

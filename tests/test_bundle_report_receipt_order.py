@@ -70,7 +70,20 @@ def _finish_native_target(runtime, graph, target, dispatch):
     (workspace / 'logs').mkdir()
     result = {'metrics': {metric: float(i + 1) for i, metric in enumerate(
         authority.measurement_contract.protocol_version.required_metric_keys)},
-        'result_disposition': 'positive', 'schema_ref': authority.measurement_contract.result_schema_ref}
+        'result_disposition': 'positive', 'schema_ref': authority.measurement_contract.result_schema_ref,
+        'baseline_forward_contract': {
+            'method_key': 'test/accepted-baseline-prediction',
+            'method_version': '1',
+            'method_contract': {
+                'schema_ref': 'test/baseline-forward/v1',
+                'input_role': 'accepted baseline',
+                'output_role': 'frozen prediction',
+            },
+        },
+        'variant_recipe': {
+            'schema_ref': 'test/variant-recipe/v1',
+            'semantic_delta': 'fixture-primary-run',
+        }}
     (workspace / 'outputs/result.json').write_text(canonical_json(result))
     (workspace / 'logs/train.log').write_text('fixture execution complete\n')
     artifacts = [{'role': 'implementation', 'relative_path': 'implementation'},

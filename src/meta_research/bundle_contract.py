@@ -32,18 +32,38 @@ MAX_BUNDLE_TARGET_PLAN_BYTES = BUNDLE_ROOT_MAX_SERIALIZED_BYTES
 
 
 class BundleContractError(ValueError):
-    def __init__(self, diagnostic: str) -> None:
+    def __init__(
+        self,
+        diagnostic: str,
+        *,
+        code: str | None = None,
+        detail_path: str | None = None,
+        diagnostic_detail: str | None = None,
+    ) -> None:
         # Transport stores a short machine code. Preserve prose diagnostics
         # in the existing exception chain without making error recording fail.
-        code = diagnostic
-        if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code) is None:
-            code = {
+        raw = diagnostic
+        resolved_code = code if code is not None else raw
+        if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", resolved_code) is None:
+            resolved_code = {
                 "FormalStrategyUpdate has oversized text": "formal_strategy_update_text_too_large",
                 "FormalStrategyUpdate exceeds byte budget": "formal_strategy_update_byte_budget_exceeded",
-            }.get(diagnostic, "bundle_result_contract_invalid")
-        super().__init__(code)
-        if code != diagnostic:
-            self.add_note(diagnostic)
+            }.get(resolved_code, "bundle_result_contract_invalid")
+        super().__init__(resolved_code)
+        self.code = resolved_code
+        self.detail_path = detail_path
+        if diagnostic_detail is not None:
+            self.diagnostic: str | None = diagnostic_detail
+        elif raw != resolved_code:
+            self.diagnostic = raw
+        else:
+            self.diagnostic = None
+        if (
+            self.diagnostic is not None
+            and self.diagnostic != resolved_code
+            and hasattr(self, "add_note")
+        ):
+            self.add_note(self.diagnostic)
 
 
 def validate_dispatch_selection(
@@ -356,7 +376,12 @@ def validate_target_plan(
             completion_contract=completion,
         )
     except BundleTargetContractError as error:
-        raise BundleContractError(str(error)) from error
+        raise BundleContractError(
+            error.code,
+            code=error.code,
+            detail_path=error.detail_path,
+            diagnostic_detail=error.diagnostic,
+        ) from error
     return canonical_hash(target_plan)
 
 
@@ -399,7 +424,12 @@ def diagnose_legacy_target_plan_v2(
     try:
         return tuple(parse_legacy_v2_target_spec(value) for value in targets)
     except BundleTargetContractError as error:
-        raise BundleContractError(str(error)) from error
+        raise BundleContractError(
+            error.code,
+            code=error.code,
+            detail_path=error.detail_path,
+            diagnostic_detail=error.diagnostic,
+        ) from error
 
 
 def target_graph_append_proposal(

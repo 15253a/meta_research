@@ -65,6 +65,18 @@ _MATERIAL_IDENTITY_FIELDS = {
 class IdeaContractError(ValueError):
     """An Idea Outcome or advisory review violates the pure domain contract."""
 
+    def __init__(
+        self,
+        code: str,
+        *,
+        detail_path: str | None = None,
+        diagnostic: str | None = None,
+    ) -> None:
+        super().__init__(code)
+        self.code = code
+        self.detail_path = detail_path
+        self.diagnostic = diagnostic
+
 
 def validate_idea_content(
     outcome: dict[str, object],
@@ -113,10 +125,19 @@ def idea_used_evidence_refs(outcome: dict[str, object]) -> set[str]:
     collections += [item.get("evidence_refs", []) for item in outcome.get("candidate_families_considered", []) if isinstance(item, dict)]
     for values in collections:
         if not isinstance(values, list) or any(not isinstance(value, str) or not value for value in values):
-            raise IdeaContractError("accepted_evidence_ref_unbound")
+            raise IdeaContractError(
+                "accepted_evidence_ref_unbound",
+                diagnostic="Evidence reference lists must contain only non-empty asset_version_* strings.",
+            )
         refs.update(values)
     if len(refs) > MAX_IDEA_CONTEXT_EVIDENCE_REFS:
-        raise IdeaContractError("idea_selected_evidence_too_large")
+        raise IdeaContractError(
+            "idea_selected_evidence_too_large",
+            diagnostic=(
+                f"Cited accepted_evidence_refs count ({len(refs)}) exceeds "
+                f"MAX_IDEA_CONTEXT_EVIDENCE_REFS ({MAX_IDEA_CONTEXT_EVIDENCE_REFS})."
+            ),
+        )
     return refs
 
 
@@ -136,25 +157,57 @@ def validate_idea_outcome(
     accepted_evidence_refs: set[str] | None,
 ) -> str:
     if not isinstance(outcome, dict):
-        raise IdeaContractError("idea_outcome_not_object")
+        raise IdeaContractError(
+            "idea_outcome_not_object",
+            detail_path="$",
+            diagnostic=f"$: Idea outcome must be a JSON object, got {type(outcome).__name__}.",
+        )
     if question_ref is not None and outcome.get("question_ref") != question_ref:
-        raise IdeaContractError("idea_outcome_question_mismatch")
+        raise IdeaContractError(
+            "idea_outcome_question_mismatch",
+            detail_path="$.question_ref",
+            diagnostic=(
+                f"$.question_ref={outcome.get('question_ref')!r} does not match "
+                f"frozen question_ref={question_ref!r}."
+            ),
+        )
     if (
         context_pack_ref is not None
         and outcome.get("context_pack_ref") != context_pack_ref
     ):
-        raise IdeaContractError("idea_outcome_context_mismatch")
-    _require_text(outcome.get("question_ref"), "question_ref")
-    _require_text(outcome.get("context_pack_ref"), "context_pack_ref")
+        raise IdeaContractError(
+            "idea_outcome_context_mismatch",
+            detail_path="$.context_pack_ref",
+            diagnostic=(
+                f"$.context_pack_ref={outcome.get('context_pack_ref')!r} does not match "
+                f"frozen context_pack_ref={context_pack_ref!r}."
+            ),
+        )
+    _require_text(outcome.get("question_ref"), "question_ref", detail_path="$.question_ref")
+    _require_text(
+        outcome.get("context_pack_ref"),
+        "context_pack_ref",
+        detail_path="$.context_pack_ref",
+    )
     if "notes" in outcome and not isinstance(outcome["notes"], str):
-        raise IdeaContractError("idea_notes_invalid")
+        raise IdeaContractError(
+            "idea_notes_invalid",
+            detail_path="$.notes",
+            diagnostic="$.notes must be a string.",
+        )
     kind = outcome.get("kind")
     if kind == "IdeaSet":
         _validate_idea_set(outcome, accepted_evidence_refs)
     elif kind == "NoViableCandidate":
         _validate_no_viable(outcome, accepted_evidence_refs)
     else:
-        raise IdeaContractError("idea_outcome_kind_invalid")
+        raise IdeaContractError(
+            "idea_outcome_kind_invalid",
+            detail_path="$.kind",
+            diagnostic=(
+                f"$.kind={kind!r} is invalid; expected 'IdeaSet' or 'NoViableCandidate'."
+            ),
+        )
     idea_used_evidence_refs(outcome)
     return _canonical_hash(outcome)
 
@@ -578,45 +631,90 @@ def accepted_evidence_refs(context_pack: dict[str, object]) -> set[str]:
 def _validate_idea_set(
     outcome: dict[str, object], accepted_refs: set[str] | None
 ) -> None:
-    if set(outcome) != {
+    expected_outcome_keys = {
         "kind",
         "question_ref",
         "context_pack_ref",
         "candidates",
         "recommendation",
-    } | ({"notes"} if "notes" in outcome else set()):
-        raise IdeaContractError("idea_set_shape_invalid")
+    } | ({"notes"} if "notes" in outcome else set())
+    if set(outcome) != expected_outcome_keys:
+        missing = sorted(expected_outcome_keys - set(outcome))
+        extra = sorted(set(outcome) - expected_outcome_keys)
+        raise IdeaContractError(
+            "idea_set_shape_invalid",
+            detail_path="$",
+            diagnostic=f"IdeaSet root keys mismatch: missing={missing}, unexpected={extra}.",
+        )
     candidates = outcome["candidates"]
     if not isinstance(candidates, list) or not candidates:
-        raise IdeaContractError("idea_set_empty")
-    keys: list[str] = []
-    material_candidates: list[str] = []
-    for candidate in candidates:
+        raise IdeaContractError(
+            "idea_set_empty",
+            detail_path="$.candidates",
+            diagnostic="$.candidates must be a non-empty array of Idea candidates.",
+        )
+    keys_seen: dict[str, int] = {}
+    material_seen: dict[str, tuple[int, str]] = {}
+    for index, candidate in enumerate(candidates):
+        cand_path = f"$.candidates[{index}]"
         required = {"candidate_key", "direction", "rationale", "evidence_boundary"}
-        if not isinstance(candidate, dict) or set(candidate) != required:
-            raise IdeaContractError("idea_candidate_shape_invalid")
+        if not isinstance(candidate, dict):
+            raise IdeaContractError(
+                "idea_candidate_shape_invalid",
+                detail_path=cand_path,
+                diagnostic=f"{cand_path} must be a JSON object, got {type(candidate).__name__}.",
+            )
+        if set(candidate) != required:
+            missing = sorted(required - set(candidate))
+            extra = sorted(set(candidate) - required)
+            raise IdeaContractError(
+                "idea_candidate_shape_invalid",
+                detail_path=cand_path,
+                diagnostic=f"{cand_path} keys mismatch: missing={missing}, unexpected={extra}.",
+            )
         for field in ("candidate_key", "direction", "rationale"):
-            _require_text(candidate[field], field)
-        keys.append(cast(str, candidate["candidate_key"]))
-        _validate_evidence_boundary(candidate["evidence_boundary"], accepted_refs)
+            _require_text(candidate[field], field, detail_path=f"{cand_path}.{field}")
+        candidate_key = cast(str, candidate["candidate_key"])
+        _validate_evidence_boundary(
+            candidate["evidence_boundary"],
+            accepted_refs,
+            path=f"{cand_path}.evidence_boundary",
+        )
+        if candidate_key in keys_seen:
+            first_idx = keys_seen[candidate_key]
+            raise IdeaContractError(
+                "idea_candidate_key_duplicate",
+                detail_path=f"{cand_path}.candidate_key",
+                diagnostic=(
+                    f"{cand_path}.candidate_key={candidate_key!r} duplicates "
+                    f"$.candidates[{first_idx}].candidate_key; each candidate_key must be unique."
+                ),
+            )
+        keys_seen[candidate_key] = index
         material_candidate = dict(candidate)
         material_candidate.pop("candidate_key")
-        material_candidates.append(
-            _canonical_hash(_material_value(material_candidate))
-        )
-    if len(keys) != len(set(keys)):
-        raise IdeaContractError("idea_candidate_key_duplicate")
-    if len(material_candidates) != len(set(material_candidates)):
-        raise IdeaContractError("idea_candidate_material_duplicate")
+        material_digest = _canonical_hash(_material_value(material_candidate))
+        if material_digest in material_seen:
+            first_idx, first_key = material_seen[material_digest]
+            raise IdeaContractError(
+                "idea_candidate_material_duplicate",
+                detail_path=cand_path,
+                diagnostic=(
+                    f"{cand_path} (candidate_key={candidate_key!r}) is materially identical to "
+                    f"$.candidates[{first_idx}] (candidate_key={first_key!r}); merge duplicates or "
+                    "differentiate direction, rationale, or evidence_boundary."
+                ),
+            )
+        material_seen[material_digest] = (index, candidate_key)
     recommendation = outcome["recommendation"]
     if recommendation is not None:
-        _require_text(recommendation, "recommendation")
+        _require_text(recommendation, "recommendation", detail_path="$.recommendation")
 
 
 def _validate_no_viable(
     outcome: dict[str, object], accepted_refs: set[str] | None
 ) -> None:
-    if set(outcome) != {
+    expected_keys = {
         "kind",
         "question_ref",
         "context_pack_ref",
@@ -625,52 +723,147 @@ def _validate_no_viable(
         "evidence_boundary",
         "overturn_conditions",
         "why_plan_cannot_proceed",
-    } | ({"notes"} if "notes" in outcome else set()):
-        raise IdeaContractError("no_viable_shape_invalid")
-    _require_text(outcome["exploration_scope"], "exploration_scope")
-    _require_text(outcome["why_plan_cannot_proceed"], "why_plan_cannot_proceed")
-    _require_text_list(outcome["overturn_conditions"], "overturn_conditions")
-    _validate_evidence_boundary(outcome["evidence_boundary"], accepted_refs)
+    } | ({"notes"} if "notes" in outcome else set())
+    if set(outcome) != expected_keys:
+        missing = sorted(expected_keys - set(outcome))
+        extra = sorted(set(outcome) - expected_keys)
+        raise IdeaContractError(
+            "no_viable_shape_invalid",
+            detail_path="$",
+            diagnostic=f"NoViableCandidate root keys mismatch: missing={missing}, unexpected={extra}.",
+        )
+    _require_text(
+        outcome["exploration_scope"],
+        "exploration_scope",
+        detail_path="$.exploration_scope",
+    )
+    _require_text(
+        outcome["why_plan_cannot_proceed"],
+        "why_plan_cannot_proceed",
+        detail_path="$.why_plan_cannot_proceed",
+    )
+    _require_text_list(
+        outcome["overturn_conditions"],
+        "overturn_conditions",
+        detail_path="$.overturn_conditions",
+    )
+    _validate_evidence_boundary(
+        outcome["evidence_boundary"],
+        accepted_refs,
+        path="$.evidence_boundary",
+    )
     families = outcome["candidate_families_considered"]
     if not isinstance(families, list) or not families:
-        raise IdeaContractError("candidate_families_missing")
-    for family in families:
-        if not isinstance(family, dict) or set(family) != {
-            "family",
+        raise IdeaContractError(
+            "candidate_families_missing",
+            detail_path="$.candidate_families_considered",
+            diagnostic="$.candidate_families_considered must be a non-empty array.",
+        )
+    for index, family in enumerate(families):
+        fam_path = f"$.candidate_families_considered[{index}]"
+        required_family_keys = {"family", "why_not_viable", "evidence_refs"}
+        if not isinstance(family, dict):
+            raise IdeaContractError(
+                "candidate_family_shape_invalid",
+                detail_path=fam_path,
+                diagnostic=f"{fam_path} must be a JSON object, got {type(family).__name__}.",
+            )
+        if set(family) != required_family_keys:
+            missing = sorted(required_family_keys - set(family))
+            extra = sorted(set(family) - required_family_keys)
+            raise IdeaContractError(
+                "candidate_family_shape_invalid",
+                detail_path=fam_path,
+                diagnostic=f"{fam_path} keys mismatch: missing={missing}, unexpected={extra}.",
+            )
+        _require_text(family["family"], "candidate_family", detail_path=f"{fam_path}.family")
+        _require_text(
+            family["why_not_viable"],
             "why_not_viable",
-            "evidence_refs",
-        }:
-            raise IdeaContractError("candidate_family_shape_invalid")
-        _require_text(family["family"], "candidate_family")
-        _require_text(family["why_not_viable"], "why_not_viable")
+            detail_path=f"{fam_path}.why_not_viable",
+        )
         refs = family["evidence_refs"]
-        if not isinstance(refs, list) or not all(
-            isinstance(item, str)
-            and item
-            and (accepted_refs is None or item in accepted_refs)
-            for item in refs
-        ):
-            raise IdeaContractError("candidate_family_evidence_unbound")
+        refs_path = f"{fam_path}.evidence_refs"
+        if not isinstance(refs, list):
+            raise IdeaContractError(
+                "candidate_family_evidence_unbound",
+                detail_path=refs_path,
+                diagnostic=f"{refs_path} must be a JSON array of accepted evidence refs.",
+            )
+        bad_items = [item for item in refs if not isinstance(item, str) or not item]
+        if bad_items:
+            raise IdeaContractError(
+                "candidate_family_evidence_unbound",
+                detail_path=refs_path,
+                diagnostic=f"{refs_path} contains invalid/empty evidence ref(s): {bad_items!r}.",
+            )
+        if accepted_refs is not None:
+            unbound = [item for item in refs if item not in accepted_refs]
+            if unbound:
+                raise IdeaContractError(
+                    "candidate_family_evidence_unbound",
+                    detail_path=refs_path,
+                    diagnostic=(
+                        f"{refs_path} references unbound evidence ref(s) {unbound!r} "
+                        "not present in the frozen accepted_evidence_refs."
+                    ),
+                )
 
 
-def _validate_evidence_boundary(value: object, accepted_refs: set[str] | None) -> None:
-    if not isinstance(value, dict) or set(value) != {
+def _validate_evidence_boundary(
+    value: object,
+    accepted_refs: set[str] | None,
+    *,
+    path: str = "$.evidence_boundary",
+) -> None:
+    expected_keys = {
         "accepted_evidence_refs",
         "supported",
         "inferred",
         "unknown",
-    }:
-        raise IdeaContractError("evidence_boundary_shape_invalid")
+    }
+    if not isinstance(value, dict):
+        raise IdeaContractError(
+            "evidence_boundary_shape_invalid",
+            detail_path=path,
+            diagnostic=f"{path} must be a JSON object, got {type(value).__name__}.",
+        )
+    if set(value) != expected_keys:
+        missing = sorted(expected_keys - set(value))
+        extra = sorted(set(value) - expected_keys)
+        raise IdeaContractError(
+            "evidence_boundary_shape_invalid",
+            detail_path=path,
+            diagnostic=f"{path} keys mismatch: missing={missing}, unexpected={extra}.",
+        )
     refs = value["accepted_evidence_refs"]
-    if not isinstance(refs, list) or not all(
-        isinstance(item, str)
-        and item
-        and (accepted_refs is None or item in accepted_refs)
-        for item in refs
-    ):
-        raise IdeaContractError("accepted_evidence_ref_unbound")
+    refs_path = f"{path}.accepted_evidence_refs"
+    if not isinstance(refs, list):
+        raise IdeaContractError(
+            "accepted_evidence_ref_unbound",
+            detail_path=refs_path,
+            diagnostic=f"{refs_path} must be a JSON array of accepted asset_version_* refs.",
+        )
+    bad_items = [item for item in refs if not isinstance(item, str) or not item]
+    if bad_items:
+        raise IdeaContractError(
+            "accepted_evidence_ref_unbound",
+            detail_path=refs_path,
+            diagnostic=f"{refs_path} contains invalid/empty evidence ref(s): {bad_items!r}.",
+        )
+    if accepted_refs is not None:
+        unbound = [item for item in refs if item not in accepted_refs]
+        if unbound:
+            raise IdeaContractError(
+                "accepted_evidence_ref_unbound",
+                detail_path=refs_path,
+                diagnostic=(
+                    f"{refs_path} references unbound evidence ref(s) {unbound!r} "
+                    "not present in the frozen accepted_evidence_refs."
+                ),
+            )
     for field in ("supported", "inferred", "unknown"):
-        _require_text(value[field], field)
+        _require_text(value[field], field, detail_path=f"{path}.{field}")
 
 
 def _validate_text_object(value: object, fields: set[str], label: str) -> None:
@@ -680,16 +873,34 @@ def _validate_text_object(value: object, fields: set[str], label: str) -> None:
         _require_text(value[field], f"{label}_{field}")
 
 
-def _require_text_list(value: object, label: str) -> None:
+def _require_text_list(
+    value: object, label: str, *, detail_path: str | None = None
+) -> None:
+    loc = detail_path or label
     if not isinstance(value, list) or not value:
-        raise IdeaContractError(f"{label}_missing")
-    for item in value:
-        _require_text(item, label)
+        raise IdeaContractError(
+            f"{label}_missing",
+            detail_path=detail_path,
+            diagnostic=f"{loc} must be a non-empty array of non-empty strings.",
+        )
+    for index, item in enumerate(value):
+        _require_text(
+            item,
+            label,
+            detail_path=f"{detail_path}[{index}]" if detail_path else None,
+        )
 
 
-def _require_text(value: object, label: str) -> None:
+def _require_text(
+    value: object, label: str, *, detail_path: str | None = None
+) -> None:
     if not isinstance(value, str) or not value.strip():
-        raise IdeaContractError(f"{label}_invalid")
+        loc = detail_path or label
+        raise IdeaContractError(
+            f"{label}_invalid",
+            detail_path=detail_path,
+            diagnostic=f"{loc} must be a non-empty string.",
+        )
 
 
 def _is_hash(value: object) -> bool:

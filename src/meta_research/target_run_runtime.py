@@ -904,6 +904,7 @@ class TargetRunRuntime:
                     "log": "logs",
                 },
                 "result_document_fields": [
+                    "baseline_forward_contract",
                     "formal_runs",
                     "metrics",
                     "retained_artifacts",

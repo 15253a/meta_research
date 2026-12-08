@@ -552,6 +552,7 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
     bundle_result_schema_ref = bundle_candidate_mc["result_schema_ref"]
     target_raw = _extract_gate_c_example("target")
     target_ws = tmp_path / "target-ws"
+    (target_ws / "implementation").mkdir(parents=True, exist_ok=True)
     (target_ws / "outputs/literature").mkdir(parents=True, exist_ok=True)
     (target_ws / "outputs/literature/sample-paper.txt").write_text(
         "Sample Paper Title\nExact baseline bound proof text.\n", encoding="utf-8"

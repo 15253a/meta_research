@@ -22,10 +22,14 @@ Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 
 
 一切科研形态统一走通用骨架 `Implementation → Run → Evaluation`（`Target × Baseline` 正交，`Baseline → Variant → VariantRun → ProtocolVersion → Evaluation → EvaluationAttempt → MetricResult`，见[研究导航](../../references/research-navigation.md#baseline复用方法实施与评价)），不论实验、数据整理、文献调研、环境搭建或推导写作均不得另造旁路；具体实测值与 `formal_runs` 留给 Target 自主实施交接。
 
-`measurement_contract` 在 wire 端将全部领域文档编码为规范 JSON 对象字符串。所有领域文档字符串解析后**不得为空对象 `{}`**，且递归禁止以下 12 个运行路由键（大小写不敏感、`-` 视同 `_`；其中 `execution` 与 `entrypoint` 极易在实验/方法描述中误用，务必规避）：`adapter`、`adapter_kind`、`argv`、`command`、`container_image`、`entrypoint`、`execution`、`execution_payload`、`image`、`provider`、`provider_registry`、`runtime_binding`（`result_schema` 检查顶层键与数组元素，其余领域文档全树递归检查）：
-- **`baseline_forward_contract`**：二选一写法——复用已有基线填 `{"baseline_ref": "..."}`；声明新方法填 `{"method_key": "...", "method_version": "...", "method_contract": {...}}`（非建模/纯报告工作同样适用具名方法契约）。
+`measurement_contract` 在 wire 端仅承载评价协议（`evaluation_protocol_lineage`、`protocol_version`、`result_schema` 三键，不再包含 `baseline_forward_contract` 与 `variant_recipe`，也不在派单时预登记 Baseline/Variant/Evaluation），并将全部领域文档编码为规范 JSON 对象字符串。所有领域文档字符串解析后**不得为空对象 `{}`**，且仅递归禁止以下 5 个系统运行路由键（大小写不敏感、`-` 视同 `_`；普通科学术语如 `image`、`adapter`、`execution`、`command`、`provider` 均允许）：`adapter_kind`、`container_image`、`execution_payload`、`provider_registry`、`runtime_binding`（`result_schema` 检查顶层键与数组元素，其余领域文档全树递归检查）：
+- **`evaluation_protocol_lineage`**：评价协议谱系说明（非空规范 JSON 对象字符串）。
 - **`protocol_version`**：包含 `evaluation_data`、`split`、`preprocessing`、有序 `required_metrics` 与 `optional_metrics`（二者 `metric_key` 严格互斥、严禁重叠；每项含 `metric_key` 与非空 `definition` JSON 对象字符串）、`internal_part_keys`（非空时 `aggregation` 必须为 `{"rule_ref": "...", "rule": "<JSON对象字符串>"}`，为空时 `aggregation=null`）及 `preregistered_stop_rules`（每项为 `{"rule_ref": "...", "rule": "<JSON对象字符串>"}`）；允许纯定性无指标评价（`required_metrics=[]`）。
-- **`result_schema`**：保存结果参考结构（wire 端 `measurement_contract` 仅传 `baseline_forward_contract`、`variant_recipe`、`evaluation_protocol_lineage`、`protocol_version`、`result_schema` 五键；`checkpoint_policy` 由装配层生成，wire 端不得传出，且不以 checkpoint 数量作门槛，实际交接以 Target `TargetRun` / `TargetCommit` 为准）。
+- **`result_schema`**：保存结果参考结构（wire 端 `measurement_contract` 仅传 `evaluation_protocol_lineage`、`protocol_version`、`result_schema` 三键；`checkpoint_policy` 由装配层生成，wire 端不得传出，且不以 checkpoint 数量作门槛，实际 Baseline/Variant 归属与交接以 Target `outputs/result.json` 及 `TargetRun` / `TargetCommit` 为准）。
+
+每个 Target 候选还支持两个完全可选的软引导字段（仅作参考，不约束 Target 实施）：
+- **`reference_baseline_refs`**：可选的已有 `baseline_ref` 列表（去重，最多 32 项，每项 1..96 字符；无推荐时填 `[]`）。系统在派发 Target 时自动展开对应 Baseline 摘要与只读 reader 放入 `research_context.reference_baselines` 供参考。
+- **`organization_guidance`**：完全可选的自由组织建议（字符串或 `null`，无推荐时填 `null`；系统不作结构校验、原样透传给 Target）。仅供软引导，Target 可按实测情况自由拆分、合并或调整 Run 与对照，无需声明偏离。
 
 ## 调度与继续策略
 
@@ -66,8 +70,6 @@ Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 
               "direct_accepted_input_asset_refs": []
             },
             "measurement_contract": {
-              "baseline_forward_contract": "{\"method_contract\":{\"family\":\"baseline\"},\"method_key\":\"baseline-method\",\"method_version\":\"v1\"}",
-              "variant_recipe": "{\"lr\":0.001}",
               "evaluation_protocol_lineage": "{\"origin\":\"initial\"}",
               "protocol_version": {
                 "evaluation_data": "{\"dataset\":\"demo\"}",
@@ -86,7 +88,9 @@ Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 
               },
               "result_schema": "{\"type\":\"object\"}"
             },
-            "risk_class": "normal"
+            "risk_class": "normal",
+            "reference_baseline_refs": [],
+            "organization_guidance": null
           }
         ],
         "requires_accepted_labels": [],

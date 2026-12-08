@@ -10,12 +10,14 @@ class _CorrectingAppendSkill(_RollingBundleSkill):
     def propose_target_batch(self, request):
         result = super().propose_target_batch(request)
         if request.provider_feedback is None:
-            result.strategy_update["candidates"][0]["measurement_contract"]["baseline_forward_contract"] = {
-                "method_key": "unregistered-legacy-followup", "meaning": "unversioned method"}
+            result.strategy_update["candidates"][0]["reference_baseline_refs"] = [
+                "baseline_missing_append_ref"
+            ]
         return result
 
     def terminal_contract_failure_checkpoint(self, **values):
         assert values["operation_name"] == "target-batch-1"
+        assert values["detail_path"] == "$.candidates[0].reference_baseline_refs[0]"
         return _signed_contract_failure_evidence(values["failure_code"], values["detail_code"])
 
 
@@ -51,8 +53,8 @@ def test_pending_append_identity_error_survives_restart_and_reaches_correcting_p
             raise AssertionError("The pending append identity rejection did not reach a correcting provider")
         assert len(provider.batch_requests) == 1
         correction = provider.batch_requests[0]
-        assert correction.provider_feedback["detail_code"] == "baseline_method_identity_required"
-        assert "method_key" in correction.provider_feedback["repair_hint"]
+        assert correction.provider_feedback["detail_code"] == "baseline_reference_not_found"
+        assert "baseline_ref" in correction.provider_feedback["repair_hint"]
         assert correction.attempt_ref != run.attempt_ref
         assert runtime.owners.research_graph.query_target_commits(graph_ref) == original_commits
         proposals = runtime.owners.agent_runtime.query_bundle_target_proposals(run.run_ref)

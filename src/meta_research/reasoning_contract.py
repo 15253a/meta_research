@@ -82,6 +82,18 @@ _SUBSTANTIVE_EVIDENCE_KINDS = {
     "HumanInput",
 }
 _DIAGNOSTIC_EVIDENCE_KINDS = {"LogAsset", "AnalysisAsset", "CheckpointArtifact"}
+VALID_CITATION_KINDS: tuple[str, ...] = (
+    "LiteratureRecord",
+    "MetricResult",
+    "WorkProduct",
+    "HumanInput",
+    "LogAsset",
+    "AnalysisAsset",
+    "CheckpointArtifact",
+    "ScientificOutcome",
+    "AssetVersion",
+    "LiteratureSnapshot",
+)
 _EVIDENCE_REUSE_LEAF_FIELDS = {
     "schema_ref",
     "kind",
@@ -1493,7 +1505,13 @@ def assemble_reasoning_authoritative_metadata(
     )
     causal = outcome.get("causal_interpretation")
     if causal is not None and not isinstance(causal, dict):
-        raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
+        raise ReasoningContractError(
+            "scientific_outcome_causal_interpretation_invalid",
+            feedback=(
+                "$.scientific_outcome.causal_interpretation must be null or a JSON object "
+                "with keys {'statement', 'attribution_basis_refs', 'confounders'}."
+            ),
+        )
     synthesis = outcome.get("research_synthesis")
     cycle_syn = synthesis.get("cycle") if isinstance(synthesis, dict) else None
     current = synthesis.get("current_question") if isinstance(synthesis, dict) else None
@@ -1503,7 +1521,13 @@ def assemble_reasoning_authoritative_metadata(
         or not isinstance(current, dict)
         or not isinstance(quest_syn, dict)
     ):
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                "$.scientific_outcome.research_synthesis must be an object containing "
+                "object sections 'cycle', 'current_question', and 'quest' plus array 'parent_questions'."
+            ),
+        )
     _bind_or_verify_identity(
         cycle_syn, "cycle_ref", outcome.get("cycle_ref"), prefix="research_synthesis.cycle"
     )
@@ -1524,14 +1548,28 @@ def assemble_reasoning_authoritative_metadata(
     assert isinstance(synthesis, dict)
     parents = synthesis.get("parent_questions")
     if not isinstance(parents, list):
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback="$.scientific_outcome.research_synthesis.parent_questions must be a JSON array.",
+        )
     parent_refs = cast(list[str], expected["parent_question_refs"])
     by_parent_ref: dict[str, dict[str, object]] = {}
     for index, parent in enumerate(parents):
         if not isinstance(parent, dict):
-            raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
+            raise ReasoningContractError(
+                "scientific_outcome_research_synthesis_invalid",
+                feedback=(
+                    f"$.scientific_outcome.research_synthesis.parent_questions[{index}] "
+                    "must be a JSON object with keys {'question_ref', 'impact', 'statement'}."
+                ),
+            )
         parent_ref = _require_text(
-            parent.get("question_ref"), "scientific_outcome_research_synthesis_invalid"
+            parent.get("question_ref"),
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                f"$.scientific_outcome.research_synthesis.parent_questions[{index}].question_ref "
+                "must be a non-empty string."
+            ),
         )
         if parent_ref not in parent_refs or parent_ref in by_parent_ref:
             location = f"$.scientific_outcome.research_synthesis.parent_questions[{index}].question_ref"
@@ -1621,10 +1659,14 @@ def validate_scientific_outcome(
     )
 
     missing_evidence = _require_text_list(
-        outcome.get("missing_evidence"), "scientific_outcome_missing_evidence_invalid"
+        outcome.get("missing_evidence"),
+        "scientific_outcome_missing_evidence_invalid",
+        feedback="$.scientific_outcome.missing_evidence must be a list of non-empty strings.",
     )
     uncertainty_basis = _require_text_list(
-        outcome.get("uncertainty_basis"), "scientific_outcome_uncertainty_invalid"
+        outcome.get("uncertainty_basis"),
+        "scientific_outcome_uncertainty_invalid",
+        feedback="$.scientific_outcome.uncertainty_basis must be a list of non-empty strings.",
     )
     _validate_outcome_scope_and_synthesis(
         outcome,
@@ -1632,19 +1674,51 @@ def validate_scientific_outcome(
         expected_context=expected_context,
     )
     if disposition == "insufficient_evidence":
-        if (
-            outcome.get("claim") is not None
-            or not missing_evidence
-        ):
+        claim_val = outcome.get("claim")
+        if claim_val is not None or not missing_evidence:
+            if claim_val is not None and not missing_evidence:
+                insuff_feedback = (
+                    "When $.scientific_outcome.disposition is 'insufficient_evidence', "
+                    "$.scientific_outcome.claim must be null AND "
+                    "$.scientific_outcome.missing_evidence must be a non-empty list of non-empty strings."
+                )
+            elif claim_val is not None:
+                insuff_feedback = (
+                    "When $.scientific_outcome.disposition is 'insufficient_evidence', "
+                    "$.scientific_outcome.claim must be null (got a non-null claim). "
+                    "Set claim=null or choose 'affirmed'/'denied'/'uncertain' if evidence supports a claim."
+                )
+            else:
+                insuff_feedback = (
+                    "When $.scientific_outcome.disposition is 'insufficient_evidence', "
+                    "$.scientific_outcome.missing_evidence must be a non-empty list of non-empty strings "
+                    "explaining what evidence is missing."
+                )
             raise ReasoningContractError(
-                "scientific_outcome_insufficient_evidence_invalid"
+                "scientific_outcome_insufficient_evidence_invalid",
+                feedback=insuff_feedback,
             )
         return canonical_hash(outcome)
 
-    _require_text(outcome.get("claim"), "scientific_outcome_claim_invalid")
+    _require_text(
+        outcome.get("claim"),
+        "scientific_outcome_claim_invalid",
+        feedback=(
+            f"$.scientific_outcome.claim must be a non-empty string when "
+            f"disposition={disposition!r} (use disposition='insufficient_evidence' with claim=null "
+            "if no claim can be made)."
+        ),
+    )
     if disposition == "uncertain":
         if not uncertainty_basis:
-            raise ReasoningContractError("scientific_outcome_uncertainty_invalid")
+            raise ReasoningContractError(
+                "scientific_outcome_uncertainty_invalid",
+                feedback=(
+                    "When $.scientific_outcome.disposition is 'uncertain', "
+                    "$.scientific_outcome.uncertainty_basis must be a non-empty list of "
+                    "non-empty strings explaining the basis of uncertainty."
+                ),
+            )
     return canonical_hash(outcome)
 
 
@@ -1663,18 +1737,34 @@ def validate_scientific_evidence_selection(
         closure_by_ref[evidence_ref] = value
 
     if not isinstance(evidence, list):
-        raise ReasoningContractError("scientific_outcome_evidence_invalid")
+        raise ReasoningContractError(
+            "scientific_outcome_evidence_invalid",
+            feedback="$.scientific_outcome.evidence must be a JSON array of {kind, ref, finding} objects.",
+        )
     cited_refs: set[str] = set()
     for index, value in enumerate(evidence):
         if not isinstance(value, dict):
-            raise ReasoningContractError("scientific_outcome_evidence_invalid")
+            raise ReasoningContractError(
+                "scientific_outcome_evidence_invalid",
+                feedback=(
+                    f"$.scientific_outcome.evidence[{index}] must be a JSON object "
+                    "with keys {'kind', 'ref', 'finding'}."
+                ),
+            )
         _exact_keys(
             value,
             {"kind", "ref", "finding"},
             "scientific_outcome_evidence_invalid",
+            feedback=(
+                f"$.scientific_outcome.evidence[{index}] keys mismatch: "
+                f"missing={sorted({'kind', 'ref', 'finding'} - set(value))}, "
+                f"unexpected={sorted(set(value) - {'kind', 'ref', 'finding'})}."
+            ),
         )
         evidence_ref = _require_text(
-            value.get("ref"), "scientific_outcome_evidence_invalid"
+            value.get("ref"),
+            "scientific_outcome_evidence_invalid",
+            feedback=f"$.scientific_outcome.evidence[{index}].ref must be a non-empty string.",
         )
         frozen = closure_by_ref.get(evidence_ref)
         if frozen is None and historical_resolver is not None:
@@ -1684,7 +1774,11 @@ def validate_scientific_evidence_selection(
                 # the exact cited ref as a frozen closure leaf.
                 if _validated_closure_leaf(resolved) != evidence_ref:
                     raise ReasoningContractError(
-                        "scientific_outcome_evidence_invalid"
+                        "scientific_outcome_evidence_invalid",
+                        feedback=(
+                            f"$.scientific_outcome.evidence[{index}].ref={evidence_ref!r} "
+                            "resolved to a mismatched historical evidence leaf."
+                        ),
                     )
                 frozen = resolved
         frozen_kind = None if frozen is None else frozen.get("kind")
@@ -1712,6 +1806,18 @@ def validate_scientific_evidence_selection(
                     " For an EvidenceReuseLeaf in current_target_evidence_closure or "
                     "plan_evidence_input.evidence_reuse_closure, use its evidence_item_ref as ref "
                     "and its role as kind. Other citations that already match can be retained."
+                )
+            elif evidence_ref in cited_refs:
+                error.feedback += (
+                    f" Duplicate citation for ref={evidence_ref!r}; keep each evidence ref at most once."
+                )
+            elif value.get("kind") != frozen_kind:
+                error.feedback += (
+                    f" Expected kind={frozen_kind!r} for ref={evidence_ref!r} (got {value.get('kind')!r})."
+                )
+            else:
+                error.feedback += (
+                    f" finding={finding!r} must be one of {sorted(_SCIENTIFIC_FINDINGS)!r}."
                 )
             raise error
         cited_refs.add(evidence_ref)
@@ -1885,31 +1991,81 @@ def _validate_outcome_scope_and_synthesis(
     expected_context: dict[str, object],
 ) -> None:
     support_scope = _require_text_list(
-        outcome.get("support_scope"), "scientific_outcome_support_scope_invalid"
+        outcome.get("support_scope"),
+        "scientific_outcome_support_scope_invalid",
+        feedback="$.scientific_outcome.support_scope must be a list of non-empty strings.",
     )
     limitations = _require_text_list(
-        outcome.get("limitations"), "scientific_outcome_limitations_invalid"
+        outcome.get("limitations"),
+        "scientific_outcome_limitations_invalid",
+        feedback="$.scientific_outcome.limitations must be a list of non-empty strings.",
     )
-    if (
-        (outcome.get("disposition") != "insufficient_evidence" and not support_scope)
-        or len(support_scope) != len(set(support_scope))
-        or len(limitations) != len(set(limitations))
-    ):
-        raise ReasoningContractError("scientific_outcome_support_scope_invalid")
+    if outcome.get("disposition") != "insufficient_evidence" and not support_scope:
+        raise ReasoningContractError(
+            "scientific_outcome_support_scope_invalid",
+            feedback=(
+                f"$.scientific_outcome.support_scope must be non-empty when "
+                f"disposition={outcome.get('disposition')!r}."
+            ),
+        )
+    if len(support_scope) != len(set(support_scope)):
+        raise ReasoningContractError(
+            "scientific_outcome_support_scope_invalid",
+            feedback=(
+                "$.scientific_outcome.support_scope contains duplicate entries; "
+                "deduplicate support_scope items."
+            ),
+        )
+    if len(limitations) != len(set(limitations)):
+        raise ReasoningContractError(
+            "scientific_outcome_support_scope_invalid",
+            feedback=(
+                "$.scientific_outcome.limitations contains duplicate entries; "
+                "deduplicate limitations items."
+            ),
+        )
     causal = outcome.get("causal_interpretation")
     if causal is not None:
         if not isinstance(causal, dict):
-            raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
+            raise ReasoningContractError(
+                "scientific_outcome_causal_interpretation_invalid",
+                feedback=(
+                    "$.scientific_outcome.causal_interpretation must be null or a JSON object "
+                    "with keys {'statement', 'attribution_basis_refs', 'confounders'}."
+                ),
+            )
         _exact_keys(
             causal,
             {"statement", "attribution_basis_refs", "confounders"},
             "scientific_outcome_causal_interpretation_invalid",
+            feedback=(
+                "$.scientific_outcome.causal_interpretation keys mismatch: "
+                f"missing={sorted({'statement', 'attribution_basis_refs', 'confounders'} - set(causal))}, "
+                f"unexpected={sorted(set(causal) - {'statement', 'attribution_basis_refs', 'confounders'})}."
+            ),
         )
         for field in ("attribution_basis_refs", "confounders"):
-            values = _require_text_list(causal.get(field), "scientific_outcome_causal_interpretation_invalid")
+            values = _require_text_list(
+                causal.get(field),
+                "scientific_outcome_causal_interpretation_invalid",
+                feedback=(
+                    f"$.scientific_outcome.causal_interpretation.{field} must be a list of "
+                    "non-empty strings."
+                ),
+            )
             if len(values) != len(set(values)):
-                raise ReasoningContractError("scientific_outcome_causal_interpretation_invalid")
-        _require_text(causal.get("statement"), "scientific_outcome_causal_interpretation_invalid")
+                raise ReasoningContractError(
+                    "scientific_outcome_causal_interpretation_invalid",
+                    feedback=(
+                        f"$.scientific_outcome.causal_interpretation.{field} contains "
+                        "duplicate entries; keep unique strings."
+                    ),
+                )
+        _require_text(
+            causal.get("statement"),
+            "scientific_outcome_causal_interpretation_invalid",
+            feedback="$.scientific_outcome.causal_interpretation.statement must be a non-empty string.",
+        )
         attribution_refs = cast(list[str], causal["attribution_basis_refs"])
         uncited_refs = [ref for ref in attribution_refs if ref not in cited_refs]
         if uncited_refs:
@@ -1927,55 +2083,174 @@ def _validate_outcome_scope_and_synthesis(
 
     synthesis = outcome.get("research_synthesis")
     if not isinstance(synthesis, dict):
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
-    _exact_keys(synthesis, {"cycle", "current_question", "parent_questions", "quest"}, "scientific_outcome_research_synthesis_invalid")
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback="$.scientific_outcome.research_synthesis must be a JSON object.",
+        )
+    _exact_keys(
+        synthesis,
+        {"cycle", "current_question", "parent_questions", "quest"},
+        "scientific_outcome_research_synthesis_invalid",
+        feedback=(
+            "$.scientific_outcome.research_synthesis keys mismatch: "
+            f"missing={sorted({'cycle', 'current_question', 'parent_questions', 'quest'} - set(synthesis))}, "
+            f"unexpected={sorted(set(synthesis) - {'cycle', 'current_question', 'parent_questions', 'quest'})}."
+        ),
+    )
     cycle = synthesis.get("cycle")
     current = synthesis.get("current_question")
     parents = synthesis.get("parent_questions")
     quest = synthesis.get("quest")
     if not all(isinstance(value, dict) for value in (cycle, current, quest)) or not isinstance(parents, list):
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                "$.scientific_outcome.research_synthesis requires object sections "
+                "'cycle', 'current_question', and 'quest' and array 'parent_questions'."
+            ),
+        )
     assert isinstance(cycle, dict) and isinstance(current, dict) and isinstance(quest, dict)
-    _exact_keys(cycle, {"cycle_ref", "impact"}, "scientific_outcome_research_synthesis_invalid")
+    _exact_keys(
+        cycle,
+        {"cycle_ref", "impact"},
+        "scientific_outcome_research_synthesis_invalid",
+        feedback=(
+            "$.scientific_outcome.research_synthesis.cycle keys mismatch: "
+            f"missing={sorted({'cycle_ref', 'impact'} - set(cycle))}, "
+            f"unexpected={sorted(set(cycle) - {'cycle_ref', 'impact'})}."
+        ),
+    )
     current_keys = set(current)
     if not (
         {"question_ref", "progress"}
         <= current_keys
         <= {"question_ref", "prior_accepted_outcome_refs", "progress"}
     ):
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
-    _exact_keys(quest, {"quest_ref", "goal_revision_ref", "graph_revision_ref", "impact"}, "scientific_outcome_research_synthesis_invalid")
-    if cycle.get("cycle_ref") != outcome.get("cycle_ref") or current.get("question_ref") != outcome.get("question_ref") or quest.get("quest_ref") != outcome.get("quest_ref") or quest.get("goal_revision_ref") != outcome.get("goal_revision_ref") or quest.get("graph_revision_ref") != expected_context["graph_revision_ref"]:
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
-    for value in (cycle.get("impact"), current.get("progress"), quest.get("impact")):
-        _require_text(value, "scientific_outcome_research_synthesis_invalid")
-    if "prior_accepted_outcome_refs" in current:
-        prior_refs = _require_text_list(current.get("prior_accepted_outcome_refs"), "scientific_outcome_research_synthesis_invalid")
-        if prior_refs != expected_context["prior_outcome_refs"]:
-            raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
-    actual_parent_refs: list[str] = []
-    for value in parents:
-        if not isinstance(value, dict):
-            raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
-        _exact_keys(value, {"question_ref", "impact", "statement"}, "scientific_outcome_research_synthesis_invalid")
-        actual_parent_refs.append(_require_text(value.get("question_ref"), "scientific_outcome_research_synthesis_invalid"))
-        if value.get("impact") not in {"material", "no_material", "unknown"}:
-            raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
-        _require_text(value.get("statement"), "scientific_outcome_research_synthesis_invalid")
-    expected_parents = cast(list[str], expected_context["parent_question_refs"])
-    if len(actual_parent_refs) != len(set(actual_parent_refs)) or any(
-        ref not in expected_parents for ref in actual_parent_refs
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                "$.scientific_outcome.research_synthesis.current_question must contain "
+                "'question_ref' and 'progress' (plus optional 'prior_accepted_outcome_refs')."
+            ),
+        )
+    _exact_keys(
+        quest,
+        {"quest_ref", "goal_revision_ref", "graph_revision_ref", "impact"},
+        "scientific_outcome_research_synthesis_invalid",
+        feedback=(
+            "$.scientific_outcome.research_synthesis.quest keys mismatch: "
+            f"missing={sorted({'quest_ref', 'goal_revision_ref', 'graph_revision_ref', 'impact'} - set(quest))}, "
+            f"unexpected={sorted(set(quest) - {'quest_ref', 'goal_revision_ref', 'graph_revision_ref', 'impact'})}."
+        ),
+    )
+    if (
+        cycle.get("cycle_ref") != outcome.get("cycle_ref")
+        or current.get("question_ref") != outcome.get("question_ref")
+        or quest.get("quest_ref") != outcome.get("quest_ref")
+        or quest.get("goal_revision_ref") != outcome.get("goal_revision_ref")
+        or quest.get("graph_revision_ref") != expected_context["graph_revision_ref"]
     ):
-        raise ReasoningContractError("scientific_outcome_research_synthesis_invalid")
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                "$.scientific_outcome.research_synthesis identity refs do not match the frozen "
+                "cycle_ref/question_ref/quest_ref/goal_revision_ref/graph_revision_ref bindings."
+            ),
+        )
+    for synth_field, value in (
+        ("cycle.impact", cycle.get("impact")),
+        ("current_question.progress", current.get("progress")),
+        ("quest.impact", quest.get("impact")),
+    ):
+        _require_text(
+            value,
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=f"$.scientific_outcome.research_synthesis.{synth_field} must be a non-empty string.",
+        )
+    if "prior_accepted_outcome_refs" in current:
+        prior_refs = _require_text_list(
+            current.get("prior_accepted_outcome_refs"),
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                "$.scientific_outcome.research_synthesis.current_question.prior_accepted_outcome_refs "
+                "must be a list of non-empty strings matching frozen prior outcomes."
+            ),
+        )
+        if prior_refs != expected_context["prior_outcome_refs"]:
+            raise ReasoningContractError(
+                "scientific_outcome_research_synthesis_invalid",
+                feedback=(
+                    "$.scientific_outcome.research_synthesis.current_question.prior_accepted_outcome_refs "
+                    f"does not match frozen prior_outcome_refs={expected_context['prior_outcome_refs']!r}."
+                ),
+            )
+    actual_parent_refs: list[str] = []
+    for p_idx, value in enumerate(parents):
+        p_path = f"$.scientific_outcome.research_synthesis.parent_questions[{p_idx}]"
+        if not isinstance(value, dict):
+            raise ReasoningContractError(
+                "scientific_outcome_research_synthesis_invalid",
+                feedback=f"{p_path} must be a JSON object with keys {{'question_ref', 'impact', 'statement'}}.",
+            )
+        _exact_keys(
+            value,
+            {"question_ref", "impact", "statement"},
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                f"{p_path} keys mismatch: "
+                f"missing={sorted({'question_ref', 'impact', 'statement'} - set(value))}, "
+                f"unexpected={sorted(set(value) - {'question_ref', 'impact', 'statement'})}."
+            ),
+        )
+        actual_parent_refs.append(
+            _require_text(
+                value.get("question_ref"),
+                "scientific_outcome_research_synthesis_invalid",
+                feedback=f"{p_path}.question_ref must be a non-empty string.",
+            )
+        )
+        if value.get("impact") not in {"material", "no_material", "unknown"}:
+            raise ReasoningContractError(
+                "scientific_outcome_research_synthesis_invalid",
+                feedback=(
+                    f"{p_path}.impact={value.get('impact')!r} must be one of "
+                    "['material', 'no_material', 'unknown']."
+                ),
+            )
+        _require_text(
+            value.get("statement"),
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=f"{p_path}.statement must be a non-empty string.",
+        )
+    expected_parents = cast(list[str], expected_context["parent_question_refs"])
+    if len(actual_parent_refs) != len(set(actual_parent_refs)):
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                "$.scientific_outcome.research_synthesis.parent_questions contains duplicate "
+                "question_ref entries."
+            ),
+        )
+    invalid_parents = [ref for ref in actual_parent_refs if ref not in expected_parents]
+    if invalid_parents:
+        raise ReasoningContractError(
+            "scientific_outcome_research_synthesis_invalid",
+            feedback=(
+                f"$.scientific_outcome.research_synthesis.parent_questions references unregistered "
+                f"parent question(s) {invalid_parents!r}; allowed frozen parents: {expected_parents!r}."
+            ),
+        )
 
 
 def _exact_keys(
     value: dict[str, object],
     expected: set[str],
     code: str,
+    *,
+    feedback: str = "",
 ) -> None:
     if set(value) != expected:
-        raise ReasoningContractError(code)
+        raise ReasoningContractError(code, feedback=feedback)
 
 
 def _validate_successor_route(
@@ -2019,18 +2294,20 @@ def _validate_successor_route(
                 )
 
 
-def _require_text(value: object, code: str) -> str:
+def _require_text(value: object, code: str, *, feedback: str = "") -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ReasoningContractError(code)
+        raise ReasoningContractError(code, feedback=feedback)
     return value
 
 
-def _require_text_list(value: object, code: str) -> list[str]:
+def _require_text_list(
+    value: object, code: str, *, feedback: str = ""
+) -> list[str]:
     if not isinstance(value, list):
-        raise ReasoningContractError(code)
+        raise ReasoningContractError(code, feedback=feedback)
     normalized: list[str] = []
     for item in value:
-        normalized.append(_require_text(item, code))
+        normalized.append(_require_text(item, code, feedback=feedback))
     return normalized
 
 

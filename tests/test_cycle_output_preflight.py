@@ -130,8 +130,8 @@ def test_adapter_preflight_keeps_raw_candidate_and_routes_field_feedback():
         adapter._assemble_provider_output(request, output, operation_name="primary", native_session_ref="native")
     failure = adapter._sealed_result_failure.call_args.kwargs
     assert failure["failure_code"] == "reasoning_primary_result_contract_invalid"
-    assert failure["detail_code"].startswith("scientific_outcome_evidence_invalid:")
-    assert "$.scientific_outcome.evidence[0].ref" in failure["detail_code"]
+    assert failure["detail_code"] == "scientific_outcome_evidence_invalid"
+    assert "$.scientific_outcome.evidence[0].ref" in (failure.get("diagnostic") or "")
     assert canonical_json(output) == before
     assert failure["rejected_candidate"] is output
     worker = object.__new__(ReasoningStageWorker)
@@ -139,7 +139,8 @@ def test_adapter_preflight_keeps_raw_candidate_and_routes_field_feedback():
     worker._reject_completion_candidate(unit_ref="unit",
         run=SimpleNamespace(run_ref="run", attempt_ref="attempt", fence_ref="fence"),
         operation_name="primary", native_session_ref="native", candidate=output,
-        failure_code=failure["failure_code"], detail_code=failure["detail_code"])
+        failure_code=failure["failure_code"], detail_code=failure["detail_code"],
+        feedback=(failure["diagnostic"],))
     rejected = worker._agent_runtime.reject_stage_completion_candidate.call_args.kwargs
     assert rejected["detail_code"] == "scientific_outcome_evidence_invalid"
     assert "$.scientific_outcome.evidence[0].ref" in rejected["feedback"][0]

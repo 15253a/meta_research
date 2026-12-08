@@ -204,5 +204,5 @@ def test_nullable_batch_contract_roundtrips_strict_wire_documents():
               "replan_basis": None, "rationale": "The next candidate addresses an unfinished cell."}
     wire = _provider_wire_value(output, _compile_codex_output_schema(schema))
     assert wire["replan_basis"] is None
-    assert isinstance(wire["strategy_update"]["candidates"][0]["measurement_contract"]["baseline_forward_contract"], str)
+    assert isinstance(wire["strategy_update"]["candidates"][0]["measurement_contract"]["evaluation_protocol_lineage"], str)
     assert _decode_codex_provider_output(wire, schema) == output

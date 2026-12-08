@@ -8,6 +8,7 @@ from meta_research.formal_entities import _ensure_input, _ref, _register_run_che
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.run_only_registration import _source_inputs
 from meta_research.target_run_finalizer import TargetRunFinalizer
+from test_formal_cross_baseline import _register_method
 from test_run_only_registration import _declare
 from test_target_root_finalizer import _EvidenceReader, _root_finalizer_fixture
 
@@ -40,12 +41,18 @@ def _historical_run(runtime, lifecycle, memory, handle, workspace, evidence):
                            source_owner=graph, legacy_input_selection=True)
     assert 'input_selection_recorded' not in inputs
     with runtime._database.write() as connection:
+        _baseline_ref, variant_ref = _register_method(
+            connection,
+            document['baseline_forward_contract'],
+            document['variant_recipe'],
+            accepted_at=completion.accepted_at,
+        )
         def insert(table, _key, values):
             connection.execute(text('INSERT INTO ' + table + ' (' + ','.join(values)
                 + ') VALUES (' + ','.join(':' + key for key in values) + ')'), values)
         _ensure_input(insert, binding_ref, 'variant_run', run_ref, inputs, completion.accepted_at)
         insert('rg_variant_runs', 'variant_run_ref', {
-            'variant_run_ref': run_ref, 'variant_ref': authority.identities.variant_ref,
+            'variant_run_ref': run_ref, 'variant_ref': variant_ref,
             'input_binding_ref': binding_ref,
             'implementation_revision_ref': inputs['implementation_revision_ref'],
             'status': 'executed', 'created_at': completion.accepted_at,

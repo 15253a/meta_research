@@ -72,6 +72,8 @@ class ProviderOperationUnavailable(RuntimeError):
         rejected_feedback: tuple[str, ...] = (),
         native_session_ref: str | None = None,
         upstream_classification: str | None = None,
+        detail_path: str | None = None,
+        diagnostic: str | None = None,
     ) -> None:
         super().__init__(code)
         self.code = code
@@ -86,6 +88,8 @@ class ProviderOperationUnavailable(RuntimeError):
         self.rejected_feedback = rejected_feedback
         self.native_session_ref = native_session_ref or rejected_native_session_ref
         self.upstream_classification = upstream_classification
+        self.detail_path = detail_path
+        self.diagnostic = diagnostic
 
 
 def _reject_non_finite_json_constant(_value: str) -> object:
@@ -463,12 +467,32 @@ def native_session_unavailable(directory, marker, native_session_ref):
                                 native_session_ref=native_session_ref)
 
 
+def _sanitize_contract_diagnostic(
+    diagnostic: str | None, *, max_chars: int = 2048
+) -> str | None:
+    if not isinstance(diagnostic, str):
+        return None
+    cleaned = "".join(
+        " " if ord(char) < 32 or ord(char) == 127 else char
+        for char in diagnostic
+    ).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    prefix = cleaned[: max(0, max_chars - 3)].rstrip()
+    if not prefix:
+        return cleaned[:max_chars]
+    return f"{prefix}..."
+
+
 def _provider_terminal_contract_checkpoint(
     marker: dict[str, object],
     failure_code: str,
     detail_code: str,
     *,
     detail_path: str | None = None,
+    diagnostic: str | None = None,
 ) -> dict[str, object]:
     checkpoint = hard_ceiling_checkpoint(marker)
     if checkpoint.get("termination_reason") != "completed":
@@ -481,6 +505,9 @@ def _provider_terminal_contract_checkpoint(
     }
     if isinstance(detail_path, str) and detail_path.strip():
         payload["contract_failure_detail_path"] = detail_path.strip()
+    clean_diag = _sanitize_contract_diagnostic(diagnostic, max_chars=2048)
+    if clean_diag is not None:
+        payload["contract_failure_diagnostic"] = clean_diag
     return payload
 
 
@@ -647,6 +674,8 @@ def _with_failed_native_session(
         rejected_feedback=error.rejected_feedback,
         native_session_ref=resolved_session,
         upstream_classification=resolved_classification,
+        detail_path=error.detail_path,
+        diagnostic=error.diagnostic,
     )
 
 

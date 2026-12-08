@@ -26,7 +26,14 @@ def completed_work(tmp_path):
     _accept(runtime, lifecycle, memory, handle, evidence)
     graph = runtime.owners.research_graph
     quest = graph.query_target_graph(authority.stage_request_ref).quest_ref
-    yield runtime, graph, quest, authority.identities.baseline_ref, authority.identities.variant_ref
+    facts = graph.query_target_formal_results(handle.target_ref)
+    variant_ref = facts[0]["variant_run"]["variant_ref"]
+    with runtime._database.read() as connection:
+        baseline_ref = connection.execute(
+            text("SELECT baseline_ref FROM rg_experiment_variants WHERE variant_ref = :ref"),
+            {"ref": variant_ref},
+        ).scalar_one()
+    yield runtime, graph, quest, baseline_ref, variant_ref
     runtime.close()
 
 
@@ -141,10 +148,19 @@ def test_description_search_keeps_actual_run_attribution_within_multi_method_tar
         _accept(runtime, lifecycle, memory, handle, evidence)
         graph = runtime.owners.research_graph
         quest = graph.query_target_graph(authority.stage_request_ref).quest_ref
+        primary_fact = next(
+            fact for fact in graph.query_target_formal_results(handle.target_ref)
+            if fact["run_key"] == "primary-method-work"
+        )
+        with runtime._database.read() as connection:
+            primary_baseline = connection.execute(
+                text("SELECT baseline_ref FROM rg_experiment_variants WHERE variant_ref = :ref"),
+                {"ref": primary_fact["variant_run"]["variant_ref"]},
+            ).scalar_one()
         primary = graph.query_baselines(quest_ref=quest, query="primary-method-work")
-        assert [item["baseline_ref"] for item in primary["items"]] == [authority.identities.baseline_ref]
+        assert [item["baseline_ref"] for item in primary["items"]] == [primary_baseline]
         distinct = graph.query_baselines(quest_ref=quest, query="distinct-method-work")
         assert len(distinct["items"]) == 1
-        assert distinct["items"][0]["baseline_ref"] != authority.identities.baseline_ref
+        assert distinct["items"][0]["baseline_ref"] != primary_baseline
     finally:
         runtime.close()

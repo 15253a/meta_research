@@ -744,6 +744,9 @@ class BundleStageWorker:
                             self._observation = BundleObservation("failure", str(error))
                             return False
                         failure_code = "bundle_review_result_contract_invalid"
+                        detail_code, detail_path, diagnostic, _ = (
+                            self._extract_bundle_error_diagnostics(error)
+                        )
                         try:
                             terminal = self._record_terminal_contract_failure(
                                 unit_ref=batch_unit_ref,
@@ -754,7 +757,9 @@ class BundleStageWorker:
                                 ),
                                 native_session_ref=result.native_session_ref,
                                 failure_code=failure_code,
-                                detail_code=str(error),
+                                detail_code=detail_code,
+                                detail_path=detail_path,
+                                diagnostic=diagnostic,
                             )
                         except BundleSkillUnavailable as checkpoint_error:
                             provider_safe = False
@@ -841,19 +846,20 @@ class BundleStageWorker:
             except OwnerConflict as error:
                 if (
                     error.code in BASELINE_METHOD_REJECTION_FEEDBACK
-                    or error.code == "target_candidate_implementation_revision_unverified"
+                    or error.code
+                    in {
+                        "target_candidate_implementation_revision_unverified",
+                        "baseline_reference_invalid",
+                        "baseline_reference_not_found",
+                    }
                 ):
-                    detail_path = (
-                        str(error.details["path"])
-                        if isinstance(error.details, dict)
-                        and isinstance(error.details.get("path"), str)
-                        else None
-                    )
+                    detail_path, diagnostic = self._owner_conflict_diagnostic(error)
                     return self._correct_rolling_result(
                         run=run, unit_ref=batch_unit_ref, job_ref=batch_operation_ref,
                         operation_name=f"target-batch-{graph.head_generation + 1}",
                         native_session_ref=pending.native_session_ref, detail_code=error.code,
                         detail_path=detail_path,
+                        diagnostic=diagnostic,
                     )
                 raise
             self._observation = BundleObservation("ready")
@@ -1099,6 +1105,9 @@ class BundleStageWorker:
                         self._observation = BundleObservation("failure", str(error))
                         return False
                     failure_code = "bundle_review_result_contract_invalid"
+                    detail_code, detail_path, diagnostic, _ = (
+                        self._extract_bundle_error_diagnostics(error)
+                    )
                     try:
                         terminal = self._record_terminal_contract_failure(
                             unit_ref=dispatch_unit_ref,
@@ -1107,7 +1116,9 @@ class BundleStageWorker:
                             operation_name=f"dispatch-{dispatch_generation}",
                             native_session_ref=result.native_session_ref,
                             failure_code=failure_code,
-                            detail_code=str(error),
+                            detail_code=detail_code,
+                            detail_path=detail_path,
+                            diagnostic=diagnostic,
                         )
                     except BundleSkillUnavailable as checkpoint_error:
                         provider_safe = False
@@ -3025,6 +3036,9 @@ class BundleStageWorker:
                         self._observation = BundleObservation("ready")
                         return True
                     failure_code = "bundle_primary_result_contract_invalid"
+                    detail_code, _detail_path, _diagnostic, extracted_feedback = (
+                        self._extract_bundle_error_diagnostics(error)
+                    )
                     self._reject_completion_candidate(
                         unit_ref=unit_ref,
                         run=run,
@@ -3032,9 +3046,8 @@ class BundleStageWorker:
                         native_session_ref=draft.primary_session_ref,
                         candidate=asdict(draft),
                         failure_code=failure_code,
-                        detail_code=str(error),
-                        feedback=(primary_metric_overlap_feedback(error),)
-                        if str(error) == "protocol_metric_sets_overlap" else (),
+                        detail_code=detail_code,
+                        feedback=extracted_feedback,
                     )
                     provider_safe = False
                     self._observation = BundleObservation("failure", failure_code)
@@ -3096,14 +3109,18 @@ class BundleStageWorker:
             self._observation = BundleObservation("failure", error.code, classification=getattr(error, "upstream_classification", None))
             return False
         except RecoverableBundleSkillCandidateError as error:
+            detail_code, _detail_path, _diagnostic, extracted_feedback = (
+                self._extract_bundle_error_diagnostics(error)
+            )
             if result is not None:
                 self._reject_completion_candidate(
                     unit_ref=run.primary_invocation.invocation_ref, run=run,
                     operation_name="local", native_session_ref=result.primary_session_ref,
                     candidate=asdict(result), failure_code="bundle_local_result_contract_invalid",
-                    detail_code=str(error),
+                    detail_code=detail_code,
+                    feedback=extracted_feedback,
                 )
-            self._observation = BundleObservation("failure", str(error))
+            self._observation = BundleObservation("failure", detail_code)
             return result is not None
         except BundleSkillContractError as error:
             self._observation = BundleObservation("failure", str(error))
@@ -3267,6 +3284,121 @@ class BundleStageWorker:
             raise OwnerConflict("attempt_lineage_invalid")
         return None, None, None, ()
 
+    @staticmethod
+    def _extract_bundle_error_diagnostics(
+        error: BaseException,
+    ) -> tuple[str, str | None, str | None, tuple[str, ...]]:
+        from meta_research.idea_skill import _bound_feedback_item
+
+        detail_code = str(error)
+        detail_path: str | None = None
+        diagnostic: str | None = None
+        feedback_items: list[str] = []
+        seen: set[int] = set()
+        current: BaseException | None = error
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            cur_code = getattr(current, "code", None)
+            if (
+                isinstance(cur_code, str)
+                and cur_code
+                and (
+                    detail_code in {"", "bundle_result_contract_invalid"}
+                    or current is error
+                )
+            ):
+                detail_code = cur_code
+            if detail_path is None:
+                cur_path = getattr(current, "detail_path", None)
+                if isinstance(cur_path, str) and cur_path.strip():
+                    detail_path = cur_path.strip()
+            if diagnostic is None:
+                cur_diag = getattr(current, "diagnostic", None)
+                if isinstance(cur_diag, str) and cur_diag.strip():
+                    diagnostic = cur_diag.strip()
+            cur_feedback = getattr(current, "feedback", None)
+            if isinstance(cur_feedback, str) and cur_feedback.strip():
+                bounded = _bound_feedback_item(cur_feedback)
+                if bounded not in feedback_items:
+                    feedback_items.append(bounded)
+            elif isinstance(cur_feedback, (tuple, list)):
+                for item in cur_feedback:
+                    if isinstance(item, str) and item.strip():
+                        bounded = _bound_feedback_item(item)
+                        if bounded not in feedback_items:
+                            feedback_items.append(bounded)
+            current = current.__cause__
+
+        if detail_code == "protocol_metric_sets_overlap" or str(error) == "protocol_metric_sets_overlap":
+            overlap_fb = primary_metric_overlap_feedback(error)
+            if overlap_fb:
+                bounded = _bound_feedback_item(overlap_fb)
+                if bounded not in feedback_items:
+                    feedback_items.insert(0, bounded)
+        elif diagnostic is not None:
+            formatted = (
+                diagnostic
+                if (detail_path is None or diagnostic.startswith(detail_path))
+                else f"{detail_path}: {diagnostic}"
+            )
+            bounded = _bound_feedback_item(formatted)
+            if bounded not in feedback_items:
+                feedback_items.append(bounded)
+        return detail_code, detail_path, diagnostic, tuple(feedback_items[:32])
+
+    @staticmethod
+    def _owner_conflict_diagnostic(
+        error: OwnerConflict,
+    ) -> tuple[str | None, str | None]:
+        details = error.details if isinstance(error.details, dict) else {}
+        raw_path = details.get("path")
+        detail_path = (
+            raw_path.strip()
+            if isinstance(raw_path, str) and raw_path.strip()
+            else None
+        )
+        prefix = f"{detail_path}: " if detail_path else ""
+        if error.code == "target_candidate_implementation_revision_unverified":
+            impl_ref = details.get("implementation_revision_ref")
+            if isinstance(impl_ref, str) and impl_ref.strip():
+                diag = (
+                    f"{prefix}implementation_revision_ref={impl_ref!r} is not a verified "
+                    "accepted Quest or ResearchMemory asset_version_* revision. Omit "
+                    "implementation_revision_ref (or set it to null) or reference an "
+                    "accepted revision from this Quest."
+                )
+            else:
+                diag = (
+                    f"{prefix}implementation_revision_ref is not a verified accepted revision "
+                    "in this Quest. Omit implementation_revision_ref (or set it to null) or "
+                    "reference an accepted asset_version_* from this Quest."
+                )
+            return detail_path, diag
+        if error.code in {"baseline_reference_invalid", "baseline_reference_not_found"}:
+            ref = details.get("baseline_ref") or details.get("reference_baseline_ref")
+            msg = details.get("message")
+            if isinstance(msg, str) and msg.strip():
+                return detail_path, f"{prefix}{msg.strip()}"
+            if isinstance(ref, str) and ref.strip():
+                return (
+                    detail_path,
+                    f"{prefix}{error.code}: baseline_ref={ref!r} is not an accepted baseline "
+                    "in this Quest; query research_graph.baselines.page for valid baseline refs "
+                    "or omit the reference.",
+                )
+            return detail_path, f"{prefix}{error.code}: invalid or unknown baseline reference."
+        msg = details.get("message") or details.get("diagnostic")
+        if isinstance(msg, str) and msg.strip():
+            return detail_path, f"{prefix}{msg.strip()}"
+        summary_parts: list[str] = []
+        for key in ("local_label", "method_key", "method_version", "baseline_ref"):
+            val = details.get(key)
+            if isinstance(val, str) and val.strip():
+                summary_parts.append(f"{key}={val!r}")
+        if summary_parts:
+            return detail_path, f"{prefix}{error.code} ({', '.join(summary_parts)})"
+        return detail_path, None
+
     def _reject_completion_candidate(
         self,
         *,
@@ -3277,12 +3409,19 @@ class BundleStageWorker:
         candidate: dict[str, object],
         failure_code: str,
         detail_code: str,
-        feedback: tuple[str, ...] = (),
+        feedback: tuple[str, ...] | None = (),
     ) -> None:
+        from meta_research.idea_skill import _bound_feedback_item
+
         reject = (self._agent_runtime.reject_stage_local_candidate
                   if operation_name == "local" else self._agent_runtime.reject_stage_completion_candidate)
         source = ({"primary_draft_hash": run.primary_draft.draft_hash}
                   if operation_name == "local" else {})
+        bounded_feedback = tuple(
+            _bound_feedback_item(item)
+            for item in (feedback or ())
+            if isinstance(item, str) and item.strip()
+        )[:32]
         reject(
             **source,
             unit_ref=unit_ref,
@@ -3293,15 +3432,18 @@ class BundleStageWorker:
             candidate={"phase": operation_name, "result": candidate},
             reason_code=failure_code,
             detail_code=detail_code,
-            feedback=feedback or (
-                "Return a corrected structured completion that satisfies "
-                f"{detail_code}, then resubmit it in this Root Session.",
+            feedback=bounded_feedback or (
+                _bound_feedback_item(
+                    "Return a corrected structured completion that satisfies "
+                    f"{detail_code}, then resubmit it in this Root Session."
+                ),
             ),
         )
 
     def _correct_rolling_result(
         self, *, run, unit_ref, job_ref, operation_name, native_session_ref, detail_code,
         detail_path: str | None = None,
+        diagnostic: str | None = None,
     ) -> bool:
         """Correct a retained rolling output through its original Root Session."""
         self._agent_runtime.begin_provider_unit(
@@ -3315,6 +3457,7 @@ class BundleStageWorker:
                 native_session_ref=native_session_ref,
                 failure_code="bundle_review_result_contract_invalid", detail_code=detail_code,
                 detail_path=detail_path,
+                diagnostic=diagnostic,
             )
             self._observation = BundleObservation("ready") if corrected else BundleObservation("failure", detail_code)
             return corrected
@@ -3339,6 +3482,7 @@ class BundleStageWorker:
         failure_code: str,
         detail_code: str,
         detail_path: str | None = None,
+        diagnostic: str | None = None,
     ) -> bool:
         """Preserve the non-completion rolling-operation failure path."""
 
@@ -3358,17 +3502,20 @@ class BundleStageWorker:
             "failure_code": failure_code,
             "detail_code": detail_code,
         }
-        if detail_path is not None:
+        if detail_path is not None or diagnostic is not None:
             import inspect
 
             try:
                 params = inspect.signature(checkpoint_factory).parameters
             except (TypeError, ValueError):
                 params = {}
-            if "detail_path" in params or any(
+            accepts_kwargs = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
+            )
+            if detail_path is not None and ("detail_path" in params or accepts_kwargs):
                 checkpoint_kwargs["detail_path"] = detail_path
+            if diagnostic is not None and ("diagnostic" in params or accepts_kwargs):
+                checkpoint_kwargs["diagnostic"] = diagnostic
         checkpoint = checkpoint_factory(**checkpoint_kwargs)
         if not isinstance(checkpoint, dict):
             raise BundleSkillUnavailable(

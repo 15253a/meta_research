@@ -101,6 +101,23 @@ def assemble_strategy_update(value, plan_document, *, revision=None):
                 )
         else:
             candidate_wrapper["semantic_inputs"] = frozen
+        if "reference_baseline_refs" in candidate_wrapper:
+            raw_refs = candidate_wrapper["reference_baseline_refs"]
+            if raw_refs is None or raw_refs == []:
+                candidate_wrapper.pop("reference_baseline_refs", None)
+        if "organization_guidance" in candidate_wrapper:
+            raw_guidance = candidate_wrapper["organization_guidance"]
+            if (
+                isinstance(raw_guidance, dict)
+                and set(raw_guidance) == {"json_object"}
+                and isinstance(raw_guidance["json_object"], dict)
+            ):
+                raw_guidance = raw_guidance["json_object"]
+                candidate_wrapper["organization_guidance"] = raw_guidance
+            if raw_guidance is None or (
+                isinstance(raw_guidance, str) and not raw_guidance.strip()
+            ):
+                candidate_wrapper.pop("organization_guidance", None)
     return result
 
 

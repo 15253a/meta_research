@@ -263,10 +263,12 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
     r4 = _case("missing-reused-primary", _missing_reused_primary)
     assert r4.pending_code == "target_formal_reused_run_invalid"
 
-    def _primary_eval_mismatch(_runtime, auth, _handle, workspace, _ev):
+    def _primary_eval_mismatch(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["evaluations"][0]["evaluation_ref"] = auth.identities.evaluation_ref + "-foreign"
+        doc["formal_runs"][0]["evaluations"][0]["evaluation_ref"] = (
+            "evaluation_foreign_00000000000000000000000000000000"
+        )
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r5 = _case("primary-eval-mismatch", _primary_eval_mismatch)

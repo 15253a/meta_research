@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from copy import deepcopy
+import re
 from typing import cast
 
 from meta_research.owners.common import OwnerConflict, canonical_hash
@@ -400,7 +401,9 @@ def _assemble_selected_evidence_binding_list_with_remap(
     frozen_by_ref: dict[str, dict[str, object]] = {
         str(item["evidence_ref"]): target_adoption_binding(deepcopy(item))
         for item in frozen_catalog
-        if isinstance(item, dict) and _nonempty_str(item.get("evidence_ref"))
+        if isinstance(item, dict)
+        and _nonempty_str(item.get("evidence_ref"))
+        and item.get("source_kind") in (None, "TargetCommit")
     }
     normalized_entries: list[dict[str, object]] = []
     seen_refs: set[str] = set()
@@ -601,6 +604,19 @@ def _deduplicate_metric_result_bindings(
     return deduped
 
 
+_CANONICAL_TARGET_COMMIT_EVIDENCE_REF_RE = re.compile(r"^evidence_[0-9a-f]{32}$")
+_NON_TARGET_COMMIT_PREFIXES = (
+    "asset_version_",
+    "literature_snapshot_",
+    "reasoning_outcome_",
+    "human_response_",
+    "metric_result_",
+    "variant_run_",
+    "baseline_",
+    "evaluation_",
+)
+
+
 def _align_evidence_accounting(
     document: dict[str, object],
     bindings: Sequence[dict[str, object]],
@@ -608,38 +624,128 @@ def _align_evidence_accounting(
     frozen_catalog: Sequence[dict[str, object]],
     research_graph: object | None,
     quest_ref: str | None,
+    defer_unresolved_target_commits: bool = False,
 ) -> None:
     accounting = document.get("evidence_accounting")
     if not isinstance(accounting, list):
         return
     tc_by_ev: dict[str, str] = {}
+    ev_by_tc: dict[str, list[str]] = {}
+    non_tc_refs: set[str] = set()
+
+    def _register_tc_pair(ev: str, tc: str) -> None:
+        tc_by_ev[ev] = tc
+        bucket = ev_by_tc.setdefault(tc, [])
+        if ev not in bucket:
+            bucket.append(ev)
+
     for item in frozen_catalog:
-        if (
-            isinstance(item, dict)
-            and _nonempty_str(item.get("evidence_ref"))
-            and _nonempty_str(item.get("target_commit_root_ref"))
-        ):
-            tc_by_ev[cast(str, item["evidence_ref"])] = cast(
-                str, item["target_commit_root_ref"]
-            )
+        if not isinstance(item, dict):
+            continue
+        source_kind = item.get("source_kind")
+        if source_kind is not None and source_kind != "TargetCommit":
+            for key in ("evidence_ref", "source_ref", "asset_version_ref"):
+                val = item.get(key)
+                if _nonempty_str(val):
+                    non_tc_refs.add(cast(str, val))
+            continue
+        tc_root = item.get("target_commit_root_ref")
+        if not _nonempty_str(tc_root) and source_kind == "TargetCommit":
+            tc_root = item.get("source_ref")
+        if _nonempty_str(item.get("evidence_ref")) and _nonempty_str(tc_root):
+            _register_tc_pair(cast(str, item["evidence_ref"]), cast(str, tc_root))
+
     selected_tcs: list[tuple[str, str]] = []
     for entry in bindings:
+        if not isinstance(entry, dict):
+            continue
+        source_kind = entry.get("source_kind")
         if (
-            entry.get("source_kind") == "TargetCommit"
+            source_kind == "TargetCommit"
             and _nonempty_str(entry.get("evidence_ref"))
             and _nonempty_str(entry.get("source_ref"))
         ):
             ev = cast(str, entry["evidence_ref"])
             tc = cast(str, entry["source_ref"])
-            tc_by_ev[ev] = tc
+            _register_tc_pair(ev, tc)
             selected_tcs.append((ev, tc))
+        elif source_kind is not None and source_kind != "TargetCommit":
+            for key in ("evidence_ref", "source_ref"):
+                val = entry.get(key)
+                if _nonempty_str(val):
+                    non_tc_refs.add(cast(str, val))
+            src_binding = entry.get("source_binding")
+            if isinstance(src_binding, dict):
+                for key in ("asset_version_ref", "version_ref", "ref"):
+                    val = src_binding.get(key)
+                    if _nonempty_str(val):
+                        non_tc_refs.add(cast(str, val))
 
+    # First pass: reject known non-TargetCommit refs early, resolve raw target_commit_* refs,
+    # and collect evidence_* refs missing target_commit_ref.
+    catalog_query = (
+        getattr(research_graph, "query_plan_evidence_catalog", None)
+        if research_graph is not None and quest_ref
+        else None
+    )
     missing_lookup: set[str] = set()
-    for row in accounting:
-        if isinstance(row, dict) and _nonempty_str(row.get("evidence_ref")):
-            ev = cast(str, row["evidence_ref"])
-            if not _nonempty_str(row.get("target_commit_ref")) and ev not in tc_by_ev:
-                missing_lookup.add(ev)
+    for index, row in enumerate(accounting):
+        if not isinstance(row, dict) or not _nonempty_str(row.get("evidence_ref")):
+            continue
+        raw_ref = cast(str, row["evidence_ref"])
+        if raw_ref.startswith("target_commit_"):
+            matches = list(ev_by_tc.get(raw_ref, ()))
+            if not matches and callable(catalog_query):
+                try:
+                    _rev, catalog = catalog_query(
+                        quest_ref=quest_ref,
+                        target_commit_refs=(raw_ref,),
+                        current_only=True,
+                    )
+                except OwnerConflict as error:
+                    if error.code not in _TARGET_COMMIT_LOOKUP_CONFLICT_CODES:
+                        raise
+                    catalog = ()
+                for item in catalog:
+                    if (
+                        isinstance(item, dict)
+                        and _nonempty_str(item.get("evidence_ref"))
+                        and item.get("target_commit_root_ref") in (None, raw_ref)
+                    ):
+                        ev_candidate = cast(str, item["evidence_ref"])
+                        if ev_candidate not in matches:
+                            matches.append(ev_candidate)
+            if len(matches) == 1:
+                _register_tc_pair(matches[0], raw_ref)
+            elif len(matches) > 1 or not defer_unresolved_target_commits:
+                reason = (
+                    f"maps to {len(matches)} evidence items (ambiguous)"
+                    if len(matches) > 1
+                    else "does not resolve to a current TargetCommit evidence item in this Quest"
+                )
+                raise PlanContractError(
+                    "plan_evidence_accounting_invalid",
+                    diagnostic=(
+                        f"$.evidence_accounting[{index}].evidence_ref={raw_ref!r} is a raw "
+                        f"target_commit_* ref that {reason}; supply the exact 'evidence_<32hex>' "
+                        "evidence_ref from TargetCommit discovery/readback or remove the unknown entry."
+                    ),
+                )
+            continue
+        if raw_ref not in tc_by_ev and (
+            raw_ref in non_tc_refs or raw_ref.startswith(_NON_TARGET_COMMIT_PREFIXES)
+        ):
+            raise PlanContractError(
+                "plan_evidence_accounting_invalid",
+                diagnostic=(
+                    f"$.evidence_accounting[{index}].evidence_ref={raw_ref!r} is not a "
+                    "TargetCommit source; evidence_accounting only tracks TargetCommit sources. "
+                    "Remove this entry from evidence_accounting."
+                ),
+            )
+        if not _nonempty_str(row.get("target_commit_ref")) and raw_ref not in tc_by_ev:
+            missing_lookup.add(raw_ref)
+
     if missing_lookup and research_graph is not None and quest_ref:
         resolved = _resolve_target_commit_bindings(
             research_graph,
@@ -649,23 +755,50 @@ def _align_evidence_accounting(
         )
         for ev, binding in resolved.items():
             if _nonempty_str(binding.get("source_ref")):
-                tc_by_ev[ev] = cast(str, binding["source_ref"])
+                _register_tc_pair(ev, cast(str, binding["source_ref"]))
 
     selected_tc_by_ev = dict(selected_tcs)
     aligned: list[object] = []
     seen_ev: set[str] = set()
-    for row in accounting:
+    for index, row in enumerate(accounting):
         if not isinstance(row, dict):
             aligned.append(row)
             continue
         new_row = dict(row)
         ev = new_row.get("evidence_ref")
         if isinstance(ev, str):
+            if ev.startswith("target_commit_"):
+                matches = ev_by_tc.get(ev, ())
+                if len(matches) == 1:
+                    raw_tc = ev
+                    ev = matches[0]
+                    new_row["evidence_ref"] = ev
+                    new_row["target_commit_ref"] = raw_tc
             if ev in selected_tc_by_ev:
                 new_row["target_commit_ref"] = selected_tc_by_ev[ev]
                 new_row["status"] = "adopted"
             elif not _nonempty_str(new_row.get("target_commit_ref")) and ev in tc_by_ev:
                 new_row["target_commit_ref"] = tc_by_ev[ev]
+            elif (
+                ev.strip()
+                and not _nonempty_str(new_row.get("target_commit_ref"))
+                and ev not in tc_by_ev
+            ):
+                can_defer = defer_unresolved_target_commits and (
+                    ev.startswith("target_commit_")
+                    or bool(_CANONICAL_TARGET_COMMIT_EVIDENCE_REF_RE.fullmatch(ev))
+                )
+                if not can_defer:
+                    raise PlanContractError(
+                        "plan_evidence_accounting_invalid",
+                        diagnostic=(
+                            f"$.evidence_accounting[{index}].evidence_ref={ev!r} is not a "
+                            "known TargetCommit evidence reference; evidence_accounting only "
+                            "tracks TargetCommit sources (use an authorized TargetCommit "
+                            "evidence_ref or target_commit_* ref, or remove non-TargetCommit "
+                            "references)."
+                        ),
+                    )
             seen_ev.add(ev)
         aligned.append(new_row)
 

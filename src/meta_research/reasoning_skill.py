@@ -5,7 +5,11 @@ from meta_research.root_resident_mcp import RootResidentMcpError
 from meta_research.resource_preparation import resource_preparation, prepared_resource
 from meta_research.native_guidance import native_guidance_operation
 
-from meta_research.idea_skill import stage_operation_input, stage_replacement_prompt
+from meta_research.idea_skill import (
+    stage_operation_input,
+    stage_provider_correction_prompt,
+    stage_replacement_prompt,
+)
 from meta_research.context_presentation import stage_context_json, stage_position_prompt, STAGE_CONTEXT_DELIVERY_GUIDANCE
 
 from copy import deepcopy
@@ -27,6 +31,9 @@ from meta_research.harness import (
 from meta_research.idea_skill import (
     IdeaSkillUnavailable,
     ProviderTransportLimits,
+    _CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY,
+    _CODEX_TRANSPORT_DECODE_FAILURE_KEY,
+    _CODEX_TRANSPORT_DECODE_PATH_KEY,
     _DISABLED_CODEX_FEATURES,
     _compile_codex_output_schema,
     _codex_harness_manifest,
@@ -66,6 +73,7 @@ from meta_research.reasoning_contract import (
     REASONING_STAGE_OUTPUT_SCHEMA_REF,
     REASONING_SUCCESSOR_ENTRY_STAGES,
     SCIENTIFIC_OUTCOME_SCHEMA_REF,
+    VALID_CITATION_KINDS,
     ReasoningContractError,
     assemble_reasoning_authoritative_metadata,
     bind_autonomous_checkpoint_outcome_ref,
@@ -243,6 +251,7 @@ class ReasoningSkillRequest:
     replayable_primary_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = ()
     rg_overview: dict[str, object] | None = None
+    provider_feedback: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -902,12 +911,23 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         diagnostic: str | None = None,
         rejected_candidate: dict[str, object] | None = None,
     ) -> ReasoningSkillUnavailable:
-        contract_error = ReasoningContractError(detail_code or failure_code)
-        effective_diagnostic = (
-            diagnostic
-            if diagnostic is not None
-            else (contract_error.diagnostic if rejected_candidate is not None else None)
+        is_decode_failure = (
+            isinstance(rejected_candidate, dict)
+            and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in rejected_candidate
         )
+        contract_error = ReasoningContractError(detail_code or failure_code)
+        if diagnostic is not None:
+            effective_diagnostic: str | None = diagnostic
+        elif is_decode_failure and isinstance(
+            rejected_candidate.get(_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY), str
+        ):
+            effective_diagnostic = cast(
+                str, rejected_candidate[_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY]
+            )
+        elif rejected_candidate is not None:
+            effective_diagnostic = contract_error.diagnostic
+        else:
+            effective_diagnostic = None
         return super()._sealed_result_failure(
             job_ref=job_ref,
             operation_name=operation_name,
@@ -927,6 +947,28 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         operation_name: str,
         native_session_ref: str,
     ) -> dict[str, object]:
+        if isinstance(output, dict) and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in output:
+            raise self._sealed_result_failure(
+                job_ref=request.job_ref,
+                operation_name=operation_name,
+                native_session_ref=native_session_ref,
+                failure_code=self._transport_contract_failure_code(operation_name),
+                detail_code=str(
+                    output.get(_CODEX_TRANSPORT_DECODE_FAILURE_KEY)
+                    or "codex_json_object_transport_invalid"
+                ),
+                detail_path=(
+                    cast(str, output[_CODEX_TRANSPORT_DECODE_PATH_KEY])
+                    if isinstance(output.get(_CODEX_TRANSPORT_DECODE_PATH_KEY), str)
+                    else None
+                ),
+                diagnostic=(
+                    cast(str, output[_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY])
+                    if isinstance(output.get(_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY), str)
+                    else None
+                ),
+                rejected_candidate=output,
+            )
         try:
             assembled = _assemble_reasoning_output(request, output)
             outcome = assembled.get("scientific_outcome")
@@ -943,7 +985,8 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
                 operation_name=operation_name,
                 native_session_ref=native_session_ref,
                 failure_code=self._transport_contract_failure_code(operation_name),
-                detail_code=error.diagnostic,
+                detail_code=error.detail_code,
+                diagnostic=error.diagnostic,
                 rejected_candidate=output,
             ) from error
 
@@ -1208,6 +1251,7 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         if not reasoning_bindings_compatible(request.runtime_binding, self.runtime_binding()):
             raise ReasoningSkillUnavailable("reasoning_runtime_binding_drift")
         lineage = _owner_rejection_prompt(request)
+        provider_correction = stage_provider_correction_prompt(request.provider_feedback)
         completion_rejection_hint = _predecessor_completion_rejection_prompt(request)
         reuse_hints = _typed_skip_basis_candidates(request)
         reuse_hint_text = (
@@ -1237,7 +1281,7 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             f"{reuse_hint_text}"
             "不得自称接纳内容或领域语义、自建 Question/Cycle、关闭 Quest 或签发 StageCommit。"
             "不得在此 managed root Session 内创建第二个顶层 supervisor 或 Session。"
-            f"{lineage}{completion_rejection_hint}\n"
+            f"{lineage}{provider_correction}{completion_rejection_hint}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"run_ref={request.run_ref}\n"
             f"attempt_ref={request.attempt_ref}\n"
@@ -1259,7 +1303,7 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "reasoning") +
             "继续当前原生会话的 Reasoning 工作。处理本次反馈，交回完整候选。\n"
-            f"{lineage}{completion_rejection_hint}"
+            f"{lineage}{provider_correction}{completion_rejection_hint}"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
             "如缺少完成本次修正所需的材料，沿此冻结引用定向补读。\n"
@@ -1310,7 +1354,15 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         try:
             validate_reasoning_skill_draft(request, draft)
         except ReasoningContractError as error:
-            raise ReasoningSkillUnavailable(error.args[0]) from error
+            raise self._sealed_result_failure(
+                job_ref=None,
+                operation_name="local",
+                native_session_ref=draft.primary_session_ref,
+                failure_code="reasoning_local_result_contract_invalid",
+                detail_code=error.detail_code,
+                diagnostic=error.diagnostic,
+                rejected_candidate=draft.draft,
+            ) from error
         final_output = draft.draft
         if (
             draft.draft.get("schema_ref")
@@ -1434,7 +1486,8 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         )
         feedback = (request.continuation_feedback if request.current_continuation_feedback is None
                     else request.current_continuation_feedback)
-        prompt += "completion_feedback=" + canonical_json(list(feedback)) + "\n"
+        provider_correction = stage_provider_correction_prompt(request.provider_feedback)
+        prompt += f"{provider_correction}completion_feedback={canonical_json(list(feedback))}\n"
         materials = {"checkpoint": checkpoint, "facts": facts, "summary": summary}
         for name, value in materials.items():
             if previous is None or name not in previous or previous[name] != value:
@@ -1463,7 +1516,15 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         try:
             validate_reasoning_deepfetch_decision(request, decision, facts)
         except (ReasoningContractError, ReasoningSkillContractError) as error:
-            raise self._sealed_result_failure(job_ref=request.job_ref, operation_name="autonomous-resume", native_session_ref=request.native_session_ref, failure_code="reasoning_review_result_contract_invalid", detail_code=error.diagnostic, rejected_candidate=decision) from error
+            raise self._sealed_result_failure(
+                job_ref=request.job_ref,
+                operation_name="autonomous-resume",
+                native_session_ref=request.native_session_ref,
+                failure_code="reasoning_review_result_contract_invalid",
+                detail_code=error.detail_code,
+                diagnostic=error.diagnostic,
+                rejected_candidate=decision,
+            ) from error
         return decision
 
     def resume_after_autonomous_creation(
@@ -1509,7 +1570,8 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         )
         feedback = (request.continuation_feedback if request.current_continuation_feedback is None
                     else request.current_continuation_feedback)
-        prompt += f"{lineage}\ncompletion_feedback={canonical_json(list(feedback))}\n"
+        provider_correction = stage_provider_correction_prompt(request.provider_feedback)
+        prompt += f"{lineage}{provider_correction}\ncompletion_feedback={canonical_json(list(feedback))}\n"
         materials = {"checkpoint": checkpoint, "creation_result": creation_result}
         for name, value in materials.items():
             if previous is None or name not in previous or previous[name] != value:
@@ -1541,12 +1603,24 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             or (reviewed.get("next_cycle_proposal") is None)
             == (reviewed.get("candidate_completion") is None)
         ):
+            is_decode_failure = (
+                isinstance(reviewed, dict)
+                and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in reviewed
+            )
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name="autonomous-resume",
                 native_session_ref=request.native_session_ref,
                 failure_code="reasoning_review_result_contract_invalid",
                 detail_code="codex_reasoning_review_invalid",
+                diagnostic=(
+                    None
+                    if is_decode_failure
+                    else (
+                        "Autonomous resume output must be {\"next_cycle_proposal\": ..., "
+                        "\"candidate_completion\": ...} with exactly one non-null transition."
+                    )
+                ),
                 rejected_candidate=reviewed,
             )
         base_outcome = deepcopy(
@@ -1574,6 +1648,10 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
                 native_session_ref=request.native_session_ref,
                 failure_code="reasoning_review_result_contract_invalid",
                 detail_code="codex_reasoning_review_invalid",
+                diagnostic=(
+                    "Assembled autonomous resume output must include a valid scientific_outcome "
+                    "and exactly one of next_cycle_proposal or candidate_completion."
+                ),
                 rejected_candidate=reviewed,
             )
         result = ReasoningSkillResult(
@@ -1930,7 +2008,10 @@ def _scientific_outcome_schema(
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "kind": text,
+            "kind": {
+                "type": "string",
+                "enum": list(VALID_CITATION_KINDS),
+            },
             "ref": text,
             "finding": {
                 "type": "string",

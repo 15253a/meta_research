@@ -26,6 +26,19 @@ def test_frozen_commit_artifact_versions_keep_exact_owner_custody(tmp_path, asse
         authority = graph.query_target_measurement_domain_authority(handle.target_ref)
         metrics = {key: 1.0 for key in authority.measurement_contract.protocol_version.required_metric_keys}
         document = {"schema_ref": authority.measurement_contract.result_schema_ref,
+            "baseline_forward_contract": {
+                "method_key": "test/accepted-baseline-prediction",
+                "method_version": "1",
+                "method_contract": {
+                    "schema_ref": "test/baseline-forward/v1",
+                    "input_role": "accepted baseline",
+                    "output_role": "frozen prediction",
+                },
+            },
+            "variant_recipe": {
+                "schema_ref": "test/variant-recipe/v1",
+                "semantic_delta": "fixture-primary-run",
+            },
             "metrics": metrics if assessed else {}, "result_disposition": "positive" if assessed else "uncertain",
             "formal_runs": [{"run_key": "upstream", "implementation_paths": ["implementation"],
                 "input_refs": [selected.version_ref], "checkpoint_paths": [], "artifact_paths": [],

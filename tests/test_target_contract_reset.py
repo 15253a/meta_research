@@ -100,10 +100,17 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
 
     from meta_research.target_execution_contract import main
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "implementation").mkdir(exist_ok=True)
     draft = tmp_path / "outputs/result.json"
     draft.parent.mkdir()
     value = {
         "metrics": {"effect": None, "summary_only": 2},
+        "baseline_forward_contract": {
+            "method_key": "test/contract-reset",
+            "method_version": "1",
+            "method_contract": {"scope": "unit-test"},
+        },
+        "variant_recipe": {"variant": "primary"},
         "formal_runs": [{"run_key": "metadata", "evaluations": [
             {"attempt_key": "directory", "metrics": {"extra": 0}},
         ]}],
@@ -299,6 +306,7 @@ def test_check_result_enforces_retained_product_attribution_and_exempts_declared
     from meta_research.target_execution_contract import main
 
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "implementation").mkdir(exist_ok=True)
     (tmp_path / "outputs/analysis").mkdir(parents=True)
     (tmp_path / "outputs/data").mkdir(parents=True)
     (tmp_path / "outputs/analysis/research-note.md").write_text("# Target Note\n", encoding="utf-8")
@@ -314,6 +322,12 @@ def test_check_result_enforces_retained_product_attribution_and_exempts_declared
 
     # Unattributed data + analysis products fail --check-result with exit 1.
     doc = {
+        "baseline_forward_contract": {
+            "method_key": "test/product-attribution",
+            "method_version": "1",
+            "method_contract": {"scope": "unit-test"},
+        },
+        "variant_recipe": {"variant": "primary"},
         "formal_runs": [{
             "run_key": "r1",
             "status": "executed",
@@ -333,3 +347,155 @@ def test_check_result_enforces_retained_product_attribution_and_exempts_declared
     draft.write_text(canonical_json(doc), encoding="utf-8")
     assert main(["--check-result", protocol]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "keys_match"
+
+
+def test_preflight_malformed_json_nested_impl_attribution_missing_impl_nondir_and_ckpt_role(tmp_path):
+    from meta_research.target_execution_contract import validate_target_result_draft_core
+
+    valid_forward = {
+        "method_key": "test/preflight-p1",
+        "method_version": "1",
+        "method_contract": {"scope": "unit-test"},
+    }
+
+    # P1 #8: Malformed status: [] and integer artifact_paths never raise TypeError; valid siblings still checked.
+    ws_malformed = tmp_path / "ws-malformed"
+    (ws_malformed / "implementation").mkdir(parents=True)
+    malformed_doc = {
+        "baseline_forward_contract": valid_forward,
+        "variant_recipe": {"v": 1},
+        "formal_runs": [
+            {"run_key": "bad-status", "status": [], "evaluations": [{"attempt_key": "e0", "status": [], "evaluation_attempt_ref": "ea:1"}]},
+            {"run_key": "bad-producer", "status": "executed", "artifact_paths": 123, "checkpoint_paths": 456, "evaluations": []},
+            {
+                "run_key": "consumer",
+                "status": "executed",
+                "local_inputs": [{"producer_run_key": "bad-producer", "artifact_path": "outputs/data/a.csv"}],
+                "evaluations": [],
+            },
+        ],
+    }
+    res_malformed = validate_target_result_draft_core(
+        malformed_doc, workspace_root=ws_malformed, check_metrics_against_protocol=True
+    )
+    codes_malformed = {issue.code for issue in res_malformed.issues}
+    assert "target_formal_local_input_ownership_invalid" in codes_malformed
+
+    # P1 #9: ["implementation", "implementation/v1"] collapses to {"implementation"}, allowing omitted sibling.
+    ws_nested = tmp_path / "ws-nested"
+    (ws_nested / "implementation" / "v1").mkdir(parents=True)
+    (ws_nested / "implementation" / "v1" / "run.py").write_text("print(1)\n", encoding="utf-8")
+    nested_doc = {
+        "baseline_forward_contract": valid_forward,
+        "variant_recipe": {"v": 1},
+        "formal_runs": [
+            {"run_key": "run-a", "implementation_paths": ["implementation", "implementation/v1"], "evaluations": []},
+            {"run_key": "run-b", "evaluations": []},
+        ],
+    }
+    res_nested = validate_target_result_draft_core(
+        nested_doc, workspace_root=ws_nested, check_metrics_against_protocol=True
+    )
+    assert res_nested.issues == ()
+
+    # P1 #10 Bug 1: Unattributed active run (even run-only) and per-run forward without per-run recipe are rejected.
+    unattr_doc = {"formal_runs": [{"run_key": "r-unattr", "evaluations": []}]}
+    res_unattr = validate_target_result_draft_core(
+        unattr_doc, workspace_root=ws_nested, check_metrics_against_protocol=True
+    )
+    assert any(issue.code == "target_formal_variant_declaration_invalid" for issue in res_unattr.issues)
+
+    # Top-level variant_recipe must NOT apply when per-run baseline_forward_contract is supplied.
+    partial_override_doc = {
+        "baseline_forward_contract": valid_forward,
+        "variant_recipe": {"v": "top"},
+        "formal_runs": [
+            {"run_key": "r-override", "baseline_forward_contract": valid_forward, "evaluations": []},
+        ],
+    }
+    res_partial = validate_target_result_draft_core(
+        partial_override_doc, workspace_root=ws_nested, check_metrics_against_protocol=True
+    )
+    assert any(issue.code == "target_formal_variant_declaration_invalid" for issue in res_partial.issues)
+
+    # P1 #10 Bug 2: Missing default implementation/ or regular file at implementation fails with target_root_artifact_missing.
+    ws_missing_impl = tmp_path / "ws-missing-impl"
+    ws_missing_impl.mkdir()
+    valid_min_doc = {
+        "baseline_forward_contract": valid_forward,
+        "variant_recipe": {"v": 1},
+        "formal_runs": [{"run_key": "r1", "evaluations": []}],
+    }
+    res_missing = validate_target_result_draft_core(
+        valid_min_doc, workspace_root=ws_missing_impl, check_metrics_against_protocol=True
+    )
+    assert any(issue.code == "target_root_artifact_missing" and issue.value == "implementation" for issue in res_missing.issues)
+
+    (ws_missing_impl / "implementation").write_text("not a dir\n", encoding="utf-8")
+    res_file_impl = validate_target_result_draft_core(
+        valid_min_doc, workspace_root=ws_missing_impl, check_metrics_against_protocol=True
+    )
+    assert any(issue.code == "target_root_artifact_missing" and issue.value == "implementation" for issue in res_file_impl.issues)
+
+    # P1 #10 Bug 3: Non-directory ancestor on implementation_paths or retained_artifacts reports clean issue.
+    ws_nondir = tmp_path / "ws-nondir"
+    (ws_nondir / "implementation").mkdir(parents=True)
+    (ws_nondir / "outputs" / "analysis").mkdir(parents=True)
+    (ws_nondir / "implementation" / "file.py").write_text("x = 1\n", encoding="utf-8")
+    (ws_nondir / "outputs" / "analysis" / "note.md").write_text("hi\n", encoding="utf-8")
+    nondir_doc = {
+        "baseline_forward_contract": valid_forward,
+        "variant_recipe": {"v": 1},
+        "formal_runs": [
+            {"run_key": "r1", "implementation_paths": ["implementation/file.py/sub"], "evaluations": []},
+        ],
+        "retained_artifacts": [
+            {"relative_path": "outputs/analysis/note.md/sub", "role": "analysis"},
+        ],
+    }
+    res_nondir = validate_target_result_draft_core(
+        nondir_doc, workspace_root=ws_nondir, check_metrics_against_protocol=True
+    )
+    nondir_issues = [i for i in res_nondir.issues if i.code == "target_root_artifact_type_unsupported"]
+    assert {i.value for i in nondir_issues} == {"implementation/file.py/sub", "outputs/analysis/note.md/sub"}
+    assert any("implementation/file.py" in i.detail for i in nondir_issues)
+    assert any("outputs/analysis/note.md" in i.detail for i in nondir_issues)
+
+    # P1 #11: Checkpoint child under outputs/checkpoints/ keeps role="checkpoint" despite parent retained as analysis,
+    # while exact-child override to analysis is still rejected.
+    ws_ckpt = tmp_path / "ws-ckpt"
+    (ws_ckpt / "implementation").mkdir(parents=True)
+    (ws_ckpt / "outputs" / "checkpoints" / "group").mkdir(parents=True)
+    (ws_ckpt / "outputs" / "checkpoints" / "group" / "model.pt").write_bytes(b"weights")
+    ckpt_parent_override_doc = {
+        "baseline_forward_contract": valid_forward,
+        "variant_recipe": {"v": 1},
+        "retained_artifacts": [
+            {"relative_path": "outputs/checkpoints/group", "role": "analysis"},
+        ],
+        "formal_runs": [
+            {
+                "run_key": "r1",
+                "checkpoint_paths": ["outputs/checkpoints/group/model.pt"],
+                "evaluations": [],
+            }
+        ],
+    }
+    res_ckpt_ok = validate_target_result_draft_core(
+        ckpt_parent_override_doc, workspace_root=ws_ckpt, check_metrics_against_protocol=True
+    )
+    assert res_ckpt_ok.issues == ()
+
+    ckpt_exact_override_doc = {
+        **ckpt_parent_override_doc,
+        "retained_artifacts": [
+            {"relative_path": "outputs/checkpoints/group/model.pt", "role": "analysis"},
+        ],
+    }
+    res_ckpt_bad = validate_target_result_draft_core(
+        ckpt_exact_override_doc, workspace_root=ws_ckpt, check_metrics_against_protocol=True
+    )
+    assert any(
+        i.code == "target_root_commit_domain_invalid" and i.path == "$.formal_runs[0].checkpoint_paths"
+        for i in res_ckpt_bad.issues
+    )

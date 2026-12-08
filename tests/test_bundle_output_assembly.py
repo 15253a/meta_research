@@ -31,6 +31,8 @@ def _compact(output):
     for wrapper in update.get("candidates", []):
         wrapper.pop("schema_ref", None)
         wrapper.pop("semantic_inputs", None)
+        wrapper.setdefault("reference_baseline_refs", [])
+        wrapper.setdefault("organization_guidance", None)
         cand = wrapper.get("candidate", {})
         cand.pop("measurement_unit_keys", None)
         cand.pop("held_fixed_bindings", None)

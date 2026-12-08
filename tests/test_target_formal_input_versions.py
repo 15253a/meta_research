@@ -116,6 +116,19 @@ def test_formal_run_uses_only_exact_admitted_input_version(tmp_path, assessed, u
         metrics = {key: 1.0 for key in authority.measurement_contract.protocol_version.required_metric_keys}
         input_ref = newer.version_ref if use_newer else selected.version_ref
         document = {"schema_ref": authority.measurement_contract.result_schema_ref,
+            "baseline_forward_contract": {
+                "method_key": "test/accepted-baseline-prediction",
+                "method_version": "1",
+                "method_contract": {
+                    "schema_ref": "test/baseline-forward/v1",
+                    "input_role": "accepted baseline",
+                    "output_role": "frozen prediction",
+                },
+            },
+            "variant_recipe": {
+                "schema_ref": "test/variant-recipe/v1",
+                "semantic_delta": "fixture-primary-run",
+            },
             "metrics": metrics if assessed else {}, "result_disposition": "positive" if assessed else "uncertain",
             "formal_runs": [{"run_key": "consume-original", "implementation_paths": ["implementation"],
                 "input_refs": [input_ref], "checkpoint_paths": [], "artifact_paths": [],

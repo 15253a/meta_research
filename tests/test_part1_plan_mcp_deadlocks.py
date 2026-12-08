@@ -474,6 +474,19 @@ def _dispatch_and_finalize_next_target(
         "metrics": metrics,
         "result_disposition": "positive",
         "schema_ref": authority.measurement_contract.result_schema_ref,
+        "baseline_forward_contract": {
+            "method_key": "test/accepted-baseline-prediction",
+            "method_version": "1",
+            "method_contract": {
+                "schema_ref": "test/baseline-forward/v1",
+                "input_role": "accepted baseline",
+                "output_role": "frozen prediction",
+            },
+        },
+        "variant_recipe": {
+            "schema_ref": "test/variant-recipe/v1",
+            "semantic_delta": "fixture-primary-run",
+        },
         "formal_runs": [
             {
                 "run_key": f"run_{ordinal}",

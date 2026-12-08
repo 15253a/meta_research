@@ -138,6 +138,19 @@ def _admitted_evidence_input(tmp_path, assessed):
                 "evaluations": [{"attempt_key": name + "-assessment", "metrics": metrics}] if assessed else []})
         (workspace / "outputs/result.json").write_text(canonical_json({
             "schema_ref": authority.measurement_contract.result_schema_ref,
+            "baseline_forward_contract": {
+                "method_key": "test/accepted-baseline-prediction",
+                "method_version": "1",
+                "method_contract": {
+                    "schema_ref": "test/baseline-forward/v1",
+                    "input_role": "accepted baseline",
+                    "output_role": "frozen prediction",
+                },
+            },
+            "variant_recipe": {
+                "schema_ref": "test/variant-recipe/v1",
+                "semantic_delta": "fixture-primary-run",
+            },
             "metrics": metrics if assessed else {}, "result_disposition": "positive" if assessed else "uncertain",
             "formal_runs": runs}))
         workspace_ref, _ = runtime.target_run_authorities.agent_runtime.resolve_target_workspace(
@@ -204,6 +217,19 @@ def test_selected_evidence_names_and_exact_asset_versions_complete_formal_run(tm
         metrics = {key: 1.0 for key in authority.measurement_contract.protocol_version.required_metric_keys}
         (workspace / "outputs/result.json").write_text(canonical_json({
             "schema_ref": authority.measurement_contract.result_schema_ref,
+            "baseline_forward_contract": {
+                "method_key": "test/accepted-baseline-prediction",
+                "method_version": "1",
+                "method_contract": {
+                    "schema_ref": "test/baseline-forward/v1",
+                    "input_role": "accepted baseline",
+                    "output_role": "frozen prediction",
+                },
+            },
+            "variant_recipe": {
+                "schema_ref": "test/variant-recipe/v1",
+                "semantic_delta": "fixture-primary-run",
+            },
             "metrics": metrics if assessed else {}, "result_disposition": "positive" if assessed else "uncertain",
             "formal_runs": [{"run_key": "consume-frozen-input", "implementation_paths": ["implementation"],
                 "input_refs": refs, "checkpoint_paths": [], "artifact_paths": [],

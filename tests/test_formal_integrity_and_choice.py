@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict, canonical_json
+from meta_research.owners.research_graph import _get_or_create_target_measurement_identity
 from meta_research.target_commit_evidence import TargetCommitEvidenceCatalog
 from test_formal_cross_baseline import _register_method
 from test_open_evidence_eligibility import _accept_unmeasured, _quest_ref
@@ -17,9 +18,28 @@ def test_primary_may_explicitly_select_an_existing_cross_baseline_variant(tmp_pa
     runtime,lifecycle,memory,authority,handle,workspace,evidence = _root_finalizer_fixture(tmp_path)
     try:
         with runtime._database.write() as connection:
+            initial_baseline, initial_variant = _register_method(
+                connection,
+                {'method_key':'initial','method_version':'1','method_contract':{'purpose':'prior baseline method'}},
+                {'method':'initial'},
+                accepted_at=1.0,
+            )
+            initial_evaluation, _created = _get_or_create_target_measurement_identity(
+                connection,
+                table='rg_evaluations',
+                ref_column='evaluation_ref',
+                ref_prefix='evaluation',
+                natural={
+                    'variant_ref': initial_variant,
+                    'protocol_version_ref': authority.identities.protocol_version_ref,
+                },
+                immutable={},
+                insert_only={'accepted_at': 1.0},
+            )
             baseline,variant = _register_method(connection,
                 {'method_key':'alternative','method_version':'1','method_contract':{'purpose':'different actual method'}},
-                {'method':'count'})
+                {'method':'count'},
+                accepted_at=2.0)
         path=workspace/'outputs/result.json'; doc=json.loads(path.read_text())
         doc['formal_runs']=[{'run_key':'selected','variant_ref':variant,
             'evaluations':[{'attempt_key':'actual','metrics':doc['metrics']}] if evaluated else []}]
@@ -34,13 +54,20 @@ def test_primary_may_explicitly_select_an_existing_cross_baseline_variant(tmp_pa
         while page['next_offset'] is not None:
             page=graph.query_baselines(quest_ref=quest,limit=1,offset=page['next_offset'],query_revision=page['query_revision'])
             baselines.extend(page['items'])
-        assert baseline in {item['baseline_ref'] for item in baselines}
+        assert {initial_baseline, baseline} <= {item['baseline_ref'] for item in baselines}
         assert len(baselines)>=2
         selected=graph.query_baseline_variants(baseline,quest_ref=quest,variant_ref=variant)['items'][0]
         assert selected['recipe'] and any(run['variant_run_ref']==fact['variant_run_ref'] for run in selected['runs'])
         assert graph.query_formal_result_by_ref(fact['variant_run_ref'],quest_ref=quest)['variant_run']['variant_ref']==variant
         if evaluated:
-            assert fact['evaluation_attempt']['evaluation_ref'] != authority.identities.evaluation_ref
+            assert fact['evaluation_attempt']['evaluation_ref'] != initial_evaluation
+            with runtime._database.read() as connection:
+                evaluation = connection.execute(
+                    text('SELECT variant_ref, protocol_version_ref FROM rg_evaluations WHERE evaluation_ref = :ref'),
+                    {'ref': fact['evaluation_attempt']['evaluation_ref']},
+                ).mappings().one()
+            assert evaluation['variant_ref'] == variant
+            assert evaluation['protocol_version_ref'] == authority.identities.protocol_version_ref
         else:
             assert fact['evaluation_attempt'] is None
         assert _accept(runtime,lifecycle,memory,handle,evidence)[0]==accepted

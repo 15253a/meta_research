@@ -107,13 +107,18 @@ def test_run_can_declare_a_new_method_at_completion(tmp_path):
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         graph = runtime.owners.research_graph
         facts = {fact["run_key"]: fact for fact in graph.query_target_formal_results(handle.target_ref)}
+        primary_variant = facts["primary-work"]["variant_run"]["variant_ref"]
         audit_variant = facts["audit-work"]["variant_run"]["variant_ref"]
         with runtime._database.read() as connection:
+            primary_baseline = connection.execute(
+                text("SELECT baseline_ref FROM rg_experiment_variants WHERE variant_ref = :ref"),
+                {"ref": primary_variant},
+            ).scalar_one()
             row = connection.execute(text(
                 "SELECT b.baseline_ref, v.baseline_ref FROM rg_experiment_variants v "
                 "JOIN rg_experiment_baselines b USING (baseline_ref) WHERE v.variant_ref = :ref"),
                 {"ref": audit_variant}).mappings().one()
-            assert row["baseline_ref"] != authority.identities.baseline_ref
+            assert row["baseline_ref"] != primary_baseline
             method = connection.execute(text(
                 "SELECT method_key, method_version FROM rg_baseline_method_versions "
                 "WHERE baseline_ref = :ref"), {"ref": row["baseline_ref"]}).mappings().one()
@@ -149,13 +154,21 @@ def test_primary_run_may_declare_its_actual_variant_and_get_paired_evaluation(tm
         facts = graph.query_target_formal_results(handle.target_ref)
         assert len(facts) == 1
         fact = facts[0]
-        assert fact["variant_run"]["variant_ref"] != authority.identities.variant_ref
         # The evaluation pairs the declared Variant with the authority protocol.
         with runtime._database.read() as connection:
+            declared = connection.execute(text(
+                "SELECT v.variant_ref, v.recipe_json, m.method_key, m.method_version "
+                "FROM rg_experiment_variants v "
+                "JOIN rg_baseline_method_versions m ON m.baseline_ref = v.baseline_ref "
+                "WHERE v.variant_ref = :ref"),
+                {"ref": fact["variant_run"]["variant_ref"]}).mappings().one()
             evaluation = connection.execute(text(
                 "SELECT variant_ref, protocol_version_ref FROM rg_evaluations "
                 "WHERE evaluation_ref = :ref"),
                 {"ref": fact["evaluation_attempt"]["evaluation_ref"]}).mappings().one()
+        assert declared["method_key"] == NEW_METHOD_FORWARD["method_key"]
+        assert declared["method_version"] == NEW_METHOD_FORWARD["method_version"]
+        assert json.loads(declared["recipe_json"]) == NEW_RECIPE
         assert evaluation["variant_ref"] == fact["variant_run"]["variant_ref"]
         assert evaluation["protocol_version_ref"] == authority.identities.protocol_version_ref
         assert fact["metric_result"]["metrics"] == metrics

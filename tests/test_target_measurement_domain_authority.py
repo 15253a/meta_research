@@ -139,11 +139,11 @@ def test_initial_authority_is_restart_safe_idempotent_and_pre_execution(
                 ),
             )
         assert _domain_counts(runtime) == {
-            "baseline": 1,
-            "variant": 1,
+            "baseline": 0,
+            "variant": 0,
             "protocol": 1,
             "version": 1,
-            "evaluation": 1,
+            "evaluation": 0,
             "variant_run": 0,
             "evaluation_attempt": 0,
             "authority": 1,

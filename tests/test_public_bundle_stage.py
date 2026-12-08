@@ -161,19 +161,6 @@ def _formal_candidate(
             "schema_ref": MEASUREMENT_CONTRACT_CANDIDATE_SCHEMA_REF,
             "experiment_keys": [experiment_key],
             "measurement_unit_key": cell,
-            "baseline_forward_contract": {
-                "method_key": "test/accepted-baseline-prediction",
-                "method_version": "1",
-                "method_contract": {
-                    "schema_ref": "test/baseline-forward/v1",
-                    "input_role": "accepted baseline",
-                    "output_role": "frozen prediction",
-                },
-            },
-            "variant_recipe": {
-                "schema_ref": "test/variant-recipe/v1",
-                "semantic_delta": semantic["semantic_delta"],
-            },
             "evaluation_protocol_lineage": {
                 "schema_ref": "test/evaluation-protocol-lineage/v1",
                 "family_ref": f"protocol-family:{label}",
@@ -961,6 +948,19 @@ def _finalize_target_root(runtime, launch, handle, attempt_generation):
         "metrics": metrics,
         "result_disposition": "positive",
         "schema_ref": authority.measurement_contract.result_schema_ref,
+        "baseline_forward_contract": {
+            "method_key": "test/accepted-baseline-prediction",
+            "method_version": "1",
+            "method_contract": {
+                "schema_ref": "test/baseline-forward/v1",
+                "input_role": "accepted baseline",
+                "output_role": "frozen prediction",
+            },
+        },
+        "variant_recipe": {
+            "schema_ref": "test/variant-recipe/v1",
+            "semantic_delta": f"delta:{authority.target_ref}",
+        },
     }
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(result_document), encoding="utf-8"

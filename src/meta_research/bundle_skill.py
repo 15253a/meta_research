@@ -66,6 +66,9 @@ from meta_research.idea_skill import (
     IdeaSkillUnavailable,
     ProviderTransportLimits,
     _CODEX_JSON_OBJECT_STRING_MARKER,
+    _CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY,
+    _CODEX_TRANSPORT_DECODE_FAILURE_KEY,
+    _CODEX_TRANSPORT_DECODE_PATH_KEY,
     _DISABLED_CODEX_FEATURES,
     _compile_codex_output_schema,
     _codex_harness_manifest,
@@ -95,6 +98,110 @@ BundleSkillUnavailable = IdeaSkillUnavailable
 
 class RecoverableBundleSkillCandidateError(BundleSkillContractError):
     """A completed Bundle candidate failed its content/result contract."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        detail_path: str | None = None,
+        diagnostic: str | None = None,
+    ) -> None:
+        super().__init__(code if code is not None else message)
+        self.code: str = code if code is not None else str(self)
+        self.detail_path: str | None = detail_path
+        self.diagnostic: str | None = (
+            diagnostic
+            if diagnostic is not None
+            else (message if message != self.code else None)
+        )
+
+
+def _error_detail_fields(
+    error: BaseException,
+) -> tuple[str, str | None, str | None]:
+    cause = error.__cause__
+    raw_code = getattr(error, "code", None)
+    if not isinstance(raw_code, str) or not raw_code.strip():
+        cause_code = getattr(cause, "code", None)
+        raw_code = (
+            cause_code
+            if isinstance(cause_code, str) and cause_code.strip()
+            else str(error)
+        )
+    detail_path = getattr(error, "detail_path", None)
+    if not (isinstance(detail_path, str) and detail_path.strip()):
+        detail_path = getattr(cause, "detail_path", None)
+    diagnostic = getattr(error, "diagnostic", None)
+    if not (isinstance(diagnostic, str) and diagnostic.strip()):
+        diagnostic = getattr(cause, "diagnostic", None)
+    if not (isinstance(diagnostic, str) and diagnostic.strip()):
+        feedback = getattr(error, "rejected_feedback", None) or getattr(
+            cause, "rejected_feedback", None
+        )
+        if isinstance(feedback, (tuple, list)):
+            joined = "; ".join(
+                item.strip()
+                for item in feedback
+                if isinstance(item, str) and item.strip()
+            )
+            if joined:
+                diagnostic = joined
+    return (
+        raw_code.strip(),
+        detail_path.strip()
+        if isinstance(detail_path, str) and detail_path.strip()
+        else None,
+        diagnostic.strip()
+        if isinstance(diagnostic, str) and diagnostic.strip()
+        else None,
+    )
+
+
+def _bundle_contract_error_from(
+    error: BaseException,
+    *,
+    recoverable: bool = False,
+) -> BundleSkillContractError:
+    detail_code, detail_path, diagnostic = _error_detail_fields(error)
+    if recoverable:
+        return RecoverableBundleSkillCandidateError(
+            detail_code,
+            code=detail_code,
+            detail_path=detail_path,
+            diagnostic=diagnostic,
+        )
+    wrapped = BundleSkillContractError(detail_code)
+    wrapped.code = detail_code
+    wrapped.detail_path = detail_path
+    wrapped.diagnostic = diagnostic
+    return wrapped
+
+
+def _extract_transport_decode_failure(
+    output: object,
+) -> tuple[str, str | None, str | None] | None:
+    if not isinstance(output, dict):
+        return None
+    raw_code = output.get(_CODEX_TRANSPORT_DECODE_FAILURE_KEY)
+    if not isinstance(raw_code, str) or not raw_code.strip():
+        return None
+    raw_path = (
+        output.get(_CODEX_TRANSPORT_DECODE_PATH_KEY)
+        or output.get("detail_path")
+        or output.get("path")
+    )
+    raw_diag = (
+        output.get(_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY)
+        or output.get("diagnostic")
+        or output.get("message")
+        or output.get("reason")
+    )
+    return (
+        raw_code.strip(),
+        raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None,
+        raw_diag.strip() if isinstance(raw_diag, str) and raw_diag.strip() else None,
+    )
 BUNDLE_PROVIDER_TRANSPORT_LIMITS = ProviderTransportLimits(
     prompt_max_bytes=64 * 1024 * 1024,
     stream_max_bytes=64 * 1024 * 1024,
@@ -524,7 +631,7 @@ def validate_bundle_target_batch_result(
             completion_contract=completion,
         )
     except BundleTargetContractError as error:
-        raise BundleSkillContractError(str(error)) from error
+        raise _bundle_contract_error_from(error) from error
     current_specs: list[dict[str, object]] = []
     label_by_target_ref: dict[str, str] = {}
     for current in request.current_targets:
@@ -609,7 +716,7 @@ def validate_bundle_target_batch_result(
             accepted_labels=accepted_labels,
         )
     except BundleTargetContractError as error:
-        raise BundleSkillContractError(str(error)) from error
+        raise _bundle_contract_error_from(error) from error
     return canonical_hash(
         {
             "schema_ref": "meta-research/bundle-target-batch-result/v2",
@@ -673,9 +780,9 @@ def validate_bundle_skill_draft(
             return _validate_primary_replan_required(result.draft)
         raise BundleSkillContractError("bundle_skill_output_kind_invalid")
     except OwnerConflict as error:
-        raise RecoverableBundleSkillCandidateError(error.code) from error
+        raise _bundle_contract_error_from(error, recoverable=True) from error
     except BundleSkillContractError as error:
-        raise RecoverableBundleSkillCandidateError(str(error)) from error
+        raise _bundle_contract_error_from(error, recoverable=True) from error
 
 
 def validate_bundle_skill_result(
@@ -722,7 +829,7 @@ def validate_bundle_skill_result(
         )
         review_hash = canonical_hash(review)
     except BundleSkillContractError as error:
-        raise RecoverableBundleSkillCandidateError(str(error)) from error
+        raise _bundle_contract_error_from(error, recoverable=True) from error
     return draft_hash, final_hash, review_hash
 
 
@@ -1235,10 +1342,27 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         raise BundleSkillUnavailable("codex_operation_spool_invalid")
 
     def _terminal_contract_checkpoint(self, *, marker, operation_name, failure_code,
-            detail_code, verified_native_session_ref, detail_path: str | None = None):
-        checkpoint = super()._terminal_contract_checkpoint(marker=marker,
-            operation_name=operation_name, failure_code=failure_code, detail_code=detail_code,
-            verified_native_session_ref=verified_native_session_ref, detail_path=detail_path)
+            detail_code, verified_native_session_ref, detail_path: str | None = None,
+            diagnostic: str | None = None):
+        try:
+            checkpoint = super()._terminal_contract_checkpoint(
+                marker=marker,
+                operation_name=operation_name,
+                failure_code=failure_code,
+                detail_code=detail_code,
+                verified_native_session_ref=verified_native_session_ref,
+                detail_path=detail_path,
+                diagnostic=diagnostic,
+            )
+        except TypeError:
+            checkpoint = super()._terminal_contract_checkpoint(
+                marker=marker,
+                operation_name=operation_name,
+                failure_code=failure_code,
+                detail_code=detail_code,
+                verified_native_session_ref=verified_native_session_ref,
+                detail_path=detail_path,
+            )
         if (operation_name.startswith(("dispatch-", "target-batch-"))
                 and self._is_reconciliation_operation_name(operation_name)
                 and isinstance(verified_native_session_ref, str) and verified_native_session_ref):
@@ -1470,12 +1594,15 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 adapter_kind="codex_cli",
                 output_kind="replan_required",
             )
+        decode_failure = _extract_transport_decode_failure(output)
         raise self._sealed_result_failure(
             job_ref=request.job_ref,
             operation_name="primary",
             native_session_ref=session_ref,
             failure_code="bundle_primary_result_contract_invalid",
             detail_code="codex_bundle_primary_invalid",
+            detail_path=None if decode_failure is None else decode_failure[1],
+            diagnostic=None if decode_failure is None else decode_failure[2],
             rejected_candidate=output,
         )
 
@@ -1608,12 +1735,21 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             checkpoint_session = session_ref or request.native_session_ref
             if checkpoint_session is None:
                 raise BundleSkillUnavailable(str(error)) from error
+            detail_code, detail_path, diagnostic = _error_detail_fields(error)
+            decode_failure = _extract_transport_decode_failure(output)
+            if decode_failure is not None:
+                if detail_path is None:
+                    detail_path = decode_failure[1]
+                if diagnostic is None:
+                    diagnostic = decode_failure[2]
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name=operation_name,
                 native_session_ref=checkpoint_session,
                 failure_code="bundle_review_result_contract_invalid",
-                detail_code=str(error),
+                detail_code=detail_code,
+                detail_path=detail_path,
+                diagnostic=diagnostic,
             ) from error
         return result
 
@@ -1762,12 +1898,15 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             checkpoint_session = session_ref or request.native_session_ref
             if checkpoint_session is None:
                 raise BundleSkillUnavailable("codex_bundle_target_batch_invalid")
+            decode_failure = _extract_transport_decode_failure(output)
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name=operation_name,
                 native_session_ref=checkpoint_session,
                 failure_code="bundle_review_result_contract_invalid",
                 detail_code="codex_bundle_target_batch_invalid",
+                detail_path=None if decode_failure is None else decode_failure[1],
+                diagnostic=None if decode_failure is None else decode_failure[2],
             )
         from meta_research.bundle_output_assembly import assemble_strategy_update
         from meta_research.bundle_target_contract import BundleTargetContractError
@@ -1800,16 +1939,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         try:
             validate_bundle_target_batch_result(request, result)
         except BundleSkillContractError as error:
-            cause = error.__cause__
-            detail_code = (
-                cause.code if isinstance(cause, BundleTargetContractError) else str(error)
-            )
-            detail_path = (
-                cause.detail_path if isinstance(cause, BundleTargetContractError) else None
-            )
-            diagnostic = (
-                cause.diagnostic if isinstance(cause, BundleTargetContractError) else None
-            )
+            detail_code, detail_path, diagnostic = _error_detail_fields(error)
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name=operation_name,
@@ -1829,18 +1959,28 @@ def _bundle_output_assembly_prompt() -> str:
 def _provider_correction_prompt(feedback: dict[str, object] | None) -> str:
     if not feedback:
         return ""
+    extra_lines: list[str] = []
+    detail_path = feedback.get("detail_path")
+    if isinstance(detail_path, str) and detail_path.strip():
+        extra_lines.append(f"detail_path={detail_path.strip()}")
+    diagnostic = feedback.get("diagnostic")
+    if isinstance(diagnostic, str) and diagnostic.strip():
+        extra_lines.append(f"diagnostic={diagnostic.strip()}")
+    extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
     if feedback.get("detail_code") == "bundle_completion_synthesis_missing":
         return (
             "继续原 Bundle Root 的 native Session，根据当前冻结 Plan 和正式接纳的 Target 结果重新判断。"
             "原决定和实验结果保持原样；不要重复已完成的 Target。按照 Owner 反馈，"
             "提交完整 notes 与正常收尾。\n"
             f"provider_correction_feedback={canonical_json(feedback)}"
+            f"{extra_block}"
         )
     return (
         "上一份输出未被接纳。继续当前 native Session，结合保留的上一份输出和下列 "
         "Owner 反馈作局部修正，保留已接纳的 Target/Commit 与冻结研究合同。"
         "修复事实或引用，不通过改称已完成来避开失败。\n"
         f"provider_correction_feedback={canonical_json(feedback)}"
+        f"{extra_block}"
     )
 
 
@@ -2169,7 +2309,7 @@ def _formal_strategy_update_schema(
 
 
 def _formal_target_candidate_schema(
-    request: BundleSkillRequest | BundleTargetBatchRequest,
+    request: BundleSkillRequest | BundleTargetBatchRequest | None = None,
 ) -> dict[str, object]:
     del request
     text = _ref_schema()
@@ -2213,11 +2353,19 @@ def _formal_target_candidate_schema(
             },
             "measurement_contract": _measurement_contract_schema(),
             "risk_class": {"type": "string", "enum": ["normal", "high"]},
+            "reference_baseline_refs": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 96},
+                "maxItems": 32,
+            },
+            "organization_guidance": _organization_guidance_schema(),
         },
         "required": [
             "candidate",
             "measurement_contract",
             "risk_class",
+            "reference_baseline_refs",
+            "organization_guidance",
         ],
     }
 
@@ -2227,15 +2375,11 @@ def _measurement_contract_schema() -> dict[str, object]:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "baseline_forward_contract": _domain_document_schema(),
-            "variant_recipe": _domain_document_schema(),
             "evaluation_protocol_lineage": _domain_document_schema(),
             "protocol_version": _protocol_version_candidate_schema(),
             "result_schema": _domain_document_schema(),
         },
         "required": [
-            "baseline_forward_contract",
-            "variant_recipe",
             "evaluation_protocol_lineage",
             "protocol_version",
             "result_schema",
@@ -2325,6 +2469,32 @@ def _domain_document_schema() -> dict[str, object]:
             "max_serialized_bytes": BUNDLE_ROOT_MAX_SERIALIZED_BYTES,
             "max_string_bytes": BUNDLE_PROJECTION_STRING_MAX_UTF8_BYTES,
         }
+    }
+
+
+def _organization_guidance_schema() -> dict[str, object]:
+    return {
+        "anyOf": [
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "json_object": {
+                        _CODEX_JSON_OBJECT_STRING_MARKER: {
+                            "max_collection_items": BUNDLE_PROJECTION_MAX_TUPLE_ITEMS,
+                            "max_depth": 64,
+                            "max_integer_abs": BUNDLE_CANONICAL_INTEGER_MAX_ABS,
+                            "max_nodes": BUNDLE_ROOT_MAX_NODES,
+                            "max_serialized_bytes": BUNDLE_ROOT_MAX_SERIALIZED_BYTES,
+                            "max_string_bytes": BUNDLE_ROOT_MAX_SERIALIZED_BYTES,
+                        }
+                    }
+                },
+                "required": ["json_object"],
+            },
+            {"type": "string"},
+            {"type": "null"},
+        ]
     }
 
 

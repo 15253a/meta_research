@@ -131,8 +131,13 @@ def test_rg_baseline_seven_layer_branch_match_matched_hits_read_query_and_time_n
 
         graph = runtime.owners.research_graph
         quest = graph.query_target_graph(authority.stage_request_ref).quest_ref
-        target_baseline = authority.identities.baseline_ref
-        target_variant = authority.identities.variant_ref
+        facts = graph.query_target_formal_results(handle.target_ref)
+        target_variant = facts[0]["variant_run"]["variant_ref"]
+        with runtime._database.read() as connection:
+            target_baseline = connection.execute(
+                text("SELECT baseline_ref FROM rg_experiment_variants WHERE variant_ref = :ref"),
+                {"ref": target_variant},
+            ).scalar_one()
 
         # Seed a Cycle 1 foundational baseline (accepted_at=1.0) vs a Cycle 20 newer noisy baseline (accepted_at=9999.0)
         early_b = _baseline(
@@ -1755,7 +1760,12 @@ def test_patch_baselines_read_runs_revision_detects_newly_attached_manifest(tmp_
 
         graph = runtime.owners.research_graph
         quest = graph.query_target_graph(authority.stage_request_ref).quest_ref
-        target_baseline = authority.identities.baseline_ref
+        facts = graph.query_target_formal_results(handle.target_ref)
+        with runtime._database.read() as connection:
+            target_baseline = connection.execute(
+                text("SELECT baseline_ref FROM rg_experiment_variants WHERE variant_ref = :ref"),
+                {"ref": facts[0]["variant_run"]["variant_ref"]},
+            ).scalar_one()
 
         with graph._database.write() as conn:
             saved_link = conn.execute(

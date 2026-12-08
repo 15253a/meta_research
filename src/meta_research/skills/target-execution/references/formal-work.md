@@ -1,7 +1,9 @@
 # 正式工作交接
 
+Bundle 派发 Target 时仅冻结评价协议（`measurement_contract`），并可在 `research_context` 中附带可选的 `reference_baselines`（RG 展开的参考基线摘要与只读 reader）与 `organization_guidance`（自由组织建议）；这两项**仅供软引导**，Target 可按实测与科研判断自由拆分、合并或调整 Run，无需声明偏离。真实的 `Baseline / Variant` 归属由 Target 在 `outputs/result.json` 中按实际执行声明。
+
 Target 统一在 `outputs/result.json` 交接工作，呈现互斥二选一结构：
-- **正常产出分支**：非空 `formal_runs`（`formal_runs: []` 或 `null` 均被拒收）+ 可选 `retained_artifacts` + 对称三类候选（`dataset_candidates`、`environment_candidates`、`literature_candidates`）。
+- **正常产出分支**：可选顶层 `baseline_forward_contract` + 非空 `formal_runs`（`formal_runs: []` 或 `null` 均被拒收）+ 可选 `retained_artifacts` + 对称三类候选（`dataset_candidates`、`environment_candidates`、`literature_candidates`）。
 - **科学障碍分支（`semantic_barrier`）**：仅当确认存在科学前提障碍导致零 Run 可行时提交 `{ "semantic_barrier": { "reason": "...", "attempted_work": "...", "evidence_refs": [...], "required_changes": [...] } }`，与 `formal_runs`、`metrics` 及三类候选严格互斥。
 
 ## 实际 Run、评价（含定性）与留存角色
@@ -24,9 +26,19 @@ Target 整体说明保留在 `outputs/analysis/research-note.md`。常规产物�
 <!-- gate-c: target -->
 ```json
 {
+  "baseline_forward_contract": {
+    "method_key": "qualitative-literature-audit",
+    "method_version": "v1",
+    "method_contract": {
+      "procedure": "Verify primary paper scope boundary and check for conflicting results."
+    }
+  },
   "formal_runs": [
     {
       "run_key": "lit-audit-1",
+      "variant_recipe": {
+        "scope": "primary-paper-check"
+      },
       "status": "executed",
       "artifact_paths": ["outputs/literature/sample-paper.txt"],
       "checkpoint_paths": [],
@@ -60,9 +72,13 @@ Target 整体说明保留在 `outputs/analysis/research-note.md`。常规产物�
 
 ## 方法与既有工作复用
 
-Run 可选 `variant_ref`、`baseline_forward_contract`、`variant_recipe`、`variant_run_ref`、`input_refs`、`local_inputs`、`implementation_paths`、`checkpoint_paths`、`checkpoint_role_refs`、`checkpoint_version_refs`、`artifact_paths`：
-- 声明新方法时 `baseline_forward_contract`（`baseline_ref` 或 `method_key`/`method_version`/`method_contract`）须配对 `variant_recipe`，且不可与 `variant_ref`/`variant_run_ref` 并用；
-- `evaluation_ref`（指向精确 Variant × Protocol 配对）与 `evaluation_attempt_ref` + `metric_result_ref`（复用已接纳评价）严格分离。
+Target 对每条 Run 负责真实的 `Baseline / Variant` 归属（Bundle 不再预登记 Baseline/Variant）。Run 可选 `variant_ref`、`baseline_forward_contract`、`variant_recipe`、`variant_run_ref`、`input_refs`、`local_inputs`、`implementation_paths`、`checkpoint_paths`、`checkpoint_role_refs`、`checkpoint_version_refs`、`artifact_paths`：
+- **三种合法归属写法**（每条 Run 须明确其一）：
+  1. **顶层共享 `baseline_forward_contract` + 逐 Run `variant_recipe`**：多条消融/对照 Run 属于同一 Baseline 时，把 `baseline_forward_contract` 放在 `outputs/result.json` 顶层即可，避免在每条 Run 中重复抄写；单条 Run 仍可声明自己的 `baseline_forward_contract` 覆盖顶层默认值；
+  2. **逐 Run `baseline_forward_contract` + `variant_recipe`**：单条 Run 独立声明其所属 Baseline 与变体配方；
+  3. **直接复用既有 `variant_ref` 或 `variant_run_ref`**：复用精确 Variant 或已执行的 VariantRun，且不可与 `baseline_forward_contract` / `variant_recipe` 并用。
+- **复用已登记 Baseline 可省略 `method_contract`**：声明新方法版本时填写 `{"method_key": "...", "method_version": "...", "method_contract": {...}}`；若复用当前 Quest 中已登记的 `baseline_ref`（`{"baseline_ref": "..."}`）或已登记的 `(method_key, method_version)`（`{"method_key": "...", "method_version": "..."}`），**可直接省略 `method_contract`**，系统自动绑定已登记的方法合同（若显式传入 `method_contract`，则须与已登记内容完全一致）。
+- **复用已接纳评价（单键 `evaluation_attempt_ref` 省略 `metrics`）**：`evaluation_ref`（指向精确 Variant × Protocol 配对）与 `evaluation_attempt_ref`（复用已接纳的历史评价尝试）严格分离。通过 `evaluation_attempt_ref` 复用已接纳评价时，**建议直接省略 `metrics`**——系统单键自动从 RG 回填已接纳的 `metrics`、`metric_result_ref`、`variant_run_ref` 与 `evaluation_ref`；若显式传入 `metrics`，则必须与历史已接纳的 `MetricResult` 规范等价，否则 RG 以 `target_formal_reused_evaluation_invalid` 拒收。
 
 ## 实现快照、状态与局部输入
 

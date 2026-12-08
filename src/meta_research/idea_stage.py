@@ -547,6 +547,9 @@ class IdeaStageWorker:
             current_question_ref=current.question.question_ref,
             human_collaboration=self._human_collaboration,
         )
+        query_provider_feedback = getattr(
+            self._agent_runtime, "query_stage_provider_correction_feedback", None
+        )
         skill_request = IdeaSkillRequest(
             native_replacement_context=enrich_replacement_context_with_rg_rejection(
                 replacement_context,
@@ -598,6 +601,15 @@ class IdeaStageWorker:
             ),
             creation_understanding=creation_understanding,
             rg_overview=rg_overview,
+            provider_feedback=(
+                query_provider_feedback(
+                    run_ref=run.run_ref,
+                    attempt_ref=run.attempt_ref,
+                    fence_ref=run.fence_ref,
+                )
+                if callable(query_provider_feedback)
+                else None
+            ),
         )
         if run.primary_draft is None:
             try:
@@ -651,6 +663,8 @@ class IdeaStageWorker:
                             candidate=error.rejected_candidate,
                             failure_code=error.code,
                             detail_code=error.rejected_detail_code,
+                            feedback=error.rejected_feedback,
+                            diagnostic=error.diagnostic,
                         )
                         provider_safe = False
                         self._set_transient_error_from(error)
@@ -697,6 +711,7 @@ class IdeaStageWorker:
                         candidate=asdict(draft),
                         failure_code=failure_code,
                         detail_code=str(error),
+                        diagnostic=error.diagnostic,
                     )
                     provider_safe = False
                     self._transient_error = failure_code
@@ -761,6 +776,8 @@ class IdeaStageWorker:
                     candidate=error.rejected_candidate,
                     failure_code="idea_local_result_contract_invalid",
                     detail_code=error.rejected_detail_code,
+                    feedback=error.rejected_feedback,
+                    diagnostic=error.diagnostic,
                 )
                 self._transient_error = "idea_local_result_contract_invalid"
                 return _CycleStep(True)
@@ -779,6 +796,7 @@ class IdeaStageWorker:
                 candidate=asdict(result),
                 failure_code=failure_code,
                 detail_code=str(error),
+                diagnostic=error.diagnostic,
             )
             self._transient_error = failure_code
             return _CycleStep(True, provider_boundary_attempted=False)
@@ -834,11 +852,32 @@ class IdeaStageWorker:
         candidate: dict[str, object],
         failure_code: str,
         detail_code: str,
+        feedback: tuple[str, ...] = (),
+        diagnostic: str | None = None,
     ) -> None:
+        from meta_research.idea_skill import _bound_feedback_item
+
         reject = (self._agent_runtime.reject_stage_local_candidate
                   if operation_name == "local" else self._agent_runtime.reject_stage_completion_candidate)
         source = ({"primary_draft_hash": run.primary_draft.draft_hash}
                   if operation_name == "local" else {})
+        feedback_items: list[str] = []
+        for item in feedback:
+            if isinstance(item, str) and item.strip():
+                bounded = _bound_feedback_item(item)
+                if bounded not in feedback_items:
+                    feedback_items.append(bounded)
+        if isinstance(diagnostic, str) and diagnostic.strip():
+            bounded = _bound_feedback_item(diagnostic)
+            if bounded not in feedback_items:
+                feedback_items.append(bounded)
+        if not feedback_items:
+            feedback_items.append(
+                _bound_feedback_item(
+                    "Return a corrected structured completion that satisfies "
+                    f"{detail_code}, then resubmit it in this Root Session."
+                )
+            )
         reject(
             **source,
             unit_ref=run.primary_invocation.invocation_ref if operation_name == "local" else unit_ref,
@@ -849,10 +888,7 @@ class IdeaStageWorker:
             candidate={"phase": operation_name, "result": candidate},
             reason_code=failure_code,
             detail_code=detail_code,
-            feedback=(
-                "Return a corrected structured completion that satisfies "
-                f"{detail_code}, then resubmit it in this Root Session.",
-            ),
+            feedback=tuple(feedback_items[:32]),
         )
 
     def _accepted_facts(

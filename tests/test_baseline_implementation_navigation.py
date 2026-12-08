@@ -6,6 +6,8 @@ import io
 import shutil
 import zipfile
 
+from sqlalchemy import text
+
 from meta_research.research_content import research_content_operations
 from meta_research.semantic_mcp import SemanticMcpGateway
 from meta_research.semantic_owner_gateway import _baseline_operations, effects_reconcile_operation
@@ -62,7 +64,13 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
         call = _channel(runtime, quest)
         discovered = _accepted(call, "research_graph.baselines.page", query="primary")
         baseline = discovered["items"][0]["baseline_ref"]
-        assert baseline == authority.identities.baseline_ref
+        facts = graph.query_target_formal_results(handle.target_ref)
+        with runtime._database.read() as connection:
+            committed_baseline = connection.execute(
+                text("SELECT baseline_ref FROM rg_experiment_variants WHERE variant_ref = :ref"),
+                {"ref": facts[0]["variant_run"]["variant_ref"]},
+            ).scalar_one()
+        assert baseline == committed_baseline
         selected = _accepted(call, "research_graph.baselines.read", baseline_ref=baseline, relation="runs")
         runs = selected["result"]["reusable_entities"]
         run = runs["items"][0]

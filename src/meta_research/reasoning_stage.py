@@ -835,6 +835,7 @@ class ReasoningStageWorker:
                     candidate=error.rejected_candidate,
                     failure_code="reasoning_local_result_contract_invalid",
                     detail_code=error.rejected_detail_code,
+                    feedback=error.rejected_feedback or None,
                 )
                 self._transient_error = "reasoning_local_result_contract_invalid"
                 return _CycleStep(True)
@@ -949,6 +950,9 @@ class ReasoningStageWorker:
         predecessor_completion_rejection = self._predecessor_completion_rejection(
             request
         )
+        query_provider_feedback = getattr(
+            self._agent_runtime, "query_stage_provider_correction_feedback", None
+        )
         return ReasoningSkillRequest(
             native_replacement_context=enrich_replacement_context_with_rg_rejection(
                 replacement_context,
@@ -994,6 +998,15 @@ class ReasoningStageWorker:
             replayable_primary_attempts=replayable_primary_attempts,
             replayable_continuation_attempts=replayable_continuation_attempts,
             rg_overview=rg_overview,
+            provider_feedback=(
+                query_provider_feedback(
+                    run_ref=run.run_ref,
+                    attempt_ref=run.attempt_ref,
+                    fence_ref=run.fence_ref,
+                )
+                if callable(query_provider_feedback)
+                else None
+            ),
         )
 
     def _predecessor_completion_rejection(
@@ -1409,26 +1422,50 @@ class ReasoningStageWorker:
         candidate: dict[str, object],
         failure_code: str,
         detail_code: str,
-        feedback: tuple[str, ...] = (),
+        feedback: tuple[str, ...] | None = (),
         continuation_phase: str | None = None,
     ) -> None:
+        from meta_research.idea_skill import _bound_feedback_item
+
         diagnostic = ReasoningContractError(detail_code)
-        correction = tuple(
-            "Return a corrected structured completion that satisfies "
-            f"{detail}, then resubmit it in this Root Session."
-            for detail in (feedback or (diagnostic.diagnostic,))
+        raw_feedback = tuple(
+            item.strip()
+            for item in (feedback or ())
+            if isinstance(item, str) and item.strip()
         )
+        if raw_feedback:
+            correction = raw_feedback
+        elif diagnostic.diagnostic != diagnostic.detail_code:
+            correction = (diagnostic.diagnostic,)
+        else:
+            correction = (
+                "Return a corrected structured completion that satisfies "
+                f"{diagnostic.detail_code}, then resubmit it in this Root Session.",
+            )
         if continuation_phase is not None:
-            job_ref = self._agent_runtime.record_reasoning_continuation_rejection(checkpoint_ref=run.autonomous_checkpoint.checkpoint_ref, phase=continuation_phase, unit_ref=unit_ref, run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, native_session_ref=native_session_ref, candidate=candidate, failure_code=failure_code, detail_code=diagnostic.detail_code, feedback=correction)
+            bounded_continuation = tuple(
+                _bound_feedback_item(item) for item in correction[:32]
+            )
+            job_ref = self._agent_runtime.record_reasoning_continuation_rejection(
+                checkpoint_ref=run.autonomous_checkpoint.checkpoint_ref,
+                phase=continuation_phase,
+                unit_ref=unit_ref,
+                run_ref=run.run_ref,
+                attempt_ref=run.attempt_ref,
+                fence_ref=run.fence_ref,
+                native_session_ref=native_session_ref,
+                candidate=candidate,
+                failure_code=failure_code,
+                detail_code=diagnostic.detail_code,
+                feedback=bounded_continuation,
+            )
             self._finish_provider_job(job_ref)
             return
         rejected_candidate: dict[str, object] = {"phase": operation_name, "result": candidate}
         if len(correction) > 32 or any(len(item) > 4096 for item in correction):
             rejected_candidate["diagnostic_feedback"] = list(correction)
-            correction = (
-                f"Correct {diagnostic.detail_code} and resubmit in this Root Session. "
-                "The complete diagnostic is retained in this candidate and "
-                "will be delivered with the correction request.",
+            correction = tuple(
+                _bound_feedback_item(item) for item in correction[:32]
             )
         reject = (self._agent_runtime.reject_stage_local_candidate
                   if operation_name == "local" else self._agent_runtime.reject_stage_completion_candidate)

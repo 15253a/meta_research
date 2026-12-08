@@ -2301,7 +2301,7 @@ def _reuse_frozen_artifact(root: Path, ordinal: int, role: str,
     try:
         try:
             descriptor, info = _open_artifact_component(
-                pinned.descriptor, f"artifact-{ordinal:04d}"
+                pinned.descriptor, f"artifact-{ordinal:04d}", relative_path=relative_path
             )
         except OwnerConflict as error:
             if error.code == "target_root_artifact_missing":
@@ -2424,9 +2424,9 @@ def _freeze_streamed_artifact(descriptor: int, info: os.stat_result, ordinal: in
     directories: list[str] = []
     entries: list[dict[str, object]] = []
 
-    def copy_file(fd: int, before: os.stat_result, output: Path) -> tuple[str, int]:
+    def copy_file(fd: int, before: os.stat_result, output: Path, *, display_path: str = relative_path) -> tuple[str, int]:
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            raise DeclaredCandidateIssue("target_root_artifact_type_unsupported", "$artifact", relative_path)
+            raise DeclaredCandidateIssue("target_root_artifact_type_unsupported", "$artifact", display_path)
         digest = hashlib.sha256()
         size = 0
         os.lseek(fd, 0, os.SEEK_SET)
@@ -2455,15 +2455,16 @@ def _freeze_streamed_artifact(descriptor: int, info: os.stat_result, ordinal: in
         portable_names: set[str] = set()
         for name in sorted(os.listdir(fd)):
             path = prefix + "/" + name if prefix else name
+            full_rel = f"{relative_path}/{path}"
             portable_key = unicodedata.normalize("NFC", name).casefold()
             if portable_key in portable_names or not _valid_portable_asset_path(path):
-                raise DeclaredCandidateIssue("target_implementation_workspace_entry_unsupported", "$artifact", path)
+                raise DeclaredCandidateIssue("target_implementation_workspace_entry_unsupported", "$artifact", full_rel)
             portable_names.add(portable_key)
             try:
                 validate_bundle_relative_path(path)
             except TargetImplementationBundleError as error:
-                raise DeclaredCandidateIssue("target_implementation_workspace_entry_unsupported", "$artifact", path) from error
-            child, child_info = _open_artifact_component(fd, name)
+                raise DeclaredCandidateIssue("target_implementation_workspace_entry_unsupported", "$artifact", full_rel) from error
+            child, child_info = _open_artifact_component(fd, name, relative_path=full_rel)
             try:
                 if stat.S_ISDIR(child_info.st_mode):
                     if not verify:
@@ -2476,11 +2477,11 @@ def _freeze_streamed_artifact(descriptor: int, info: os.stat_result, ordinal: in
                         if states.get(path) != _descriptor_stat_identity(child_info):
                             raise OwnerConflict("target_root_workspace_changed")
                     else:
-                        digest, size = copy_file(child, child_info, destination / path)
+                        digest, size = copy_file(child, child_info, destination / path, display_path=full_rel)
                         states[path] = _descriptor_stat_identity(child_info)
                         entries.append({"path": path, "sha256": digest, "size": size})
                 else:
-                    raise DeclaredCandidateIssue("target_root_artifact_type_unsupported", "$artifact", relative_path)
+                    raise DeclaredCandidateIssue("target_root_artifact_type_unsupported", "$artifact", full_rel)
             finally:
                 os.close(child)
         if identity != _descriptor_stat_identity(os.fstat(fd)):
@@ -2488,7 +2489,7 @@ def _freeze_streamed_artifact(descriptor: int, info: os.stat_result, ordinal: in
 
     try:
         if stat.S_ISREG(info.st_mode):
-            digest, size = copy_file(descriptor, info, destination)
+            digest, size = copy_file(descriptor, info, destination, display_path=relative_path)
             kind, media_type = "file", "application/octet-stream"
         elif stat.S_ISDIR(info.st_mode):
             if retained_source is None:
@@ -2536,7 +2537,7 @@ def _open_workspace_artifact(
             os.close(descriptor)
             descriptor = next_descriptor
         artifact_descriptor, info = _open_artifact_component(
-            descriptor, parts[-1]
+            descriptor, parts[-1], relative_path=relative_path
         )
     except Exception:
         os.close(descriptor)
@@ -2596,16 +2597,17 @@ def _open_directory_component(
 
 
 def _open_artifact_component(
-    parent_descriptor: int, name: str
+    parent_descriptor: int, name: str, *, relative_path: str | None = None
 ) -> tuple[int, os.stat_result]:
+    display_path = relative_path or name
     try:
         listed = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
     except FileNotFoundError as error:
-        raise DeclaredCandidateIssue("target_root_artifact_missing", "$artifact", name) from error
+        raise DeclaredCandidateIssue("target_root_artifact_missing", "$artifact", display_path) from error
     except OSError as error:
         raise OwnerConflict("target_root_artifact_unavailable") from error
     if stat.S_ISLNK(listed.st_mode):
-        raise DeclaredCandidateIssue("target_root_artifact_symlink_forbidden", "$artifact", name)
+        raise DeclaredCandidateIssue("target_root_artifact_symlink_forbidden", "$artifact", display_path)
     flags = (
         _directory_open_flags()
         if stat.S_ISDIR(listed.st_mode)
@@ -2617,20 +2619,20 @@ def _open_artifact_component(
     try:
         descriptor = os.open(name, flags, dir_fd=parent_descriptor)
     except FileNotFoundError as error:
-        raise DeclaredCandidateIssue("target_root_artifact_missing", "$artifact", name) from error
+        raise DeclaredCandidateIssue("target_root_artifact_missing", "$artifact", display_path) from error
     except OSError as error:
         try:
             current = os.stat(
                 name, dir_fd=parent_descriptor, follow_symlinks=False
             )
         except FileNotFoundError as missing:
-            raise DeclaredCandidateIssue("target_root_artifact_missing", "$artifact", name) from missing
+            raise DeclaredCandidateIssue("target_root_artifact_missing", "$artifact", display_path) from missing
         except OSError as unavailable:
             raise OwnerConflict(
                 "target_root_artifact_unavailable"
             ) from unavailable
         if stat.S_ISLNK(current.st_mode):
-            raise DeclaredCandidateIssue("target_root_artifact_symlink_forbidden", "$artifact", name) from error
+            raise DeclaredCandidateIssue("target_root_artifact_symlink_forbidden", "$artifact", display_path) from error
         if _descriptor_stat_identity(listed) != _descriptor_stat_identity(current):
             raise OwnerConflict("target_root_workspace_changed") from error
         raise OwnerConflict("target_root_artifact_unavailable") from error

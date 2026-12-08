@@ -40,20 +40,20 @@ class ProtocolExperimentIntent:
     quest_ref: str
     title: str
     objective: str
-    baseline_forward_contract: dict[str, object]
-    variant_recipe: dict[str, object]
     evaluation_protocol_lineage: dict[str, object]
     protocol_version: dict[str, object]
     execution: dict[str, object]
     # Preserve the accepted planning preference; output retention is Agent-owned.
     checkpoint_policy: Literal["forbidden", "optional", "required"]
+    baseline_forward_contract: dict[str, object] | None = None
+    variant_recipe: dict[str, object] | None = None
     request_kind: Literal["new_variant", "remeasure"] = "new_variant"
     source_variant_run_ref: str | None = None
     selected_checkpoint_role_refs: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         self.validate()
-        return {
+        payload: dict[str, object] = {
             "schema_ref": PROTOCOL_EXPERIMENT_INTENT_SCHEMA,
             "execution_request_ref": self.execution_request_ref,
             "quest_ref": self.quest_ref,
@@ -65,12 +65,15 @@ class ProtocolExperimentIntent:
                 self.selected_checkpoint_role_refs
             ),
             "checkpoint_policy": self.checkpoint_policy,
-            "baseline_forward_contract": self.baseline_forward_contract,
-            "variant_recipe": self.variant_recipe,
             "evaluation_protocol_lineage": self.evaluation_protocol_lineage,
             "protocol_version": self.protocol_version,
             "execution": self.execution,
         }
+        if self.baseline_forward_contract is not None:
+            payload["baseline_forward_contract"] = self.baseline_forward_contract
+        if self.variant_recipe is not None:
+            payload["variant_recipe"] = self.variant_recipe
+        return payload
 
     def validate(self) -> None:
         if not self.execution_request_ref or len(self.execution_request_ref) > 96:
@@ -109,8 +112,6 @@ class ProtocolExperimentIntent:
         ):
             raise OwnerConflict("experiment_checkpoint_selection_invalid")
         documents = (
-            self.baseline_forward_contract,
-            self.variant_recipe,
             self.evaluation_protocol_lineage,
             self.protocol_version,
             self.execution,
@@ -119,6 +120,11 @@ class ProtocolExperimentIntent:
             raise OwnerConflict("experiment_definition_invalid")
         for document in documents:
             canonical_hash(document)
+        for optional_document in (self.baseline_forward_contract, self.variant_recipe):
+            if optional_document is not None:
+                if not isinstance(optional_document, dict) or not optional_document:
+                    raise OwnerConflict("experiment_definition_invalid")
+                canonical_hash(optional_document)
         required = self.protocol_version.get("required_metrics")
         optional = self.protocol_version.get("optional_metrics", [])
         if (

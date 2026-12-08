@@ -237,11 +237,11 @@ def test_accepted_plan_prose_survives_real_protected_execution_preflight(delta):
 def test_generic_measurement_domain_cannot_use_plan_like_keys_to_widen_text_budget():
     value = bundle_fixtures._measurement_contract("domain", "cell-a", experiment_keys=("experiment-a",))
     # Field names alone do not establish that this is inherited accepted Plan prose.
-    value["baseline_forward_contract"] = {
+    value["evaluation_protocol_lineage"] = {
         "method": {"experiment_key": "experiment-a", "goal": "研" * 1366,
                    "characteristics": "x", "boundary_constraints": "x", "semantic_delta": "x"}
     }
-    assert len(value["baseline_forward_contract"]["method"]["goal"]) < 8192
-    assert len(value["baseline_forward_contract"]["method"]["goal"].encode("utf-8")) > 4096
+    assert len(value["evaluation_protocol_lineage"]["method"]["goal"]) < 8192
+    assert len(value["evaluation_protocol_lineage"]["method"]["goal"].encode("utf-8")) > 4096
     with pytest.raises(BundleTargetContractError, match="oversized text"):
         measurement_contract_from_dict(value)

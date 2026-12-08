@@ -295,7 +295,7 @@ def test_failed_evaluation_and_run_only_commit_and_transition_parity(
             assert terminal.evaluation_attempt_ref is None
             assert terminal.evaluation_attempt_input_binding is None
         else:
-            assert terminal.evaluation_ref == authority.identities.evaluation_ref
+            assert terminal.evaluation_ref is not None
             assert terminal.evaluation_attempt_ref is not None
             assert terminal.evaluation_attempt_input_binding is not None
 
@@ -310,8 +310,20 @@ def test_failed_evaluation_and_run_only_commit_and_transition_parity(
         if mode == "run_only":
             assert facts[0]["evaluation_attempt"] is None
         else:
+            with runtime._database.read() as connection:
+                expected_evaluation_ref = connection.execute(
+                    text(
+                        "SELECT evaluation_ref FROM rg_evaluations "
+                        "WHERE variant_ref = :variant AND protocol_version_ref = :protocol"
+                    ),
+                    {
+                        "variant": facts[0]["variant_run"]["variant_ref"],
+                        "protocol": authority.identities.protocol_version_ref,
+                    },
+                ).scalar_one()
+            assert terminal.evaluation_ref == expected_evaluation_ref
             assert facts[0]["evaluation_attempt"]["status"] == "failed"
-            assert facts[0]["evaluation_attempt"]["evaluation_ref"] == authority.identities.evaluation_ref
+            assert facts[0]["evaluation_attempt"]["evaluation_ref"] == expected_evaluation_ref
     finally:
         runtime.close()
 
@@ -548,6 +560,19 @@ def _run_two_target_reuse_scenario(tmp_path: Path):
     doc_a = {
         "metrics": metrics,
         "schema_ref": auth_a.measurement_contract.result_schema_ref,
+        "baseline_forward_contract": {
+            "method_key": "test/accepted-baseline-prediction",
+            "method_version": "1",
+            "method_contract": {
+                "schema_ref": "test/baseline-forward/v1",
+                "input_role": "accepted baseline",
+                "output_role": "frozen prediction",
+            },
+        },
+        "variant_recipe": {
+            "schema_ref": "test/variant-recipe/v1",
+            "semantic_delta": "fixture-primary-run",
+        },
         "formal_runs": [
             {
                 "run_key": "run-a",
@@ -729,6 +754,19 @@ def test_reused_qualitative_evaluation_attempt_reads_original_summary_and_verdic
         doc_a = {
             "metrics": {},
             "schema_ref": auth_a.measurement_contract.result_schema_ref,
+            "baseline_forward_contract": {
+                "method_key": "test/accepted-baseline-prediction",
+                "method_version": "1",
+                "method_contract": {
+                    "schema_ref": "test/baseline-forward/v1",
+                    "input_role": "accepted baseline",
+                    "output_role": "frozen prediction",
+                },
+            },
+            "variant_recipe": {
+                "schema_ref": "test/variant-recipe/v1",
+                "semantic_delta": "fixture-primary-run",
+            },
             "formal_runs": [
                 {
                     "run_key": "qual-run-a",
@@ -1066,6 +1104,19 @@ def test_gateway_formal_results_read_attaches_readers_to_all_shared_run_items(
         doc_a = {
             "metrics": metrics_a,
             "schema_ref": auth_a.measurement_contract.result_schema_ref,
+            "baseline_forward_contract": {
+                "method_key": "test/accepted-baseline-prediction",
+                "method_version": "1",
+                "method_contract": {
+                    "schema_ref": "test/baseline-forward/v1",
+                    "input_role": "accepted baseline",
+                    "output_role": "frozen prediction",
+                },
+            },
+            "variant_recipe": {
+                "schema_ref": "test/variant-recipe/v1",
+                "semantic_delta": "fixture-primary-run",
+            },
             "formal_runs": [
                 {
                     "run_key": "shared-run",
@@ -1355,8 +1406,17 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     assert check_result_main(argv) == 2
     assert json.loads(capsys.readouterr().out)["status"] == "draft_unreadable"
 
+    (tmp_path / "implementation").mkdir(exist_ok=True)
     draft = tmp_path / "outputs/result.json"
     draft.parent.mkdir()
+    base_attr = {
+        "baseline_forward_contract": {
+            "method_key": "test/cli-exit-codes",
+            "method_version": "1",
+            "method_contract": {"scope": "unit-test"},
+        },
+        "variant_recipe": {"variant": "primary"},
+    }
 
     # Exit 0: semantic_barrier
     draft.write_text(
@@ -1370,12 +1430,13 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     draft.write_text(
         canonical_json(
             {
+                **base_attr,
                 "formal_runs": [
                     {
                         "run_key": "r1",
                         "evaluations": [{"attempt_key": "a1", "metrics": {}, "summary": "Good qual"}],
                     }
-                ]
+                ],
             }
         ),
         encoding="utf-8",
@@ -1387,12 +1448,13 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     draft.write_text(
         canonical_json(
             {
+                **base_attr,
                 "formal_runs": [
                     {
                         "run_key": "r1",
                         "evaluations": [{"attempt_key": "a1", "status": "failed", "metrics": {}}],
                     }
-                ]
+                ],
             }
         ),
         encoding="utf-8",
@@ -1402,7 +1464,7 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
 
     # Exit 0: run-only without evaluations
     draft.write_text(
-        canonical_json({"formal_runs": [{"run_key": "r1", "evaluations": []}]}),
+        canonical_json({**base_attr, "formal_runs": [{"run_key": "r1", "evaluations": []}]}),
         encoding="utf-8",
     )
     assert check_result_main(argv) == 0
@@ -1412,12 +1474,13 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     draft.write_text(
         canonical_json(
             {
+                **base_attr,
                 "formal_runs": [
                     {
                         "run_key": "r1",
                         "evaluations": [{"attempt_key": "a1", "metrics": {"wrong_key": 1.0}}],
                     }
-                ]
+                ],
             }
         ),
         encoding="utf-8",
@@ -1429,9 +1492,10 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     draft.write_text(
         canonical_json(
             {
+                **base_attr,
                 "formal_runs": [
                     {"run_key": "r1", "evaluations": [{"attempt_key": "a1", "metrics": {}}]}
-                ]
+                ],
             }
         ),
         encoding="utf-8",
@@ -1444,7 +1508,7 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     # Exit 1: singular "evaluation" typo
     draft.write_text(
         canonical_json(
-            {"formal_runs": [{"run_key": "r1", "evaluation": {"attempt_key": "a1", "metrics": {"effect": 1.0}}}]}
+            {**base_attr, "formal_runs": [{"run_key": "r1", "evaluation": {"attempt_key": "a1", "metrics": {"effect": 1.0}}}]}
         ),
         encoding="utf-8",
     )
@@ -1455,6 +1519,7 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     draft.write_text(
         canonical_json(
             {
+                **base_attr,
                 "formal_runs": [
                     {
                         "run_key": "r1",
@@ -1466,7 +1531,7 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
                             }
                         ],
                     }
-                ]
+                ],
             }
         ),
         encoding="utf-8",

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from meta_research.resource_preparation import resource_preparation, prepared_resource
 
-from meta_research.idea_skill import stage_operation_input, stage_replacement_prompt
+from meta_research.idea_skill import (
+    stage_operation_input,
+    stage_provider_correction_prompt,
+    stage_replacement_prompt,
+)
 from meta_research.context_presentation import stage_context_json, stage_position_prompt, STAGE_CONTEXT_DELIVERY_GUIDANCE
 
 from dataclasses import dataclass, replace
@@ -20,6 +24,7 @@ from meta_research.idea_contract import DISPOSITION_ACTIONS, REVIEW_CATEGORIES
 from meta_research.idea_skill import (
     CodexIdeaSkillAdapter,
     IdeaSkillUnavailable,
+    _CODEX_TRANSPORT_DECODE_FAILURE_KEY,
     _DISABLED_CODEX_FEATURES,
     _compile_codex_output_schema,
     _codex_harness_manifest,
@@ -89,6 +94,7 @@ class PlanSkillRequest:
     fence_ref: str | None = None
     replayable_primary_attempts: tuple[tuple[str, str, int], ...] = ()
     rg_overview: dict[str, object] | None = None
+    provider_feedback: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -461,6 +467,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         if not plan_bindings_compatible(request.runtime_binding, self.runtime_binding()):
             raise PlanSkillUnavailable("plan_runtime_binding_drift")
         lineage = _plan_owner_rejection_prompt(request)
+        provider_correction = stage_provider_correction_prompt(request.provider_feedback)
         goal_guidance = (
             "当前 Quest Goal 是本请求冻结的有效版本，可被新证据质疑；"
             "不得静默改写，正式变化只能通过 research_graph.quest_goal.evolve。"
@@ -503,7 +510,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             "猜测或搜索结果替换。system 字段（schema_ref/kind/question_ref/idea_set_ref/"
             "context_pack_ref/answer_contract_hash/source_bindings/gap_set/bundle_disposition/idea_trace "
             "及 evidence_uses[].obligation_key/evidence_reuse_set）由适配器自动补全或派生。\n"
-            f"{lineage}\n"
+            f"{lineage}{provider_correction}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"cycle_ref={request.cycle_ref}\n"
             f"question_ref={request.question_ref}\n"
@@ -517,7 +524,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "plan") +
             "继续当前原生会话的 Plan 工作。处理本次反馈，交回完整候选。\n"
-            f"{lineage}"
+            f"{lineage}{provider_correction}"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
             "如缺少完成本次修正所需的材料，沿此冻结引用定向补读。\n"
@@ -547,12 +554,22 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         # the sealed PlanDocument and the Skill-defined domain validator.
         plan_value = primary_output.get("plan")
         if not isinstance(plan_value, dict):
+            is_decode_failure = (
+                isinstance(primary_output, dict)
+                and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
+            )
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name="primary",
                 native_session_ref=primary_session,
                 failure_code="plan_primary_result_contract_invalid",
                 detail_code="codex_plan_invalid",
+                detail_path=None if is_decode_failure else "$.plan",
+                diagnostic=(
+                    None
+                    if is_decode_failure
+                    else f"$.plan must be a JSON object, got {type(plan_value).__name__}."
+                ),
                 rejected_candidate=primary_output,
             )
         try:
@@ -986,7 +1003,10 @@ def _with_derived_answer_contract_hash(
             "evidence_reference_revision": request.context_pack.get("evidence_reference_revision", 0),
         })
         if not isinstance(plan["source_bindings"], dict):
-            raise PlanSkillContractError("plan_document_source_invalid")
+            raise PlanSkillContractError(
+                "plan_document_source_invalid",
+                diagnostic="$.source_bindings must be a JSON object.",
+            )
         source = dict(plan["source_bindings"])
         frozen_catalog = request.context_pack.get("evidence_catalog")
         frozen_list = frozen_catalog if isinstance(frozen_catalog, list) else ()
@@ -1013,7 +1033,14 @@ def _with_derived_answer_contract_hash(
                     existing, frozen_catalog=frozen_list, quest_ref=quest_ref,
                 )
                 if assembled_existing != assembled_selected:
-                    raise PlanSkillContractError("plan_selected_evidence_bindings_conflict")
+                    raise PlanSkillContractError(
+                        "plan_selected_evidence_bindings_conflict",
+                        diagnostic=(
+                            "Top-level selected_evidence_bindings conflicts with "
+                            "source_bindings.selected_evidence_bindings; provide only top-level "
+                            "selected_evidence_bindings or ensure both lists match identically."
+                        ),
+                    )
             source["selected_evidence_bindings"] = assembled_selected
             assembled_bindings = assembled_selected
         elif "selected_evidence_bindings" in source:
@@ -1040,6 +1067,7 @@ def _with_derived_answer_contract_hash(
                 frozen_catalog=frozen_list,
                 research_graph=None,
                 quest_ref=quest_ref,
+                defer_unresolved_target_commits=True,
             )
     answer_contract = plan.get("answer_contract")
     if not isinstance(answer_contract, dict):

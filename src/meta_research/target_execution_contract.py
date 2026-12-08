@@ -5,7 +5,9 @@ import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 
 from meta_research.bundle_protocol import (
@@ -119,6 +121,54 @@ def _effective_workspace_role(relative_path: str, role_overrides: dict[str, str]
     return _workspace_artifact_role(relative_path, role_overrides)
 
 
+def _declared_path_effective_role(relative_path: str, role_overrides: dict[str, str]) -> str | None:
+    """Resolve effective role for an explicitly declared path matching freezer precedence.
+
+    Precedence matches target_run_finalizer._system_target_completion_handoff:
+    1. Exact match in retained_artifacts (role_overrides[relative_path])
+    2. Conventional directory role (outputs/checkpoints, outputs/data, outputs/analysis,
+       outputs/environments, outputs/literature, logs)
+    3. Nearest ancestor override in role_overrides (for paths outside conventional dirs)
+    """
+    direct = _workspace_artifact_role(relative_path, role_overrides)
+    if direct is not None:
+        return direct
+    parts = relative_path.split("/")
+    for end in range(len(parts) - 1, 0, -1):
+        parent = "/".join(parts[:end])
+        if parent in role_overrides:
+            return role_overrides[parent]
+    return None
+
+
+def _preflight_run_uses_single_key_eval_reuse(run: object) -> bool:
+    """Safe single-key eval-reuse detector that never crashes on malformed JSON types."""
+    if not isinstance(run, dict):
+        return False
+    evaluations = run.get("evaluations")
+    if not isinstance(evaluations, list):
+        return False
+    for attempt in evaluations:
+        if not isinstance(attempt, dict):
+            continue
+        attempt_status = attempt.get("status", "executed")
+        if (
+            isinstance(attempt_status, str)
+            and attempt_status not in {"blocked", "cancelled", "not_executed"}
+            and bool(attempt.get("evaluation_attempt_ref"))
+        ):
+            return True
+    return False
+
+
+def _collapse_physical_roots(paths: set[str]) -> set[str]:
+    """Collapse nested paths to physical capture roots, matching _physical_capture_declarations."""
+    return {
+        path for path in paths
+        if not any(path.startswith(ancestor + "/") for ancestor in paths if ancestor != path)
+    }
+
+
 def _check_workspace_retained_product_attribution(
     workspace_root: Path,
     document: dict[str, object],
@@ -142,6 +192,8 @@ def _check_workspace_retained_product_attribution(
             },
             identities={"variant_ref": "inventory", "evaluation_ref": "inventory"},
             declared_runs=document.get("formal_runs"),
+            default_forward=document.get("baseline_forward_contract"),
+            default_recipe=document.get("variant_recipe"),
         )
     except OwnerConflict as error:
         return [DraftDeclarationIssue(
@@ -233,6 +285,845 @@ def _check_workspace_retained_product_attribution(
         + ". Assign these exact paths with artifact_paths or checkpoint_paths in $.formal_runs, "
         + "or declare standalone Target-level reading/synthesis notes in $.retained_artifacts with role='analysis'.",
     )]
+
+
+_CONVENTIONAL_FREEZE_OPTIONAL_DIRS = (
+    "outputs/data",
+    "outputs/checkpoints",
+    "outputs/analysis",
+    "outputs/environments",
+    "outputs/literature",
+    "logs",
+)
+_LOCAL_INPUT_ALLOWED_ROLES = frozenset({"checkpoint", "analysis", "data", "environment", "literature", "log"})
+
+
+def _preflight_role_overrides(document: dict[str, object]) -> dict[str, str]:
+    retained_raw = document.get("retained_artifacts", [])
+    overrides: dict[str, str] = {}
+    if isinstance(retained_raw, list):
+        for item in retained_raw:
+            if not isinstance(item, dict):
+                continue
+            rel = item.get("relative_path")
+            role = item.get("role")
+            if isinstance(rel, str) and isinstance(role, str) and role in RETAINED_ARTIFACT_ROLES:
+                try:
+                    overrides[validate_bundle_relative_path(rel)] = role
+                except TargetImplementationBundleError:
+                    continue
+    return overrides
+
+
+def _valid_implementation_paths_list(paths: object) -> list[str] | None:
+    if not isinstance(paths, list) or not paths:
+        return None
+    canonical: list[str] = []
+    for path in paths:
+        if not isinstance(path, str):
+            return None
+        try:
+            norm = validate_bundle_relative_path(path)
+        except TargetImplementationBundleError:
+            return None
+        if norm != path or (norm != "implementation" and not norm.startswith("implementation/")):
+            return None
+        canonical.append(norm)
+    if len(set(canonical)) != len(canonical):
+        return None
+    return canonical
+
+
+def _scan_freeze_scope_symlinks(
+    workspace_root: Path,
+    document: dict[str, object],
+    *,
+    is_barrier: bool,
+) -> list[DraftDeclarationIssue]:
+    """Scan exact completion freeze scope without following symlinks (POSIX dir_fd + O_NOFOLLOW)."""
+    issues: list[DraftDeclarationIssue] = []
+    seen_symlinks: set[str] = set()
+    seen_non_dir_ancestors: set[tuple[str, str]] = set()
+    scanned_dirs: set[str] = set()
+
+    def record_symlink_target(rel_path: str, target: str) -> None:
+        if rel_path in seen_symlinks:
+            return
+        seen_symlinks.add(rel_path)
+        issues.append(DraftDeclarationIssue(
+            "target_root_artifact_symlink_forbidden",
+            "$artifact",
+            rel_path,
+            f"symlink {rel_path!r} -> {target!r} is forbidden inside the completion freeze scope; "
+            "replace with a regular file or directory, or remove the symlink before completing",
+        ))
+
+    def record_non_dir_ancestor(rel_path: str, prefix: str, field: str) -> None:
+        key = (rel_path, prefix)
+        if key in seen_non_dir_ancestors:
+            return
+        seen_non_dir_ancestors.add(key)
+        issues.append(DraftDeclarationIssue(
+            "target_root_artifact_type_unsupported",
+            field,
+            rel_path,
+            f"declared path {rel_path!r} cannot be traversed because ancestor {prefix!r} is not a directory",
+        ))
+
+    retained_paths: list[tuple[str, str]] = []
+    retained_raw = document.get("retained_artifacts", [])
+    if isinstance(retained_raw, list):
+        for idx, item in enumerate(retained_raw):
+            if isinstance(item, dict) and isinstance(item.get("relative_path"), str):
+                try:
+                    retained_paths.append((
+                        validate_bundle_relative_path(item["relative_path"]),
+                        f"$.retained_artifacts[{idx}].relative_path",
+                    ))
+                except TargetImplementationBundleError:
+                    continue
+
+    selected_impl_paths: list[tuple[str, str]] = []
+    has_omitted_impl_non_reused = False
+    if not is_barrier:
+        runs = document.get("formal_runs")
+        if isinstance(runs, list):
+            for idx, run in enumerate(runs):
+                if not isinstance(run, dict):
+                    continue
+                status = run.get("status", "executed")
+                if (
+                    not isinstance(status, str)
+                    or status not in {"executed", "failed"}
+                    or run.get("variant_run_ref")
+                    or _preflight_run_uses_single_key_eval_reuse(run)
+                ):
+                    continue
+                raw_impl = run.get("implementation_paths")
+                if raw_impl is None:
+                    has_omitted_impl_non_reused = True
+                    continue
+                valid_paths = _valid_implementation_paths_list(raw_impl)
+                if valid_paths:
+                    for p in valid_paths:
+                        selected_impl_paths.append((p, f"$.formal_runs[{idx}].implementation_paths"))
+        elif (
+            "formal_runs" not in document
+            and isinstance(document.get("metrics"), dict)
+            and bool(document["metrics"])
+            and not document.get("variant_run_ref")
+        ):
+            has_omitted_impl_non_reused = True
+
+    def run_scans(scan_fn) -> None:
+        if is_barrier:
+            scan_fn("implementation", require_exists=False)
+            for rel, field in retained_paths:
+                scan_fn(rel, require_exists=False, missing_field=field, report_non_dir_ancestor=True)
+            return
+
+        if selected_impl_paths:
+            seen_impl: set[str] = set()
+            for p, field in sorted(selected_impl_paths, key=lambda pair: pair[0]):
+                if p in seen_impl:
+                    continue
+                seen_impl.add(p)
+                scan_fn(
+                    p,
+                    require_exists=True,
+                    require_dir=(p == "implementation" and has_omitted_impl_non_reused),
+                    missing_field=field,
+                    report_non_dir_ancestor=True,
+                )
+        elif has_omitted_impl_non_reused:
+            scan_fn("implementation", require_exists=True, require_dir=True, missing_field="$artifact")
+        else:
+            scan_fn("implementation", require_exists=False)
+
+        for rel_dir in _CONVENTIONAL_FREEZE_OPTIONAL_DIRS:
+            scan_fn(rel_dir, require_exists=False)
+
+        for rel, field in retained_paths:
+            scan_fn(rel, require_exists=False, missing_field=field, report_non_dir_ancestor=True)
+
+    use_posix_dir_fd = (
+        os.name == "posix"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and os.scandir in os.supports_fd
+        and os.open in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+        and os.readlink in os.supports_dir_fd
+    )
+
+    if use_posix_dir_fd:
+        root_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+        comp_dir_flags = root_flags | os.O_NOFOLLOW
+        try:
+            root_fd = os.open(str(workspace_root), root_flags)
+        except OSError:
+            return issues
+
+        def record_symlink_fd(rel_path: str, name: str, parent_fd: int) -> None:
+            if rel_path in seen_symlinks:
+                return
+            try:
+                target = os.readlink(name, dir_fd=parent_fd)
+            except OSError:
+                target = "<unreadable>"
+            record_symlink_target(rel_path, target)
+
+        def walk_dir_fd(initial_fd: int, initial_rel: str) -> None:
+            stack: list[tuple[int, str, list[str], int]] = []
+            pushed = False
+            try:
+                scanned_dirs.add(initial_rel)
+                try:
+                    with os.scandir(initial_fd) as it:
+                        names = sorted(entry.name for entry in it)
+                except OSError:
+                    return
+                stack.append((initial_fd, initial_rel, names, 0))
+                pushed = True
+                while stack:
+                    dir_fd, dir_rel, child_names, child_idx = stack[-1]
+                    if child_idx >= len(child_names):
+                        stack.pop()
+                        os.close(dir_fd)
+                        continue
+                    stack[-1] = (dir_fd, dir_rel, child_names, child_idx + 1)
+                    name = child_names[child_idx]
+                    child_rel = f"{dir_rel}/{name}"
+                    try:
+                        child_st = os.lstat(name, dir_fd=dir_fd)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(child_st.st_mode):
+                        record_symlink_fd(child_rel, name, dir_fd)
+                    elif stat.S_ISDIR(child_st.st_mode):
+                        if child_rel in scanned_dirs:
+                            continue
+                        try:
+                            child_fd = os.open(name, comp_dir_flags, dir_fd=dir_fd)
+                        except OSError:
+                            try:
+                                retry_st = os.lstat(name, dir_fd=dir_fd)
+                            except OSError:
+                                continue
+                            if stat.S_ISLNK(retry_st.st_mode):
+                                record_symlink_fd(child_rel, name, dir_fd)
+                            continue
+                        try:
+                            scanned_dirs.add(child_rel)
+                            with os.scandir(child_fd) as it:
+                                sub_names = sorted(entry.name for entry in it)
+                        except OSError:
+                            os.close(child_fd)
+                            continue
+                        except BaseException:
+                            os.close(child_fd)
+                            raise
+                        stack.append((child_fd, child_rel, sub_names, 0))
+            finally:
+                if not pushed:
+                    try:
+                        os.close(initial_fd)
+                    except OSError:
+                        pass
+                while stack:
+                    fd, _, _, _ = stack.pop()
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        def scan_path_posix(
+            rel_path: str,
+            *,
+            require_exists: bool = False,
+            require_dir: bool = False,
+            missing_field: str = "$artifact",
+            report_non_dir_ancestor: bool = False,
+        ) -> None:
+            parts = rel_path.split("/")
+            cur_fd = root_fd
+            close_cur = False
+            try:
+                for idx, part in enumerate(parts[:-1]):
+                    prefix = "/".join(parts[:idx + 1])
+                    try:
+                        next_fd = os.open(part, comp_dir_flags, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        if require_exists:
+                            issues.append(DraftDeclarationIssue(
+                                "target_root_artifact_missing",
+                                missing_field,
+                                rel_path,
+                                f"declared path {rel_path!r} does not exist in workspace (missing {prefix!r})",
+                            ))
+                        return
+                    except OSError:
+                        try:
+                            st = os.lstat(part, dir_fd=cur_fd)
+                        except FileNotFoundError:
+                            if require_exists:
+                                issues.append(DraftDeclarationIssue(
+                                    "target_root_artifact_missing",
+                                    missing_field,
+                                    rel_path,
+                                    f"declared path {rel_path!r} does not exist in workspace (missing {prefix!r})",
+                                ))
+                            return
+                        except OSError:
+                            return
+                        if stat.S_ISLNK(st.st_mode):
+                            record_symlink_fd(prefix, part, cur_fd)
+                        elif not stat.S_ISDIR(st.st_mode):
+                            if report_non_dir_ancestor:
+                                record_non_dir_ancestor(rel_path, prefix, missing_field)
+                        return
+                    if close_cur:
+                        os.close(cur_fd)
+                    cur_fd = next_fd
+                    close_cur = True
+
+                leaf = parts[-1]
+                try:
+                    leaf_st = os.lstat(leaf, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    if require_exists:
+                        issues.append(DraftDeclarationIssue(
+                            "target_root_artifact_missing",
+                            missing_field,
+                            rel_path,
+                            f"declared path {rel_path!r} does not exist in workspace (missing {rel_path!r})",
+                        ))
+                    return
+                except OSError:
+                    return
+                if stat.S_ISLNK(leaf_st.st_mode):
+                    record_symlink_fd(rel_path, leaf, cur_fd)
+                    return
+                if not stat.S_ISDIR(leaf_st.st_mode):
+                    if require_dir:
+                        issues.append(DraftDeclarationIssue(
+                            "target_root_artifact_missing",
+                            missing_field,
+                            rel_path,
+                            f"default implementation path {rel_path!r} must be a directory, not a non-directory entry",
+                        ))
+                    return
+                if rel_path in scanned_dirs:
+                    return
+                try:
+                    leaf_fd = os.open(leaf, comp_dir_flags, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    if require_exists:
+                        issues.append(DraftDeclarationIssue(
+                            "target_root_artifact_missing",
+                            missing_field,
+                            rel_path,
+                            f"declared path {rel_path!r} does not exist in workspace (missing {rel_path!r})",
+                        ))
+                    return
+                except OSError:
+                    try:
+                        retry_st = os.lstat(leaf, dir_fd=cur_fd)
+                    except OSError:
+                        return
+                    if stat.S_ISLNK(retry_st.st_mode):
+                        record_symlink_fd(rel_path, leaf, cur_fd)
+                    elif require_dir and not stat.S_ISDIR(retry_st.st_mode):
+                        issues.append(DraftDeclarationIssue(
+                            "target_root_artifact_missing",
+                            missing_field,
+                            rel_path,
+                            f"default implementation path {rel_path!r} must be a directory, not a non-directory entry",
+                        ))
+                    return
+                try:
+                    if close_cur:
+                        os.close(cur_fd)
+                        close_cur = False
+                except Exception:
+                    os.close(leaf_fd)
+                    raise
+                walk_dir_fd(leaf_fd, rel_path)
+            finally:
+                if close_cur:
+                    os.close(cur_fd)
+
+        try:
+            run_scans(scan_path_posix)
+        finally:
+            os.close(root_fd)
+        return issues
+
+    def record_symlink_path(rel_path: str, fs_path: Path) -> None:
+        if rel_path in seen_symlinks:
+            return
+        try:
+            target = os.readlink(fs_path)
+        except OSError:
+            target = "<unreadable>"
+        record_symlink_target(rel_path, target)
+
+    def scan_path_fallback(
+        rel_path: str,
+        *,
+        require_exists: bool = False,
+        require_dir: bool = False,
+        missing_field: str = "$artifact",
+        report_non_dir_ancestor: bool = False,
+    ) -> None:
+        parts = rel_path.split("/")
+        cur = workspace_root
+        last_stat: os.stat_result | None = None
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            prefix = "/".join(parts[:idx + 1])
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                if require_exists:
+                    issues.append(DraftDeclarationIssue(
+                        "target_root_artifact_missing",
+                        missing_field,
+                        rel_path,
+                        f"declared path {rel_path!r} does not exist in workspace (missing {prefix!r})",
+                    ))
+                return
+            except NotADirectoryError:
+                if report_non_dir_ancestor:
+                    ancestor = "/".join(parts[:idx]) if idx > 0 else prefix
+                    record_non_dir_ancestor(rel_path, ancestor, missing_field)
+                return
+            except OSError:
+                return
+            if stat.S_ISLNK(st.st_mode):
+                record_symlink_path(prefix, cur)
+                return
+            if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+                if report_non_dir_ancestor:
+                    record_non_dir_ancestor(rel_path, prefix, missing_field)
+                return
+            last_stat = st
+        if last_stat is None or not stat.S_ISDIR(last_stat.st_mode):
+            if require_dir:
+                issues.append(DraftDeclarationIssue(
+                    "target_root_artifact_missing",
+                    missing_field,
+                    rel_path,
+                    f"default implementation path {rel_path!r} must be a directory, not a non-directory entry",
+                ))
+            return
+        if rel_path in scanned_dirs:
+            return
+        stack: list[tuple[Path, str]] = [(cur, rel_path)]
+        while stack:
+            dir_fs, dir_rel = stack.pop()
+            if dir_rel in scanned_dirs:
+                continue
+            scanned_dirs.add(dir_rel)
+            try:
+                with os.scandir(dir_fs) as it:
+                    entries = sorted(it, key=lambda item: item.name)
+                    for entry in entries:
+                        child_rel = f"{dir_rel}/{entry.name}"
+                        try:
+                            if entry.is_symlink():
+                                record_symlink_path(child_rel, Path(entry.path))
+                            elif entry.is_dir(follow_symlinks=False):
+                                stack.append((Path(entry.path), child_rel))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    run_scans(scan_path_fallback)
+    return issues
+
+
+def _validate_method_envelope_preflight(forward: object, field_path: str) -> list[DraftDeclarationIssue]:
+    from meta_research.baseline_identity import BASELINE_METHOD_REJECTION_FEEDBACK, _method_envelope
+
+    if not isinstance(forward, dict) or not forward:
+        return [DraftDeclarationIssue(
+            "target_formal_variant_declaration_invalid",
+            field_path,
+            forward,
+            "baseline_forward_contract must be a nonempty JSON object specifying baseline_ref or (method_key, method_version[, method_contract])",
+        )]
+    try:
+        envelope = _method_envelope(forward)
+    except OwnerConflict as error:
+        return [DraftDeclarationIssue(
+            error.code,
+            field_path,
+            forward,
+            BASELINE_METHOD_REJECTION_FEEDBACK.get(error.code, error.code),
+        )]
+    if envelope is None:
+        return [DraftDeclarationIssue(
+            "baseline_method_identity_required",
+            field_path,
+            forward,
+            BASELINE_METHOD_REJECTION_FEEDBACK["baseline_method_identity_required"],
+        )]
+    return []
+
+
+def _check_preflight_formal_runs_and_method_contract(
+    document: dict[str, object],
+    *,
+    workspace_root: Path | None,
+) -> list[DraftDeclarationIssue]:
+    """Preflight checks for Baseline/Variant attribution, implementation_paths, reuse exclusions, local_inputs, and checkpoint roles."""
+    from meta_research.formal_entities import explicit_unexecuted_root_evidence
+
+    issues: list[DraftDeclarationIssue] = []
+    default_forward = document.get("baseline_forward_contract")
+    default_recipe = document.get("variant_recipe")
+    if "baseline_forward_contract" in document and default_forward is not None:
+        issues.extend(
+            _validate_method_envelope_preflight(
+                default_forward, "$.baseline_forward_contract"
+            )
+        )
+
+    explicit_unexecuted = explicit_unexecuted_root_evidence(document) is not None
+
+    if "formal_runs" not in document:
+        if (
+            not explicit_unexecuted
+            and isinstance(document.get("metrics"), dict)
+            and bool(document["metrics"])
+        ):
+            raw_vrr = document.get("variant_run_ref")
+            raw_vr = document.get("variant_ref")
+            if raw_vrr is not None and (not isinstance(raw_vrr, str) or not raw_vrr.strip()):
+                issues.append(DraftDeclarationIssue(
+                    "target_formal_reused_run_invalid",
+                    "$.variant_run_ref",
+                    raw_vrr,
+                    "variant_run_ref must be a nonempty string when supplied",
+                ))
+            if raw_vr is not None and (not isinstance(raw_vr, str) or not raw_vr.strip()):
+                issues.append(DraftDeclarationIssue(
+                    "target_formal_variant_declaration_invalid",
+                    "$.variant_ref",
+                    raw_vr,
+                    "variant_ref must be a nonempty string when supplied",
+                ))
+            if raw_vrr or raw_vr:
+                if default_forward is not None or default_recipe is not None:
+                    issues.append(DraftDeclarationIssue(
+                        "target_formal_variant_declaration_invalid",
+                        "$",
+                        "primary",
+                        "Summary-only result draft must not combine variant_ref or variant_run_ref with baseline_forward_contract or variant_recipe",
+                    ))
+            elif default_forward is None or not isinstance(default_recipe, dict) or not default_recipe:
+                issues.append(DraftDeclarationIssue(
+                    "target_formal_variant_declaration_invalid",
+                    "$",
+                    "primary",
+                    "Summary-only result draft requires Baseline/Variant attribution: supply both baseline_forward_contract and a nonempty variant_recipe, or supply an existing variant_ref or variant_run_ref",
+                ))
+        return issues
+
+    runs = document.get("formal_runs")
+    if not isinstance(runs, list):
+        return issues
+
+    role_overrides = _preflight_role_overrides(document)
+    active_by_key: dict[str, tuple[int, dict[str, object]]] = {}
+    for idx, run in enumerate(runs):
+        if not isinstance(run, dict):
+            continue
+        run_status = run.get("status", "executed")
+        if (
+            isinstance(run_status, str)
+            and run_status not in {"blocked", "cancelled", "not_executed"}
+            and isinstance(run.get("run_key"), str)
+            and run["run_key"]
+        ):
+            active_by_key[run["run_key"]] = (idx, run)
+
+    selected_impl_paths: set[str] = set()
+    omitted_impl_runs: list[tuple[int, str]] = []
+
+    for idx, run in enumerate(runs):
+        if not isinstance(run, dict):
+            continue
+        status = run.get("status", "executed")
+        if not isinstance(status, str) or status not in {"executed", "failed"}:
+            continue
+        run_key = run.get("run_key")
+        run_path = f"$.formal_runs[{idx}]"
+        raw_vrr = run.get("variant_run_ref")
+        if raw_vrr is not None and (not isinstance(raw_vrr, str) or not raw_vrr.strip()):
+            issues.append(DraftDeclarationIssue(
+                "target_formal_reused_run_invalid",
+                f"{run_path}.variant_run_ref",
+                raw_vrr,
+                f"Run {run_key!r} variant_run_ref must be a nonempty string when supplied",
+            ))
+        has_variant_run_ref = bool(raw_vrr)
+        has_single_key_reuse = _preflight_run_uses_single_key_eval_reuse(run)
+        is_reused_run = has_variant_run_ref or has_single_key_reuse
+
+        if is_reused_run:
+            if run.get("implementation_paths") is not None:
+                issues.append(DraftDeclarationIssue(
+                    "target_formal_reused_run_input_mismatch",
+                    f"{run_path}.implementation_paths",
+                    run.get("implementation_paths"),
+                    f"Reused Run {run_key!r} (variant_run_ref / reused evaluation_attempt_ref) must omit implementation_paths",
+                ))
+            if run.get("local_inputs"):
+                issues.append(DraftDeclarationIssue(
+                    "target_formal_reused_run_input_mismatch",
+                    f"{run_path}.local_inputs",
+                    run.get("local_inputs"),
+                    f"Reused Run {run_key!r} (variant_run_ref / reused evaluation_attempt_ref) must omit local_inputs",
+                ))
+            if run.get("baseline_forward_contract") is not None or run.get("variant_recipe") is not None:
+                issues.append(DraftDeclarationIssue(
+                    "target_formal_variant_declaration_invalid",
+                    run_path,
+                    run_key,
+                    f"Reused Run {run_key!r} must not combine variant_run_ref / reused evaluation_attempt_ref with per-run baseline_forward_contract or variant_recipe",
+                ))
+        else:
+            explicit_variant_ref = run.get("variant_ref")
+            explicit_forward = run.get("baseline_forward_contract")
+            explicit_recipe = run.get("variant_recipe")
+            if explicit_variant_ref is not None and (
+                not isinstance(explicit_variant_ref, str) or not explicit_variant_ref.strip()
+            ):
+                issues.append(DraftDeclarationIssue(
+                    "target_formal_variant_declaration_invalid",
+                    f"{run_path}.variant_ref",
+                    explicit_variant_ref,
+                    f"Run {run_key!r} variant_ref must be a nonempty string when supplied",
+                ))
+            if explicit_variant_ref:
+                if explicit_forward is not None or explicit_recipe is not None:
+                    issues.append(DraftDeclarationIssue(
+                        "target_formal_variant_declaration_invalid",
+                        run_path,
+                        run_key,
+                        f"Run {run_key!r} must not combine explicit variant_ref with per-run baseline_forward_contract or variant_recipe",
+                    ))
+            elif not explicit_unexecuted:
+                if explicit_forward is not None:
+                    issues.extend(
+                        _validate_method_envelope_preflight(
+                            explicit_forward,
+                            f"{run_path}.baseline_forward_contract",
+                        )
+                    )
+                # Exact parity with formal_entities._variant_declaration:
+                # top-level variant_recipe applies ONLY when both per-run
+                # baseline_forward_contract and per-run variant_recipe are omitted.
+                effective_forward = explicit_forward if explicit_forward is not None else default_forward
+                effective_recipe = explicit_recipe
+                if effective_recipe is None and explicit_forward is None and "variant_recipe" not in run:
+                    effective_recipe = default_recipe
+                if effective_forward is None:
+                    issues.append(DraftDeclarationIssue(
+                        "target_formal_variant_declaration_invalid",
+                        run_path,
+                        run_key,
+                        f"Run {run_key!r} has no Baseline/Variant attribution: declare baseline_forward_contract "
+                        "(on this Run or at top-level of outputs/result.json) together with a nonempty "
+                        "variant_recipe, or supply an existing variant_ref, variant_run_ref, or reused evaluation_attempt_ref",
+                    ))
+                elif not isinstance(effective_recipe, dict) or not effective_recipe:
+                    issues.append(DraftDeclarationIssue(
+                        "target_formal_variant_declaration_invalid",
+                        f"{run_path}.variant_recipe",
+                        effective_recipe,
+                        f"Run {run_key!r} has an incomplete Baseline/Variant declaration: variant_recipe must be "
+                        "a nonempty JSON object (top-level variant_recipe is inherited only when per-run "
+                        "baseline_forward_contract and variant_recipe are both omitted)",
+                    ))
+
+            impl_paths = run.get("implementation_paths")
+            if impl_paths is not None:
+                valid_impl = _valid_implementation_paths_list(impl_paths)
+                if valid_impl is None:
+                    issues.append(DraftDeclarationIssue(
+                        "target_formal_implementation_paths_invalid",
+                        f"{run_path}.implementation_paths",
+                        impl_paths,
+                        f"implementation_paths for Run {run_key!r} must be a nonempty list of distinct canonical paths equal to 'implementation' or under 'implementation/'",
+                    ))
+                else:
+                    selected_impl_paths.update(valid_impl)
+            elif isinstance(run_key, str):
+                omitted_impl_runs.append((idx, run_key))
+
+            # Validate local_inputs on non-reused runs (matching formal_run_bindings.py:111-179)
+            if "local_inputs" in run and run["local_inputs"] is not None:
+                selections = run["local_inputs"]
+                if not isinstance(selections, list) or len(selections) > 100:
+                    issues.append(DraftDeclarationIssue(
+                        "target_formal_local_input_invalid",
+                        f"{run_path}.local_inputs",
+                        selections,
+                        f"local_inputs for Run {run_key!r} must be a list of at most 100 objects with producer_run_key and artifact_path",
+                    ))
+                else:
+                    seen_local: set[tuple[str, str]] = set()
+                    for choice_idx, choice in enumerate(selections):
+                        choice_path = f"{run_path}.local_inputs[{choice_idx}]"
+                        if (
+                            not isinstance(choice, dict)
+                            or set(choice) != {"producer_run_key", "artifact_path"}
+                            or not all(isinstance(v, str) and v for v in choice.values())
+                        ):
+                            issues.append(DraftDeclarationIssue(
+                                "target_formal_local_input_invalid",
+                                choice_path,
+                                choice,
+                                f"Each local_inputs item in Run {run_key!r} must be an object with exact nonempty strings producer_run_key and artifact_path",
+                            ))
+                            continue
+                        prod_key = choice["producer_run_key"]
+                        art_path = choice["artifact_path"]
+                        prod_entry = active_by_key.get(prod_key)
+                        if prod_entry is None or prod_entry[0] >= idx:
+                            issues.append(DraftDeclarationIssue(
+                                "target_formal_local_input_order_invalid",
+                                choice_path,
+                                choice,
+                                f"Run {run_key!r} local_inputs references producer_run_key {prod_key!r}, which must appear strictly earlier in $.formal_runs",
+                            ))
+                            continue
+                        _, producer = prod_entry
+                        producer_status = producer.get("status", "executed")
+                        if (
+                            producer.get("variant_run_ref")
+                            or _preflight_run_uses_single_key_eval_reuse(producer)
+                            or not isinstance(producer_status, str)
+                            or producer_status not in {"executed", "failed"}
+                        ):
+                            issues.append(DraftDeclarationIssue(
+                                "target_formal_local_input_producer_invalid",
+                                choice_path,
+                                choice,
+                                f"Run {run_key!r} local_inputs references producer_run_key {prod_key!r}, which is a reused or unexecuted Run (only earlier new executed/failed Runs can produce local_inputs)",
+                            ))
+                            continue
+                        raw_prod_art = producer.get("artifact_paths")
+                        raw_prod_ckpt = producer.get("checkpoint_paths")
+                        owned = [
+                            *(p for p in (raw_prod_art if isinstance(raw_prod_art, list) else ()) if isinstance(p, str)),
+                            *(p for p in (raw_prod_ckpt if isinstance(raw_prod_ckpt, list) else ()) if isinstance(p, str)),
+                        ]
+                        if art_path not in owned:
+                            issues.append(DraftDeclarationIssue(
+                                "target_formal_local_input_ownership_invalid",
+                                choice_path,
+                                choice,
+                                f"Run {run_key!r} local_inputs path {art_path!r} is not declared in producer {prod_key!r} artifact_paths or checkpoint_paths",
+                            ))
+                            continue
+                        try:
+                            canonical_art = validate_bundle_relative_path(art_path)
+                        except TargetImplementationBundleError:
+                            canonical_art = None
+                        eff_role = (
+                            _declared_path_effective_role(canonical_art, role_overrides)
+                            if canonical_art is not None
+                            else None
+                        )
+                        if eff_role not in _LOCAL_INPUT_ALLOWED_ROLES:
+                            issues.append(DraftDeclarationIssue(
+                                "target_formal_local_input_path_not_bound",
+                                choice_path,
+                                choice,
+                                f"Run {run_key!r} local_inputs path {art_path!r} does not resolve to a retained checkpoint, analysis, data, environment, literature, or log asset",
+                            ))
+                            continue
+                        dedup_key = (prod_key, canonical_art or art_path)
+                        if dedup_key in seen_local:
+                            issues.append(DraftDeclarationIssue(
+                                "target_formal_local_input_invalid",
+                                choice_path,
+                                choice,
+                                f"Run {run_key!r} local_inputs contains duplicate selection {choice!r}",
+                            ))
+                        else:
+                            seen_local.add(dedup_key)
+
+            # Checkpoint role guard: reject non-checkpoint paths in checkpoint_paths
+            # (checkpoint-role paths appearing in both checkpoint_paths and artifact_paths are allowed!)
+            if workspace_root is not None:
+                run_ckpt_paths = run.get("checkpoint_paths")
+                if isinstance(run_ckpt_paths, list):
+                    for cp in run_ckpt_paths:
+                        if not isinstance(cp, str):
+                            continue
+                        try:
+                            canonical_cp = validate_bundle_relative_path(cp)
+                        except TargetImplementationBundleError:
+                            continue
+                        eff_role = _declared_path_effective_role(canonical_cp, role_overrides)
+                        if eff_role != "checkpoint":
+                            issues.append(DraftDeclarationIssue(
+                                "target_root_commit_domain_invalid",
+                                f"{run_path}.checkpoint_paths",
+                                cp,
+                                f"Run {run_key!r} checkpoint_paths entry {cp!r} has effective role {eff_role!r}, not 'checkpoint'; "
+                                "store checkpoints under outputs/checkpoints or declare role='checkpoint' in retained_artifacts",
+                            ))
+                evals = run.get("evaluations")
+                if isinstance(evals, list):
+                    for eval_idx, attempt in enumerate(evals):
+                        if not isinstance(attempt, dict):
+                            continue
+                        attempt_status = attempt.get("status", "executed")
+                        if (
+                            not isinstance(attempt_status, str)
+                            or attempt_status not in {"executed", "failed"}
+                            or attempt.get("evaluation_attempt_ref")
+                        ):
+                            continue
+                        eval_ckpt_paths = attempt.get("checkpoint_paths")
+                        if isinstance(eval_ckpt_paths, list):
+                            for cp in eval_ckpt_paths:
+                                if not isinstance(cp, str):
+                                    continue
+                                try:
+                                    canonical_cp = validate_bundle_relative_path(cp)
+                                except TargetImplementationBundleError:
+                                    continue
+                                eff_role = _declared_path_effective_role(canonical_cp, role_overrides)
+                                if eff_role != "checkpoint":
+                                    issues.append(DraftDeclarationIssue(
+                                        "target_root_commit_domain_invalid",
+                                        f"{run_path}.evaluations[{eval_idx}].checkpoint_paths",
+                                        cp,
+                                        f"Run {run_key!r}, Evaluation {attempt.get('attempt_key')!r} checkpoint_paths entry {cp!r} "
+                                        f"has effective role {eff_role!r}, not 'checkpoint'",
+                                    ))
+
+    physical_impl_roots = _collapse_physical_roots(selected_impl_paths)
+    if physical_impl_roots and omitted_impl_runs and physical_impl_roots != {"implementation"}:
+        for idx, run_key in omitted_impl_runs:
+            issues.append(DraftDeclarationIssue(
+                "target_formal_implementation_selection_required",
+                f"$.formal_runs[{idx}].implementation_paths",
+                run_key,
+                f"Run {run_key!r} omits implementation_paths while other active Runs declare implementation_paths "
+                f"({sorted(physical_impl_roots)!r}); declare implementation_paths explicitly on Run {run_key!r} "
+                "because the completion freezer drops the whole implementation/ directory when specific paths are selected",
+            ))
+
+    return issues
 def _workspace_artifact_role(relative_path: str, role_overrides: dict[str, str]) -> str | None:
     if relative_path in role_overrides:
         return role_overrides[relative_path]
@@ -528,6 +1419,8 @@ def validate_target_result_draft_core(
 
     if is_barrier:
         issues.extend(_validate_semantic_barrier_section(value))
+        if workspace_root is not None:
+            issues.extend(_scan_freeze_scope_symlinks(workspace_root, value, is_barrier=True))
         disposition = None
     else:
         if disposition is not None:
@@ -690,6 +1583,14 @@ def validate_target_result_draft_core(
                         "expected artifact_path to be omitted or null unless fulltext_status is 'obtained'",
                     ))
 
+        if workspace_root is not None:
+            issues.extend(_scan_freeze_scope_symlinks(workspace_root, value, is_barrier=False))
+        if check_metrics_against_protocol or workspace_root is not None:
+            issues.extend(
+                _check_preflight_formal_runs_and_method_contract(
+                    value, workspace_root=workspace_root
+                )
+            )
         if (
             workspace_root is not None
             and work
@@ -996,10 +1897,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check a Target result draft against its frozen metric keys and result schema identity.")
     parser.add_argument("--check-result", required=True, metavar="PROTOCOL_JSON")
     args = parser.parse_args(argv)
+    raw_protocol = args.check_result
     try:
-        protocol = json.loads(args.check_result)
+        protocol = json.loads(raw_protocol)
     except (ValueError, RecursionError):
-        parser.error("--check-result needs the JSON from the Target execution contract")
+        protocol_path = Path(raw_protocol)
+        if protocol_path.is_file():
+            try:
+                protocol = json.loads(protocol_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                parser.error("--check-result needs the JSON from the Target execution contract")
+        else:
+            parser.error("--check-result needs the JSON from the Target execution contract")
     if (
         not isinstance(protocol, dict)
         or set(protocol).difference({"result_schema_ref", "evaluation_ref"})

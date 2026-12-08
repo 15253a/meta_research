@@ -690,8 +690,6 @@ def _measurement_authority(target_ref, launch):
     assert SOURCE_SPEC_HASH != launch.request.target_spec_binding.content_hash_ref
     contract = TargetMeasurementContractCandidate(
         experiment_keys=("experiment-a",), measurement_unit_key="unit-a",
-        baseline_forward_contract=FrozenJsonObject('{"baseline":"frozen"}'),
-        variant_recipe=FrozenJsonObject('{"variant":"frozen"}'),
         evaluation_protocol_lineage=FrozenJsonObject('{"protocol":"frozen"}'),
         protocol_version=FrozenProtocolVersionCandidate(
             evaluation_data=FrozenJsonObject('{"data":"frozen"}'),

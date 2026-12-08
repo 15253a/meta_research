@@ -69,8 +69,8 @@ def _source_inputs(completion, manifest, target, authority, run, *, source_owner
     document = manifest.result_document.as_dict()
     revision_ref, tree_hash = implementation_binding(
         entries, run.get('implementation_paths'), run.get('implementation_revision_ref'),
-        declared_runs=document.get('formal_runs', ()), run_key=run['run_key'])
-    local_inputs, selected_local = resolve_local_inputs(document, entries, run)
+        declared_runs=document.get('formal_runs', ()), run_key=run['run_key'], verify_only=True)
+    local_inputs, selected_local = resolve_local_inputs(document, entries, run, verify_only=True)
     defaults = list(dict.fromkeys([
         *completion.handle.accepted_input_target_commit_refs,
         *(proof["selection_ref"] or proof["asset_ref"] for proof in proofs), manifest.implementation_revision_ref,
@@ -155,7 +155,8 @@ def _verify_original_binding_source(owner, proof, run_ref):
     if len(selected_run) != 1:
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
     revision, tree_hash = implementation_binding(manifest_selection_entries(manifest),
-        selected_run[0].get('implementation_paths'), selected_run[0].get('implementation_revision_ref'))
+        selected_run[0].get('implementation_paths'), selected_run[0].get('implementation_revision_ref'),
+        verify_only=True)
     if (proof.inputs.get('implementation_revision_ref') != revision
             or proof.inputs.get('implementation_tree_hash') != tree_hash):
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
@@ -172,23 +173,29 @@ def _verify_original_binding_source(owner, proof, run_ref):
             raise OwnerConflict("target_unassessed_execution_integrity_invalid")
 
 
-def _resolve_run_variant_declarations(connection, *, runs, target):
-    declared = {run["run_key"]: run for run in runs if _variant_declaration(run) is not None}
-    if not declared:
-        return
+def _resolve_run_variant_declarations(connection, *, runs, target, default_forward=None, default_recipe=None):
     quest_ref = connection.execute(text(
         "SELECT g.quest_ref FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
         "WHERE t.target_ref=:ref"), {"ref": target.target_ref}).scalar_one_or_none()
     if not isinstance(quest_ref, str) or not quest_ref:
         raise OwnerConflict("target_formal_variant_declaration_invalid")
+    from meta_research.formal_entities import _lookup_declared_baseline
     for run in runs:
-        declaration = _variant_declaration(run)
+        if run.get("variant_run_ref") and not run.get("variant_ref"):
+            _variant_declaration(run, default_forward=default_forward, default_recipe=default_recipe, verify_only=True)
+            reused_row = connection.execute(text(
+                "SELECT variant_ref FROM rg_variant_runs WHERE variant_run_ref=:ref"),
+                {"ref": run["variant_run_ref"]}).first()
+            if reused_row is None:
+                raise OwnerConflict("target_formal_reused_run_invalid")
+            run["variant_ref"] = str(reused_row[0])
+            continue
+        declaration = _variant_declaration(run, default_forward=default_forward, default_recipe=default_recipe, verify_only=True)
         if declaration is None:
             continue
         if run.get("variant_ref") or run.get("variant_run_ref"):
             raise OwnerConflict("target_formal_variant_declaration_invalid")
         # Verification only resolves what live acceptance registered.
-        from meta_research.formal_entities import _lookup_declared_baseline
         baseline_ref = _lookup_declared_baseline(connection, declaration["forward"])
         natural = {"baseline_ref": baseline_ref,
                    "recipe_hash": canonical_hash(declaration["recipe"])}
@@ -228,13 +235,28 @@ def _verify_runs(connection, *, completion, manifest, target, authority, runs, s
     checkpoint_defaults = _default_checkpoint_paths(
         {run['run_key']: run.get('checkpoint_paths') for run in runs
          if not run.get('variant_run_ref')}, entries, require_explicit=False)
-    _resolve_run_variant_declarations(connection, runs=runs, target=target)
+    raw_doc = manifest.result_document.as_dict()
+    default_forward = raw_doc.get("baseline_forward_contract")
+    default_recipe = raw_doc.get("variant_recipe")
+    _resolve_run_variant_declarations(
+        connection, runs=runs, target=target,
+        default_forward=default_forward, default_recipe=default_recipe,
+    )
+    for run in runs:
+        if not run.get("variant_ref"):
+            raise target_content_issue(
+                "target_formal_variant_declaration_invalid",
+                f"Run {run['run_key']!r} has no Baseline/Variant attribution. Declare "
+                "baseline_forward_contract (per-run or top-level) with a nonempty variant_recipe, "
+                "or supply an existing variant_ref or variant_run_ref.",
+                verify_only=True,
+            )
     from meta_research.formal_entities import verify_formal_variant_scope
     verify_formal_variant_scope(connection, target_ref=target.target_ref,
-        variant_refs=[run.get('variant_ref', authority.identities.variant_ref) for run in runs])
+        variant_refs=[run["variant_ref"] for run in runs], verify_only=True)
     records = []
     for run in runs:
-        variant_ref = run.get("variant_ref", authority.identities.variant_ref)
+        variant_ref = run["variant_ref"]
         definition = connection.execute(text("SELECT baseline_ref,recipe_json,recipe_hash FROM "
             "rg_experiment_variants WHERE variant_ref=:ref"), {"ref": variant_ref}).first()
         # The Variant must exist and stay internally consistent, but it does

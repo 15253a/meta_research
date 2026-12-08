@@ -26,22 +26,9 @@ def _research_candidate(method: str):
     _, completion_contract = _contract()
     candidate = _candidate(completion_contract, "research-a", "cell-a")
     measurement = candidate["measurement_contract"]
-    measurement["baseline_forward_contract"] = {
-        "method_key": method.replace(" ", "_"),
-        "method_version": "1",
-        "method_contract": {
-            "method": method,
-            "input_meaning": "frozen source observations and assumptions",
-            "output_meaning": "bounded, inspectable support for the stated claim",
-        },
-    }
-    measurement["variant_recipe"] = {
-        "procedure": "apply the stated method to each included source",
-        "evidence_record": "record supporting and contrary observations",
-    }
     protocol = measurement["protocol_version"]
     protocol.update({
-        "evaluation_data": {"materials": "the frozen source set"},
+        "evaluation_data": {"materials": "the frozen source set", "method_label": method},
         "split": {"applicable": False, "reason": "no training or heldout samples"},
         "preprocessing": {"applicable": False, "reason": "use source records verbatim"},
         "required_metrics": [{
@@ -61,6 +48,8 @@ def _research_candidate(method: str):
         "type": "object",
         "properties": {
             "schema_ref": {"const": measurement["result_schema_ref"]},
+            "baseline_forward_contract": {"type": "object"},
+            "variant_recipe": {"type": "object"},
             "metrics": {
                 "type": "object",
                 "properties": {"support": {"enum": ["supported", "contradicted", "unresolved"]}},
@@ -104,7 +93,7 @@ def test_non_code_method_preserves_target_hierarchy_and_qualitative_result(metho
         _validate_target_result_schema(schema=measurement.result_schema.as_dict(), result_content=invalid)
 
 
-@pytest.mark.parametrize("field", ["image", "command", "provider", "execution"])
+@pytest.mark.parametrize("field", ["image", "command", "provider", "execution", "adapter"])
 def test_result_schema_domain_field_names_do_not_become_runtime_routing(field: str):
     candidate, completion_contract = _research_candidate("archival comparison")
     original = formal_target_candidate_from_dict(candidate, completion_contract=completion_contract)
@@ -114,8 +103,8 @@ def test_result_schema_domain_field_names_do_not_become_runtime_routing(field: s
     assert parsed.measurement_contract.result_schema.as_dict() == schema
     assert measurement_contract_hash(parsed.measurement_contract) != measurement_contract_hash(original.measurement_contract)
 
-    # An actual routing key attached to the contract root remains rejected.
-    candidate["measurement_contract"]["result_schema"][field] = "runtime selection"
+    # Exact system routing keys attached to the contract root remain rejected.
+    candidate["measurement_contract"]["result_schema"]["container_image"] = "runtime selection"
     with pytest.raises(BundleTargetContractError, match="runtime_routing"):
         formal_target_candidate_from_dict(candidate, completion_contract=completion_contract)
 
@@ -146,7 +135,7 @@ def test_native_target_owner_accepts_and_replays_qualitative_evidence(tmp_path: 
         measurement = candidate["measurement_contract"]
         qualitative, _ = _research_candidate("archival comparison")
         research = qualitative["measurement_contract"]
-        for key in ("baseline_forward_contract", "variant_recipe", "protocol_version", "checkpoint_policy", "result_schema"):
+        for key in ("protocol_version", "checkpoint_policy", "result_schema"):
             measurement[key] = deepcopy(research[key])
         measurement["result_schema"]["properties"]["schema_ref"] = {"const": measurement["result_schema_ref"]}
         return candidate
@@ -159,6 +148,19 @@ def test_native_target_owner_accepts_and_replays_qualitative_evidence(tmp_path: 
         (workspace / "logs" / "train.log").unlink()
         document = {
             "schema_ref": authority.measurement_contract.result_schema_ref,
+            "baseline_forward_contract": {
+                "method_key": "archival_comparison",
+                "method_version": "1",
+                "method_contract": {
+                    "method": "archival comparison",
+                    "input_meaning": "frozen source observations and assumptions",
+                    "output_meaning": "bounded, inspectable support for the stated claim",
+                },
+            },
+            "variant_recipe": {
+                "procedure": "apply the stated method to each included source",
+                "evidence_record": "record supporting and contrary observations",
+            },
             "metrics": {"support": "unresolved"},
             "result_disposition": "uncertain",
             "observations": ["The two archives record incompatible dates for the same event."],

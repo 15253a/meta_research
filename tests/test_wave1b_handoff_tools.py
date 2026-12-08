@@ -381,10 +381,17 @@ def test_d5_bundle_draft_baseline_relaxed_and_strict_errors_report_exact_key_pat
 
 def test_d9_check_result_validates_second_formal_run(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "implementation").mkdir(exist_ok=True)
     draft = tmp_path / "outputs" / "result.json"
     draft.parent.mkdir(parents=True)
     document = {
         "metrics": {"effect": 1.0},
+        "baseline_forward_contract": {
+            "method_key": "test/d9-second-run",
+            "method_version": "1",
+            "method_contract": {"scope": "unit-test"},
+        },
+        "variant_recipe": {"variant": "primary"},
         "formal_runs": [
             {"run_key": "run-1", "evaluations": [{"attempt_key": "eval-1", "metrics": {"effect": 1.0}}]},
             {"run_key": "run-2", "evaluations": [{"attempt_key": "eval-2", "metrics": {"wrong_key": 2.0}}]},
@@ -1299,7 +1306,7 @@ def test_d5_rolling_batch_baseline_rejection_uses_batch_local_index_and_surfaces
         target_plan["completion_contract"], plan_document=plan
     )
     raw_cand = deepcopy(target_plan["initial_strategy_update"]["candidates"][0])
-    raw_cand["measurement_contract"]["baseline_forward_contract"] = {"method_key": "legacy-only"}
+    raw_cand["reference_baseline_refs"] = ["baseline_missing_nonexistent_ref"]
     formal_candidate = formal_target_candidate_from_dict(raw_cand, completion_contract=completion)
     target_spec = formal_target_candidate_to_dict(formal_candidate, completion_contract=completion)
     target = SimpleNamespace(
@@ -1347,13 +1354,13 @@ def test_d5_rolling_batch_baseline_rejection_uses_batch_local_index_and_surfaces
                 accepted_at=1.0,
                 candidate_index=0,
             )
-    assert exc_info.value.code == "baseline_method_identity_required"
+    assert exc_info.value.code == "baseline_reference_not_found"
     assert exc_info.value.details is not None
-    assert exc_info.value.details["path"].startswith("$.candidates[0].measurement_contract.")
+    assert exc_info.value.details["path"] == "$.candidates[0].reference_baseline_refs[0]"
     engine.dispose()
 
     # 2. Terminal contract failure checkpoint accepts and validates optional contract_failure_detail_path.
-    detail_path = "$.candidates[0].measurement_contract.baseline_forward_contract"
+    detail_path = "$.candidates[0].reference_baseline_refs[0]"
     marker = {
         "termination_reason": "completed",
         "invocation_hash": "1" * 64,
@@ -1434,6 +1441,7 @@ def test_d9_check_result_aligns_status_with_matching_failure_and_checks_failed_e
     import meta_research.target_execution_contract as tec
 
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "implementation").mkdir(exist_ok=True)
     draft = tmp_path / "outputs" / "result.json"
     draft.parent.mkdir(parents=True)
     # Run-1 (status='failed') has an invalid metric value; Run-2 has metric_key_mismatch.
@@ -1445,6 +1453,12 @@ def test_d9_check_result_aligns_status_with_matching_failure_and_checks_failed_e
     )
     document = {
         "metrics": {"effect": 1.0},
+        "baseline_forward_contract": {
+            "method_key": "test/d9-align-status",
+            "method_version": "1",
+            "method_contract": {"scope": "unit-test"},
+        },
+        "variant_recipe": {"variant": "primary"},
         "formal_runs": [
             {
                 "run_key": "run-1",
