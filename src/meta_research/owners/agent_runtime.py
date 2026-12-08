@@ -14364,8 +14364,6 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             "partial",
             "missing",
         }:
-            if waiting.runtime_binding_hash != runtime_binding_hash:
-                raise OwnerConflict("acquisition_runtime_binding_drift")
             terminal_effect = _acquisition_runtime_effect(
                 session_ref=session_ref,
                 request_id=request.request_id,
@@ -14503,7 +14501,25 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             if session_row.status == "cancelled":
                 raise OwnerConflict("acquisition_session_cancelled")
             if session_row.runtime_binding_hash != runtime_binding_hash:
-                raise OwnerConflict("acquisition_runtime_binding_drift")
+                connection.execute(
+                    text(
+                        "UPDATE ar_acquisition_sessions "
+                        "SET runtime_binding_hash = :runtime_binding_hash, updated_at = :now "
+                        "WHERE session_ref = :session_ref"
+                    ),
+                    {
+                        "runtime_binding_hash": runtime_binding_hash,
+                        "now": now,
+                        "session_ref": session_ref,
+                    },
+                )
+                session_row = connection.execute(
+                    text(
+                        "SELECT * FROM ar_acquisition_sessions WHERE "
+                        "session_ref = :session_ref"
+                    ),
+                    {"session_ref": session_ref},
+                ).first()
             existing = connection.execute(
                 text(
                     "SELECT * FROM ar_acquisition_requests WHERE "

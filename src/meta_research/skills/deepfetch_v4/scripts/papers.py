@@ -26,6 +26,11 @@ READER_JOB_SCHEMA = "deepfetch.reader.job.v4"
 READER_PATCH_SCHEMA = "deepfetch.reader.patch.v4"
 STATE_SCHEMA = "deepfetch.private.v4"
 PUBLIC_OUTPUT_ROOT_ENV = "META_RESEARCH_DEEPFETCH_PUBLIC_OUTPUT_ROOT"
+ALLOW_DISCOVERY_ORIGINS_ENV = "META_RESEARCH_DEEPFETCH_ALLOW_DISCOVERY_ORIGINS"
+
+
+def discovery_origins_disallowed() -> bool:
+    return os.environ.get(ALLOW_DISCOVERY_ORIGINS_ENV, "").strip() == "0"
 
 INTENSITY_BUDGETS = {"low": 8, "medium": 13, "high": 20}
 MAX_FULLTEXT_PAPERS = 10
@@ -371,7 +376,9 @@ INTAKE_FLAT_KEYS = {
 }
 
 
-def normalized_intake(raw: Any) -> Dict[str, Any]:
+def normalized_intake(
+    raw: Any, *, enforce_discovery_origins_env: bool = True
+) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise PapersError("each paper intake must be an object")
     extra = sorted(set(raw) - INTAKE_FLAT_KEYS)
@@ -412,6 +419,12 @@ def normalized_intake(raw: Any) -> Dict[str, Any]:
     if not isinstance(origins, list):
         raise PapersError("discovery_origins must be an array")
     origins = [{"receipt_ref": nonempty_string(exact_object(origin, ("receipt_ref",), "discovery origin")["receipt_ref"], "receipt_ref")} for origin in origins]
+    if origins and enforce_discovery_origins_env and discovery_origins_disallowed():
+        raise PapersError(
+            "discovery_origins must be [] when no supplemental search sources "
+            "(deepfetch_source_action) are enabled; do not put openalex/arxiv/web "
+            "search strings in discovery_origins (record discovery provenance in pre_understanding.basis instead)"
+        )
     evidence_level = pick("evidence_level", pre) or "title_only"
     if evidence_level not in PRE_EVIDENCE_LEVELS:
         raise PapersError("invalid pre-understanding evidence_level")
@@ -1986,10 +1999,17 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
                 ):
                     if identity[field] != canonical:
                         errors.append("%s: identity.%s is not canonical" % (prefix, field))
-                item = normalized_intake({"identity": identity, "paper_version": paper.get("paper_version"), "discovery_origins": paper.get("discovery_origins")})
+                item = normalized_intake(
+                    {"identity": identity, "paper_version": paper.get("paper_version"), "discovery_origins": paper.get("discovery_origins")},
+                    enforce_discovery_origins_env=False,
+                )
                 if literature_access_mode == "provided_only" and item["discovery_origins"]:
                     errors.append("%s: provided_only requires discovery_origins=[]; "
                                   "retain material receipts in the accepted input binding" % prefix)
+                elif item["discovery_origins"] and discovery_origins_disallowed():
+                    errors.append("%s: discovery_origins must be [] when no supplemental search sources "
+                                  "(deepfetch_source_action) are enabled; do not put openalex/arxiv/web "
+                                  "search strings in discovery_origins" % prefix)
                 identity_prefix = paper_id.partition(":")[0]
                 identity_field = {"doi": "doi", "arxiv": "arxiv_id", "openalex": "openalex_id"}.get(identity_prefix)
                 version_hash = hashlib.sha256(item["paper_version"].encode("utf-8")).hexdigest()[:12]

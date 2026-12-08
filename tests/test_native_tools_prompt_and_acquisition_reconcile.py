@@ -328,6 +328,22 @@ def test_deepfetch_treats_running_reconcile_status_as_pending(tmp_path: Path) ->
         def dispatch_mcp(self, token: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
             if payload.get("method") == "tools/call":
                 params = payload["params"]
+                if params.get("name") == "effects.reconcile":
+                    eff_id = params["arguments"]["effect_id"]
+                    phase = self.issued[-1]["phase"]
+                    self.query_calls.append((phase, eff_id))
+                    return 200, {
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id", 1),
+                        "result": {
+                            "structuredContent": {
+                                "effect_id": eff_id,
+                                "request_id": "mcp_acquisition_running",
+                                "status": "running",
+                            },
+                            "isError": False,
+                        },
+                    }
                 if params.get("name") == "tools.call":
                     args = params["arguments"]
                     if args.get("operation_id") == "effects.reconcile":

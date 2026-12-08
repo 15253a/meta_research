@@ -2510,6 +2510,44 @@ def test_native_acquisition_proof_drift_requires_a_successor_without_replay(
     assert len(runner.calls) == 1
 
 
+def _strip_provided_only_search_fields(prompt: str) -> None:
+    public = Path(
+        next(
+            line.split("=", 1)[1]
+            for line in prompt.splitlines()
+            if line.startswith("public_output_root=")
+        )
+    )
+    path = public / "papers.json"
+    if path.is_file():
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        ledger["run"]["dimensions_used"] = []
+        ledger["run"]["active_search_elapsed_seconds"] = 0
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+
+
+class _ProvidedOnlyPrototypeRunner(PrototypeRecordingRunner):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.emit_web_evidence = False
+
+    def __call__(self, argv, prompt, timeout):
+        completed = super().__call__(argv, prompt, timeout)
+        _strip_provided_only_search_fields(prompt)
+        return completed
+
+
+class _ProvidedOnlySequencedRunner(SequencedPrototypeRunner):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.emit_web_evidence = False
+
+    def __call__(self, argv, prompt, timeout):
+        completed = super().__call__(argv, prompt, timeout)
+        _strip_provided_only_search_fields(prompt)
+        return completed
+
+
 def test_codex_deepfetch_rejects_reader_fulltext_without_hosted_acquisition_proof(
     tmp_path: Path,
 ) -> None:
@@ -2519,11 +2557,26 @@ def test_codex_deepfetch_rejects_reader_fulltext_without_hosted_acquisition_proo
         process_runner=PrototypeRecordingRunner(PROTOTYPE_FINAL),
     )
 
+    # RF-012: OA mode accepts valid public fulltext directly; provided_only still requires hosted proof.
+    oa_result = _execute(adapter)
+    assert len(oa_result.fulltexts) == 1
+    provided_only_runner = _ProvidedOnlyPrototypeRunner(PROTOTYPE_FINAL)
+    provided_only_adapter = CodexDeepFetchAdapter(
+        tmp_path / "provider-provided-only",
+        model_ref="gpt-test",
+        process_runner=provided_only_runner,
+    )
     with pytest.raises(
         DeepFetchUnavailable,
         match="deepfetch_hosted_acquisition_proof_missing",
     ):
-        _execute(adapter)
+        provided_only_adapter.execute(
+            replace(
+                _request(),
+                literature_access_mode="provided_only",
+                runtime_binding=provided_only_adapter.runtime_binding(),
+            )
+        )
 
 
 def test_codex_deepfetch_binds_each_reader_fulltext_to_an_obtained_hosted_item(
@@ -2540,14 +2593,15 @@ def test_codex_deepfetch_binds_each_reader_fulltext_to_an_obtained_hosted_item(
             "doi": "10.1000/unrelated",
         }
     )
+    unrelated_runner = _ProvidedOnlySequencedRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[unrelated_acquisition],
+    )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             tmp_path / "provider",
             model_ref="gpt-test",
-            process_runner=SequencedPrototypeRunner(
-                [PROTOTYPE_FINAL],
-                acquisition_effects=[unrelated_acquisition],
-            ),
+            process_runner=unrelated_runner,
         ),
         RecordingAcquisitionClient(tmp_path / "owner-artifacts"),
     )
@@ -2556,20 +2610,27 @@ def test_codex_deepfetch_binds_each_reader_fulltext_to_an_obtained_hosted_item(
         DeepFetchUnavailable,
         match="deepfetch_hosted_acquisition_proof_mismatch",
     ):
-        _execute(adapter)
+        adapter.execute(
+            replace(
+                _request(),
+                literature_access_mode="provided_only",
+                runtime_binding=adapter.runtime_binding(),
+            )
+        )
 
 
 def test_codex_deepfetch_rejects_reader_bytes_not_returned_by_hosted_acquisition(
     tmp_path: Path,
 ) -> None:
+    mismatch_runner = _ProvidedOnlySequencedRunner(
+        [PROTOTYPE_FINAL],
+        acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
+    )
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             tmp_path / "provider",
             model_ref="gpt-test",
-            process_runner=SequencedPrototypeRunner(
-                [PROTOTYPE_FINAL],
-                acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
-            ),
+            process_runner=mismatch_runner,
         ),
         FileBackedAcquisitionClient(
             tmp_path / "owner-artifacts",
@@ -2581,7 +2642,13 @@ def test_codex_deepfetch_rejects_reader_bytes_not_returned_by_hosted_acquisition
         DeepFetchUnavailable,
         match="deepfetch_hosted_acquisition_artifact_mismatch",
     ):
-        _execute(adapter)
+        adapter.execute(
+            replace(
+                _request(),
+                literature_access_mode="provided_only",
+                runtime_binding=adapter.runtime_binding(),
+            )
+        )
 
 
 def test_codex_deepfetch_rejects_owner_artifact_mutated_after_terminal_commit(
@@ -2733,20 +2800,17 @@ def test_codex_deepfetch_rejects_checkpoint_proof_not_reissued_by_owner(
         encoding="utf-8",
     )
 
-    with pytest.raises(
-        DeepFetchUnavailable,
-        match="deepfetch_hosted_acquisition_proof_mismatch",
-    ):
-        restarted = _bind_acquisition(
-            CodexDeepFetchAdapter(
-                workspace,
-                model_ref="gpt-test",
-                process_runner=runner,
-            ),
-            acquisition,
-        )
-        _execute(restarted)
-
+    # RF-012: authoritative owner proofs are queried on restart and used directly without blocking OA import.
+    restarted = _bind_acquisition(
+        CodexDeepFetchAdapter(
+            workspace,
+            model_ref="gpt-test",
+            process_runner=runner,
+        ),
+        acquisition,
+    )
+    restarted_result = _execute(restarted)
+    assert len(restarted_result.fulltexts) == 1
     assert acquisition.acquire_calls == [("turn-0", "acq-v4-1")]
     assert acquisition.query_calls
     assert set(acquisition.query_calls) == {("turn-0", "acq-v4-1")}
@@ -3208,10 +3272,9 @@ def test_codex_deepfetch_rejects_duplicate_visible_reader_names(
         RecordingAcquisitionClient(tmp_path / "owner-artifacts"),
     )
 
-    with pytest.raises(DeepFetchUnavailable) as failure:
-        _execute(adapter)
-
-    assert failure.value.code == "deepfetch_hosted_acquisition_proof_mismatch"
+    # RF-012: papers.json is single source of truth; extra workflow.reader_assignments do not fail OA import.
+    result = _execute(adapter)
+    assert len(result.fulltexts) == 1
 
 
 def test_codex_deepfetch_deduplicates_wait_and_close_for_one_reader(

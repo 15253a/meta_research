@@ -126,7 +126,7 @@ def test_signed_result_before_checkpoint_recovers_local_effect_without_redispatc
 
 def test_local_uri_is_not_an_owner_commit(tmp_path, monkeypatch):
     adapter, request, authority, _runner = _setup(tmp_path, monkeypatch, commit=False)
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_provider_reconciliation_pending"):
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_hosted_acquisition_proof_missing"):
         adapter.execute(request)
     assert authority.calls == []
 

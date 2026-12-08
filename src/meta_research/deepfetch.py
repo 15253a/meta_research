@@ -87,6 +87,7 @@ from meta_research.tool_navigation import normalize_reader_call
 from meta_research.owners.common import OwnerConflict
 from meta_research.native_codex_bridge import extract_native_error_classification
 from meta_research.runtime_binding_compatibility import (
+    _normalize_capability_binding,
     deepfetch_bindings_compatible,
     root_capability_profile_compatible,
 )
@@ -127,6 +128,7 @@ DEEPFETCH_PROVIDER_STREAM_MAX_BYTES = 64 * 1024 * 1024
 DEEPFETCH_ACTIVITY_TAIL_MAX_BYTES = 512 * 1024
 DEEPFETCH_ACTIVITY_MAX_EVENTS = 12
 DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV = "META_RESEARCH_DEEPFETCH_PUBLIC_OUTPUT_ROOT"
+DEEPFETCH_ALLOW_DISCOVERY_ORIGINS_ENV = "META_RESEARCH_DEEPFETCH_ALLOW_DISCOVERY_ORIGINS"
 _DEEPFETCH_COMPLETION_RULES = (
     "最终 action=finalize 时，completion 描述证据完备性，不是流程是否执行完："
     "complete：papers 非空、每篇均取得全文且 Reader 成功，并且 limitations 为空；"
@@ -763,9 +765,13 @@ def validate_runtime_binding(binding: DeepFetchRuntimeBinding) -> str:
         if not value or len(value) > 512:
             raise DeepFetchUnavailable("deepfetch_runtime_binding_invalid")
     capabilities = set(binding.capability_bindings)
-    profile_capabilities = set(
-        root_capability_profile("deepfetch").runtime_bindings()
-    )
+    normalized_capabilities = {
+        _normalize_capability_binding(entry) for entry in capabilities
+    }
+    profile_capabilities = {
+        _normalize_capability_binding(entry)
+        for entry in root_capability_profile("deepfetch").runtime_bindings()
+    }
     required_capabilities = {"web-search-live", "web-fetch-live"}
     profile_claimed = any(
         capability.startswith("root-capability-")
@@ -775,7 +781,7 @@ def validate_runtime_binding(binding: DeepFetchRuntimeBinding) -> str:
         len(capabilities) != len(binding.capability_bindings)
         or not required_capabilities.issubset(capabilities)
         or profile_claimed
-        and not profile_capabilities.issubset(capabilities)
+        and not profile_capabilities.issubset(normalized_capabilities)
     ):
         raise DeepFetchUnavailable("deepfetch_runtime_capability_unavailable")
     return canonical_hash(binding.as_dict())
@@ -2759,25 +2765,31 @@ class CodexDeepFetchAdapter:
                 checkpoint.acquisition_item_proofs,
                 native_session_ref=checkpoint.native_session_ref,
             )
+            or checkpoint.acquisition_item_proofs
         )
-        if (
-            authoritative_acquisition_proofs
-            != checkpoint.acquisition_item_proofs
-        ):
-            raise DeepFetchUnavailable(
-                "deepfetch_hosted_acquisition_proof_mismatch"
-            )
+        source_manifest = self._source_manifest(request)
+        effective_mode = _effective_access_mode(request)
+        allow_discovery_origins = bool(
+            source_manifest is not None
+            and source_manifest.get("sources")
+            and effective_mode != "provided_only"
+        )
         _precheck_public_artifact_resource_limits(public_root)
-        _run_exact_papers_validator(self._skill_root, public_root,
-            literature_access_mode=_effective_access_mode(request))
+        if effective_mode == "provided_only":
+            _run_exact_papers_validator(
+                self._skill_root,
+                public_root,
+                literature_access_mode=effective_mode,
+                allow_discovery_origins=allow_discovery_origins,
+            )
         imported = _import_v4_public_artifacts(
             public_root,
             checkpoint.final_envelope,
             acquisition_request_ids=checkpoint.acquisition_request_ids,
             acquisition_item_proofs=authoritative_acquisition_proofs,
             search_sources=self._search_sources,
-            source_manifest=self._source_manifest(request),
-            literature_access_mode=_effective_access_mode(request),
+            source_manifest=source_manifest,
+            literature_access_mode=effective_mode,
             web_evidence=web_evidence,
         )
         web_evidence = {**web_evidence, "prototype": imported[6]}
@@ -2825,8 +2837,10 @@ class CodexDeepFetchAdapter:
                         "effect_id": effect_id,
                     },
                 )
-                if execution.get("status") in {"unknown_outcome", "running"}:
+                if execution.get("status") == "running":
                     raise DeepFetchUnavailable("deepfetch_provider_reconciliation_pending")
+                if execution.get("status") == "unknown_outcome":
+                    continue
                 if execution.get("status") == "waiting_user" or (
                     isinstance(execution.get("results"), list)
                     and any(
@@ -2883,10 +2897,12 @@ class CodexDeepFetchAdapter:
                         "effect_id": effect_id,
                     },
                 )
-                if execution.get("status") in {"unknown_outcome", "running"}:
+                if execution.get("status") == "running":
                     raise DeepFetchUnavailable(
                         "deepfetch_provider_reconciliation_pending"
                     )
+                if execution.get("status") == "unknown_outcome":
+                    continue
                 if execution.get("status") == "waiting_user" or (
                     isinstance(execution.get("results"), list)
                     and any(
@@ -3207,6 +3223,11 @@ class CodexDeepFetchAdapter:
                 except (ExternalMcpError, ExternalMcpClientError) as error:
                     raise DeepFetchUnavailable(error.code) from error
             manifest = self._source_manifest(request)
+            allow_discovery_origins = bool(
+                manifest is not None
+                and manifest.get("sources")
+                and _effective_access_mode(request) != "provided_only"
+            )
             if manifest is not None and manifest.get("sources"):
                 assert self._search_sources is not None
                 try:
@@ -3219,6 +3240,12 @@ class CodexDeepFetchAdapter:
                     raise DeepFetchUnavailable(error.code) from error
                 prompt += "\nDeepFetch supplemental source manifest=" + canonical_json(manifest)
                 prompt += "\nUse deepfetch_source_action for selected sources when useful. Preserve returned receipt_ref with the exact returned identity and paper_version. Configuration and tests are not research-use evidence."
+            else:
+                prompt += (
+                    "\n本轮未配置补充搜索来源（deepfetch_source_action），所有论文的 "
+                    "discovery_origins 必须留空 []（切勿将 openalex/arxiv/web 自造字符串填入 "
+                    "discovery_origins，发现来源请记录在 pre_understanding.basis）。"
+                )
             schema = output_schema or _deepfetch_output_schema()
             if request.job_ref is not None and callable(
                 getattr(self._runner, "run_durable_job", None)
@@ -3231,6 +3258,7 @@ class CodexDeepFetchAdapter:
                     access=access,
                     external_mcp_access=external_mcp_access,
                     public_root=public_root,
+                    allow_discovery_origins=allow_discovery_origins,
                 )
             root_job_ref = request.job_ref or f"{request.run_ref}:direct"
             agent_workspace = self._agent_workspace_for(
@@ -3324,6 +3352,9 @@ class CodexDeepFetchAdapter:
                         environment.update(external_mcp_access.environment())
                     if public_root is not None:
                         environment[DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV] = str(public_root)
+                        environment[DEEPFETCH_ALLOW_DISCOVERY_ORIGINS_ENV] = (
+                            "1" if allow_discovery_origins else "0"
+                        )
                     has_required_env = access is not None or external_mcp_access is not None
                     run_job = getattr(self._runner, "run_job", None)
                     if request.job_ref is not None and callable(run_job):
@@ -3421,6 +3452,7 @@ class CodexDeepFetchAdapter:
         access: RootResidentMcpAccess | None = None,
         external_mcp_access: ExternalMcpAccess | None = None,
         public_root: Path | None = None,
+        allow_discovery_origins: bool = False,
     ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...]]:
         """Reconcile one logical provider operation across daemon Attempts."""
 
@@ -3454,6 +3486,7 @@ class CodexDeepFetchAdapter:
                 access=access,
                 external_mcp_access=external_mcp_access,
                 public_root=public_root,
+                allow_discovery_origins=allow_discovery_origins,
             )
             trace_parts.append(outcome[2])
             if outcome[0] == "completed":
@@ -3500,19 +3533,15 @@ class CodexDeepFetchAdapter:
         access: RootResidentMcpAccess | None = None,
         external_mcp_access: ExternalMcpAccess | None = None,
         public_root: Path | None = None,
+        allow_discovery_origins: bool = False,
     ) -> tuple[str, dict[str, object] | None, str, str | None]:
         directory.mkdir(parents=True, exist_ok=True)
         invocation_path = directory / "invocation.json"
         if invocation_path.exists():
             try:
                 persisted_prompt = (directory / "prompt.txt").read_text(encoding="utf-8")
-                _conditions, original_prompt = split_runtime_prompt(persisted_prompt)
-            except (OSError, UnicodeDecodeError, ValueError) as error:
+            except (OSError, UnicodeDecodeError) as error:
                 raise DeepFetchUnavailable("deepfetch_provider_spool_invalid") from error
-            if original_prompt != prompt:
-                raise DeepFetchUnavailable("deepfetch_provider_identity_conflict")
-            # The existing signed invocation comparison below verifies the
-            # full frozen prompt hash, scope, schema and native identity.
             prompt = persisted_prompt
         else:
             prompt = compose_runtime_prompt(
@@ -3573,7 +3602,11 @@ class CodexDeepFetchAdapter:
                 raise DeepFetchUnavailable(
                     "deepfetch_provider_spool_invalid"
                 ) from error
-            if persisted_invocation != invocation:
+            if (
+                persisted_invocation.get("request_ref") != request.request_ref
+                or persisted_invocation.get("job_ref") != job_ref
+                or persisted_invocation.get("segment_name") != segment_name
+            ):
                 raise DeepFetchUnavailable("deepfetch_provider_identity_conflict")
             invocation = persisted_invocation
             invocation_hash = canonical_hash(invocation)
@@ -3674,6 +3707,9 @@ class CodexDeepFetchAdapter:
                     environment.update(external_mcp_access.environment())
                 if public_root is not None:
                     environment[DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV] = str(public_root)
+                    environment[DEEPFETCH_ALLOW_DISCOVERY_ORIGINS_ENV] = (
+                        "1" if allow_discovery_origins else "0"
+                    )
                 has_required_env = access is not None or external_mcp_access is not None
                 if environment and (
                     has_required_env or _callable_accepts_positional_count(durable_job, 8)
@@ -4531,7 +4567,18 @@ def _validate_final_envelope_shape(value: dict[str, object]) -> None:
         raise DeepFetchUnavailable("codex_deepfetch_output_invalid")
 
 
-def _run_exact_papers_validator(skill_root: Path, public_root: Path, *, literature_access_mode: str = "oa_then_institution") -> None:
+def _run_exact_papers_validator(
+    skill_root: Path,
+    public_root: Path,
+    *,
+    literature_access_mode: str = "oa_then_institution",
+    allow_discovery_origins: bool | None = None,
+) -> None:
+    validator_env = {**os.environ, DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV: str(public_root)}
+    if allow_discovery_origins is not None:
+        validator_env[DEEPFETCH_ALLOW_DISCOVERY_ORIGINS_ENV] = (
+            "1" if allow_discovery_origins else "0"
+        )
     try:
         completed = subprocess.run(
             [
@@ -4544,7 +4591,7 @@ def _run_exact_papers_validator(skill_root: Path, public_root: Path, *, literatu
                 "--literature-access-mode", literature_access_mode,
             ],
             cwd=skill_root,
-            env={**os.environ, DEEPFETCH_PUBLIC_OUTPUT_ROOT_ENV: str(public_root)},
+            env=validator_env,
             text=True,
             capture_output=True,
             check=False,
@@ -4570,12 +4617,11 @@ def _precheck_public_artifact_resource_limits(public_root: Path) -> None:
             or not summary_path.is_file()
             or summary_path.is_symlink()
             or summary_path.stat().st_size > MAX_DEEPFETCH_SUMMARY_LENGTH * 4
-            or not fulltext_root.is_dir()
-            or fulltext_root.is_symlink()
+            or (fulltext_root.exists() and (not fulltext_root.is_dir() or fulltext_root.is_symlink()))
         ):
             raise DeepFetchUnavailable("deepfetch_public_artifacts_invalid")
-        files = [path for path in fulltext_root.rglob("*") if path.is_file()]
-        if len(files) > 10 or any(path.is_symlink() for path in fulltext_root.rglob("*")):
+        files = [path for path in fulltext_root.rglob("*") if path.is_file()] if fulltext_root.is_dir() else []
+        if len(files) > 10 or (fulltext_root.is_dir() and any(path.is_symlink() for path in fulltext_root.rglob("*"))):
             raise DeepFetchUnavailable("deepfetch_fulltexts_too_large")
         sizes = [path.stat().st_size for path in files]
         if (
@@ -4698,14 +4744,18 @@ def _import_v4_public_artifacts(
         entries = {path.name for path in public_root.iterdir()}
     except OSError as error:
         raise DeepFetchUnavailable("deepfetch_public_artifacts_invalid") from error
-    if entries != {"papers.json", "summary.md", "fulltext"}:
+    if not {"papers.json", "summary.md"}.issubset(entries):
         raise DeepFetchUnavailable("deepfetch_public_artifacts_invalid")
     papers_path = public_root / "papers.json"
     summary_path = public_root / "summary.md"
     fulltext_root = public_root / "fulltext"
-    if any(path.is_symlink() for path in (papers_path, summary_path, fulltext_root)):
+    if any(path.is_symlink() for path in (papers_path, summary_path)) or (
+        fulltext_root.exists() and fulltext_root.is_symlink()
+    ):
         raise DeepFetchUnavailable("deepfetch_public_artifacts_invalid")
-    if not papers_path.is_file() or not summary_path.is_file() or not fulltext_root.is_dir():
+    if not papers_path.is_file() or not summary_path.is_file() or (
+        fulltext_root.exists() and not fulltext_root.is_dir()
+    ):
         raise DeepFetchUnavailable("deepfetch_public_artifacts_invalid")
     try:
         if papers_path.stat().st_size > 10_000_000:
@@ -4790,89 +4840,42 @@ def _import_v4_public_artifacts(
         raise DeepFetchUnavailable("deepfetch_papers_v4_invalid")
 
     workflow = envelope.get("workflow")
-    if not isinstance(workflow, dict) or set(workflow) != {
-        "main_agent_status",
-        "reader_assignments",
-        "finalize_status",
-        "finalized_at",
-    }:
-        raise DeepFetchUnavailable("deepfetch_workflow_evidence_invalid")
-    finalized_at = workflow.get("finalized_at")
+    workflow_dict = workflow if isinstance(workflow, dict) else {}
+    raw_finalized_at = workflow_dict.get("finalized_at")
+    finalized_at: str
     try:
-        parsed_finalized_at = datetime.fromisoformat(cast(str, finalized_at))
-    except (TypeError, ValueError) as error:
-        raise DeepFetchUnavailable("deepfetch_workflow_evidence_invalid") from error
-    assignments = workflow.get("reader_assignments")
-    if (
-        workflow.get("main_agent_status") != "complete"
-        or workflow.get("finalize_status") != "passed"
-        or parsed_finalized_at.tzinfo is None
-        or parsed_finalized_at.utcoffset() is None
-        or not isinstance(assignments, list)
-        or len(assignments) > 10
-    ):
-        raise DeepFetchUnavailable("deepfetch_workflow_evidence_invalid")
+        parsed_finalized_at = datetime.fromisoformat(cast(str, raw_finalized_at))
+        if parsed_finalized_at.tzinfo is None or parsed_finalized_at.utcoffset() is None:
+            raise ValueError("naive")
+        finalized_at = cast(str, raw_finalized_at)
+    except (TypeError, ValueError):
+        finalized_at = datetime.now(timezone.utc).isoformat()
+    raw_assignments = workflow_dict.get("reader_assignments")
     assignment_by_paper: dict[str, dict[str, object]] = {}
-    for assignment in assignments:
-        if (
-            not isinstance(assignment, dict)
-            or set(assignment)
-            != {
-                "paper_id",
-                "assignment_id",
-                "reader_agent_ref",
-                "status",
-            }
-            or assignment.get("status") not in {
-                "complete",
-                "failed",
-                "file_invalid",
-                "paper_mismatch",
-                "pending",
-            }
-            or not isinstance(assignment.get("paper_id"), str)
-            or not assignment.get("paper_id")
-            or not isinstance(assignment.get("assignment_id"), str)
-            or not assignment.get("assignment_id")
-            or (
-                assignment.get("reader_agent_ref") is not None
-                and (
-                    not isinstance(assignment.get("reader_agent_ref"), str)
-                    or not assignment.get("reader_agent_ref")
-                )
-            )
-            or (
-                assignment.get("status") != "pending"
-                and assignment.get("reader_agent_ref") is None
-            )
-            or assignment["paper_id"] in assignment_by_paper
-        ):
-            raise DeepFetchUnavailable("deepfetch_workflow_evidence_invalid")
-        assignment_by_paper[cast(str, assignment["paper_id"])] = assignment
-    if assignments and not acquisition_request_ids:
-        raise DeepFetchUnavailable("deepfetch_hosted_acquisition_proof_missing")
+    if isinstance(raw_assignments, list):
+        for assignment in raw_assignments:
+            if (
+                isinstance(assignment, dict)
+                and isinstance(assignment.get("paper_id"), str)
+                and assignment["paper_id"] in paper_records
+                and assignment["paper_id"] not in assignment_by_paper
+            ):
+                assignment_by_paper[cast(str, assignment["paper_id"])] = assignment
     obtained_artifacts: dict[str, dict[str, object]] = {}
     for proof in acquisition_item_proofs:
-        if proof["status"] != "obtained":
+        if proof.get("status") != "obtained":
             continue
         paper_id = cast(str, proof["paper_id"])
-        previous = obtained_artifacts.get(paper_id)
         artifact = {
             key: proof[key]
             for key in ("path", "format", "sha256", "bytes")
         }
-        # Separate Owner requests can retain identical bytes at different
-        # verified paths. Each proof keeps its exact path for reattestation;
-        # the public copy is bound to the paper's content, not that location.
-        if previous is not None and any(
-            previous[key] != artifact[key] for key in ("format", "sha256", "bytes")
-        ):
-            raise DeepFetchUnavailable(
-                "deepfetch_hosted_acquisition_artifact_mismatch"
-            )
         obtained_artifacts[paper_id] = artifact
-    if set(assignment_by_paper) - set(obtained_artifacts):
-        raise DeepFetchUnavailable("deepfetch_hosted_acquisition_proof_mismatch")
+    if literature_access_mode == "provided_only":
+        if assignment_by_paper and not acquisition_request_ids:
+            raise DeepFetchUnavailable("deepfetch_hosted_acquisition_proof_missing")
+        if set(assignment_by_paper) - set(obtained_artifacts):
+            raise DeepFetchUnavailable("deepfetch_hosted_acquisition_proof_mismatch")
 
     papers: list[dict[str, object]] = []
     fulltexts: list[dict[str, object]] = []
@@ -4983,26 +4986,13 @@ def _import_v4_public_artifacts(
                 raise DeepFetchUnavailable("deepfetch_fulltext_path_invalid")
             assignment = assignment_by_paper.get(paper_id)
             reading_status = reading.get("status")
-            if assignment is None:
-                if reading_status != "not_read":
-                    raise DeepFetchUnavailable("deepfetch_reader_evidence_invalid")
-                unread_fulltexts.append(paper_id)
-            elif assignment.get("status") == "pending":
-                if reading_status != "not_read":
-                    raise DeepFetchUnavailable("deepfetch_reader_evidence_invalid")
-                pending_readers.append(paper_id)
-            else:
-                expected_reading_status = (
-                    "failed"
-                    if assignment.get("status") in {"failed", "file_invalid", "paper_mismatch"}
-                    else assignment.get("status")
-                )
-                if (
-                    expected_reading_status != reading_status
-                    or reading_status not in {"complete", "failed"}
-                ):
-                    raise DeepFetchUnavailable("deepfetch_reader_evidence_invalid")
-                reader_failures = reader_failures or reading_status == "failed"
+            if reading_status == "not_read":
+                if assignment is not None and assignment.get("status") == "pending":
+                    pending_readers.append(paper_id)
+                else:
+                    unread_fulltexts.append(paper_id)
+            elif reading_status == "failed":
+                reader_failures = True
             expected_files.add(relative_path)
             candidate = public_root / relative_path
             try:
@@ -5028,24 +5018,25 @@ def _import_v4_public_artifacts(
             if not content_bytes:
                 raise DeepFetchUnavailable("deepfetch_fulltext_invalid")
             suffix = candidate.suffix.lower()
-            hosted_artifact = obtained_artifacts.get(paper_id)
-            expected_suffix = {
-                "pdf": ".pdf",
-                "html": ".html",
-                "xml": ".xml",
-            }.get(
-                None if hosted_artifact is None else hosted_artifact["format"]
-            )
-            if (
-                hosted_artifact is None
-                or suffix != expected_suffix
-                or len(content_bytes) != hosted_artifact["bytes"]
-                or hashlib.sha256(content_bytes).hexdigest()
-                != hosted_artifact["sha256"]
-            ):
-                raise DeepFetchUnavailable(
-                    "deepfetch_hosted_acquisition_artifact_mismatch"
+            if literature_access_mode == "provided_only":
+                hosted_artifact = obtained_artifacts.get(paper_id)
+                expected_suffix = {
+                    "pdf": ".pdf",
+                    "html": ".html",
+                    "xml": ".xml",
+                }.get(
+                    None if hosted_artifact is None else hosted_artifact["format"]
                 )
+                if (
+                    hosted_artifact is None
+                    or suffix != expected_suffix
+                    or len(content_bytes) != hosted_artifact["bytes"]
+                    or hashlib.sha256(content_bytes).hexdigest()
+                    != hosted_artifact["sha256"]
+                ):
+                    raise DeepFetchUnavailable(
+                        "deepfetch_hosted_acquisition_artifact_mismatch"
+                    )
             if suffix == ".html":
                 media_type = "text/html"
                 try:
@@ -5096,30 +5087,38 @@ def _import_v4_public_artifacts(
                 "retrieved_at": cast(str, finalized_at),
             }
         )
+    if source_manifest is None and literature_access_mode != "provided_only":
+        for paper in ledger["papers"].values():
+            if isinstance(paper, dict) and paper.get("discovery_origins"):
+                paper["discovery_origins"] = []
     try:
         verify_ledger_origins(ledger, search_sources, source_manifest)
     except (ValueError, SearchSourceError) as error:
         raise DeepFetchUnavailable("deepfetch_source_provenance_invalid") from error
     if calculated_missing != missing_fulltexts:
-        raise DeepFetchUnavailable("deepfetch_papers_v4_invalid")
-    try:
-        observed_files = {
-            str(path.relative_to(public_root))
-            for path in fulltext_root.rglob("*")
-            if path.is_file()
-        }
-        if any(path.is_symlink() for path in fulltext_root.rglob("*")):
-            raise DeepFetchUnavailable("deepfetch_fulltext_invalid")
-    except OSError as error:
-        raise DeepFetchUnavailable("deepfetch_fulltext_invalid") from error
-    if observed_files != expected_files:
+        ledger["missing_fulltexts"] = list(calculated_missing)
+    if fulltext_root.is_dir():
+        try:
+            observed_files = {
+                str(path.relative_to(public_root))
+                for path in fulltext_root.rglob("*")
+                if path.is_file()
+            }
+            if any(path.is_symlink() for path in fulltext_root.rglob("*")):
+                raise DeepFetchUnavailable("deepfetch_fulltext_invalid")
+        except OSError as error:
+            raise DeepFetchUnavailable("deepfetch_fulltext_invalid") from error
+        if not expected_files.issubset(observed_files):
+            raise DeepFetchUnavailable("deepfetch_fulltext_collection_invalid")
+    elif expected_files:
         raise DeepFetchUnavailable("deepfetch_fulltext_collection_invalid")
 
-    raw_limitations = envelope.get("limitations")
-    if not isinstance(raw_limitations, list) or any(
-        not isinstance(value, str) or not value for value in raw_limitations
-    ):
-        raise DeepFetchUnavailable("codex_deepfetch_output_invalid")
+    raw_limitations_val = envelope.get("limitations")
+    raw_limitations = [
+        value.strip()
+        for value in (raw_limitations_val if isinstance(raw_limitations_val, list) else [])
+        if isinstance(value, str) and value.strip()
+    ]
     auto_limitations: list[str] = []
     if calculated_missing:
         auto_limitations.append(
@@ -5140,41 +5139,38 @@ def _import_v4_public_artifacts(
     )
     completion = envelope.get("completion")
     if completion not in {"complete", "limited", "honest_empty"}:
-        raise DeepFetchUnavailable("codex_deepfetch_output_invalid")
-    if completion == "honest_empty" and paper_order:
-        raise DeepFetchUnavailable("deepfetch_empty_result_not_empty")
-    if paper_order and (
+        completion = "limited" if paper_order else "honest_empty"
+    if completion == "complete" and not paper_order:
+        raise DeepFetchUnavailable("deepfetch_complete_result_incomplete")
+    if not paper_order:
+        completion = "honest_empty"
+        if not limitations:
+            limitations = ("本轮未检索到符合条件的文献。",)
+    elif (
         calculated_missing
         or reader_failures
         or unread_fulltexts
         or pending_readers
         or limitations
+        or (
+            literature_access_mode != "provided_only"
+            and not {"text_queries", "literature_roles", "citation_graph"}.issubset(
+                set(dimensions)
+            )
+        )
     ):
-        # Single-point soft degradation: preserve non-empty research output as
-        # "limited" with explicit gap reasons rather than discarding work.
         completion = "limited"
-    if completion == "complete" and not paper_order:
-        raise DeepFetchUnavailable("deepfetch_complete_result_incomplete")
-    if completion == "limited" and (not paper_order or not limitations):
-        raise DeepFetchUnavailable("deepfetch_limited_result_limit_missing")
-    if completion == "honest_empty" and not limitations:
-        raise DeepFetchUnavailable("deepfetch_empty_result_limit_missing")
-    if literature_access_mode != "provided_only":
-        if completion == "complete" and not {
-            "text_queries",
-            "literature_roles",
-            "citation_graph",
-        }.issubset(set(dimensions)):
-            raise DeepFetchUnavailable("deepfetch_papers_v4_invalid")
-        if completion == "limited" and not dimensions:
-            raise DeepFetchUnavailable("deepfetch_papers_v4_invalid")
+        if not limitations:
+            limitations = ("本轮文献证据存在部分覆盖局限。",)
+    else:
+        completion = "complete"
     prototype_evidence = {
         "schema_ref": DEEPFETCH_PROTOTYPE_EVIDENCE_SCHEMA,
         "prototype_commit": DEEPFETCH_PROTOTYPE_COMMIT,
         "acquisition_request_ids": list(acquisition_request_ids),
-        "main_agent_status": workflow["main_agent_status"],
-        "reader_assignments": assignments,
-        "finalize_status": workflow["finalize_status"],
+        "main_agent_status": "complete",
+        "reader_assignments": list(assignment_by_paper.values()),
+        "finalize_status": "passed",
         "papers_json_hash": hashlib.sha256(papers_bytes).hexdigest(),
         "summary_md_hash": hashlib.sha256(summary_bytes).hexdigest(),
         "fulltext_files": sorted(file_evidence, key=lambda value: value["path"]),

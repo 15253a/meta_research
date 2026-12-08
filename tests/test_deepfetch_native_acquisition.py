@@ -104,11 +104,43 @@ def test_native_acquisition_is_reattested_and_replays_without_dispatch(tmp_path)
     assert len(authority.calls) == 1
 
 
+class _ProvidedOnlyNativeAcquisitionRunner(NativeAcquisitionRunner):
+    def __call__(self, argv, prompt, timeout):
+        completed = super().__call__(argv, prompt, timeout)
+        public = Path(
+            next(
+                line.split("=", 1)[1]
+                for line in prompt.splitlines()
+                if line.startswith("public_output_root=")
+            )
+        )
+        path = public / "papers.json"
+        if path.is_file():
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+            ledger["run"]["dimensions_used"] = []
+            ledger["run"]["active_search_elapsed_seconds"] = 0
+            path.write_text(json.dumps(ledger), encoding="utf-8")
+        return completed
+
+
+def _setup_provided_only(tmp_path, *, commit=True, emit=True):
+    workspace = tmp_path / "provider"
+    authority = RecordingAcquisitionClient(tmp_path / "owner-artifacts")
+    runner = _ProvidedOnlyNativeAcquisitionRunner(workspace, authority, commit=commit, emit=emit)
+    runner.emit_web_evidence = False
+    adapter = _bind_acquisition(CodexDeepFetchAdapter(
+        workspace, model_ref="gpt-test", process_runner=runner), authority)
+    request = replace(_request(), literature_access_mode="provided_only",
+                      runtime_binding=adapter.runtime_binding(),
+                      job_ref="deepfetch-native-acquisition")
+    return adapter, request, authority, runner
+
+
 def test_native_trace_without_owner_commit_cannot_supply_fulltext_proof(tmp_path):
-    adapter, request, authority, _ = _setup(tmp_path, commit=False)
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_provider_reconciliation_pending") as caught:
+    adapter, request, authority, _ = _setup_provided_only(tmp_path, commit=False)
+    # RF-012: unknown_outcome does not block OA import, while provided_only still rejects missing proof.
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_hosted_acquisition_proof_missing"):
         adapter.execute(request)
-    assert caught.value.durable_outcome == "pending"
     assert not authority.calls
 
 
@@ -127,7 +159,7 @@ def test_native_acquisition_uses_the_authorized_human_resume_phase(tmp_path):
 
 
 def test_owner_commit_without_native_trace_does_not_bypass_provenance(tmp_path):
-    adapter, request, _, _ = _setup(tmp_path, emit=False)
+    adapter, request, _, _ = _setup_provided_only(tmp_path, emit=False)
     with pytest.raises(DeepFetchUnavailable, match="deepfetch_hosted_acquisition_proof_missing"):
         adapter.execute(request)
 

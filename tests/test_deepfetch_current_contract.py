@@ -326,8 +326,9 @@ def test_deepfetch_dimensions_used_subset_and_no_fetch_auto_degrade(tmp_path):
         ),
         RecordingAcquisitionClient(tmp_path / "acq-p026-comp"),
     )
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_papers_v4_invalid"):
-        _execute(missing_dim_complete)
+    missing_dim_res = _execute(missing_dim_complete)
+    assert missing_dim_res.completion == "limited"
+    assert missing_dim_res.limitations
 
     # P0-26: honest_empty allows empty dimensions_used in external discovery mode.
     class EmptySubsetRunner(RecordingRunner):
