@@ -136,7 +136,9 @@ def _reasoning_prompt(tmp_path, notes):
     assert result.scientific_outcome["notes"] == NOTE
     sections = _context_sections(runner.calls[0][1], request.context_pack_hash,
         complete_sections=("upstream_stage_closure",))
-    assert _preview_rows(sections["upstream_stage_closure"])[-1]["closure"] == notes
+    assert _preview_rows(sections["upstream_stage_closure"])[-1]["closure"] == {
+        k: v for k, v in notes.items() if k != "notes_source_hash"
+    }
     return runner.calls[0][1]
 
 

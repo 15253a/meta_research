@@ -5,6 +5,7 @@ and omitted regions; the authenticated reader can return their exact bytes.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import logging
@@ -80,8 +81,13 @@ def scientific_handoff(outcome: dict, *, source_ref: str,
             "next_action": bounded_text(next_action, 2048)}
 
 
-def evidence_discovery_summary(spec: dict, metric_result: dict | None,
-                               result: dict) -> dict[str, object]:
+def evidence_discovery_summary(
+    spec: dict,
+    metric_result: dict | None,
+    result: dict,
+    *,
+    target_summary: dict[str, object] | None = None,
+) -> dict[str, object]:
     metrics = metric_result.get("metrics", {}) if metric_result is not None else {}
     metrics = metrics if isinstance(metrics, dict) else {}
     inputs = spec.get("semantic_inputs", [])
@@ -91,14 +97,44 @@ def evidence_discovery_summary(spec: dict, metric_result: dict | None,
         result = result["content"]
     claim = result.get("claim") or result.get("qualification_verdict") or result.get("baseline_matrix_verdict")
     result_summary = result.get("summary") or result.get("observations")
-    return {"schema_ref": "meta-research/evidence-discovery-summary/v1",
-            "summary_only": True, "purpose": bounded_text(purpose, 512),
-            **({"claim": bounded_text(claim, 512)} if claim is not None else {}),
-            **({"result_summary": bounded_text(result_summary, 512)}
-               if result_summary is not None else {}),
-            "support_boundary": bounded_text(result.get("limitations", []), 512),
-            "metric_names": [bounded_text(key, 80)["text"] for key in list(metrics)[:12]],
-            "metric_count": len(metrics)}
+    metric_keys = list(metrics)
+    if not metric_keys and isinstance(target_summary, dict):
+        seen_keys: list[str] = []
+        for run in target_summary.get("formal_runs", ()):
+            if isinstance(run, dict) and isinstance(run.get("metrics"), dict):
+                for key in run["metrics"]:
+                    if key not in seen_keys:
+                        seen_keys.append(key)
+        metric_keys = seen_keys
+    summary_doc: dict[str, object] = {
+        "schema_ref": "meta-research/evidence-discovery-summary/v1",
+        "summary_only": True,
+        "purpose": bounded_text(purpose, 512),
+        **({"claim": bounded_text(claim, 512)} if claim is not None else {}),
+        **({"result_summary": bounded_text(result_summary, 512)}
+           if result_summary is not None else {}),
+        "support_boundary": bounded_text(result.get("limitations", []), 512),
+        "metric_names": [bounded_text(key, 80)["text"] for key in metric_keys[:12]],
+        "metric_count": len(metric_keys),
+    }
+    if isinstance(target_summary, dict):
+        if target_summary.get("formal_runs"):
+            summary_doc["formal_runs"] = deepcopy(target_summary["formal_runs"])
+            summary_doc["formal_runs_total"] = target_summary.get(
+                "formal_runs_total", len(target_summary["formal_runs"])
+            )
+            summary_doc["formal_runs_truncated"] = bool(target_summary.get("formal_runs_truncated"))
+        if target_summary.get("notes"):
+            summary_doc["notes"] = target_summary["notes"]
+        if target_summary.get("research_notes"):
+            summary_doc["research_notes"] = deepcopy(target_summary["research_notes"])
+        candidates = target_summary.get("candidates")
+        if isinstance(candidates, dict) and any(
+            (candidates.get("counts") or {}).get(k, 0) > 0
+            for k in ("datasets", "environments", "literature")
+        ):
+            summary_doc["candidates"] = deepcopy(candidates)
+    return summary_doc
 
 
 def literature_reference(binding: dict | None) -> dict | None:
@@ -134,12 +170,142 @@ def _frozen_goal_text(context_pack: dict) -> str | None:
     return None
 
 
+_READER_KEYS = frozenset({
+    "reader", "next_reader", "exact_reader", "deepfetch_reader", "readers", "arguments", "args",
+})
+_SCIENTIFIC_PAYLOAD_KEYS = frozenset({
+    "metrics", "metric_values", "formal_runs", "result_summary",
+})
+_INTERNAL_PROOF_EXACT_KEYS = frozenset({
+    "payload_hash",
+    "content_hash",
+    "records_hash",
+    "draft_hash",
+    "transition_hash",
+    "basis_hash",
+    "resource_envelope_hash",
+    "plan_document_hash",
+    "answer_contract_hash",
+    "closure_hash",
+    "outcome_hash",
+    "guidance_hash",
+    "references_hash",
+    "manifest_hash",
+    "evidence_catalog_entry_hash",
+    "evidence_use_hashes",
+    "context_pack_hash",
+    "target_spec_hash",
+    "notes_source_hash",
+    "input_binding_hash",
+    "runtime_binding_hash",
+    "tree_hash",
+    "snapshot_hash",
+    "metrics_hash",
+    "required_metrics_hash",
+    "execution_result_hash",
+    "source_bytes_sha256",
+    "asset_content_hash",
+    "asset_manifest_hash",
+    "eligibility_token_ref",
+})
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def _is_reader_descriptor(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    has_op = any(k in value for k in ("operation", "operation_id", "semantic_operation_id"))
+    has_args = any(k in value for k in ("arguments", "args", "context_pack_ref", "source_ref", "basis_ref"))
+    return has_op and has_args
+
+
+def _is_internal_proof_key(key: str, *, path: tuple[str | int, ...] | list[str | int] = ()) -> bool:
+    if any(seg in _SCIENTIFIC_PAYLOAD_KEYS for seg in path):
+        return False
+    return (
+        key == "receipt"
+        or key.endswith(("_receipt", "_receipt_ref", "_receipt_hash"))
+        or key in _INTERNAL_PROOF_EXACT_KEYS
+    )
+
+
+def _denoise_presentation_value(
+    value: object,
+    *,
+    path: tuple[str | int, ...] = (),
+    context_pack_ref: str | None = None,
+) -> object:
+    """Strip pure internal multi-Owner receipt/hash noise for model presentation without mutating source.
+
+    NEVER strips inside reader descriptors or `reader.arguments`.
+    """
+    if isinstance(value, list):
+        return [
+            _denoise_presentation_value(item, path=(*path, idx), context_pack_ref=context_pack_ref)
+            for idx, item in enumerate(value)
+        ]
+    if not isinstance(value, dict):
+        return value
+    if _is_reader_descriptor(value):
+        copied = deepcopy(value)
+        if (
+            context_pack_ref is not None
+            and copied.get("operation") == "research_memory.stage_context.read"
+            and copied.get("source") == "literature_records"
+            and "context_pack_ref" not in copied
+        ):
+            copied["context_pack_ref"] = context_pack_ref
+        return copied
+    result: dict[str, object] = {}
+    in_records_preview = any(seg in {"records_preview", "records"} for seg in path)
+    if (
+        path == ("creation_basis",)
+        and isinstance(value.get("basis_ref"), str)
+        and isinstance(value.get("basis_hash"), str)
+        and "reader" not in value
+    ):
+        result["reader"] = {
+            "operation_id": "research_memory.creation_basis.read",
+            "arguments": {
+                "basis_ref": value["basis_ref"],
+                "expected_basis_hash": value["basis_hash"],
+                "view": "understanding",
+            },
+        }
+    for key, item in value.items():
+        if key in _READER_KEYS or key.endswith(("_reader", "_readers")):
+            copied = deepcopy(item)
+            if (
+                context_pack_ref is not None
+                and isinstance(copied, dict)
+                and copied.get("operation") == "research_memory.stage_context.read"
+                and copied.get("source") == "literature_records"
+                and "context_pack_ref" not in copied
+            ):
+                copied["context_pack_ref"] = context_pack_ref
+            result[key] = copied
+            continue
+        if _is_internal_proof_key(key, path=path):
+            continue
+        if in_records_preview and key == "evidence_basis_ref" and _is_hex64(item):
+            continue
+        result[key] = _denoise_presentation_value(
+            item, path=(*path, key), context_pack_ref=context_pack_ref
+        )
+    return result
+
+
 def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                        context_pack_hash: str, _observe: bool = True,
                        extra_required_material: dict[str, object] | None = None,
-                       rg_overview: dict[str, object] | None = None) -> dict[str, object]:
+                       rg_overview: dict[str, object] | None = None,
+                       target_result_summaries: dict[str, dict[str, object]] | None = None) -> dict[str, object]:
     """Deliver exact current science and label each optional section's completeness."""
     previewed_sections: set[str] = set()
+    summaries_by_commit = target_result_summaries or {}
 
     def mark_preview(path: list[str | int]) -> None:
         if path:
@@ -180,34 +346,70 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
             mark_preview(path)
             return page
         if isinstance(value, dict):
+            if _is_reader_descriptor(value):
+                copied = deepcopy(value)
+                if (
+                    copied.get("operation") == "research_memory.stage_context.read"
+                    and copied.get("source") == "literature_records"
+                    and "context_pack_ref" not in copied
+                ):
+                    copied["context_pack_ref"] = context_pack_ref
+                return copied
             if depth >= 6:
                 mark_preview(path)
                 return {"summary_only": True, "field_names": list(value)[:16],
                         "field_count": len(value), "reader": reader(path)}
             result = {}
+            in_records_preview = any(seg in {"records_preview", "records"} for seg in path)
+            if (
+                path == ["creation_basis"]
+                and isinstance(value.get("basis_ref"), str)
+                and isinstance(value.get("basis_hash"), str)
+                and "reader" not in value
+            ):
+                result["reader"] = {
+                    "operation_id": "research_memory.creation_basis.read",
+                    "arguments": {
+                        "basis_ref": value["basis_ref"],
+                        "expected_basis_hash": value["basis_hash"],
+                        "view": "understanding",
+                    },
+                }
             for key, item in value.items():
                 # Proofs stay exact in the Owner object. Agents can read them
                 # on demand; repeating large receipt trees is not research.
-                if key in {"target_spec", "result_schema", "measurement_authority", "accepted_measurement_closures"}:
+                if key in {"target_spec", "result_schema", "measurement_authority"}:
                     mark_preview(path)
                     result[key] = {"summary_only": True, "reader": reader(path + [key])}
                 elif stage == "plan" and key == "idea_set":
                     mark_preview(path)
                     result[key] = {"provided_as": "accepted_idea_set", "reader": reader(path + [key])}
-                elif "receipt" in key and isinstance(item, dict):
-                    result[key] = {k: item[k] for k in ("receipt_ref", "payload_hash", "issuer", "kind") if k in item}
-                    if result[key] != item:
-                        mark_preview(path)
-                elif (
-                    key == "reader"
-                    and isinstance(item, dict)
-                    and item.get("operation") == "research_memory.stage_context.read"
-                    and item.get("source") == "literature_records"
-                    and "context_pack_ref" not in item
-                ):
-                    result[key] = {**item, "context_pack_ref": context_pack_ref}
+                elif key in _READER_KEYS or key.endswith(("_reader", "_readers")):
+                    copied = deepcopy(item)
+                    if (
+                        isinstance(copied, dict)
+                        and copied.get("operation") == "research_memory.stage_context.read"
+                        and copied.get("source") == "literature_records"
+                        and "context_pack_ref" not in copied
+                    ):
+                        copied["context_pack_ref"] = context_pack_ref
+                    result[key] = copied
+                elif _is_internal_proof_key(key, path=path):
+                    continue
+                elif in_records_preview and key == "evidence_basis_ref" and _is_hex64(item):
+                    continue
                 else:
                     result[key] = preview(item, path + [key], depth + 1)
+            commit_ref = value.get("target_commit_ref")
+            if (
+                isinstance(commit_ref, str)
+                and commit_ref in summaries_by_commit
+                and any(
+                    seg in {"accepted_measurement_closures", "accepted_target_commit_closures"}
+                    for seg in path
+                )
+            ):
+                result["result_summary"] = deepcopy(summaries_by_commit[commit_ref])
             return result
         return value
 
@@ -222,13 +424,19 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
         if name == "cycle_position" and isinstance(value, dict) and frozen_goal is not None:
             focus = value.get("cycle_focus")
             if isinstance(focus, str) and focus.strip() == frozen_goal.strip():
-                sections[name] = {
-                    **{k: v for k, v in value.items() if k != "cycle_focus"},
-                    "cycle_focus_same_as_goal": True,
-                }
+                sections[name] = _denoise_presentation_value(
+                    {
+                        **{k: v for k, v in value.items() if k != "cycle_focus"},
+                        "cycle_focus_same_as_goal": True,
+                    },
+                    path=(name,),
+                    context_pack_ref=context_pack_ref,
+                )
                 continue
         if name in scientific_inputs or name in {"schema_ref", "cycle_ref", "foreground_epoch"}:
-            sections[name] = value
+            sections[name] = _denoise_presentation_value(
+                value, path=(name,), context_pack_ref=context_pack_ref
+            )
         else:
             sections[name] = preview(value, [name])
     view = {"schema_ref": "meta-research/stage-context-presentation/v1",
@@ -246,6 +454,10 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
         view["formal_human_guidance_reader"] = {"operation": "human_guidance.read"}
     if rg_overview is not None:
         view["rg_overview"] = rg_overview
+    if summaries_by_commit:
+        view["target_result_summaries"] = [
+            deepcopy(item) for item in summaries_by_commit.values()
+        ]
     predecessors = context_pack.get("prior_accepted_bindings", [])
     if isinstance(predecessors, list):
         view["predecessor_research_notes_readers"] = [
@@ -385,6 +597,34 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 }
                 view["section_delivery"]["current_handoff_notes"] = "omitted"
                 continue
+            if "current_handoff_notes_meta" in view:
+                view.pop("current_handoff_notes_meta", None)
+                continue
+            pred_readers = view.get("predecessor_research_notes_readers")
+            if isinstance(pred_readers, list) and pred_readers:
+                if len(pred_readers) > 3:
+                    view["predecessor_research_notes_readers"] = pred_readers[:3]
+                else:
+                    view.pop("predecessor_research_notes_readers", None)
+                continue
+            if "target_result_summaries" in view:
+                summaries_val = view["target_result_summaries"]
+                if isinstance(summaries_val, list):
+                    view["target_result_summaries"] = {
+                        "omitted_from_preview": True,
+                        "count": len(summaries_val),
+                        "commit_refs": [
+                            item.get("commit_ref")
+                            for item in summaries_val
+                            if isinstance(item, dict) and item.get("commit_ref")
+                        ],
+                    }
+                else:
+                    view.pop("target_result_summaries", None)
+                continue
+            if isinstance(handoff_notes, dict) and isinstance(view.get("rg_overview"), dict):
+                view.pop("current_handoff_notes", None)
+                continue
             overview = view.get("rg_overview")
             if isinstance(overview, dict):
                 if not overview.get("omitted_from_preview"):
@@ -418,12 +658,14 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
 def stage_context_json(stage: str, context_pack: dict, *, context_pack_ref: str,
                        context_pack_hash: str,
                        extra_required_material: dict[str, object] | None = None,
-                       rg_overview: dict[str, object] | None = None) -> str:
+                       rg_overview: dict[str, object] | None = None,
+                       target_result_summaries: dict[str, dict[str, object]] | None = None) -> str:
     """Render once and reuse its actual byte representation for diagnostics."""
     view = stage_context_view(stage, context_pack, context_pack_ref=context_pack_ref,
                               context_pack_hash=context_pack_hash, _observe=False,
                               extra_required_material=extra_required_material,
-                              rg_overview=rg_overview)
+                              rg_overview=rg_overview,
+                              target_result_summaries=target_result_summaries)
     rendered, section_sizes, required_size = _encode_context_view(view,
         measure=LOGGER.isEnabledFor(logging.INFO))
     _observe_context_projection(stage, context_pack, view, context_pack_ref, context_pack_hash,

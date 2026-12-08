@@ -8793,10 +8793,14 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     raise OwnerConflict("literature_snapshot_context_conflict")
                 return existing
 
+        from meta_research.rg_semantic_search import compact_one_line
+
+        summary_excerpt = compact_one_line(str(result.get("summary") or ""), max_chars=240)
         summary_document = {
             "schema_ref": "meta-research/literature-summary/v2",
             "request_ref": request.request_ref,
             "body": store_body(self._object_store, result["summary"]),
+            **({"excerpt": summary_excerpt} if summary_excerpt else {}),
         }
         if result.get("papers_ledger") is None:
             papers_document = {
@@ -9137,7 +9141,11 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             or not isinstance(fulltexts_document.get("fulltexts"), list)
         ):
             raise OwnerConflict("literature_snapshot_invalid")
-        if summary_document.get("schema_ref") != "meta-research/literature-summary/v2" or set(summary_document) != {"schema_ref", "request_ref", "body"}:
+        if (
+            summary_document.get("schema_ref") != "meta-research/literature-summary/v2"
+            or (set(summary_document) - {"excerpt"}) != {"schema_ref", "request_ref", "body"}
+            or ("excerpt" in summary_document and not isinstance(summary_document.get("excerpt"), str))
+        ):
             raise OwnerConflict("literature_snapshot_invalid")
         validate_body(summary_document["body"])
         if fulltexts_document.get("schema_ref") != "meta-research/fulltext-index/v2" or set(fulltexts_document) != {"schema_ref", "request_ref", "fulltexts"}:
@@ -9315,6 +9323,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         papers = self._read_literature_object(row.papers_object_path, row.papers_hash)
         fulltexts = self._read_literature_object(row.fulltexts_object_path, row.fulltexts_hash)
         return {**accepted.as_public_dict(), "summary_body": summary["body"],
+                **({"summary_excerpt": summary["excerpt"]} if isinstance(summary.get("excerpt"), str) and summary["excerpt"].strip() else {}),
                 "papers": papers.get("display_papers", papers.get("papers")),
                 "papers_ledger": papers.get("ledger"), "fulltexts": fulltexts["fulltexts"],
                 "web_evidence": json.loads(row.web_evidence_json)}

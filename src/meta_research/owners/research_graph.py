@@ -8,6 +8,10 @@ from meta_research.target_content_issue import (
 )
 
 from meta_research.context_presentation import HISTORY_LIMIT, scientific_handoff
+from meta_research.owners.candidate_promotion import (
+    ResearchCandidatePromotionInterface,
+    ResearchCandidatePromotionMixin,
+)
 from meta_research.question_relations import QuestionRelationOwnerMixin
 
 import hashlib
@@ -1398,7 +1402,7 @@ class TargetCandidateOwnerProofVerifier(Protocol):
         implementation_revision_ref: str,
     ) -> None: ...
 
-class ResearchGraphInterface(ResearchLiteratureOwnerInterface, ResearchEnvironmentOwnerInterface, ResearchDatasetOwnerInterface, HumanRequestOwnerInterface, Protocol):
+class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLiteratureOwnerInterface, ResearchEnvironmentOwnerInterface, ResearchDatasetOwnerInterface, HumanRequestOwnerInterface, Protocol):
     def query_target_result_handoff(
         self, target_ref: str, *, quest_ref: str
     ) -> dict[str, object]: ...
@@ -7180,7 +7184,7 @@ def _scientific_outcome_one_line(
     return combined[: max_chars - 1].rstrip() + "…"
 
 
-class SQLiteResearchGraph(ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, BaselineIdentityQueries, ResearchEnvironmentOwnerMixin, ResearchDatasetOwnerMixin, QuestionRelationOwnerMixin, HumanRequestOwnerMixin):
+class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, BaselineIdentityQueries, ResearchEnvironmentOwnerMixin, ResearchDatasetOwnerMixin, QuestionRelationOwnerMixin, HumanRequestOwnerMixin):
     def __init__(
         self,
         database: Database,

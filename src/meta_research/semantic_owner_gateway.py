@@ -12,6 +12,10 @@ from meta_research.literature_operations import (
     literature_operations,
     reconcile_literature_operation,
 )
+from meta_research.candidate_promote_operations import (
+    candidate_promote_operations,
+    reconcile_candidate_promote_operation,
+)
 
 from collections.abc import Callable
 import math
@@ -319,6 +323,7 @@ def create_semantic_owner_gateway(
         *_dataset_operations(research_graph, agent_runtime, human_collaboration),
         *environment_operations(research_graph, agent_runtime, human_collaboration),
         *literature_operations(research_graph, agent_runtime, human_collaboration),
+        *candidate_promote_operations(research_graph, agent_runtime),
         *_baseline_operations(research_graph, agent_runtime, human_collaboration),
         *_root_agent_human_request_operations(
             agent_runtime=agent_runtime,
@@ -3100,6 +3105,11 @@ def _dispatch_effects_reconcile(
             return reconcile_literature_operation(
                 graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, action=action, effect_id=effect_id
             )
+    if target_op == "research_graph.candidates.promote":
+        from meta_research.candidate_promote_operations import reconcile_candidate_promote_operation
+        return reconcile_candidate_promote_operation(
+            graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, effect_id=effect_id
+        )
     if target_op == "research_graph.question_relations.record":
         from meta_research.question_relations import reconcile_question_relation
         return reconcile_question_relation(

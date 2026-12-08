@@ -30,7 +30,8 @@ def test_large_durable_input_survives_while_unchanged_model_body_is_removed(tmp_
     assert len(prompt) < 100_000
     view = json.loads(next(line.partition("=")[2] for line in prompt.decode().splitlines()
                            if line.startswith("batch_context=")))
-    assert view["target_commits"] == []
+    assert [item["commit_ref"] for item in view["target_commits"]] == [commit["commit_ref"]]
+    assert "accepted_scientific_body" not in view["target_commits"][0]
     assert adapter.propose_target_batch(second) == result
     assert len(runner.calls) == 2
     assert (directory / "business-input.json").read_bytes() == business

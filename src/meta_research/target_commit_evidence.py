@@ -517,6 +517,8 @@ class TargetCommitEvidenceCatalog(TargetCommitEvidenceAuthority):
                     spec = json.loads(str(source["spec_json"]))
                     if canonical_hash(spec) != commit.target_spec_hash:
                         raise OwnerConflict("target_commit_evidence_spec_mismatch")
+                    from meta_research.target_result_summary import project_target_result_summary
+
                     projections[evidence_ref] = {
                         "evidence_ref": evidence_ref,
                         "question_ref": source["question_ref"], "cycle_ref": source["cycle_ref"],
@@ -525,7 +527,15 @@ class TargetCommitEvidenceCatalog(TargetCommitEvidenceAuthority):
                         "target_spec_hash": commit.target_spec_hash,
                         "research_summary": evidence_discovery_summary(
                             spec, _target_commit_metric_document(commit),
-                            commit.closure.get("result_content", {})),
+                            commit.closure.get("result_content", {}),
+                            target_summary=project_target_result_summary(
+                                self._research_graph,
+                                target_ref=commit.target_ref,
+                                commit_ref=commit.commit_ref,
+                                commit=commit,
+                                compact=True,
+                            ),
+                        ),
                         **({"result_disposition": commit.result_disposition}
                            if commit.result_disposition is not None else {}),
                         "exact_content_reader": "research_memory.content.read",

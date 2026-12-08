@@ -600,7 +600,7 @@ def validate_bundle_target_batch_result(
         or request.base_generation < 0
         or not _rolling_native_result_matches(request, result.native_session_ref)
         or not result.adapter_kind
-        or result.action not in {"propose_targets", "replan_required"}
+        or result.action not in {"propose_targets", "complete_bundle", "replan_required"}
         or not isinstance(result.rationale, str)
         or not result.rationale.strip()
         or len(result.rationale) > 1000
@@ -679,7 +679,16 @@ def validate_bundle_target_batch_result(
     if not isinstance(result.strategy_update, dict):
         raise BundleSkillContractError("bundle_target_batch_invalid")
     if result.replan_basis is not None:
-        raise BundleSkillContractError("bundle_propose_targets_replan_basis_not_null")
+        raise BundleSkillContractError(
+            "bundle_complete_bundle_replan_basis_not_null"
+            if result.action == "complete_bundle"
+            else "bundle_propose_targets_replan_basis_not_null"
+        )
+    if result.action == "complete_bundle":
+        if result.strategy_update.get("candidates"):
+            raise BundleSkillContractError("bundle_complete_bundle_candidates_not_empty")
+        if result.strategy_update.get("strategy_complete") is not True:
+            raise BundleSkillContractError("bundle_target_batch_invalid")
     current_state_document = {
         "schema_ref": ROLLING_STRATEGY_STATE_SCHEMA_REF,
         "completion_contract_hash": completion_contract_hash(completion),
@@ -1846,8 +1855,10 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             stage_replacement_prompt(request) +
             (f"{_bundle_skill_instructions()}\n\n" if request.native_session_ref is None else "") +
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
-            "继续当前 Bundle 根，根据本次新结果与反馈提交完整 FormalStrategyUpdate 或 replan_basis。"
-            "known_current_targets 和 known_target_commit_refs 指向本会话已交付的未变正文；"
+            "继续当前 Bundle 根，根据本次新结果与反馈三选一：继续派单（action='propose_targets'）、"
+            "已收齐结果准备封口（action='complete_bundle'，可令 strategy_update=null 并在 rationale 写清总结与后续线索，门后自动收口）、"
+            "或科学依据需改 Plan 时走 action='replan_required'。"
+            "known_current_targets 和 known_target_commits / target_commits 摘要卡保留已交付的紧凑成果；"
             "仅在确实缺失材料时用当前 context_pack_ref 定向补读。\n"
             + goal_section
             + f"{_bundle_output_assembly_prompt()}"
@@ -1891,8 +1902,9 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         rationale = output.get("rationale")
         if (
             session_ref is None
-            or action not in {"propose_targets", "replan_required"}
+            or action not in {"propose_targets", "complete_bundle", "replan_required"}
             or (action == "propose_targets" and not isinstance(strategy_update, dict))
+            or (action == "complete_bundle" and strategy_update is not None and not isinstance(strategy_update, dict))
             or not isinstance(rationale, str)
         ):
             checkpoint_session = session_ref or request.native_session_ref
@@ -1908,14 +1920,17 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 detail_path=None if decode_failure is None else decode_failure[1],
                 diagnostic=None if decode_failure is None else decode_failure[2],
             )
-        from meta_research.bundle_output_assembly import assemble_strategy_update
+        from meta_research.bundle_output_assembly import assemble_target_batch_strategy_update
         from meta_research.bundle_target_contract import BundleTargetContractError
         try:
-            if action == "propose_targets":
-                strategy_update = assemble_strategy_update(
+            if action in {"propose_targets", "complete_bundle"}:
+                strategy_update = assemble_target_batch_strategy_update(
+                    action,
                     strategy_update,
+                    rationale,
                     request.plan_document,
                     revision=request.base_generation + 2,
+                    replan_basis=replan_basis,
                 )
         except BundleTargetContractError as error:
             raise self._sealed_result_failure(
@@ -1971,7 +1986,7 @@ def _provider_correction_prompt(feedback: dict[str, object] | None) -> str:
         return (
             "继续原 Bundle Root 的 native Session，根据当前冻结 Plan 和正式接纳的 Target 结果重新判断。"
             "原决定和实验结果保持原样；不要重复已完成的 Target。按照 Owner 反馈，"
-            "提交完整 notes 与正常收尾。\n"
+            "可使用 action='complete_bundle'（strategy_update=null、replan_basis=null，并在 rationale 写清总结）或提交非空 notes 完成正常收尾。\n"
             f"provider_correction_feedback={canonical_json(feedback)}"
             f"{extra_block}"
         )
@@ -2244,7 +2259,7 @@ def _target_batch_schema(
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "action": {"type": "string", "enum": ["propose_targets", "replan_required"]},
+            "action": {"type": "string", "enum": ["propose_targets", "complete_bundle", "replan_required"]},
             "replan_basis": {"anyOf": [replan_basis_schema(), {"type": "null"}]},
             "strategy_update": {"anyOf": [_formal_strategy_update_schema(
                 request,

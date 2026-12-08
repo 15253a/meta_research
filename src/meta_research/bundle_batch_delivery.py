@@ -64,7 +64,8 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
         output, _, _ = _read_completed_operation(operation, invocation_hash=digest,
                                                 native_session_ref=request.native_session_ref,
                                                 transport_limits=limits)
-        from meta_research.bundle_output_assembly import assemble_strategy_update
+        from meta_research.bundle_output_assembly import assemble_target_batch_strategy_update
+        from meta_research.bundle_target_contract import BundleTargetContractError
 
         previous = replace(request, base_generation=fields["base_generation"],
             base_head_receipt=fields["base_head_receipt"], inbox_checkpoint=fields["inbox_checkpoint"],
@@ -72,7 +73,18 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
         schema = adapter._operation_output_schema(_target_batch_schema(previous),
                                                   request.job_ref, operation.name)
         output = _decode_codex_provider_output(_unwrap_codex_root_output(output, schema), schema)
-        strategy = assemble_strategy_update(output.get("strategy_update"), request.plan_document)
+        action = output.get("action", "propose_targets")
+        try:
+            strategy = assemble_target_batch_strategy_update(
+                action,
+                output.get("strategy_update"),
+                output.get("rationale"),
+                request.plan_document,
+                revision=fields["base_generation"] + 2,
+                replan_basis=output.get("replan_basis"),
+            )
+        except BundleTargetContractError:
+            return None
         matching = [proposal for proposal in proposals_by_generation.get(fields["base_generation"], ())
                     if proposal.base_head_receipt.as_public_dict() == fields["base_head_receipt"]
                     and (verified_proposal_checkpoints or {}).get(proposal.proposal_ref) == fields["inbox_checkpoint"]
@@ -85,6 +97,8 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
         if len(lines) != 1:
             return None
         try:
+            from meta_research.bundle_batch_view import continued_target_commit_record
+
             view = json.loads(lines[0])
             for name in delivered:
                 records = fields[name]
@@ -92,11 +106,17 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
                 if not isinstance(records, list) or not isinstance(shown, list):
                     raise ValueError("batch records invalid")
                 frozen_hashes = {canonical_hash(record) for record in records}
+                compact_hashes = (
+                    {canonical_hash(continued_target_commit_record(record)) for record in records}
+                    if name == "target_commits"
+                    else set()
+                )
                 for record in shown:
                     record_hash = canonical_hash(record)
-                    if record_hash not in frozen_hashes:
+                    if record_hash in frozen_hashes:
+                        delivered[name].add(record_hash)
+                    elif record_hash not in compact_hashes:
                         raise ValueError("view does not match frozen records")
-                    delivered[name].add(record_hash)
         except (ValueError, KeyError, TypeError) as error:
             raise ProviderOperationUnavailable("codex_operation_spool_invalid") from error
         latest = fields

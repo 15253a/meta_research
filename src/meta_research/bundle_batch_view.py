@@ -74,7 +74,8 @@ def bundle_record_hash(record, field):
 
 def continued_target_record(record):
     value = {name: deepcopy(content) for name, content in record.items()
-             if name not in {"spec", "candidate"}}
+             if name not in {"spec", "candidate", "spec_hash", "receipt"}
+             and not name.endswith(("_receipt", "_receipt_ref", "_hash", "_hashes"))}
     candidate = record.get("spec", {}).get("candidate", record.get("candidate", {}))
     if isinstance(candidate, dict):
         value["accepted_candidate"] = {name: deepcopy(candidate[name]) for name in (
@@ -83,10 +84,18 @@ def continued_target_record(record):
     return value
 
 
+def continued_target_commit_record(record):
+    from meta_research.target_result_summary import compact_target_commit_card
+
+    return compact_target_commit_card(record)
+
+
 def continue_batch_reading_context(view, delivered):
     value = deepcopy(view)
+    retained = value.get("retained_body_reasons")
     for field, key in (("current_targets", "target_ref"), ("target_commits", "commit_ref")):
-        readers = {entry[key] for entry in value.get("responsibility_index", {}).get(field, ())
+        index_entries = value.get("responsibility_index", {}).get(field, ())
+        readers = {entry[key] for entry in index_entries
                    if entry.get("reader") is not None}
         records = value.get(field, ())
         counts = {}
@@ -99,11 +108,38 @@ def continue_batch_reading_context(view, delivered):
             (previous if known else current).append(record)
         if not previous:
             continue
-        value[field] = current
+        folded_refs = {record[key] for record in previous}
         if field == "current_targets":
+            value[field] = current
             value["known_current_targets"] = [continued_target_record(record) for record in previous]
         else:
-            value["known_target_commit_refs"] = [record[key] for record in previous]
+            compact_cards = [continued_target_commit_record(record) for record in previous]
+            if current:
+                value[field] = current
+                existing_known = list(value.get("known_target_commits", ()))
+                seen_known = {item.get(key) for item in existing_known if isinstance(item, dict)}
+                value["known_target_commits"] = existing_known + [
+                    card for card in compact_cards if card.get(key) not in seen_known
+                ]
+            else:
+                # Retry / continuation with no newly arrived commits: keep compact
+                # noise-free Target outcome cards directly on target_commits instead
+                # of collapsing target_commits to an empty [].
+                value[field] = compact_cards
+            value.pop("known_target_commit_refs", None)
+        for entry in index_entries:
+            if entry.get(key) in folded_refs:
+                if field == "target_commits":
+                    entry["body_reason"] = "compact_summary_retained"
+                else:
+                    entry.pop("body_reason", None)
+        if isinstance(retained, list):
+            retained = [
+                item for item in retained
+                if not (isinstance(item, dict) and item.get("field") == field and item.get(key) in folded_refs)
+            ]
+    if isinstance(retained, list):
+        value["retained_body_reasons"] = retained
     return value
 
 
@@ -235,9 +271,9 @@ def render_delta_batch_reading_context(request, prompt_context, *, verified_plan
         for item, entry in zip(current, index):
             ref = item[key]
             if ref in shown_refs:
-                entry["body_reason"] = "no_verified_delivery_basis" if baseline is None else "new_or_changed_or_reader_unavailable"
+                entry["body_reason"] = "initial_batch_full_body" if baseline is None else "new_or_changed_or_reader_unavailable"
                 if baseline is None:
-                    retained.append({"field": field, key: ref, "reason": "no_verified_delivery_basis"})
+                    retained.append({"field": field, key: ref, "reason": "initial_batch_full_body"})
             if field == "current_targets":
                 candidate = item["spec"]["candidate"]
                 entry.update({name: deepcopy(candidate[name]) for name in (
@@ -248,6 +284,19 @@ def render_delta_batch_reading_context(request, prompt_context, *, verified_plan
                 entry["target_ref"] = item["target_ref"]
                 if "result_disposition" in item:
                     entry["result_disposition"] = deepcopy(item["result_disposition"])
+        if field == "target_commits" and baseline is not None:
+            omitted_items = [item for item in current if item[key] not in shown_refs]
+            if omitted_items:
+                if shown:
+                    omitted_summaries = [
+                        continued_target_commit_record(item)
+                        for item in omitted_items
+                        if isinstance(item.get("result_summary"), dict)
+                    ]
+                    if omitted_summaries:
+                        view["known_target_commits"] = omitted_summaries
+                else:
+                    shown = [continued_target_commit_record(item) for item in omitted_items]
         view[field] = shown
         indexes[field] = index
         if baseline is not None:

@@ -8,7 +8,7 @@
 
 首轮**必保内联区**直接提供完整 `accepted_question` 六字段（见[新问题与后继 Cycle](../../references/cycle-work.md#新问题与后继-cycle)）、有效 Goal 与持续条件（`required_material.quest_goal_revision`）、`cycle_position`、`prior_accepted_bindings` 与 `plan_evidence_input`（完整 FormalPlan 含全部 `selected_evidence_bindings`、未安排 gap 的 `insufficiency` 及 `evidence_reuse_closure`）。
 
-以下内容位于 **64 KiB 预览区**（可能被标记为 `preview` 或 `omitted`，需要完整内容时沿对应 `reader` 补读）：`research_context`（被折叠时仍保留 `graph_binding` 指针）、`rg_overview`（7 入口）、`upstream_stage_closure` / Bundle 策略 `notes` 与 `accepted_target_commit_closures`；`accepted_measurement_closures` 无条件为 `summary_only`。
+以下内容位于 **64 KiB 预览区**（可能被标记为 `preview` 或 `omitted`，需要完整内容时沿对应 `reader` 补读）：`research_context`（被折叠时仍保留 `graph_binding` 指针）、受优先保护的 `rg_overview`（7 入口）、`upstream_stage_closure` / Bundle 策略 `notes` 与 `accepted_target_commit_closures`（及 `target_result_summaries`，直接包含全部多 Run 指标、定性评价、`research-note` 摘录与 `D1/E1/L1` 候选短号，不再把 `accepted_measurement_closures` 折叠成 `summary_only`）。
 
 历史协作沿[Human Interact](../../references/research-navigation.md#human-interact理解人类协作及其研究影响)与 `human_interaction.read` 按需展开，保留各根反馈原版。Bundle 因 `experiment_briefs=[]` 跳过时，Reasoning 一并综合全部计划义务、不安排理由与已有工作，不把跳过当履行。续轮仅传增量变化与准确绑定；替换 epoch 使用新请求的完整绑定。
 

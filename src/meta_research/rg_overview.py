@@ -125,6 +125,7 @@ def build_rg_overview(
                 quest_ref=quest_ref,
                 current_question_ref=current_question_ref,
                 ancestors=ancestors,
+                research_memory=research_memory,
             )
             human_requests, hr_candidates = _build_human_requests(
                 conn,
@@ -672,8 +673,29 @@ def _build_literature(
     quest_ref: str,
     current_question_ref: str | None,
     ancestors: set[str],
+    research_memory=None,
 ) -> dict[str, object]:
     next_reader = {"operation_id": "research_graph.literature.page", "arguments": {"limit": 25}}
+    from meta_research.research_content import query_quest_literature_snapshot_cards
+
+    snapshot_cards, _, _, _ = query_quest_literature_snapshot_cards(
+        conn,
+        research_memory,
+        quest_ref=quest_ref,
+        limit=2,
+        tables=tables,
+    )
+    snapshot_pointers = [
+        {
+            "snapshot_ref": card["snapshot_ref"],
+            "paper_count": card["paper_count"],
+            "fulltext_count": card["fulltext_count"],
+            "completion": card["completion"],
+            "one_line": _trim(str(card.get("one_line") or card["snapshot_ref"]), 96),
+            "reader": card["reader"],
+        }
+        for card in snapshot_cards
+    ]
     entries: dict[str, dict[str, Any]] = {}
 
     def ensure(canonical: str) -> dict[str, Any]:
@@ -764,7 +786,12 @@ def _build_literature(
                 }
 
     if not entries:
-        return {"count": 0, "pointers": [], "next_reader": next_reader}
+        return {
+            "count": 0,
+            "pointers": [],
+            **({"snapshots": snapshot_pointers} if snapshot_pointers else {}),
+            "next_reader": next_reader,
+        }
 
     scored = []
     for canonical, item in entries.items():
@@ -785,6 +812,7 @@ def _build_literature(
     return {
         "count": len(entries),
         "pointers": [pair[1] for pair in scored[:2]],
+        **({"snapshots": snapshot_pointers} if snapshot_pointers else {}),
         "next_reader": next_reader,
     }
 
@@ -1026,11 +1054,21 @@ def _enforce_budget(
                 node["one_line"] = _trim(node.get("one_line", ""), limit_line)
             else:
                 node.pop("one_line", None)
+        lit_snaps = overview["literature"].get("snapshots")  # type: ignore[union-attr]
+        if isinstance(lit_snaps, list):
+            for snap in lit_snaps:
+                if limit_line:
+                    snap["one_line"] = _trim(snap.get("one_line", ""), limit_line)
+                else:
+                    snap.pop("one_line", None)
         if _utf8_bytes(overview) <= max_bytes:
             return overview
 
     for sec in cabinet_sections:
         overview[sec]["pointers"] = []  # type: ignore[index]
+    lit_snaps = overview["literature"].get("snapshots")  # type: ignore[union-attr]
+    if isinstance(lit_snaps, list) and len(lit_snaps) > 1 and _utf8_bytes(overview) > max_bytes:
+        overview["literature"]["snapshots"] = lit_snaps[:1]  # type: ignore[index]
     if _utf8_bytes(overview) <= max_bytes:
         return overview
 
@@ -1058,6 +1096,8 @@ def _enforce_budget(
 
     while open_ptrs and _utf8_bytes(overview) > max_bytes:
         open_ptrs.pop()
+    if _utf8_bytes(overview) > max_bytes and isinstance(overview["literature"].get("snapshots"), list):  # type: ignore[union-attr]
+        overview["literature"]["snapshots"] = []  # type: ignore[index]
     for node in overview["question_tree"]["nodes"]:  # type: ignore[index]
         if _utf8_bytes(overview) <= max_bytes:
             break

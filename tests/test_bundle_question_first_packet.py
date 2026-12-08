@@ -66,7 +66,10 @@ def test_bundle_first_provider_request_delivers_all_six_frozen_question_fields(t
     assert delivered == [expected]
     view = json.loads(next(line.removeprefix("provider_context_view=")
         for line in prompt.splitlines() if line.startswith("provider_context_view=")))
-    assert view["sections"]["accepted_question_binding"] == request.context_pack["accepted_question_binding"]
+    assert view["sections"]["accepted_question_binding"] == {
+        k: v for k, v in request.context_pack["accepted_question_binding"].items()
+        if k != "content_hash"
+    }
     assert view["reader"]["context_pack_ref"] == request.context_pack_ref
 
 

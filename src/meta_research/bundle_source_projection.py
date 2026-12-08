@@ -20,8 +20,8 @@ def target_projection(target):
     }
 
 
-def target_commit_projection(commit):
-    return {
+def target_commit_projection(commit, *, research_graph=None):
+    projected = {
         "commit_ref": commit.commit_ref,
         "target_ref": commit.target_ref,
         "target_run_ref": commit.target_run_ref,
@@ -34,3 +34,13 @@ def target_commit_projection(commit):
         "metric_result": target_commit_metric_result(commit),
         "receipt": commit.receipt.as_public_dict(),
     }
+    if research_graph is not None:
+        from meta_research.target_result_summary import project_target_result_summary
+
+        projected["result_summary"] = project_target_result_summary(
+            research_graph,
+            target_ref=commit.target_ref,
+            commit_ref=commit.commit_ref,
+            commit=commit,
+        )
+    return projected

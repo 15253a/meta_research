@@ -130,8 +130,12 @@ def _assert_handoff(runtime, stage, cycle_ref, source):
             accepted_question_binding=request.accepted_question.as_dict())
     view = stage_context_view(stage, request.context_pack,
         context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash)
+    expected_prior = {
+        k: v for k, v in prior.items()
+        if k not in {"closure_hash", "receipt", "outcome_receipt"}
+    }
     assert view["section_delivery"]["prior_accepted_bindings"] == "complete"
-    assert view["sections"]["prior_accepted_bindings"] == [prior]
+    assert view["sections"]["prior_accepted_bindings"] == [expected_prior]
     assert request.context_pack == pack_before
     assert canonical_hash(request.context_pack) == request.context_pack_hash
 
@@ -271,7 +275,11 @@ def test_actual_primary_prompt_keeps_complete_predecessor_science_and_notes(tmp_
     line, = [line for line in prompt.splitlines() if line.startswith("provider_context_view=")]
     view = json.loads(line.split("=", 1)[1])
     assert view["source_context_pack_hash"] == request.context_pack_hash
+    expected_prior = {
+        k: v for k, v in prior.items()
+        if k not in {"closure_hash", "receipt", "outcome_receipt"}
+    }
     assert view["section_delivery"]["prior_accepted_bindings"] == "complete"
-    assert view["sections"]["prior_accepted_bindings"] == [prior]
+    assert view["sections"]["prior_accepted_bindings"] == [expected_prior]
     assert view["sections"]["prior_accepted_bindings"][0]["handoff_notes"]["text"] == NOTES
     assert view["sections"]["prior_accepted_bindings"][0]["scientific_summary"] == scientific

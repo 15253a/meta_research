@@ -182,6 +182,7 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "recorder_sources.read",
             "research_graph.baselines.page",
             "research_graph.baselines.read",
+            "research_graph.candidates.promote",
             "research_graph.datasets.derive",
             "research_graph.datasets.page",
             "research_graph.datasets.read",
@@ -217,7 +218,7 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "tools.catalog.page",
             "tools.contracts.read",
         })
-        assert len(expected_live_47) == 47
+        assert len(expected_live_47) == 48
         assert live_47 == expected_live_47, f"Unexpected live business ops diff: {live_47 ^ expected_live_47}"
 
         grants = _ten_role_grants(runtime)
@@ -229,6 +230,7 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "human_guidance.feedback",
             "research_graph.quest_goal.evolve",
             "research_graph.question_relations.record",
+            "research_graph.candidates.promote",
             "research_memory.assets.intake",
             "research_workspace.materials.copy",
             "agent_runtime.acquisition.request",
@@ -242,13 +244,15 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
 
         target_forbidden = {
             *_RESEARCH_GRAPH_WRITE_OPERATION_IDS,
+            "research_graph.candidates.promote",
             "research_memory.assets.intake",
             "research_graph.question_relations.record",
             "research_memory.stage_context.read",
         }
         assert grants["target"].isdisjoint(target_forbidden)
 
-        assert grants["idea"] == grants["plan"] == grants["bundle"] == grants["reasoning"]
+        assert grants["idea"] == grants["plan"]
+        assert grants["bundle"] == grants["reasoning"] == grants["idea"] | {"research_graph.candidates.promote"}
 
         retired_ops = {
             "human_request.read",

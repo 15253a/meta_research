@@ -102,5 +102,5 @@ def test_duplicate_current_refs_preserve_each_body_reason(tmp_path, baseline_pre
         verified_plan_reader=plan, verified_source_readers=_source_readers(request),
         verified_delivery_baseline=baseline if baseline_present else None)
     assert result['target_commits'] == list(request.target_commits)
-    expected = 'new_or_changed_or_reader_unavailable' if baseline_present else 'no_verified_delivery_basis'
+    expected = 'new_or_changed_or_reader_unavailable' if baseline_present else 'initial_batch_full_body'
     assert [item['body_reason'] for item in result['responsibility_index']['target_commits']] == [expected] * 3

@@ -46,7 +46,7 @@ def _bundle_source(research_graph, request, context, arguments):
                     or transition.target_run_ref != commit.target_run_ref
                     or transition.issuer_receipt != commit.receipt):
                 raise SemanticMcpError('stage_bundle_source_unbound')
-            value = target_commit_projection(commit)
+            value = target_commit_projection(commit, research_graph=research_graph)
     if value is None:
         raise SemanticMcpError('stage_bundle_source_unbound')
     if canonical_hash(value) != arguments.get('version_ref'):

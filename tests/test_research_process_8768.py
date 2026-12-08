@@ -81,7 +81,10 @@ def test_prior_handoff_visible_at_any_stage_and_full_note_stays_exact(stage):
     view = stage_context_view(stage, pack, context_pack_ref="context", context_pack_hash=original)
     if stage in {"idea", "plan", "reasoning"}:
         handoff = view["sections"]["prior_accepted_bindings"][0]
-        assert handoff == pack["prior_accepted_bindings"][0]
+        assert handoff == {
+            k: v for k, v in pack["prior_accepted_bindings"][0].items()
+            if k not in {"closure_hash", "receipt", "outcome_receipt"}
+        }
         assert view["section_delivery"]["prior_accepted_bindings"] == "complete"
         assert handoff["handoff_notes"] == {
             "text": note, "source_utf8_bytes": len(note.encode()), "truncated": False}

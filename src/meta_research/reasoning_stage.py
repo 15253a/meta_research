@@ -930,6 +930,7 @@ class ReasoningStageWorker:
         )
         from meta_research.idea_skill import enrich_replacement_context_with_rg_rejection
         from meta_research.rg_overview import build_rg_overview
+        from meta_research.target_result_summary import project_target_result_summaries_for_commits
         rg_overview = build_rg_overview(
             self._research_graph,
             self._research_memory,
@@ -937,6 +938,16 @@ class ReasoningStageWorker:
             current_question_ref=request.accepted_question.question_ref,
             human_collaboration=self._human_guidance,
         )
+        closure_commit_refs: list[str] = []
+        for entry in request.context_pack.get("accepted_target_commit_closures", ()):
+            if isinstance(entry, dict) and isinstance(entry.get("target_commit_ref"), str):
+                closure_commit_refs.append(entry["target_commit_ref"])
+        target_result_summaries = project_target_result_summaries_for_commits(
+            self._research_graph,
+            closure_commit_refs,
+            quest_ref=request.accepted_question.quest_ref,
+            limit=12,
+        ) or None
         query_domain_decision = (
             self._research_graph.query_reasoning_scientific_decision
             if run.predecessor_autonomous_checkpoint is not None
@@ -998,6 +1009,7 @@ class ReasoningStageWorker:
             replayable_primary_attempts=replayable_primary_attempts,
             replayable_continuation_attempts=replayable_continuation_attempts,
             rg_overview=rg_overview,
+            target_result_summaries=target_result_summaries,
             provider_feedback=(
                 query_provider_feedback(
                     run_ref=run.run_ref,

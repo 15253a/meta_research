@@ -293,16 +293,23 @@ def recover_rejected_target_batch(
             diagnostic=decode_failure[2],
             rejected_candidate=None,
         )
+    from meta_research.bundle_output_assembly import assemble_target_batch_strategy_update
+
     strategy_update = output.get("strategy_update")
     action = output.get("action", "propose_targets")
     replan_basis = output.get("replan_basis")
     rationale = output.get("rationale")
     try:
-        if action == "propose_targets" and isinstance(strategy_update, dict):
-            strategy_update = assemble_strategy_update(
+        if action in {"propose_targets", "complete_bundle"} and (
+            action == "complete_bundle" or isinstance(strategy_update, dict)
+        ):
+            strategy_update = assemble_target_batch_strategy_update(
+                action,
                 strategy_update,
+                rationale,
                 original.plan_document,
                 revision=original.base_generation + 2,
+                replan_basis=replan_basis,
             )
     except BundleTargetContractError as error:
         _correction(

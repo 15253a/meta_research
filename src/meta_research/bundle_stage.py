@@ -644,7 +644,7 @@ class BundleStageWorker:
                 self._target_projection(target) for target in graph.targets
             )
             batch_target_commits = tuple(
-                self._target_commit_projection(commit) for commit in commits
+                self._target_commit_projection(commit, research_graph=self._research_graph) for commit in commits
             )
             batch_operation_ref = run.primary_invocation.operation_ref
             batch_unit_ref = _rolling_provider_unit_ref(
@@ -716,7 +716,7 @@ class BundleStageWorker:
                         result = provider.propose_target_batch(batch_request)
                         validate_bundle_target_batch_result(batch_request, result)
                         self._validate_replan_remaining_work(graph, result.action)
-                        if result.action == "propose_targets" and synthesis_pending:
+                        if result.action in {"propose_targets", "complete_bundle"} and synthesis_pending:
                             notes = result.strategy_update.get("notes")
                             if not isinstance(notes, str) or not notes.strip():
                                 raise BundleSkillContractError("bundle_completion_synthesis_missing")

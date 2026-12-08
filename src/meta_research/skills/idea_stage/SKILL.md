@@ -19,7 +19,7 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 
 ## 2. 本阶段权限与负边界
 
-| 边界 | 精确范围（与 Plan / Bundle / Reasoning 对称，共 40 项 MCP 操作） |
+| 边界 | 精确范围（与 Plan 对称共 40 项 MCP；Bundle/Reasoning 另含候选转正） |
 | :--- | :--- |
 | **可读** | RG 六入口（`research_graph.questions.page`、`research_graph.question_history.read`、`research_graph.question_relations.read`、`research_graph.baselines.page`、`research_graph.baselines.read`、`research_graph.target_formal_results.read`、`research_graph.formal_results.read`、`research_graph.datasets.page`、`research_graph.datasets.read`、`research_graph.environments.page`、`research_graph.environments.read`、`research_graph.literature.page`、`research_graph.literature.read`、`research_graph.quest_goal.read`、`human_interaction.read`）、`research_memory.stage_context.read`（本阶段 5 切面，Bundle 共 8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`research_memory.content.read`、`research_memory.assets.page`、`research_memory.assets.lifecycle`、`human_guidance.read`、`advancement_engine.research_time.read`、`tools.catalog.page`、`tools.contracts.read`、`effects.reconcile`、挂载只读目录与 3 轮窗口工作区。 |
 | **可写** | 8 个 RG 资源写口（`research_graph.datasets.register`/`register_version`/`reference`/`derive`、`research_graph.environments.register`/`reference`、`research_graph.literature.register`/`reference`）、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
@@ -39,5 +39,5 @@ Union 速查：`outcome.kind = IdeaSet | NoViableCandidate`。详规见[输入�
 ## 5. 死锁红线与共享参考指针
 
 - **求助红线**：仅无独立可做工作时调用 `human_request.open` 并**立即结束本回合交回等待**；未知效果调 `effects.reconcile`。
-- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；本阶段重点看 `Question`、`Literature` 与 `Baseline`/`Dataset`（总览裁剪或不可用时仍沿六入口分页）。
+- **RG 六入口（共享研究仓库）**：Question、Baseline、Dataset、Environment、Literature、Human Interact；本阶段重点看 `Question`、`Literature` 与 `Baseline`/`Dataset`。见 `rg_overview.literature` 有论文或 `snapshots`（`LiteratureSnapshot` 综述快照）时，由本根按需自主调 `research_graph.literature.page` / `research_memory.content.read` 查阅。
 - **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

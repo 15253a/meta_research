@@ -121,6 +121,75 @@ def assemble_strategy_update(value, plan_document, *, revision=None):
     return result
 
 
+def assemble_target_batch_strategy_update(
+    action,
+    strategy_update,
+    rationale,
+    plan_document,
+    *,
+    revision=None,
+    replan_basis=None,
+):
+    """Assemble wire `target-batch` strategy_update, deterministically mapping `complete_bundle`."""
+    if action == "complete_bundle":
+        if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > 1000:
+            raise BundleTargetContractError(
+                "bundle_complete_bundle_rationale_invalid",
+                code="bundle_complete_bundle_rationale_invalid",
+                detail_path="rationale",
+                diagnostic="action='complete_bundle' requires a non-empty rationale (1..1000 chars).",
+            )
+        if replan_basis is not None:
+            raise BundleTargetContractError(
+                "bundle_complete_bundle_replan_basis_not_null",
+                code="bundle_complete_bundle_replan_basis_not_null",
+                detail_path="replan_basis",
+                diagnostic="action='complete_bundle' requires replan_basis to be null.",
+            )
+        if strategy_update is not None and not isinstance(strategy_update, dict):
+            raise BundleTargetContractError(
+                "formal_strategy_update_invalid",
+                code="formal_strategy_update_invalid",
+                detail_path="strategy_update",
+                diagnostic="strategy_update must be null or an object when action='complete_bundle'.",
+            )
+        raw_candidates = [] if strategy_update is None else strategy_update.get("candidates", [])
+        if raw_candidates:
+            raise BundleTargetContractError(
+                "bundle_complete_bundle_candidates_not_empty",
+                code="bundle_complete_bundle_candidates_not_empty",
+                detail_path="strategy_update.candidates",
+                diagnostic=(
+                    "action='complete_bundle' closes the bundle and cannot propose new targets; "
+                    "use action='propose_targets' to add targets or leave strategy_update null."
+                ),
+            )
+        raw_notes = None if strategy_update is None else strategy_update.get("notes")
+        closing_notes = (
+            raw_notes.strip()
+            if isinstance(raw_notes, str) and raw_notes.strip()
+            else (rationale.strip() if isinstance(rationale, str) else "")
+        )
+        raw_labels = [] if strategy_update is None else strategy_update.get("requires_accepted_labels", [])
+        if not isinstance(raw_labels, list):
+            raise BundleTargetContractError(
+                "formal_strategy_update_invalid",
+                code="formal_strategy_update_invalid",
+                detail_path="strategy_update.requires_accepted_labels",
+                diagnostic="requires_accepted_labels must be a list of strings.",
+            )
+        synthesized = {
+            "candidates": [],
+            "requires_accepted_labels": list(raw_labels),
+            "strategy_complete": True,
+            "notes": closing_notes,
+        }
+        return assemble_strategy_update(synthesized, plan_document, revision=revision)
+    if action == "propose_targets":
+        return assemble_strategy_update(strategy_update, plan_document, revision=revision)
+    return strategy_update
+
+
 def assemble_bundle_primary(
     output,
     plan_document,

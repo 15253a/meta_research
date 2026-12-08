@@ -548,7 +548,219 @@ def _deepfetch_paper_for_record(snapshot: dict, record_ref: str) -> dict:
     return {}
 
 
-def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=12, record_ref=None, query_revision=None, source_quest_ref=None):
+def query_quest_literature_snapshot_cards(
+    conn,
+    memory,
+    *,
+    quest_ref: str,
+    source_quest_ref: str | None = None,
+    parsed_query=None,
+    offset: int = 0,
+    limit: int = 5,
+    tables: set[str] | None = None,
+) -> tuple[list[dict[str, object]], int, int | None, list[list[str]]]:
+    """Single source of truth for Quest-scoped accepted LiteratureSnapshot short cards.
+
+    Enforces the exact same verified Quest scoping rule as
+    `research_graph.resolve_reasoning_historical_evidence_leaf` (either direct
+    `s.quest_ref = :quest`, or `s.quest_ref IS NULL` with a receipt-verified
+    `rm_question_literature_revisions` adoption for `:quest`). Uses metadata-only
+    reads (`read_literature_snapshot_metadata`), skips hydration when `limit <= 0`,
+    and stops early on unfiltered queries once `offset + limit + 1` verified cards
+    are found.
+    """
+    if tables is not None and "rm_literature_snapshots" not in tables:
+        return [], 0, None, []
+    has_revisions = tables is None or "rm_question_literature_revisions" in tables
+    if has_revisions:
+        rows = conn.execute(
+            text(
+                "SELECT s.snapshot_ref, s.quest_ref AS snapshot_quest_ref, s.completion, "
+                "       s.snapshot_hash, s.limitations_json, s.accepted_at "
+                "FROM rm_literature_snapshots s "
+                "WHERE s.quest_ref = :quest "
+                "   OR (s.quest_ref IS NULL AND EXISTS ("
+                "       SELECT 1 FROM rm_question_literature_revisions r "
+                "       WHERE r.quest_ref = :quest AND r.source_snapshot_ref = s.snapshot_ref"
+                "   )) "
+                "ORDER BY s.accepted_at DESC, s.snapshot_ref ASC"
+            ),
+            {"quest": quest_ref},
+        ).all()
+    else:
+        rows = conn.execute(
+            text(
+                "SELECT s.snapshot_ref, s.quest_ref AS snapshot_quest_ref, s.completion, "
+                "       s.snapshot_hash, s.limitations_json, s.accepted_at "
+                "FROM rm_literature_snapshots s "
+                "WHERE s.quest_ref = :quest "
+                "ORDER BY s.accepted_at DESC, s.snapshot_ref ASC"
+            ),
+            {"quest": quest_ref},
+        ).all()
+    revision_pairs = [[str(row.snapshot_ref), str(row.snapshot_hash)] for row in rows]
+    if not rows or limit <= 0:
+        return [], 0, None, revision_pairs
+
+    read_meta = getattr(memory, "read_literature_snapshot_metadata", None) if memory is not None else None
+    verify_revision = (
+        getattr(memory, "query_question_literature_revision_ref", None)
+        if memory is not None
+        else None
+    )
+    unfiltered = parsed_query is None or parsed_query.is_empty
+    need_count = offset + limit + 1 if unfiltered else None
+
+    cards: list[dict[str, object]] = []
+    scored_cards: list[tuple[tuple, str, dict[str, object]]] = []
+    has_more_unfiltered = False
+
+    for row in rows:
+        snapshot_ref = str(row.snapshot_ref)
+        snapshot_quest_ref = str(row.snapshot_quest_ref) if row.snapshot_quest_ref is not None else None
+
+        # Verify Quest adoption receipts (matches research_graph.resolve_reasoning_historical_evidence_leaf).
+        verified_question_refs: list[str] = []
+        if has_revisions:
+            rev_rows = conn.execute(
+                text(
+                    "SELECT question_ref, revision_ref FROM rm_question_literature_revisions "
+                    "WHERE quest_ref = :quest AND source_snapshot_ref = :snap "
+                    "ORDER BY revision_number DESC, revision_ref ASC"
+                ),
+                {"quest": quest_ref, "snap": snapshot_ref},
+            ).all()
+            for rrow in rev_rows:
+                q_ref = str(rrow.question_ref)
+                rev_ref = str(rrow.revision_ref)
+                if callable(verify_revision):
+                    try:
+                        verified = verify_revision(question_ref=q_ref, revision_ref=rev_ref)
+                    except (OwnerConflict, ValueError, KeyError, TypeError):
+                        verified = None
+                    if (
+                        verified is None
+                        or verified.get("literature_snapshot_ref") != snapshot_ref
+                    ):
+                        continue
+                if q_ref not in verified_question_refs:
+                    verified_question_refs.append(q_ref)
+
+        # Initialization snapshots (`quest_ref IS NULL`) MUST have a verified adoption in this Quest.
+        if snapshot_quest_ref is None and not verified_question_refs:
+            continue
+        if snapshot_quest_ref is not None and snapshot_quest_ref != quest_ref:
+            continue
+
+        if need_count is not None and len(cards) >= need_count - 1:
+            # Verify this next snapshot is valid (metadata check) before reporting has_more.
+            if callable(read_meta):
+                try:
+                    peek_meta = read_meta(snapshot_ref)
+                except (OwnerConflict, ValueError, KeyError, TypeError):
+                    continue
+                if peek_meta.get("quest_ref") not in {None, quest_ref}:
+                    continue
+            has_more_unfiltered = True
+            break
+
+        completion = str(row.completion or "")
+        paper_count = 0
+        fulltext_count = 0
+        summary_excerpt = ""
+        limitations: list[str] = []
+        paper_titles: list[str] = []
+        if callable(read_meta):
+            try:
+                meta = read_meta(snapshot_ref)
+            except (OwnerConflict, ValueError, KeyError, TypeError):
+                continue
+            if meta.get("quest_ref") not in {None, quest_ref}:
+                continue
+            if meta.get("quest_ref") is None and not verified_question_refs:
+                continue
+            paper_count = int(meta.get("paper_count") or 0)
+            fulltext_count = int(meta.get("fulltext_count") or 0)
+            completion = str(meta.get("completion") or completion)
+            raw_excerpt = meta.get("summary_excerpt")
+            if isinstance(raw_excerpt, str) and raw_excerpt.strip():
+                summary_excerpt = compact_one_line(raw_excerpt, max_chars=200)
+            limitations = [str(item) for item in (meta.get("limitations") or ()) if isinstance(item, str)]
+            paper_titles = [
+                str(p.get("title") or "").strip()
+                for p in (meta.get("papers") or ())[:4]
+                if isinstance(p, dict) and str(p.get("title") or "").strip()
+            ]
+        else:
+            try:
+                parsed_lim = json.loads(str(row.limitations_json or "[]"))
+                if isinstance(parsed_lim, list):
+                    limitations = [str(item) for item in parsed_lim if isinstance(item, str)]
+            except (TypeError, ValueError):
+                limitations = []
+
+        if not summary_excerpt:
+            fallback_parts = [
+                "; ".join(paper_titles[:2]) if paper_titles else None,
+                limitations[0] if limitations else None,
+            ]
+            summary_excerpt = compact_one_line(*fallback_parts, max_chars=180)
+        one_line = compact_one_line(
+            f"LiteratureSnapshot ({paper_count} papers, {fulltext_count} fulltexts, {completion})",
+            summary_excerpt or None,
+            max_chars=200,
+        ) or snapshot_ref
+
+        card: dict[str, object] = {
+            "kind": "LiteratureSnapshot",
+            "snapshot_ref": snapshot_ref,
+            "completion": completion,
+            "paper_count": paper_count,
+            "fulltext_count": fulltext_count,
+            "question_refs": verified_question_refs,
+            "one_line": one_line,
+            **({"summary_excerpt": summary_excerpt} if summary_excerpt else {}),
+            "reader": _canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": snapshot_ref, "version_ref": snapshot_ref},
+                source_quest_ref,
+            ),
+        }
+        if not unfiltered:
+            fields: list[tuple[str, str, int]] = [
+                ("snapshot_ref", snapshot_ref, 3),
+                ("kind", "LiteratureSnapshot", 2),
+                ("completion", completion, 1),
+            ]
+            if summary_excerpt:
+                fields.append(("summary_excerpt", summary_excerpt, 2))
+            for idx, title in enumerate(paper_titles):
+                fields.append((f"paper_title_{idx}", title, 2))
+            for idx, lim in enumerate(limitations[:2]):
+                fields.append((f"limitation_{idx}", lim, 1))
+            match = score_semantic_fields(parsed_query, fields)
+            if match is None:
+                continue
+            scored_cards.append((match.sort_key, snapshot_ref, card))
+        else:
+            cards.append(card)
+
+    if not unfiltered:
+        scored_cards.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+        all_cards = [entry[2] for entry in scored_cards]
+        page_cards = all_cards[offset : offset + limit]
+        next_snap_offset = offset + limit if offset + limit < len(all_cards) else None
+        return page_cards, len(all_cards), next_snap_offset, revision_pairs
+
+    page_cards = cards[offset : offset + limit]
+    next_snap_offset = offset + limit if has_more_unfiltered else None
+    total_reported = len(rows) if has_more_unfiltered else len(cards)
+    return page_cards, total_reported, next_snap_offset, revision_pairs
+
+
+def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=12, record_ref=None, query_revision=None, source_quest_ref=None, snapshot_offset=0):
+    if type(snapshot_offset) is not int or snapshot_offset < 0:
+        raise OwnerConflict("research_library_page_invalid")
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise OwnerConflict("research_library_page_invalid")
     normalized_filter = None if record_ref is None else _normalize_literature_record_ref(record_ref)
@@ -603,9 +815,22 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
                     if matched_any:
                         judgment_revisions_set.add((str(row.content_ref), str(row.payload_hash)))
         judgment_revisions = [list(pair) for pair in sorted(judgment_revisions_set)]
-        query_revision_token = bind_page({"entry":"literature","quest_ref":quest_ref,"query":query,
-            "record_ref":record_ref,"limit":limit}, [list(row) for row in revisions] + judgment_revisions + [list(row) for row in ordinary_revisions],
-            offset=offset, query_revision=query_revision)
+        snap_limit = 5 if (record_ref is None and (offset == 0 or snapshot_offset > 0)) else 0
+        snapshot_cards, snapshots_total, snapshots_next_offset, snapshot_revisions = query_quest_literature_snapshot_cards(
+            c,
+            memory,
+            quest_ref=quest_ref,
+            source_quest_ref=source_quest_ref,
+            parsed_query=parsed,
+            offset=snapshot_offset,
+            limit=snap_limit,
+        )
+        query_revision_token = bind_page(
+            {"entry": "literature", "quest_ref": quest_ref, "query": query, "record_ref": record_ref, "limit": limit},
+            [list(row) for row in revisions] + judgment_revisions + [list(row) for row in ordinary_revisions] + snapshot_revisions,
+            offset=offset or snapshot_offset,
+            query_revision=query_revision,
+        )
 
         manual_reg_rows = c.execute(text(
             "SELECT ref, payload_json, accepted_at FROM rg_literature_facts "
@@ -796,9 +1021,13 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=1
             ) or str(item.get("record_ref") or "")
             items.append(item)
     next_offset = offset + limit if offset + limit < len(filtered) else None
-    return {"items": items, "offset": offset, "limit": limit, "offset_unit": "items",
+    combined_next = next_offset if next_offset is not None else snapshots_next_offset
+    state = page_state(items or snapshot_cards, combined_next, offset=offset or snapshot_offset, query=query)
+    return {"items": items, "snapshots": snapshot_cards, "snapshots_total": snapshots_total,
+            "snapshots_next_offset": snapshots_next_offset,
+            "offset": offset, "limit": limit, "offset_unit": "items",
             "next_offset": next_offset, "query_revision": query_revision_token,
-            **page_state(items, next_offset, offset=offset, query=query)}
+            **state}
 
 
 def research_content_operations(*, research_graph, research_memory, agent_runtime, human_collaboration=None,
@@ -902,7 +1131,9 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                     "limit":{"type":"integer","minimum":1,"maximum":100,"default":12 if reader is discover_literature else 50},
                     "query_revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}
         if reader is discover_questions:properties["entry_kind"]={"type":"string","enum":["questions","quests"]}
-        if reader is discover_literature:properties["record_ref"]={"type":"string","minLength":1,"maxLength":1024}
+        if reader is discover_literature:
+            properties["record_ref"] = {"type": "string", "minLength": 1, "maxLength": 1024}
+            properties["snapshot_offset"] = {"type": "integer", "minimum": 0}
         operations.append(SemanticOperation(semantic_operation_id=name,owning_module=name.split('.')[0],
             description="Discover accepted sources by research clues. For questions.page, Companion can first select entry_kind=quests to page current HC-authorized Quest identities. Companion may set source_quest_ref for another currently HC-authorized Quest; other roots retain the current Quest. Follow each reader with research_memory.content.read. Continue next_offset with the returned query_revision and unchanged filters/limit; research_query_changed requires restarting at offset=0. An empty page_pending is an unfinished scan, not no_match. Literature also links accepted Question-specific judgments to their exact content.",
             input_schema={"type":"object","properties":properties,"additionalProperties":False},output_schema={"type":"object"},handler=discover))

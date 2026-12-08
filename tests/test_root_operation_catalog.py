@@ -74,8 +74,15 @@ def test_role_catalogs_strictly_match_single_source_of_truth_deltas():
 @pytest.mark.parametrize("root_kind", ("idea", "plan", "bundle", "reasoning"))
 def test_upstream_four_stages_are_strictly_symmetric(root_kind):
     catalog = set(ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind])
-    assert len(catalog) == 40
-    assert catalog == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"])
+    if root_kind in {"idea", "plan"}:
+        assert len(catalog) == 40
+        assert catalog == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"])
+        assert "research_graph.candidates.promote" not in catalog
+    else:
+        assert len(catalog) == 41
+        assert catalog == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"]) | {
+            "research_graph.candidates.promote"
+        }
     assert "assistant.content.generate" not in catalog
 
 

@@ -15,7 +15,7 @@ description: 将当前 Question、完整 IdeaSet 和必要前驱交接转化为�
 
 ## 2. 本阶段权限与负边界
 
-| 边界 | 精确范围（与 Idea / Bundle / Reasoning 对称，共 40 项 MCP 操作） |
+| 边界 | 精确范围（与 Idea 对称，共 40 项 MCP 操作） |
 | :--- | :--- |
 | **可读** | RG 六入口（`research_graph.*` 只读、`human_interaction.read`、`research_graph.quest_goal.read`）、`research_memory.stage_context.read`（本阶段 5 切面，Bundle 共 8 切面）、`research_memory.research_notes.read`、`research_memory.creation_basis.read`、`research_memory.content.read`、`research_memory.assets.page`、`research_memory.assets.lifecycle`、`human_guidance.read`、`advancement_engine.research_time.read`、`tools.catalog.page`、`tools.contracts.read`、`effects.reconcile`、挂载只读目录与 3 轮窗口工作区。 |
 | **可写** | 8 个 RG 资源写口（`research_graph.datasets.register`/`register_version`/`reference`/`derive`、`research_graph.environments.register`/`reference`、`research_graph.literature.register`/`reference`）、`research_graph.question_relations.record`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
@@ -25,7 +25,7 @@ description: 将当前 Question、完整 IdeaSet 和必要前驱交接转化为�
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
-- **Agent 判断**：挑选本轮 `obligations`（清洗标注、建环境、精读、复核、写作与负结果调查均属正式义务）；仅查改变取舍的未知，不继承旧 Plan 结论。采用来源与 Brief 复用材料统一列入 `selected_evidence_bindings`，**直出 JSON 每项只填 `{"evidence_ref": "..."}`**——五类来源精确前缀：`TargetCommit` 用经目录/读回查得的 `evidence_<32hex>`（不直接手填 `target_commit_...`）、`AssetVersion` 用 `asset_version_...`、`HumanInput` 用已答复 `response_ref`、`ScientificOutcome` 用 `scientific_outcome_ref`、`LiteratureSnapshot` 用 `literature_snapshot_...`。`evidence_accounting` 为必传键（无处置说明传 `null`）；非空时**仅限 `TargetCommit` 的 `evidence_<32hex>` 项**，每项 3 键 `{"evidence_ref", "status", "reason"}`（`status` 仅 `considered | deferred | not_used`，禁止填 `adopted` 或 `target_commit_ref`）。逐项判 `covered`（`evidence_uses[]` 每项 4 键 `evidence_ref`、`supported_claim`、`support_boundary`、`contributing_idea_refs`，免填 `obligation_key`）或 `gap`；需推进的 gap 写 `ExperimentBrief`（含必传 `reuse_material_refs`，无复用传 `[]`），未安排 gap 须在 `insufficiency` 写明不足、理由与限制。提交前委派原生独立子智能体执行只读科研核验并将意见交回根修订与提交（纯格式错直接重交）。**硬约束**：原生子智能体共享根的 MCP 通道，严禁在子智能体中调用任何 MCP 写操作（含 `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`research_graph.question_relations.record`、RG 资源写口及 `agent_runtime.acquisition.request`）。
+- **Agent 判断**：挑选本轮 `obligations`（清洗标注、建环境、精读、复核、写作与负结果调查均属正式义务）；仅查改变取舍的未知，不继承旧 Plan 结论。采用来源与 Brief 复用材料统一列入 `selected_evidence_bindings`，**每项只填 `{"evidence_ref": "..."}`**——五类前缀：`TargetCommit` 用 `evidence_<32hex>`（不手填 `target_commit_...`）、`AssetVersion` 用 `asset_version_...`、`HumanInput` 用 `response_ref`、`ScientificOutcome` 用 `scientific_outcome_ref`、`LiteratureSnapshot` 用 `literature_snapshot_...`。`evidence_accounting` 为必传键（无则传 `null`），非空时**仅限 `TargetCommit` 的 `evidence_<32hex>`**（`{"evidence_ref", "status": "considered"|"deferred"|"not_used", "reason"}`）。逐项判 `covered`（`evidence_uses[]` 4 键免填 `obligation_key`）或 `gap`；需推进 gap 写 `ExperimentBrief`（必传 `reuse_material_refs`，无则 `[]`），未安排 gap 写明 `insufficiency`。提交前派原生独立子智能体只读核验后由根修订提交（纯格式错直交）；**硬约束**：原生子智能体共享根通道，严禁调任何 MCP 写口（含 `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`research_graph.question_relations.record`、RG 写口及 `agent_runtime.acquisition.request`）。
 - **系统判断**：向 Owner 核验并自动回填 `selected_evidence_bindings` 完整五键、`evidence_uses[].obligation_key`、`evidence_accounting` 中的已采用 `TargetCommit` 项，派生 `answer_contract_hash`/`gap_set`/`bundle_disposition` 与接纳事实。
 
 ## 4. 关键路由与输出合同直链
@@ -36,5 +36,5 @@ Union 速查：`{"plan": {"answer_contract": {"obligations": [...]}, "coverage":
 ## 5. 死锁红线与共享参考指针
 
 - **求助红线**：缺必需材料或审批且无独立工作时，调 `human_request.open` 后**立即结束本回合交回等待**；未知结果调 `effects.reconcile`。
-- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；Plan 重点看 `Baseline`、`Dataset`、`Environment` 与 `Question`。
+- **RG 六入口（共享研究仓库）**：Question、Baseline、Dataset、Environment、Literature、Human Interact；**切勿把 `evidence_catalog: []` 当成仓库为空**，请直接看 `rg_overview` 并按需调 RG 入口（`research_graph.literature.page`、`baselines.page`、`formal_results.read`、`target_formal_results.read`、`datasets.page`、`environments.page`）查文献（含 `LiteratureSnapshot` 综述快照）、已有基线与历史实验结果并按需写入 `selected_evidence_bindings`。
 - **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

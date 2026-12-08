@@ -41,6 +41,8 @@ def _primary_paths(name: str, owner: str) -> tuple[tuple[str, str], ...]:
         if name == "human_interaction.read":
             return (("HC", "Requests and replies"), ("RG", "Human Interact"))
         return (("HC", "Requests and replies" if name.startswith("human_request.") else "Guidance and feedback"),)
+    if name.startswith("research_graph.candidates."):
+        return (("RG", "Dataset"), ("RG", "Environment"), ("RG", "Literature"))
     for prefix, topic in (("research_graph.datasets.", "Dataset"),
                           ("research_graph.environments.", "Environment"),
                           ("research_graph.baselines.", "Baseline"),

@@ -44,7 +44,7 @@ Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 
 
 `target-batch`（与首轮 `replan_required`）在确实需要改变冻结科学承诺时提交 `replan_required`（含 `rationale` 与 4 字段 `replan_basis`：`work_summary` 已实际开展工作含失败、`next_focus` 后续优先重点与如何消费既有结果、`limitations` 局限数组、`unfinished_work` 未完成义务数组）。工程排障、等人类答复、技术阻塞与真实负结果均在现有合同内如实处置，不误标为重规划。
 
-全部 Target 结算（含正式 `TargetCommit` 与零 Commit 的 `SemanticBarrier`）后，完成资源整理并按需做只读审阅，以 `action="propose_targets"`、`candidates=[]`、`strategy_complete=true` 及非空汇总 `notes`（`synthesis_pending` 封口回合强检非空）封口；`BundleReport` 由 Daemon 按已结算 Target 列行确定性组装（若出现 `SemanticBarrier` 且 Bundle 选择以 `propose_targets(strategy_complete=true)` 封口而非提交 `action="replan_required"`，`BundleReport.disposition` 记为 `"realized"` 并保留 `semantic_barrier`/`withdrawn` 逐项结果交 Reasoning；提交 `action="replan_required"` 则记为 `"replan_required"` 并附 `replan_synthesis`），AE 核验后生成 `StageCommit`。
+全部 Target 结算（含正式 `TargetCommit` 与零 Commit 的 `SemanticBarrier`）后，审阅完整多 Run 指标、分析笔记摘要并按需用 `research_graph.candidates.promote`（传 `commit_ref` + 短号列表如 `["D1","E1"]` + `effect_id`）转正高价值候选，直接提交 `action="complete_bundle"`（`strategy_update=null`、`replan_basis=null`，在非空 `rationale` 写清总结与后续线索，门后确定性映射为 `FormalStrategyUpdate(candidates=[], strategy_complete=true, notes=...)`）即可封口（亦兼容 `action="propose_targets"` + `candidates=[]` + `strategy_complete=true` + 非空 `notes`）；`BundleReport` 由 Daemon 按已结算 Target 列行确定性组装，AE 核验后生成 `StageCommit`。
 
 <!-- gate-c: bundle -->
 ```json

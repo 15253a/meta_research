@@ -178,6 +178,10 @@ _RESEARCH_GRAPH_WRITE_OPERATION_IDS: tuple[str, ...] = (
     "research_graph.literature.reference",
 )
 
+_CANDIDATE_PROMOTE_OPERATION_IDS: tuple[str, ...] = (
+    "research_graph.candidates.promote",
+)
+
 _RESEARCH_ACQUISITION_OPERATION_IDS: tuple[str, ...] = (
     "agent_runtime.acquisition.request",
 )
@@ -236,13 +240,13 @@ ROOT_ROLE_OPERATION_DELTAS: dict[RootAgentKind, tuple[str, ...]] = {
     ),
     "idea": _UPSTREAM_STAGE_OPERATION_IDS,
     "plan": _UPSTREAM_STAGE_OPERATION_IDS,
-    "bundle": _UPSTREAM_STAGE_OPERATION_IDS,
+    "bundle": (*_UPSTREAM_STAGE_OPERATION_IDS, *_CANDIDATE_PROMOTE_OPERATION_IDS),
     "target": (
         *_STAGE_BASE_OPERATION_IDS,
         "agent_runtime.target_run.progress",
         "assistant.content.generate",
     ),
-    "reasoning": _UPSTREAM_STAGE_OPERATION_IDS,
+    "reasoning": (*_UPSTREAM_STAGE_OPERATION_IDS, *_CANDIDATE_PROMOTE_OPERATION_IDS),
 }
 
 # Union of all per-role operations for structural reference. Each role channel

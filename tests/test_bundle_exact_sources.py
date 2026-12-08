@@ -28,7 +28,7 @@ def _sources(fixture):
         base_generation=graph.head_generation, context_pack_ref=graph.context_pack_ref,
         context_pack_hash=graph.context_pack_hash, initial_target_plan=graph.target_plan,
         current_targets=tuple(target_projection(target) for target in graph.targets),
-        target_commits=tuple(target_commit_projection(commit)
+        target_commits=tuple(target_commit_projection(commit, research_graph=owner.research_graph)
             for commit in owner.research_graph.query_target_commits(graph.graph_ref)))
     return runtime, graph, context, operation, request
 
