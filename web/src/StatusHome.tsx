@@ -9,12 +9,20 @@ import {
 import { ResearchIcon, SpectrumStages, spectrumStage } from "./Spectrum";
 import { fetchRootSessions, type RootSessions } from "./rootSessionsApi";
 import { canObserveActiveTarget, observedActiveTarget, TARGET_OBSERVATION_INTERVAL_MS } from "./activeTargetStatus";
+import {
+  describeHealthCheckZh,
+  findHardBlockAlerts,
+  formatSubmissionRevisionBanner,
+  type HealthAlert,
+  type HealthCheckItem,
+  type SubmissionRevisionInfo,
+} from "./runtimeAlerts";
 import "./status-home.css";
 import { ResearchMotionControl } from "./ResearchMotion";
 import { MetaTrace } from "./MetaTrace";
 import { HostResources } from "./HostResources";
 
-type Health = { status: string; checks: { name: string; status: string; reason?: { code: string } }[] };
+type Health = { status: string; checks: HealthCheckItem[] };
 export type RuntimeStatus = {
   schema_ref: "meta-research/runtime-status/v1";
   revision: number;
@@ -43,6 +51,9 @@ export type RuntimeStatus = {
     context_ref: string | null;
     decision: string | null;
   } | null;
+  submission_revision?: SubmissionRevisionInfo | null;
+  health_alerts?: HealthAlert[];
+  hard_block?: HealthAlert | null;
   health: Health;
 };
 
@@ -294,6 +305,13 @@ export function StatusHome() {
     }
   };
   const unhealthy = status?.health.checks.filter(check => check.status !== "ready") ?? [];
+  const unhealthyAlerts = status?.health_alerts?.length
+    ? status.health_alerts
+    : unhealthy.map(check => describeHealthCheckZh(check));
+  const hardBlock = status?.hard_block
+    ?? findHardBlockAlerts(status?.health.checks, status?.foreground, status?.health_alerts)[0]
+    ?? null;
+  const revisionBanner = formatSubmissionRevisionBanner(status?.submission_revision);
   return <div className="status-home">
     <header className="status-home-header">
       <a href="/" aria-label="Meta Research 首页"><span className="lumen-logo" aria-hidden="true"><MetaTrace variant="signature" /></span><span><b>Meta Research</b><small>LUMEN WORKSPACE</small></span></a>
@@ -315,6 +333,17 @@ export function StatusHome() {
           </span>
         </div>
         <h1 id="current-task-title">{status?.current_task?.title ?? (status ? "还没有运行中的研究任务" : error ? "暂时无法读取运行状态" : "正在读取当前任务")}</h1>
+        {hardBlock ? (
+          <div className="status-home-error" role="alert" data-testid="status-home-hard-block">
+            <b>{hardBlock.component_label}受阻：{hardBlock.reason_zh}</b>
+            <p>{hardBlock.action_zh}</p>
+          </div>
+        ) : null}
+        {!hardBlock && revisionBanner ? (
+          <p className="status-home-autonomous-deepfetch" role="status" data-severity={revisionBanner.severity} data-testid="status-home-submission-revision">
+            {revisionBanner.text}
+          </p>
+        ) : null}
         {status?.autonomous_deepfetch ? (
           <p className="status-home-autonomous-deepfetch" role="status">
             {status.autonomous_deepfetch.acquisition_status === "waiting_user"
@@ -342,7 +371,7 @@ export function StatusHome() {
         <div className="home-detail-title"><span>运行摘要{status?.foreground ? ` / ${stages[status.foreground.stage] ?? status.foreground.stage}` : ""}</span><button type="button" disabled={loading} onClick={() => { refresh.current(); refreshRoots.current(); }}>{loading ? "刷新中…" : "刷新状态"}</button></div>
         <dl className="status-home-facts">
           <div><dt>任务状态{error && status ? " · 上次记录" : ""}</dt><dd>{status ? states[status.state] ?? status.state : "待确认"}</dd></div>
-          <div><dt>等待原因</dt><dd>{status ? status.waiting_reason ?? "未记录等待原因" : "待确认"}</dd></div>
+          <div><dt>等待原因</dt><dd>{hardBlock ? hardBlock.reason_zh : status ? status.waiting_reason ?? "未记录等待原因" : "待确认"}</dd></div>
           {targetObservation ? <div><dt>执行观测时间</dt><dd><time dateTime={targetObservation.observedAt}>{timeLabel(targetObservation.observedAt)}</time></dd></div> : null}
           <div><dt>数据更新时间</dt><dd><time dateTime={status?.updated_at}>{status ? timeLabel(status.updated_at) : "—"}</time></dd></div>
         </dl>
@@ -476,7 +505,7 @@ export function StatusHome() {
       <footer className="status-home-footer">
         <div><b>{status ? error ? "工作器状态 · 上次记录" : status.health.status === "ready" ? "工作器在线" : "部分工作器暂不可用" : "工作器状态待确认"}</b>
           <p>上次成功查询：<time dateTime={status?.observed_at}>{status ? timeLabel(status.observed_at) : "尚无"}</time>{status ? ` · 状态版本 ${status.revision}` : ""}</p></div>
-        {unhealthy.length ? <details><summary>查看工作器状态 · {unhealthy.length} 项</summary><ul>{unhealthy.map(check => <li key={check.name}>{check.name}：{check.reason?.code ?? check.status}</li>)}</ul></details> : null}
+        {unhealthyAlerts.length ? <details><summary>技术详情 · {unhealthyAlerts.length} 项异常组件</summary><ul>{unhealthyAlerts.map(alert => <li key={alert.check_name}><b>{alert.component_label}</b>：{alert.reason_zh}（{alert.action_zh}）<small> [{alert.check_name} / {alert.reason_code}]</small></li>)}</ul></details> : null}
       </footer>
     </main>
   </div>;

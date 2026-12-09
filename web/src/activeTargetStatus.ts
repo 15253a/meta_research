@@ -1,7 +1,7 @@
 import type { RuntimeStatus } from "./StatusHome";
 import type { RootSession, RootSessions } from "./rootSessionsApi";
 
-export const TARGET_OBSERVATION_INTERVAL_MS = 30_000;
+export const TARGET_OBSERVATION_INTERVAL_MS = 5_000;
 const OBSERVATION_MAX_AGE_MS = 45_000;
 
 export function canObserveActiveTarget(status: RuntimeStatus | null): boolean {

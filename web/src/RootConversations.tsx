@@ -3,11 +3,22 @@ import { createPortal } from "react-dom";
 import { StageReadableOutput } from "./ReadableOutput";
 import { ExecutionElapsed, type ExecutionClockSample } from "./ExecutionElapsed";
 import { rootSessionStatusUncertain } from "./rootSessionObservation";
-import { fetchRootOutput, fetchRootSessions, RootSessionError, type RootOperation, type RootOutput, type RootSession, type RootSessions } from "./rootSessionsApi";
+import { fetchRootOutput, fetchRootSession, fetchRootSessions, RootSessionError, type RootOperation, type RootOutput, type RootSession, type RootSessions } from "./rootSessionsApi";
 import { spectrumStage, spectrumStages, type SpectrumStage } from "./Spectrum";
 import { BoundedDetails, PageWindow } from "./BoundedDetails";
 import { useOutputLanguage } from "./OutputLanguage";
-import type { TargetRetryObservation } from "./targetResearchFacts";
+import {
+  extractExactMetricRows,
+  type OverviewCycleTarget,
+  type TargetRetryObservation,
+} from "./targetResearchFacts";
+import {
+  findHardBlockAlerts,
+  formatSubmissionRevisionBanner,
+  type HealthAlert,
+  type HealthCheckItem,
+  type SubmissionRevisionInfo,
+} from "./runtimeAlerts";
 import "./root-conversations.css";
 
 const statusLabels = { executing: "正在执行", waiting: "等待继续", completed: "已完成", failed: "执行受阻", paused: "已暂停", pending: "等待启动" };
@@ -16,7 +27,7 @@ type ReasoningRole = typeof reasoningRoles[number];
 const reasoningRoleLabels = { reasoning: "Reasoning", deepfetch: "DeepFetch", acquisition: "Acquisition" };
 const reasoningRole = (session: RootSession): ReasoningRole => session.kind === "stage" ? "reasoning" : session.kind === "deepfetch" ? "deepfetch" : "acquisition";
 
-const kindLabels = { stage: "阶段会话", target: "独立 Target 根", deepfetch: "DeepFetch", acquisition: "Acquisition" };
+const kindLabels = { stage: "阶段会话", target: "独立实验任务", deepfetch: "文献检索", acquisition: "全文获取" };
 const sessionStage = (session: RootSession): SpectrumStage | null => session.kind === "target" ? "bundle" : spectrumStage(session.stage);
 const childStatusLabels = { starting: "正在启动", running: "正在运行", completed: "已完成", failed: "已失败", cancelled: "已取消", unknown: "未知 · 待核实" };
 const isHistoricalWaitingSession = (session: RootSession) => session.is_current === false && session.is_executing === false && session.status === "waiting";
@@ -38,7 +49,10 @@ export type RootConversationContext = {
   questRef?: string | null;
   revisionDomain?: string;
   foreground: { quest_ref: string; cycle_ref: string; question_ref: string; stage: string; status?: string; grant_status?: string } | null;
-  checks: readonly { name: string; status: string; reason?: { code?: string } | null }[];
+  checks: readonly HealthCheckItem[];
+  healthAlerts?: readonly HealthAlert[];
+  hardBlock?: HealthAlert | null;
+  submissionRevision?: SubmissionRevisionInfo | null;
   stale: boolean;
 };
 
@@ -71,6 +85,7 @@ export function useRootConversations(context: RootConversationContext, active: b
   const [selection, setSelection] = useState<{ scope: string; cycleRef: string | null; stage: SpectrumStage | null; ref: string | null; role?: ReasoningRole;
     timelineKind?: "stage" | "target"; questionRef?: string; targetRef?: string; runRef?: string | null } | null>(null);
   const retainedSelection = useRef<{ scope: string; session: RootSession } | null>(null);
+  const [resolvedDirect, setResolvedDirect] = useState<{ scope: string; ref: string; session: RootSession } | null>(null);
   const readingCache = useMemo(() => new Map<string, SessionReadingState>(), [scope]);
   const refresh = useCallback(() => setRetry(value => value + 1), []);
   useEffect(() => {
@@ -146,13 +161,30 @@ export function useRootConversations(context: RootConversationContext, active: b
   const observedSelection = chosen?.timelineKind ? (chosen.ref ? timelineCandidates.find(item => item.session_ref === chosen.ref) : timelineCandidates[0]) ?? null
     : chosen?.ref ? sessions.find(item => item.session_ref === chosen.ref) ?? null
     : !chosen ? current : selectedRole ? roleRoot(selectedRole, chosen.cycleRef) : defaultRoot(selectedStage, chosen.cycleRef);
+  const directSelection = chosen?.ref && resolvedDirect?.scope === scope && resolvedDirect.ref === chosen.ref
+    ? resolvedDirect.session
+    : null;
+  const resolvedSelection = observedSelection ?? directSelection;
   const pendingRoot = chosen && !chosen.ref ? observedSelection : null;
-  const selected = observedSelection ?? (chosen?.ref && retainedSelection.current?.scope === scope
+  const selected = resolvedSelection ?? (chosen?.ref && retainedSelection.current?.scope === scope
     && retainedSelection.current.session.session_ref === chosen.ref ? retainedSelection.current.session : null);
-  const selectedUnavailable = Boolean(chosen?.ref && !observedSelection);
+  const selectedUnavailable = Boolean(chosen?.ref && !resolvedSelection);
   useEffect(() => {
-    if (questRef && chosen?.ref && observedSelection) retainedSelection.current = { scope, session: observedSelection };
-  }, [questRef, scope, chosen?.ref, observedSelection]);
+    if (!questRef || !chosen?.ref || observedSelection || !data) return;
+    if (resolvedDirect?.scope === scope && resolvedDirect.ref === chosen.ref) return;
+    const controller = new AbortController();
+    void fetchRootSession(questRef, chosen.ref, controller.signal)
+      .then(session => {
+        if (!controller.signal.aborted) {
+          setResolvedDirect({ scope, ref: chosen.ref!, session });
+        }
+      })
+      .catch(() => { /* keep graceful unavailable state */ });
+    return () => controller.abort();
+  }, [questRef, scope, chosen?.ref, observedSelection, data, resolvedDirect, retry]);
+  useEffect(() => {
+    if (questRef && chosen?.ref && resolvedSelection) retainedSelection.current = { scope, session: resolvedSelection };
+  }, [questRef, scope, chosen?.ref, resolvedSelection]);
   // A pending role has no invented session identity. Bind it once its real root appears,
   // then keep that exact root through subsequent index refreshes and new roots.
   useEffect(() => {
@@ -160,8 +192,8 @@ export function useRootConversations(context: RootConversationContext, active: b
     setSelection(previous => previous === chosen ? { ...previous, ref: pendingRoot.session_ref } : previous);
   }, [chosen, pendingRoot?.session_ref]);
   const selectStage = (stage: SpectrumStage, ref: string | null = null) => setSelection(questRef ? { scope, cycleRef, stage, ref: ref ?? defaultRoot(stage)?.session_ref ?? null } : null);
-  const selectTimelineStage = (stage: SpectrumStage, selectedCycle: string, questionRef: string) => setSelection(questRef
-    ? { scope, cycleRef: selectedCycle, questionRef, stage, ref: null, timelineKind: "stage" } : null);
+  const selectTimelineStage = (stage: SpectrumStage, selectedCycle: string, questionRef: string, ref: string | null = null) => setSelection(questRef
+    ? { scope, cycleRef: selectedCycle, questionRef, stage, ref, timelineKind: "stage" } : null);
   const selectTimelineTarget = (targetRef: string, selectedCycle: string, questionRef: string, ref: string | null = null, runRef: string | null = null) => setSelection(questRef
     ? { scope, cycleRef: selectedCycle, questionRef, stage: "bundle", ref, targetRef, runRef, timelineKind: "target" } : null);
   const selectReasoningRole = (role: ReasoningRole) => setSelection(questRef ? { scope, cycleRef, stage: "reasoning", ref: null, role } : null);
@@ -236,16 +268,18 @@ function sessionScope(session: RootSession, context: RootConversationContext) {
   return session.scope_label || "Quest 资料会话";
 }
 
-export function RootConversations({ model, connected, polling = false, targetRetry, onHide, onReturnCurrent }: {
-  model: Model; connected: boolean; polling?: boolean; targetRetry?: TargetRetryObservation | null; onHide?: () => void; onReturnCurrent?: () => void;
+export function RootConversations({ model, connected, polling = false, targetRetry, overviewTargets, onHide, onReturnCurrent }: {
+  model: Model; connected: boolean; polling?: boolean; targetRetry?: TargetRetryObservation | null; overviewTargets?: readonly OverviewCycleTarget[]; onHide?: () => void; onReturnCurrent?: () => void;
 }) {
   const foreground = model.context.foreground;
-  const failure = model.context.checks.find(check => check.status === "unavailable" && (
-    check.name === `${foreground?.stage.toLowerCase()}_stage_worker`
-    || (foreground?.stage.toLowerCase() === "bundle" && check.name === "target_run_worker")
-  ));
-  const usageLimit = failure?.reason?.code === "codex_usage_limit";
+  const hardBlockAlerts = findHardBlockAlerts(model.context.checks, foreground, model.context.healthAlerts);
+  const hardBlock = (model.context.hardBlock?.status === "unavailable" ? model.context.hardBlock : null) ?? hardBlockAlerts[0] ?? null;
+  const failure = hardBlock
+    ? { name: hardBlock.check_name, status: hardBlock.status, reason: { code: hardBlock.reason_code } }
+    : undefined;
+  const usageLimit = hardBlock?.reason_code === "codex_usage_limit";
   const retrySummary = failure && targetRetry?.checkName === failure.name && targetRetry.reasonCode === failure.reason?.code ? targetRetry.summary : null;
+  const revisionBanner = formatSubmissionRevisionBanner(model.context.submissionRevision);
   const choices = model.selected && !model.sessions.some(session => session.session_ref === model.selected?.session_ref)
     ? [...model.sessions, model.selected] : model.sessions;
   const select = (session: RootSession) => model.selectStage(sessionStage(session) ?? model.selectedStage ?? model.currentStage ?? "idea", session.session_ref);
@@ -259,6 +293,11 @@ export function RootConversations({ model, connected, polling = false, targetRet
   };
   const selectedExecuting = Boolean(model.selected && !model.selectedUnavailable && sessionDisplay(model.selected).executing);
   const activeExecutingSessions = choices.filter(session => sessionDisplay(session).executing);
+  const selectedOverviewTarget = useMemo(() => {
+    const ref = model.selected?.target_ref ?? model.selectedTargetRef;
+    if (!ref || !overviewTargets?.length) return null;
+    return overviewTargets.find(item => item.target_ref === ref) ?? null;
+  }, [model.selected?.target_ref, model.selectedTargetRef, overviewTargets]);
   return <section className="research-flow root-conversations" id="research-activity" tabIndex={-1} aria-labelledby="research-trace-title">
     <header className="research-flow-heading"><div className="research-flow-title"><h2 id="research-trace-title">研究过程</h2>
       <span className="research-connection" data-connected={connected || polling}><i />{model.context.stale ? "状态待确认 · 保留记录" : connected ? "实时连接" : polling ? "定时更新" : "连接中断 · 保留记录"}</span></div>
@@ -315,18 +354,25 @@ export function RootConversations({ model, connected, polling = false, targetRet
         {stateTag ? <span className={stateTag.cls}>{stateTag.text}</span> : null}
       </button>;
     })}</nav> : null}
-    {failure ? <div className="root-worker-notice" data-testid="research-current-worker-blocker">
+    {hardBlock ? <div className="root-worker-notice root-worker-hard-block" data-testid="research-current-worker-blocker">
       <div role="status">
-        <b>{retrySummary ?? (usageLimit ? "模型额度已用尽" : failure.name === "target_run_worker" ? "Target 推进受阻" : "当前阶段推进受阻")}</b>
-        <span>{retrySummary ? "原会话正在继续；上次错误与研究记录仍保留。" : usageLimit ? "原会话和研究记录已保留；额度恢复后可继续研究。" : "已形成的会话与研究记录仍可查看。"}</span>
+        <b>{retrySummary ?? (usageLimit ? "模型额度已用尽" : `${hardBlock.component_label}受阻`)}</b>
+        <span>{retrySummary ? "原会话正在继续；上次错误与研究记录仍保留。" : `${hardBlock.reason_zh}。${hardBlock.action_zh}`}</span>
       </div>
-      <details><summary>错误详情</summary><code>{failure.reason?.code ?? "worker_unavailable"}</code></details>
+      <details><summary>技术详情</summary><code>{hardBlock.check_name} · {hardBlock.reason_code}</code></details>
+    </div> : null}
+    {!hardBlock && revisionBanner ? <div className="root-worker-notice root-submission-revision" data-severity={revisionBanner.severity} data-testid="research-submission-revision" role="status">
+      <div>
+        <b>{revisionBanner.text}</b>
+        {revisionBanner.detail ? <span>{revisionBanner.detail}</span> : null}
+      </div>
+      <details><summary>技术详情</summary><code>{revisionBanner.code}</code></details>
     </div> : null}
     {model.error || model.data?.limited ? <div className="root-session-warning" role="status">{model.error ? "会话暂时无法更新，保留已读取记录。" : "部分会话记录未完整载入。"}<button onClick={model.refresh}>重新读取</button>{model.error ? <details><summary>状态详情</summary><code>{model.error}</code></details> : null}</div> : null}
     {selectedExecuting && model.selected?.output_pending ? <p className="root-follow-label root-output-pending" role="status">当前输出仍在写入，已有记录可继续阅读；新内容会自动更新。</p> : null}
     {model.selectedUnavailable && model.selected ? <div className="root-session-warning" role="status">所选根会话暂不可读取，保留已读取内容和阅读位置。<button onClick={model.refresh}>重新读取所选会话</button></div> : null}
     </div>
-    {model.selected && model.questRef ? <RootSessionTimeline key={`${model.scope}:${model.selected.session_ref}:${model.manualSelection ? "selected" : "current"}`} questRef={model.questRef} session={model.selected} scope={sessionScope(model.selected, model.context)} active={model.active} stale={!sessionKnown(model.selected) || model.selectedUnavailable} readingCache={model.readingCache} followCurrent={!model.manualSelection} onReadHistory={model.pinReading} />
+    {model.selected && model.questRef ? <RootSessionTimeline key={`${model.scope}:${model.selected.session_ref}:${model.manualSelection ? "selected" : "current"}`} questRef={model.questRef} session={model.selected} scope={sessionScope(model.selected, model.context)} active={model.active} stale={!sessionKnown(model.selected) || model.selectedUnavailable} readingCache={model.readingCache} followCurrent={!model.manualSelection} onReadHistory={model.pinReading} overviewTarget={selectedOverviewTarget} />
       : model.selectedTimelineKind ? <p className="research-output-empty">{model.selectedRef ? "所选会话暂不可读取。" : !model.data ? "正在读取所选工作会话…" : model.error || model.data.limited ? "所选工作会话暂不可确认，请重新读取。" : model.selectedTimelineKind === "target" ? "所选实验任务尚无会话。" : "所选轮次的此阶段尚无会话。"}</p>
       : model.selectedStage === "reasoning" && model.selectedRole && !model.selectedRef ? <section className="research-conversation root-pending-role" aria-label={`${reasoningRoleLabels[model.selectedRole]} 待启动会话`} data-root-role={model.selectedRole}>
         <h3>{reasoningRoleLabels[model.selectedRole]}</h3>
@@ -336,7 +382,33 @@ export function RootConversations({ model, connected, polling = false, targetRet
   </section>;
 }
 
-function RootSessionTimeline({ questRef, session, scope, active, stale, readingCache, followCurrent, onReadHistory }: { questRef: string; session: RootSession; scope: string; active: boolean; stale: boolean; readingCache: Map<string, SessionReadingState>; followCurrent: boolean; onReadHistory: () => void }) {
+function RootTargetMetricsCard({ target }: { target: OverviewCycleTarget }) {
+  const [expanded, setExpanded] = useState(false);
+  const rows = extractExactMetricRows(target.metrics_rows);
+  if (!rows.length && !target.research_note_excerpt) return null;
+  const shown = expanded ? rows : rows.slice(0, 4);
+  return <details className="root-target-metrics-card" open data-testid="right-target-metrics-card">
+    <summary><b>{target.target_key} · 实验指标与笔记</b><span>{rows.length ? `${rows.length} 组精确指标` : "研究笔记摘要"}</span></summary>
+    <div className="root-target-metrics-body">
+      {rows.length ? <table className="timeline-metrics-table">
+        <thead><tr><th>方法 / 对照</th><th>精确指标</th><th>判定</th></tr></thead>
+        <tbody>
+          {shown.map((row, idx) => <tr key={`${row.run_key ?? ""}:${row.attempt_key ?? idx}`}>
+            <td className="timeline-metric-method" title={row.summary ?? undefined}>{row.method_label}</td>
+            <td className="timeline-metric-values">{row.metrics.map(m => <span key={m.key} className="timeline-metric-chip"><em>{m.key}</em><code>{m.value_text}</code></span>)}</td>
+            <td className="timeline-metric-verdict">{row.verdict ?? "已记录"}</td>
+          </tr>)}
+        </tbody>
+      </table> : null}
+      {rows.length > 4 ? <button type="button" className="timeline-metrics-expand" onClick={() => setExpanded(open => !open)}>
+        {expanded ? "收起指标明细" : `展开全部 ${rows.length} 组指标`}
+      </button> : null}
+      {target.research_note_excerpt ? <p className="timeline-target-note">{target.research_note_excerpt}</p> : null}
+    </div>
+  </details>;
+}
+
+function RootSessionTimeline({ questRef, session, scope, active, stale, readingCache, followCurrent, onReadHistory, overviewTarget }: { questRef: string; session: RootSession; scope: string; active: boolean; stale: boolean; readingCache: Map<string, SessionReadingState>; followCurrent: boolean; onReadHistory: () => void; overviewTarget?: OverviewCycleTarget | null }) {
   const { language } = useOutputLanguage();
   const [reading] = useState(() => {
     const state = readingCache.get(session.session_ref) ?? { historyEnd: null, follow: true, scrollTop: null, operations: new Map<string, OperationReadingState>(), detailsOpen: false };
@@ -439,8 +511,15 @@ function RootSessionTimeline({ questRef, session, scope, active, stale, readingC
   }, [cancelAutoScroll, clearReadingIntent, onOutput]);
   useEffect(onOutput, [onOutput, operations.length, follow]);
   return <section className="research-conversation root-session-conversation" aria-label={`${session.title} 会话`} data-session-ref={session.session_ref}>
-    <header className="root-session-heading"><div><b>{session.title}</b><small>{scope}{session.kind === "acquisition" ? " · 共享 Acquisition" : ""}</small></div><span data-executing={!stale && session.is_executing}>{!stale && session.is_executing ? <i className="root-running-spinner" aria-hidden="true" /> : null}{stale ? `状态待确认 · 上次${rootSessionStatus(session, language)}` : rootSessionStatus(session, language)}</span></header>
-    {operations.length ? <div className="root-session-live-time" ref={setClockHost} /> : null}
+    <header className="root-session-heading">
+      <div className="root-session-heading-main">
+        <b>{session.title}</b>
+        <small>{scope}{session.kind === "acquisition" ? " · 共享全文获取" : ""}</small>
+        {operations.length ? <div className="root-session-live-time" ref={setClockHost} /> : null}
+      </div>
+      <span data-executing={!stale && session.is_executing}>{!stale && session.is_executing ? <i className="root-running-spinner" aria-hidden="true" /> : null}{stale ? `状态待确认 · 上次${rootSessionStatus(session, language)}` : rootSessionStatus(session, language)}</span>
+    </header>
+    {overviewTarget ? <RootTargetMetricsCard target={overviewTarget} /> : null}
     {children.length ? <section className="root-delegated-children" aria-label="委派子智能体">
       <h4>委派子智能体 <small>{children.length}</small></h4>
       <PageWindow items={children} label="子智能体分页" wrap={rows => <ul>{rows}</ul>} render={child => <li key={child.session_ref} data-child-session-ref={child.session_ref} data-child-status={stale ? "unknown" : child.status}>
@@ -609,13 +688,13 @@ function RootOperationOutput({ questRef, sessionRef, operation, sessionState, or
           ? operation.terminal_proof_diagnostic.reasons.map(reason => <p key={reason}><code>{reason}</code></p>) : <p>缺少可信的进程树终态证明。</p>}
       </details>
     </div> : null}
-    {operation.heartbeat ? <div className="root-worker-notice" role="status" data-testid="research-provider-heartbeat">
-      {operation.heartbeat.stale
-        ? "监督器心跳已陈旧，原操作仍保留并等待对账。"
-        : operation.status === "waiting" ? "监督器已停止或未绑定，原操作等待对账。"
-        : operation.heartbeat.phase === "ready" ? "监督器已准备，正在等待 Provider。" : "监督器仍在运行。"}
-      <span>最近观测 {Math.max(0, Math.round(operation.heartbeat.age_seconds))} 秒前</span>
-      {typeof operation.heartbeat.stdout_bytes === "number" ? <span> · 已收集 {operation.heartbeat.stdout_bytes} 字节</span> : null}
+    {operation.heartbeat ? <div className="root-heartbeat-strip" role="status" data-testid="research-provider-heartbeat" data-stale={operation.heartbeat.stale ? "true" : "false"}>
+      <span>{operation.heartbeat.stale
+        ? "运行心跳滞后，正在核对原操作"
+        : operation.status === "waiting" ? "等待恢复对账"
+        : operation.heartbeat.phase === "ready" ? "已就绪，等待模型响应" : "实时输出中"}</span>
+      <span>最近更新 {Math.max(0, Math.round(operation.heartbeat.age_seconds))} 秒前</span>
+      {typeof operation.heartbeat.stdout_bytes === "number" ? <span>· {operation.heartbeat.stdout_bytes} B</span> : null}
     </div> : null}
     {clockHost ? createPortal(page ? <ExecutionElapsed sample={clock} ended={page.status === "terminal"}
       state={error ? "unknown" : sessionState && sessionState !== "executing" ? sessionState : page.status === "waiting" ? "waiting" : "executing"}

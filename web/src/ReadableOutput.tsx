@@ -5,6 +5,7 @@ import {
   parseOutputChunks,
   parseProviderOutput,
   publicMessageContent,
+  summarizeOperationLabel,
 } from "./readableOutputModel";
 import type {
   OutputChunk,
@@ -82,7 +83,8 @@ function SourceSpans({ spans, label = "查看原始记录" }: { spans: readonly 
 }
 
 const actionLabels: Record<string, string> = {
-  wait: "等待", dispatch: "安排执行", complete: "提交结果", stop: "停止", continue: "继续",
+  wait: "等待", dispatch: "安排执行", complete: "提交结果", complete_bundle: "收口本批实验",
+  propose_targets: "派发实验任务", stop: "停止", continue: "继续",
   revise_strategy: "修订工作安排", replan_required: "交接后续安排",
 };
 
@@ -101,19 +103,21 @@ function FeedEntry({ entry }: { entry: ReadableEntry }) {
   if (entry.kind === "message") {
     const message = publicMessageContent(entry.text);
     return <article className="ro-message" data-output-kind="message" data-source-offset={entry.spans[0].offset}>
-      <div className="ro-message-meta"><span>主智能体 · 公开说明</span>
+      <div className="ro-message-meta">
+        <span>主智能体</span>
         {message.action ? <span className="ro-action">{actionLabels[message.action] ?? message.action}</span> : null}
-        {!entry.completed ? <span>正在输出</span> : null}
+        {!entry.completed ? <span className="ro-streaming-pill">正在输出…</span> : null}
       </div>
       {message.body ? <PublishedText text={message.body} />
-        : <p className="ro-structured-note">主智能体提交了一份结构化记录，可展开查看完整内容。</p>}
-      <SourceSpans spans={entry.spans} label={message.structured ? "查看完整结构化记录" : "查看这条说明的原文"} />
+        : <p className="ro-structured-note">已提交本步结构化输出，需要核对字段时可展开原文。</p>}
+      <SourceSpans spans={entry.spans} label={message.structured ? "结构化原文" : "原文"} />
     </article>;
   }
   if (entry.kind === "command") {
+    const label = summarizeOperationLabel(entry);
     return <details className="ro-operation" data-output-kind="command">
       <summary><span className="ro-operation-mark" aria-hidden="true">⌘</span>
-        <span className="ro-operation-name" title={entry.command}>{entry.command || "执行命令"}</span>
+        <span className="ro-operation-name" title={entry.command}>{label}</span>
         <span className="ro-operation-status" data-failed={entry.status === "failed" || (entry.exitCode !== null && entry.exitCode !== 0)}>
           {outputStatusLabel(entry.status)}{entry.exitCode !== null && entry.exitCode !== 0 ? ` · ${entry.exitCode}` : ""}
         </span>
@@ -121,9 +125,10 @@ function FeedEntry({ entry }: { entry: ReadableEntry }) {
       <div className="ro-operation-content"><CommandContents command={entry} /></div>
     </details>;
   }
+  const toolLabel = summarizeOperationLabel(entry);
   return <details className="ro-operation" data-output-kind="tool">
     <summary><span className="ro-operation-mark" aria-hidden="true">↗</span>
-      <span className="ro-operation-name">{entry.name}</span>
+      <span className="ro-operation-name" title={entry.name}>{toolLabel}</span>
       <span className="ro-operation-status">{outputStatusLabel(entry.status)}</span>
     </summary>
     <div className="ro-operation-content"><SourceSpans spans={entry.spans} label="查看工具记录" /></div>
@@ -153,10 +158,13 @@ function OperationGroup({ entries }: { entries: readonly OperationEntry[] }) {
   const [open, setOpen] = useState(false);
   const failedCount = entries.filter(entry => entry.status === "failed"
     || (entry.kind === "command" && entry.exitCode !== null && entry.exitCode !== 0)).length;
+  const latest = entries.at(-1);
+  const latestPreview = latest ? summarizeOperationLabel(latest) : null;
   return <details className="ro-operation-group" data-output-kind="operation-group"
     onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><span className="ro-operation-mark" aria-hidden="true">⌘</span>
       <span>执行了 {entries.length} 项操作</span>
+      {latestPreview ? <span className="ro-operation-group-preview">· 最近：{latestPreview}</span> : null}
       {failedCount ? <span className="ro-operation-group-failed">{failedCount} 项失败</span> : null}
     </summary>
     {open ? <div className="ro-operation-group-entries">{entries.map(entry => <FeedEntry key={entry.id} entry={entry} />)}</div> : null}
@@ -217,10 +225,12 @@ export function StageReadableOutput(props: ReadableOutputProps & {
         ? <FeedEntry key={group.id} entry={group.entry} />
         : <OperationGroup key={`operations:${group.id}`} entries={group.entries} />)}
       {!parsed.entries.length ? <div className="ro-empty">
-        <b>{props.rawText || parsed.byteLength ? "这一段还没有可直接阅读的主智能体说明" : "等待主智能体输出"}</b>
+        <b>{props.rawText || parsed.byteLength ? "正在整理阶段工作说明" : "等待主智能体输出"}</b>
         <p>{parsed.details.some(detail => detail.kind === "partial")
           ? "记录横跨分页；读取相邻页后会合并显示，原始片段已保留。"
-          : "已读取的会话记录、其他来源和暂未识别的内容可在下方查看。"}</p>
+          : props.publicOnly
+            ? "当前正在执行或等待下一条公开说明，新进展出现后会自动显示。"
+            : "已读取的会话记录、其他来源和暂未识别的内容可在下方查看。"}</p>
       </div> : null}
       {!props.publicOnly && <OtherRecords parsed={parsed} />}
     </div>

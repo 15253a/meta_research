@@ -17,6 +17,8 @@ from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.research_notes import manifest_research_notes, read_note_body
 from meta_research.research_overview import ResearchOverviewReader, STAGES
 from meta_research.root_session_observations import RootSessionObservations
+from meta_research.runtime_status import RuntimeStatusReader, project_worker_health
+from meta_research.target_result_summary import project_target_display_summary
 
 
 _PUBLIC_BYTES = 65536
@@ -122,8 +124,9 @@ def _strip_internal(nodes: list[dict]) -> list[dict]:
 
 
 class TimelineSummarySourceReader:
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, health_provider=None):
         self.runtime = runtime
+        self._health_provider = health_provider
         self.database = runtime._database
         self.owners = runtime.owners
         self.overview = ResearchOverviewReader(
@@ -365,6 +368,188 @@ class TimelineSummarySourceReader:
                 nodes.extend(by_cycle[cycle["cycle_ref"]])
             nodes.extend(questions.values())  # Accepted Questions that have no Cycle yet.
             return _strip_internal(nodes)
+
+    def inline_research_facts(self, quest_ref: str, nodes: list[dict]) -> dict[str, dict]:
+        """Build bounded deterministic `research_facts` for a batch of Recorder nodes.
+
+        Called only when actually dispatching a batch to the Recorder LLM (never during
+        the O(1) scan loop in `read()`). Reuses `ResearchOverviewReader`,
+        `target_result_summary.project_target_display_summary`, and health-enriched
+        `RuntimeStatusReader` as the single source of truth.
+        """
+        if not nodes:
+            return {}
+        try:
+            with self.database.read_snapshot():
+                overview = self.overview._query_once(quest_ref)
+                runtime_status = RuntimeStatusReader(self.database).query()
+        except Exception:
+            return {}
+
+        health_fn = self._health_provider or getattr(self.runtime, "_worker_health_provider", None)
+        health_payload = None
+        if callable(health_fn):
+            try:
+                health_payload = health_fn()
+            except Exception:
+                health_payload = None
+        elif hasattr(self.runtime, "query_target_root_readiness"):
+            try:
+                readiness_check = self.runtime.query_target_root_readiness()
+                if isinstance(readiness_check, dict):
+                    health_payload = {"checks": [readiness_check]}
+            except Exception:
+                health_payload = None
+        if isinstance(health_payload, dict):
+            project_worker_health(runtime_status, health_payload)
+
+        cycles_by_ref = {
+            item["cycle_ref"]: item
+            for item in overview.get("cycles", [])
+            if isinstance(item, dict) and isinstance(item.get("cycle_ref"), str)
+        }
+        fg = runtime_status.get("foreground") if isinstance(runtime_status, dict) else None
+        same_quest_fg = isinstance(fg, dict) and fg.get("quest_ref") == quest_ref
+        active_revision = runtime_status.get("submission_revision") if same_quest_fg else None
+        runtime_blocker = (
+            {
+                "state": runtime_status.get("state"),
+                "waiting_reason": runtime_status.get("waiting_reason"),
+                "hard_block": runtime_status.get("hard_block"),
+                "submission_revision": active_revision,
+            }
+            if same_quest_fg
+            and (
+                runtime_status.get("state") == "failed"
+                or runtime_status.get("hard_block")
+                or active_revision
+            )
+            else None
+        )
+
+        def _compact_metric_row(row: dict, *, max_metrics: int = 12) -> dict:
+            raw_metrics = row.get("metrics") if isinstance(row.get("metrics"), list) else []
+            shown_metrics = raw_metrics[:max_metrics]
+            compact_row: dict = {
+                "run_key": row.get("run_key"),
+                "method_label": row.get("method_label"),
+                "attempt_key": row.get("attempt_key"),
+                "metrics": shown_metrics,
+                "summary": row.get("summary"),
+                "verdict": row.get("verdict"),
+            }
+            if len(raw_metrics) > len(shown_metrics):
+                compact_row["metrics_truncated_count"] = len(raw_metrics) - len(shown_metrics)
+            return {k: v for k, v in compact_row.items() if v is not None and v != []}
+
+        def _compact_target(t: dict, *, max_rows: int = 8, max_metrics: int = 12) -> dict:
+            raw_rows = t.get("metrics_rows") if isinstance(t.get("metrics_rows"), list) else []
+            shown_rows = [_compact_metric_row(r, max_metrics=max_metrics) for r in raw_rows[:max_rows] if isinstance(r, dict)]
+            excerpt = t.get("research_note_excerpt")
+            if isinstance(excerpt, str) and len(excerpt) > 480:
+                excerpt = excerpt[:479].rstrip() + "…"
+            card: dict = {
+                "target_key": t.get("target_key"),
+                "status": t.get("status"),
+                "result_disposition": t.get("result_disposition"),
+                "metrics_rows": shown_rows,
+                "metrics_rows_total": t.get("metrics_rows_total", len(raw_rows)),
+                "research_note_excerpt": excerpt,
+                "notes": t.get("notes"),
+                "summary": t.get("summary"),
+            }
+            if len(raw_rows) > len(shown_rows) or t.get("metrics_rows_truncated"):
+                card["metrics_rows_truncated"] = True
+            if t.get("blocker"):
+                card["blocker"] = t["blocker"]
+            if active_revision and active_revision.get("target_ref") == t.get("target_ref"):
+                card["submission_revision"] = active_revision
+            return {k: v for k, v in card.items() if v is not None and v != []}
+
+        quest_findings = overview.get("findings", {}).get("quest") or []
+        facts_by_key: dict[str, dict] = {}
+        for node in nodes:
+            key = node.get("node_key")
+            kind = node.get("kind")
+            if not isinstance(key, str) or not key:
+                continue
+            cycle_ref = node.get("cycle_ref")
+            cycle = cycles_by_ref.get(cycle_ref) if isinstance(cycle_ref, str) else None
+            is_fg_cycle = bool(same_quest_fg and fg.get("cycle_ref") == cycle_ref)
+
+            if kind == "question":
+                q_ref = node.get("question_ref")
+                q_cycles = [c for c in overview.get("cycles", []) if c.get("question_ref") == q_ref]
+                q_findings = [
+                    {
+                        "cycle_ordinal": f.get("cycle_ordinal"),
+                        "disposition": f.get("disposition"),
+                        "text": f.get("text"),
+                    }
+                    for f in quest_findings
+                    if isinstance(f, dict) and f.get("question_ref") == q_ref
+                ][:3]
+                facts_by_key[key] = {
+                    "cycle_count": len(q_cycles),
+                    "latest_findings": q_findings,
+                }
+            elif kind == "cycle" and cycle is not None:
+                entry: dict = {
+                    "ordinal": cycle.get("ordinal"),
+                    "idea_candidates": [
+                        {"title": c.get("title"), "summary": c.get("summary")}
+                        for c in (cycle.get("idea") or {}).get("candidates", [])[:6]
+                    ],
+                    "plan_experiments": [
+                        {
+                            "experiment_key": b.get("experiment_key"),
+                            "title": b.get("title"),
+                            "metric_keys": b.get("metric_keys", []),
+                        }
+                        for b in (cycle.get("plan") or {}).get("experiment_briefs", [])[:6]
+                    ],
+                    "targets": [_compact_target(t) for t in cycle.get("targets", [])[:6]],
+                    "reasoning": cycle.get("reasoning"),
+                }
+                if len(cycle.get("targets", [])) > 6:
+                    entry["targets_total"] = len(cycle.get("targets", []))
+                    entry["targets_truncated"] = True
+                if is_fg_cycle and runtime_blocker:
+                    entry["active_blocker"] = runtime_blocker
+                facts_by_key[key] = entry
+            elif kind == "stage" and cycle is not None:
+                stage = node.get("stage")
+                entry = {}
+                if stage == "idea":
+                    entry["idea"] = cycle.get("idea")
+                elif stage == "plan":
+                    entry["plan"] = cycle.get("plan")
+                elif stage == "bundle":
+                    all_targets = cycle.get("targets", [])
+                    entry["targets"] = [_compact_target(t) for t in all_targets[:8]]
+                    if len(all_targets) > 8:
+                        entry["targets_total"] = len(all_targets)
+                        entry["targets_truncated"] = True
+                    entry["plan_experiments"] = (cycle.get("plan") or {}).get("experiment_briefs", [])[:6]
+                elif stage == "reasoning":
+                    entry["reasoning"] = cycle.get("reasoning")
+                    entry["targets"] = [_compact_target(t) for t in cycle.get("targets", [])[:6]]
+                if is_fg_cycle and runtime_blocker and str(fg.get("stage") or "").lower() == stage:
+                    entry["active_blocker"] = runtime_blocker
+                if entry:
+                    facts_by_key[key] = entry
+            elif kind == "target" and cycle is not None:
+                t_ref = node.get("target_ref")
+                matched = next((t for t in cycle.get("targets", []) if t.get("target_ref") == t_ref), None)
+                if matched is not None:
+                    tfacts = _compact_target(matched)
+                    if is_fg_cycle and runtime_blocker and (
+                        runtime_blocker.get("hard_block")
+                        or (active_revision and active_revision.get("target_ref") == t_ref)
+                    ):
+                        tfacts["active_blocker"] = runtime_blocker
+                    facts_by_key[key] = tfacts
+        return facts_by_key
 
     def _progress(self, quest, foreground):
         result = {}
@@ -704,9 +889,16 @@ class TimelineSummarySourceReader:
             }
             for entry in manifest.entries
         ]
+        display_summary = project_target_display_summary(
+            self.owners.research_graph,
+            target_ref=target,
+            commit_ref=source_ref,
+            note_max_chars=800,
+        )
         result = {
             "commit_ref": source_ref,
             "manifest_ref": b["manifest_ref"],
+            "result_summary": display_summary,
             "result_document": manifest.result_document.as_dict(),
             "retained_artifacts": retained,
             "research_notes": [],

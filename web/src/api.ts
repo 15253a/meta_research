@@ -7,12 +7,16 @@ import type {
   ManualQuestionCreationView,
 } from "./ManualCreation";
 
+import type { HealthAlert, SubmissionRevisionInfo } from "./runtimeAlerts";
+
 export type ReadinessCheck = {
   name: string;
   status: "ready" | "stale" | "unavailable";
   revision?: number;
   count?: number;
   reason?: { code?: string; message?: string };
+  parked?: boolean;
+  warning?: string;
 };
 
 export type OwnerSnapshot = {
@@ -1789,6 +1793,9 @@ export type PublicSnapshot = {
   product: { name: string; version: string };
   revision: number;
   readiness: { status: "ready" | "unavailable"; checks: ReadinessCheck[] };
+  health_alerts?: HealthAlert[];
+  hard_block?: HealthAlert | null;
+  submission_revision?: SubmissionRevisionInfo | null;
   research_space: {
     status: "empty" | "active";
     quest_count: number;

@@ -202,7 +202,7 @@ def test_native_recorder_uses_managed_codex_home_config_without_leaking_secrets_
         assert argv[argv.index("--model") + 1] == CODEX_MODEL_REF
         configs = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--config"]
         assert "mcp_servers={}" in configs
-        assert 'model_reasoning_effort="low"' in configs
+        assert 'model_reasoning_effort="medium"' in configs
         assert 'model_reasoning_effort="max"' not in configs
         catalog_configs = [c for c in configs if c.startswith("model_catalog_json=")]
         assert len(catalog_configs) == 1

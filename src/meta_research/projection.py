@@ -819,6 +819,57 @@ class PublicProjection:
         }
         if current_question is not None:
             research_space["current_question"] = current_question
+        from meta_research.runtime_status import (
+            query_active_rejection_summary,
+            summarize_health_alerts,
+        )
+        submission_revision = None
+        db = getattr(self._feed, "_database", None) or getattr(self._owners.get("research_graph"), "_database", None)
+        if db is not None and isinstance(current_foreground, dict):
+            try:
+                with db.read() as conn:
+                    fg_scope = {
+                        "quest_ref": current_foreground.get("quest_ref"),
+                        "cycle_ref": current_foreground.get("cycle_ref"),
+                        "question_ref": current_foreground.get("question_ref"),
+                        "stage": str(current_foreground.get("stage") or "").lower(),
+                        "epoch": current_foreground.get("epoch"),
+                    }
+                    run_row = conn.execute(
+                        text(
+                            "SELECT r.run_ref, r.request_ref, r.status, r.current_attempt_ref, r.current_fence_ref "
+                            "FROM ar_stage_runs r JOIN ae_stage_run_requests q ON q.request_ref = r.request_ref "
+                            "WHERE q.quest_ref = :quest_ref AND q.cycle_ref = :cycle_ref "
+                            "  AND q.question_ref = :question_ref AND q.stage = :stage AND q.epoch = :epoch "
+                            "ORDER BY r.created_at DESC, r.run_ref DESC LIMIT 1"
+                        ),
+                        fg_scope,
+                    ).mappings().first()
+                    root_row = None
+                    if run_row is not None and fg_scope["stage"] == "bundle":
+                        root_row = conn.execute(
+                            text(
+                                "SELECT r.target_ref, r.target_run_ref AS run_ref, r.status, t.target_key AS title "
+                                "FROM ar_target_root_lifecycles r "
+                                "JOIN ar_target_launches l ON l.launch_ref = r.launch_ref "
+                                "JOIN rg_targets t ON t.target_ref = r.target_ref "
+                                "WHERE l.stage_request_ref = :req AND l.quest_ref = :quest_ref "
+                                "  AND r.status NOT IN ('completed','cancelled','failed','interrupted') "
+                                "ORDER BY r.created_at DESC, r.lifecycle_ref DESC LIMIT 1"
+                            ),
+                            {"req": run_row["request_ref"], "quest_ref": fg_scope["quest_ref"]},
+                        ).mappings().first()
+                    submission_revision = query_active_rejection_summary(
+                        conn,
+                        foreground=current_foreground,
+                        run=None if run_row is None else dict(run_row),
+                        root=None if root_row is None else dict(root_row),
+                    )
+            except Exception:
+                submission_revision = None
+        health_alerts, hard_block = summarize_health_alerts(
+            checks, foreground=current_foreground
+        )
         snapshot: dict[str, object] = {
             "product": {"name": "meta-research-vnext", "version": __version__},
             "revision": revision,
@@ -826,6 +877,9 @@ class PublicProjection:
                 "status": "ready" if ready else "unavailable",
                 "checks": checks,
             },
+            "health_alerts": health_alerts,
+            "hard_block": hard_block,
+            "submission_revision": submission_revision,
             "research_space": research_space,
             "owners": {
                 name: snapshot.as_public_dict()

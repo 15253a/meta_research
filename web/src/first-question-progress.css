@@ -449,7 +449,7 @@
 }
 
 .first-question-activity-log.has-stream {
-  height: 220px;
+  height: clamp(270px, 36dvh, 380px);
 }
 
 .first-question-activity-row {

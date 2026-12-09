@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { readStatus, type RuntimeStatus } from "./StatusHome";
 import type { PublicSnapshot } from "./api";
 import type { RootConversationContext } from "./RootConversations";
@@ -8,8 +8,9 @@ import type { RootConversationContext } from "./RootConversations";
 export function useWorkspaceStatus(active: boolean) {
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
   const [error, setError] = useState(false);
+  const triggerRef = useRef<() => void>(() => undefined);
   useEffect(() => {
-    if (!active) return;
+    if (!active) { triggerRef.current = () => undefined; return; }
     let stopped = false;
     let running = false;
     let failures = 0;
@@ -36,17 +37,20 @@ export function useWorkspaceStatus(active: boolean) {
         if (!stopped) timer = window.setTimeout(load, failures ? Math.min(5_000 * 2 ** Math.min(failures - 1, 3), 30_000) : 5_000);
       }
     };
+    triggerRef.current = () => { void load(); };
     const onVisible = () => { if (!document.hidden) void load(); };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("online", onVisible);
     void load();
     return () => {
       stopped = true; window.clearTimeout(timer);
+      triggerRef.current = () => undefined;
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onVisible);
     };
   }, [active]);
-  return { status, error };
+  const refresh = useCallback(() => triggerRef.current(), []);
+  return { status, error, refresh };
 }
 
 export function conversationContext(snapshot: PublicSnapshot | null, status: RuntimeStatus | null, error: boolean): RootConversationContext {
@@ -55,6 +59,22 @@ export function conversationContext(snapshot: PublicSnapshot | null, status: Run
   const useStatus = status && (!snapshot || status.revision_domain !== snapshot.revision_domain || status.revision > snapshot.revision
     || status.revision === snapshot.revision && Date.parse(status.observed_at) >= Date.parse(snapshot.observed_at ?? ""));
   return useStatus
-    ? { revisionDomain: status.revision_domain, foreground: status.foreground, checks: status.health.checks, stale: error }
-    : { revisionDomain: snapshot?.revision_domain, foreground: snapshot?.research_control.foreground ?? null, checks: snapshot?.readiness.checks ?? [], stale: !snapshot };
+    ? {
+      revisionDomain: status.revision_domain,
+      foreground: status.foreground,
+      checks: status.health.checks,
+      healthAlerts: status.health_alerts,
+      hardBlock: status.hard_block ?? null,
+      submissionRevision: status.submission_revision ?? null,
+      stale: error,
+    }
+    : {
+      revisionDomain: snapshot?.revision_domain,
+      foreground: snapshot?.research_control.foreground ?? null,
+      checks: snapshot?.readiness.checks ?? [],
+      healthAlerts: snapshot?.health_alerts,
+      hardBlock: snapshot?.hard_block ?? null,
+      submissionRevision: snapshot?.submission_revision ?? null,
+      stale: !snapshot,
+    };
 }

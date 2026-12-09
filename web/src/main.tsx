@@ -16,11 +16,12 @@ import { StatusHome } from "./StatusHome";
 import { HostResources } from "./HostResources";
 import { OutputLanguageProvider, OutputLanguageControl } from "./OutputLanguage";
 import { observedActiveTarget } from "./activeTargetStatus";
-import { observedTargetRetry, selectTarget, targetIsExecuting, targetResearchFacts } from "./targetResearchFacts";
+import { observedTargetRetry, selectTarget, targetIsExecuting, targetResearchFacts, type OverviewCycleTarget } from "./targetResearchFacts";
 import { BoundedDetails, PageWindow } from "./BoundedDetails";
 import { ResearchIcon, SpectrumStages, spectrumStage } from "./Spectrum";
 import { ResearchMotionProvider, ResearchMotionControl } from "./ResearchMotion";
 import { conversationContext, useWorkspaceStatus } from "./workspaceStatus";
+import { stageSectionLabelZh } from "./runtimeAlerts";
 import {
   adaptManualQuestionCreation,
   cancelManualQuestionCreation,
@@ -913,28 +914,28 @@ function elapsedCopy(milliseconds: number): string {
 
 function acceptedChangeSummary(snapshot: PublicSnapshot): string {
   if (snapshot.quest_completion.current?.status === "ended") {
-    return "Quest completion 已由 RG 接纳，AE 已正式结束当前 Quest";
+    return "结题结果已确认，当前研究已正式结束";
   }
   if (
     snapshot.bundle_stage?.disposition.report_disposition === "exhausted" &&
     snapshot.bundle_stage.bundle_exhaustion?.kind === "BundleExhaustion"
   ) {
-    return `BundleExhaustion 已接纳 · ${snapshot.bundle_stage.bundle_exhaustion.basis_ref ?? "basis ref unavailable"}`;
+    return "本轮实验探索已穷尽并形成收口依据";
   }
   for (const [name, projection] of [
-    ["Reasoning", snapshot.reasoning_stage],
-    ["Bundle", snapshot.bundle_stage],
-    ["Plan", snapshot.plan_stage],
-    ["Idea", snapshot.idea_stage],
+    ["研究判断", snapshot.reasoning_stage],
+    ["实验与证据", snapshot.bundle_stage],
+    ["验证计划", snapshot.plan_stage],
+    ["研究思路", snapshot.idea_stage],
   ] as const) {
     if (projection?.stage_commit) {
-      return `${name} StageCommit · ${projection.stage_commit.status} · next ${projection.stage_commit.next_stage ?? "unavailable"}`;
+      return `${name}阶段结果已提交`;
     }
   }
   const stage = currentStageSurface(snapshot);
   return stage
-    ? `${stage.kind} 正在消费 rev ${snapshot.revision} 的公开 Projection`
-    : `公开 Projection 已到 rev ${snapshot.revision}`;
+    ? `${stage.kind} 正在推进当前轮次`
+    : "当前研究状态已同步";
 }
 
 function currentBlockerSummary(snapshot: PublicSnapshot): string {
@@ -942,11 +943,14 @@ function currentBlockerSummary(snapshot: PublicSnapshot): string {
   if (currentRequest) {
     return currentRequest.obligation;
   }
+  if (snapshot.hard_block) {
+    return `${snapshot.hard_block.component_label}受阻：${snapshot.hard_block.reason_zh}`;
+  }
   const unavailable = snapshot.readiness.checks.find((check) => check.status !== "ready");
   if (unavailable) {
-    return `${unavailable.name} · ${unavailable.reason?.code ?? unavailable.status}`;
+    return `${stageSectionLabelZh(unavailable.name)}暂不可用`;
   }
-  return "无公开 blocker · safe meaningful work remains";
+  return "当前无阻塞，后台研究可继续推进";
 }
 
 function nextStepSummary(snapshot: PublicSnapshot): string {
@@ -1949,14 +1953,14 @@ function ideaFactRows(
     },
     {
       slot: "stage-commit",
-      label: "StageCommit",
-      owner: "AE",
+      label: "阶段提交",
+      owner: "推进引擎",
       state: commit
         ? "done"
         : acceptance.status === "accepted" ? "current" : "pending",
       title: commit
-        ? `StageCommit(${commit.status}) 已形成`
-        : "尚无 StageCommit；不会把前四项合并为 success",
+        ? "阶段提交记录已形成"
+        : "尚无阶段提交记录；等待前序步骤全部完成",
       status: commit?.status ?? "not_committed",
     },
   ];
@@ -2309,14 +2313,14 @@ function planFactRows(
     },
     {
       slot: "stage-commit",
-      label: "StageCommit",
-      owner: "AE",
+      label: "阶段提交",
+      owner: "推进引擎",
       state: commit
         ? "done"
         : acceptance.status === "accepted" ? "current" : "pending",
       title: commit
-        ? `StageCommit(${commit.status}) 已形成`
-        : "尚无 StageCommit；不会把执行、资产或领域接纳合并为 success",
+        ? "阶段提交记录已形成"
+        : "尚无阶段提交记录；等待执行与接纳完成",
       status: commit?.status ?? "not_committed",
     },
   ];
@@ -2574,22 +2578,22 @@ function bundleFactRows(
             : run.status === "completed" ? "done" : "current"
           : exhausted ? "blocked" : "pending",
       title: skipped
-        ? "GapSet 为空；未创建 Bundle Run"
+        ? "当前无未覆盖证据缺口，无需新增实验"
         : run
           ? exhausted
-            ? `BundleExhaustion 由真实 root Run ${run.run_ref ?? "identity unavailable"} 的执行证据支撑`
-            : "一个 root/native Session 调度正式 Target；child agent 不进入 Target DAG"
+            ? "本轮实验探索已穷尽，已形成收口依据"
+            : "主实验会话正在调度正式实验任务"
           : exhausted
-            ? "BundleExhaustion 缺少公开 root Run；不会把缺失伪装成已执行"
-            : "等待 Agent Runtime admission",
+            ? "探索收口缺少公开主执行记录"
+            : "等待调度器启动实验阶段",
       status: skipped
         ? "not_created_by_design"
         : run?.status ?? (exhausted ? "run_projection_missing" : "not_created"),
     },
     {
       slot: "target-dag",
-      label: "Target DAG / frontier",
-      owner: "RG",
+      label: "实验任务清单",
+      owner: "研究图谱",
       state: skipped || exhausted
         ? "done"
         : graph.status === "accepted"
@@ -2597,17 +2601,17 @@ function bundleFactRows(
           : "pending",
       title: skipped || exhausted
         ? exhausted
-          ? "正式探索 basis 已穷尽；没有制造伪 Target identity"
-          : "GapSet 为空；未制造伪 Target"
+          ? "正式探索范围已穷尽，不再追加新任务"
+          : "当前无未覆盖缺口，未派发新实验"
         : graph.status === "accepted"
-          ? `${targetCount} Target · ${graph.frontier.length} frontier；身份与依赖由 RG 拥有`
-          : "等待 RG 接纳正式 Target identity/spec/DAG",
+          ? `共 ${targetCount} 项实验任务 · 当前可推进 ${graph.frontier.length} 项`
+          : "等待接纳实验任务清单与依赖关系",
       status: skipped ? "not_created_by_design" : exhausted ? "exhausted" : graph.status,
     },
     {
       slot: "target-closure",
-      label: "TargetRun → TargetCommit",
-      owner: "AR / RM / RG",
+      label: "实验交付与结算",
+      owner: "账本结算",
       state: skipped || exhausted
         ? "done"
         : blockedTargets.length
@@ -2617,9 +2621,9 @@ function bundleFactRows(
             : graph.status === "accepted" ? "current" : "pending",
       title: skipped || exhausted
         ? exhausted
-          ? `BundleExhaustion · ${exhaustion?.basis_kind ?? "formal basis"} 已由 decision receipt 接纳`
-          : "没有 TargetRun 或 TargetCommit"
-        : `${committedCount}/${targetCount} closure 已冻结；已接纳的局部结果不会被其他失败抹掉`,
+          ? "本轮实验探索收口决定已正式接纳"
+          : "无新增实验任务"
+        : `已完成 ${committedCount}/${targetCount} 项实验交付；已接纳结果会完整保留`,
       status: skipped
         ? "not_attempted"
         : exhausted
@@ -2630,14 +2634,14 @@ function bundleFactRows(
     },
     {
       slot: "stage-commit",
-      label: "Bundle StageCommit",
-      owner: "AE",
+      label: "实验阶段提交",
+      owner: "推进引擎",
       state: commit ? "done" : committedCount === targetCount && targetCount > 0
         ? "current"
         : "pending",
       title: commit
-        ? `StageCommit(${commit.status}) 已验证全部 closure 与 Owner receipts`
-        : "尚无 StageCommit；Target Agent 与资产存在都不能提前推进",
+        ? "实验阶段提交记录已核验全部交付"
+        : "尚无实验阶段提交记录；等待任务完成并汇总",
       status: commit?.status ?? "not_committed",
     },
   ];
@@ -3459,14 +3463,14 @@ function reasoningFactRows(
     },
     {
       slot: "stage-commit",
-      label: "StageCommit",
-      owner: "AE",
+      label: "判断阶段提交",
+      owner: "推进引擎",
       state: commit
         ? "done"
         : domainAccepted ? "current" : "pending",
       title: commit
-        ? "Reasoning StageCommit 已验证 execution、content 与 domain receipts"
-        : "尚无 StageCommit；前三层完成不等于 Stage 已推进",
+        ? "研究判断阶段提交记录已核验完成"
+        : "尚无研究判断阶段提交记录；等待结论接纳",
       status: commit?.status ?? "not_committed",
     },
   ];
@@ -4058,7 +4062,22 @@ function WorkspaceMain({
       {new Date(targetObservation.observedAt).toLocaleString("zh-CN", { hour12: false })}</time>
   </p> : null;
   const [stageResultsRequested, setStageResultsRequested] = useState(() => Boolean(spectrumStage(new URLSearchParams(window.location.search).get("stage"))));
-  const overview = useResearchOverview(snapshot, !hidden && Boolean(overviewQuestRef(snapshot)), historyOpen || stageResultsRequested);
+  const [overviewMilestoneTick, setOverviewMilestoneTick] = useState(0);
+  const [historicalOverviewTargets, setHistoricalOverviewTargets] = useState<OverviewCycleTarget[]>([]);
+  const overview = useResearchOverview(snapshot, !hidden && Boolean(overviewQuestRef(snapshot)), historyOpen || stageResultsRequested, overviewMilestoneTick);
+  useEffect(() => {
+    if (!latestActivity) return;
+    if (/(stage_committed|stage_run_requested|target_root_committed|target_root_launched|target_root_lifecycle_completed|target_root_failed|target_root_cancelled|bundle_report_disposition_recorded|reasoning_successor_activated|cycle_advanced|question_accepted)/.test(latestActivity.eventType)) {
+      setOverviewMilestoneTick(tick => tick + 1);
+    }
+    if (/(stage_committed|target_root_committed|target_root_lifecycle_completed|target_root_failed|stage_completion_rejected|target_root_completion_rejected|rejection_limit_acknowledged|bundle_report_disposition_recorded)/.test(latestActivity.eventType)) {
+      rootConversations.refresh();
+    }
+  }, [latestActivity, rootConversations.refresh]);
+  const allOverviewTargets = useMemo(
+    () => (overview.data?.cycles ?? []).flatMap(cycle => cycle.targets ?? []),
+    [overview.data],
+  );
   const unavailable = uniqueCapabilities(snapshot);
   const foreground = snapshot?.research_control.foreground;
   const showingLiveOverview = !snapshot ? runtimeStatus.status !== null
@@ -4129,9 +4148,9 @@ function WorkspaceMain({
             <b>部分执行状态暂不可用</b>
             <small>研究内容已载入。可以继续查看阶段成果、历史和研究资料。</small>
             </p>
-            <details><summary>查看受影响的状态</summary>
+            <details><summary>技术详情</summary>
               {snapshot.query_warnings.map((warning, index) => <div key={`${warning.section}-${index}`}>
-                {warning.section === "bundle_stage" ? "Bundle · 实验与证据" : warning.section} · {warning.code}
+                {stageSectionLabelZh(warning.section)} · {warning.code}
               </div>)}
             </details>
           </div>
@@ -4233,12 +4252,13 @@ function WorkspaceMain({
       <div className="research-observation-grid" ref={observationSplit.gridRef} style={observationSplit.style} data-timeline-visible={hasTimeline && !showingLiveOverview} data-output-visible={hasOutput && !outputHidden}>
         {snapshot && hasTimeline && !showingLiveOverview ? <div id="research-timeline-panel" className="research-timeline-panel">
           <ResearchTimeline snapshot={snapshot} overview={overview.data} error={overview.error} onRetry={overview.retry} rootConversations={rootConversations}
-            browsingQuestRef={timelineQuestRef} onBrowseQuest={ref => { setTimelineQuestRef(ref); setHistoricalOutput(false); }} historicalConversations={historicalConversations}
+            browsingQuestRef={timelineQuestRef} onBrowseQuest={ref => { setTimelineQuestRef(ref); setHistoricalOutput(false); setHistoricalOverviewTargets([]); }} historicalConversations={historicalConversations}
+            onHistoricalTargetsChange={setHistoricalOverviewTargets}
             onOpenOutput={openOutput} />
         </div> : null}
         {hasTimeline && !showingLiveOverview && hasOutput && !outputHidden && !hidden ? <ObservationResize split={observationSplit} /> : null}
         {hasOutput && !hidden ? <div id="research-output-panel" className="research-output-panel" hidden={outputHidden}>
-          <RootConversations model={historicalOutput ? historicalConversations : rootConversations} connected={connected} polling={Boolean(runtimeStatus.status && !runtimeStatus.error)} targetRetry={historicalOutput ? null : targetRetry}
+          <RootConversations model={historicalOutput ? historicalConversations : rootConversations} connected={connected} polling={Boolean(runtimeStatus.status && !runtimeStatus.error)} targetRetry={historicalOutput ? null : targetRetry} overviewTargets={historicalOutput ? historicalOverviewTargets : allOverviewTargets}
             onReturnCurrent={returnCurrentOutput} onHide={() => { setOutputHidden(true); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[aria-controls="research-output-panel"][aria-expanded="false"]')?.focus()); }} />
         </div> : null}
       </div>
@@ -4329,23 +4349,23 @@ function WorkspaceMain({
             )}
             {snapshot ? (
               <details className="lumen-technical-details">
-                <summary>查看运行详情</summary>
+                <summary>技术详情</summary>
                 <dl>
                   <div><dt>版本</dt><dd>{snapshot.product.version}</dd></div>
-                  <div><dt>Readiness</dt><dd>{snapshot.readiness.status}</dd></div>
+                  <div><dt>整体就绪状态</dt><dd>{snapshot.readiness.status === "ready" ? "正常" : "部分受阻"}</dd></div>
                   {unavailable.map((item) => (
                     <div key={item.capability}><dt>{item.capability}</dt><dd>{item.status}</dd></div>
                   ))}
                   {snapshot.runtime_observability?.inhibitor ? (
                     <>
                       <div>
-                        <dt>Power inhibitor</dt>
+                        <dt>防休眠保护</dt>
                         <dd>
                           {snapshot.runtime_observability.inhibitor.backend} · {snapshot.runtime_observability.inhibitor.status} · {snapshot.runtime_observability.inhibitor.scope}
                         </dd>
                       </div>
                       <div>
-                        <dt>Inhibitor reason</dt>
+                        <dt>保护说明</dt>
                         <dd>{runtimeTypedReason(snapshot.runtime_observability.inhibitor.reason)}</dd>
                       </div>
                       <div>
@@ -4356,7 +4376,7 @@ function WorkspaceMain({
                         )}</dd>
                       </div>
                       <div>
-                        <dt>Durable waiting</dt>
+                        <dt>持久化等待</dt>
                         <dd>{runtimeDurableWaitingSummary(
                           snapshot.runtime_observability.durable_waiting,
                           snapshot.runtime_observability.durable_waiting_count,
@@ -4364,7 +4384,7 @@ function WorkspaceMain({
                         )}</dd>
                       </div>
                       <div>
-                        <dt>中断 / Reconciliation</dt>
+                        <dt>中断与对账</dt>
                         <dd>{runtimeInterruptionSummary(
                           snapshot.runtime_observability.interruptions,
                           snapshot.runtime_observability.interruption_count,
@@ -4376,31 +4396,26 @@ function WorkspaceMain({
                         <dd>{runtimeLogSummary(snapshot.runtime_observability.log)}</dd>
                       </div>
                       <div>
-                        <dt>Telemetry</dt>
+                        <dt>遥测模式</dt>
                         <dd>
-                          {snapshot.runtime_observability.telemetry?.mode === "active" ? "opt-in" : "local-only"} · {snapshot.runtime_observability.telemetry?.mode ?? "unavailable"}
+                          {snapshot.runtime_observability.telemetry?.mode === "active" ? "已启用" : "仅本地"}
                         </dd>
                       </div>
                     </>
                   ) : snapshot.runtime_observability?.status === "unavailable" ? (
-                    <div><dt>Runtime protection</dt><dd>unavailable</dd></div>
+                    <div><dt>运行保护状态</dt><dd>暂不可用</dd></div>
                   ) : null}
                   <div>
-                    <dt>Semantic MCP</dt>
+                    <dt>语义工具网关</dt>
                     <dd>
-                      {snapshot.harnesses.status} · {snapshot.harnesses.gateway?.transport ?? snapshot.harnesses.reason?.code ?? "gateway_unavailable"}
+                      {snapshot.harnesses.status === "ready" ? "已连接" : "暂不可用"} · {snapshot.harnesses.gateway?.transport ?? snapshot.harnesses.reason?.code ?? "未就绪"}
                     </dd>
                   </div>
                   {snapshot.harnesses.adapters.map((adapter) => (
                     <div key={`harness:${adapter.harness_family}`}>
-                      <dt>{adapter.harness_family} Harness</dt>
+                      <dt>{adapter.harness_family} 执行引擎</dt>
                       <dd>
-                        lock {adapter.locked_version} · {adapter.status} · {adapter.capability_profile
-                          ? `profile ${adapter.capability_profile.status}`
-                          : `capability_unavailable · ${adapter.missing_reason?.code ?? adapter.reason?.code ?? "reason_unavailable"}`}
-                        {adapter.provider_operation
-                          ? ` · operation ${adapter.provider_operation.status}${adapter.provider_operation.outcome_code ? `/${adapter.provider_operation.outcome_code}` : ""}`
-                          : ""}
+                        版本 {adapter.locked_version} · {adapter.status}
                       </dd>
                     </div>
                   ))}
@@ -4412,8 +4427,8 @@ function WorkspaceMain({
                   ))}
                   {snapshot.readiness.checks.map((check) => (
                     <div key={check.name}>
-                      <dt>{check.name}</dt>
-                      <dd>{check.status}</dd>
+                      <dt>{stageSectionLabelZh(check.name)}</dt>
+                      <dd>{check.status === "ready" ? "正常" : check.status}{check.reason?.code ? `（${check.reason.code}）` : ""}</dd>
                     </div>
                   ))}
                 </dl>
@@ -4632,7 +4647,11 @@ function DetailedApp() {
             observedAt: activity.observed_at,
           }
     ));
-  }, []);
+    if (/(stage_committed|target_root_committed|target_root_lifecycle_completed|target_root_failed|stage_completion_rejected|target_root_completion_rejected|bundle_report_disposition_recorded)/.test(activity.event_type)) {
+      runtimeStatus.refresh();
+      void recovery.reload();
+    }
+  }, [recovery.reload, runtimeStatus.refresh]);
 
   const streamReady = streamCursor !== null;
   useEffect(() => {

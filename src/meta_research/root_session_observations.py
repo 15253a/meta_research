@@ -133,6 +133,41 @@ class RootSessionObservations:
             "limited": bool(reasons), "reasons": reasons,
         }
 
+    def query_session(self, quest_ref: str, session_ref: str) -> dict:
+        """Resolve one exact root session by ref even when the Quest exceeds the 512-entry index."""
+        _validate_ref(quest_ref, "root_session_quest_not_found")
+        _validate_ref(session_ref, "root_session_not_found")
+        with self.database.read_snapshot() as connection:
+            if connection.execute(text(
+                "SELECT 1 FROM rg_quests WHERE quest_ref=:quest_ref"
+            ), {"quest_ref": quest_ref}).first() is None:
+                raise ValueError("root_session_quest_not_found")
+            row = connection.execute(text(
+                "SELECT quest_ref, cycle_ref, question_ref, stage, epoch, status "
+                "FROM ae_foreground_heads WHERE quest_ref=:quest_ref"
+            ), {"quest_ref": quest_ref}).mappings().first()
+            foreground = None if row is None else dict(row)
+            matches: list[dict] = []
+            for query_fn in (self._stage_sessions, self._target_sessions):
+                matches.extend(query_fn(connection, quest_ref, foreground, session_ref=session_ref))
+        if not matches:
+            try:
+                providers = self._provider_reader().query(quest_ref)
+                matches.extend(
+                    item for item in providers.get("sessions", [])
+                    if item.get("session_ref") == session_ref
+                )
+            except Exception:
+                pass
+        if not matches:
+            raise ValueError("root_session_not_found")
+        return {
+            "schema_ref": "meta-research/root-session/v1",
+            "quest_ref": quest_ref,
+            "observed_at": time.time(),
+            "session": matches[0],
+        }
+
     def research_sessions(self, quest_ref, foreground):
         """Recorder needs current research roots, without the UI's full child and provider index."""
         with self.database.read_snapshot() as db:
@@ -247,9 +282,14 @@ class RootSessionObservations:
             "updated_at": unit["reasoning_checkpoint_recorded_at"] if historical_review else unit["completed_at"] or unit["started_at"],
         }
 
-    def _stage_sessions(self, connection, quest_ref, foreground):
+    def _stage_sessions(self, connection, quest_ref, foreground, *, session_ref=None):
         sessions = []
-        for row in self._stage_rows(connection, quest_ref):
+        rows = (
+            self._stage_rows(connection, quest_ref)
+            if session_ref is None
+            else self._stage_rows(connection, quest_ref, session_ref)
+        )
+        for row in rows:
             row = dict(row)
             session = self._base_session(row, kind="stage", title=_STAGES[row["stage"]], stage=row["stage"], foreground=foreground)
             units = self._stage_units(connection, row)
@@ -505,9 +545,14 @@ class RootSessionObservations:
             **({"terminal_proof_diagnostic": diagnostic} if diagnostic is not None else {}),
         }
 
-    def _target_sessions(self, connection, quest_ref, foreground):
+    def _target_sessions(self, connection, quest_ref, foreground, *, session_ref=None):
         sessions = []
-        for row in self._target_rows(connection, quest_ref):
+        rows = (
+            self._target_rows(connection, quest_ref)
+            if session_ref is None
+            else self._target_rows(connection, quest_ref, session_ref)
+        )
+        for row in rows:
             row = dict(row)
             short_title = f"Target T{int(row['target_ordinal']) + 1}"
             session = self._base_session(row, kind="target", title=f"{short_title} · {row['target_key']}", stage="bundle", foreground=foreground)

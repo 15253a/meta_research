@@ -74,6 +74,18 @@ export async function fetchRootSessions(questRef: string, signal: AbortSignal): 
   return data;
 }
 
+export async function fetchRootSession(questRef: string, sessionRef: string, signal: AbortSignal): Promise<RootSession> {
+  const data = await read<{ schema_ref: string; quest_ref: string; session: RootSession }>(
+    `/api/v1/quests/${encodeURIComponent(questRef)}/root-sessions/${encodeURIComponent(sessionRef)}`,
+    signal,
+  );
+  if (data.schema_ref !== "meta-research/root-session/v1" || data.quest_ref !== questRef
+    || !data.session || data.session.session_ref !== sessionRef
+    || !["stage", "target", "deepfetch", "acquisition"].includes(data.session.kind)
+    || !Array.isArray(data.session.operations)) throw new Error("root_session_identity_invalid");
+  return data.session;
+}
+
 export async function fetchRootOutput(questRef: string, sessionRef: string, operationRef: string, after: number, signal: AbortSignal): Promise<RootOutput> {
   const query = new URLSearchParams({ operation_ref: operationRef, after: String(after), limit: "65536" });
   const data = await read<RootOutput>(`/api/v1/quests/${encodeURIComponent(questRef)}/root-sessions/${encodeURIComponent(sessionRef)}/output?${query}`, signal);

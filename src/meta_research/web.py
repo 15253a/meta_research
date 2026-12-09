@@ -1362,6 +1362,8 @@ def create_app(
             "checks": checks,
         }
 
+    runtime._worker_health_provider = worker_health_status
+
     def public_snapshot(*, include_assets: bool = True, include_history: bool = True) -> dict[str, object]:
         snapshot = runtime.projection.query_snapshot(
             include_assets=include_assets, include_history=include_history,
@@ -1398,6 +1400,16 @@ def create_app(
             ),
             "checks": checks,
         }
+        from meta_research.runtime_status import summarize_health_alerts
+
+        fg = (
+            snapshot.get("research_control", {}).get("foreground")
+            if isinstance(snapshot.get("research_control"), dict)
+            else None
+        )
+        alerts, hard_block = summarize_health_alerts(checks, foreground=fg)
+        snapshot["health_alerts"] = alerts
+        snapshot["hard_block"] = hard_block
         return snapshot
 
     def require_current_collaboration_scope(
@@ -3753,10 +3765,7 @@ def create_app(
         from meta_research.timeline_history import discover_timeline_quests
         return discover_timeline_quests(runtime.owners.research_graph, offset=offset, limit=limit)
 
-    @app.get("/api/v1/research-overview")
-    def query_research_overview(
-        quest_ref: str = Query(min_length=1, max_length=128),
-    ) -> dict[str, object]:
+    def _read_research_overview(quest_ref: str) -> dict[str, object]:
         owners = runtime.owners
         reader = ResearchOverviewReader(
             owners.research_graph,
@@ -3774,6 +3783,18 @@ def create_app(
                 ),
                 detail={"code": error.code},
             ) from error
+
+    @app.get("/api/v1/research-overview")
+    def query_research_overview(
+        quest_ref: str = Query(min_length=1, max_length=128),
+    ) -> dict[str, object]:
+        return _read_research_overview(quest_ref)
+
+    @app.get("/api/v1/quests/{quest_ref}/overview")
+    def query_quest_overview(quest_ref: str) -> dict[str, object]:
+        if not quest_ref or len(quest_ref) > 128:
+            raise HTTPException(status_code=404, detail={"code": "research_overview_quest_not_found"})
+        return _read_research_overview(quest_ref)
 
     @app.get("/api/v1/quests/{quest_ref}/timeline-summaries")
     def query_timeline_summaries(quest_ref: str) -> dict[str, object]:
@@ -3947,6 +3968,13 @@ def create_app(
     def query_root_sessions(quest_ref: str) -> dict[str, object]:
         try:
             return _root_session_reader().query(quest_ref)
+        except ValueError as error:
+            raise _root_session_http_error(error) from error
+
+    @app.get("/api/v1/quests/{quest_ref}/root-sessions/{session_ref}")
+    def query_root_session(quest_ref: str, session_ref: str) -> dict[str, object]:
+        try:
+            return _root_session_reader().query_session(quest_ref, session_ref)
         except ValueError as error:
             raise _root_session_http_error(error) from error
 

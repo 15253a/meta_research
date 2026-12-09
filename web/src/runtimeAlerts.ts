@@ -1,0 +1,224 @@
+export type HealthCheckItem = {
+  name: string;
+  status: string;
+  reason?: { code?: string } | null;
+  parked?: boolean;
+  warning?: string;
+};
+
+export type HealthAlert = {
+  check_name: string;
+  component_label: string;
+  status: string;
+  reason_code: string;
+  reason_zh: string;
+  action_zh: string;
+  parked?: boolean;
+  severity: "hard_block" | "warn";
+};
+
+export type SubmissionRevisionInfo = {
+  scope: string;
+  target_ref: string | null;
+  run_ref: string | null;
+  stage: string;
+  title: string;
+  rejection_count: number;
+  warning_level: string;
+  disposition?: "revising" | "backoff_pending" | "operator_required";
+  operator_required?: boolean;
+  next_retry_at?: string | null;
+  last_code: string;
+  last_reason_zh: string;
+  last_detail_zh?: string | null;
+  rejected_at?: string | null;
+};
+
+const COMPONENT_LABELS: Record<string, string> = {
+  idea_stage: "研究思路调度器",
+  idea_stage_worker: "研究思路调度器",
+  plan_stage: "验证计划调度器",
+  plan_stage_worker: "验证计划调度器",
+  bundle_stage: "实验与证据调度器",
+  bundle_stage_worker: "实验与证据调度器",
+  reasoning_stage: "研究判断调度器",
+  reasoning_stage_worker: "研究判断调度器",
+  target_run_worker: "实验任务执行器",
+  target_runs: "实验任务执行器",
+  target_root_lifecycle: "实验产物结算器",
+  target_root: "实验产物结算器",
+  database: "本地事实数据库",
+  object_store: "产物对象存储",
+  owner_interfaces: "核心账本服务",
+  durable_feed: "事件日志流",
+  projection: "状态投影服务",
+};
+
+const HEALTH_REASON_MAP: Record<string, [string, string]> = {
+  codex_usage_limit: [
+    "模型调用额度已用尽，工作器已暂停推进",
+    "额度恢复后可继续推进，当前会话与研究记录已完整保留",
+  ],
+  codex_contract_failure_detail_code_invalid: [
+    "阶段输出契约校验触发内部异常，工作器已暂停推进",
+    "请检查当前阶段输出与调度日志，修复并重启工作器后继续",
+  ],
+  target_root_artifact_storage_unavailable: [
+    "实验产物入库存储暂不可用",
+    "请检查磁盘空间与产物存储目录权限后重试",
+  ],
+  provider_cutover_in_progress: [
+    "模型服务正在切换中，请稍候片刻",
+    "切换完成后会自动恢复推进",
+  ],
+  provider_unavailable: [
+    "模型服务暂不可达，无法继续推进当前阶段",
+    "请检查模型接口连接、鉴权状态与网络代理配置",
+  ],
+  gateway_unavailable: [
+    "语义工具网关暂不可用",
+    "请检查后台服务健康状态或重启守护进程",
+  ],
+  worker_not_started: [
+    "对应后台工作器尚未启动",
+    "请检查守护进程启动状态并确认工作器已就绪",
+  ],
+  worker_exited: [
+    "对应后台工作器异常退出",
+    "请查看后台错误日志并重启工作器恢复推进",
+  ],
+};
+
+const CORE_INFRA_CHECKS = new Set([
+  "database",
+  "object_store",
+  "owner_interfaces",
+  "durable_feed",
+]);
+
+export function stageSectionLabelZh(section: string): string {
+  const normalized = section.trim().toLowerCase();
+  return COMPONENT_LABELS[normalized] ?? ({
+    idea: "研究思路",
+    plan: "验证计划",
+    bundle: "实验与证据",
+    reasoning: "研究判断",
+  } as Record<string, string>)[normalized] ?? section;
+}
+
+export function matchesWorkerCheck(
+  checkName: string,
+  stage: string | null | undefined,
+  includeTarget = false,
+): boolean {
+  const name = checkName.trim().toLowerCase();
+  const normalizedStage = (stage ?? "").trim().toLowerCase();
+  if (normalizedStage && (name === `${normalizedStage}_stage` || name === `${normalizedStage}_stage_worker`)) {
+    return true;
+  }
+  if (includeTarget || normalizedStage === "bundle") {
+    return ["target_run_worker", "target_runs", "target_root_lifecycle", "target_root"].includes(name);
+  }
+  return false;
+}
+
+export function describeHealthCheckZh(check: HealthCheckItem): HealthAlert {
+  const name = check.name || "worker";
+  const status = check.status || "unavailable";
+  const code = check.reason?.code || status;
+  const component = COMPONENT_LABELS[name] ?? `后台组件（${name}）`;
+  const mapped = HEALTH_REASON_MAP[code];
+  const reasonZh = mapped
+    ? mapped[0]
+    : check.parked
+      ? "工作器因连续异常已暂停自动重试"
+      : status === "stale"
+        ? "状态投影暂时落后于最新事件"
+        : `${component}当前暂不可用，阶段推进受阻`;
+  const actionZh = mapped
+    ? mapped[1]
+    : check.parked
+      ? "请核查失败原因并在修复后恢复推进"
+      : status === "stale"
+        ? "系统会自动追赶同步，若长时间未恢复请刷新页面"
+        : "可展开技术详情查看原因代码并检查后台服务状态";
+  return {
+    check_name: name,
+    component_label: component,
+    status,
+    reason_code: code,
+    reason_zh: reasonZh,
+    action_zh: actionZh,
+    parked: Boolean(check.parked),
+    severity: status === "unavailable" ? "hard_block" : "warn",
+  };
+}
+
+export function findHardBlockAlerts(
+  checks: readonly HealthCheckItem[] | null | undefined,
+  foreground: { stage?: string | null; status?: string | null } | null | undefined,
+  serverAlerts?: readonly HealthAlert[] | null,
+): HealthAlert[] {
+  const stage = foreground?.stage ?? null;
+  const includeTarget = (stage ?? "").toLowerCase() === "bundle";
+  if (Array.isArray(serverAlerts) && serverAlerts.length > 0) {
+    return serverAlerts.filter(
+      alert =>
+        alert.status === "unavailable" &&
+        (matchesWorkerCheck(alert.check_name, stage, includeTarget) || CORE_INFRA_CHECKS.has(alert.check_name)),
+    );
+  }
+  const seen = new Set<string>();
+  const alerts: HealthAlert[] = [];
+  for (const check of checks ?? []) {
+    if (check.status !== "unavailable") continue;
+    if (!matchesWorkerCheck(check.name, stage, includeTarget) && !CORE_INFRA_CHECKS.has(check.name)) {
+      continue;
+    }
+    if (seen.has(check.name)) continue;
+    seen.add(check.name);
+    alerts.push(describeHealthCheckZh(check));
+  }
+  return alerts;
+}
+
+export function formatSubmissionRevisionBanner(
+  revision: SubmissionRevisionInfo | null | undefined,
+): { severity: "warn" | "info"; count: number; text: string; detail: string | null; code: string; operatorRequired: boolean } | null {
+  if (!revision || !Number.isFinite(revision.rejection_count) || revision.rejection_count <= 0) {
+    return null;
+  }
+  const count = Math.floor(revision.rejection_count);
+  const reason = (revision.last_reason_zh || "交卷校验未通过，正在自动修正").trim();
+  const baseDetail = revision.last_detail_zh?.trim() || null;
+  const operatorRequired = Boolean(revision.operator_required || revision.disposition === "operator_required");
+  if (operatorRequired) {
+    const ackHint = "已达连续拒收上限，需在控制台确认解除暂停后继续。";
+    return {
+      severity: "warn",
+      count,
+      text: `交卷连续 ${count} 次未通过，等待人工确认后继续 · 卡点：${reason}`,
+      detail: baseDetail ? `${ackHint}${baseDetail}` : ackHint,
+      code: revision.last_code || "submission_rejected",
+      operatorRequired: true,
+    };
+  }
+  if (revision.disposition === "backoff_pending") {
+    return {
+      severity: count >= 3 || revision.warning_level === "warn" ? "warn" : "info",
+      count,
+      text: `交卷校验未通过（第 ${count} 次，退避等待自动重试）· 卡点：${reason}`,
+      detail: baseDetail,
+      code: revision.last_code || "submission_rejected",
+      operatorRequired: false,
+    };
+  }
+  return {
+    severity: count >= 3 || revision.warning_level === "warn" ? "warn" : "info",
+    count,
+    text: `交卷校验修正中（第 ${count} 次）· 卡点：${reason}`,
+    detail: baseDetail,
+    code: revision.last_code || "submission_rejected",
+    operatorRequired: false,
+  };
+}

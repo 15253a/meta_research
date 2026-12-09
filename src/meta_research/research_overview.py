@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -8,10 +9,171 @@ from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.accepted_research import AcceptedResearchReader
+from meta_research.target_result_summary import project_target_display_summary
 
 
 STAGES = ("idea", "plan", "bundle", "reasoning")
 SCHEMA = "meta-research/research-overview/v1"
+
+_REASONING_DISPOSITION_LABELS: dict[str, str] = {
+    "affirmed": "已证实",
+    "supported": "已证实",
+    "answered": "已形成回答",
+    "denied": "已否定",
+    "refuted": "已否定",
+    "uncertain": "不确定",
+    "inconclusive": "不确定",
+    "insufficient_evidence": "证据不足",
+    "insufficient": "证据不足",
+}
+
+_TRANSITION_KIND_LABELS: dict[str, str] = {
+    "next_cycle_proposal": "建议进入下一轮",
+    "candidate_completion": "达到结题候选条件",
+    "autonomous_scope": "建议衍生子问题",
+    "replan_required": "需要调整方案",
+}
+
+
+def _trim_text(value: object, max_chars: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) <= max_chars:
+        return stripped
+    return stripped[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _extract_idea_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
+    latest = next(
+        (item for item in reversed(artifacts) if item.get("status") == "accepted" and isinstance(item.get("content"), dict)),
+        None,
+    )
+    if latest is None:
+        return {"candidates": [], "recommendation": None}
+    content = latest["content"]
+    candidates: list[dict[str, Any]] = []
+    raw_candidates = content.get("candidates")
+    if isinstance(raw_candidates, list):
+        for idx, item in enumerate(raw_candidates[:12], start=1):
+            if not isinstance(item, dict):
+                continue
+            title = (
+                _trim_text(item.get("title"), 140)
+                or _trim_text(item.get("direction"), 140)
+                or _trim_text(item.get("candidate_key"), 120)
+                or f"候选方向 {idx}"
+            )
+            summary = (
+                _trim_text(item.get("summary"), 240)
+                or _trim_text(item.get("rationale"), 240)
+                or None
+            )
+            candidates.append({
+                "candidate_key": str(item.get("candidate_key") or f"C{idx}"),
+                "title": title,
+                "summary": summary,
+            })
+    rec = content.get("recommendation")
+    recommendation = _trim_text(rec.get("note"), 260) if isinstance(rec, dict) else None
+    return {"candidates": candidates, "recommendation": recommendation}
+
+
+def _extract_metric_keys_from_brief(brief: dict[str, Any]) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def add_key(val: object) -> None:
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned and cleaned not in seen and len(cleaned) <= 64:
+                seen.add(cleaned)
+                keys.append(cleaned)
+
+    for field in ("metric_keys", "target_metrics", "evaluation_metrics", "primary_metrics", "metrics"):
+        raw = brief.get(field)
+        if isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, str):
+                    add_key(entry)
+                elif isinstance(entry, dict):
+                    add_key(entry.get("key") or entry.get("name") or entry.get("metric"))
+        elif isinstance(raw, dict):
+            for k in raw:
+                add_key(k)
+    proto = brief.get("evaluation_protocol")
+    if isinstance(proto, dict):
+        for field in ("metric_keys", "metrics", "primary_metrics"):
+            raw = proto.get(field)
+            if isinstance(raw, list):
+                for entry in raw:
+                    add_key(entry if isinstance(entry, str) else (entry.get("key") if isinstance(entry, dict) else None))
+    return keys[:12]
+
+
+def _extract_plan_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
+    latest = next(
+        (item for item in reversed(artifacts) if item.get("status") == "accepted" and isinstance(item.get("content"), dict)),
+        None,
+    )
+    if latest is None:
+        return {"experiment_briefs": [], "bundle_disposition": None}
+    content = latest["content"]
+    briefs: list[dict[str, Any]] = []
+    raw_briefs = content.get("experiment_briefs")
+    if isinstance(raw_briefs, list):
+        for idx, item in enumerate(raw_briefs[:16], start=1):
+            if not isinstance(item, dict):
+                continue
+            exp_key = str(item.get("experiment_key") or f"E{idx}")
+            title = _trim_text(item.get("title"), 140) or _trim_text(item.get("goal"), 140) or exp_key
+            goal = _trim_text(item.get("goal"), 240)
+            briefs.append({
+                "experiment_key": exp_key,
+                "title": title,
+                "goal": goal,
+                "metric_keys": _extract_metric_keys_from_brief(item),
+            })
+    disp = content.get("bundle_disposition")
+    return {
+        "experiment_briefs": briefs,
+        "bundle_disposition": str(disp) if isinstance(disp, str) and disp else None,
+    }
+
+
+def _extract_reasoning_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
+    latest = next(
+        (item for item in reversed(artifacts) if item.get("status") == "accepted" and isinstance(item.get("content"), dict)),
+        None,
+    )
+    if latest is None:
+        return {
+            "disposition": None,
+            "disposition_label": None,
+            "claim": None,
+            "cycle_impact": None,
+            "transition_kind": None,
+            "transition_label": None,
+        }
+    content = latest["content"]
+    disp = content.get("disposition") if isinstance(content.get("disposition"), str) else None
+    synthesis = content.get("research_synthesis")
+    cycle_block = synthesis.get("cycle") if isinstance(synthesis, dict) else None
+    cycle_impact = _trim_text(cycle_block.get("impact"), 320) if isinstance(cycle_block, dict) else None
+    claim = _trim_text(content.get("claim"), 320)
+    transition = latest.get("transition") if isinstance(latest.get("transition"), dict) else {}
+    t_kind = transition.get("transition_kind") or transition.get("kind")
+    t_kind_str = str(t_kind) if isinstance(t_kind, str) and t_kind else None
+    return {
+        "disposition": disp,
+        "disposition_label": _REASONING_DISPOSITION_LABELS.get(disp, disp) if disp else None,
+        "claim": claim,
+        "cycle_impact": cycle_impact,
+        "transition_kind": t_kind_str,
+        "transition_label": _TRANSITION_KIND_LABELS.get(t_kind_str, t_kind_str) if t_kind_str else None,
+    }
 
 
 class ResearchOverviewReader(AcceptedResearchReader):
@@ -137,6 +299,8 @@ class ResearchOverviewReader(AcceptedResearchReader):
         limited = False
         # Owner order is created_at, cycle_ref; do not use foreground epoch or
         # question-tree order as a cycle number, including revisited questions.
+        targets_by_cycle = self._query_cycle_targets(quest_ref)
+        stage_sessions_by_cycle = self._query_cycle_stage_sessions(quest_ref)
         for ordinal, cycle in enumerate(
             self._advancement_engine.query_quest_stage_history_display(quest_ref), 1
         ):
@@ -172,6 +336,11 @@ class ResearchOverviewReader(AcceptedResearchReader):
                 "question_ref": cycle.question_ref,
                 "ordinal": ordinal,
                 "stages": stages,
+                "idea": _extract_idea_skeleton(stages["idea"]),
+                "plan": _extract_plan_skeleton(stages["plan"]),
+                "targets": targets_by_cycle.get(cycle.cycle_ref, []),
+                "reasoning": _extract_reasoning_skeleton(stages["reasoning"]),
+                "stage_sessions": stage_sessions_by_cycle.get(cycle.cycle_ref, {}),
             })
         current = next((item for item in cycles if item["cycle_ref"] == cycle_ref), None)
         if foreground is not None and (
@@ -196,6 +365,238 @@ class ResearchOverviewReader(AcceptedResearchReader):
         # Equality/ETag-like identity contains only this exact read cut.
         payload["projection_hash"] = canonical_hash(payload)
         return payload
+
+    def _query_cycle_stage_sessions(self, quest_ref: str) -> dict[str, dict[str, str]]:
+        """Batch-read latest stage root_session_ref per (cycle_ref, stage) for persistent drilldown."""
+        db = getattr(self._research_graph, "_database", None)
+        if db is None:
+            return {}
+        with db.read() as connection:
+            tables = {
+                str(r[0])
+                for r in connection.execute(
+                    text(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name IN ('ar_stage_runs', 'ae_stage_run_requests')"
+                    )
+                ).all()
+            }
+            if not {"ar_stage_runs", "ae_stage_run_requests"} <= tables:
+                return {}
+            rows = connection.execute(
+                text(
+                    "SELECT r.cycle_ref, r.stage, r.root_session_ref "
+                    "FROM ar_stage_runs r "
+                    "JOIN ae_stage_run_requests q ON q.request_ref = r.request_ref "
+                    "WHERE q.quest_ref = :quest AND r.root_session_ref IS NOT NULL "
+                    "ORDER BY r.created_at ASC, r.run_ref ASC"
+                ),
+                {"quest": quest_ref},
+            ).mappings().all()
+        by_cycle: dict[str, dict[str, str]] = defaultdict(dict)
+        for row in rows:
+            stage = str(row["stage"] or "").lower()
+            if stage in STAGES and row["root_session_ref"]:
+                by_cycle[str(row["cycle_ref"])][stage] = str(row["root_session_ref"])
+        return dict(by_cycle)
+
+    def _query_cycle_targets(self, quest_ref: str) -> dict[str, list[dict[str, Any]]]:
+        """Batch-project persistent Target cards & exact string metrics across ALL cycles of a Quest.
+
+        Strictly scoped to `quest_ref` (cross-Quest isolated) and reuses
+        `target_result_summary.project_target_display_summary` as the single source of truth.
+        """
+        db = getattr(self._research_graph, "_database", None)
+        if db is None:
+            return {}
+        with db.read() as connection:
+            tables = {
+                str(r[0])
+                for r in connection.execute(
+                    text(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name IN ("
+                        "'rg_targets','rg_target_graphs','rg_target_commits','ae_cycles',"
+                        "'ar_target_launches','ar_target_root_lifecycles',"
+                        "'ar_target_handoff_manifests','ar_target_work_notices'"
+                        ")"
+                    )
+                ).all()
+            }
+            if not {"rg_targets", "rg_target_graphs", "ae_cycles"} <= tables:
+                return {}
+            target_rows = connection.execute(
+                text(
+                    "SELECT t.target_ref, t.target_key, t.ordinal, g.cycle_ref, c.question_ref "
+                    "FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "JOIN ae_cycles c ON c.cycle_ref = g.cycle_ref "
+                    "WHERE g.quest_ref = :quest AND c.quest_ref = :quest "
+                    "ORDER BY c.created_at ASC, t.ordinal ASC, t.target_ref ASC"
+                ),
+                {"quest": quest_ref},
+            ).mappings().all()
+            if not target_rows:
+                return {}
+
+            commits_by_target: dict[str, dict[str, Any]] = {}
+            if "rg_target_commits" in tables:
+                for row in connection.execute(
+                    text(
+                        "SELECT tc.target_ref, tc.commit_ref, tc.target_run_ref, tc.result_disposition "
+                        "FROM rg_target_commits tc "
+                        "JOIN rg_targets t ON t.target_ref = tc.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "WHERE g.quest_ref = :quest"
+                    ),
+                    {"quest": quest_ref},
+                ).mappings().all():
+                    commits_by_target[str(row["target_ref"])] = dict(row)
+
+            launches_by_target: dict[str, dict[str, Any]] = {}
+            if "ar_target_launches" in tables:
+                for row in connection.execute(
+                    text(
+                        "SELECT target_ref, target_run_ref, root_session_ref, status "
+                        "FROM ar_target_launches WHERE quest_ref = :quest "
+                        "ORDER BY launch_ref ASC"
+                    ),
+                    {"quest": quest_ref},
+                ).mappings().all():
+                    launches_by_target[str(row["target_ref"])] = dict(row)
+
+            lifecycles_by_target: dict[str, dict[str, Any]] = {}
+            if "ar_target_root_lifecycles" in tables and "ar_target_launches" in tables:
+                for row in connection.execute(
+                    text(
+                        "SELECT r.target_ref, r.target_run_ref, r.root_session_ref, r.status, r.cancel_reason "
+                        "FROM ar_target_root_lifecycles r "
+                        "JOIN ar_target_launches l ON l.launch_ref = r.launch_ref "
+                        "WHERE l.quest_ref = :quest "
+                        "ORDER BY r.created_at ASC, r.lifecycle_ref ASC"
+                    ),
+                    {"quest": quest_ref},
+                ).mappings().all():
+                    lifecycles_by_target[str(row["target_ref"])] = dict(row)
+
+            handoffs_by_target: dict[str, dict[str, Any]] = {}
+            if "ar_target_handoff_manifests" in tables:
+                for row in connection.execute(
+                    text(
+                        "SELECT hm.target_ref, hm.handoff_json, hm.semantic_barrier_fact_ref "
+                        "FROM ar_target_handoff_manifests hm "
+                        "JOIN rg_targets t ON t.target_ref = hm.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "WHERE g.quest_ref = :quest"
+                    ),
+                    {"quest": quest_ref},
+                ).mappings().all():
+                    handoffs_by_target[str(row["target_ref"])] = dict(row)
+
+            by_cycle: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in target_rows:
+                target_ref = str(row["target_ref"])
+                cycle_ref = str(row["cycle_ref"])
+                question_ref = str(row["question_ref"])
+                commit_info = commits_by_target.get(target_ref)
+                lifecycle_info = lifecycles_by_target.get(target_ref)
+                launch_info = launches_by_target.get(target_ref)
+                handoff_info = handoffs_by_target.get(target_ref)
+
+                commit_ref = str(commit_info["commit_ref"]) if commit_info and commit_info.get("commit_ref") else None
+                target_run_ref = (
+                    (str(commit_info["target_run_ref"]) if commit_info and commit_info.get("target_run_ref") else None)
+                    or (str(lifecycle_info["target_run_ref"]) if lifecycle_info and lifecycle_info.get("target_run_ref") else None)
+                    or (str(launch_info["target_run_ref"]) if launch_info and launch_info.get("target_run_ref") else None)
+                )
+                root_session_ref = (
+                    (str(lifecycle_info["root_session_ref"]) if lifecycle_info and lifecycle_info.get("root_session_ref") else None)
+                    or (str(launch_info["root_session_ref"]) if launch_info and launch_info.get("root_session_ref") else None)
+                )
+
+                blocker: dict[str, str] | None = None
+                if handoff_info is not None and commit_ref is None:
+                    term_kind = None
+                    term_summary = None
+                    try:
+                        parsed_ho = json.loads(str(handoff_info.get("handoff_json") or "{}"))
+                        term = parsed_ho.get("terminal") if isinstance(parsed_ho, dict) else None
+                        if isinstance(term, dict):
+                            term_kind = term.get("kind")
+                            term_summary = _trim_text(term.get("summary") or term.get("reason"), 200)
+                    except (TypeError, ValueError):
+                        pass
+                    if handoff_info.get("semantic_barrier_fact_ref") or term_kind == "semantic_barrier":
+                        blocker = {
+                            "code": "semantic_barrier",
+                            "summary_zh": term_summary or "遇到科学或数据障碍，需调整方案",
+                        }
+                    elif term_kind == "goal_work_disposition":
+                        blocker = {
+                            "code": "goal_work_disposition",
+                            "summary_zh": term_summary or "已按研究目标调整停机",
+                        }
+
+                lc_status = str(lifecycle_info.get("status") or "").lower() if lifecycle_info else ""
+                if commit_ref is not None:
+                    status = "committed"
+                elif blocker is not None:
+                    status = "blocked"
+                elif lc_status in {"running", "finalizing"}:
+                    status = "running"
+                elif lc_status in {"failed", "interrupted"}:
+                    status = "failed"
+                elif lc_status == "cancelled":
+                    status = "cancelled"
+                elif lc_status == "completed":
+                    status = "completed"
+                elif launch_info is not None:
+                    status = str(launch_info.get("status") or "pending")
+                else:
+                    status = "pending"
+
+                display: dict[str, Any] = {}
+                if commit_ref is not None:
+                    display = project_target_display_summary(
+                        self._research_graph,
+                        target_ref=target_ref,
+                        commit_ref=commit_ref,
+                        note_max_chars=480,
+                        connection=connection,
+                    )
+
+                by_cycle[cycle_ref].append({
+                    "target_ref": target_ref,
+                    "target_key": str(row["target_key"]),
+                    "ordinal": int(row["ordinal"]) if row["ordinal"] is not None else len(by_cycle[cycle_ref]) + 1,
+                    "status": status,
+                    "commit_ref": commit_ref,
+                    "target_run_ref": target_run_ref,
+                    "root_session_ref": root_session_ref,
+                    "result_disposition": display.get("result_disposition") or (
+                        str(commit_info["result_disposition"])
+                        if commit_info and commit_info.get("result_disposition")
+                        else None
+                    ),
+                    "metrics_rows": display.get("metrics_rows", []),
+                    "metrics_rows_total": int(display.get("metrics_rows_total", 0)),
+                    "metrics_rows_truncated": bool(display.get("metrics_rows_truncated", False)),
+                    "research_note_excerpt": display.get("research_note_excerpt"),
+                    "notes": display.get("notes"),
+                    "summary": display.get("summary"),
+                    "blocker": blocker,
+                    "drilldown": {
+                        "cycle_ref": cycle_ref,
+                        "question_ref": question_ref,
+                        "target_ref": target_ref,
+                        "run_ref": target_run_ref,
+                        "session_ref": root_session_ref,
+                        "research_note_version_ref": display.get("research_note_version_ref"),
+                        "research_note_entry_path": display.get("research_note_entry_path"),
+                        "result_asset_version_ref": display.get("result_asset_version_ref"),
+                    },
+                })
+        return dict(by_cycle)
 
     def _stage_value(self, request: Any, commit: Any) -> dict[str, Any]:
         """Display the accepted text; retain its local identity and custody checks."""

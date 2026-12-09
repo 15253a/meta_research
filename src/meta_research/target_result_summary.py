@@ -6,8 +6,15 @@ Serves Bundle (`bundle_source_projection`, `bundle_batch_view`), Reasoning
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from copy import deepcopy
+from decimal import Decimal, InvalidOperation
+import hashlib
 import json
+from json.decoder import scanstring
+import math
+import re
+import threading
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -24,6 +31,33 @@ DEFAULT_NOTE_MAX_CHARS = 2000
 DEFAULT_MAX_CANDIDATES_PER_KIND = 20
 _COMPACT_MAX_UTF8_BYTES = 4096
 _NON_EXECUTED_STATUSES = frozenset({"blocked", "cancelled", "not_executed"})
+_MAX_RAW_RESULT_ASSET_BYTES = 4 * 1024 * 1024
+_DISPLAY_SUMMARY_CACHE_MAX = 512
+_DISPLAY_SUMMARY_CACHE: OrderedDict[tuple[object, ...], dict[str, object]] = OrderedDict()
+_DISPLAY_SUMMARY_CACHE_LOCK = threading.Lock()
+
+
+def _db_cache_identity(database: Any) -> tuple[int, str]:
+    engine = getattr(database, "_engine", None)
+    url = str(getattr(engine, "url", "")) if engine is not None else ""
+    return (id(database), url)
+
+
+def _display_cache_get(key: tuple[object, ...]) -> dict[str, object] | None:
+    with _DISPLAY_SUMMARY_CACHE_LOCK:
+        cached = _DISPLAY_SUMMARY_CACHE.get(key)
+        if cached is None:
+            return None
+        _DISPLAY_SUMMARY_CACHE.move_to_end(key)
+        return deepcopy(cached)
+
+
+def _display_cache_put(key: tuple[object, ...], value: dict[str, object]) -> None:
+    with _DISPLAY_SUMMARY_CACHE_LOCK:
+        _DISPLAY_SUMMARY_CACHE[key] = deepcopy(value)
+        _DISPLAY_SUMMARY_CACHE.move_to_end(key)
+        while len(_DISPLAY_SUMMARY_CACHE) > _DISPLAY_SUMMARY_CACHE_MAX:
+            _DISPLAY_SUMMARY_CACHE.popitem(last=False)
 
 
 def _canonical_bytes(value: object) -> int:
@@ -59,6 +93,397 @@ def _bound_metric_value(value: object, *, max_bytes: int) -> object:
         return deepcopy(value)
     preview = raw[: max(1, max_bytes - 3)].decode("utf-8", errors="ignore").rstrip() + "…"
     return {"truncated": True, "preview": preview, "source_utf8_bytes": len(raw)}
+
+
+def _bound_utf8_text(text_value: str, *, max_bytes: int) -> str:
+    raw = text_value.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text_value
+    return raw[: max(1, max_bytes - 3)].decode("utf-8", errors="ignore").rstrip() + "…"
+
+
+def _value_to_exact_text(value: object, *, max_bytes: int = 256) -> str:
+    """Format a pre-parsed or raw-token metric value as an exact display string without float rounding."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return _bound_utf8_text(value, max_bytes=max_bytes)
+    if isinstance(value, (int, float)):
+        return str(value)
+    serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _bound_utf8_text(serialized, max_bytes=max_bytes)
+
+
+_JSON_WS_RE = re.compile(r"[ \t\n\r]*")
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
+def _skip_ws(raw: str, idx: int) -> int:
+    match = _JSON_WS_RE.match(raw, idx)
+    return match.end() if match is not None else idx
+
+
+def _parse_raw_json_value(
+    raw: str, idx: int, *, top_level: bool = False
+) -> tuple[str, int]:
+    """Compact one raw JSON value starting at `idx`, preserving numeric tokens verbatim.
+
+    Unlike `json.loads(..., parse_float=str)`, numbers inside arrays and objects stay
+    unquoted JSON numbers (e.g. `[1,2.5]`, `{"lo":0.3340}`) while scalar strings at
+    top level return their decoded text.
+    """
+    idx = _skip_ws(raw, idx)
+    if idx >= len(raw):
+        raise ValueError("unexpected_eof")
+    ch = raw[idx]
+    if ch == '"':
+        decoded, end = scanstring(raw, idx + 1)
+        return (decoded if top_level else raw[idx:end]), end
+    if ch == "[":
+        idx = _skip_ws(raw, idx + 1)
+        items: list[str] = []
+        if idx < len(raw) and raw[idx] == "]":
+            return "[]", idx + 1
+        while True:
+            item_raw, idx = _parse_raw_json_value(raw, idx, top_level=False)
+            items.append(item_raw)
+            idx = _skip_ws(raw, idx)
+            if idx >= len(raw):
+                raise ValueError("unterminated_array")
+            if raw[idx] == "]":
+                return "[" + ",".join(items) + "]", idx + 1
+            if raw[idx] != ",":
+                raise ValueError("expected_comma_in_array")
+            idx += 1
+    if ch == "{":
+        idx = _skip_ws(raw, idx + 1)
+        pairs: list[str] = []
+        if idx < len(raw) and raw[idx] == "}":
+            return "{}", idx + 1
+        while True:
+            idx = _skip_ws(raw, idx)
+            if idx >= len(raw) or raw[idx] != '"':
+                raise ValueError("expected_object_key")
+            key_start = idx
+            _, idx = scanstring(raw, idx + 1)
+            key_raw = raw[key_start:idx]
+            idx = _skip_ws(raw, idx)
+            if idx >= len(raw) or raw[idx] != ":":
+                raise ValueError("expected_colon")
+            val_raw, idx = _parse_raw_json_value(raw, idx + 1, top_level=False)
+            pairs.append(f"{key_raw}:{val_raw}")
+            idx = _skip_ws(raw, idx)
+            if idx >= len(raw):
+                raise ValueError("unterminated_object")
+            if raw[idx] == "}":
+                return "{" + ",".join(pairs) + "}", idx + 1
+            if raw[idx] != ",":
+                raise ValueError("expected_comma_in_object")
+            idx += 1
+    if raw.startswith("true", idx):
+        return "true", idx + 4
+    if raw.startswith("false", idx):
+        return "false", idx + 5
+    if raw.startswith("null", idx):
+        return "null", idx + 4
+    num_match = _JSON_NUMBER_RE.match(raw, idx)
+    if num_match is not None:
+        return num_match.group(0), num_match.end()
+    raise ValueError("invalid_json_token")
+
+
+def _extract_raw_json_object_entries(
+    raw: str, idx: int = 0
+) -> tuple[list[tuple[str, str, int, int]], int]:
+    """Parse a raw JSON object into ordered `(decoded_key, raw_display_val, val_start, val_end)`."""
+    idx = _skip_ws(raw, idx)
+    if idx >= len(raw) or raw[idx] != "{":
+        raise ValueError("expected_object")
+    idx = _skip_ws(raw, idx + 1)
+    entries: list[tuple[str, str, int, int]] = []
+    if idx < len(raw) and raw[idx] == "}":
+        return entries, idx + 1
+    while True:
+        idx = _skip_ws(raw, idx)
+        if idx >= len(raw) or raw[idx] != '"':
+            raise ValueError("expected_object_key")
+        key, idx = scanstring(raw, idx + 1)
+        idx = _skip_ws(raw, idx)
+        if idx >= len(raw) or raw[idx] != ":":
+            raise ValueError("expected_colon")
+        val_start = _skip_ws(raw, idx + 1)
+        val_display, val_end = _parse_raw_json_value(raw, val_start, top_level=True)
+        entries.append((key, val_display, val_start, val_end))
+        idx = _skip_ws(raw, val_end)
+        if idx >= len(raw):
+            raise ValueError("unterminated_object")
+        if raw[idx] == "}":
+            return entries, idx + 1
+        if raw[idx] != ",":
+            raise ValueError("expected_comma")
+        idx += 1
+
+
+def _extract_raw_json_array_spans(raw: str, idx: int) -> tuple[list[tuple[int, int]], int]:
+    """Return `(start, end)` character spans for each element of a raw JSON array."""
+    idx = _skip_ws(raw, idx)
+    if idx >= len(raw) or raw[idx] != "[":
+        raise ValueError("expected_array")
+    idx = _skip_ws(raw, idx + 1)
+    spans: list[tuple[int, int]] = []
+    if idx < len(raw) and raw[idx] == "]":
+        return spans, idx + 1
+    while True:
+        elem_start = _skip_ws(raw, idx)
+        _, elem_end = _parse_raw_json_value(raw, elem_start, top_level=False)
+        spans.append((elem_start, elem_end))
+        idx = _skip_ws(raw, elem_end)
+        if idx >= len(raw):
+            raise ValueError("unterminated_array")
+        if raw[idx] == "]":
+            return spans, idx + 1
+        if raw[idx] != ",":
+            raise ValueError("expected_comma")
+        idx += 1
+
+
+def _tokens_represent_same_value(raw_token: str, stored_token: str) -> bool:
+    """Return True when a verified raw JSON token represents the same value as a stored token.
+
+    Handles trailing zeros (`0.3340` vs `0.334`), IEEE-754 float64 rounding of long decimals
+    (`0.12345678901234567890` vs `0.12345678901234568`), scientific notation, large integers,
+    and structured JSON arrays/objects (`[1,2.50]` vs `[1,2.5]`).
+    """
+    if raw_token == stored_token:
+        return True
+    try:
+        dec_raw = Decimal(raw_token)
+        dec_stored = Decimal(stored_token)
+        if dec_raw == dec_stored:
+            return True
+        f_raw = float(dec_raw)
+        f_stored = float(dec_stored)
+        if math.isfinite(f_raw) and math.isfinite(f_stored) and f_raw == f_stored:
+            return True
+        return False
+    except (InvalidOperation, ValueError, OverflowError):
+        pass
+    if (
+        (raw_token.startswith("[") and stored_token.startswith("["))
+        or (raw_token.startswith("{") and stored_token.startswith("{"))
+    ):
+        try:
+            return json.loads(raw_token) == json.loads(stored_token)
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _extract_raw_result_metric_tokens(
+    raw_result_document_json: str | None,
+    *,
+    max_value_bytes: int = 256,
+) -> dict[tuple[str, str], dict[str, str]]:
+    """Extract exact raw JSON tokens for each `(run_key, attempt_key)` evaluation metric."""
+    if not isinstance(raw_result_document_json, str) or not raw_result_document_json.strip():
+        return {}
+    try:
+        top_entries, _ = _extract_raw_json_object_entries(raw_result_document_json)
+    except ValueError:
+        return {}
+    formal_runs_span = next(
+        ((vs, ve) for k, _vd, vs, ve in top_entries if k == "formal_runs"),
+        None,
+    )
+    if formal_runs_span is None:
+        return {}
+    try:
+        run_spans, _ = _extract_raw_json_array_spans(raw_result_document_json, formal_runs_span[0])
+    except ValueError:
+        return {}
+    tokens: dict[tuple[str, str], dict[str, str]] = {}
+    for run_start, _run_end in run_spans:
+        try:
+            run_entries, _ = _extract_raw_json_object_entries(raw_result_document_json, run_start)
+        except ValueError:
+            continue
+        run_key: str | None = None
+        evals_start: int | None = None
+        for k, vd, vs, _ve in run_entries:
+            if k == "run_key" and raw_result_document_json[vs : vs + 1] == '"' and vd.strip():
+                run_key = vd.strip()
+            elif k == "evaluations":
+                evals_start = vs
+        if not run_key or evals_start is None:
+            continue
+        try:
+            eval_spans, _ = _extract_raw_json_array_spans(raw_result_document_json, evals_start)
+        except ValueError:
+            continue
+        for eval_start, _eval_end in eval_spans:
+            try:
+                eval_entries, _ = _extract_raw_json_object_entries(
+                    raw_result_document_json, eval_start
+                )
+            except ValueError:
+                continue
+            attempt_key: str | None = None
+            metrics_start: int | None = None
+            for k, vd, vs, _ve in eval_entries:
+                if k == "attempt_key" and raw_result_document_json[vs : vs + 1] == '"' and vd.strip():
+                    attempt_key = vd.strip()
+                elif k == "metrics":
+                    metrics_start = vs
+            if not attempt_key or metrics_start is None:
+                continue
+            try:
+                metric_entries, _ = _extract_raw_json_object_entries(
+                    raw_result_document_json, metrics_start
+                )
+            except ValueError:
+                continue
+            tokens[(run_key, attempt_key)] = {
+                k: _bound_utf8_text(vd, max_bytes=max_value_bytes)
+                for k, vd, _vs, _ve in metric_entries
+            }
+    return tokens
+
+
+def _extract_exact_metric_pairs(
+    raw_metrics_json: str | None,
+    *,
+    fallback_dict: dict[str, object] | None = None,
+    raw_result_tokens: dict[str, str] | None = None,
+    max_keys: int = 64,
+    max_value_bytes: int = 256,
+) -> list[dict[str, str]]:
+    """Return ordered `[{key, value_text}]` preserving exact raw JSON tokens without float rounding."""
+    ordered_items: list[tuple[str, str]] = []
+    if isinstance(raw_metrics_json, str) and raw_metrics_json.strip():
+        try:
+            raw_entries, _ = _extract_raw_json_object_entries(raw_metrics_json)
+            for key, val_display, _vs, _ve in raw_entries[:max_keys]:
+                ordered_items.append((key, _bound_utf8_text(val_display, max_bytes=max_value_bytes)))
+        except ValueError:
+            ordered_items = []
+    if not ordered_items and isinstance(fallback_dict, dict):
+        for key, val in list(fallback_dict.items())[:max_keys]:
+            ordered_items.append((str(key), _value_to_exact_text(val, max_bytes=max_value_bytes)))
+    pairs: list[dict[str, str]] = []
+    for key_str, value_text in ordered_items:
+        if raw_result_tokens and key_str in raw_result_tokens:
+            candidate = raw_result_tokens[key_str]
+            if _tokens_represent_same_value(candidate, value_text):
+                value_text = candidate
+        pairs.append({"key": key_str, "value_text": value_text})
+    return pairs
+
+
+def _read_immutable_result_asset_text(manifest_reader: Any, manifest: Any) -> str | None:
+    """Read hash-verified raw UTF-8 JSON bytes of the immutable `role == 'result'` asset."""
+    asset_memory = getattr(manifest_reader, "_asset_memory", None)
+    if asset_memory is None or manifest is None:
+        return None
+    result_entry = next(
+        (
+            entry
+            for entry in (getattr(manifest, "entries", ()) or ())
+            if getattr(entry, "role", None) == "result"
+            and getattr(entry, "artifact_kind", None) == "file"
+        ),
+        None,
+    )
+    if result_entry is None:
+        return None
+    byte_count = getattr(result_entry, "byte_count", None)
+    if isinstance(byte_count, int) and byte_count > _MAX_RAW_RESULT_ASSET_BYTES:
+        return None
+    binding = getattr(result_entry, "binding", None)
+    version_ref = getattr(binding, "version_ref", None)
+    expected_hash = getattr(binding, "content_hash", None)
+    if not isinstance(version_ref, str) or not version_ref:
+        return None
+    try:
+        read_text = getattr(asset_memory, "read_asset_entry_text", None)
+        describe = getattr(asset_memory, "describe_asset_export", None)
+        if callable(read_text) and callable(describe):
+            desc = describe(version_ref)
+            desc_size = getattr(desc, "byte_count", None)
+            if (
+                getattr(desc, "kind", None) == "file"
+                and (not expected_hash or getattr(desc, "content_hash", None) == expected_hash)
+                and (not isinstance(desc_size, int) or desc_size <= _MAX_RAW_RESULT_ASSET_BYTES)
+            ):
+                body = read_text(version_ref, entry_path=None)
+                if isinstance(body, str) and (
+                    not expected_hash
+                    or hashlib.sha256(body.encode("utf-8")).hexdigest() == expected_hash
+                ):
+                    return body
+        materialize = getattr(asset_memory, "materialize_asset", None)
+        if callable(materialize):
+            raw = materialize(version_ref).content
+            if isinstance(raw, (bytes, bytearray)) and len(raw) <= _MAX_RAW_RESULT_ASSET_BYTES:
+                if not expected_hash or hashlib.sha256(raw).hexdigest() == expected_hash:
+                    return raw.decode("utf-8")
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_method_label(
+    *,
+    run_key: str | None,
+    attempt_key: str | None,
+    recipe_json: str | None,
+    forward_contract_json: str | None,
+    doc_run: dict[str, object] | None,
+) -> str:
+    """Resolve a human-readable method/variant label deterministically from immutable records."""
+    candidates: list[str] = []
+    if isinstance(doc_run, dict):
+        for field in ("method_label", "label", "variant_label"):
+            val = _trim_text(doc_run.get(field), 120)
+            if val:
+                candidates.append(val)
+        vr = doc_run.get("variant_recipe")
+        if isinstance(vr, dict):
+            for field in ("variant_key", "label", "name", "method_key"):
+                val = _trim_text(vr.get(field), 120)
+                if val:
+                    candidates.append(val)
+    if isinstance(recipe_json, str) and recipe_json.strip():
+        try:
+            recipe = json.loads(recipe_json)
+        except (TypeError, ValueError):
+            recipe = None
+        if isinstance(recipe, dict):
+            for field in ("variant_key", "label", "name", "method_key"):
+                val = _trim_text(recipe.get(field), 120)
+                if val:
+                    candidates.append(val)
+    if isinstance(forward_contract_json, str) and forward_contract_json.strip():
+        try:
+            fc = json.loads(forward_contract_json)
+        except (TypeError, ValueError):
+            fc = None
+        if isinstance(fc, dict):
+            mk = _trim_text(fc.get("method_key") or fc.get("baseline_key") or fc.get("name"), 100)
+            mv = _trim_text(fc.get("method_version"), 40)
+            if mk and mv:
+                candidates.append(f"{mk} ({mv})")
+            elif mk:
+                candidates.append(mk)
+    if attempt_key and attempt_key not in {"primary", "default"}:
+        if run_key and run_key != attempt_key:
+            candidates.append(attempt_key)
+        else:
+            candidates.append(attempt_key)
+    if run_key:
+        candidates.append(run_key)
+    return candidates[0] if candidates else (attempt_key or "未命名运行")
 
 
 def _bound_metrics_dict(metrics: dict[str, object], *, max_value_bytes: int, max_keys: int = 64) -> dict[str, object]:
@@ -206,11 +631,23 @@ def _query_immutable_formal_runs(
     result_document: dict[str, object] | None,
     run_summary_cap: int,
     metric_value_max_bytes: int,
+    include_display_fields: bool = False,
+    raw_result_document_json: str | None = None,
 ) -> list[dict[str, object]]:
     """Read ONLY immutable committed formal-entity tables (ZERO mutable attribution reads)."""
     from meta_research.formal_entities import _qualitative_evaluations_by_key
 
     qual_cache: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
+    raw_tokens_by_key = (
+        _extract_raw_result_metric_tokens(raw_result_document_json)
+        if include_display_fields
+        else {}
+    )
+    doc_runs_by_key: dict[str, dict[str, object]] = {}
+    if include_display_fields and isinstance(result_document, dict):
+        for raw_run in result_document.get("formal_runs") or ():
+            if isinstance(raw_run, dict) and isinstance(raw_run.get("run_key"), str):
+                doc_runs_by_key[raw_run["run_key"].strip()] = raw_run
     local_qual = (
         _qualitative_evaluations_by_key(json.dumps(result_document, ensure_ascii=False))
         if isinstance(result_document, dict)
@@ -223,10 +660,14 @@ def _query_immutable_formal_runs(
             "       e.evaluation_attempt_ref, e.metric_result_ref, "
             "       vr.status AS run_status, ea.status AS eval_status, "
             "       mr.metrics_json AS metrics_json, "
-            "       eb.inputs_json AS eval_inputs_json "
+            "       eb.inputs_json AS eval_inputs_json, "
+            "       ev.recipe_json AS recipe_json, "
+            "       bl.forward_contract_json AS forward_contract_json "
             "FROM rg_target_root_formal_entities e "
             "JOIN rg_target_root_measurements m ON m.measurement_ref = e.measurement_ref "
             "LEFT JOIN rg_variant_runs vr ON vr.variant_run_ref = e.variant_run_ref "
+            "LEFT JOIN rg_experiment_variants ev ON ev.variant_ref = vr.variant_ref "
+            "LEFT JOIN rg_experiment_baselines bl ON bl.baseline_ref = ev.baseline_ref "
             "LEFT JOIN rg_evaluation_attempts ea ON ea.evaluation_attempt_ref = e.evaluation_attempt_ref "
             "LEFT JOIN rg_metric_results mr ON mr.metric_result_ref = e.metric_result_ref "
             "LEFT JOIN rg_experiment_input_bindings eb ON eb.binding_ref = ea.input_binding_ref "
@@ -297,6 +738,26 @@ def _query_immutable_formal_runs(
         }
         if metrics_dict is not None:
             entry["metrics"] = metrics_dict
+        if include_display_fields:
+            entry["_method_label"] = _resolve_method_label(
+                run_key=run_key,
+                attempt_key=attempt_key,
+                recipe_json=str(row.recipe_json) if row.recipe_json else None,
+                forward_contract_json=(
+                    str(row.forward_contract_json) if row.forward_contract_json else None
+                ),
+                doc_run=doc_runs_by_key.get(run_key) if run_key else None,
+            )
+            entry["_metrics_pairs"] = _extract_exact_metric_pairs(
+                str(row.metrics_json) if row.metrics_json else None,
+                fallback_dict=metrics_dict,
+                raw_result_tokens=(
+                    raw_tokens_by_key.get((run_key, attempt_key))
+                    if run_key and attempt_key
+                    else None
+                ),
+                max_value_bytes=min(metric_value_max_bytes, 256),
+            )
         if isinstance(qual_entry, dict):
             summary = _trim_text(qual_entry.get("summary"), run_summary_cap)
             if summary is not None:
@@ -309,9 +770,12 @@ def _query_immutable_formal_runs(
     # Immutable run-only formal runs (without evaluations).
     unassessed_rows = connection.execute(
         text(
-            "SELECT u.run_key, u.variant_run_ref, vr.status AS run_status "
+            "SELECT u.run_key, u.variant_run_ref, vr.status AS run_status, "
+            "       ev.recipe_json AS recipe_json, bl.forward_contract_json AS forward_contract_json "
             "FROM rg_target_root_unassessed_runs u "
             "LEFT JOIN rg_variant_runs vr ON vr.variant_run_ref = u.variant_run_ref "
+            "LEFT JOIN rg_experiment_variants ev ON ev.variant_ref = vr.variant_ref "
+            "LEFT JOIN rg_experiment_baselines bl ON bl.baseline_ref = ev.baseline_ref "
             "WHERE u.target_ref = :target_ref "
             "ORDER BY u.association_ref ASC"
         ),
@@ -321,18 +785,29 @@ def _query_immutable_formal_runs(
         vr_ref = str(urow.variant_run_ref) if urow.variant_run_ref else None
         if vr_ref and vr_ref in seen_variant_runs:
             continue
-        runs.append(
-            {
-                "ordinal": len(runs),
-                "run_key": str(urow.run_key) if urow.run_key is not None else None,
-                "attempt_key": None,
-                "variant_run_ref": vr_ref,
-                "evaluation_attempt_ref": None,
-                "metric_result_ref": None,
-                "run_status": str(urow.run_status) if urow.run_status else None,
-                "evaluation_status": None,
-            }
-        )
+        u_run_key = str(urow.run_key) if urow.run_key is not None else None
+        unassessed_entry: dict[str, object] = {
+            "ordinal": len(runs),
+            "run_key": u_run_key,
+            "attempt_key": None,
+            "variant_run_ref": vr_ref,
+            "evaluation_attempt_ref": None,
+            "metric_result_ref": None,
+            "run_status": str(urow.run_status) if urow.run_status else None,
+            "evaluation_status": None,
+        }
+        if include_display_fields:
+            unassessed_entry["_method_label"] = _resolve_method_label(
+                run_key=u_run_key,
+                attempt_key=None,
+                recipe_json=str(urow.recipe_json) if urow.recipe_json else None,
+                forward_contract_json=(
+                    str(urow.forward_contract_json) if urow.forward_contract_json else None
+                ),
+                doc_run=doc_runs_by_key.get(u_run_key) if u_run_key else None,
+            )
+            unassessed_entry["_metrics_pairs"] = []
+        runs.append(unassessed_entry)
     return runs
 
 
@@ -601,6 +1076,242 @@ def project_target_result_summary(
             result["formal_runs"] = []
             result["formal_runs_truncated"] = True
     return result
+
+
+def project_target_display_summary(
+    research_graph: Any | None,
+    *,
+    target_ref: str,
+    commit_ref: str | None = None,
+    commit: Any | None = None,
+    max_runs: int = DEFAULT_MAX_FORMAL_RUNS,
+    note_max_chars: int = 480,
+    connection: Any | None = None,
+) -> dict[str, object]:
+    """Build exact-string display rows & note excerpt for Research Overview & Recorder.
+
+    Reuses the exact same immutable committed tables and single SQL helper as
+    `project_target_result_summary`, reading hash-verified raw result asset bytes
+    so numeric tokens (`0.3340`, long decimals, 64-bit ints) and structured arrays
+    (`"[1,2.5]"`) are preserved verbatim without float rounding.
+    """
+    formal_runs: list[dict[str, object]] = []
+    result_document: dict[str, object] | None = None
+    raw_result_document_json: str | None = None
+    raw_research_notes: list[dict[str, object]] = []
+    result_asset_version_ref: str | None = None
+    resolved_commit_ref = commit_ref or (getattr(commit, "commit_ref", None) if commit is not None else None)
+    result_disposition = getattr(commit, "result_disposition", None) if commit is not None else None
+    fallback_commit = commit
+    raw_closure_json: str | None = None
+    cache_key: tuple[object, ...] | None = None
+
+    def _load_from_connection(conn: Any) -> dict[str, object] | None:
+        nonlocal formal_runs, result_document, raw_result_document_json, raw_research_notes
+        nonlocal result_asset_version_ref, resolved_commit_ref, result_disposition
+        nonlocal fallback_commit, raw_closure_json, cache_key
+        from meta_research.research_notes import manifest_research_notes
+
+        meas_row = conn.execute(
+            text(
+                "SELECT manifest_ref FROM rg_target_root_measurements "
+                "WHERE target_ref = :target_ref"
+            ),
+            {"target_ref": target_ref},
+        ).first()
+        commit_row = conn.execute(
+            text(
+                "SELECT commit_ref, evaluation_attempt_ref, result_disposition, closure_json "
+                "FROM rg_target_commits WHERE target_ref = :target_ref"
+            ),
+            {"target_ref": target_ref},
+        ).first()
+        manifest_meta_row = None
+        if meas_row is not None:
+            manifest_meta_row = conn.execute(
+                text(
+                    "SELECT result_document_json, result_document_hash "
+                    "FROM rm_target_root_completion_manifests "
+                    "WHERE manifest_ref = :mref"
+                ),
+                {"mref": str(meas_row.manifest_ref)},
+            ).first()
+        if commit is None and commit_row is not None and meas_row is not None:
+            cache_key = (
+                _db_cache_identity(research_graph._database),
+                target_ref,
+                str(commit_row.commit_ref),
+                str(meas_row.manifest_ref),
+                str(manifest_meta_row.result_document_hash) if manifest_meta_row is not None else "",
+                max_runs,
+                note_max_chars,
+            )
+            cached = _display_cache_get(cache_key)
+            if cached is not None:
+                return cached
+        if commit_row is not None:
+            if resolved_commit_ref is None:
+                resolved_commit_ref = str(commit_row.commit_ref)
+            if result_disposition is None and commit_row.result_disposition is not None:
+                result_disposition = str(commit_row.result_disposition)
+            if isinstance(commit_row.closure_json, str):
+                raw_closure_json = commit_row.closure_json
+            if fallback_commit is None and commit_row.closure_json:
+                try:
+                    parsed_closure = json.loads(str(commit_row.closure_json))
+                except (TypeError, ValueError):
+                    parsed_closure = None
+                if isinstance(parsed_closure, dict):
+                    fallback_commit = SimpleNamespace(
+                        commit_ref=str(commit_row.commit_ref),
+                        target_ref=target_ref,
+                        evaluation_attempt_ref=commit_row.evaluation_attempt_ref,
+                        result_disposition=commit_row.result_disposition,
+                        closure=parsed_closure,
+                    )
+        if meas_row is not None:
+            if manifest_meta_row is not None and isinstance(manifest_meta_row.result_document_json, str):
+                raw_result_document_json = manifest_meta_row.result_document_json
+            manifest_reader = getattr(research_graph, "_target_root_manifest_reader", None)
+            manifest = None if manifest_reader is None else manifest_reader.query(str(meas_row.manifest_ref))
+            if manifest is not None:
+                result_document = manifest.result_document.as_dict()
+                raw_research_notes = list(manifest_research_notes(manifest))
+                raw_asset_text = _read_immutable_result_asset_text(manifest_reader, manifest)
+                if raw_asset_text is not None:
+                    raw_result_document_json = raw_asset_text
+                for entry in getattr(manifest, "entries", ()) or ():
+                    if getattr(entry, "role", None) == "result":
+                        binding = getattr(entry, "binding", None)
+                        vref = getattr(binding, "version_ref", None)
+                        if isinstance(vref, str) and vref:
+                            result_asset_version_ref = vref
+                            break
+            formal_runs = _query_immutable_formal_runs(
+                conn,
+                target_ref,
+                result_document=result_document,
+                run_summary_cap=300,
+                metric_value_max_bytes=256,
+                include_display_fields=True,
+                raw_result_document_json=raw_result_document_json,
+            )
+        return None
+
+    if research_graph is not None and hasattr(research_graph, "_database"):
+        if connection is not None:
+            hit = _load_from_connection(connection)
+            if hit is not None:
+                return hit
+        else:
+            with research_graph._database.read_snapshot():
+                with research_graph._database.read() as conn:
+                    hit = _load_from_connection(conn)
+                    if hit is not None:
+                        return hit
+
+    if not formal_runs and fallback_commit is not None:
+        raw_fallback_metrics_json: str | None = None
+        if isinstance(raw_closure_json, str) and raw_closure_json.strip():
+            try:
+                closure_entries, _ = _extract_raw_json_object_entries(raw_closure_json)
+                for key, _vd, vs, ve in closure_entries:
+                    if key in ("formal_metric", "metric_result", "root_measurement"):
+                        sub_entries, _ = _extract_raw_json_object_entries(raw_closure_json, vs)
+                        for sub_k, _sub_vd, sub_vs, sub_ve in sub_entries:
+                            if sub_k == "metrics":
+                                raw_fallback_metrics_json = raw_closure_json[sub_vs:sub_ve]
+                                break
+                        if raw_fallback_metrics_json is not None:
+                            break
+            except ValueError:
+                raw_fallback_metrics_json = None
+        fallback_runs = _extract_fallback_metrics_from_commit(fallback_commit, metric_value_max_bytes=256)
+        for run in fallback_runs:
+            run["_method_label"] = str(run.get("run_key") or "primary")
+            run["_metrics_pairs"] = _extract_exact_metric_pairs(
+                raw_fallback_metrics_json,
+                fallback_dict=run.get("metrics") if isinstance(run.get("metrics"), dict) else None,
+            )
+        formal_runs = fallback_runs
+
+    if result_document is None and fallback_commit is not None and isinstance(getattr(fallback_commit, "closure", None), dict):
+        result_content = fallback_commit.closure.get("result_content")
+        if isinstance(result_content, dict):
+            result_document = (
+                result_content["content"]
+                if isinstance(result_content.get("content"), dict)
+                else result_content
+            )
+        if not raw_research_notes and isinstance(fallback_commit.closure.get("research_notes"), list):
+            raw_research_notes = [
+                item for item in fallback_commit.closure["research_notes"] if isinstance(item, dict)
+            ]
+        if result_asset_version_ref is None:
+            rm_block = fallback_commit.closure.get("root_measurement")
+            if isinstance(rm_block, dict) and isinstance(rm_block.get("result_asset"), dict):
+                vref = rm_block["result_asset"].get("version_ref")
+                if isinstance(vref, str) and vref:
+                    result_asset_version_ref = vref
+
+    doc = result_document if isinstance(result_document, dict) else {}
+    notes_text = _trim_text(doc.get("notes"), 480)
+    summary_text = _trim_text(doc.get("summary"), 360)
+    non_executed_runs = _extract_non_executed_runs(doc, reason_cap=240)
+    if result_disposition is None and isinstance(doc.get("result_disposition"), str):
+        result_disposition = doc["result_disposition"]
+
+    projected_notes = _project_research_notes(raw_research_notes, note_max_chars=note_max_chars, max_notes=2)
+    primary_note = projected_notes[0] if projected_notes else None
+    note_excerpt = primary_note.get("excerpt") if isinstance(primary_note, dict) and primary_note.get("excerpt") else None
+    note_reader_args = (
+        primary_note.get("reader", {}).get("arguments")
+        if isinstance(primary_note, dict) and isinstance(primary_note.get("reader"), dict)
+        else None
+    )
+    note_version_ref = (
+        note_reader_args.get("version_ref")
+        if isinstance(note_reader_args, dict) and isinstance(note_reader_args.get("version_ref"), str)
+        else None
+    )
+    note_entry_path = (
+        primary_note.get("entry_path")
+        if isinstance(primary_note, dict) and isinstance(primary_note.get("entry_path"), str)
+        else None
+    )
+
+    metrics_rows: list[dict[str, object]] = []
+    for run in formal_runs[:max_runs]:
+        row: dict[str, object] = {
+            "run_key": run.get("run_key"),
+            "method_label": run.get("_method_label") or run.get("run_key") or run.get("attempt_key") or "未命名运行",
+            "attempt_key": run.get("attempt_key"),
+            "metrics": run.get("_metrics_pairs") or [],
+            "summary": run.get("summary"),
+            "verdict": run.get("verdict"),
+            "run_status": run.get("run_status"),
+            "evaluation_status": run.get("evaluation_status"),
+        }
+        metrics_rows.append(row)
+
+    summary_payload: dict[str, object] = {
+        "target_ref": target_ref,
+        "commit_ref": resolved_commit_ref,
+        "result_disposition": result_disposition,
+        "metrics_rows": metrics_rows,
+        "metrics_rows_total": len(formal_runs),
+        "metrics_rows_truncated": len(formal_runs) > len(metrics_rows),
+        "research_note_excerpt": note_excerpt,
+        "research_note_version_ref": note_version_ref,
+        "research_note_entry_path": note_entry_path,
+        "result_asset_version_ref": result_asset_version_ref,
+        "notes": notes_text,
+        "summary": summary_text,
+        "non_executed_runs": non_executed_runs,
+    }
+    if cache_key is not None:
+        _display_cache_put(cache_key, summary_payload)
+    return summary_payload
 
 
 def compact_target_commit_card(record: dict[str, object]) -> dict[str, object]:

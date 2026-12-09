@@ -20,6 +20,7 @@ from meta_research.quest_drafting import (
 from meta_research.recorder_sources import READ_SOURCE, RecorderChannels
 
 _SKILL_PATH = Path(__file__).with_name("skills") / "research-recorder" / "SKILL.md"
+_MAX_PROMPT_BATCH_BYTES = 240_000
 _SUMMARY_LIMITS = {"zh": 600, "en": 1800}
 _SUMMARY_KINDS = ("process", "tentative_finding", "accepted_conclusion", "insufficient_evidence")
 _OUTPUT_KEYS = {"node_key", "source_hash", "summary", "summary_kind", "source_refs", "milestone"}
@@ -81,7 +82,7 @@ def _recorder_provider_configs(path: Path | None) -> tuple[str, ...]:
         raise DraftingUnavailable("timeline_summary_provider_config_invalid") from None
 
 
-_RECORDER_REASONING_EFFORT = "low"
+_RECORDER_REASONING_EFFORT = "medium"
 
 
 def _recorder_model_catalog(source_catalog: Path, *, model_ref: str, workspace: Path) -> Path:
@@ -131,6 +132,160 @@ def _recorder_model_catalog(source_catalog: Path, *, model_ref: str, workspace: 
     return target.resolve()
 
 
+def _json_utf8_bytes(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _shrink_target_fact(target: dict, *, max_rows: int, max_metrics: int, include_text: bool) -> dict:
+    rows = target.get("metrics_rows") if isinstance(target.get("metrics_rows"), list) else []
+    trimmed_rows = []
+    for row in rows[:max_rows]:
+        if not isinstance(row, dict):
+            continue
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), list) else []
+        r: dict = {
+            "run_key": row.get("run_key"),
+            "method_label": row.get("method_label"),
+            "metrics": metrics[:max_metrics],
+        }
+        if row.get("verdict") is not None:
+            r["verdict"] = row["verdict"]
+        if len(metrics) > max_metrics:
+            r["metrics_truncated_count"] = len(metrics) - max_metrics
+        trimmed_rows.append({k: v for k, v in r.items() if v is not None})
+    out: dict = {
+        "target_key": target.get("target_key"),
+        "status": target.get("status"),
+        "result_disposition": target.get("result_disposition"),
+        "metrics_rows_total": target.get("metrics_rows_total", len(rows)),
+    }
+    if trimmed_rows:
+        out["metrics_rows"] = trimmed_rows
+    if len(rows) > len(trimmed_rows) or target.get("metrics_rows_truncated"):
+        out["metrics_rows_truncated"] = True
+    if include_text:
+        excerpt = target.get("research_note_excerpt")
+        if isinstance(excerpt, str) and excerpt:
+            out["research_note_excerpt"] = excerpt[:160].rstrip() + ("…" if len(excerpt) > 160 else "")
+    if target.get("blocker"):
+        out["blocker"] = target["blocker"]
+    if target.get("submission_revision"):
+        out["submission_revision"] = target["submission_revision"]
+    if target.get("active_blocker"):
+        out["active_blocker"] = target["active_blocker"]
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _shrink_node_facts(facts: dict, level: int) -> dict:
+    """Progressively compact a node's inline `research_facts` while keeping overflow readable via MCP."""
+    if level <= 0:
+        return facts
+    if level == 1:
+        max_targets, max_rows, max_metrics, include_text = 6, 4, 6, True
+    elif level == 2:
+        max_targets, max_rows, max_metrics, include_text = 4, 2, 4, False
+    else:
+        minimal: dict = {"truncated": True, "overflow_reader": READ_SOURCE}
+        if isinstance(facts.get("active_blocker"), dict):
+            minimal["active_blocker"] = facts["active_blocker"]
+        if isinstance(facts.get("target_key"), str):
+            minimal["target_key"] = facts["target_key"]
+            minimal["status"] = facts.get("status")
+            minimal["metrics_rows_total"] = facts.get("metrics_rows_total", 0)
+        elif isinstance(facts.get("targets"), list):
+            minimal["targets"] = [
+                {
+                    "target_key": t.get("target_key"),
+                    "status": t.get("status"),
+                    "metrics_rows_total": t.get("metrics_rows_total", 0),
+                }
+                for t in facts["targets"][:8]
+                if isinstance(t, dict)
+            ]
+        elif isinstance(facts.get("reasoning"), dict):
+            minimal["reasoning"] = {
+                k: facts["reasoning"].get(k)
+                for k in ("disposition", "disposition_label", "transition_label")
+                if facts["reasoning"].get(k) is not None
+            }
+        return minimal
+
+    compacted: dict = {"truncated": True, "overflow_reader": READ_SOURCE}
+    for key, value in facts.items():
+        if key == "targets" and isinstance(value, list):
+            compacted["targets"] = [
+                _shrink_target_fact(
+                    t,
+                    max_rows=max_rows,
+                    max_metrics=max_metrics,
+                    include_text=include_text,
+                )
+                for t in value[:max_targets]
+                if isinstance(t, dict)
+            ]
+            if len(value) > max_targets:
+                compacted["targets_total"] = facts.get("targets_total", len(value))
+                compacted["targets_truncated"] = True
+        elif key == "metrics_rows" and isinstance(value, list):
+            shrunk = _shrink_target_fact(
+                facts,
+                max_rows=max_rows,
+                max_metrics=max_metrics,
+                include_text=include_text,
+            )
+            compacted.update(shrunk)
+            compacted["truncated"] = True
+            compacted["overflow_reader"] = READ_SOURCE
+            return compacted
+        elif key in ("notes", "summary", "research_note_excerpt") and not include_text:
+            continue
+        elif isinstance(value, str) and len(value) > 240:
+            compacted[key] = value[:239].rstrip() + "…"
+        else:
+            compacted[key] = value
+    return compacted
+
+
+def _attach_bounded_research_facts(
+    visible: list[dict],
+    facts_by_key: dict[str, dict],
+    *,
+    max_facts_bytes: int,
+) -> None:
+    """Attach `research_facts` to `visible` entries within a hard UTF-8 byte ceiling."""
+    if max_facts_bytes <= 0 or not facts_by_key:
+        return
+    eligible = [
+        (entry, facts_by_key[entry["node_key"]])
+        for entry in visible
+        if "research_facts" not in entry
+        and isinstance(facts_by_key.get(entry.get("node_key")), dict)
+        and facts_by_key[entry["node_key"]]
+    ]
+    if not eligible:
+        return
+    remaining = max_facts_bytes
+    for index, (entry, raw_facts) in enumerate(eligible):
+        left = len(eligible) - index
+        # Each entry gets at least an equal share; spare bytes carry forward.
+        slice_budget = max(0, remaining // left)
+        chosen: dict | None = None
+        chosen_bytes = 0
+        for level in (0, 1, 2, 3):
+            candidate = _shrink_node_facts(raw_facts, level)
+            size = _json_utf8_bytes(candidate) + 20  # `"research_facts":` + comma
+            if size <= slice_budget and size <= remaining:
+                chosen = candidate
+                chosen_bytes = size
+                break
+            if level == 3 and size <= remaining:
+                chosen = candidate
+                chosen_bytes = size
+        if chosen is not None:
+            entry["research_facts"] = chosen
+            remaining -= chosen_bytes
+
+
 class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
     def __init__(self, *args, channels: RecorderChannels, stage_provider_config: Path | None = None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -166,8 +321,10 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
                 "当前角色是独立的只读研究记录员（Research Recorder），严格按已加载的 research-recorder/SKILL.md 合同"
                 f"与唯一获授的只读工具 {READ_SOURCE}（按 node_key、source_ref 与 utf8_bytes 分页读取）归纳研究脉络，"
                 "不具备本地文件或 Shell 工具。\n"
-                "需要读取多个源时尽量在同一回合并行发起多次只读工具调用以减少轮次；"
-                "理解研究进展时区分过程、暂定发现、正式接纳结论与证据不足；重要否定/证伪结果与关键转折同样标记 milestone=true。"
+                "严禁复读建题 Prompt 或重复抄写研究背景；优先直接使用首包内联的确定性研究事实 research_facts（候选方向、实验清单、精确实验指标、研究笔记摘要与受阻/修正状态），"
+                "只用 1–2 句高质量人话完成跨阶段/跨轮次科研脉络串珠与科学含义解读；需要核对更多原文时在同一回合并行发起多次只读工具调用以减少轮次。\n"
+                "理解研究进展时区分过程、暂定发现、正式接纳结论与证据不足；重要否定/证伪结果与关键转折同样标记 milestone=true；"
+                "当阶段或工作器处于受阻/硬阻塞时必须如实写明卡点，不可伪装成正常推进。"
                 "按 output_language 使用连贯自然语言输出，严格匹配输入节点与 6 字段输出 schema。",
                 ensure_ascii=False,
             ),
@@ -189,6 +346,16 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             return self.recover_summaries(dict(basis, native_session_ref=native_session_ref, job_ref=job_ref))
         if not _SKILL_PATH.is_file():
             raise DraftingUnavailable("timeline_summary_skill_unavailable")
+        inline_facts_by_key: dict[str, dict] = {}
+        reader = getattr(self.channels, "reader", None)
+        inline_builder = getattr(reader, "inline_research_facts", None)
+        if callable(inline_builder):
+            try:
+                built = inline_builder(quest_ref, nodes)
+                if isinstance(built, dict):
+                    inline_facts_by_key = built
+            except Exception:
+                inline_facts_by_key = {}
         visible = []
         for n in nodes:
             entry = {
@@ -220,18 +387,39 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
                         break
             visible.append(entry)
         intro = "你是本 Quest 的研究记录员，为本批每个节点说明它做了什么。" if native_session_ref is None else "按当前记录员说明，更新本批节点的工作介绍。"
-        prompt = (
+        prompt_prefix = (
             intro + f" 可按需要调用 {READ_SOURCE}（按 utf8_bytes 分页），用 node_key、source_ref 阅读资料正文；"
             "需要读取多个源时请在同一个回合并行发起多次只读调用，避免逐条串行拖慢；"
-            "节点已内联 cycle_focus 与 stage_status 摘要，可直接使用。"
+            "节点已内联 cycle_focus、stage_status 与确定性研究事实 research_facts（含 Idea 候选方向、Plan 对照清单、Target 全部精确指标与笔记开头、Reasoning 结论与当前阻塞/修正状态），可直接使用。"
+            "严禁复读建题 Prompt 或反复抄写问题背景；聚焦 1–2 句跨阶段/跨轮次科研脉络串珠与科学解读；"
+            "若 research_facts 已提供实验指标与笔记，必须准确体现关键对比数字，严禁说“未提供具体实验数值”；"
+            "若存在受阻或硬阻塞，必须如实说明卡点。"
             "若节点有 retry_feedback，按其中的原因修正结构或引用；只返回本次请求的节点。"
             "非空 next_offset 表示仍有后文，可继续读取。按已加载 Skill 的“先总后分、说人话”要求，"
             "每个 Cycle 的第一句先说明当前 cycle_focus，再讲工作和结果。"
             "允许将重要否定/证伪发现或关键过程转折标为 milestone=true。"
             "按 output_language 用自然连贯的人话讲清楚，让非专业读者一遍读懂；"
             "篇幅随内容需要调整，不固定句数，保留必要解释，避免重复和无关展开。\n"
-            + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
         )
+        base_payload_bytes = len(
+            (prompt_prefix + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")
+        )
+        facts_budget = max(0, _MAX_PROMPT_BATCH_BYTES - base_payload_bytes)
+        _attach_bounded_research_facts(visible, inline_facts_by_key, max_facts_bytes=facts_budget)
+        payload_json = json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
+        prompt = prompt_prefix + payload_json
+        if base_payload_bytes <= _MAX_PROMPT_BATCH_BYTES and len(prompt.encode("utf-8")) > _MAX_PROMPT_BATCH_BYTES:
+            # Final hard guard: shed largest inline facts until strictly within MAX_BATCH_BYTES.
+            with_facts = sorted(
+                (entry for entry in visible if "research_facts" in entry),
+                key=lambda item: _json_utf8_bytes(item["research_facts"]),
+                reverse=True,
+            )
+            for entry in with_facts:
+                if len(prompt.encode("utf-8")) <= _MAX_PROMPT_BATCH_BYTES:
+                    break
+                entry.pop("research_facts", None)
+                prompt = prompt_prefix + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
         with self.channels.grant(job_ref, basis, native_session_ref) as grant:
             raw, native = self._invoke(
                 prompt,

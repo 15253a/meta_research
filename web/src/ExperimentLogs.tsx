@@ -330,7 +330,7 @@ export function ExperimentLogs({ target, blockedByHumanRequest, activityPaused, 
       }
     }}>
     <header className="experiment-log-header">
-      <div><small>{embedded ? `${target.target_key} · ${target.target_run_ref}` : "日志文件 · 原始写入"}</small><b>{embedded ? file?.relative_path ?? embeddedLogRef : target.target_key}</b></div>
+      <div><small>{embedded ? target.target_key : "日志文件 · 原始写入"}</small><b>{embedded ? file?.relative_path ?? embeddedLogRef : target.target_key}</b></div>
       {!embedded ? <div className="experiment-log-window-actions">
         <button type="button" onClick={onMinimize} aria-label={minimized ? "展开实验日志" : "最小化实验日志"}>{minimized ? "展开" : "最小化"}</button>
         <button ref={closeRef} type="button" onClick={onClose} aria-label="关闭实验日志">×</button>

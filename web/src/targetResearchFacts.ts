@@ -58,6 +58,227 @@ export function observedTargetRetry(status: RuntimeStatus | null, roots: RootSes
     summary: failure.reason?.code === "target_root_artifact_storage_unavailable" ? "Target 正在重试，上次入库受阻" : "Target 正在重试，上次推进受阻" };
 }
 
+export type ExactMetricPair = {
+  key: string;
+  value_text: string;
+};
+
+export type OverviewTargetMetricRow = {
+  run_key?: string | null;
+  method_label: string;
+  attempt_key?: string | null;
+  metrics: ExactMetricPair[];
+  summary?: string | null;
+  verdict?: string | null;
+  run_status?: string | null;
+  evaluation_status?: string | null;
+};
+
+export type OverviewCycleTarget = {
+  target_ref: string;
+  target_key: string;
+  ordinal?: number | null;
+  status: string;
+  commit_ref?: string | null;
+  target_run_ref?: string | null;
+  root_session_ref?: string | null;
+  result_disposition?: string | null;
+  metrics_rows?: OverviewTargetMetricRow[];
+  metrics_rows_total?: number;
+  metrics_rows_truncated?: boolean;
+  research_note_excerpt?: string | null;
+  notes?: string | null;
+  summary?: string | null;
+  blocker?: { code?: string; summary_zh?: string } | null;
+  drilldown?: {
+    cycle_ref?: string;
+    question_ref?: string;
+    target_ref?: string;
+    run_ref?: string | null;
+    session_ref?: string | null;
+    research_note_version_ref?: string | null;
+    research_note_entry_path?: string | null;
+    result_asset_version_ref?: string | null;
+  } | null;
+};
+
+/** Preserve backend exact string `value_text` verbatim without passing through JS Number formatting. */
+export function extractExactMetricRows(rawRows: readonly OverviewTargetMetricRow[] | null | undefined): OverviewTargetMetricRow[] {
+  if (!Array.isArray(rawRows)) return [];
+  const rows: OverviewTargetMetricRow[] = [];
+  for (const row of rawRows) {
+    if (!row || typeof row !== "object") continue;
+    const metrics: ExactMetricPair[] = [];
+    if (Array.isArray(row.metrics)) {
+      for (const pair of row.metrics) {
+        if (!pair || typeof pair !== "object") continue;
+        if (typeof pair.key === "string" && pair.key && typeof pair.value_text === "string") {
+          metrics.push({ key: pair.key, value_text: pair.value_text });
+        }
+      }
+    }
+    const methodLabel = (typeof row.method_label === "string" && row.method_label.trim())
+      || (typeof row.attempt_key === "string" && row.attempt_key.trim())
+      || (typeof row.run_key === "string" && row.run_key.trim())
+      || "实验运行";
+    rows.push({
+      run_key: typeof row.run_key === "string" ? row.run_key : null,
+      method_label: methodLabel,
+      attempt_key: typeof row.attempt_key === "string" ? row.attempt_key : null,
+      metrics,
+      summary: typeof row.summary === "string" && row.summary.trim() ? row.summary.trim() : null,
+      verdict: typeof row.verdict === "string" && row.verdict.trim() ? row.verdict.trim() : null,
+      run_status: typeof row.run_status === "string" ? row.run_status : null,
+      evaluation_status: typeof row.evaluation_status === "string" ? row.evaluation_status : null,
+    });
+  }
+  return rows;
+}
+
+export type MergedTimelineTarget = {
+  ref: string;
+  label: string;
+  status: string;
+  blocked: boolean;
+  executing: boolean;
+  session: RootSessions["sessions"][number] | undefined;
+  sessionRef: string | null;
+  runRef: string | null;
+  metricsRows: OverviewTargetMetricRow[];
+  metricsRowsTotal: number;
+  researchNoteExcerpt: string | null;
+  notes: string | null;
+  summary: string | null;
+  blockerSummary: string | null;
+  researchNoteVersionRef: string | null;
+  researchNoteEntryPath: string | null;
+  resultAssetVersionRef: string | null;
+};
+
+/** Merge persistent multi-cycle overview targets with live graph/session state so historical cycles never lose metrics or drilldown. */
+export function mergeOverviewTimelineTargets(params: {
+  overviewTargets?: readonly OverviewCycleTarget[] | null;
+  liveGraphTargets?: readonly BundleTargetProjection[] | null;
+  liveCommits?: readonly BundleTargetCommitProjection[] | null;
+  sessions?: readonly RootSessions["sessions"][number][] | null;
+  recordedNodes?: readonly { kind: string; cycle_ref?: string | null; question_ref?: string | null; target_ref?: string | null; summary?: string | null }[];
+  cycleRef: string;
+  questionRef: string;
+  paused: boolean;
+  sessionsUnavailable?: boolean;
+  sessionsErrorOrStale?: boolean;
+  sessionsLimited?: boolean;
+  resolveSessionStatus?: (session: RootSessions["sessions"][number]) => string;
+  isSessionUncertain?: (session: RootSessions["sessions"][number]) => boolean;
+}): MergedTimelineTarget[] {
+  const {
+    overviewTargets,
+    liveGraphTargets,
+    liveCommits,
+    sessions,
+    recordedNodes,
+    cycleRef,
+    questionRef,
+    paused,
+    sessionsUnavailable,
+    sessionsErrorOrStale,
+    sessionsLimited,
+    resolveSessionStatus,
+    isSessionUncertain,
+  } = params;
+  const overviewList = Array.isArray(overviewTargets) ? overviewTargets : [];
+  const graphList = Array.isArray(liveGraphTargets) ? liveGraphTargets : [];
+  const commitList = Array.isArray(liveCommits) ? liveCommits : [];
+  const sessionList = Array.isArray(sessions) ? sessions : [];
+  const nodesList = Array.isArray(recordedNodes) ? recordedNodes : [];
+
+  const uniqueSessions = new Map<string, RootSessions["sessions"][number]>();
+  const prefer = (candidate: RootSessions["sessions"][number], previous: RootSessions["sessions"][number]) =>
+    Number(previous.activity_label === "已由新会话接续") - Number(candidate.activity_label === "已由新会话接续")
+    || Number(candidate.is_current === true) - Number(previous.is_current === true)
+    || Number(candidate.is_executing) - Number(previous.is_executing)
+    || (candidate.updated_at ?? candidate.created_at ?? 0) - (previous.updated_at ?? previous.created_at ?? 0);
+  for (const session of [...sessionList].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0))) {
+    if (session.kind === "target" && session.target_ref && session.cycle_ref === cycleRef
+      && (!session.question_ref || session.question_ref === questionRef)) {
+      const previous = uniqueSessions.get(session.target_ref);
+      if (!previous || prefer(session, previous) >= 0) uniqueSessions.set(session.target_ref, session);
+    }
+  }
+  const recordedSessions = [...uniqueSessions.values()].sort((a, b) =>
+    (a.short_title || a.title).localeCompare(b.short_title || b.title, undefined, { numeric: true }),
+  );
+  const savedRefs = nodesList
+    .filter(node => node.kind === "target" && node.cycle_ref === cycleRef && node.question_ref === questionRef && node.target_ref)
+    .map(node => node.target_ref!);
+
+  const refs = [...new Set([
+    ...overviewList.map(item => item.target_ref),
+    ...graphList.map(item => item.target_ref),
+    ...recordedSessions.map(item => item.target_ref!),
+    ...savedRefs,
+  ])];
+
+  return refs.map((targetRef, index) => {
+    const ov = overviewList.find(item => item.target_ref === targetRef);
+    const liveTarget = graphList.find(item => item.target_ref === targetRef);
+    const session = uniqueSessions.get(targetRef);
+    const expectedRunRef = liveTarget?.target_run_ref ?? ov?.target_run_ref ?? null;
+    const currentSession = session && (!expectedRunRef || expectedRunRef === session.run_ref) ? session : undefined;
+    const unavailable = Boolean(
+      sessionsErrorOrStale
+      || (currentSession ? isSessionUncertain?.(currentSession) : (sessionsLimited ?? sessionsUnavailable)),
+    );
+    const label = ov?.target_key
+      || liveTarget?.target_key
+      || (session?.title && session.title !== session.short_title ? session.title : session?.short_title)
+      || `工作项 ${index + 1}`;
+    const liveCommit = liveTarget && commitList.find(item => item.target_ref === targetRef && item.target_spec_hash === liveTarget.spec_hash
+      && (!liveTarget.target_run_ref || item.target_run_ref === liveTarget.target_run_ref));
+    const isCommitted = Boolean(liveCommit || ov?.status === "committed" || ov?.commit_ref);
+    const isBlocked = !isCommitted && Boolean(
+      liveTarget?.blocker
+      || ov?.blocker
+      || ov?.status === "blocked"
+      || ov?.status === "failed"
+      || liveTarget?.status === "failed"
+      || (!unavailable && currentSession?.status === "failed"),
+    );
+    const hasSettledSummary = nodesList.some(node => node.kind === "target" && node.target_ref === targetRef && node.cycle_ref === cycleRef && Boolean(node.summary?.trim()));
+    const status = isCommitted ? "结果已接纳"
+      : isBlocked ? "受阻"
+      : unavailable && !ov ? "状态待确认"
+      : paused && currentSession?.is_executing ? "已暂停"
+      : currentSession && !unavailable ? (resolveSessionStatus ? resolveSessionStatus(currentSession) : (currentSession.activity_label || "执行中"))
+      : ov?.status === "running" ? "执行中"
+      : ov?.status === "cancelled" ? "已取消"
+      : ov?.status === "completed" ? "已结束"
+      : !liveTarget && !ov ? (hasSettledSummary ? "已形成记录" : "状态待确认")
+      : liveTarget?.status === "running" ? "等待执行记录"
+      : "等待启动";
+    const metricsRows = extractExactMetricRows(ov?.metrics_rows);
+    return {
+      ref: targetRef,
+      label,
+      status,
+      blocked: isBlocked,
+      executing: !unavailable && !paused && !isCommitted && !isBlocked && Boolean(currentSession?.is_executing),
+      session: currentSession,
+      sessionRef: currentSession?.session_ref ?? ov?.drilldown?.session_ref ?? ov?.root_session_ref ?? null,
+      runRef: liveTarget?.target_run_ref ?? ov?.drilldown?.run_ref ?? ov?.target_run_ref ?? session?.run_ref ?? null,
+      metricsRows,
+      metricsRowsTotal: typeof ov?.metrics_rows_total === "number" ? ov.metrics_rows_total : metricsRows.length,
+      researchNoteExcerpt: typeof ov?.research_note_excerpt === "string" && ov.research_note_excerpt.trim() ? ov.research_note_excerpt.trim() : null,
+      notes: typeof ov?.notes === "string" && ov.notes.trim() ? ov.notes.trim() : null,
+      summary: typeof ov?.summary === "string" && ov.summary.trim() ? ov.summary.trim() : null,
+      blockerSummary: typeof ov?.blocker?.summary_zh === "string" && ov.blocker.summary_zh.trim() ? ov.blocker.summary_zh.trim() : null,
+      researchNoteVersionRef: ov?.drilldown?.research_note_version_ref ?? null,
+      researchNoteEntryPath: ov?.drilldown?.research_note_entry_path ?? null,
+      resultAssetVersionRef: ov?.drilldown?.result_asset_version_ref ?? null,
+    };
+  });
+}
+
 export function targetResearchFacts(target: BundleTargetProjection, candidate?: BundleTargetCommitProjection, requests: readonly HumanRequestItem[] = [], runtimeStatus?: Pick<RuntimeStatus, "state" | "current_task" | "health"> | null, retry?: TargetRetryObservation | null, executionConfirmed?: boolean) {
   // A historical or mismatched Commit must never supply facts for the current Run.
   const commit = candidate?.target_ref === target.target_ref && candidate.target_spec_hash === target.spec_hash
