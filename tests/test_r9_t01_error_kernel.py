@@ -1497,3 +1497,381 @@ def test_codex_review_p0_p1_regressions(tmp_path: Path, caplog: pytest.LogCaptur
         assert len(store.query_correlation("stage_run:r1:attempt:a1")) == 1
     finally:
         rt_http_p0.close()
+
+
+def test_premerge_external_mcp_same_url_disambiguation_and_stdio_target_identity(
+    tmp_path: Path,
+) -> None:
+    """Issue #1: test-connection must select exact service_id (never first match by URL)
+    and stdio secret inheritance must bind to launch-target arguments in both save and test.
+    """
+    from meta_research.external_mcp import ExternalMcpRuntime
+    from meta_research.external_mcp_client import ExternalMcpClientError
+
+    seen_discover_conns: list[dict[str, object]] = []
+
+    class _LocalMockClient:
+        def discover(self, conn: dict[str, object]) -> dict[str, object]:
+            seen_discover_conns.append(dict(conn))
+            if conn.get("transport") == "streamable_http":
+                auth = (conn.get("headers") or {}).get("Authorization")
+                if auth == "Bearer SYNTH_SVC_B_TOKEN":
+                    return {
+                        "server_name": "mock-service-b",
+                        "protocol_version": "2025-06-18",
+                        "server_instructions": "",
+                        "tools": [],
+                    }
+                if auth == "Bearer SYNTH_SVC_A_TOKEN":
+                    return {
+                        "server_name": "mock-service-a",
+                        "protocol_version": "2025-06-18",
+                        "server_instructions": "",
+                        "tools": [],
+                    }
+                raise ExternalMcpClientError("authentication_failed")
+            args = conn.get("arguments") or []
+            env = conn.get("environment") or {}
+            if (
+                args == ["-m", "target_alpha", "--api-key", "SYNTH_STDIO_ARG_ALPHA"]
+                and env.get("SYNTH_ENV_KEY") == "SYNTH_STDIO_ENV_ALPHA"
+            ):
+                return {
+                    "server_name": "mock-stdio-alpha",
+                    "protocol_version": "2025-06-18",
+                    "server_instructions": "",
+                    "tools": [],
+                }
+            raise ExternalMcpClientError("authentication_failed")
+
+    adapter = DeterministicDraftingAdapter()
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "ext-premerge"),
+        proposal_drafter=adapter,
+        intent_drafting_provider=adapter,
+        host_compute_probe=DeterministicProbe(),
+    )
+    runtime.external_mcp._client = _LocalMockClient()
+    try:
+        client, headers = _authenticated_client(runtime)
+        cur = client.get("/api/v1/external-mcp").json()
+        shared_url = "http://127.0.0.1:18999/mcp"
+        services_payload = [
+            {
+                "service_id": "svc_a",
+                "name": "Service A",
+                "connection": {
+                    "transport": "streamable_http",
+                    "url": shared_url,
+                    "headers": {"Authorization": "Bearer SYNTH_SVC_A_TOKEN"},
+                },
+            },
+            {
+                "service_id": "svc_b",
+                "name": "Service B",
+                "connection": {
+                    "transport": "streamable_http",
+                    "url": shared_url,
+                    "headers": {"Authorization": "Bearer SYNTH_SVC_B_TOKEN"},
+                },
+            },
+            {
+                "service_id": "stdio_alpha",
+                "name": "Stdio Alpha",
+                "connection": {
+                    "transport": "stdio",
+                    "command": "python",
+                    "working_directory": str(tmp_path),
+                    "arguments": ["-m", "target_alpha", "--api-key", "SYNTH_STDIO_ARG_ALPHA"],
+                    "environment": {"SYNTH_ENV_KEY": "SYNTH_STDIO_ENV_ALPHA"},
+                },
+            },
+        ]
+        saved = client.put(
+            "/api/v1/external-mcp",
+            headers=headers,
+            json={"services": services_payload, "expected_revision": cur["revision"]},
+        )
+        assert saved.status_code == 200, saved.text
+        for marker in (
+            "SYNTH_SVC_A_TOKEN",
+            "SYNTH_SVC_B_TOKEN",
+            "SYNTH_STDIO_ARG_ALPHA",
+            "SYNTH_STDIO_ENV_ALPHA",
+        ):
+            assert marker not in saved.text
+
+        fetched = client.get("/api/v1/external-mcp").json()
+        by_id = {item["service_id"]: item for item in fetched["services"]}
+
+        # 1a) Testing B with service_id='svc_b' MUST use ONLY B's credentials (never A by order).
+        seen_discover_conns.clear()
+        test_b = client.post(
+            "/api/v1/external-mcp/test-connection",
+            headers=headers,
+            json={"service_id": "svc_b", "connection": by_id["svc_b"]["connection"]},
+        )
+        assert test_b.status_code == 200, test_b.text
+        assert test_b.json()["status"] == "ready"
+        assert test_b.json()["server_name"] == "mock-service-b"
+        assert len(seen_discover_conns) == 1
+        assert seen_discover_conns[0]["headers"]["Authorization"] == "Bearer SYNTH_SVC_B_TOKEN"
+
+        # 1b) Omitting service_id when multiple saved services share the URL with [redacted] MUST reject (no order guessing).
+        seen_discover_conns.clear()
+        ambiguous = client.post(
+            "/api/v1/external-mcp/test-connection",
+            headers=headers,
+            json={"connection": by_id["svc_b"]["connection"]},
+        )
+        assert ambiguous.status_code == 422
+        assert seen_discover_conns == []
+
+        # 1c) Unchanged stdio service: save roundtrip AND test-connection both succeed cleanly.
+        roundtrip = client.put(
+            "/api/v1/external-mcp",
+            headers=headers,
+            json={"services": fetched["services"], "expected_revision": fetched["revision"]},
+        )
+        assert roundtrip.status_code == 200, roundtrip.text
+        assert roundtrip.json()["revision"] == fetched["revision"]
+
+        seen_discover_conns.clear()
+        test_stdio_ok = client.post(
+            "/api/v1/external-mcp/test-connection",
+            headers=headers,
+            json={"service_id": "stdio_alpha", "connection": by_id["stdio_alpha"]["connection"]},
+        )
+        assert test_stdio_ok.status_code == 200, test_stdio_ok.text
+        assert test_stdio_ok.json()["status"] == "ready"
+        assert test_stdio_ok.json()["server_name"] == "mock-stdio-alpha"
+
+        # 1d) Stdio with SAME command & SAME working_directory but CHANGED launch target arg:
+        #     NEITHER save NOR test-connection may inherit original secrets!
+        changed_target_conn = {
+            **by_id["stdio_alpha"]["connection"],
+            "arguments": ["-m", "target_beta", "--api-key", "[redacted]"],
+        }
+        changed_target_env_only = {
+            **by_id["stdio_alpha"]["connection"],
+            "arguments": ["-m", "target_beta"],
+        }
+        for bad_conn in (changed_target_conn, changed_target_env_only):
+            seen_discover_conns.clear()
+            bad_test = client.post(
+                "/api/v1/external-mcp/test-connection",
+                headers=headers,
+                json={"service_id": "stdio_alpha", "connection": bad_conn},
+            )
+            assert bad_test.status_code == 422, bad_test.text
+            assert seen_discover_conns == []
+
+            mutated_services = [
+                ({**item, "connection": bad_conn} if item["service_id"] == "stdio_alpha" else item)
+                for item in fetched["services"]
+            ]
+            bad_save = client.put(
+                "/api/v1/external-mcp",
+                headers=headers,
+                json={"services": mutated_services, "expected_revision": fetched["revision"]},
+            )
+            assert bad_save.status_code == 422, bad_save.text
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("exit_mode", ["runtime_error", "core_infra", "legacy_error", "output_schema", "output_nan"])
+def test_premerge_successor_lost_response_reconcile_reader_works_directly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_mode: str,
+) -> None:
+    """Issue #2: Real successor human_request.open lost response must emit a directly-callable
+    reconcile_reader carrying predecessor_request_ref across new, legacy, and output-validation exits.
+    """
+    from fastapi.testclient import TestClient
+    from meta_research.errors import InfrastructureFailure
+    from meta_research.semantic_mcp import SemanticMcpError
+    from meta_research.semantic_owner_gateway import BUNDLE_ROOT_SEMANTIC_OPERATION_IDS
+    from meta_research.web import create_app
+    from test_human_request_predecessor_reconciliation import _call, _retry
+    from test_root_human_request_lifecycle import (
+        _bundle_root_channel,
+        _initialized_child,
+        _open_arguments,
+        _runtime,
+        _structured,
+    )
+
+    runtime = _runtime(tmp_path / f"successor-lost-{exit_mode}")
+    try:
+        run, original_channel = _bundle_root_channel(runtime)
+        with TestClient(
+            create_app(runtime, base_url="http://testserver", control_key="control-key")
+        ) as client:
+            original_headers = _initialized_child(client, original_channel.connection.token)
+            effect_id = "same-system-failure"
+            first = _structured(
+                _call(
+                    client,
+                    original_headers,
+                    "human_request.open",
+                    _open_arguments(effect_id, "system_operation_help"),
+                )
+            )
+            _retry(runtime, first["request_ref"], "retry-first")
+
+            successor_channel = runtime.harnesses.issue_resident_mcp_channel(
+                run_ref=run.run_ref,
+                attempt_ref=run.attempt_ref,
+                root_session_ref=run.root_session_ref,
+                fence_ref=run.fence_ref,
+                capability_binding_hash=run.runtime_binding_hash,
+                operation_ids=BUNDLE_ROOT_SEMANTIC_OPERATION_IDS,
+                root_kind="bundle",
+                phase="target-batch-2",
+                subject_policy="operation_tree",
+            )
+            headers = _initialized_child(client, successor_channel.connection.token)
+            owner = runtime.owners.agent_runtime
+            original_open = owner.open_human_request_effect
+            committed: list[dict[str, object]] = []
+
+            if exit_mode in {"runtime_error", "core_infra", "legacy_error"}:
+                def lose_after_commit(**values):
+                    committed.append(original_open(**values))
+                    if exit_mode == "runtime_error":
+                        raise RuntimeError("simulated lost response")
+                    if exit_mode == "core_infra":
+                        raise InfrastructureFailure("persistence.failed", detail_kind="busy")
+                    raise SemanticMcpError("human_request_response_lost")
+
+                monkeypatch.setattr(owner, "open_human_request_effect", lose_after_commit)
+            else:
+                gateway = runtime.harnesses._gateway
+                orig_op = gateway._operations["human_request.open"]
+                orig_handler = orig_op.handler
+
+                def corrupt_output_after_commit(ctx, args):
+                    real_result = orig_handler(ctx, args)
+                    committed.append(real_result)
+                    if exit_mode == "output_schema":
+                        return {"broken": "missing_required_fields"}
+                    return {**real_result, "resolution": {"facts": {"nan_val": float("nan")}}}
+
+                from dataclasses import replace
+
+                gateway._operations["human_request.open"] = replace(
+                    orig_op, handler=corrupt_output_after_commit
+                )
+
+            open_args = _open_arguments(
+                effect_id,
+                "system_operation_help",
+                predecessor_request_ref=first["request_ref"],
+            )
+            failed = _call(client, headers, "human_request.open", open_args)
+            assert failed["isError"] is True
+            assert len(committed) == 1
+
+            sc = failed["structuredContent"]
+            reader = sc.get("reconcile_reader") or (sc.get("details") or {}).get("reconcile_reader")
+            assert isinstance(reader, dict), sc
+            assert reader["operation_id"] == "effects.reconcile"
+            assert "predecessor_effect_id" not in reader["arguments"]
+            assert reader["arguments"] == {
+                "operation_id": "human_request.open",
+                "effect_id": effect_id,
+                "predecessor_request_ref": first["request_ref"],
+            }
+
+            # Call the returned reconcile_reader DIRECTLY without patching arguments!
+            reconciled = _structured(_call(client, headers, reader["operation_id"], reader["arguments"]))
+            assert reconciled["request_ref"] != first["request_ref"]
+            assert reconciled["request_ref"] == committed[0]["request_ref"]
+            expected_receipt = (
+                committed[0]["receipt"]
+                if "receipt" in committed[0]
+                else committed[0]["open_effect"]["receipt"]
+            )
+            assert reconciled["receipt"] == expected_receipt
+            assert len(committed) == 1
+    finally:
+        runtime.close()
+
+
+def test_premerge_effects_reconcile_failure_exits_never_self_reference(tmp_path: Path) -> None:
+    """Issue #2: effects.reconcile failure across core, native, legacy, and output exits
+    must never self-reference and must preserve predecessor_request_ref when reconciling a real op.
+    """
+    from meta_research.errors import InfrastructureFailure
+    from meta_research.semantic_mcp import SemanticMcpError, SemanticMcpGateway, SemanticOperation
+
+    def _rec_handler(_ctx, args):
+        mode = args.get("effect_id")
+        if mode == "core":
+            raise InfrastructureFailure("persistence.failed", detail_kind="busy")
+        if mode == "native":
+            raise RuntimeError("boom")
+        if mode == "legacy":
+            raise SemanticMcpError("effect_reconcile_io_lost")
+        if mode == "schema":
+            return {"wrong": True}
+        return {"status": "ok", "bad": float("nan")}
+
+    gw = SemanticMcpGateway((
+        SemanticOperation(
+            "effects.reconcile",
+            "demo",
+            "Reconcile.",
+            _rec_handler,
+            {
+                "type": "object",
+                "required": ["operation_id", "effect_id"],
+                "properties": {
+                    "operation_id": {"type": "string"},
+                    "effect_id": {"type": "string"},
+                    "predecessor_request_ref": {"type": "string"},
+                },
+            },
+            {"type": "object", "required": ["status"], "properties": {"status": {"type": "string"}}},
+            access_mode="reconcile",
+        ),
+    ))
+    ch, _ = gw.issue_channel(
+        run_ref="r-rec", attempt_ref="a-rec", root_session_ref="s-rec", fence_ref="f-rec",
+        capability_binding_hash="d" * 64, operation_ids=("effects.reconcile",),
+        root_kind="bundle", phase="target-batch-2",
+    )
+    for mode in ("core", "native", "legacy", "schema", "nan"):
+        # Self-referential call must NOT emit reconcile_reader
+        _, self_resp = gw.dispatch(ch.token, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "effects.reconcile", "arguments": {"operation_id": "effects.reconcile", "effect_id": mode}},
+        })
+        sc_self = self_resp["result"]["structuredContent"]
+        assert "reconcile_reader" not in sc_self
+        assert "reconcile_reader" not in (sc_self.get("details") or {})
+
+        # Real human_request.open reconcile failure must preserve operation_id + effect_id + predecessor_request_ref
+        _, real_resp = gw.dispatch(ch.token, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "effects.reconcile",
+                "arguments": {
+                    "operation_id": "human_request.open",
+                    "effect_id": mode,
+                    "predecessor_request_ref": "human_request_pred:r1",
+                },
+            },
+        })
+        sc_real = real_resp["result"]["structuredContent"]
+        reader = sc_real.get("reconcile_reader") or (sc_real.get("details") or {}).get("reconcile_reader")
+        assert reader == {
+            "operation_id": "effects.reconcile",
+            "arguments": {
+                "operation_id": "human_request.open",
+                "effect_id": mode,
+                "predecessor_request_ref": "human_request_pred:r1",
+            },
+        }, (mode, sc_real)

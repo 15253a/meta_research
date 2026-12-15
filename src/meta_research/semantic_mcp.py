@@ -718,6 +718,12 @@ class SemanticMcpGateway:
                         "This operation is not authorized for the current root or phase and did not start an effect. "
                         "Stop calling it from this root or hand off to an authorized root."
                     )
+            effect_id = (
+                arguments.get("effect_id")
+                if isinstance(arguments.get("effect_id"), str)
+                else None
+            )
+            reconcile_reader = _build_reconcile_reader(operation, arguments, effect_id)
             return 200, {
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -727,9 +733,8 @@ class SemanticMcpGateway:
                     context=context,
                     operation=operation,
                     phase=str(details.get("execution_stage") or "handler"),
-                    effect_id=(arguments.get("effect_id")
-                               if isinstance(arguments.get("effect_id"), str)
-                               else None),
+                    effect_id=effect_id,
+                    reconcile_reader=reconcile_reader,
                     error_audit_store=self._error_audit_store,
                 ),
             }
@@ -758,6 +763,12 @@ class SemanticMcpGateway:
             }
         output_problem = _schema_problem(result, operation.output_schema)
         if output_problem is not None:
+            effect_id = (
+                arguments.get("effect_id")
+                if isinstance(arguments.get("effect_id"), str)
+                else None
+            )
+            reconcile_reader = _build_reconcile_reader(operation, arguments, effect_id)
             return 200, {
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -765,9 +776,8 @@ class SemanticMcpGateway:
                     **_post_handler_failure(operation, arguments, "output_validation"),
                     **output_problem}, context=context, operation=operation,
                     phase="output_validation",
-                    effect_id=(arguments.get("effect_id")
-                               if isinstance(arguments.get("effect_id"), str)
-                               else None),
+                    effect_id=effect_id,
+                    reconcile_reader=reconcile_reader,
                     error_audit_store=self._error_audit_store),
             }
         try:
@@ -1589,6 +1599,22 @@ def _jsonrpc_error(
     }
 
 
+def _append_reconcile_extras(
+    args: dict[str, object],
+    target_operation_id: str,
+    arguments: dict[str, object],
+) -> None:
+    """Attach operation-specific optional reconciliation keys supported by `effects.reconcile`."""
+    if target_operation_id == "human_request.open":
+        predecessor = arguments.get("predecessor_request_ref")
+        if isinstance(predecessor, str) and predecessor.strip():
+            args["predecessor_request_ref"] = predecessor.strip()
+    elif target_operation_id in {"human_guidance.read", "human_guidance.feedback"}:
+        delivery_ref = arguments.get("delivery_ref")
+        if isinstance(delivery_ref, str) and delivery_ref.strip():
+            args["delivery_ref"] = delivery_ref.strip()
+
+
 def _build_reconcile_reader(
     operation: SemanticOperation,
     arguments: dict[str, object],
@@ -1599,15 +1625,14 @@ def _build_reconcile_reader(
         if effect_id is None:
             return None
         rec_op = operation.reconciliation_operation_id or "effects.reconcile"
+        if rec_op == "effects.reconcile" and operation.semantic_operation_id == "effects.reconcile":
+            return None
         args: dict[str, object] = (
             {"operation_id": operation.semantic_operation_id, "effect_id": effect_id}
             if rec_op == "effects.reconcile"
             else {"effect_id": effect_id}
         )
-        for extra_key in ("predecessor_effect_id", "delivery_ref"):
-            extra_val = arguments.get(extra_key)
-            if isinstance(extra_val, str) and extra_val:
-                args[extra_key] = extra_val
+        _append_reconcile_extras(args, operation.semantic_operation_id, arguments)
         return {"operation_id": rec_op, "arguments": args}
     if operation.access_mode == "reconcile":
         if operation.semantic_operation_id == "effects.reconcile":
@@ -1621,18 +1646,12 @@ def _build_reconcile_reader(
                 and orig_eff
             ):
                 args = {"operation_id": orig_op, "effect_id": orig_eff}
-                for extra_key in ("predecessor_effect_id", "delivery_ref"):
-                    extra_val = arguments.get(extra_key)
-                    if isinstance(extra_val, str) and extra_val:
-                        args[extra_key] = extra_val
+                _append_reconcile_extras(args, orig_op, arguments)
                 return {"operation_id": "effects.reconcile", "arguments": args}
             return None
         if effect_id is not None:
             args = {"effect_id": effect_id}
-            for extra_key in ("predecessor_effect_id", "delivery_ref"):
-                extra_val = arguments.get(extra_key)
-                if isinstance(extra_val, str) and extra_val:
-                    args[extra_key] = extra_val
+            _append_reconcile_extras(args, operation.semantic_operation_id, arguments)
             return {"operation_id": operation.semantic_operation_id, "arguments": args}
     return None
 
@@ -1793,6 +1812,7 @@ def _contract_tool_error(
     operation: SemanticOperation | None = None,
     phase: str = "handler",
     effect_id: str | None = None,
+    reconcile_reader: dict[str, object] | None = None,
     error_audit_store: ErrorAuditStore | None = None,
 ) -> dict[str, object]:
     operation_id = (
@@ -1821,6 +1841,7 @@ def _contract_tool_error(
         operation_ref=operation_ref,
         effect_id=effect_id,
         correlation_ref=(context.correlation_ref() if context is not None else None),
+        reconcile_reader=reconcile_reader,
     )
     _audit_best_effort(error_audit_store, contract, effect=effect)
 

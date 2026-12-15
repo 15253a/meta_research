@@ -16,7 +16,7 @@ async function workspace(page: Page, preQuest = false) {
   const state = {
     config: { revision: "r1", services: [], root_kinds: rootKinds } as ExternalMcpConfiguration,
     writes: [] as { services: ExternalMcpService[]; expected_revision: string }[],
-    tests: [] as { connection: ExternalMcpConnection }[], readFailure: false, stale: false, connectionFailure: false, conditionReads: 0,
+    tests: [] as { connection: ExternalMcpConnection; service_id?: string }[], readFailure: false, stale: false, connectionFailure: false, conditionReads: 0,
   };
   await page.context().addCookies([{ name: "meta_research_csrf", value: "test-csrf", domain: "127.0.0.1", path: "/" }]);
   const webRoot = process.env.META_RESEARCH_WEB_DIST ?? resolve(import.meta.dirname, "../../src/meta_research/web_dist");
@@ -134,4 +134,37 @@ test("system MCP keeps an unsaved connection when configuration is reopened", as
   await expect(settings(page).getByRole("textbox", { name: "服务名称", exact: true })).toHaveValue("尚未保存的系统服务");
   await expect(settings(page).getByRole("textbox", { name: "启动命令", exact: true })).toHaveValue("python");
   expect(state.writes).toEqual([]);
+});
+
+test("saved same-URL services send their exact service_id on test-connection", async ({ page }) => {
+  const state = await workspace(page, true);
+  state.config = {
+    revision: "r1",
+    root_kinds: rootKinds,
+    services: [
+      {
+        service_id: "svc_a",
+        name: "Service A",
+        connection: { transport: "streamable_http", url: "http://127.0.0.1:18999/mcp", headers: { Authorization: "[redacted]" } },
+        allowed_root_kinds: rootKinds,
+        research_instructions: "",
+      },
+      {
+        service_id: "svc_b",
+        name: "Service B",
+        connection: { transport: "streamable_http", url: "http://127.0.0.1:18999/mcp", headers: { Authorization: "[redacted]" } },
+        allowed_root_kinds: rootKinds,
+        research_instructions: "",
+      },
+    ],
+  };
+  await open(page);
+  const testButtons = settings(page).getByRole("button", { name: "测试连接", exact: true });
+  await expect(testButtons).toHaveCount(2);
+  await testButtons.nth(1).click();
+  await expect(settings(page).getByRole("status")).toContainText("发现 2 个工具；未执行业务操作");
+  expect(state.tests[0]).toMatchObject({
+    service_id: "svc_b",
+    connection: { transport: "streamable_http", url: "http://127.0.0.1:18999/mcp", headers: { Authorization: "[redacted]" } },
+  });
 });

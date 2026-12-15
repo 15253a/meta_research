@@ -1960,10 +1960,24 @@ def create_app(
     async def test_external_mcp_connection(request: Request):
         try:
             value = await request.json()
-            if not isinstance(value, dict) or set(value) != {"connection"}:
+            if (
+                not isinstance(value, dict)
+                or "connection" not in value
+                or set(value) - {"connection", "service_id"}
+            ):
+                raise ExternalMcpError("external_mcp_connection_invalid")
+            raw_service_id = value.get("service_id")
+            if raw_service_id is not None and (
+                not isinstance(raw_service_id, str)
+                or re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", raw_service_id) is None
+            ):
                 raise ExternalMcpError("external_mcp_connection_invalid")
             connection = parse_connection(value["connection"])
-            return await asyncio.to_thread(runtime.external_mcp.test_connection, connection)
+            return await asyncio.to_thread(
+                runtime.external_mcp.test_connection,
+                connection,
+                service_id=raw_service_id,
+            )
         except (ExternalMcpError, ValueError) as error:
             code = str(getattr(error, "code", "external_mcp_connection_invalid"))
             return _contract_error(

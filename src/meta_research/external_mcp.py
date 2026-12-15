@@ -118,6 +118,42 @@ def _http_destination_identity(url: str) -> tuple[str, str, int | None, str]:
     )
 
 
+def _stdio_destination_identity(
+    conn: dict[str, Any],
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Bind stdio secret inheritance to command, working directory, AND non-secret launch target args."""
+    args = conn.get("arguments")
+    redacted_args = tuple(redact_cli_arguments(args)) if isinstance(args, list) else ()
+    return (
+        conn.get("command") if isinstance(conn.get("command"), str) else None,
+        conn.get("working_directory") if isinstance(conn.get("working_directory"), str) else None,
+        redacted_args,
+    )
+
+
+def _connection_has_redacted(conn: dict[str, Any]) -> bool:
+    transport = conn.get("transport")
+    if transport == "streamable_http":
+        url = conn.get("url")
+        if isinstance(url, str):
+            if REDACTED in url:
+                return True
+            parsed = urlsplit(url)
+            if any(val == REDACTED for _name, val in parse_qsl(parsed.query, keep_blank_values=True)):
+                return True
+        headers = conn.get("headers")
+        if isinstance(headers, dict) and any(v == REDACTED for v in headers.values()):
+            return True
+    elif transport == "stdio":
+        env = conn.get("environment")
+        if isinstance(env, dict) and any(isinstance(v, str) and REDACTED in v for v in env.values()):
+            return True
+        args = conn.get("arguments")
+        if isinstance(args, list) and any(isinstance(a, str) and REDACTED in a for a in args):
+            return True
+    return False
+
+
 def _redact_connection(connection: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of connection safe for HTTP API responses (no plaintext credentials)."""
     redacted = dict(connection)
@@ -253,8 +289,7 @@ def _merge_redacted_connection(
         same_dest = (
             prev_conn is not None
             and prev_conn.get("transport") == "stdio"
-            and conn.get("command") == prev_conn.get("command")
-            and conn.get("working_directory") == prev_conn.get("working_directory")
+            and _stdio_destination_identity(conn) == _stdio_destination_identity(prev_conn)
         )
         prev_env = prev_conn.get("environment", {}) if same_dest and prev_conn is not None else {}
         merged_env: dict[str, str] = {}
@@ -639,29 +674,45 @@ class ExternalMcpRuntime:
             )
             return config
 
-    def resolve_connection_for_test(self, connection: dict[str, Any]) -> dict[str, Any]:
-        """Resolve saved redacted placeholders ONLY against a stored service with identical destination."""
+    def resolve_connection_for_test(
+        self,
+        connection: dict[str, Any],
+        *,
+        service_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve redacted placeholders strictly by service_id (or unambiguous unique destination)."""
+        if not _connection_has_redacted(connection):
+            return parse_connection(connection)
         current = self.read_config()
         matching_prev: dict[str, Any] | None = None
-        for svc in current.services:
-            prev_conn = json.loads(svc.connection_json)
-            if prev_conn.get("transport") != connection.get("transport"):
-                continue
-            if connection.get("transport") == "streamable_http":
-                if _http_destination_identity(connection["url"]) == _http_destination_identity(prev_conn["url"]):
-                    matching_prev = prev_conn
+        if service_id is not None:
+            for svc in current.services:
+                if svc.service_id == service_id:
+                    matching_prev = json.loads(svc.connection_json)
                     break
-            elif connection.get("transport") == "stdio":
-                if (
-                    connection.get("command") == prev_conn.get("command")
-                    and connection.get("working_directory") == prev_conn.get("working_directory")
-                ):
-                    matching_prev = prev_conn
-                    break
+        else:
+            matches: list[dict[str, Any]] = []
+            for svc in current.services:
+                prev_conn = json.loads(svc.connection_json)
+                if prev_conn.get("transport") != connection.get("transport"):
+                    continue
+                if connection.get("transport") == "streamable_http":
+                    if _http_destination_identity(connection["url"]) == _http_destination_identity(prev_conn["url"]):
+                        matches.append(prev_conn)
+                elif connection.get("transport") == "stdio":
+                    if _stdio_destination_identity(connection) == _stdio_destination_identity(prev_conn):
+                        matches.append(prev_conn)
+            if len(matches) == 1:
+                matching_prev = matches[0]
         return _merge_redacted_connection(connection, matching_prev)
 
-    def test_connection(self, connection: dict[str, Any]) -> dict[str, Any]:
-        resolved = self.resolve_connection_for_test(connection)
+    def test_connection(
+        self,
+        connection: dict[str, Any],
+        *,
+        service_id: str | None = None,
+    ) -> dict[str, Any]:
+        resolved = self.resolve_connection_for_test(connection, service_id=service_id)
         result = self.test_direct_connection(resolved)
         if result["status"] == "ready":
             return {key: value for key, value in result.items() if key != "tools"}

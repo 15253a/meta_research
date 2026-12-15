@@ -497,6 +497,20 @@ def _adjudicate_4d(
     )
 
 
+def _valid_reconcile_reader(
+    reader: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if not isinstance(reader, Mapping):
+        return None
+    op_id = reader.get("operation_id")
+    args = reader.get("arguments")
+    if not isinstance(op_id, str) or not op_id or not isinstance(args, Mapping):
+        return None
+    if op_id == "effects.reconcile" and args.get("operation_id") == "effects.reconcile":
+        return None
+    return reader
+
+
 def error_contract_from_core_error(
     error: Exception,
     *,
@@ -524,7 +538,7 @@ def error_contract_from_core_error(
     )
     resolved_scope = impact_scope or error.impact_scope or "operation"
     resolved_resource = resource_key or error.resource_key
-    resolved_reader = reconcile_reader or error.reconcile_reader
+    resolved_reader = _valid_reconcile_reader(reconcile_reader or error.reconcile_reader)
     if (
         resolved_status is EffectStatus.UNKNOWN
         and resolved_reader is None
@@ -807,6 +821,7 @@ def error_contract_from_legacy(
     effect_id: str | None = None,
     correlation_ref: str | None = None,
     external_billable: bool = False,
+    reconcile_reader: Mapping[str, Any] | None = None,
 ) -> ErrorContract:
     """Map a legacy code/details pair via the thin P2 bridge, falling back safely if unmapped."""
     raw = dict(details or {})
@@ -861,7 +876,7 @@ def error_contract_from_legacy(
             redact_text(str(resolved_phase))[:32],
         )
         resolved_code = code
-        if raw.get("business_action_attempted") is False or raw.get("call_execution") == "not_started":
+        if raw.get("business_action_attempted") is False and raw.get("effect_status") is None:
             status = EffectStatus.NOT_STARTED
         else:
             status = _status_for(code, raw, effect=effect)
@@ -963,18 +978,34 @@ def error_contract_from_legacy(
     } or agent or operator:
         retry_allowed = False
 
-    reconcile_reader = None
+    resolved_reconcile_reader: Mapping[str, Any] | None = None
     if unknown and not external_billable:
-        rec_op = raw.get("reconciliation_operation_id")
-        if isinstance(rec_op, str) and rec_op and effect_id is not None:
-            reconcile_reader = {
-                "operation_id": rec_op,
-                "arguments": (
+        resolved_reconcile_reader = _valid_reconcile_reader(reconcile_reader)
+        if resolved_reconcile_reader is None:
+            rec_op = raw.get("reconciliation_operation_id")
+            if (
+                isinstance(rec_op, str)
+                and rec_op
+                and effect_id is not None
+                and not (rec_op == "effects.reconcile" and operation_id == "effects.reconcile")
+            ):
+                rec_args: dict[str, Any] = (
                     {"operation_id": operation_id, "effect_id": effect_id}
                     if rec_op == "effects.reconcile"
                     else {"effect_id": effect_id}
-                ),
-            }
+                )
+                if operation_id == "human_request.open":
+                    pred = raw.get("predecessor_request_ref")
+                    if isinstance(pred, str) and pred.strip():
+                        rec_args["predecessor_request_ref"] = pred.strip()
+                elif operation_id in {"human_guidance.read", "human_guidance.feedback"}:
+                    deliv = raw.get("delivery_ref")
+                    if isinstance(deliv, str) and deliv.strip():
+                        rec_args["delivery_ref"] = deliv.strip()
+                resolved_reconcile_reader = {
+                    "operation_id": rec_op,
+                    "arguments": rec_args,
+                }
 
     message = raw.get("message") if isinstance(raw.get("message"), str) else None
     native_meta = {
@@ -1010,7 +1041,7 @@ def error_contract_from_legacy(
         disposition=disposition,
         impact_scope=str(raw.get("impact_scope") or "operation"),
         resource_key=raw.get("resource_key") if isinstance(raw.get("resource_key"), str) else None,
-        reconcile_reader=reconcile_reader,
+        reconcile_reader=resolved_reconcile_reader,
         scope_refs=_scope_refs_from_raw(raw),
         native_meta=native_meta,
         external_billable=external_billable,

@@ -3,14 +3,15 @@ import { fetchExternalMcp, ProductError, saveExternalMcp, testExternalMcpConnect
   type ExternalMcpConfiguration, type ExternalMcpConnection, type ExternalMcpService } from "./api";
 
 type ServiceDraft = Omit<ExternalMcpService, "connection"> & {
+  savedServiceId?: string;
   transport: ExternalMcpConnection["transport"]; command: string; arguments: string;
   environment: string; workingDirectory: string; url: string; headers: string;
 };
 let systemPageDraft: { basis: ExternalMcpConfiguration; services: ServiceDraft[]; testResult: { index: number; text: string } | null } | null = null;
 
-function draft(service: ExternalMcpService): ServiceDraft {
+function draft(service: ExternalMcpService, persisted = true): ServiceDraft {
   const connection = service.connection;
-  return { service_id: service.service_id, name: service.name,
+  return { service_id: service.service_id, ...(persisted ? { savedServiceId: service.service_id } : {}), name: service.name,
     allowed_root_kinds: [...service.allowed_root_kinds], research_instructions: service.research_instructions,
     transport: connection.transport, command: connection.transport === "stdio" ? connection.command : "",
     arguments: JSON.stringify(connection.transport === "stdio" ? connection.arguments : [], null, 2),
@@ -65,9 +66,9 @@ export function ExternalMcpSettings() {
     void fetchExternalMcp(controller.signal).then(value => {
       if (!current) return;
       const cached = attempt === 0 ? systemPageDraft : null;
-      const dirty = cached && JSON.stringify(cached.services) !== JSON.stringify(cached.basis.services.map(draft));
+      const dirty = cached && JSON.stringify(cached.services) !== JSON.stringify(cached.basis.services.map(item => draft(item, true)));
       const stale = Boolean(dirty && cached.basis.revision !== value.revision);
-      setBasis(dirty ? cached.basis : value); setServices(dirty ? cached.services : value.services.map(draft)); setConflict(stale); setSaved(false);
+      setBasis(dirty ? cached.basis : value); setServices(dirty ? cached.services : value.services.map(item => draft(item, true))); setConflict(stale); setSaved(false);
       setTestResult(dirty ? cached.testResult : null);
       if (stale) setError("外部 MCP 配置已变化。当前编辑已保留，请核对最新版本后继续。");
     }).catch(() => {
@@ -89,7 +90,7 @@ export function ExternalMcpSettings() {
     while (services.some(service => service.service_id === `service_${id}`)) id += 1;
     setServices(previous => [...previous, draft({ service_id: `service_${id}`, name: "",
       connection: { transport: "stdio", command: "", arguments: [], environment: {} },
-      allowed_root_kinds: [...basis.root_kinds], research_instructions: "" })]);
+      allowed_root_kinds: [...basis.root_kinds], research_instructions: "" }, false)]);
     setSaved(false); setTestResult(null);
   };
   const save = async () => {
@@ -99,7 +100,7 @@ export function ExternalMcpSettings() {
       const value = await saveExternalMcp(services.map(service => ({ service_id: service.service_id, name: service.name,
         connection: connection(service), allowed_root_kinds: service.allowed_root_kinds, research_instructions: service.research_instructions })), basis.revision);
       if (!alive.current) return;
-      setBasis(value); setServices(value.services.map(draft)); setSaved(true);
+      setBasis(value); setServices(value.services.map(item => draft(item, true))); setSaved(true);
     } catch (caught) {
       if (!alive.current) return;
       const stale = caught instanceof ProductError && caught.code === "external_mcp_config_stale";
@@ -113,7 +114,12 @@ export function ExternalMcpSettings() {
   const test = async (index: number) => {
     setBusy(true); setTesting(index); setTestResult(null); setError(null);
     try {
-      const result = await testExternalMcpConnection(connection(services[index]));
+      const target = services[index];
+      const savedServiceId =
+        target.savedServiceId && target.savedServiceId === target.service_id
+          ? target.savedServiceId
+          : undefined;
+      const result = await testExternalMcpConnection(connection(target), savedServiceId);
       if (!alive.current) return;
       setTestResult({ index, text: result.status === "ready"
         ? `连接成功：${result.server_name}，发现 ${result.tool_count} 个工具；未执行业务操作。`
