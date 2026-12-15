@@ -4198,12 +4198,18 @@ def _codex_turn_insufficient_balance(events: tuple[dict[str, object], ...]) -> b
     return isinstance(code, str) and code.strip().casefold() == "insufficient_balance"
 
 
+_LEGACY_AUTH_FAILURE_RE = re.compile(
+    r"(?i)(?:\b401\s+unauthorized\b|\bhttp[/ ]*(?:1\.[01]\s+)?401\b"
+    r"|\bauthentication\s+(?:failed|required|revoked|error|invalid)\b"
+    r"|\blogin\s+required\b|\binvalid[_\s-]?api[_\s-]?key\b|\bnot\s+authenticated\b)"
+)
+
+
 def _looks_like_auth_failure(stderr: str) -> bool:
-    lowered = stderr.lower()
-    return any(
-        marker in lowered
-        for marker in ("unauthorized", "authentication", "login required", "401")
-    )
+    """ISOLATED LEGACY HEURISTIC — never triggers on ordinary prose like 'row 401'."""
+    if not isinstance(stderr, str) or not stderr.strip():
+        return False
+    return bool(_LEGACY_AUTH_FAILURE_RE.search(stderr))
 
 
 def _stream_has_auth_failure(stdout: str) -> bool:
@@ -4212,6 +4218,13 @@ def _stream_has_auth_failure(stdout: str) -> bool:
             if event.get("error_kind") == "auth_revoked":
                 return True
             continue
+        if event.get("type") == "turn.failed":
+            err = event.get("error")
+            if isinstance(err, dict):
+                info = err.get("codexErrorInfo")
+                conn = info.get("httpConnectionFailed") if isinstance(info, dict) else None
+                if isinstance(conn, dict) and conn.get("httpStatusCode") == 401:
+                    return True
         if event.get("type") not in {"system", "result", "assistant"}:
             continue
         if event.get("error_status") == 401 or event.get("api_error_status") == 401:

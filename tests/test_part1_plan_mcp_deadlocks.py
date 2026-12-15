@@ -827,16 +827,11 @@ def test_non_owner_effect_and_reconcile_admission_returns_rejected_without_recon
             result = response["result"]
             assert result["isError"] is True
             payload = result["structuredContent"]
-            assert payload["code"] == "capability_unavailable"
-            details = payload["details"]
-            assert details["reason"] == "root_kind_not_owner"
-            assert details["call_execution"] == "not_started"
-            assert details["effect_status"] == "rejected"
-            assert details["reconcile_same_effect"] is False
-            assert details["next_action"] == "correct_input"
-            assert details["retry_allowed"] is False
-            assert details["operator_required"] is False
-            assert details["recovery_owner"] == "agent"
+            assert payload["code"] == "access.denied"
+            assert payload["owner"] == "agent"
+            assert payload["effect_status"] == "not_applied"
+            assert "details" not in payload
+            assert "not owned by root kind" in payload["message"]
 
         # Transient admission unavailability (non-owner-mismatch) stays not_started without reconcile.
         transient_gw = SemanticMcpGateway(
@@ -885,9 +880,9 @@ def test_non_owner_effect_and_reconcile_admission_returns_rejected_without_recon
         )
         t_details = t_resp["result"]["structuredContent"]["details"]
         assert t_details["call_execution"] == "not_started"
-        assert t_details["effect_status"] == "not_started"
-        assert t_details["reconcile_same_effect"] is False
-        assert t_details["next_action"] != "reconcile"
+        assert t_details["effect_status"] == "not_applied"
+        assert "reconcile_reader" not in t_details
+        assert "next_action" not in t_details
     finally:
         runtime.close()
 
@@ -895,6 +890,8 @@ def test_non_owner_effect_and_reconcile_admission_returns_rejected_without_recon
 def test_readonly_bad_args_never_escalate_on_audit_failure_or_touch_audit_write_lock(
     tmp_path: Path,
 ) -> None:
+    from meta_research.error_audit import audit_health_status, reset_audit_health_status
+
     class _LockedAuditStore(ErrorAuditStore):
         def __init__(self, database, feed):
             super().__init__(database, feed)
@@ -904,6 +901,7 @@ def test_readonly_bad_args_never_escalate_on_audit_failure_or_touch_audit_write_
             self.record_calls += 1
             raise sqlite3.OperationalError("database is locked")
 
+    reset_audit_health_status()
     runtime = build_production_runtime(
         prepare_data_root(tmp_path / "readonly-audit"),
         power_inhibitor=OperatorAttestedPowerInhibitor(),
@@ -969,7 +967,7 @@ def test_readonly_bad_args_never_escalate_on_audit_failure_or_touch_audit_write_
             phase="primary",
         )
 
-        # 1) Read-only bad args must NOT touch ErrorAuditStore or escalate to operator.
+        # 1) Read-only bad args must NOT touch ErrorAuditStore or escalate to system/operator.
         for req_id, op_name, args in (
             (1, "research_memory.content.read", {}),
             (2, "tools.catalog.page", {"limit": 101}),
@@ -987,10 +985,10 @@ def test_readonly_bad_args_never_escalate_on_audit_failure_or_touch_audit_write_
             payload = resp["result"]["structuredContent"]
             assert payload["code"] == "semantic_input_schema_mismatch"
             details = payload["details"]
-            assert details["operator_required"] is False
-            assert details["recovery_owner"] == "agent"
-            assert details["next_action"] == "correct_input"
-            assert details["feedback_stage_agent"] is True
+            assert details["owner"] == "agent"
+            assert details["effect_status"] == "not_applied"
+            assert "operator_required" not in details
+            assert "audit_ref" not in details
         assert broken_audit.record_calls == 0
 
         _, ro_handler_resp = gateway.dispatch(
@@ -1004,13 +1002,14 @@ def test_readonly_bad_args_never_escalate_on_audit_failure_or_touch_audit_write_
         )
         ro_details = ro_handler_resp["result"]["structuredContent"]["details"]
         assert broken_audit.record_calls == 0
-        assert ro_details["audit_ref"] is None
-        assert ro_details["audit_status"] == "skipped_read_only"
-        assert ro_details["operator_required"] is False
-        assert ro_details["recovery_owner"] == "agent"
-        assert ro_details["next_action"] == "correct_input"
+        assert ro_details["owner"] == "agent"
+        assert ro_details["effect_status"] == "not_applied"
+        assert "audit_ref" not in ro_details
+        assert "audit_status" not in ro_details
+        assert "operator_required" not in ro_details
 
-        # 3) Effect operation handler failure with broken audit MUST still escalate to operator.
+        # 3) Effect operation handler failure with broken audit records best-effort degradation
+        #    via process health signal and still escalates owner to system with unknown effect.
         _, eff_resp = gateway.dispatch(
             conn.token,
             {
@@ -1020,12 +1019,20 @@ def test_readonly_bad_args_never_escalate_on_audit_failure_or_touch_audit_write_
                 "params": {"name": "test.effect.handler_error", "arguments": {"effect_id": "eff-1"}},
             },
         )
-        eff_details = eff_resp["result"]["structuredContent"]["details"]
+        eff_payload = eff_resp["result"]["structuredContent"]
         assert broken_audit.record_calls == 1
-        assert eff_details["audit_status"] == "unavailable"
-        assert eff_details["operator_required"] is True
-        assert eff_details["recovery_owner"] == "operator"
+        assert audit_health_status()["degraded"] is True
+        assert eff_payload["code"] == "internal.error"
+        assert eff_payload["owner"] == "system"
+        assert eff_payload["effect_status"] == "unknown"
+        assert eff_payload["reconcile_reader"] == {
+            "operation_id": "test.effect.handler_error.reconcile",
+            "arguments": {"effect_id": "eff-1"},
+        }
+        assert "audit_status" not in eff_payload
+        assert "audit_ref" not in eff_payload
     finally:
+        reset_audit_health_status()
         runtime.close()
 
 

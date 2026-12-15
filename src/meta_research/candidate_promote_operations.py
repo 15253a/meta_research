@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from meta_research.environment_operations import _scope
+from meta_research.errors import DomainRejected
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
@@ -34,9 +35,11 @@ def reconcile_candidate_promote_operation(
     *, graph, agent_runtime, context, effect_id: str
 ) -> dict[str, object]:
     if context.root_kind not in _ALLOWED_ROOT_KINDS:
-        raise SemanticMcpError(
-            "capability_unavailable",
-            {"reason": "root_kind_not_owner", "operation_id": "research_graph.candidates.promote"},
+        raise DomainRejected(
+            "access.denied",
+            detail_kind="root_kind_not_owner",
+            message="Only bundle or reasoning roots may reconcile candidate promotion.",
+            legacy_code="capability_unavailable",
         )
     try:
         scope = _scope(agent_runtime, context, reconcile=True)
@@ -55,12 +58,11 @@ def reconcile_candidate_promote_operation(
 def candidate_promote_operations(graph, agent_runtime) -> tuple[SemanticOperation, ...]:
     def invoke(context, arguments):
         if context.root_kind not in _ALLOWED_ROOT_KINDS:
-            raise SemanticMcpError(
-                "capability_unavailable",
-                {
-                    "reason": "root_kind_not_owner",
-                    "operation_id": "research_graph.candidates.promote",
-                },
+            raise DomainRejected(
+                "access.denied",
+                detail_kind="root_kind_not_owner",
+                message="Only bundle or reasoning roots may promote candidates.",
+                legacy_code="capability_unavailable",
             )
         try:
             scope = _scope(agent_runtime, context, reconcile=False)

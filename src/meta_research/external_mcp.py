@@ -12,14 +12,27 @@ import re
 import secrets
 import threading
 from typing import Any, Callable, Iterator
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from jsonschema import Draft202012Validator, ValidationError, SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from meta_research.external_mcp_client import ExternalMcpClient, ExternalMcpClientError
-from meta_research.error_contract import error_contract_from_legacy
+from meta_research.error_contract import (
+    EffectStatus,
+    error_contract_from_core_error,
+    error_contract_from_legacy,
+)
+from meta_research.error_sanitization import (
+    REDACTED,
+    redact_cli_arguments,
+    redact_text,
+    redact_value,
+    seal_secret_text,
+    unseal_secret_text,
+)
+from meta_research.errors import ContractViolation, DomainRejected, InfrastructureFailure
 from meta_research.owners.common import canonical_hash, canonical_json
 from meta_research.provider_supervisor import SupervisorFileLock, ensure_transport_key
 from meta_research.root_capabilities import ROOT_AGENT_KINDS, RootAgentKind
@@ -95,6 +108,193 @@ def _schema_diagnostic(error: ValidationError, depth: int = 0) -> dict[str, Any]
     return details
 
 
+def _http_destination_identity(url: str) -> tuple[str, str, int | None, str]:
+    parsed = urlsplit(url)
+    return (
+        parsed.scheme.lower(),
+        (parsed.hostname or "").lower(),
+        parsed.port,
+        parsed.path,
+    )
+
+
+def _redact_connection(connection: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of connection safe for HTTP API responses (no plaintext credentials)."""
+    redacted = dict(connection)
+    if redacted.get("transport") == "streamable_http":
+        if isinstance(redacted.get("url"), str):
+            redacted["url"] = redact_text(redacted["url"])
+        headers = redacted.get("headers")
+        if isinstance(headers, dict):
+            # Redact ALL header values unconditionally (never rely on header-name heuristics).
+            redacted["headers"] = {key: REDACTED for key in headers}
+    elif redacted.get("transport") == "stdio":
+        env = redacted.get("environment")
+        if isinstance(env, dict):
+            # Redact ALL environment values unconditionally.
+            redacted["environment"] = {key: REDACTED for key in env}
+        args = redacted.get("arguments")
+        if isinstance(args, list):
+            redacted["arguments"] = redact_cli_arguments(args)
+    return redacted
+
+
+def _seal_connection_for_disk(key: bytes, connection: dict[str, Any]) -> dict[str, Any]:
+    """Unconditionally seal credential-bearing connection fields so disk holds zero plaintext."""
+    sealed = dict(connection)
+    if sealed.get("transport") == "streamable_http":
+        headers = sealed.get("headers")
+        if isinstance(headers, dict):
+            sealed["headers"] = {
+                h_key: seal_secret_text(key, h_val)
+                for h_key, h_val in headers.items()
+            }
+        if isinstance(sealed.get("url"), str):
+            sealed["url"] = seal_secret_text(key, sealed["url"])
+    elif sealed.get("transport") == "stdio":
+        env = sealed.get("environment")
+        if isinstance(env, dict):
+            sealed["environment"] = {
+                e_key: seal_secret_text(key, e_val)
+                for e_key, e_val in env.items()
+            }
+        args = sealed.get("arguments")
+        if isinstance(args, list):
+            sealed["arguments"] = [seal_secret_text(key, arg) for arg in args]
+    return sealed
+
+
+def _unseal_connection_from_disk(key: bytes, connection: dict[str, Any]) -> dict[str, Any]:
+    """Reverse ``_seal_connection_for_disk`` transparently on snapshot/config read."""
+    unsealed = dict(connection)
+    if unsealed.get("transport") == "streamable_http":
+        headers = unsealed.get("headers")
+        if isinstance(headers, dict):
+            unsealed["headers"] = {
+                h_key: unseal_secret_text(key, h_val)
+                for h_key, h_val in headers.items()
+            }
+        if isinstance(unsealed.get("url"), str):
+            unsealed["url"] = unseal_secret_text(key, unsealed["url"])
+    elif unsealed.get("transport") == "stdio":
+        env = unsealed.get("environment")
+        if isinstance(env, dict):
+            unsealed["environment"] = {
+                e_key: unseal_secret_text(key, e_val)
+                for e_key, e_val in env.items()
+            }
+        args = unsealed.get("arguments")
+        if isinstance(args, list):
+            unsealed["arguments"] = [unseal_secret_text(key, arg) for arg in args]
+    return unsealed
+
+
+def _merge_redacted_http_url(incoming_url: str, prev_url: str | None) -> str:
+    parsed_in = urlsplit(incoming_url)
+    in_pairs = parse_qsl(parsed_in.query, keep_blank_values=True)
+    has_redacted = (
+        REDACTED in incoming_url
+        or any(val == REDACTED for _name, val in in_pairs)
+    )
+    if not has_redacted:
+        return incoming_url
+    if prev_url is None or _http_destination_identity(incoming_url) != _http_destination_identity(prev_url):
+        raise ExternalMcpError("external_mcp_config_invalid")
+    if incoming_url == redact_text(prev_url):
+        return prev_url
+    parsed_prev = urlsplit(prev_url)
+    prev_queues: dict[str, list[str]] = {}
+    for name, val in parse_qsl(parsed_prev.query, keep_blank_values=True):
+        prev_queues.setdefault(name, []).append(val)
+    merged_pairs: list[tuple[str, str]] = []
+    for name, val in in_pairs:
+        if val == REDACTED:
+            bucket = prev_queues.get(name)
+            if not bucket:
+                raise ExternalMcpError("external_mcp_config_invalid")
+            merged_pairs.append((name, bucket.pop(0)))
+        else:
+            merged_pairs.append((name, val))
+    rebuilt = urlunsplit(
+        (parsed_in.scheme, parsed_in.netloc, parsed_in.path, urlencode(merged_pairs), parsed_in.fragment)
+    )
+    if REDACTED in rebuilt:
+        raise ExternalMcpError("external_mcp_config_invalid")
+    return rebuilt
+
+
+def _merge_redacted_connection(
+    incoming_conn: dict[str, Any],
+    prev_conn: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Resolve redacted placeholders ONLY when transport & destination identity are unchanged."""
+    conn = dict(incoming_conn)
+    transport = conn.get("transport")
+    if transport == "streamable_http":
+        same_dest = (
+            prev_conn is not None
+            and prev_conn.get("transport") == "streamable_http"
+            and _http_destination_identity(conn["url"]) == _http_destination_identity(prev_conn["url"])
+        )
+        conn["url"] = _merge_redacted_http_url(
+            conn["url"], prev_conn["url"] if same_dest and prev_conn is not None else None
+        )
+        prev_headers = prev_conn.get("headers", {}) if same_dest and prev_conn is not None else {}
+        merged_headers: dict[str, str] = {}
+        for k, v in conn.get("headers", {}).items():
+            if v == REDACTED:
+                if not same_dest or k not in prev_headers:
+                    raise ExternalMcpError("external_mcp_config_invalid")
+                merged_headers[k] = prev_headers[k]
+            else:
+                merged_headers[k] = v
+        conn["headers"] = merged_headers
+    elif transport == "stdio":
+        same_dest = (
+            prev_conn is not None
+            and prev_conn.get("transport") == "stdio"
+            and conn.get("command") == prev_conn.get("command")
+            and conn.get("working_directory") == prev_conn.get("working_directory")
+        )
+        prev_env = prev_conn.get("environment", {}) if same_dest and prev_conn is not None else {}
+        merged_env: dict[str, str] = {}
+        for k, v in conn.get("environment", {}).items():
+            if v == REDACTED:
+                if not same_dest or k not in prev_env:
+                    raise ExternalMcpError("external_mcp_config_invalid")
+                merged_env[k] = prev_env[k]
+            elif REDACTED in v:
+                if same_dest and k in prev_env and redact_text(prev_env[k]) == v:
+                    merged_env[k] = prev_env[k]
+                else:
+                    raise ExternalMcpError("external_mcp_config_invalid")
+            else:
+                merged_env[k] = v
+        conn["environment"] = merged_env
+
+        in_args = list(conn.get("arguments", []))
+        if any(REDACTED in arg for arg in in_args):
+            if not same_dest or prev_conn is None:
+                raise ExternalMcpError("external_mcp_config_invalid")
+            prev_args = list(prev_conn.get("arguments", []))
+            redacted_prev_args = redact_cli_arguments(prev_args)
+            if in_args == redacted_prev_args:
+                merged_args = prev_args
+            else:
+                merged_args = []
+                for idx, arg in enumerate(in_args):
+                    if REDACTED in arg:
+                        if idx < len(prev_args) and redacted_prev_args[idx] == arg:
+                            merged_args.append(prev_args[idx])
+                        else:
+                            raise ExternalMcpError("external_mcp_config_invalid")
+                    else:
+                        merged_args.append(arg)
+            conn["arguments"] = merged_args
+    # Re-validate merged connection (including the 64 KiB canonical JSON size limit!).
+    return parse_connection(conn)
+
+
 @dataclass(frozen=True)
 class ExternalMcpServiceConfig:
     service_id: str
@@ -108,6 +308,18 @@ class ExternalMcpServiceConfig:
             "connection": json.loads(self.connection_json), "allowed_root_kinds": list(self.allowed_root_kinds),
             "research_instructions": self.research_instructions}
 
+    def as_redacted_dict(self) -> dict[str, Any]:
+        return {"service_id": self.service_id, "name": self.name,
+            "connection": _redact_connection(json.loads(self.connection_json)),
+            "allowed_root_kinds": list(self.allowed_root_kinds),
+            "research_instructions": self.research_instructions}
+
+    def as_disk_dict(self, key: bytes) -> dict[str, Any]:
+        return {"service_id": self.service_id, "name": self.name,
+            "connection": _seal_connection_for_disk(key, json.loads(self.connection_json)),
+            "allowed_root_kinds": list(self.allowed_root_kinds),
+            "research_instructions": self.research_instructions}
+
 
 @dataclass(frozen=True)
 class ExternalMcpConfiguration:
@@ -116,6 +328,10 @@ class ExternalMcpConfiguration:
 
     def as_dict(self) -> dict[str, Any]:
         return {"revision": self.revision, "services": [service.as_dict() for service in self.services],
+            "root_kinds": list(ROOT_AGENT_KINDS)}
+
+    def as_redacted_dict(self) -> dict[str, Any]:
+        return {"revision": self.revision, "services": [service.as_redacted_dict() for service in self.services],
             "root_kinds": list(ROOT_AGENT_KINDS)}
 
 
@@ -128,6 +344,11 @@ class FrozenExternalService:
 
     def as_dict(self) -> dict[str, Any]:
         return {"service": self.service.as_dict(), "server_instructions": self.server_instructions,
+            "catalog": json.loads(self.catalog_json),
+            "discovery_failure": None if self.discovery_failure_json is None else json.loads(self.discovery_failure_json)}
+
+    def as_disk_dict(self, key: bytes) -> dict[str, Any]:
+        return {"service": self.service.as_disk_dict(key), "server_instructions": self.server_instructions,
             "catalog": json.loads(self.catalog_json),
             "discovery_failure": None if self.discovery_failure_json is None else json.loads(self.discovery_failure_json)}
 
@@ -267,16 +488,17 @@ def _external_entry_tools() -> list[dict[str, Any]]:
 
 
 def _external_summary(service: ExternalMcpServiceConfig, tool: dict[str, Any]) -> dict[str, Any]:
+    summary_text = redact_text(str(tool.get("description", tool["name"]))).split(". ", 1)[0][:240]
     return {"name": exposed_tool_name(service.service_id, tool["name"]),
-            "summary": str(tool.get("description", tool["name"])).split(". ", 1)[0][:240],
-            "annotations": tool.get("annotations") or {},
+            "summary": summary_text,
+            "annotations": redact_value(tool.get("annotations") or {}),
             "contract_reader": {"name": "external_tools_contract", "arguments": {"name": exposed_tool_name(service.service_id, tool["name"])}}}
 
 
 def _external_service_overview(frozen: FrozenExternalService) -> dict[str, Any]:
     tools = json.loads(frozen.catalog_json)
-    return {"service_id": frozen.service.service_id, "service": frozen.service.name,
-            "research_instructions": frozen.service.research_instructions[:240],
+    return {"service_id": frozen.service.service_id, "service": redact_text(frozen.service.name),
+            "research_instructions": redact_text(frozen.service.research_instructions)[:240],
             "tools": [_external_summary(frozen.service, tool) for tool in tools[:2]], "tool_count": len(tools),
             "reader": {"name": "external_tools_catalog", "arguments": {"service_id": frozen.service.service_id}},
             "failure": None if frozen.discovery_failure_json is None else json.loads(frozen.discovery_failure_json)}
@@ -368,7 +590,18 @@ class ExternalMcpRuntime:
                 return ExternalMcpConfiguration(canonical_hash([]), ())
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
-                services = parse_services(value["services"])
+                raw_services = value["services"]
+                if not isinstance(raw_services, list):
+                    raise ValueError
+                unsealed_services = []
+                for item in raw_services:
+                    if not isinstance(item, dict) or not isinstance(item.get("connection"), dict):
+                        raise ValueError
+                    unsealed_services.append({
+                        **item,
+                        "connection": _unseal_connection_from_disk(self._key, item["connection"]),
+                    })
+                services = parse_services(unsealed_services)
                 revision = canonical_hash([service.as_dict() for service in services])
                 if value["revision"] != revision:
                     raise ValueError
@@ -381,12 +614,55 @@ class ExternalMcpRuntime:
             current = self.read_config()
             if current.revision != expected_revision:
                 raise ExternalMcpError("external_mcp_config_stale")
-            config = ExternalMcpConfiguration(canonical_hash([service.as_dict() for service in services]), services)
-            self._write(self._root / "config.json", {"revision": config.revision, "services": [service.as_dict() for service in services]}, exclusive=False)
+            existing_by_id = {svc.service_id: svc for svc in current.services}
+            merged: list[ExternalMcpServiceConfig] = []
+            for svc in services:
+                prev = existing_by_id.get(svc.service_id)
+                conn = json.loads(svc.connection_json)
+                prev_conn = json.loads(prev.connection_json) if prev is not None else None
+                merged_conn = _merge_redacted_connection(conn, prev_conn)
+                merged.append(
+                    ExternalMcpServiceConfig(
+                        svc.service_id,
+                        svc.name,
+                        canonical_json(merged_conn),
+                        svc.allowed_root_kinds,
+                        svc.research_instructions,
+                    )
+                )
+            final_services = tuple(merged)
+            config = ExternalMcpConfiguration(canonical_hash([service.as_dict() for service in final_services]), final_services)
+            self._write(
+                self._root / "config.json",
+                {"revision": config.revision, "services": [service.as_disk_dict(self._key) for service in final_services]},
+                exclusive=False,
+            )
             return config
 
+    def resolve_connection_for_test(self, connection: dict[str, Any]) -> dict[str, Any]:
+        """Resolve saved redacted placeholders ONLY against a stored service with identical destination."""
+        current = self.read_config()
+        matching_prev: dict[str, Any] | None = None
+        for svc in current.services:
+            prev_conn = json.loads(svc.connection_json)
+            if prev_conn.get("transport") != connection.get("transport"):
+                continue
+            if connection.get("transport") == "streamable_http":
+                if _http_destination_identity(connection["url"]) == _http_destination_identity(prev_conn["url"]):
+                    matching_prev = prev_conn
+                    break
+            elif connection.get("transport") == "stdio":
+                if (
+                    connection.get("command") == prev_conn.get("command")
+                    and connection.get("working_directory") == prev_conn.get("working_directory")
+                ):
+                    matching_prev = prev_conn
+                    break
+        return _merge_redacted_connection(connection, matching_prev)
+
     def test_connection(self, connection: dict[str, Any]) -> dict[str, Any]:
-        result = self.test_direct_connection(connection)
+        resolved = self.resolve_connection_for_test(connection)
+        result = self.test_direct_connection(resolved)
         if result["status"] == "ready":
             return {key: value for key, value in result.items() if key != "tools"}
         return result
@@ -449,9 +725,26 @@ class ExternalMcpRuntime:
                         "reason_code": error.code, "outcome": "tools_unavailable", "business_action_attempted": False}
                     frozen.append(FrozenExternalService(service, "", "[]", canonical_json(failure)))
                 else:
-                    frozen.append(FrozenExternalService(service, discovered["server_instructions"], canonical_json(discovered["tools"])))
+                    safe_instructions = redact_text(str(discovered["server_instructions"]))
+                    safe_tools = [
+                        {
+                            **tool,
+                            **(
+                                {"description": redact_text(tool["description"])}
+                                if isinstance(tool.get("description"), str)
+                                else {}
+                            ),
+                            **(
+                                {"annotations": redact_value(tool["annotations"])}
+                                if "annotations" in tool
+                                else {}
+                            ),
+                        }
+                        for tool in discovered["tools"]
+                    ]
+                    frozen.append(FrozenExternalService(service, safe_instructions, canonical_json(safe_tools)))
             payload = {"operation_key": operation_key, "root_kind": root_kind, "configuration_revision": config.revision,
-                "task_prompt": task_prompt, "services": [service.as_dict() for service in frozen],
+                "task_prompt": task_prompt, "services": [service.as_disk_dict(self._key) for service in frozen],
                 "recovery_guidance": _TOOL_GUIDANCE + ("\n\n" + (files("meta_research.skills") / "external-mcp-recovery.md").read_text(encoding="utf-8") if frozen else "")}
             self._write(path, {"payload": payload, "seal": hmac.new(self._key, canonical_json(payload).encode(), hashlib.sha256).hexdigest()}, exclusive=True)
             snapshot = self._read_snapshot(path)
@@ -494,8 +787,24 @@ class ExternalMcpRuntime:
             seal = hmac.new(self._key, canonical_json(payload).encode(), hashlib.sha256).hexdigest()
             if not hmac.compare_digest(document["seal"], seal):
                 raise ValueError
-            services = tuple(FrozenExternalService(parse_services([frozen["service"]])[0], frozen["server_instructions"], canonical_json(frozen["catalog"]),
-                None if frozen.get("discovery_failure") is None else canonical_json(frozen["discovery_failure"])) for frozen in payload["services"])
+            unsealed_services = []
+            for frozen in payload["services"]:
+                raw_svc = frozen["service"]
+                if not isinstance(raw_svc, dict) or not isinstance(raw_svc.get("connection"), dict):
+                    raise ValueError
+                unsealed_svc = {
+                    **raw_svc,
+                    "connection": _unseal_connection_from_disk(self._key, raw_svc["connection"]),
+                }
+                unsealed_services.append(
+                    FrozenExternalService(
+                        parse_services([unsealed_svc])[0],
+                        frozen["server_instructions"],
+                        canonical_json(frozen["catalog"]),
+                        None if frozen.get("discovery_failure") is None else canonical_json(frozen["discovery_failure"]),
+                    )
+                )
+            services = tuple(unsealed_services)
             return ExternalMcpOperationSnapshot(payload["operation_key"], payload["root_kind"], payload["configuration_revision"], payload["task_prompt"], services, canonical_hash(payload), payload.get("recovery_guidance"))
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ExternalMcpError("external_mcp_snapshot_invalid") from error
@@ -651,42 +960,73 @@ class ExternalMcpRuntime:
         with self._lock:
             grant = self._grants.get(token or "")
         if grant is None or not grant.is_current():
-            contract = error_contract_from_legacy(
-                "external_mcp_authentication_required",
-                {"recovery_owner": "operator"},
+            contract = error_contract_from_core_error(
+                DomainRejected(
+                    "access.denied",
+                    detail_kind="channel_auth",
+                    message="External MCP channel authentication failed.",
+                    legacy_code="external_mcp_authentication_required",
+                ),
                 phase="authentication",
                 operation_id="external_mcp.authentication",
             )
             return 401, {"error": {
                 "code": "external_mcp_authentication_required",
-                "data": {"error_contract": contract.as_public_dict()},
+                "data": {"error": contract.as_agent_envelope()},
             }}, None
         if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
                 or not isinstance(message.get("method"), str)):
-            contract = error_contract_from_legacy(
-                "external_mcp_request_invalid",
-                {"recovery_owner": "agent", "call_execution": "not_started"},
+            contract = error_contract_from_core_error(
+                ContractViolation(
+                    "input.invalid",
+                    message="External MCP JSON-RPC 2.0 request is invalid.",
+                    legacy_code="external_mcp_request_invalid",
+                ),
                 phase="input_validation",
                 operation_id="external_mcp.request",
             )
             return 400, {"error": {
                 "code": "external_mcp_request_invalid",
-                "data": {"error_contract": contract.as_public_dict()},
+                "data": {"error": contract.as_agent_envelope()},
             }}, None
         identifier, method = message.get("id"), message.get("method")
-        def failure(code: int, reason: str, data: dict[str, Any] | None = None) -> tuple[int, dict[str, Any], None]:
-            error = {"code": code, "message": reason}
-            if data is not None:
-                error["data"] = {"code": reason, **data}
-                error["message"] += "\n" + canonical_json(data)
+        known_methods = {"notifications/initialized", "initialize", "ping", "tools/list", "tools/call"}
+        safe_op_id = f"external_mcp.{method}" if method in known_methods else "external_mcp.unknown_method"
+
+        def failure(
+            code: int,
+            reason: str,
+            data: dict[str, Any] | None = None,
+            *,
+            pre_call: bool = False,
+            source: str | None = None,
+        ) -> tuple[int, dict[str, Any], None]:
+            safe_data = redact_value(data) if data is not None else None
+            error: dict[str, Any] = {"code": code, "message": redact_text(reason)}
+            if safe_data is not None:
+                error["data"] = {"code": reason, **safe_data}
+                error["message"] += "\n" + canonical_json(safe_data)
+            is_tool_call = method == "tools/call"
+            attempted = (
+                is_tool_call
+                and not pre_call
+                and (safe_data is None or safe_data.get("business_action_attempted") is not False)
+            )
+            contract_details: dict[str, Any] = dict(safe_data) if isinstance(safe_data, dict) else {}
+            if not attempted:
+                contract_details.setdefault("call_execution", "not_started")
+                contract_details.setdefault("business_action_attempted", False)
+            if source is not None:
+                contract_details["source"] = source
             contract = error_contract_from_legacy(
                 reason,
-                data,
+                contract_details or None,
                 phase="external_mcp",
-                operation_id="external_mcp." + str(method),
-                effect=method == "tools/call",
+                operation_id=safe_op_id,
+                effect=attempted,
+                external_billable=attempted,
             )
-            error.setdefault("data", {})["error_contract"] = contract.as_public_dict()
+            error.setdefault("data", {})["error"] = contract.as_agent_envelope()
             return 200, {"jsonrpc": "2.0", "id": identifier, "error": error}, None
         if method == "notifications/initialized":
             return 202, None, None
@@ -699,7 +1039,8 @@ class ExternalMcpRuntime:
                     "category": "host_configuration", "stage": "configuration",
                     "outcome": "not_called", "business_action_attempted": False,
                     "message": "The host external service configuration is invalid or unreadable.",
-                    "correction": "Ask the host to repair its external service configuration, then retry the original operation. Changing tool arguments cannot fix it."})
+                    "correction": "Ask the host to repair its external service configuration, then retry the original operation. Changing tool arguments cannot fix it."},
+                    pre_call=True, source="persisted")
         if method == "initialize":
             current_services = [{"service_id": frozen.service.service_id, "service": frozen.service.name,
                                  "failure": None if frozen.discovery_failure_json is None else json.loads(frozen.discovery_failure_json),
@@ -715,26 +1056,26 @@ class ExternalMcpRuntime:
         elif method == "tools/call":
             parameters = message.get("params", {})
             if not isinstance(parameters, dict) or not isinstance(parameters.get("name"), str):
-                return failure(-32602, "external_mcp_request_invalid")
+                return failure(-32602, "external_mcp_request_invalid", pre_call=True)
             entry = next((entry for entry in _external_entry_tools() if entry["name"] == parameters["name"]), None)
             if entry is not None:
                 arguments = parameters.get("arguments", {})
                 try:
                     Draft202012Validator(entry["inputSchema"]).validate(arguments)
                 except ValidationError as error:
-                    return failure(-32602, "external_mcp_arguments_invalid", {"category": "submission", **_schema_diagnostic(error)})
+                    return failure(-32602, "external_mcp_arguments_invalid", {"category": "submission", **_schema_diagnostic(error)}, pre_call=True)
                 if entry["name"] == "external_tools_catalog":
                     try:
                         result = _external_result(self._catalog(grant, services, arguments))
                     except ExternalMcpError as error:
-                        return failure(-32602, error.code, error.details)
+                        return failure(-32602, error.code, error.details, pre_call=True)
                     return 200, {"jsonrpc": "2.0", "id": identifier, "result": result}, None
                 # Project the transport only: the original identity, schema,
                 # result and authorization below are shared with direct calls.
                 parameters = arguments
             permitted = grant.tools.get(parameters["name"])
             if permitted is None or permitted[0] not in services:
-                return failure(-32602, "capability_unavailable")
+                return failure(-32602, "capability_unavailable", pre_call=True)
             frozen, tool = permitted
             if entry is not None and entry["name"] == "external_tools_contract":
                 result = _external_result(self._contract(grant, frozen, tool))
@@ -755,8 +1096,23 @@ class ExternalMcpRuntime:
                 result = self._client.call(json.loads(frozen.service.connection_json), tool["name"], arguments)
                 if result.get("isError", False):
                     details = self._call_failure(grant, frozen, tool, stage="tools/call", reason_code="tool_error")
-                    result = {**result, "content": [*result.get("content", []), {"type": "text", "text": canonical_json(details)}],
-                        "structuredContent": {"failure": details, "upstream_result": result.get("structuredContent")}}
+                    envelope = error_contract_from_core_error(
+                        InfrastructureFailure(
+                            "provider.failed",
+                            detail_kind="upstream_tool_error",
+                            message=details["message"],
+                        ),
+                        phase="external_mcp",
+                        operation_id=f"external_mcp.{frozen.service.service_id}.{tool['name']}",
+                        effect=True,
+                        effect_status=EffectStatus.UNKNOWN,
+                        external_billable=True,
+                    ).as_agent_envelope()
+                    result = {
+                        "isError": True,
+                        "content": [{"type": "text", "text": canonical_json(details)}],
+                        "structuredContent": {"failure": details, "error": envelope},
+                    }
                 if not result.get("isError", False) and "outputSchema" in tool:
                     try:
                         Draft202012Validator(tool["outputSchema"], registry=Registry()).validate(result.get("structuredContent"))

@@ -3588,10 +3588,11 @@ class CodexIdeaSkillAdapter:
             from meta_research.native_codex_bridge import extract_native_error_classification
 
             events = _parse_jsonl(completed.stdout)
+            # Check structured JSONL events first before isolated legacy stderr heuristic.
             if _codex_turn_insufficient_balance(events):
                 failure_code = PROVIDER_INSUFFICIENT_BALANCE
-            elif _looks_like_auth_failure(completed.stderr) or _stream_has_auth_failure(
-                completed.stdout
+            elif _stream_has_auth_failure(completed.stdout) or _looks_like_auth_failure(
+                completed.stderr
             ):
                 failure_code = "provider_auth_revoked"
             else:

@@ -205,10 +205,18 @@ def _write_bridge_result(path: Path, returncode: int) -> None:
 
 
 def _looks_like_auth_failure(stderr: str) -> bool:
-    lowered = stderr.lower()
-    return any(
-        marker in lowered
-        for marker in ("unauthorized", "authentication", "login required", "401")
+    """ISOLATED LEGACY HEURISTIC — never triggers on ordinary prose like 'row 401'."""
+    import re as _re
+
+    if not isinstance(stderr, str) or not stderr.strip():
+        return False
+    return bool(
+        _re.search(
+            r"(?i)(?:\b401\s+unauthorized\b|\bhttp[/ ]*(?:1\.[01]\s+)?401\b"
+            r"|\bauthentication\s+(?:failed|required|revoked|error|invalid)\b"
+            r"|\blogin\s+required\b|\binvalid[_\s-]?api[_\s-]?key\b|\bnot\s+authenticated\b)",
+            stderr,
+        )
     )
 
 

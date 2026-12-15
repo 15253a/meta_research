@@ -26,6 +26,7 @@ from typing import AsyncIterator, Awaitable, Callable, Iterable, Literal, TypeVa
 from urllib.parse import parse_qs, urlsplit, quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer
@@ -44,6 +45,19 @@ from meta_research.harness import (
     HarnessAdmissionError,
 )
 from meta_research.native_session_cleanup import _NATIVE_DELETE_BATCH_SECONDS
+from meta_research.error_audit import RestrictedDiagnosticLog
+from meta_research.error_contract import error_contract_from_core_error
+from meta_research.error_sanitization import format_field_path, redact_text, redact_value
+from meta_research.errors import (
+    CORE_ERROR_TYPES,
+    ContractViolation,
+    DomainRejected,
+    InfrastructureFailure,
+    InvariantViolation,
+    ProtocolViolation,
+    http_detail_for_error,
+    http_status_for_error,
+)
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.secret_detection import contains_secret
 from meta_research.owners.research_graph import ASSET_ROLE_QUERY_MAX_PAGE_SIZE
@@ -128,7 +142,7 @@ _UPSTREAM_CAPACITY_OR_TRANSIENT_TOKENS = (
     "http_529",
 )
 _UPSTREAM_HTTP_STATUS_RE = re.compile(
-    r"(?:\b(?:http|status|code|error|err)\s*[:=_\-/ ]*\s*(?:429|502|503|504|529)\b"
+    r"(?:\bhttp[/ ]*(?:1\.[01]\s+)?(?:429|502|503|504|529)\b"
     r"|\b(?:429|502|503|504|529)\s+(?:too many requests|bad gateway|service unavailable|gateway timeout|overloaded)\b)"
 )
 
@@ -136,6 +150,15 @@ _UPSTREAM_HTTP_STATUS_RE = re.compile(
 def _is_upstream_capacity_or_transient_error(error: object | None) -> bool:
     if error is None:
         return False
+    # Migrated 5-class core errors: structured classification ONLY (zero legacy text heuristics).
+    if isinstance(error, CORE_ERROR_TYPES):
+        if isinstance(error, InfrastructureFailure):
+            if error.detail_kind in {"rate_limited", "transient_5xx", "timeout", "balance_exhausted"}:
+                return True
+            if error.http_status in {429, 502, 503, 504, 529}:
+                return True
+        return False
+    # ISOLATED LEGACY HEURISTIC — retained for unmigrated error strings/objects until Ticket #14.
     if not isinstance(error, str):
         for attr in ("upstream_classification", "classification", "code"):
             value = getattr(error, attr, None)
@@ -1585,6 +1608,73 @@ def create_app(
 
     app.add_middleware(_ShutdownAwareSseMiddleware, shutdown=stream_shutdown)
 
+    diagnostic_log = RestrictedDiagnosticLog(
+        runtime.data_root.daemon_log.parent / "diagnostics.jsonl"
+    )
+
+    # Register FastAPI global handlers for the 5 core error classes (HTTP exits Agent ErrorContract).
+    async def _core_error_handler(_request: Request, error: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=http_status_for_error(error),
+            content={"detail": http_detail_for_error(error)},
+        )
+
+    for _core_exc_type in (
+        ContractViolation,
+        DomainRejected,
+        ProtocolViolation,
+        InfrastructureFailure,
+        InvariantViolation,
+    ):
+        app.add_exception_handler(_core_exc_type, _core_error_handler)
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception(_request: Request, error: Exception) -> JSONResponse:
+        # Log ONLY View 1 sanitized frames (never raw exception message or chained secrets).
+        diagnostic_log.record(
+            error_contract_from_core_error(
+                InvariantViolation("internal.error"),
+                phase="http",
+                operation_id="http.unhandled",
+                native_type=type(error).__name__,
+            ),
+            exc=error,
+        )
+        LOGGER.error("unhandled HTTP exception (%s)", type(error).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": {"code": "internal.error"}},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error(
+        _request: Request, error: RequestValidationError
+    ) -> JSONResponse:
+        """Strip `input`, `ctx`, and undeclared extra property names so 422 never leaks secrets."""
+        first_path: str | None = None
+        first_msg = "Request validation failed."
+        for index, item in enumerate(error.errors()):
+            err_type = str(item.get("type", "validation_error"))
+            raw_loc = [part for part in item.get("loc", ()) if part != "body"]
+            if err_type == "extra_forbidden" and raw_loc:
+                # Undeclared extra property names can themselves contain secrets (e.g. sk-...).
+                raw_loc = raw_loc[:-1]
+                msg = "Extra inputs are not permitted."
+            else:
+                msg = redact_text(str(item.get("msg", "Invalid input.")))
+            formatted = format_field_path(raw_loc) if raw_loc else None
+            if index == 0:
+                first_msg = msg
+            if first_path is None and formatted:
+                first_path = formatted
+        detail: dict[str, object] = {
+            "code": "input.invalid",
+            "message": first_msg,
+        }
+        if first_path is not None:
+            detail["path"] = first_path
+        return JSONResponse(status_code=422, content={"detail": detail})
+
     @app.exception_handler(OwnerConflict)
     async def owner_conflict(_request: Request, error: OwnerConflict) -> JSONResponse:
         status_code = (
@@ -1651,12 +1741,6 @@ def create_app(
     @app.exception_handler(HTTPException)
     async def http_exception(_request: Request, error: HTTPException) -> JSONResponse:
         detail = error.detail
-        if isinstance(detail, dict) and "error_contract" in detail:
-            return JSONResponse(
-                status_code=error.status_code,
-                content={"detail": detail},
-                headers=error.headers,
-            )
         if isinstance(detail, dict):
             code = detail.get("code")
             details = dict(detail)
@@ -1783,7 +1867,7 @@ def create_app(
 
     @app.get("/api/v1/external-mcp")
     def get_external_mcp():
-        return runtime.external_mcp.read_config().as_dict()
+        return runtime.external_mcp.read_config().as_redacted_dict()
 
     @app.exception_handler(SearchSourceError)
     async def source_error(_request: Request, error: SearchSourceError) -> JSONResponse:
@@ -1862,7 +1946,7 @@ def create_app(
                 raise ExternalMcpError("external_mcp_config_invalid")
             services = parse_services(value["services"])
             saved = await asyncio.to_thread(runtime.external_mcp.save_config, services=services, expected_revision=value["expected_revision"])
-            return saved.as_dict()
+            return saved.as_redacted_dict()
         except (ExternalMcpError, ValueError) as error:
             code = str(getattr(error, "code", "external_mcp_config_invalid"))
             return _contract_error(
@@ -1879,6 +1963,7 @@ def create_app(
             if not isinstance(value, dict) or set(value) != {"connection"}:
                 raise ExternalMcpError("external_mcp_connection_invalid")
             connection = parse_connection(value["connection"])
+            return await asyncio.to_thread(runtime.external_mcp.test_connection, connection)
         except (ExternalMcpError, ValueError) as error:
             code = str(getattr(error, "code", "external_mcp_connection_invalid"))
             return _contract_error(
@@ -1888,7 +1973,6 @@ def create_app(
                 operation_id="external_mcp.test_connection",
                 effect=True,
             )
-        return await asyncio.to_thread(runtime.external_mcp.test_connection, connection)
 
     @app.post("/mcp/external")
     async def external_mcp(request: Request) -> Response:
@@ -3039,9 +3123,10 @@ def create_app(
             revision_ref
         )
         if revision is None or revision.get("quest_ref") != quest_ref:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "quest_goal_revision_not_found"},
+            raise DomainRejected(
+                "resource.not_found",
+                message="Quest goal revision not found.",
+                legacy_code="quest_goal_revision_not_found",
             )
         return revision
 
@@ -5343,6 +5428,41 @@ def _error(status_code: int, code: str) -> JSONResponse:
     return _contract_error(status_code, code)
 
 
+_SAFE_HTTP_DETAIL_KEYS = frozenset({
+    "status",
+    "path",
+    "field_path",
+    "message",
+    "reason",
+    "reason_code",
+    "next_retry_at",
+    "details",
+    "expected",
+    "fields",
+    "maximum",
+    "required_bytes",
+    "available_bytes",
+    "restart_offset",
+    "retry_after_seconds",
+    "quest_ref",
+    "question_ref",
+    "cycle_ref",
+    "target_ref",
+    "run_ref",
+    "attempt_ref",
+    "request_ref",
+    "revision",
+    "current_revision",
+    "expected_revision",
+    "initialization_id",
+    "operation_id",
+    "service_id",
+    "missing",
+    "conflicts",
+    "errors",
+})
+
+
 def _contract_error(
     status_code: int,
     code: str,
@@ -5351,23 +5471,18 @@ def _contract_error(
     operation_id: str = "http",
     effect: bool = False,
 ) -> JSONResponse:
-    from meta_research.error_contract import error_contract_from_legacy
-
-    contract = error_contract_from_legacy(
-        code,
-        details,
-        phase="http",
-        operation_id=operation_id,
-        effect=effect,
-    )
-    legacy_detail: dict[str, object] = {"code": code}
-    for key, value in (details or {}).items():
-        if key != "code":
-            legacy_detail[key] = value
-    legacy_detail["error_contract"] = contract.as_public_dict()
+    del operation_id, effect
+    safe_detail: dict[str, object] = {"code": redact_text(str(code))}
+    if isinstance(details, dict):
+        redacted_map = redact_value(details)
+        if isinstance(redacted_map, dict):
+            for key, value in redacted_map.items():
+                if key not in _SAFE_HTTP_DETAIL_KEYS:
+                    continue
+                safe_detail[key] = value
     return JSONResponse(
         status_code=status_code,
-        content={"detail": legacy_detail},
+        content={"detail": safe_detail},
     )
 
 

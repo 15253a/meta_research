@@ -177,8 +177,9 @@ def test_role_only_effect_is_visible_but_owner_gated(root_kind):
     assert response is not None
     result = response["result"]
     assert result["isError"] is True
-    assert result["structuredContent"]["code"] == "capability_unavailable"
-    assert result["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+    assert result["structuredContent"]["code"] == "access.denied"
+    assert result["structuredContent"]["owner"] == "agent"
+    assert result["structuredContent"]["effect_status"] == "not_applied"
 
 
 def test_gateway_registers_the_live_role_catalogs():

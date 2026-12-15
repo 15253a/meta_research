@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from meta_research.errors import ContractViolation, DomainRejected, InvariantViolation
 from meta_research.human_guidance import GuidanceRuntimeScope
 from meta_research.owners.common import OwnerConflict
 from meta_research.quest_goal import (
@@ -79,15 +80,75 @@ def quest_goal_operations(*, research_graph, human_collaboration):
 
     def read(context, arguments):
         if arguments:
-            raise SemanticMcpError("quest_goal_read_invalid")
-        cut, _author = authorized(context, reconcile=False)
+            raise ContractViolation(
+                "input.invalid",
+                expected="empty object {}",
+                message="research_graph.quest_goal.read does not accept arguments.",
+                legacy_code="quest_goal_read_invalid",
+            )
+        if context.root_kind not in {"idea", "plan", "bundle", "target", "reasoning"}:
+            raise DomainRejected(
+                "access.denied",
+                detail_kind="root_kind_not_owner",
+                message="Only research root sessions may read the quest goal.",
+                legacy_code="quest_goal_root_unauthorized",
+            )
+        if context.guidance_binding is None:
+            raise DomainRejected(
+                "precondition.failed",
+                message="Quest goal direction cut is missing from this session.",
+                legacy_code="goal_direction_cut_missing",
+            )
+        scope = GuidanceRuntimeScope(
+            root_kind=context.root_kind,
+            run_ref=context.run_ref,
+            attempt_ref=context.attempt_ref,
+            root_session_ref=context.root_session_ref,
+            fence_ref=context.fence_ref,
+            runtime_binding_hash=context.capability_binding_hash,
+        )
         try:
+            cut = human_collaboration.authorize_quest_goal_operation(
+                scope=scope,
+                binding=context.guidance_binding,
+                reconcile=False,
+            )
             return research_graph.query_quest_goal_view(
                 cut.binding.quest_ref,
                 direction_cut=cut.direction_cut,
             )
         except OwnerConflict as error:
-            raise SemanticMcpError(error.code, error.details) from error
+            if error.code.endswith("_not_found"):
+                raise DomainRejected(
+                    "resource.not_found",
+                    message=f"Quest goal resource was not found ({error.code}).",
+                    legacy_code=error.code,
+                ) from error
+            if error.code.endswith("_stale"):
+                raise DomainRejected(
+                    "fence.stale",
+                    message=f"Quest goal session binding is stale ({error.code}).",
+                    legacy_code=error.code,
+                ) from error
+            if error.code.endswith("_unauthorized"):
+                raise DomainRejected(
+                    "access.denied",
+                    detail_kind="unauthorized",
+                    message=f"Quest goal operation is not authorized ({error.code}).",
+                    legacy_code=error.code,
+                ) from error
+            if error.code == "quest_goal_revision_invalid":
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="Persisted quest goal revision is invalid.",
+                    legacy_code=error.code,
+                ) from error
+            raise DomainRejected(
+                "precondition.failed",
+                message=f"Quest goal read precondition failed ({error.code}).",
+                legacy_code=error.code,
+            ) from error
 
     def evolve(context, arguments, *, reconcile: bool):
         cut, author = authorized(context, reconcile=reconcile)

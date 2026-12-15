@@ -19,6 +19,13 @@ import sys
 import tempfile
 import threading
 import time
+from meta_research.error_sanitization import (
+    StreamRedactor,
+    redact_bytes,
+    redact_text,
+    redact_value,
+    sanitize_native_error,
+)
 from meta_research.owners.common import canonical_hash
 from meta_research.human_guidance import live_guidance_prompt
 
@@ -59,13 +66,45 @@ _RECONNECT_ERROR_MARKERS = (
     "rate_limit",
 )
 _HTTP_CAPACITY_STATUS_RE = re.compile(
-    r"(?:\b(?:http|status|code|error|err)\s*[:=_\-/ ]*\s*(?:429|529)\b"
+    r"(?:\bhttp[/ ]*(?:1\.[01]\s+)?(?:429|529)\b"
     r"|\b(?:429|529)\s+(?:too many requests|overloaded|rate limit|capacity)\b)"
 )
 _HTTP_TRANSIENT_STATUS_RE = re.compile(
-    r"(?:\b(?:http|status|code|error|err)\s*[:=_\-/ ]*\s*(?:502|503|504)\b"
+    r"(?:\bhttp[/ ]*(?:1\.[01]\s+)?(?:502|503|504)\b"
     r"|\b(?:502|503|504)\s+(?:bad gateway|service unavailable|gateway timeout)\b)"
 )
+
+
+def sanitize_native_error_payload(error_payload):
+    """Sanitize a native provider error payload before emitting or persisting."""
+    if error_payload is None:
+        return None
+    if isinstance(error_payload, dict):
+        return sanitize_native_error(error_payload)
+    if isinstance(error_payload, str):
+        return redact_text(error_payload)
+    return redact_value(error_payload)
+
+
+def _drain_redacted_stderr(stream, destination) -> None:
+    redactor = StreamRedactor()
+    try:
+        while chunk := stream.read(16 * 1024):
+            out = redactor.feed(chunk)
+            if out:
+                destination.write(out)
+                destination.flush()
+        tail = redactor.flush()
+        if tail:
+            destination.write(tail)
+            destination.flush()
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 _KNOWN_UPSTREAM_CLASSIFICATIONS = frozenset(
     {"upstream_capacity", "upstream_transient", "usage_limit", "native_turn_idle_timeout"}
 )
@@ -138,6 +177,8 @@ def classify_native_error(error_payload, *, will_retry: bool | None = None) -> s
     elif isinstance(error_payload, str) and error_payload.strip():
         texts.append(error_payload)
 
+    # ISOLATED LEGACY TEXT HEURISTIC — structured codexErrorInfo / httpStatusCode checked above.
+    # Bare "status 429" / "status 502" prose no longer triggers rate-limit or transient backoff.
     combined = " ".join(texts).replace("\u2019", "'").lower()
     if combined:
         if "you've hit your usage limit" in combined or "usage limit exceeded" in combined:
@@ -151,8 +192,6 @@ def classify_native_error(error_payload, *, will_retry: bool | None = None) -> s
                 "rate limit",
                 "rate_limit",
                 "capacity exceeded",
-                "status 429",
-                "status 529",
             )
         ) or _HTTP_CAPACITY_STATUS_RE.search(combined):
             return "upstream_capacity"
@@ -175,9 +214,6 @@ def classify_native_error(error_payload, *, will_retry: bool | None = None) -> s
                 "upstream connect",
                 "upstream reset",
                 "native_turn_idle_timeout",
-                "status 502",
-                "status 503",
-                "status 504",
             )
         ) or _HTTP_TRANSIENT_STATUS_RE.search(combined):
             return "upstream_transient"
@@ -636,26 +672,28 @@ class NativeCodexBridge:
                 error_info if error_info is not None else params,
                 will_retry=will_retry if isinstance(will_retry, bool) else None,
             )
-            error_obj = (
-                error_info
-                if isinstance(error_info, dict)
-                else ({"message": message} if message is not None else {})
-            )
-            event = {
-                "type": "error",
-                "thread_id": params.get("threadId", self.thread_id),
-                "turn_id": params.get("turnId", self.turn_id),
-                "message": message,
-                "error": error_obj,
-                "will_retry": bool(will_retry) if isinstance(will_retry, bool) else False,
-            }
-            if classification is not None:
-                event["classification"] = classification
             is_reconnect_notice = (
                 bool(will_retry)
                 or classification == "upstream_transient"
                 or _is_reconnect_error_text(message)
             )
+            raw_error_obj = (
+                error_info
+                if isinstance(error_info, dict)
+                else ({"message": message} if message is not None else {})
+            )
+            safe_message = redact_text(message) if isinstance(message, str) else None
+            safe_error_obj = sanitize_native_error_payload(raw_error_obj) or {}
+            event = {
+                "type": "error",
+                "thread_id": params.get("threadId", self.thread_id),
+                "turn_id": params.get("turnId", self.turn_id),
+                "message": safe_message,
+                "error": safe_error_obj,
+                "will_retry": bool(will_retry) if isinstance(will_retry, bool) else False,
+            }
+            if classification is not None:
+                event["classification"] = classification
             if is_reconnect_notice and self._reconnect_since is None:
                 self._reconnect_since = time.monotonic()
             self.last_error = event
@@ -842,7 +880,13 @@ class NativeCodexBridge:
                 "CODEX_HOME", "CODEX_SQLITE_HOME", "HOME", "USERPROFILE", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME") if name in os.environ})
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=sys.stderr.buffer, bufsize=0)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        stderr_drainer = threading.Thread(
+            target=_drain_redacted_stderr,
+            args=(self.process.stderr, sys.stderr.buffer),
+            daemon=True,
+        )
+        stderr_drainer.start()
         self._reader_stop.clear()
         reader = threading.Thread(target=self._reader, daemon=True)
         reader.start()
@@ -861,8 +905,9 @@ class NativeCodexBridge:
                 except NativeRpcError as error:
                     version = subprocess.run([self.command[0], "--version"], capture_output=True,
                         text=True, timeout=10)
-                    rejected = {"method": error.method, "thread_id": self.options["resume"], "error": error.error,
-                        "provider_version_output": version.stdout.strip() if version.returncode == 0 else None,
+                    rejected = {"method": error.method, "thread_id": self.options["resume"],
+                        "error": sanitize_native_error_payload(error.error),
+                        "provider_version_output": redact_text(version.stdout.strip()) if version.returncode == 0 else None,
                         "provider_argv_hash": self.provider_argv_hash,
                         "supervisor_invocation_hash": read_supervisor_request(
                             self.directory / "supervisor-request.json", self.key).get("invocation_hash")
@@ -1037,7 +1082,7 @@ class NativeCodexBridge:
             else:
                 classification = self.last_error_classification
             _emit({"type": "turn.completed" if success else "turn.failed",
-                   "turn_id": self.turn_id, "error": terminal_error,
+                   "turn_id": self.turn_id, "error": sanitize_native_error_payload(terminal_error),
                    **({"classification": classification} if classification is not None else {}),
                    **({"usage": usage, "native_token_usage": self.usage} if usage is not None else {})})
             if success and "--output-last-message" in self.options:
@@ -1081,12 +1126,19 @@ class NativeCodexBridge:
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=5)
+            stderr_drainer.join(timeout=2)
 
     def read_original_turn(self):
         start = read_transport_envelope(self.directory / "native-turn-start.json", self.key)
         known = _read_known_turn(self.directory, self.key)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=sys.stderr.buffer, bufsize=0)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        stderr_drainer = threading.Thread(
+            target=_drain_redacted_stderr,
+            args=(self.process.stderr, sys.stderr.buffer),
+            daemon=True,
+        )
+        stderr_drainer.start()
         self._reader_stop.clear()
         threading.Thread(target=self._reader, daemon=True).start()
         aborted = False
@@ -1127,14 +1179,24 @@ class NativeCodexBridge:
                 and candidate.get("id") != turn.get("id")
                 and candidate.get("status") in {"completed", "failed", "interrupted"}
             ]
+            sanitized_turn = (
+                {**turn, "error": sanitize_native_error_payload(turn.get("error"))}
+                if "error" in turn
+                else turn
+            )
+            sanitized_prior_turns = [
+                ({**candidate, "error": sanitize_native_error_payload(candidate.get("error"))}
+                 if "error" in candidate else candidate)
+                for candidate in prior_turns
+            ]
             reconciled_payload: dict[str, object] = {
                 "start_hash": canonical_hash(start),
                 "thread_id": thread["id"],
-                "turn": turn,
+                "turn": sanitized_turn,
                 "last_message": messages[-1] if messages else None,
             }
-            if prior_turns:
-                reconciled_payload["prior_turns"] = prior_turns
+            if sanitized_prior_turns:
+                reconciled_payload["prior_turns"] = sanitized_prior_turns
             self._save_state(self.directory / "native-reconciled.json", reconciled_payload)
             return True
         except BaseException:
@@ -1158,6 +1220,7 @@ class NativeCodexBridge:
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=5)
+            stderr_drainer.join(timeout=2)
 
 
 def reconcile_native_operation(directory):
@@ -1233,8 +1296,9 @@ def reconcile_native_operation(directory):
             events.append({"type": "item.completed", "thread_id": recovered["thread_id"],
                 "turn_id": recovered["turn"]["id"], "item": translated})
     reconciled_classification = None if status == "completed" else classify_native_error(turn.get("error"))
+    safe_turn_error = sanitize_native_error_payload(turn.get("error"))
     events.append({"type": "turn.completed" if status == "completed" else "turn.failed",
-        "turn_id": turn["id"], "error": turn.get("error"),
+        "turn_id": turn["id"], "error": safe_turn_error,
         **({"classification": reconciled_classification} if reconciled_classification is not None else {}),
         "native_reconciliation_ref": canonical_hash(recovered)})
     stdout = "\n".join(json.dumps(item, ensure_ascii=False) for item in events) + "\n"
@@ -1246,7 +1310,7 @@ def reconcile_native_operation(directory):
             checkpoint={"schema_ref": "meta-research/provider-native-turn-terminal/v1",
                 "supervisor_invocation_hash": request.get("invocation_hash"),
                 "native_session_ref": recovered["thread_id"], "native_turn_ref": turn["id"],
-                "native_turn_status": status, "native_error": turn.get("error"),
+                "native_turn_status": status, "native_error": safe_turn_error,
                 "native_start_hash": canonical_hash(start), "native_reconciliation_hash": canonical_hash(recovered)})
     return recovered["last_message"], recovered["thread_id"], stdout
 def _valid_supervised_result_destination(
@@ -1825,7 +1889,7 @@ def main():
             bridge.options["--output-last-message"] = str(args.output_last_message)
         return (0 if bridge.read_original_turn() else 75) if args.reconcile_only else bridge.run()
     except Exception as error:
-        print(type(error).__name__ + ": " + str(error), file=sys.stderr, flush=True)
+        print(type(error).__name__ + ": " + redact_text(str(error)), file=sys.stderr, flush=True)
         if (args.operation_directory / "native-turn-start.json").is_file():
             _emit({"type": "meta_research.native_outcome_unknown"})
             return 75

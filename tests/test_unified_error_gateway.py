@@ -62,23 +62,23 @@ def test_schema_error_is_agent_actionable_and_not_started() -> None:
     payload = _call(gateway, token, {})
 
     assert payload["code"] == "semantic_input_schema_mismatch"
-    assert payload["details"]["legacy_code"] == "semantic_input_schema_mismatch"
-    assert payload["details"]["effect_status"] == "not_started"
-    assert payload["details"]["feedback_stage_agent"] is True
+    assert payload["details"]["owner"] == "agent"
+    assert payload["details"]["effect_status"] == "not_applied"
     assert payload["details"]["field_path"] == ["effect_id"]
-    assert payload["details"]["retry_allowed"] is False
+    assert "operator_required" not in payload["details"]
 
 
 def test_handler_failure_is_unknown_and_requires_same_effect_reconcile() -> None:
     gateway, token = _gateway(lambda _context, _arguments: (_ for _ in ()).throw(RuntimeError("secret")))
     payload = _call(gateway, token, {"effect_id": "effect-1"})
 
-    assert payload["code"] == "semantic_operation_failed"
-    assert payload["details"]["effect_id"] == "effect-1"
-    assert payload["details"]["effect_status"] == "unknown"
-    assert payload["details"]["retry_allowed"] is False
-    assert payload["details"]["reconcile_same_effect"] is True
-    assert payload["details"]["next_action"] == "reconcile"
+    assert payload["code"] == "internal.error"
+    assert payload["owner"] == "system"
+    assert payload["effect_status"] == "unknown"
+    assert payload["reconcile_reader"] == {
+        "operation_id": "agent_runtime.target_work.reconcile",
+        "arguments": {"effect_id": "effect-1"},
+    }
     assert "secret" not in str(payload)
 
 
@@ -106,9 +106,8 @@ def test_business_rejection_preserves_owner_code_and_rejects_effect() -> None:
     payload = _call(gateway, token, {"effect_id": "effect-2"})
 
     assert payload["code"] == "target_work_request_invalid"
-    assert payload["details"]["legacy_code"] == "target_work_request_invalid"
-    assert payload["details"]["effect_status"] == "not_started"
-    assert payload["details"]["feedback_stage_agent"] is True
+    assert payload["details"]["owner"] == "agent"
+    assert payload["details"]["effect_status"] == "not_applied"
 
 
 def test_stale_fence_is_not_retryable() -> None:
@@ -118,36 +117,44 @@ def test_stale_fence_is_not_retryable() -> None:
     gateway, token = _gateway(reject)
     payload = _call(gateway, token, {"effect_id": "effect-3"})
 
-    assert payload["details"]["effect_status"] == "stale"
-    assert payload["details"]["retry_allowed"] is False
-    assert payload["details"]["next_action"] == "reread_current_state"
+    assert payload["code"] == "attempt_fence_stale"
+    assert payload["details"]["owner"] == "system"
+    assert payload["details"]["effect_status"] == "not_applied"
 
 
-def test_audit_write_failure_routes_the_projection_to_operator() -> None:
+def test_audit_write_failure_degrades_gracefully_without_exposing_internal_audit_fields() -> None:
+    from meta_research.error_audit import audit_health_status, reset_audit_health_status
+
     class BrokenAuditStore:
         def record(self, _contract):
             raise OSError("audit unavailable")
 
+    reset_audit_health_status()
     gateway, token = _gateway(lambda _context, _arguments: (_ for _ in ()).throw(RuntimeError("secret")))
     gateway._error_audit_store = BrokenAuditStore()
     payload = _call(gateway, token, {"effect_id": "effect-audit"})
 
-    assert payload["details"]["audit_status"] == "unavailable"
-    assert payload["details"]["operator_required"] is True
-    assert payload["details"]["recovery_owner"] == "operator"
+    assert payload["code"] == "internal.error"
+    assert payload["owner"] == "system"
+    assert payload["effect_status"] == "unknown"
+    assert "audit_status" not in payload
+    assert "operator_required" not in payload
+    assert audit_health_status()["degraded"] is True
 
 
-def test_gateway_returns_the_receipt_selected_by_the_audit_store() -> None:
-    historical_ref = "error:historical-receipt"
+def test_gateway_audits_effect_schema_rejection_via_store_without_leaking_audit_ref() -> None:
+    recorded = []
 
-    class HistoricalAuditStore:
+    class RecordingAuditStore:
         def record(self, contract):
-            assert contract.audit_ref != historical_ref
-            return SimpleNamespace(audit_ref=historical_ref)
+            recorded.append(contract)
+            return SimpleNamespace(audit_ref=contract.audit_ref)
 
     gateway, token = _gateway(lambda _context, _arguments: {})
-    gateway._error_audit_store = HistoricalAuditStore()
+    gateway._error_audit_store = RecordingAuditStore()
     details = _call(gateway, token, {})["details"]
-    assert details["audit_ref"] == historical_ref
-    assert details["next_action"] == "correct_input"
+    assert len(recorded) == 1
+    assert details["owner"] == "agent"
+    assert details["effect_status"] == "not_applied"
+    assert "audit_ref" not in details
 

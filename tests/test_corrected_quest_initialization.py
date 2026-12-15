@@ -1820,7 +1820,7 @@ def test_public_v2_rejects_unverifiable_material_binding_before_persisting_it(
             assert rejected.status_code == 409
             detail = rejected.json()["detail"]
             assert detail["code"] == "accepted_material_bindings_invalid"
-            assert detail["error_contract"]["code"] == "accepted_material_bindings_invalid"
+            assert "error_contract" not in detail
             current = client.get(
                 f"/api/v1/quest-initializations/{opened['initialization_id']}"
             ).json()

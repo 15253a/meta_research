@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
 
+from meta_research.error_sanitization import redact_text, redact_value
+
 _LINE_LIMIT = 8 * 1024 * 1024
 _NATIVE_PREFIX_LIMIT = 64 * 1024 * 1024
 _ROLLOUT_ANCHOR_BYTES = 1024
@@ -85,9 +87,9 @@ def reported_usage(event: dict) -> dict[str, object] | None:
 
 def compaction_observation(event: dict) -> dict[str, object] | None:
     payload = event.get("payload", event)
-    kind = str(event.get("type", ""))
-    subtype = str(event.get("subtype", ""))
-    payload_type = str(payload.get("type", "")) if isinstance(payload, dict) else ""
+    kind = redact_text(str(event.get("type", "")))
+    subtype = redact_text(str(event.get("subtype", "")))
+    payload_type = redact_text(str(payload.get("type", ""))) if isinstance(payload, dict) else ""
     if not any("compact" in value.lower() for value in (kind, subtype, payload_type)):
         return None
     raw = _encoded(event)
@@ -247,26 +249,25 @@ def _load_prior_rollout_state(
             character in "0123456789abcdef" for character in hex_part
         ):
             return None
-    head_hex = candidate.get("head_anchor_hex")
-    mid_hex = candidate.get("mid_anchor_hex")
-    tail_hex = candidate.get("tail_anchor_hex")
-    if not isinstance(head_hex, str) or not isinstance(mid_hex, str) or not isinstance(tail_hex, str):
-        return None
-    try:
-        expected_head = bytes.fromhex(head_hex)
-        expected_mid = bytes.fromhex(mid_hex)
-        expected_tail = bytes.fromhex(tail_hex)
-    except ValueError:
+    head_sha = candidate.get("head_anchor_sha256")
+    mid_sha = candidate.get("mid_anchor_sha256")
+    tail_sha = candidate.get("tail_anchor_sha256")
+    if (
+        not isinstance(head_sha, str)
+        or not isinstance(mid_sha, str)
+        or not isinstance(tail_sha, str)
+        or len(head_sha) != 64
+        or len(mid_sha) != 64
+        or len(tail_sha) != 64
+    ):
         return None
     anchor_len = min(prev_offset, _ROLLOUT_ANCHOR_BYTES)
     mid_offset = max(0, (prev_offset - anchor_len) // 2)
-    if len(expected_head) != anchor_len or len(expected_mid) != anchor_len or len(expected_tail) != anchor_len:
+    if hashlib.sha256(_read_stream_slice(stream, 0, anchor_len)).hexdigest() != head_sha:
         return None
-    if _read_stream_slice(stream, 0, anchor_len) != expected_head:
+    if hashlib.sha256(_read_stream_slice(stream, mid_offset, anchor_len)).hexdigest() != mid_sha:
         return None
-    if _read_stream_slice(stream, mid_offset, anchor_len) != expected_mid:
-        return None
-    if _read_stream_slice(stream, prev_offset - anchor_len, anchor_len) != expected_tail:
+    if hashlib.sha256(_read_stream_slice(stream, prev_offset - anchor_len, anchor_len)).hexdigest() != tail_sha:
         return None
     return candidate
 
@@ -427,7 +428,7 @@ def _native_session_observation(
             compacted = compaction_observation(event)
             if compacted is not None:
                 if len(sample["compactions"]) < 128:
-                    sample["compactions"].append({**source, **compacted, "event": event,
+                    sample["compactions"].append({**source, **compacted, "event": redact_value(event),
                         "exact_content_source": "signed native_session compaction event; sampled prefix byte offset"})
                 else:
                     sample["limited"] = True
@@ -442,9 +443,9 @@ def _native_session_observation(
         if offset > 0 and not sample["limited"]:
             anchor_len = min(offset, _ROLLOUT_ANCHOR_BYTES)
             mid_offset = max(0, (offset - anchor_len) // 2)
-            head_hex = _read_stream_slice(stream, 0, anchor_len).hex()
-            mid_hex = _read_stream_slice(stream, mid_offset, anchor_len).hex()
-            tail_hex = _read_stream_slice(stream, offset - anchor_len, anchor_len).hex()
+            head_sha = hashlib.sha256(_read_stream_slice(stream, 0, anchor_len)).hexdigest()
+            mid_sha = hashlib.sha256(_read_stream_slice(stream, mid_offset, anchor_len)).hexdigest()
+            tail_sha = hashlib.sha256(_read_stream_slice(stream, offset - anchor_len, anchor_len)).hexdigest()
             disk_state = {
                 "session_id": session_id,
                 "st_dev": stat.st_dev,
@@ -455,9 +456,9 @@ def _native_session_observation(
                 "limited": False,
                 "prefix_limit": _NATIVE_PREFIX_LIMIT,
                 "line_limit": _LINE_LIMIT,
-                "head_anchor_hex": head_hex,
-                "mid_anchor_hex": mid_hex,
-                "tail_anchor_hex": tail_hex,
+                "head_anchor_sha256": head_sha,
+                "mid_anchor_sha256": mid_sha,
+                "tail_anchor_sha256": tail_sha,
                 "prefix_sha256": prefix_hash,
                 "sha256_mode": sha256_mode,
                 "responses": dict(responses),
@@ -679,8 +680,8 @@ def observe_provider_files(
             if compacted is not None:
                 if len(result["compactions"]) < 128:
                     # This signed sidecar outlives temporary Provider stdout.
-                    # Keep the observed event here, outside Harness summaries.
-                    result["compactions"].append({**source, **compacted, "event": event})
+                    # Keep the redacted observed event here, outside Harness summaries.
+                    result["compactions"].append({**source, **compacted, "event": redact_value(event)})
                 else:
                     result["limited"] = True
     result["observed_stdout_bytes"] = offset
