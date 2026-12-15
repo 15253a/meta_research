@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 from meta_research import __version__
@@ -19,6 +19,83 @@ DATA_ROOT_FORMAT = 1
 
 class DataRootError(RuntimeError):
     """The requested directory is not a compatible vNext data root."""
+
+
+def normalize_logical_relative_path(
+    raw: str | PurePosixPath, *, allow_empty: bool = False
+) -> PurePosixPath:
+    """Validate and normalize a portable POSIX logical relative path (never a host path)."""
+    if isinstance(raw, PurePosixPath):
+        text_path = raw.as_posix()
+        if text_path == ".":
+            text_path = ""
+    elif isinstance(raw, str):
+        text_path = raw
+    else:
+        raise ValueError("logical_relative_path_must_be_string")
+
+    if not text_path:
+        if allow_empty:
+            return PurePosixPath()
+        raise ValueError("logical_relative_path_empty")
+    if (
+        "\x00" in text_path
+        or "\\" in text_path
+        or text_path.startswith("/")
+        or text_path.endswith("/")
+        or "//" in text_path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in text_path)
+    ):
+        raise ValueError(f"logical_relative_path_invalid:{text_path!r}")
+    if PureWindowsPath(text_path).drive or PureWindowsPath(text_path).is_absolute() or ":" in text_path:
+        raise ValueError(f"logical_relative_path_drive_or_colon:{text_path!r}")
+    parsed = PurePosixPath(text_path)
+    if parsed.is_absolute() or not parsed.parts or any(part in {"", ".", ".."} for part in parsed.parts):
+        raise ValueError(f"logical_relative_path_traversal:{text_path!r}")
+    return parsed
+
+
+def join_logical_relative_path(
+    base: str | PurePosixPath | None, child: str | PurePosixPath | None
+) -> PurePosixPath:
+    """Join two portable POSIX logical relative paths using PurePosixPath (no string slash joining)."""
+    base_rel = (
+        PurePosixPath()
+        if base is None or base == ""
+        else normalize_logical_relative_path(base, allow_empty=True)
+    )
+    child_rel = (
+        PurePosixPath()
+        if child is None or child == ""
+        else normalize_logical_relative_path(child, allow_empty=True)
+    )
+    if not base_rel.parts:
+        return child_rel
+    if not child_rel.parts:
+        return base_rel
+    return base_rel / child_rel
+
+
+def logical_path_is_within(
+    candidate: str | PurePosixPath, ancestor: str | PurePosixPath
+) -> bool:
+    """Return True when logical relative `candidate` is strictly inside or equal to `ancestor`."""
+    cand_rel = normalize_logical_relative_path(candidate)
+    anc_rel = normalize_logical_relative_path(ancestor)
+    return cand_rel.is_relative_to(anc_rel)
+
+
+def resolve_local_host_path(
+    root: Path, logical_relative: str | PurePosixPath, *, allow_empty: bool = False
+) -> Path:
+    """Bridge a validated logical relative PurePosixPath onto a local host Path under `root`."""
+    rel = normalize_logical_relative_path(logical_relative, allow_empty=allow_empty)
+    resolved_root = Path(root).resolve()
+    target = resolved_root.joinpath(*rel.parts) if rel.parts else resolved_root
+    resolved_target = target.resolve()
+    if not resolved_target.is_relative_to(resolved_root):
+        raise ValueError("local_host_path_escapes_root")
+    return resolved_target
 
 
 def shared_provider_tools_root() -> Path | None:

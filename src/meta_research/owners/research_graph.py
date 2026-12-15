@@ -152,7 +152,9 @@ from meta_research.owners.common import (
     canonical_hash,
     canonical_json,
     decoded_object,
+    deterministic_short_ref,
     new_ref,
+    short_ref_from_hash,
 )
 from meta_research.owners.human_requests import (
     HumanRequestOwnerInterface,
@@ -164,6 +166,7 @@ from meta_research.owners.quest_goals import (
     QuestGoalOwnerMixin,
     completion_condition_source,
     initial_goal_binding,
+    initial_goal_revision_ref,
     query_goal_revision_in_transaction,
     seed_goal_head,
     verify_goal_revision_ancestry_in_transaction,
@@ -4096,12 +4099,13 @@ class SQLiteResearchGraphReceiptVerifier:
             or source_row.quest_ref != question_row.quest_ref
         ):
             raise OwnerConflict("reasoning_next_cycle_selection_facts_unavailable")
-        expected_graph_revision_ref = "graph_revision_" + canonical_hash(
+        expected_graph_revision_ref = deterministic_short_ref(
+            "graph_revision",
             {
                 "quest_ref": question_row.quest_ref,
                 "graph_version": int(head.graph_version),
-            }
-        )[:32]
+            },
+        )
         with self._database.read() as connection:
             facts = tuple(
                 connection.execute(
@@ -4559,7 +4563,7 @@ class SQLiteResearchGraphReceiptVerifier:
             or not isinstance(question_ref, str)
             or binding.get("binding_hash") != binding_hash
             or binding.get("binding_ref")
-            != f"reasoning_graph_context_{binding_hash[:32]}"
+            != short_ref_from_hash("reasoning_graph_context", binding_hash)
         ):
             raise OwnerConflict("reasoning_research_context_invalid")
         if binding.get("schema_ref") == "meta-research/reasoning-graph-context/v2":
@@ -4733,9 +4737,10 @@ class SQLiteResearchGraphReceiptVerifier:
                         "outcome_receipt_ref": decision.receipt.receipt_ref,
                     }
                 )
-        graph_revision_ref = "graph_revision_" + canonical_hash(
-            {"quest_ref": quest_ref, "graph_version": int(head.graph_version)}
-        )[:32]
+        graph_revision_ref = deterministic_short_ref(
+            "graph_revision",
+            {"quest_ref": quest_ref, "graph_version": int(head.graph_version)},
+        )
         core: dict[str, object] = {
             "schema_ref": "meta-research/reasoning-graph-context/v2",
             "issuer": RG_OWNER,
@@ -4758,7 +4763,7 @@ class SQLiteResearchGraphReceiptVerifier:
         binding_hash = canonical_hash(core)
         return {
             **core,
-            "binding_ref": f"reasoning_graph_context_{binding_hash[:32]}",
+            "binding_ref": short_ref_from_hash("reasoning_graph_context", binding_hash),
             "binding_hash": binding_hash,
         }
 
@@ -5706,9 +5711,10 @@ class SQLiteResearchGraphReceiptVerifier:
                 fact_ref,
                 bindings,
             )
-            receipt_ref = "rg_semantic_barrier_receipt_" + canonical_hash(
-                {"fact_ref": fact_ref, "payload_hash": payload_hash}
-            )[:32]
+            receipt_ref = deterministic_short_ref(
+                "rg_semantic_barrier_receipt",
+                {"fact_ref": fact_ref, "payload_hash": payload_hash},
+            )
             receipts.append(
                 AcceptanceReceipt(
                     issuer=RG_OWNER,
@@ -9754,13 +9760,27 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 "confirmation_hash": confirmation.payload_hash,
             }
             receipt_hash = _receipt_hash(QUEST_RECEIPT_KIND, quest_ref, bindings)
-            initial_goal_ref = "quest_goal_revision_" + canonical_hash(
-                {
-                    "quest_ref": quest_ref,
-                    "draft_revision": draft_revision,
-                    "draft_hash": draft_hash,
-                }
-            )[:32]
+            initial_goal_ref = initial_goal_revision_ref(
+                SimpleNamespace(
+                    quest_ref=quest_ref,
+                    draft_revision=draft_revision,
+                    draft_hash=draft_hash,
+                )
+            )
+            if connection.execute(
+                text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rg_quest_goal_revisions'")
+            ).first() is not None:
+                if connection.execute(
+                    text("SELECT 1 FROM rg_quest_goal_revisions WHERE revision_ref=:ref LIMIT 1"),
+                    {"ref": initial_goal_ref},
+                ).first() is not None:
+                    from meta_research.errors import InvariantViolation
+
+                    raise InvariantViolation(
+                        "invariant.violated",
+                        detail_kind="corrupt_ledger",
+                        message="Initial goal revision short ref collides with an evolved goal revision.",
+                    )
             rg_quest_cols = {
                 str(r[1])
                 for r in connection.execute(
@@ -10436,14 +10456,12 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     visited=set(),
                 )
             graph_revision_number = int(graph_head.graph_version) + 1
-            graph_revision_ref = (
-                "graph_revision_"
-                + canonical_hash(
-                    {
-                        "quest_ref": quest_row.quest_ref,
-                        "graph_version": graph_revision_number,
-                    }
-                )[:32]
+            graph_revision_ref = deterministic_short_ref(
+                "graph_revision",
+                {
+                    "quest_ref": quest_row.quest_ref,
+                    "graph_version": graph_revision_number,
+                },
             )
             question_ref = new_ref("question")
             dispatch_ref = dispatch_receipt.subject_ref
@@ -11685,12 +11703,13 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             )
         ):
             raise OwnerConflict("reasoning_next_cycle_target_invalid")
-        graph_revision_ref = "graph_revision_" + canonical_hash(
+        graph_revision_ref = deterministic_short_ref(
+            "graph_revision",
             {
                 "quest_ref": accepted.quest_ref,
                 "graph_version": int(head.graph_version),
-            }
-        )[:32]
+            },
+        )
         entry_stage, normalized_skip = (
             self._receipt_verifier.validate_reasoning_transition_route(
                 outcome_ref=str(scientific_outcome["outcome_ref"]),
@@ -17047,8 +17066,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 "feedback": feedback,
             }
             rejection_hash = canonical_hash(rejection_material)
-            rejection_ref = "rg_target_root_rejection_" + rejection_hash[:32]
-            receipt_ref = "rg_target_root_rejection_receipt_" + rejection_hash[:24]
+            rejection_ref = short_ref_from_hash("rg_target_root_rejection", rejection_hash)
+            receipt_ref = short_ref_from_hash("rg_target_root_rejection_receipt", rejection_hash)
             receipt = AcceptanceReceipt(
                 issuer="research_graph",
                 kind="target_root_completion_rejected",
@@ -20536,7 +20555,7 @@ def _candidate_completion_public_binding(
         or canonical_hash(candidate) != row.transition_hash
         or row.transition_kind != "candidate_completion"
         or row.transition_ref
-        != f"reasoning_transition_{row.transition_hash[:32]}"
+        != short_ref_from_hash("reasoning_transition", row.transition_hash)
         or row.outcome_ref != row.scientific_outcome_ref
         or candidate.get("source_scientific_outcome_ref") != row.outcome_ref
         or candidate.get("source_reasoning_stage_run_request_ref")

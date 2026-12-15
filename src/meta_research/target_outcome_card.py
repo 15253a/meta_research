@@ -1,0 +1,869 @@
+"""Shared `TargetOutcomeCard` projector across all 6 downstream consumers (r9 §1.3 / Δ1 / §7.2 / D14).
+
+All 6 downstream consumers share ONE canonical card schema with two budget profiles:
+  - Stage profile (`rolling_bundle` / `bundle_report` / `reasoning`):
+    includes non-empty `candidates` + 2,000-char `research_notes` excerpt.
+  - Summary profile (`writing` / `recorder` / `web`):
+    omits `candidates` + 480-char `research_notes` excerpt.
+
+Status taxonomy (locked by 01 §1.3 & 02 §0 Δ1 — no extra 7th status):
+  - 4 terminal states: `committed`, `semantic_barrier`, `technical_blocker`, `cancelled`
+  - 2 observation-only in-progress states: `pending`, `running`
+Barrier attribution:
+  - `origin` (`"agent" | "system"`) ALWAYS lives at `barrier.origin` (NEVER top-level).
+  - `barrier.kind` enum: `semantic_barrier | technical_blocker | dependency_cancelled |
+    goal_cancelled | authorization_declined`.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass
+import json
+from types import SimpleNamespace
+from typing import Any, Mapping, Sequence
+
+from sqlalchemy import text
+
+from meta_research.bundle_protocol import (
+    GoalWorkDisposition,
+    SemanticBarrier,
+    TechnicalBlocker,
+)
+from meta_research.target_result_summary import (
+    DEFAULT_MAX_CANDIDATES_PER_KIND,
+    DEFAULT_MAX_FORMAL_RUNS,
+    _extract_exact_metric_pairs,
+    _extract_fallback_metrics_from_commit,
+    _extract_non_executed_runs,
+    _extract_raw_json_object_entries,
+    _project_research_notes,
+    _query_immutable_formal_runs,
+    _read_immutable_result_asset_text,
+    _trim_text,
+    summarize_candidates_for_model,
+)
+
+TARGET_OUTCOME_TERMINAL_STATUSES = frozenset({
+    "committed",
+    "semantic_barrier",
+    "technical_blocker",
+    "cancelled",
+})
+TARGET_OUTCOME_OBSERVATION_STATUSES = frozenset({
+    "pending",
+    "running",
+})
+TARGET_OUTCOME_STATUSES = (
+    TARGET_OUTCOME_TERMINAL_STATUSES | TARGET_OUTCOME_OBSERVATION_STATUSES
+)
+
+BARRIER_KINDS = frozenset({
+    "semantic_barrier",
+    "technical_blocker",
+    "dependency_cancelled",
+    "goal_cancelled",
+    "authorization_declined",
+})
+BARRIER_ORIGINS = frozenset({"agent", "system"})
+
+STAGE_NOTE_MAX_CHARS = 2000
+SUMMARY_NOTE_MAX_CHARS = 480
+
+
+@dataclass(frozen=True, slots=True)
+class _CardBudgetProfile:
+    name: str
+    include_candidates: bool
+    note_max_chars: int
+    default_max_runs: int
+    notes_cap: int
+    summary_cap: int
+    run_summary_cap: int
+
+
+_STAGE_PROFILE = _CardBudgetProfile(
+    name="stage",
+    include_candidates=True,
+    note_max_chars=STAGE_NOTE_MAX_CHARS,
+    default_max_runs=DEFAULT_MAX_FORMAL_RUNS,
+    notes_cap=1200,
+    summary_cap=1200,
+    run_summary_cap=600,
+)
+_SUMMARY_PROFILE = _CardBudgetProfile(
+    name="summary",
+    include_candidates=False,
+    note_max_chars=SUMMARY_NOTE_MAX_CHARS,
+    default_max_runs=DEFAULT_MAX_FORMAL_RUNS,
+    notes_cap=480,
+    summary_cap=360,
+    run_summary_cap=300,
+)
+
+CARD_PROFILES: dict[str, _CardBudgetProfile] = {
+    "stage": _STAGE_PROFILE,
+    "rolling_bundle": _STAGE_PROFILE,
+    "bundle_report": _STAGE_PROFILE,
+    "reasoning": _STAGE_PROFILE,
+    "summary": _SUMMARY_PROFILE,
+    "writing": _SUMMARY_PROFILE,
+    "recorder": _SUMMARY_PROFILE,
+    "web": _SUMMARY_PROFILE,
+}
+
+_PENDING_ALIASES = frozenset({
+    "pending",
+    "queued",
+    "ready",
+    "admitted",
+    "pending_authorization",
+    "blocked_by_dependency",
+})
+_RUNNING_ALIASES = frozenset({"running", "finalizing"})
+
+
+def _resolve_profile(profile: str) -> _CardBudgetProfile:
+    resolved = CARD_PROFILES.get(profile)
+    if resolved is None:
+        raise ValueError(f"unknown_target_outcome_card_profile:{profile!r}")
+    return resolved
+
+
+def _detail_reader(target_ref: str) -> dict[str, object]:
+    return {
+        "operation_id": "research_graph.target_formal_results.read",
+        "arguments": {"target_ref": target_ref},
+    }
+
+
+def _handoff_reader(handoff_manifest_ref: str | None) -> dict[str, object] | None:
+    # Only emit research_memory.content.read when backed by a real RM content source
+    # (never an AR target_handoff_manifest_* row, which content.read does not serve).
+    if (
+        not isinstance(handoff_manifest_ref, str)
+        or not handoff_manifest_ref
+        or handoff_manifest_ref.startswith("target_handoff_manifest_")
+    ):
+        return None
+    return {
+        "operation_id": "research_memory.content.read",
+        "arguments": {
+            "source_ref": handoff_manifest_ref,
+            "version_ref": handoff_manifest_ref,
+        },
+    }
+
+
+def _normalize_run_status(raw: object) -> str:
+    value = str(raw or "").strip().lower()
+    if value in {"executed", "failed", "not_executed"}:
+        return value
+    if value in {"blocked", "cancelled", "planned", "not_instantiated"}:
+        return "not_executed"
+    return "executed"
+
+
+def _normalize_eval_status(raw: object) -> str:
+    value = str(raw or "").strip().lower()
+    if value in {"failed"}:
+        return "failed"
+    if value in {"blocked", "cancelled", "not_executed"}:
+        return "not_executed"
+    return "executed"
+
+
+def _exact_metrics_dict(pairs: Sequence[Mapping[str, object]]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pair in pairs:
+        key = pair.get("key")
+        val = pair.get("value_text")
+        if isinstance(key, str) and isinstance(val, str):
+            out[key] = val
+    return out
+
+
+def _group_formal_runs_for_card(
+    formal_runs: Sequence[Mapping[str, object]],
+    non_executed_runs: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Build neutral `runs[]` preserving exact trailing-zero metric strings and `runs[].label`."""
+    grouped: OrderedDict[tuple[str | None, str | None], dict[str, object]] = OrderedDict()
+    for idx, raw in enumerate(formal_runs):
+        run_key = str(raw["run_key"]) if raw.get("run_key") is not None else None
+        variant_run_ref = (
+            str(raw["variant_run_ref"]) if raw.get("variant_run_ref") is not None else None
+        )
+        group_key = (variant_run_ref, run_key) if (variant_run_ref or run_key) else (f"__idx_{idx}", None)
+        label = str(
+            raw.get("_method_label")
+            or run_key
+            or raw.get("attempt_key")
+            or "unnamed_run"
+        )
+        card_run = grouped.get(group_key)
+        if card_run is None:
+            card_run = {
+                "run_key": run_key,
+                "label": label,
+                "status": _normalize_run_status(raw.get("run_status")),
+                **({"variant_run_ref": variant_run_ref} if variant_run_ref is not None else {}),
+                "evaluations": [],
+                "metrics": {},
+            }
+            grouped[group_key] = card_run
+
+        pairs = raw.get("_metrics_pairs")
+        exact_metrics = (
+            _exact_metrics_dict(pairs)
+            if isinstance(pairs, Sequence)
+            else {}
+        )
+        has_eval = (
+            raw.get("evaluation_attempt_ref") is not None
+            or raw.get("metric_result_ref") is not None
+            or raw.get("evaluation_status") is not None
+            or bool(exact_metrics)
+            or raw.get("summary") is not None
+        )
+        if has_eval:
+            eval_entry: dict[str, object] = {
+                "status": _normalize_eval_status(raw.get("evaluation_status")),
+                "metrics": exact_metrics,
+            }
+            if raw.get("attempt_key") is not None:
+                eval_entry["attempt_key"] = str(raw["attempt_key"])
+            if raw.get("evaluation_attempt_ref") is not None:
+                eval_entry["evaluation_attempt_ref"] = str(raw["evaluation_attempt_ref"])
+            if raw.get("metric_result_ref") is not None:
+                eval_entry["metric_result_ref"] = str(raw["metric_result_ref"])
+            if isinstance(raw.get("summary"), str) and raw["summary"].strip():
+                eval_entry["summary"] = raw["summary"]
+            if isinstance(raw.get("verdict"), str) and raw["verdict"].strip():
+                eval_entry["verdict"] = raw["verdict"]
+            evaluations = card_run["evaluations"]
+            assert isinstance(evaluations, list)
+            evaluations.append(eval_entry)
+            merged_metrics = card_run["metrics"]
+            assert isinstance(merged_metrics, dict)
+            for mk, mv in exact_metrics.items():
+                merged_metrics.setdefault(mk, mv)
+            if "summary" not in card_run and "summary" in eval_entry:
+                card_run["summary"] = eval_entry["summary"]
+
+    runs = list(grouped.values())
+    runs_by_key: dict[str, dict[str, object]] = {
+        str(r["run_key"]): r for r in runs if isinstance(r.get("run_key"), str) and r["run_key"]
+    }
+    for non_exec in non_executed_runs:
+        rk = non_exec.get("run_key")
+        ak = non_exec.get("attempt_key")
+        if isinstance(rk, str) and rk in runs_by_key:
+            if isinstance(ak, str) and ak:
+                parent_evals = runs_by_key[rk]["evaluations"]
+                assert isinstance(parent_evals, list)
+                blocked_eval: dict[str, object] = {
+                    "attempt_key": ak,
+                    "status": _normalize_eval_status(non_exec.get("status")),
+                    "metrics": {},
+                }
+                if isinstance(non_exec.get("reason"), str) and non_exec["reason"].strip():
+                    blocked_eval["summary"] = non_exec["reason"]
+                parent_evals.append(blocked_eval)
+            continue
+        entry: dict[str, object] = {
+            "run_key": str(rk) if isinstance(rk, str) else None,
+            "label": str(rk) if isinstance(rk, str) else "not_executed_run",
+            "status": _normalize_run_status(non_exec.get("status")),
+            "evaluations": [],
+            "metrics": {},
+        }
+        if isinstance(ak, str) and ak:
+            blocked_eval = {
+                "attempt_key": ak,
+                "status": _normalize_eval_status(non_exec.get("status")),
+                "metrics": {},
+            }
+            if isinstance(non_exec.get("reason"), str) and non_exec["reason"].strip():
+                blocked_eval["summary"] = non_exec["reason"]
+            entry["evaluations"] = [blocked_eval]
+        elif isinstance(non_exec.get("reason"), str) and non_exec["reason"].strip():
+            entry["summary"] = non_exec["reason"]
+        runs.append(entry)
+        if isinstance(rk, str) and rk:
+            runs_by_key[rk] = entry
+    return runs
+
+
+def _normalize_candidates_for_card(doc: Mapping[str, object]) -> dict[str, object] | None:
+    summarized = summarize_candidates_for_model(
+        dict(doc), max_per_kind=DEFAULT_MAX_CANDIDATES_PER_KIND
+    )
+    counts = summarized.get("counts")
+    if not isinstance(counts, dict) or not any(int(v) > 0 for v in counts.values()):
+        return None
+    return summarized
+
+
+def _normalize_barrier(
+    *,
+    kind: str,
+    origin: str,
+    reason: str | None,
+    attempted_work: str | None = None,
+    evidence_refs: Sequence[str] | None = None,
+    required_changes: Sequence[str] | None = None,
+    handoff_manifest_ref: str | None = None,
+) -> dict[str, object]:
+    if kind not in BARRIER_KINDS:
+        raise ValueError(f"invalid_barrier_kind:{kind!r}")
+    if origin not in BARRIER_ORIGINS:
+        raise ValueError(f"invalid_barrier_origin:{origin!r}")
+    barrier: dict[str, object] = {
+        "kind": kind,
+        "origin": origin,
+        "reason": _trim_text(reason, 1200) or kind,
+    }
+    trimmed_work = _trim_text(attempted_work, 1200)
+    if trimmed_work is not None:
+        barrier["attempted_work"] = trimmed_work
+    if evidence_refs:
+        barrier["evidence_refs"] = [str(ref) for ref in evidence_refs if isinstance(ref, str) and ref]
+    if required_changes:
+        barrier["required_changes"] = [str(item) for item in required_changes if isinstance(item, str) and item]
+    reader = _handoff_reader(handoff_manifest_ref)
+    if reader is not None:
+        barrier["handoff_reader"] = reader
+    return barrier
+
+
+def _infer_terminal_card_state(
+    *,
+    status: str | None,
+    terminal: object | None,
+    commit_ref: str | None,
+    barrier_kind: str | None,
+    barrier_origin: str | None,
+    barrier_reason: str | None,
+    attempted_work: str | None,
+    evidence_refs: Sequence[str] | None,
+    required_changes: Sequence[str] | None,
+    handoff_manifest_ref: str | None,
+) -> tuple[str, dict[str, object] | None]:
+    if isinstance(terminal, SemanticBarrier):
+        return (
+            "semantic_barrier",
+            _normalize_barrier(
+                kind="semantic_barrier",
+                origin="agent",
+                reason=barrier_reason or terminal.reason,
+                attempted_work=attempted_work or terminal.attempted_work,
+                evidence_refs=evidence_refs if evidence_refs is not None else terminal.evidence_refs,
+                required_changes=required_changes if required_changes is not None else terminal.required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if isinstance(terminal, TechnicalBlocker):
+        origin = barrier_origin or "system"
+        return (
+            "technical_blocker",
+            _normalize_barrier(
+                kind="technical_blocker",
+                origin=origin,
+                reason=barrier_reason or terminal.reason,
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if isinstance(terminal, GoalWorkDisposition):
+        return (
+            "cancelled",
+            _normalize_barrier(
+                kind="goal_cancelled",
+                origin="system",
+                reason=barrier_reason or terminal.reason,
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+
+    raw_status = (status or "").strip().lower()
+    if barrier_kind in {"authorization_declined", "dependency_cancelled", "goal_cancelled"}:
+        return (
+            "cancelled",
+            _normalize_barrier(
+                kind=barrier_kind,
+                origin="system",
+                reason=barrier_reason,
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if raw_status == "withdrawn":
+        return (
+            "cancelled",
+            _normalize_barrier(
+                kind=barrier_kind or "dependency_cancelled",
+                origin="system",
+                reason=barrier_reason or "Cancelled due to upstream dependency failure.",
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if raw_status == "goal_disposition":
+        return (
+            "cancelled",
+            _normalize_barrier(
+                kind="goal_cancelled",
+                origin="system",
+                reason=barrier_reason or "Cancelled due to quest goal revision.",
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if raw_status == "cancelled":
+        return (
+            "cancelled",
+            _normalize_barrier(
+                kind=barrier_kind or "goal_cancelled",
+                origin=barrier_origin or "system",
+                reason=barrier_reason or "Target cancelled.",
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if raw_status == "semantic_barrier" or barrier_kind == "semantic_barrier":
+        return (
+            "semantic_barrier",
+            _normalize_barrier(
+                kind="semantic_barrier",
+                origin="agent",
+                reason=barrier_reason,
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if raw_status == "technical_blocker" or barrier_kind == "technical_blocker":
+        return (
+            "technical_blocker",
+            _normalize_barrier(
+                kind="technical_blocker",
+                origin=barrier_origin or "system",
+                reason=barrier_reason,
+                attempted_work=attempted_work,
+                evidence_refs=evidence_refs,
+                required_changes=required_changes,
+                handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if raw_status in _RUNNING_ALIASES:
+        return "running", None
+    if raw_status in _PENDING_ALIASES:
+        return "pending", None
+    if raw_status == "committed" or commit_ref is not None:
+        return "committed", None
+    return "pending", None
+
+
+def project_target_outcome_card(
+    research_graph: Any | None,
+    *,
+    target_ref: str,
+    profile: str = "stage",
+    status: str | None = None,
+    commit_ref: str | None = None,
+    commit: Any | None = None,
+    terminal: object | None = None,
+    label: str | None = None,
+    brief_keys: Sequence[str] | None = None,
+    barrier_kind: str | None = None,
+    barrier_origin: str | None = None,
+    barrier_reason: str | None = None,
+    attempted_work: str | None = None,
+    evidence_refs: Sequence[str] | None = None,
+    required_changes: Sequence[str] | None = None,
+    handoff_manifest_ref: str | None = None,
+    max_runs: int | None = None,
+    connection: Any | None = None,
+) -> dict[str, object]:
+    """Project one canonical `TargetOutcomeCard` shared across all 6 downstream consumers."""
+    budget = _resolve_profile(profile)
+    effective_max_runs = budget.default_max_runs if max_runs is None else max(0, int(max_runs))
+
+    if commit is not None:
+        commit_target = getattr(commit, "target_ref", None)
+        if isinstance(commit_target, str) and commit_target and commit_target != target_ref:
+            raise ValueError("target_outcome_card_target_mismatch")
+        commit_obj_ref = getattr(commit, "commit_ref", None)
+        if commit_ref is not None and isinstance(commit_obj_ref, str) and commit_obj_ref and commit_ref != commit_obj_ref:
+            raise ValueError("target_outcome_card_target_mismatch")
+    if terminal is not None:
+        terminal_target = getattr(terminal, "target_ref", None)
+        if isinstance(terminal_target, str) and terminal_target and terminal_target != target_ref:
+            raise ValueError("target_outcome_card_target_mismatch")
+
+    explicit_commit_ref = commit_ref
+    resolved_commit_ref = commit_ref or (
+        getattr(commit, "commit_ref", None) if commit is not None else None
+    )
+    resolved_label = label
+    resolved_brief_keys: list[str] = list(brief_keys) if brief_keys is not None else []
+    formal_runs: list[dict[str, object]] = []
+    result_document: dict[str, object] | None = None
+    raw_result_document_json: str | None = None
+    raw_research_notes: list[dict[str, object]] = []
+    fallback_commit = commit
+    raw_closure_json: str | None = None
+    db_inferred_status: str | None = None
+    db_inferred_barrier_kind: str | None = None
+    db_inferred_barrier_origin: str | None = None
+    db_inferred_barrier_reason: str | None = None
+    db_inferred_attempted_work: str | None = None
+    db_inferred_evidence_refs: list[str] | None = None
+    db_inferred_required_changes: list[str] | None = None
+    db_handoff_ref = handoff_manifest_ref
+
+    def _load_db(conn: Any) -> None:
+        nonlocal resolved_commit_ref, resolved_label, resolved_brief_keys
+        nonlocal formal_runs, result_document, raw_result_document_json, raw_research_notes
+        nonlocal fallback_commit, raw_closure_json
+        nonlocal db_inferred_status, db_inferred_barrier_kind, db_inferred_barrier_origin
+        nonlocal db_inferred_barrier_reason, db_inferred_attempted_work
+        nonlocal db_inferred_evidence_refs, db_inferred_required_changes, db_handoff_ref
+        from meta_research.research_notes import manifest_research_notes
+
+        target_row = conn.execute(
+            text(
+                "SELECT target_key, spec_json FROM rg_targets "
+                "WHERE target_ref = :target_ref"
+            ),
+            {"target_ref": target_ref},
+        ).first()
+        if target_row is not None:
+            parsed_spec: dict[str, object] = {}
+            if target_row.spec_json:
+                try:
+                    raw_spec = json.loads(str(target_row.spec_json))
+                    if isinstance(raw_spec, dict):
+                        parsed_spec = raw_spec
+                except (TypeError, ValueError):
+                    parsed_spec = {}
+            if resolved_label is None:
+                spec_label = parsed_spec.get("label") or parsed_spec.get("local_label")
+                if isinstance(spec_label, str) and spec_label.strip():
+                    resolved_label = spec_label.strip()
+                elif target_row.target_key:
+                    resolved_label = str(target_row.target_key)
+            if not resolved_brief_keys:
+                raw_keys = parsed_spec.get("brief_keys") or parsed_spec.get("experiment_keys")
+                if isinstance(raw_keys, list):
+                    resolved_brief_keys = [str(k) for k in raw_keys if isinstance(k, str)]
+
+        commit_row = conn.execute(
+            text(
+                "SELECT commit_ref, evaluation_attempt_ref, result_disposition, closure_json "
+                "FROM rg_target_commits WHERE target_ref = :target_ref"
+            ),
+            {"target_ref": target_ref},
+        ).first()
+        meas_row = conn.execute(
+            text(
+                "SELECT manifest_ref FROM rg_target_root_measurements "
+                "WHERE target_ref = :target_ref"
+            ),
+            {"target_ref": target_ref},
+        ).first()
+
+        if commit_row is not None:
+            if explicit_commit_ref is not None and str(commit_row.commit_ref) != explicit_commit_ref:
+                raise ValueError("target_outcome_card_target_mismatch")
+            if resolved_commit_ref is None:
+                resolved_commit_ref = str(commit_row.commit_ref)
+            if isinstance(commit_row.closure_json, str):
+                raw_closure_json = commit_row.closure_json
+            if fallback_commit is None and commit_row.closure_json:
+                try:
+                    parsed_closure = json.loads(str(commit_row.closure_json))
+                except (TypeError, ValueError):
+                    parsed_closure = None
+                if isinstance(parsed_closure, dict):
+                    fallback_commit = SimpleNamespace(
+                        commit_ref=str(commit_row.commit_ref),
+                        target_ref=target_ref,
+                        evaluation_attempt_ref=commit_row.evaluation_attempt_ref,
+                        result_disposition=commit_row.result_disposition,
+                        closure=parsed_closure,
+                    )
+        elif explicit_commit_ref is not None:
+            foreign_commit = conn.execute(
+                text("SELECT target_ref FROM rg_target_commits WHERE commit_ref = :cref"),
+                {"cref": explicit_commit_ref},
+            ).first()
+            if foreign_commit is not None and str(foreign_commit.target_ref) != target_ref:
+                raise ValueError("target_outcome_card_target_mismatch")
+            if target_row is not None:
+                raise ValueError("target_outcome_card_target_mismatch")
+        if meas_row is not None:
+            manifest_meta_row = conn.execute(
+                text(
+                    "SELECT result_document_json FROM rm_target_root_completion_manifests "
+                    "WHERE manifest_ref = :mref"
+                ),
+                {"mref": str(meas_row.manifest_ref)},
+            ).first()
+            if manifest_meta_row is not None and isinstance(manifest_meta_row.result_document_json, str):
+                raw_result_document_json = manifest_meta_row.result_document_json
+            manifest_reader = getattr(research_graph, "_target_root_manifest_reader", None)
+            manifest = None if manifest_reader is None else manifest_reader.query(str(meas_row.manifest_ref))
+            if manifest is not None:
+                result_document = manifest.result_document.as_dict()
+                raw_research_notes = list(manifest_research_notes(manifest))
+                raw_asset_text = _read_immutable_result_asset_text(manifest_reader, manifest)
+                if raw_asset_text is not None:
+                    raw_result_document_json = raw_asset_text
+            formal_runs = _query_immutable_formal_runs(
+                conn,
+                target_ref,
+                result_document=result_document,
+                run_summary_cap=budget.run_summary_cap,
+                metric_value_max_bytes=256,
+                include_display_fields=True,
+                raw_result_document_json=raw_result_document_json,
+                manifest_reader=manifest_reader,
+            )
+
+        if status is None and terminal is None and resolved_commit_ref is None:
+            handoff_row = conn.execute(
+                text(
+                    "SELECT manifest_ref, handoff_json "
+                    "FROM ar_target_handoff_manifests "
+                    "WHERE target_ref = :target_ref ORDER BY rowid DESC LIMIT 1"
+                ),
+                {"target_ref": target_ref},
+            ).first()
+            if handoff_row is not None:
+                try:
+                    handoff_obj = json.loads(str(handoff_row.handoff_json))
+                except (TypeError, ValueError):
+                    handoff_obj = {}
+                term = handoff_obj.get("terminal") if isinstance(handoff_obj, dict) else None
+                if isinstance(term, dict):
+                    tkind = str(term.get("kind") or "")
+                    if tkind == "SemanticBarrier" or "route_dispositions" in term:
+                        db_inferred_status = "semantic_barrier"
+                        db_inferred_barrier_kind = "semantic_barrier"
+                        db_inferred_barrier_origin = "agent"
+                        db_inferred_barrier_reason = term.get("reason")
+                        db_inferred_attempted_work = term.get("attempted_work")
+                        if isinstance(term.get("evidence_refs"), list):
+                            db_inferred_evidence_refs = [str(x) for x in term["evidence_refs"]]
+                        if isinstance(term.get("required_changes"), list):
+                            db_inferred_required_changes = [str(x) for x in term["required_changes"]]
+                    elif tkind == "GoalWorkDisposition" or "goal_work_intent_ref" in term:
+                        db_inferred_status = "cancelled"
+                        db_inferred_barrier_kind = "goal_cancelled"
+                        db_inferred_barrier_origin = "system"
+                        db_inferred_barrier_reason = term.get("reason")
+                    elif tkind == "TechnicalBlocker" or "blocker_ref" in term:
+                        db_inferred_status = "technical_blocker"
+                        db_inferred_barrier_kind = "technical_blocker"
+                        db_inferred_barrier_origin = str(term.get("origin") or "system")
+                        db_inferred_barrier_reason = term.get("reason")
+            if db_inferred_status is None:
+                lc = conn.execute(
+                    text(
+                        "SELECT status FROM ar_target_root_lifecycles "
+                        "WHERE target_ref = :target_ref"
+                    ),
+                    {"target_ref": target_ref},
+                ).first()
+                if lc is not None:
+                    if lc.status in _RUNNING_ALIASES:
+                        db_inferred_status = "running"
+                    elif lc.status == "cancelled":
+                        db_inferred_status = "cancelled"
+                    elif lc.status == "failed":
+                        db_inferred_status = "technical_blocker"
+            if db_inferred_status is None:
+                declined_auth = conn.execute(
+                    text(
+                        "SELECT r.request_ref, r.status, d.decision, r.obligation, r.business_purpose "
+                        "FROM owner_human_requests r "
+                        "LEFT JOIN owner_human_request_dispositions d ON d.request_ref = r.request_ref "
+                        "WHERE r.kind = 'capability_authorization' "
+                        "AND ("
+                        "  json_extract(r.target_assertion_json, '$.condition.target_ref') = :target_ref "
+                        "  OR json_extract(r.target_assertion_json, '$.target_ref') = :target_ref"
+                        ") "
+                        "ORDER BY r.is_current DESC, r.revision DESC, r.created_at DESC LIMIT 1"
+                    ),
+                    {"target_ref": target_ref},
+                ).first()
+                if declined_auth is not None and (
+                    str(declined_auth.status) == "declined"
+                    or str(declined_auth.decision or "") == "declined"
+                ):
+                    db_inferred_status = "cancelled"
+                    db_inferred_barrier_kind = "authorization_declined"
+                    db_inferred_barrier_origin = "system"
+                    db_inferred_barrier_reason = (
+                        str(declined_auth.business_purpose or declined_auth.obligation or "")
+                        or "High-risk authorization declined by human."
+                    )
+
+    if research_graph is not None and hasattr(research_graph, "_database"):
+        if connection is not None:
+            _load_db(connection)
+        else:
+            with research_graph._database.read_snapshot() as conn:
+                _load_db(conn)
+
+    final_status, barrier = _infer_terminal_card_state(
+        status=status if status is not None else db_inferred_status,
+        terminal=terminal,
+        commit_ref=resolved_commit_ref,
+        barrier_kind=barrier_kind if barrier_kind is not None else db_inferred_barrier_kind,
+        barrier_origin=barrier_origin if barrier_origin is not None else db_inferred_barrier_origin,
+        barrier_reason=barrier_reason if barrier_reason is not None else db_inferred_barrier_reason,
+        attempted_work=attempted_work if attempted_work is not None else db_inferred_attempted_work,
+        evidence_refs=evidence_refs if evidence_refs is not None else db_inferred_evidence_refs,
+        required_changes=required_changes if required_changes is not None else db_inferred_required_changes,
+        handoff_manifest_ref=db_handoff_ref,
+    )
+
+    if final_status == "committed":
+        if not formal_runs and fallback_commit is not None:
+            raw_fallback_metrics_json: str | None = None
+            if isinstance(raw_closure_json, str) and raw_closure_json.strip():
+                try:
+                    closure_entries, _ = _extract_raw_json_object_entries(raw_closure_json)
+                    for key, _vd, vs, _ve in closure_entries:
+                        if key in ("formal_metric", "metric_result", "root_measurement"):
+                            sub_entries, _ = _extract_raw_json_object_entries(raw_closure_json, vs)
+                            for sub_k, _sub_vd, sub_vs, sub_ve in sub_entries:
+                                if sub_k == "metrics":
+                                    raw_fallback_metrics_json = raw_closure_json[sub_vs:sub_ve]
+                                    break
+                            if raw_fallback_metrics_json is not None:
+                                break
+                except ValueError:
+                    raw_fallback_metrics_json = None
+            fallback_runs = _extract_fallback_metrics_from_commit(
+                fallback_commit, metric_value_max_bytes=256
+            )
+            for run in fallback_runs:
+                run["_method_label"] = str(run.get("run_key") or "primary")
+                run["_metrics_pairs"] = _extract_exact_metric_pairs(
+                    raw_fallback_metrics_json,
+                    fallback_dict=run.get("metrics") if isinstance(run.get("metrics"), dict) else None,
+                )
+            formal_runs = fallback_runs
+
+        if result_document is None and fallback_commit is not None and isinstance(
+            getattr(fallback_commit, "closure", None), dict
+        ):
+            result_content = fallback_commit.closure.get("result_content")
+            if isinstance(result_content, dict):
+                result_document = (
+                    result_content["content"]
+                    if isinstance(result_content.get("content"), dict)
+                    else result_content
+                )
+            if not raw_research_notes and isinstance(fallback_commit.closure.get("research_notes"), list):
+                raw_research_notes = [
+                    item
+                    for item in fallback_commit.closure["research_notes"]
+                    if isinstance(item, dict)
+                ]
+
+    doc = result_document if isinstance(result_document, dict) else {}
+    non_executed_runs = (
+        _extract_non_executed_runs(doc, reason_cap=budget.run_summary_cap, max_items=None)
+        if final_status == "committed"
+        else []
+    )
+    all_runs = (
+        _group_formal_runs_for_card(formal_runs, non_executed_runs)
+        if final_status == "committed"
+        else []
+    )
+    shown_runs = all_runs[:effective_max_runs]
+    notes_text = _trim_text(doc.get("notes"), budget.notes_cap) if final_status == "committed" else None
+    summary_text = _trim_text(doc.get("summary"), budget.summary_cap) if final_status == "committed" else None
+    projected_notes = (
+        _project_research_notes(raw_research_notes, note_max_chars=budget.note_max_chars)
+        if final_status == "committed"
+        else []
+    )
+
+    card: dict[str, object] = {
+        "target_ref": target_ref,
+        "status": final_status,
+        **({"label": resolved_label} if resolved_label else {}),
+        **({"brief_keys": resolved_brief_keys} if resolved_brief_keys else {}),
+        **({"commit_ref": resolved_commit_ref} if resolved_commit_ref else {}),
+        "runs": shown_runs,
+        "runs_total": len(all_runs),
+        "runs_truncated": len(all_runs) > len(shown_runs),
+        "detail_reader": _detail_reader(target_ref),
+    }
+    if barrier is not None:
+        card["barrier"] = barrier
+    if notes_text is not None:
+        card["notes"] = notes_text
+    if summary_text is not None:
+        card["summary"] = summary_text
+    if projected_notes:
+        card["research_notes"] = projected_notes
+    if budget.include_candidates and final_status == "committed":
+        candidates = _normalize_candidates_for_card(doc)
+        if candidates is not None:
+            card["candidates"] = candidates
+    return card
+
+
+def project_target_outcome_cards(
+    research_graph: Any | None,
+    target_specs: Sequence[Mapping[str, object]],
+    *,
+    profile: str = "stage",
+    max_runs: int | None = None,
+) -> list[dict[str, object]]:
+    """Project all Target outcome cards without ever dropping any terminal state."""
+    cards: list[dict[str, object]] = []
+    if research_graph is not None and hasattr(research_graph, "_database"):
+        with research_graph._database.read_snapshot() as conn:
+            for spec in target_specs:
+                cards.append(
+                    project_target_outcome_card(
+                        research_graph,
+                        profile=profile,
+                        max_runs=max_runs,
+                        connection=conn,
+                        **{k: v for k, v in spec.items() if k not in {"profile", "connection"}},
+                    )
+                )
+    else:
+        for spec in target_specs:
+            cards.append(
+                project_target_outcome_card(
+                    None,
+                    profile=profile,
+                    max_runs=max_runs,
+                    **{k: v for k, v in spec.items() if k not in {"profile", "connection"}},
+                )
+            )
+    return cards

@@ -14,7 +14,7 @@ from meta_research.migration import (
     _configure_migration_sqlite,
     upgrade_database,
 )
-from meta_research.owners.common import canonical_hash
+from meta_research.owners.common import canonical_hash, deterministic_short_ref
 
 
 def _migration_config() -> Config:
@@ -77,13 +77,14 @@ def test_quest_goal_migration_seeds_only_heads_and_preserves_source_rows(tmp_pat
         assert connection.execute(
             f"SELECT {', '.join(before_columns)} FROM rg_quests WHERE quest_ref='quest-existing'"
         ).fetchone() == before
-        expected_ref = "quest_goal_revision_" + canonical_hash(
+        expected_ref = deterministic_short_ref(
+            "goal_rev",
             {
                 "quest_ref": "quest-existing",
                 "draft_revision": 3,
                 "draft_hash": draft_hash,
-            }
-        )[:32]
+            },
+        )
         assert connection.execute(
             "SELECT current_revision_ref,current_sequence,status,completion_acceptance_ref "
             "FROM rg_quest_goal_heads WHERE quest_ref='quest-existing'"

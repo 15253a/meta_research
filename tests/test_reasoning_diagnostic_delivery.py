@@ -77,7 +77,7 @@ def _check_resume_after_rejection(tmp_path, invalid_field):
     try:
         runner.cycle_ref, parents = _prepare_child_reasoning(runtime, 1)
         assert len(parents) == 1
-        assert parents[0].startswith("question_") and len(parents[0]) == 41
+        assert parents[0].startswith("question_") and len(parents[0]) == 21
         for _ in range(8):
             assert runtime.reasoning_stage.process_once(), runtime.reasoning_stage.transient_error
             request = runtime.owners.advancement_engine.query_reasoning_stage_request(runner.cycle_ref)

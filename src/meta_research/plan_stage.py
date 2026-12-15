@@ -779,15 +779,17 @@ class PlanStageWorker:
             draft_hash=draft_hash,
             final_plan_hash=plan_hash,
         )
-        submission_ref = "plan_submission_" + canonical_hash(
+        from meta_research.owners.common import deterministic_short_ref
+        submission_ref = deterministic_short_ref(
+            "plan_submission",
             {
                 "request_ref": request.request_ref,
                 "attempt_ref": run.attempt_ref,
                 "fence_ref": run.fence_ref,
                 "plan_hash": plan_hash,
                 "review_hash": canonical_hash(review),
-            }
-        )[:32]
+            },
+        )
         self._agent_runtime.record_plan_attempt_execution(
             run_ref=run.run_ref,
             attempt_ref=run.attempt_ref,

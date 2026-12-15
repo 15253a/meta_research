@@ -34,9 +34,9 @@ def test_quest_companion_reads_original_request_materials_without_rebinding_or_f
             assert _call(self.runtime, channel, "human_request.open",
                 **_open_arguments("ordinary-chat-cannot-open-request", "offline_action"))["isError"]
             listed = _accepted(_call(self.runtime, channel, "human_interaction.read", entry_kind="materials"))
-            assert [item["reference_ref"] for item in listed["items"]] == [self.reference]
+            assert [item["reference_ref"] for item in listed["items"]] == ["M1"]
             page = _accepted(_call(self.runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=self.reference))
+                entry_kind="materials", reference_ref="M1"))
             entry = page["entries"][0]
             read = _accepted(_call(self.runtime, channel, entry["reader"]["operation_id"], **entry["reader"]["arguments"]))
             assert read["text"] == "Original observation: 17 degrees."
@@ -89,7 +89,7 @@ def test_quest_companion_reads_original_request_materials_without_rebinding_or_f
         human.send_companion_message("quest:" + quest, "Investigate the supplied original request observation.", "read-original-material")
         assert human.process_drafting_once()
         assert human.query_companion("quest:" + quest)["turns"][-1]["assistant_status"] == "completed"
-        assert adapter.observed["reference_ref"] == references[0][0]
+        assert adapter.observed["reference_ref"] == "M1"
         saved = human.query_work_material(references[0][0])
         assert saved["receiver"]["request_ref"] == references[0][1]
         assert saved["receiver"]["roots"][0]["work_ref"] == references[0][2]

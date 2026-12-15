@@ -106,7 +106,10 @@ class TargetExperimentLogs:
 
     @staticmethod
     def _kind(relative: str) -> str | None:
-        parts = relative.split('/')
+        from pathlib import PurePosixPath
+        parts = PurePosixPath(relative).parts
+        if not parts:
+            return None
         if any(part.startswith('.') or part.lower() in _EXCLUDED for part in parts[:-1]):
             return None
         if len(parts) > 1 and not any(part.lower() in _OUTPUT_ROOTS for part in parts[:-1]):
@@ -118,7 +121,8 @@ class TargetExperimentLogs:
 
     @staticmethod
     def _log_ref(scope: _Scope, relative: str) -> str:
-        return 'log_' + canonical_hash({**scope.public(), 'target_status': None, 'path': relative})[:40]
+        from meta_research.owners.common import deterministic_short_ref
+        return deterministic_short_ref('log', {**scope.public(), 'target_status': None, 'path': relative})
 
     @staticmethod
     def _regular(fd: int) -> os.stat_result:
@@ -128,7 +132,7 @@ class TargetExperimentLogs:
         return value
 
     def _generation(self, scope: _Scope, relative: str, fd: int) -> tuple[str, os.stat_result]:
-        key = self._log_ref(scope, relative)
+        key = (scope.target_ref, scope.target_run_ref, scope.workspace_ref, relative)
         with self._lock:
             # Sample under the same lock as the previous observation: a delayed
             # reader must not overwrite a newer append with a stale file size.
@@ -262,9 +266,12 @@ class TargetExperimentLogs:
         scope = self._scope(target_ref, target_run_ref)
         with self._workspace(scope) as directory:
             logs, _truncated = self._discover(scope, directory)
-            selected = next((item for item in logs if item['log_ref'] == log_ref), None)
-            if selected is None:
+            matches = [item for item in logs if item['log_ref'] == log_ref]
+            if not matches:
                 raise ExperimentLogError('experiment_log_not_found', 404)
+            if len(matches) > 1:
+                raise ExperimentLogError('experiment_log_ambiguous', 409)
+            selected = matches[0]
             relative = selected['relative_path']
             with self._file(directory, relative) as (fd, parent, name):
                 generation, value = self._generation(scope, relative, fd)

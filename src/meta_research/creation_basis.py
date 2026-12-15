@@ -1150,8 +1150,10 @@ class CreationBasisMemory:
     def _accept(self, body):
         from meta_research.owners.asset_lifecycle import assert_asset_payload_usable
 
+        from meta_research.owners.common import short_ref_from_hash
+
         digest = canonical_hash(body)
-        ref = "creation_basis_" + digest[:32]
+        ref = short_ref_from_hash("creation_basis", digest)
         with self._database.fenced_write() as connection:
             assert_asset_payload_usable(connection, body["sources"])
             self.require_current(body)

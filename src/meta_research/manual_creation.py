@@ -1397,15 +1397,14 @@ class ManualQuestionCreation:
                 "expected_seed_hash": expected_seed_hash,
             }
         )
-        correlation_ref = (
-            "manual_deepfetch_correlation_"
-            + canonical_hash(
-                {
-                    "context_ref": context_ref,
-                    "context_basis_hash": context_basis_hash,
-                    "session_ref": session.session_ref,
-                }
-            )[:32]
+        from meta_research.owners.common import deterministic_short_ref
+        correlation_ref = deterministic_short_ref(
+            "manual_deepfetch_correlation",
+            {
+                "context_ref": context_ref,
+                "context_basis_hash": context_basis_hash,
+                "session_ref": session.session_ref,
+            },
         )
         with self._database.read() as connection:
             failed_request = connection.execute(
@@ -2260,12 +2259,14 @@ class ManualQuestionCreation:
                         {"session_ref": session.session_ref},
                     ).scalar_one()
                 )
-                turn_ref = "manual_turn_" + canonical_hash(
+                from meta_research.owners.common import deterministic_short_ref
+                turn_ref = deterministic_short_ref(
+                    "manual_turn",
                     {
                         "context_ref": context_ref,
                         "idempotency_key": idempotency_key,
-                    }
-                )[:32]
+                    },
+                )
                 now = time.time()
                 connection.execute(
                     text(
@@ -3734,12 +3735,14 @@ class ManualQuestionCreation:
                     "message": turn.user_content,
                 }
             )
-            expected_turn_ref = "manual_turn_" + canonical_hash(
+            from meta_research.owners.common import deterministic_short_ref
+            expected_turn_ref = deterministic_short_ref(
+                "manual_turn",
                 {
                     "context_ref": creation.context_ref,
                     "idempotency_key": turn.idempotency_key,
-                }
-            )[:32]
+                },
+            )
             current_proposal = (
                 None
                 if creation.proposal_json is None

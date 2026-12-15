@@ -81,7 +81,9 @@ from meta_research.owners.common import (
     canonical_hash,
     canonical_json,
     decoded_object,
+    deterministic_short_ref,
     new_ref,
+    short_ref_from_hash,
 )
 from meta_research.owners.human_requests import (
     HumanRequestOwnerInterface,
@@ -953,9 +955,9 @@ class _SQLiteAutonomousAdvancementLifecycle:
                     draft=blueprint,
                     scope=deepfetch_scope,
                     scope_hash=scope_hash,
-                    resource_envelope_ref=(
-                        "autonomous_resource_envelope_"
-                        + resource_envelope_hash[:32]
+                    resource_envelope_ref=short_ref_from_hash(
+                        "autonomous_resource_envelope",
+                        resource_envelope_hash,
                     ),
                     resource_envelope_hash=resource_envelope_hash,
                     acquisition_session_ref=session_ref,
@@ -5847,16 +5849,17 @@ class SQLiteAdvancementEngine(
                     ):
                         raise OwnerConflict("reasoning_upstream_closure_conflict")
                     continue
-                commit_ref = "stage_commit_" + canonical_hash(
+                commit_ref = deterministic_short_ref(
+                    "stage_commit",
                     {
                         "kind": "reasoning_route_skip",
                         "source_commit_ref": source.commit_ref,
                         "stage": stage,
-                    }
-                )[:32]
-                receipt_ref = "ae_stage_commit_receipt_" + canonical_hash(
-                    {"commit_ref": commit_ref}
-                )[:32]
+                    },
+                )
+                receipt_ref = deterministic_short_ref(
+                    "ae_stage_commit_receipt", {"commit_ref": commit_ref}
+                )
                 command_key = "reasoning-route-skip-" + canonical_hash(
                     {"cycle_ref": cycle_ref, "epoch": epoch, "stage": stage}
                 )[:48]
@@ -8503,15 +8506,16 @@ class SQLiteAdvancementEngine(
         ):
             raise OwnerConflict("reasoning_next_cycle_foreground_stale")
         next_epoch = request.epoch + 1
-        next_cycle_ref = "cycle_" + canonical_hash(
+        next_cycle_ref = deterministic_short_ref(
+            "cycle",
             {
                 "source_cycle_ref": request.cycle_ref,
                 "source_request_ref": request.request_ref,
                 "outcome_ref": outcome_ref,
                 "target_question_ref": target.question_ref,
                 "entry_stage": entry_stage,
-            }
-        )[:32]
+            },
+        )
         source_position = self.query_cycle_position(request.cycle_ref)
         position = {"cycle_ref": next_cycle_ref, "round": source_position["round"] + 1,
                     "cycle_focus": transition.get("cycle_focus"),
@@ -8802,10 +8806,10 @@ class SQLiteAdvancementEngine(
                 "basis_receipt": basis_receipt.as_public_dict(),
             }
             command_hash = canonical_hash(command_input)
-            commit_ref = "stage_commit_" + canonical_hash(command_input)[:32]
-            receipt_ref = "ae_stage_commit_receipt_" + canonical_hash(
-                {"commit_ref": commit_ref}
-            )[:32]
+            commit_ref = deterministic_short_ref("stage_commit", command_input)
+            receipt_ref = deterministic_short_ref(
+                "ae_stage_commit_receipt", {"commit_ref": commit_ref}
+            )
             idempotency_key = "autonomous-successor-skip-" + canonical_hash(
                 {"cycle_ref": cycle_ref, "stage": stage, "epoch": epoch}
             )[:48]
@@ -9353,10 +9357,10 @@ class SQLiteAdvancementEngine(
             "basis_ref": row.basis_ref,
             "basis_receipt": basis_receipt.as_public_dict(),
         }
-        expected_commit_ref = "stage_commit_" + canonical_hash(command_input)[:32]
-        expected_receipt_ref = "ae_stage_commit_receipt_" + canonical_hash(
-            {"commit_ref": expected_commit_ref}
-        )[:32]
+        expected_commit_ref = deterministic_short_ref("stage_commit", command_input)
+        expected_receipt_ref = deterministic_short_ref(
+            "ae_stage_commit_receipt", {"commit_ref": expected_commit_ref}
+        )
         if (
             row.commit_ref != expected_commit_ref
             or row.receipt_ref != expected_receipt_ref
@@ -9478,10 +9482,10 @@ class SQLiteAdvancementEngine(
             "basis_ref": row.basis_ref,
             "basis_receipt": basis_receipt.as_public_dict(),
         }
-        expected_commit_ref = "stage_commit_" + canonical_hash(command_input)[:32]
-        expected_receipt_ref = "ae_stage_commit_receipt_" + canonical_hash(
-            {"commit_ref": expected_commit_ref}
-        )[:32]
+        expected_commit_ref = deterministic_short_ref("stage_commit", command_input)
+        expected_receipt_ref = deterministic_short_ref(
+            "ae_stage_commit_receipt", {"commit_ref": expected_commit_ref}
+        )
         if (
             row.commit_ref != expected_commit_ref
             or row.receipt_ref != expected_receipt_ref
@@ -10794,7 +10798,7 @@ def _reasoning_context_pack_from_rows(
         "changed_axis_fact_refs": [],
         "held_fixed_fact_refs": sorted(
             {
-                "held_fixed_fact_" + canonical_hash(binding)[:32]
+                deterministic_short_ref("held_fixed_fact", binding)
                 for value in accepted_target_commit_closures
                 if isinstance(value, dict)
                 for binding in cast(list[object], value.get("held_fixed_bindings", []))
@@ -11134,6 +11138,19 @@ def _validate_reasoning_context_pack(
     ):
         raise OwnerConflict("reasoning_target_evidence_closure_invalid")
     research_context = context_pack.get("research_context")
+    nested_goal_ref = (
+        research_context["quest_goal_revision"].get("goal_revision_ref")
+        if isinstance(research_context, dict)
+        and isinstance(research_context.get("quest_goal_revision"), dict)
+        else None
+    )
+    effective_goal_ref = (
+        research_context.get("goal_revision_ref")
+        if isinstance(research_context, dict)
+        else None
+    )
+    if effective_goal_ref is None and isinstance(nested_goal_ref, str) and nested_goal_ref:
+        effective_goal_ref = nested_goal_ref
     if not isinstance(research_context, dict) or (
         set(research_context) != {
             "schema_ref", "cycle_ref", "quest_ref", "question_ref",
@@ -11150,10 +11167,10 @@ def _validate_reasoning_context_pack(
         != accepted_question_binding.get("quest_ref")
         or research_context.get("question_ref")
         != accepted_question_binding.get("question_ref")
-        or not isinstance(research_context.get("goal_revision_ref"), str)
+        or not isinstance(effective_goal_ref, str)
+        or not effective_goal_ref
         or not isinstance(research_context.get("quest_goal_revision"), dict)
-        or research_context["quest_goal_revision"].get("goal_revision_ref")
-        != research_context.get("goal_revision_ref")
+        or nested_goal_ref != effective_goal_ref
         or research_context["quest_goal_revision"].get("quest_ref")
         != accepted_question_binding.get("quest_ref")
         or not isinstance(research_context.get("graph_binding"), dict)

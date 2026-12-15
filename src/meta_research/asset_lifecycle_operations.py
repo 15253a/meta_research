@@ -737,7 +737,7 @@ def _read_target_note(*, graph, target_run_agent, quest_ref: str, selector: obje
         if stat.S_ISLNK(mode):
             raise OwnerConflict("target_note_symlink_forbidden")
     resolved = path.resolve(strict=True)
-    if os.path.commonpath((str(root), str(resolved))) != str(root):
+    if not resolved.is_relative_to(root.resolve()):
         raise OwnerConflict("target_note_path_invalid")
     try:
         with path.open("rb") as source:

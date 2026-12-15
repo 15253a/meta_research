@@ -7,6 +7,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import re
 import time
 from sqlalchemy import text
 
@@ -71,6 +72,256 @@ class MaterialSubmission:
             **({"uploads": list(self.uploads)} if self.uploads else {}),
             **({"visible_to_agents": False} if not self.visible_to_agents else {}),
         }
+
+
+MATERIAL_KEY_RE = re.compile(r"^M([1-9]\d*)$")
+
+
+@dataclass(frozen=True, slots=True)
+class MaterialAliasEntry:
+    material_key: str
+    reference_ref: str
+    submission_ref: str
+    ordinal: int
+    created_at: float
+    visible_to_agents: bool
+    selection: dict[str, object]
+    description: str
+    ready: bool = True
+
+
+def _sqlite_tables(connection) -> set[str]:
+    return {
+        str(row[0])
+        for row in connection.execute(
+            text("SELECT name FROM sqlite_master WHERE type='table'")
+        ).all()
+    }
+
+
+def _material_alias_entries_from_rows(rows) -> tuple[MaterialAliasEntry, ...]:
+    entries: list[MaterialAliasEntry] = []
+    seen: set[str] = set()
+    for row in rows:
+        ref = str(row.reference_ref)
+        if ref in seen:
+            continue
+        seen.add(ref)
+        selection = json.loads(row.selection_json) if row.selection_json else {}
+        command = json.loads(row.command_json) if row.command_json else {}
+        state = str(getattr(row, "state", "ready") or "ready")
+        entries.append(
+            MaterialAliasEntry(
+                material_key=f"M{len(entries) + 1}",
+                reference_ref=ref,
+                submission_ref=str(row.submission_ref),
+                ordinal=int(row.ordinal),
+                created_at=float(row.created_at),
+                visible_to_agents=bool(getattr(row, "visible_to_agents", 1)),
+                selection=selection if isinstance(selection, dict) else {},
+                description=str(command.get("description") or "").strip(),
+                ready=(state == "ready"),
+            )
+        )
+    return tuple(entries)
+
+
+def quest_material_aliases(
+    connection, quest_ref: str, *, visible_only: bool = False
+) -> tuple[MaterialAliasEntry, ...]:
+    """Assign stable Quest-scoped M1/M2/... aliases in chronological `(created_at ASC, ordinal ASC)` order.
+
+    ALL persisted references for the Quest (including pending/aborted deliveries and
+    hidden materials) reserve their monotonic ordinal at registration time so neither
+    delayed delivery recovery nor toggling `visible_to_agents` ever shifts M2 -> M1.
+    """
+    if not isinstance(quest_ref, str) or not quest_ref:
+        return ()
+    tables = _sqlite_tables(connection)
+    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
+        return ()
+    quest_clauses = [
+        "json_extract(s.receiver_json,'$.quest_ref')=:quest",
+        "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root WHERE json_extract(root.value,'$.quest_ref')=:quest)",
+    ]
+    if "hc_manual_question_creations" in tables:
+        quest_clauses.append(
+            "(s.anchor_kind='manual' AND EXISTS (SELECT 1 FROM hc_manual_question_creations m WHERE m.context_ref=s.anchor_ref AND m.quest_ref=:quest))"
+        )
+    if "rg_quests" in tables:
+        quest_clauses.append(
+            "(s.anchor_kind='creation' AND EXISTS (SELECT 1 FROM rg_quests q WHERE q.initialization_id=s.anchor_ref AND q.quest_ref=:quest))"
+        )
+        req_clauses = [
+            "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root JOIN rg_quests q ON q.initialization_id=json_extract(root.value,'$.initialization_id') WHERE q.quest_ref=:quest)"
+        ]
+        if {"ar_deepfetch_runs", "hc_deepfetch_requests"} <= tables:
+            req_clauses.append(
+                "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root JOIN ar_deepfetch_runs dr ON dr.run_ref=json_extract(root.value,'$.work_ref') JOIN hc_deepfetch_requests d ON d.request_ref=dr.request_ref JOIN rg_quests q ON q.initialization_id=d.initialization_id WHERE q.quest_ref=:quest)"
+            )
+        quest_clauses.append(f"(s.anchor_kind IN ('request','acquired') AND ({' OR '.join(req_clauses)}))")
+    rows = connection.execute(
+        text(
+            "SELECT r.reference_ref, r.submission_ref, r.ordinal, r.selection_json, "
+            "r.visible_to_agents, s.state, s.command_json, s.created_at "
+            "FROM hc_work_material_references r "
+            "JOIN hc_work_material_submissions s USING(submission_ref) "
+            "WHERE s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+            "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') "
+            f"AND ({' OR '.join(quest_clauses)}) "
+            "ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC"
+        ),
+        {"quest": quest_ref},
+    ).all()
+    entries = _material_alias_entries_from_rows(rows)
+    if visible_only:
+        return tuple(item for item in entries if item.ready and item.visible_to_agents)
+    return entries
+
+
+def resolve_quest_material_ref(
+    connection,
+    quest_ref: str,
+    ref: str,
+    *,
+    require_visible: bool = True,
+    allow_internal: bool = True,
+) -> MaterialAliasEntry | None:
+    """Resolve `M1/M2/...` (or internal `material:<64hex>` behind the gate) within a Quest."""
+    if not isinstance(ref, str) or not ref:
+        return None
+    entries = quest_material_aliases(connection, quest_ref, visible_only=False)
+    matched: MaterialAliasEntry | None = None
+    if MATERIAL_KEY_RE.fullmatch(ref):
+        matched = next((item for item in entries if item.material_key == ref), None)
+    elif allow_internal:
+        matched = next((item for item in entries if item.reference_ref == ref), None)
+    if matched is None:
+        return None
+    if require_visible and not (matched.ready and matched.visible_to_agents):
+        return None
+    return matched
+
+
+def scope_material_alias_map(
+    connection,
+    *,
+    quest_ref: str | None = None,
+    initialization_id: str | None = None,
+    manual_creation_ref: str | None = None,
+) -> dict[str, str]:
+    """Return `{internal_reference_ref: 'M1'}` in stable chronological order for Quest or creation scope."""
+    tables = _sqlite_tables(connection)
+    if not quest_ref and manual_creation_ref and "hc_manual_question_creations" in tables:
+        row = connection.execute(
+            text("SELECT quest_ref FROM hc_manual_question_creations WHERE context_ref=:ref"),
+            {"ref": manual_creation_ref},
+        ).first()
+        if row is not None and row.quest_ref:
+            quest_ref = str(row.quest_ref)
+    if not quest_ref and initialization_id and "rg_quests" in tables:
+        row = connection.execute(
+            text("SELECT quest_ref FROM rg_quests WHERE initialization_id=:init"),
+            {"init": initialization_id},
+        ).first()
+        if row is not None and row.quest_ref:
+            quest_ref = str(row.quest_ref)
+    if quest_ref:
+        return {
+            entry.reference_ref: entry.material_key
+            for entry in quest_material_aliases(connection, quest_ref, visible_only=False)
+        }
+    if not initialization_id:
+        return {}
+    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
+        return {}
+    req_clauses = [
+        "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root WHERE json_extract(root.value,'$.initialization_id')=:init)"
+    ]
+    if {"ar_deepfetch_runs", "hc_deepfetch_requests"} <= tables:
+        req_clauses.append(
+            "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root JOIN ar_deepfetch_runs dr ON dr.run_ref=json_extract(root.value,'$.work_ref') JOIN hc_deepfetch_requests d ON d.request_ref=dr.request_ref WHERE d.initialization_id=:init)"
+        )
+    rows = connection.execute(
+        text(
+            "SELECT r.reference_ref, r.submission_ref, r.ordinal, r.selection_json, "
+            "1 AS visible_to_agents, s.state, s.command_json, s.created_at "
+            "FROM hc_work_material_references r "
+            "JOIN hc_work_material_submissions s USING(submission_ref) "
+            "WHERE ("
+            "(s.anchor_kind='creation' AND s.anchor_ref=:init) OR "
+            f"(s.anchor_kind IN ('request','acquired') AND ({' OR '.join(req_clauses)}))"
+            ") ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC"
+        ),
+        {"init": initialization_id},
+    ).all()
+    return {
+        entry.reference_ref: entry.material_key
+        for entry in _material_alias_entries_from_rows(rows)
+    }
+
+
+def project_agent_guidance_materials(
+    connection,
+    quest_ref: str,
+    guidance_record: dict[str, object],
+) -> dict[str, object]:
+    """Filter hidden work materials and project internal material refs to M1/M2 on Agent guidance reads.
+
+    Preserves the underlying Owner records and human/Web views untouched.
+    """
+    entries = quest_material_aliases(connection, quest_ref, visible_only=False)
+    visible_alias_by_ref = {
+        entry.reference_ref: entry.material_key
+        for entry in entries
+        if entry.ready and entry.visible_to_agents
+    }
+    projected = dict(guidance_record)
+    raw_submissions = projected.get("work_materials")
+    if isinstance(raw_submissions, list):
+        projected_submissions: list[dict[str, object]] = []
+        for sub in raw_submissions:
+            if not isinstance(sub, dict):
+                continue
+            raw_refs = sub.get("references")
+            if not isinstance(raw_refs, list):
+                continue
+            visible_refs: list[dict[str, object]] = []
+            for item in raw_refs:
+                if not isinstance(item, dict):
+                    continue
+                if not item.get("visible_to_agents", True):
+                    continue
+                internal_ref = str(item.get("reference_ref") or "")
+                alias = visible_alias_by_ref.get(internal_ref)
+                if alias is None:
+                    continue
+                visible_refs.append(
+                    {
+                        **item,
+                        "reference_ref": alias,
+                        "material_key": alias,
+                        "reader": {
+                            "operation_id": "human_interaction.read",
+                            "arguments": {"entry_kind": "materials", "reference_ref": alias},
+                        },
+                    }
+                )
+            if visible_refs:
+                projected_submissions.append({**sub, "references": visible_refs})
+        projected["work_materials"] = projected_submissions
+    raw_guidance = projected.get("guidance")
+    if isinstance(raw_guidance, dict) and "work_material_refs" in raw_guidance:
+        raw_wm_refs = raw_guidance.get("work_material_refs")
+        if isinstance(raw_wm_refs, list):
+            projected_guidance = dict(raw_guidance)
+            projected_guidance["work_material_refs"] = [
+                visible_alias_by_ref[ref]
+                for ref in raw_wm_refs
+                if isinstance(ref, str) and ref in visible_alias_by_ref
+            ]
+            projected["guidance"] = projected_guidance
+    return projected
 
 
 def material_reference(database, reference_ref):
@@ -539,6 +790,66 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                 self._feed.record(connection, "human_collaboration.work_material_read", {"reference_ref": reference_ref,
                     "actor": actor if value.get("reader_kind") == "root" else "browser"})
 
+    def _resolve_material_ref_for_context(self, reference_ref: str, context) -> str:
+        if not isinstance(reference_ref, str) or not MATERIAL_KEY_RE.fullmatch(reference_ref):
+            return reference_ref
+        if context is None:
+            raise OwnerConflict("material_reference_not_found")
+        if context.phase == "creation_materials":
+            operation = self._creation_material_operation(context)
+            for idx, item in enumerate(operation.inputs.references, start=1):
+                key = item.get("material_key") or f"M{idx}"
+                if key == reference_ref:
+                    return str(item["reference_ref"])
+            raise OwnerConflict("material_not_visible")
+        quest_ref = None
+        init_id = None
+        try:
+            location = self._root_workspaces.bind_runtime(context).location
+            quest_ref = location.quest_ref
+            init_id = location.initialization_id
+        except Exception:
+            scope = self._material_scope(context)
+            quest_ref = scope.get("quest_ref") if isinstance(scope, dict) else None
+        with self._database.read() as connection:
+            if quest_ref:
+                entry = resolve_quest_material_ref(
+                    connection, quest_ref, reference_ref, require_visible=True, allow_internal=False
+                )
+                if entry is not None:
+                    return entry.reference_ref
+            elif init_id:
+                alias_map = scope_material_alias_map(connection, initialization_id=init_id)
+                for internal_ref, key in alias_map.items():
+                    if key == reference_ref:
+                        return internal_ref
+        raise OwnerConflict("material_not_visible")
+
+    def _alias_map_for_context(self, context) -> dict[str, str]:
+        if context is None:
+            return {}
+        if context.phase == "creation_materials":
+            operation = self._creation_material_operation(context)
+            return {
+                str(item["reference_ref"]): str(item.get("material_key") or f"M{idx}")
+                for idx, item in enumerate(operation.inputs.references, start=1)
+            }
+        quest_ref = None
+        init_id = None
+        try:
+            location = self._root_workspaces.bind_runtime(context).location
+            quest_ref = location.quest_ref
+            init_id = location.initialization_id
+        except Exception:
+            scope = self._material_scope(context)
+            quest_ref = scope.get("quest_ref") if isinstance(scope, dict) else None
+        if not quest_ref and not init_id:
+            return {}
+        with self._database.read() as connection:
+            return scope_material_alias_map(
+                connection, quest_ref=quest_ref, initialization_id=init_id
+            )
+
     def discover_work_materials(self, *, reference_ref=None, path="", cursor=None, limit=50, context=None, actor="browser", offset=0):
         if reference_ref is None:
             if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
@@ -546,7 +857,10 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             if context is not None and context.phase == "creation_materials":
                 operation = self._creation_material_operation(context)
                 refs = operation.inputs.references[offset:offset + limit]
-                return {"references": [operation.reference_view(item["reference_ref"]) for item in refs],
+                return {"references": [
+                    {**operation.reference_view(item["reference_ref"]), "material_key": str(item.get("material_key") or f"M{offset + idx + 1}")}
+                    for idx, item in enumerate(refs)
+                ],
                         "next_offset": offset + limit if len(operation.inputs.references) > offset + limit else None,
                         "material_set_hash": operation.inputs.set_hash}
             visible = None if context is None else sorted(self._material_visible_workspaces(context))
@@ -565,14 +879,23 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                     ),
                     params,
                 ).all()
+            alias_map = self._alias_map_for_context(context)
             retained = []
             if context is not None:
                 quest = self._material_scope(context).get("quest_ref")
                 if quest:
                     retained = material_treatments(self._database, quest_ref=quest, offset=offset, limit=limit + 1, selected_only=True)
-            return {"references": [self.query_work_material(row.reference_ref) for row in rows[:limit]],
+            references_out = []
+            for row in rows[:limit]:
+                item = self.query_work_material(row.reference_ref)
+                alias = alias_map.get(str(row.reference_ref))
+                if alias is not None:
+                    item = {**item, "material_key": alias}
+                references_out.append(item)
+            return {"references": references_out,
                     "next_offset": offset + limit if len(rows) > limit or len(retained) > limit else None,
                     "retained_treatments": retained[:limit]}
+        reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
         reference = self.query_work_material(reference_ref)
         self._authorize_material(reference, context)
         if context is not None and context.phase == "creation_materials":
@@ -585,9 +908,11 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             raise
         self._record_material_access(reference_ref, actor, path, {"operation": "discover", "availability": "available", "path": path})
         self._authorize_material(reference, context)
-        return {"reference_ref": reference_ref, **result, "read_state": reference["read_state"]}
+        public_ref = self._alias_map_for_context(context).get(reference_ref, reference_ref) if (context is not None and context.phase != "creation_materials") else reference_ref
+        return {"reference_ref": public_ref, **result, "read_state": reference["read_state"]}
 
     def read_work_material(self, *, reference_ref, path="", observation_ref=None, offset=0, max_bytes=65536, context=None, actor="browser", record_file_required_error: bool = True):
+        reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
         reference = self.query_work_material(reference_ref)
         self._authorize_material(reference, context)
         actor = context.run_ref if context is not None else actor
@@ -607,7 +932,8 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
             "observation_ref": value["observation"]["observation_ref"], "offset": offset, "bytes": value["bytes"],
             "eof": value["eof"], "availability": "available",
             **({"witness": witness.as_dict(), "fence_ref": operation.fence_ref} if witness else {})})
-        return {"reference_ref": reference_ref, **value,
+        public_ref = self._alias_map_for_context(context).get(reference_ref, reference_ref) if (context is not None and context.phase != "creation_materials") else reference_ref
+        return {"reference_ref": public_ref, **value,
                 **({"read_witness": witness.as_dict()} if witness else {})}
 
     def discover_creation_materials(self, *, initialization_id=None, context_ref=None, **arguments):
@@ -632,6 +958,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
     def copy_creation_material(self, *, context, effect_id, reference_ref, path, observation_ref, max_bytes=1048576):
         from meta_research.creation_inputs import material_bytes
         from meta_research.material_processing import RuntimeMaterialOperation
+        reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
         creation = context.phase == "creation_materials"
         operation = self._creation_material_operation(context) if creation else RuntimeMaterialOperation(self, context)
         operation.authorize(context, reference_ref)

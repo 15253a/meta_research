@@ -246,7 +246,8 @@ class TimelineSummaryStore:
             native = self._next_native(db, quest_ref)
             request = {'nodes': selected, 'native_session_ref': native,
                        'observed_at': quest['observed_at'], 'output_language': language}
-            job_ref = 'timeline-summary-' + uuid.uuid4().hex
+            from meta_research.owners.common import random_base36
+            job_ref = 'timeline-summary-' + random_base36()
             db.execute("INSERT INTO jobs(job_ref,quest_ref,request_json,status,created_at) VALUES (?,?,?,'active',?)",
                        (job_ref, quest_ref, _json(request), now))
             for node in selected:
@@ -384,9 +385,10 @@ class TimelineSummaryStore:
             if retry_nodes:
                 request = {'nodes': retry_nodes, 'native_session_ref': native_session_ref,
                            'observed_at': job['observed_at'], 'output_language': job['output_language']}
+                from meta_research.owners.common import random_base36
                 db.execute("""INSERT INTO jobs(job_ref,quest_ref,request_json,status,created_at,error_code,retry_at,native_session_ref)
                     VALUES (?,?,?,'queued',?,?,?,?)""",
-                    ('timeline-summary-' + uuid.uuid4().hex, job['quest_ref'], _json(request), now,
+                    ('timeline-summary-' + random_base36(), job['quest_ref'], _json(request), now,
                      retry_codes[0], min_retry_at, native_session_ref))
             self._bump(db, job['quest_ref'])
 
@@ -432,9 +434,10 @@ class TimelineSummaryStore:
                 # The next call retains this basis under a fresh operation ID.
                 db.execute("UPDATE jobs SET status='failed',error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
                            (code, native_session_ref, job['job_ref']))
+                from meta_research.owners.common import random_base36
                 db.execute("""INSERT INTO jobs(job_ref,quest_ref,request_json,status,created_at,error_code,retry_at,native_session_ref)
                     VALUES (?,?,?,'queued',?,?,?,?)""",
-                    ('timeline-summary-' + uuid.uuid4().hex, job['quest_ref'], _json(request), now,
+                    ('timeline-summary-' + random_base36(), job['quest_ref'], _json(request), now,
                      code, retry_at, native_session_ref))
             else:
                 db.execute("""UPDATE jobs SET status='failed',error_code=?,request_json=?,retry_at=?,

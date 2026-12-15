@@ -108,7 +108,7 @@ def test_missing_parent_feedback_survives_real_rejection_restart_and_delivery(tm
     runtime = runtime_at(path, provider)
     try:
         cycle_ref, parents = _prepare_child_reasoning(runtime, parent_count)
-        assert all(ref.startswith("question_") and len(ref) == 41 for ref in parents)
+        assert all(ref.startswith("question_") and len(ref) == 21 for ref in parents)
         for _ in range(8):
             assert runtime.reasoning_stage.process_once(), runtime.reasoning_stage.transient_error
             request = runtime.owners.advancement_engine.query_reasoning_stage_request(cycle_ref)

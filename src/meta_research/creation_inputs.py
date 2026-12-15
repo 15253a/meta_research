@@ -121,14 +121,49 @@ def material_bytes(page):
 
 
 def material_snapshot(human, anchor):
+    submissions = human.query_work_materials(anchor.receiver_kind, anchor.ref)
+    has_refs = any(submission.get("references") for submission in submissions)
+    alias_map: dict[str, str] = {}
+    database = getattr(human, "_database", None)
+    if has_refs and database is not None:
+        from meta_research.work_materials import scope_material_alias_map
+
+        with database.read() as connection:
+            alias_map = scope_material_alias_map(
+                connection,
+                initialization_id=(
+                    anchor.ref if anchor.kind == "quest_initialization" else None
+                ),
+                manual_creation_ref=(
+                    anchor.ref if anchor.kind == "manual_question_creation" else None
+                ),
+            )
     references = [
-        {"reference_ref": item["reference_ref"], "submission_ref": item["submission_ref"],
-         "source": item["source"], "description": item["description"]}
-        for submission in human.query_work_materials(anchor.receiver_kind, anchor.ref)
+        {
+            "reference_ref": item["reference_ref"],
+            "submission_ref": item["submission_ref"],
+            "source": item["source"],
+            "description": item["description"],
+            **(
+                {"material_key": alias_map[item["reference_ref"]]}
+                if item["reference_ref"] in alias_map
+                else {}
+            ),
+        }
+        for submission in submissions
         for item in submission["references"]
         if item.get("visible_to_agents", True)
     ]
-    return MaterialSet(anchor, tuple(sorted(references, key=lambda item: item["reference_ref"])))
+    # Preserve chronological (created_at ASC, ordinal ASC) registration order from
+    # material_submissions_for so M1/M2/... aliases never renumber when new materials arrive.
+    deduped = []
+    seen: set[str] = set()
+    for item in references:
+        ref = item["reference_ref"]
+        if ref not in seen:
+            seen.add(ref)
+            deduped.append(item)
+    return MaterialSet(anchor, tuple(deduped))
 
 
 def require_anchor(human, anchor, *, require_open=False, allow_draft_change=False):

@@ -3173,16 +3173,15 @@ class BundleStageWorker:
                 draft_hash=draft_hash,
                 final_target_plan_hash=target_plan_hash,
             )
-        submission_ref = (
-            "bundle_submission_"
-            + canonical_hash(
-                {
-                    "request_ref": request.request_ref,
-                    "attempt_ref": run.attempt_ref,
-                    "fence_ref": run.fence_ref,
-                    "target_plan_hash": persisted_hash,
-                }
-            )[:32]
+        from meta_research.owners.common import deterministic_short_ref
+        submission_ref = deterministic_short_ref(
+            "bundle_submission",
+            {
+                "request_ref": request.request_ref,
+                "attempt_ref": run.attempt_ref,
+                "fence_ref": run.fence_ref,
+                "target_plan_hash": persisted_hash,
+            },
         )
         self._agent_runtime.record_bundle_attempt_execution(
             run_ref=run.run_ref,

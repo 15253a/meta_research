@@ -168,10 +168,10 @@ def test_original_request_reference_is_readable_through_actual_root_and_child_mc
         assert {item["name"] for item in catalog["result"]["tools"]} == {"tools.catalog.page", "tools.contracts.read", "tools.call"}
         assert {"human_interaction.read"}.issubset({item["operation_id"] for item in catalog_operations(runtime.harnesses.dispatch_mcp, channel.connection.token, purpose="HC")})
         listed = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials"))
-        assert [item["reference_ref"] for item in listed["items"]] == [reference_ref]
-        page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference_ref))
+        assert [item["reference_ref"] for item in listed["items"]] == ["M1"]
+        page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref="M1"))
         entry = page["entries"][0]
-        child_arguments = {"entry_kind": "materials", "reference_ref": reference_ref, "path": entry["path"], "observation_ref": entry["observation"]["observation_ref"], "byte_limit": 20}
+        child_arguments = {"entry_kind": "materials", "reference_ref": "M1", "path": entry["path"], "observation_ref": entry["observation"]["observation_ref"], "byte_limit": 20}
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))

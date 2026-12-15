@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.owners.common import OwnerConflict, canonical_hash, deterministic_short_ref
 
 
 GOAL_OPERATION_IDS = (
@@ -274,7 +274,7 @@ def parse_evolution_submission(value: object) -> EvolutionSubmission:
 def work_basis(items: tuple[WorkHandle, ...]) -> dict[str, object]:
     values = [item.as_dict() for item in items]
     return {
-        "basis_ref": "goal_work_basis_" + canonical_hash(values)[:40],
+        "basis_ref": deterministic_short_ref("goal_work_basis", values),
         "items": values,
     }
 

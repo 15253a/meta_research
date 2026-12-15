@@ -392,12 +392,15 @@ class ReasoningStageWorker:
         if continuation["decision"]["action"] == "decline":
             output = continuation["decision"]["final_output"]
             review = {"schema_ref": "meta-research/reasoning-review/v1", "reviewed_draft_hash": checkpoint.checkpoint_hash, "final_output_hash": canonical_hash(output)}
-            self._agent_runtime.record_reasoning_attempt_execution(run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, submission_ref="reasoning_submission_" + canonical_hash(output)[:32], native_session_ref=run.native_session_ref, runtime_binding=run.runtime_binding, outcome=output, reviewed_draft=checkpoint.checkpoint, review=review, idempotency_key=_operation_key("reasoning-declined-creation", run.run_ref, run.attempt_ref, checkpoint.checkpoint_ref))
+            from meta_research.owners.common import deterministic_short_ref
+            self._agent_runtime.record_reasoning_attempt_execution(run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, submission_ref=deterministic_short_ref("reasoning_submission", output), native_session_ref=run.native_session_ref, runtime_binding=run.runtime_binding, outcome=output, reviewed_draft=checkpoint.checkpoint, review=review, idempotency_key=_operation_key("reasoning-declined-creation", run.run_ref, run.attempt_ref, checkpoint.checkpoint_ref))
             return _CycleStep(True)
         revised_checkpoint = continuation["decision"]["final_output"]
         candidate, decision = self._accepted_checkpoint_facts(checkpoint.checkpoint_ref)
         if candidate is None:
-            submission_ref = "reasoning_scientific_candidate_" + canonical_hash(
+            from meta_research.owners.common import deterministic_short_ref
+            submission_ref = deterministic_short_ref(
+                "reasoning_scientific_candidate",
                 {
                     "request_ref": request.request_ref,
                     "run_ref": run.run_ref,
@@ -405,8 +408,8 @@ class ReasoningStageWorker:
                     "fence_ref": run.fence_ref,
                     "checkpoint_ref": checkpoint.checkpoint_ref,
                     "checkpoint_hash": checkpoint.checkpoint_hash,
-                }
-            )[:32]
+                },
+            )
             self._research_memory.accept_reasoning_scientific_candidate(
                 request_ref=request.request_ref,
                 cycle_ref=request.cycle_ref,
@@ -487,9 +490,10 @@ class ReasoningStageWorker:
             validate_reasoning_deepfetch_decision(skill_request, decision, facts)
             output = decision.get("final_output")
             if isinstance(output, dict):
+                from meta_research.owners.common import deterministic_short_ref
                 self._bind_completion_conditions(
                     operation,
-                    "reasoning_submission_" + canonical_hash(output)[:32],
+                    deterministic_short_ref("reasoning_submission", output),
                     output,
                     checkpoint.checkpoint,
                     {"schema_ref": "meta-research/reasoning-review/v1",
@@ -860,16 +864,18 @@ class ReasoningStageWorker:
         except ReasoningSkillContractError as error:
             self._transient_error = str(error)
             return _CycleStep(False, provider_boundary_attempted=False)
+        from meta_research.owners.common import deterministic_short_ref
         review = result.review_document()
-        submission_ref = "reasoning_submission_" + canonical_hash(
+        submission_ref = deterministic_short_ref(
+            "reasoning_submission",
             {
                 "request_ref": request.request_ref,
                 "attempt_ref": run.attempt_ref,
                 "fence_ref": run.fence_ref,
                 "final_output_hash": final_output_hash,
                 "review_hash": review_hash,
-            }
-        )[:32]
+            },
+        )
         completion_operation = self._bind_completion_conditions(
             operation, submission_ref, result.outcome_document(),
             result.reviewed_draft, review,
@@ -1346,15 +1352,17 @@ class ReasoningStageWorker:
                 self._finish_provider_job(job_ref)
                 self._transient_error = None
                 return _CycleStep(True, provider_boundary_attempted=True)
-            submission_ref = "reasoning_submission_" + canonical_hash(
+            from meta_research.owners.common import deterministic_short_ref
+            submission_ref = deterministic_short_ref(
+                "reasoning_submission",
                 {
                     "request_ref": request.request_ref,
                     "attempt_ref": run.attempt_ref,
                     "fence_ref": run.fence_ref,
                     "final_output_hash": final_output_hash,
                     "review_hash": review_hash,
-                }
-            )[:32]
+                },
+            )
             self._bind_completion_conditions(
                 operation, submission_ref, result.outcome_document(),
                 result.reviewed_draft, result.review_document(),
@@ -1674,23 +1682,40 @@ class ReasoningStageWorker:
         return content, decision
 
     def _goal_revision_ref(self, request: StageRunRequest) -> str:
+        from meta_research.owners.quest_goals import initial_goal_revision_ref
+
         research_context = request.context_pack.get("research_context")
         if isinstance(research_context, dict):
             frozen = research_context.get("goal_revision_ref")
             if isinstance(frozen, str) and frozen:
                 return frozen
-        quest = self._research_graph.query_quest_by_ref(
-            request.accepted_question.quest_ref
-        )
+            nested_goal = research_context.get("quest_goal_revision")
+            if isinstance(nested_goal, dict):
+                nested_ref = nested_goal.get("goal_revision_ref")
+                if isinstance(nested_ref, str) and nested_ref:
+                    return nested_ref
+        top_frozen = request.context_pack.get("goal_revision_ref")
+        if isinstance(top_frozen, str) and top_frozen:
+            return top_frozen
+        frozen_goal_obj = request.context_pack.get("quest_goal_revision")
+        if isinstance(frozen_goal_obj, dict):
+            nested_ref = frozen_goal_obj.get("goal_revision_ref")
+            if isinstance(nested_ref, str) and nested_ref:
+                return nested_ref
+        quest_ref = request.accepted_question.quest_ref
+        query_current = getattr(self._research_graph, "query_current_quest_goal_revision", None)
+        if callable(query_current):
+            current = query_current(quest_ref)
+            if isinstance(current, dict):
+                seq = current.get("sequence", 0)
+                if seq == 0 and isinstance(current.get("goal_revision_ref"), str) and current["goal_revision_ref"]:
+                    return str(current["goal_revision_ref"])
+                if seq != 0:
+                    raise OwnerConflict("reasoning_quest_goal_unavailable")
+        quest = self._research_graph.query_quest_by_ref(quest_ref)
         if quest is None:
             raise OwnerConflict("reasoning_quest_goal_unavailable")
-        return "goal_revision_" + canonical_hash(
-            {
-                "quest_ref": quest.quest_ref,
-                "draft_revision": quest.draft_revision,
-                "draft_hash": quest.draft_hash,
-            }
-        )[:32]
+        return initial_goal_revision_ref(quest)
 
     def _assert_request_current(
         self,

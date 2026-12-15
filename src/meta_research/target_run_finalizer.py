@@ -50,6 +50,7 @@ from meta_research.owners.common import (
     canonical_hash,
     canonical_json,
     new_ref,
+    short_ref_from_hash,
 )
 from meta_research.owners.research_memory import (
     MAX_ASSET_BYTES,
@@ -793,7 +794,7 @@ class SQLiteTargetRootCompletionMemoryAuthority:
                 "feedback": feedback,
             }
         )
-        rejection_ref = "rm_target_root_rejection_" + identity_hash[:40]
+        rejection_ref = short_ref_from_hash("rm_target_root_rejection", identity_hash)
         return TargetRootOwnerRejection(
             issuer="research_memory",
             rejection_ref=rejection_ref,
@@ -802,7 +803,7 @@ class SQLiteTargetRootCompletionMemoryAuthority:
             receipt=_receipt(
                 "research_memory",
                 "target_root_completion_rejected",
-                "rm_target_root_rejection_receipt_" + identity_hash[:40],
+                short_ref_from_hash("rm_target_root_rejection_receipt", identity_hash),
                 completion.completion_ref,
                 {
                     "rejection_ref": rejection_ref,
@@ -1753,8 +1754,9 @@ class TargetRunFinalizer:
             'artifacts': [item.snapshot_value() for item in artifacts],
             'selections': selections,
         })
-        implementation_revision_ref = (
-            "target_impl_" + implementation_tree_hash
+        from meta_research.owners.common import short_ref_from_hash
+        implementation_revision_ref = short_ref_from_hash(
+            "target_impl", implementation_tree_hash
         )
         retained = result.domain_fields.get("retained_artifacts", ())
         frozen_roles = {item['declared_relative_path']: item['role'] for item in selections}

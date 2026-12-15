@@ -359,9 +359,9 @@ def test_ad2_1_unified_direct_guidance_browser_upload_and_cuts_legacy_inputs(
         assert not hasattr(human_upload_content, "_guidance_uploads")
         op, ctx = _human_interaction_op(runtime, quest_ref)
         materials_page = op.handler(ctx, {"entry_kind": "materials"})
-        assert any(item["reference_ref"] == material_ref for item in materials_page["items"])
-        material_read = op.handler(ctx, {"entry_kind": "materials", "reference_ref": material_ref})
-        assert material_read["reference_ref"] == material_ref
+        assert any(item["reference_ref"] == "M1" for item in materials_page["items"])
+        material_read = op.handler(ctx, {"entry_kind": "materials", "reference_ref": "M1"})
+        assert material_read["reference_ref"] == "M1"
         with pytest.raises(SemanticMcpError) as cross_quest_err:
             op.handler(
                 ctx,
@@ -458,10 +458,10 @@ def test_ad2_visible_to_agents_filtering_and_a4_guidance_paging_redline(
         # Agent entry layers filter/block hidden material.
         op, ctx = _human_interaction_op(runtime, quest_ref)
         agent_list = op.handler(ctx, {"entry_kind": "materials"})
-        assert not any(item["reference_ref"] == reference_ref for item in agent_list["items"])
+        assert not any(item["reference_ref"] in {reference_ref, "M1"} for item in agent_list["items"])
 
         with pytest.raises(SemanticMcpError) as read_err:
-            op.handler(ctx, {"entry_kind": "materials", "reference_ref": reference_ref})
+            op.handler(ctx, {"entry_kind": "materials", "reference_ref": "M1"})
         assert read_err.value.code == "material_not_visible"
 
         with pytest.raises(OwnerConflict) as auth_err:
@@ -481,7 +481,7 @@ def test_ad2_visible_to_agents_filtering_and_a4_guidance_paging_redline(
         with runtime._database.read() as connection:
             rg_ov = build_rg_overview(connection, quest_ref=quest_ref)
         assert not any(
-            item["reference_ref"] == reference_ref
+            item.get("ref") == "M1" or item.get("reference_ref") in {reference_ref, "M1"}
             for item in rg_ov.get("materials", {}).get("items", [])
         )
 
@@ -503,7 +503,7 @@ def test_ad2_visible_to_agents_filtering_and_a4_guidance_paging_redline(
         assert shown.status_code == 200, shown.text
         assert shown.json()["visible_to_agents"] is True
         restored_list = op.handler(ctx, {"entry_kind": "materials"})
-        assert any(item["reference_ref"] == reference_ref for item in restored_list["items"])
+        assert any(item["reference_ref"] == "M1" for item in restored_list["items"])
 
         # R3-R1-P2-4: Auto-detecting a mounted directory records no spurious material_file_required failure.
         mount_dir = tmp_path / "mounted-dir"

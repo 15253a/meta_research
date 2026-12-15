@@ -2164,11 +2164,10 @@ def test_work_materials_single_file_cross_turn_and_native_read_feedback(
         ch2 = _channel(rt, successor)
         discovered = _accepted(_call(rt, ch2, "human_interaction.read", entry_kind="materials"))
         refs = {item["reference_ref"] for item in discovered["items"]}
-        assert ref_human in refs
-        assert ref_native in refs
+        assert {"M1", "M2", "M3"}.issubset(refs)
         read_res = _accepted(_call(
             rt, ch2, "human_interaction.read",
-            entry_kind="materials", reference_ref=ref_human, path="",
+            entry_kind="materials", reference_ref="M1", path="",
         ))
         assert read_res["text"] == "Human single file content.\n"
         assert rt.owners.human_collaboration.query_work_material(ref_native)["read_state"] == "not_read"

@@ -250,16 +250,24 @@ class ResearchEnvironmentOwnerMixin:
             matches = connection.execute(text("SELECT resource_kind, resource_ref FROM rg_resource_selections "
                 "WHERE selection_ref=:ref ORDER BY resource_kind, resource_ref"), {"ref": selection_ref}).all()
             readers = {"environment": self.query_environment, "dataset_version": self.query_dataset_version}
+            resolved: ContentSelection | None = None
             for match in matches:
                 record = readers[match.resource_kind](match.resource_ref, quest_ref=quest_ref)
                 if record is None:
                     continue
+                matched_in_record = False
                 for value in record["selections"]:
                     if content_selection_ref(value) == selection_ref:
                         selection = ContentSelection.from_dict(value)
                         self.verify_asset_quest_scope(selection.asset_binding.version_ref, quest_ref=quest_ref)
-                        return selection
-                raise OwnerConflict("resource_selection_index_invalid")
+                        if resolved is not None and resolved != selection:
+                            raise OwnerConflict("resource_selection_ambiguous")
+                        resolved = selection
+                        matched_in_record = True
+                if not matched_in_record:
+                    raise OwnerConflict("resource_selection_index_invalid")
+            if resolved is not None:
+                return resolved
         return None
 
     def query_environment(self, environment_ref, *, quest_ref=None):

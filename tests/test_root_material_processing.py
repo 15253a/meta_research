@@ -55,7 +55,7 @@ def test_original_request_root_records_actual_read_without_intake(tmp_path):
                     assert denied["structuredContent"]["details"]["reason"] == "not_granted"
 
             listed = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials"))
-            assert any(item["reference_ref"] == reference for item in listed["items"])
+            assert any(item["reference_ref"] == "M1" for item in listed["items"])
             read = _accepted(
                 _call(
                     runtime,
@@ -281,7 +281,7 @@ def test_receiving_research_root_chooses_custody_and_successor_reads_retained_us
         )
         channel = _channel(runtime, successor)
         discovered = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials"))
-        assert observed["reference"] in [item["reference_ref"] for item in discovered["items"]]
+        assert "M1" in [item["reference_ref"] for item in discovered["items"]]
         if choice == "original":
             reader = dict(observed["intaked"]["reader"])
             op = reader.pop("operation")
