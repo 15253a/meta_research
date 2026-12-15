@@ -3230,7 +3230,8 @@ def create_app(
                   if "selection_path" in request.query_params else _UNSELECTED)
         return read_content(runtime.owners.research_graph,runtime.owners.research_memory,
             quest_ref=quest_ref,source_ref=source_ref,version_ref=version_ref,offset=offset,limit=limit,
-            entry_path=entry_path,selection_path=selected,human_collaboration=runtime.owners.human_collaboration)
+            entry_path=entry_path,selection_path=selected,human_collaboration=runtime.owners.human_collaboration,
+            respect_visibility=False)
 
     @app.get("/api/v1/research-content/download")
     async def download_research_content(
@@ -3238,11 +3239,17 @@ def create_app(
         source_ref: str,
         version_ref: str | None = None,
         entry_path: str | None = None,
+        selection_path: str | None = None,
     ) -> Response:
         from pathlib import PurePosixPath
         from urllib.parse import quote
         from fastapi.responses import FileResponse
         from sqlalchemy import text
+        from meta_research.content_selection import (
+            ContentSelection,
+            join_logical_relative_path,
+            selection_path as normalize_selection_path,
+        )
         from meta_research.human_upload_content import materialize_human_upload
 
         graph = runtime.owners.research_graph
@@ -3265,6 +3272,7 @@ def create_app(
                 source_ref=source_ref,
                 version_ref=version_ref,
                 entry_path=entry_path,
+                respect_visibility=False,
             )
             file_name = PurePosixPath(entry_path).name or "download"
             media_type = str(upload.get("media_type") or "application/octet-stream")
@@ -3282,6 +3290,7 @@ def create_app(
             )
 
         resolved_asset_ref: str | None = None
+        selected_record: dict[str, object] | None = None
         if source_ref.startswith("target_commit_"):
             if version_ref is None:
                 raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
@@ -3303,6 +3312,7 @@ def create_app(
                     raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
                 graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
                 resolved_asset_ref = version_ref
+                selected_record = dataset
             else:
                 env = graph.query_environment(source_ref, quest_ref=quest_ref)
                 if env is not None:
@@ -3310,15 +3320,44 @@ def create_app(
                         raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
                     graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
                     resolved_asset_ref = version_ref
+                    selected_record = env
 
         if resolved_asset_ref is None:
             raise HTTPException(status_code=409, detail={"code": "content_source_unbound"})
+        effective_entry = entry_path
+        norm_sel: str | None = None
+        if selection_path is not None and selection_path != "":
+            norm_sel = normalize_selection_path(selection_path)
+            if selected_record is not None:
+                allowed = any(
+                    item.get("asset_binding", {}).get("version_ref") == resolved_asset_ref
+                    and normalize_selection_path(item.get("path")) == norm_sel
+                    for item in selected_record.get("selections", ())
+                )
+                if not allowed:
+                    raise HTTPException(status_code=409, detail={"code": "content_selection_unbound"})
+        elif selected_record is not None:
+            matching = [
+                item
+                for item in selected_record.get("selections", ())
+                if item.get("asset_binding", {}).get("version_ref") == resolved_asset_ref
+            ]
+            if len(matching) == 1:
+                norm_sel = normalize_selection_path(matching[0].get("path"))
+            elif len(matching) > 1:
+                raise HTTPException(status_code=409, detail={"code": "content_selection_required"})
+        if norm_sel is not None:
+            asset_binding = memory.query_asset_version(resolved_asset_ref).as_binding()
+            memory.describe_selections([ContentSelection(asset_binding, norm_sel)])
+            norm_entry = normalize_selection_path(entry_path) if entry_path else None
+            joined = join_logical_relative_path(norm_sel, norm_entry)
+            effective_entry = joined.as_posix() if joined is not None else None
         return AssetDownloadResponse(
             memory=memory,
             memory_ref=resolved_asset_ref,
             root=runtime.data_root.run / "asset-downloads",
             slots=asset_io_slots,
-            entry_path=entry_path,
+            entry_path=effective_entry,
         )
 
     @app.get("/api/v1/research-library/{entry}")
@@ -3337,6 +3376,7 @@ def create_app(
         from meta_research.question_relations import question_creation_basis_descriptor
         from meta_research.research_content import discover_questions,discover_literature
         from meta_research.research_pagination import (
+            MAX_LIST_PAGE_LIMIT,
             canonical_reader,
             page_envelope,
             summary_head,
@@ -3571,50 +3611,112 @@ def create_app(
                     "reader":canonical_reader("research_memory.content.read",{"source_ref":response["response_ref"],"version_ref":response.get("response_content_hash") or canonical_hash(response)})}
                     for response in responses["items"]]
                 return responses
+            from meta_research.human_research_context import _request_content_hash
+
+            def _format_req_item(req_item):
+                latest = req_item["responses"][-1] if req_item["responses"] else None
+                req_reader = canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": req_item["request_ref"], "version_ref": _request_content_hash(req_item)},
+                )
+                return {
+                    **summary_head(
+                        ref=req_item["request_ref"],
+                        label=req_item.get("obligation", "Human request"),
+                        kind="HumanRequest",
+                        summary=(latest.get("note", "") if latest is not None else req_item.get("business_purpose", "")),
+                        reader=req_reader,
+                    ),
+                    "ref": req_item["request_ref"],
+                    "request_ref": req_item["request_ref"],
+                    "name": req_item.get("obligation", "Human request"),
+                    "status": req_item["status"],
+                    "response_count": req_item["response_count"],
+                    "summary": (latest.get("note", "") if latest is not None else req_item.get("business_purpose", ""))[:1200],
+                    "reader": req_reader,
+                }
+
             combined_items = []
             guidance_meta = {"guidance_next_offset": None, "guidance_query_revision": None, "total": 0}
-            if offset == 0 and request_cursor is None:
-                guidance=hc.query_research_guidance(quest_ref=quest_ref,query=query,limit=limit)
-                guidance_meta = {
-                    "guidance_next_offset": guidance["next_offset"],
-                    "guidance_query_revision": guidance.get("query_revision"),
-                    "total": int(guidance.get("total", len(guidance["items"]))),
-                }
-                for item in guidance["items"]:
-                    c_reader = _keep_canonical_reader(item["content_reader"])
-                    combined_items.append({**item,"ref":item["constraint_ref"],"reader":c_reader})
             req_meta: dict[str, object] = {"request_next_cursor": None, "total": 0}
-            next_off = None
-            qrev_val = guidance_meta.get("guidance_query_revision")
-            if offset == 0 or request_cursor is not None:
-                from meta_research.human_research_context import _request_content_hash
-                requests=hc.query_research_help_page(quest_ref=quest_ref,cursor=request_cursor,limit=limit,query=query)
+            qrev_val = None
+            if request_cursor is not None:
+                requests = hc.query_research_help_page(quest_ref=quest_ref, cursor=request_cursor, limit=limit, query=query)
                 req_meta = {
                     "request_next_cursor": requests.get("next_cursor"),
                     "total": int(requests.get("total", len(requests["items"]))),
                 }
-                if requests.get("query_revision"):
-                    qrev_val = requests.get("query_revision")
-                for req_item in requests["items"]:
-                    latest=req_item["responses"][-1] if req_item["responses"] else None
-                    req_reader = canonical_reader("research_memory.content.read",{"source_ref":req_item["request_ref"],"version_ref":_request_content_hash(req_item)})
-                    combined_items.append({
-                        **summary_head(
-                            ref=req_item["request_ref"],
-                            label=req_item.get("obligation","Human request"),
-                            kind="HumanRequest",
-                            summary=(latest.get("note","") if latest is not None else req_item.get("business_purpose","")),
-                            reader=req_reader,
-                        ),
-                        "ref":req_item["request_ref"],"request_ref":req_item["request_ref"],
-                        "name":req_item.get("obligation","Human request"),"status":req_item["status"],
-                        "response_count":req_item["response_count"],
-                        "summary":(latest.get("note","") if latest is not None else req_item.get("business_purpose",""))[:1200],
-                        "reader":req_reader,
-                    })
+                qrev_val = requests.get("query_revision")
+                combined_items = [_format_req_item(req_item) for req_item in requests["items"]]
+                combined_total = int(req_meta["total"])
+                next_off = None
+            else:
+                # Combined numeric pagination over [guidance (0..g_total), requests (g_total..g_total+r_total)].
+                g_first = hc.query_research_guidance(
+                    quest_ref=quest_ref,
+                    query=query,
+                    offset=0,
+                    limit=limit if offset == 0 else MAX_LIST_PAGE_LIMIT,
+                )
+                g_total = int(g_first.get("total", len(g_first["items"])))
+                if offset == 0:
+                    guidance_meta = {
+                        "guidance_next_offset": g_first["next_offset"],
+                        "guidance_query_revision": g_first.get("query_revision"),
+                        "total": g_total,
+                    }
+                    qrev_val = g_first.get("query_revision")
+                if offset < g_total:
+                    g_end = min(g_total, offset + limit)
+                    g_slice = list(g_first["items"])
+                    g_cur_off = len(g_slice)
+                    while g_cur_off < g_end and g_slice:
+                        nxt = hc.query_research_guidance(
+                            quest_ref=quest_ref, query=query, offset=g_cur_off, limit=MAX_LIST_PAGE_LIMIT
+                        )
+                        if not nxt["items"]:
+                            break
+                        g_slice.extend(nxt["items"])
+                        g_cur_off += len(nxt["items"])
+                    for item in g_slice[offset:g_end]:
+                        c_reader = _keep_canonical_reader(item["content_reader"])
+                        combined_items.append({**item, "ref": item["constraint_ref"], "reader": c_reader})
+
+                remaining_slots = limit - len(combined_items)
+                req_start = max(0, offset - g_total)
+                req_limit = min(MAX_LIST_PAGE_LIMIT, max(1, remaining_slots)) if remaining_slots > 0 else 1
+                r_first = hc.query_research_help_page(
+                    quest_ref=quest_ref, offset=0, limit=req_limit, query=query
+                )
+                r_total = int(r_first.get("total", len(r_first["items"])))
+                if offset == 0:
+                    req_meta["request_next_cursor"] = r_first.get("next_cursor")
+                if r_first.get("query_revision") and offset == 0:
+                    qrev_val = r_first.get("query_revision")
+                if remaining_slots > 0 and req_start < r_total:
+                    r_end = min(r_total, req_start + remaining_slots)
+                    r_slice = list(r_first["items"])
+                    r_cur_off = len(r_slice)
+                    while r_cur_off < r_end:
+                        nxt = hc.query_research_help_page(
+                            quest_ref=quest_ref, offset=r_cur_off, limit=MAX_LIST_PAGE_LIMIT, query=query
+                        )
+                        if not nxt["items"]:
+                            break
+                        r_slice.extend(nxt["items"])
+                        r_cur_off += len(nxt["items"])
+                    for req_item in r_slice[req_start:r_end]:
+                        combined_items.append(_format_req_item(req_item))
+
+                combined_total = g_total + r_total
+                next_off = (
+                    offset + len(combined_items)
+                    if combined_items and offset + len(combined_items) < combined_total
+                    else None
+                )
             return page_envelope(
                 items=combined_items,
-                total=int(guidance_meta["total"]) + int(req_meta["total"]),
+                total=combined_total,
                 offset=offset,
                 limit=limit,
                 next_offset=next_off,

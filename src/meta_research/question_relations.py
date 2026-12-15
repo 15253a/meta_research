@@ -251,6 +251,8 @@ def question_history_operations(*, research_graph, agent_runtime, human_collabor
                 query_revision=arguments.get("query_revision"))
             if arguments.get("source_quest_ref") is not None:
                 for cycle in history["items"]:
+                    if isinstance(cycle.get("reader"), dict):
+                        cycle["reader"] = _with_source_quest_ref(cycle["reader"], quest_ref)
                     for stage in cycle["stages"]:
                         for key in ("reader", "basis_reader"):
                             if key in stage:

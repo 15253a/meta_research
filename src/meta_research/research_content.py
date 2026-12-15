@@ -48,18 +48,28 @@ def _read_resource_selection(memory, record, *, source_ref, version_ref, selecti
     if len(selections) > 1:
         if entry_path is not None:
             raise OwnerConflict("content_selection_required")
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 65536:
+        list_limit = DEFAULT_LIST_PAGE_LIMIT if limit is None else limit
+        if type(offset) is not int or offset < 0 or type(list_limit) is not int or not 1 <= list_limit <= MAX_LIST_PAGE_LIMIT:
             raise OwnerConflict("research_content_page_invalid")
         items = []
-        page_selections = selections[offset:offset + limit]
+        page_selections = selections[offset:offset + list_limit]
         for selection, description in zip(page_selections, memory.describe_selections(page_selections)):
+            sel_ref = content_selection_ref(selection)
             reader = canonical_reader(
                 "research_memory.content.read",
                 {"source_ref": source_ref, "version_ref": version_ref, "selection_path": selection.path},
                 source_quest_ref=source_quest_ref,
             )
+            sel_label = selection.path or "/"
             items.append({
-                "selection_ref": content_selection_ref(selection),
+                **summary_head(
+                    ref=sel_ref,
+                    label=sel_label,
+                    kind="ResourceSelection",
+                    summary=f"[{description.kind}] {sel_label}",
+                    reader=reader,
+                ),
+                "selection_ref": sel_ref,
                 "selection": selection.as_dict(),
                 "kind": description.kind,
                 "reader": reader,
@@ -69,13 +79,12 @@ def _read_resource_selection(memory, record, *, source_ref, version_ref, selecti
             items=items,
             total=len(selections),
             offset=offset,
-            limit=limit,
+            limit=list_limit,
             next_offset=next_offset,
             kind="selections",
             source_ref=source_ref,
             version_ref=version_ref,
             offset_unit="selection",
-            complete=next_offset is None,
         )
     selection = selections[0]
     page = memory.read_selection_page(selection.asset_binding, selection.path,
@@ -147,7 +156,8 @@ def adopted_source_binding(graph, *, quest_ref, source_ref, leaf=None):
                 "source_ref": source_ref, "version_ref": version_ref})}
 
 
-def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit=DEFAULT_BYTE_PAGE_LIMIT, human_collaboration=None, page_cache=None, reader_source_quest_ref=None):
+def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True):
+    byte_limit = DEFAULT_BYTE_PAGE_LIMIT if limit is None else limit
     if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_version_", "asset_version_")):
         raise OwnerConflict("content_selection_unbound")
     def exact_page(value, *, version_token: str | None = version_ref):
@@ -155,7 +165,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             value,
             path=[],
             offset=offset,
-            limit=limit,
+            limit=byte_limit,
             cache=page_cache,
             identity=(quest_ref, source_ref, version_token, 'canonical-json', reader_source_quest_ref),
             source_ref=source_ref,
@@ -180,7 +190,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         leaf = graph.resolve_reasoning_historical_evidence_leaf(quest_ref=quest_ref, ref=source_ref)
         if leaf is None or leaf.get("kind") != "LiteratureSnapshot":
             raise OwnerConflict("content_source_unbound")
-        value = memory.read_literature_content_page(source_ref, entry_path=entry_path, offset=offset, limit=limit)
+        value = memory.read_literature_content_page(source_ref, entry_path=entry_path, offset=offset, limit=byte_limit)
         return {**value,
                 "source_ref": source_ref, "version_ref": resolved_version,
                 "source_binding": leaf}
@@ -234,7 +244,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 value["treatments_reader"] = with_reader_quest(value["treatments_reader"], reader_source_quest_ref)
             # Current status and treatment count can change without changing the
             # immutable guidance version. Do not cache that live projection by it.
-            page = context_read_page(value, path=[], offset=offset, limit=limit, source_ref=source_ref)
+            page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
             return {**page, "source_ref": source_ref, "version_ref": version_ref}
         if source_ref.startswith("guidance_effect_"):
             resolved_version = version_ref
@@ -264,11 +274,12 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             if entry_path is not None:
                 return read_human_upload(human_collaboration, quest_ref=quest_ref,
                     source_ref=source_ref, version_ref=resolved_version, entry_path=entry_path,
-                    offset=offset, limit=limit)
+                    offset=offset, limit=byte_limit, respect_visibility=respect_visibility)
             return {**exact_page(value, version_token=resolved_version),"source_ref":source_ref,"version_ref":resolved_version,
                     "upload_readers": human_upload_readers(human_collaboration, quest_ref=quest_ref,
                         source_ref=source_ref, version_ref=resolved_version,
-                        source_quest_ref=reader_source_quest_ref)}
+                        source_quest_ref=reader_source_quest_ref,
+                        respect_visibility=respect_visibility)}
         if source_ref.startswith("human_request_"):
             from meta_research.human_research_context import _request_content_hash
             value = human_collaboration.query_research_help_request(source_ref, quest_ref=quest_ref)
@@ -278,7 +289,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 raise OwnerConflict("content_version_unbound")
             if reader_source_quest_ref is not None and isinstance(value.get("responses_reader"), dict):
                 value["responses_reader"] = with_reader_quest(value["responses_reader"], reader_source_quest_ref)
-            page = context_read_page(value, path=[], offset=offset, limit=limit, source_ref=source_ref)
+            page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
             return {**page, "source_ref": source_ref, "version_ref": version_ref}
     if (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
         resolved_version = version_ref or source_ref
@@ -336,7 +347,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             record=next((r for r in binding["records"] if r["ref"]==source_ref),None)
             if record is None:raise OwnerConflict("content_source_unbound")
             page=memory.read_literature_content_page(binding["literature_snapshot_ref"], record_ref=source_ref,
-                evidence_basis_ref=record["evidence_basis_ref"], entry_path=entry_path, offset=offset, limit=limit)
+                evidence_basis_ref=record["evidence_basis_ref"], entry_path=entry_path, offset=offset, limit=byte_limit)
             paper=page.pop("paper",None) or {}
             return {**page,
                     "source_ref":source_ref,"version_ref":version_ref,"evidence_basis":record["evidence_basis"],
@@ -1224,6 +1235,12 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                 history_reader = result.get("lifecycle", {}).get("history_reader")
                 if isinstance(history_reader, dict):
                     result["lifecycle"]["history_reader"] = with_reader_quest(history_reader, selected_quest)
+                for list_key in ("items", "entries"):
+                    rows = result.get(list_key)
+                    if isinstance(rows, list):
+                        for item in rows:
+                            if isinstance(item, dict) and isinstance(item.get("reader"), dict):
+                                item["reader"] = with_reader_quest(item["reader"], selected_quest)
             return result
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error

@@ -105,10 +105,7 @@ def read_target_progress(logs: TargetExperimentLogs, target_ref: str, *, target_
         has_more |= page['has_more']
     value = {'target_ref': target_ref, 'target_run_ref': target_run_ref, 'streams': streams, 'state': state, 'next_log': next_log}
     encoded = base64.urlsafe_b64encode(json.dumps(value, separators=(',', ':')).encode()).decode()
-    first_raw = fragments[0]['raw_reader'] if fragments else {
-        'operation_id': 'agent_runtime.target_run.progress',
-        'arguments': {'target_ref': target_ref, 'mode': 'raw'},
-    }
+    first_raw = fragments[0]['raw_reader'] if fragments else None
     return {'schema_ref': 'meta-research/target-progress/v1', 'target_ref': target_ref,
             'target_run_ref': target_run_ref, 'target_status': listed['target_status'],
             'availability': listed['status'], 'reason': listed['reason'],

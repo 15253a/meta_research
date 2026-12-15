@@ -198,15 +198,18 @@ class ContentSelectionReader:
                 source=parents[binding.version_ref])[0])
         return tuple(descriptions)
 
-    def read_page(self, binding, path=None, *, entry_path=None, offset=0, limit=16384):
+    def read_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
         from meta_research.owners.research_asset_content import AssetContentPageReader
-        from meta_research.owners.research_memory import _asset_entry_sources
+        from meta_research.owners.research_memory import _managed_entry_access_path
         from meta_research.research_pagination import (
+            DEFAULT_LIST_PAGE_LIMIT,
             MAX_LIST_PAGE_LIMIT,
             canonical_reader,
             page_envelope,
         )
-        if (type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 65536):
+        if type(offset) is not int or offset < 0 or (
+            limit is not None and (type(limit) is not int or not 1 <= limit <= 65536)
+        ):
             raise OwnerConflict("content_page_invalid")
         description, source = self._source(binding, path)
         _parent_desc, row, custodies, manifest = source
@@ -231,23 +234,14 @@ class ContentSelectionReader:
             )
             if offset > len(raw_members):
                 raise OwnerConflict("content_offset_invalid")
-            count = min(limit, MAX_LIST_PAGE_LIMIT)
+            count = DEFAULT_LIST_PAGE_LIMIT if limit is None else min(limit, MAX_LIST_PAGE_LIMIT)
             dir_entries = []
             for member in raw_members[offset:offset + count]:
                 acc = None
                 if member["kind"] == "file":
                     manifest_entry = manifest_by_path.get(member["parent_path"])
                     if manifest_entry is not None:
-                        acc = next(
-                            (
-                                str(candidate)
-                                for candidate in _asset_entry_sources(
-                                    self._verifier._object_store, row, custodies, manifest, manifest_entry
-                                )
-                                if candidate.exists()
-                            ),
-                            None,
-                        )
+                        acc = _managed_entry_access_path(self._verifier._object_store, custodies, manifest_entry)
                 dir_entries.append({
                     "kind": member["kind"],
                     "path": member["path"],

@@ -103,6 +103,15 @@ test("researchContentDownloadUrl and fetchResearchContent omit version_ref when 
   assert.equal(parsedWithVer.searchParams.get("version_ref"), "ver-9");
   assert.equal(parsedWithVer.searchParams.get("entry_path"), "report.pdf");
 
+  const withSelection = {
+    operation_id: "research_content.read",
+    arguments: { source_ref: "dv-1", version_ref: "av-1", selection_path: "train", entry_path: "model.bin" },
+  };
+  const urlWithSel = researchContentDownloadUrl("quest-1", withSelection);
+  const parsedWithSel = new URL(urlWithSel, "http://fixture");
+  assert.equal(parsedWithSel.searchParams.get("selection_path"), "train");
+  assert.equal(parsedWithSel.searchParams.get("entry_path"), "model.bin");
+
   const page = await fetchResearchContent("quest-1", {
     operation_id: "research_content.read",
     arguments: { source_ref: "upload-1", entry_path: "blob.bin" },

@@ -714,18 +714,22 @@ def _target_content_readers(result, source_quest_ref):
 
 
 def _dataset_content_readers(result, source_quest_ref):
-    if "asset_bindings" not in result:
-        return result
     from meta_research.research_pagination import with_reader_quest
     from meta_research.resource_selections import selection_readers
-    readers = selection_readers(result, result["dataset_version_ref"])
+
+    updated = dict(result)
+    if source_quest_ref is not None and isinstance(updated.get("reader"), dict):
+        updated["reader"] = with_reader_quest(updated["reader"], source_quest_ref)
+    if "asset_bindings" not in updated:
+        return updated
+    readers = selection_readers(updated, updated["dataset_version_ref"])
     if source_quest_ref is not None:
         updated_readers = [
             {**item, "reader": with_reader_quest(item["reader"], source_quest_ref)}
             for item in readers["selection_readers"]
         ]
         readers = {**readers, "selection_readers": updated_readers}
-    return {**result, **readers}
+    return {**updated, **readers}
 
 
 def _dataset_operations(research_graph, agent_runtime, human_collaboration=None):

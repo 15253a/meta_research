@@ -29,7 +29,7 @@ from meta_research.semantic_mcp import SemanticMcpError, SemanticMcpGateway
 from test_context_boundaries import auth_objects
 from test_dataset_effect_scope_recovery import _scope
 from test_guidance_history_web import _client
-from test_public_human_reply_delivery import _open
+from test_public_human_reply_delivery import _login, _open
 from test_public_manual_question_lifecycle import _accept_root_question, _build_runtime
 from test_public_plan_stage import _confirm_direct_quest
 from test_public_research_asset_roles import _accepted_quest, _runtime
@@ -313,5 +313,251 @@ def test_04b_exact_reads_catalog_and_http_library_readers(tmp_path):
         assert rejected.get("isError") is True or rejected.get("structuredContent", {}).get("status") == "rejected"
         q_read = _accepted(_call(runtime, channel, "research_memory.content.read", **q_reader_args))
         assert q_read["complete"] is True
+    finally:
+        runtime.close()
+
+
+def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
+    # Findings #1, #2, #3, #8, #9, #10 regression coverage
+    # 1) Hidden uploads (#1, #10): visible_to_agents=False blocks Agents, keeps Web download & single decode
+    runtime = _make(tmp_path / "hidden-up")
+    _, _context, opened = _open(runtime)
+    try:
+        hc = runtime.owners.human_collaboration
+        bin_body = b"\x00\xff\x89PDF-secret-upload" * 8
+        accepted = hc.respond_to_human_request(
+            opened["request_ref"],
+            reply=ProvidedReply(
+                "Secret PDF attached.",
+                {"action": "continue"},
+                materials=(Upload("secret.pdf", "application/pdf", bin_body),),
+            ),
+            idempotency_key="reply-hidden-up",
+        )
+        quest_ref = accepted["delivery"]["quest_ref"]
+        response_ref = accepted["response_ref"]
+        mat_ref = accepted["delivery"]["work_materials"][0]["reference_ref"]
+        client = _client(runtime)
+        vis_headers = _login(client, runtime)
+        patch = client.patch(
+            f"/api/v1/work-materials/{mat_ref}/visibility",
+            headers={**vis_headers, "Idempotency-Key": "vis-hide-04b"},
+            json={"visible_to_agents": False},
+        )
+        assert patch.status_code == 200, patch.text
+
+        channel = _channel(runtime, _external_context(_scope(runtime, quest_ref=quest_ref, run_ref="vis-run", root_ref="vis-root")))
+        resp_view = _accepted(_call(runtime, channel, "research_memory.content.read", source_ref=response_ref))
+        assert "upload_readers" not in resp_view or resp_view["upload_readers"] == []
+        hr_view = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="responses", request_ref=opened["request_ref"], response_ref=response_ref))
+        assert "upload_readers" not in hr_view or hr_view["upload_readers"] == []
+        denied = _call(runtime, channel, "research_memory.content.read", source_ref=response_ref, entry_path="secret.pdf")
+        assert denied["isError"] is True and denied["structuredContent"]["code"] == "material_not_visible"
+        # Web authorized human browser preview & download still succeed
+        web_preview = client.get("/api/v1/research-content", params={"quest_ref": quest_ref, "source_ref": response_ref, "entry_path": "secret.pdf"})
+        assert web_preview.status_code == 200 and web_preview.json()["text"] is None
+        web_dl = client.get("/api/v1/research-content/download", params={"quest_ref": quest_ref, "source_ref": response_ref, "entry_path": "secret.pdf"})
+        assert web_dl.status_code == 200 and web_dl.content == bin_body
+
+        # HTTP /api/v1/research-library/human combined pagination (#8): 2 guidances + 1 request = 3 items
+        hc.submit_human_guidance(quest_ref=quest_ref, original_text="Guide one", idempotency_key="g-comb-1")
+        hc.submit_human_guidance(quest_ref=quest_ref, original_text="Guide two", idempotency_key="g-comb-2")
+        p0 = client.get("/api/v1/research-library/human", params={"quest_ref": quest_ref, "limit": 1, "offset": 0}).json()
+        p1 = client.get("/api/v1/research-library/human", params={"quest_ref": quest_ref, "limit": 1, "offset": 1}).json()
+        p2 = client.get("/api/v1/research-library/human", params={"quest_ref": quest_ref, "limit": 1, "offset": 2}).json()
+        assert (len(p0["items"]), p0["total"], p0["next_offset"]) == (1, 3, 1)
+        assert (len(p1["items"]), p1["total"], p1["next_offset"]) == (1, 3, 2)
+        assert (len(p2["items"]), p2["total"], p2["next_offset"]) == (1, 3, None)
+        assert len({p0["items"][0]["ref"], p1["items"][0]["ref"], p2["items"][0]["ref"]}) == 3
+    finally:
+        runtime.close()
+
+    # 2) Selection-scoped downloads (#2), linked_local dir access_path=None (#3), multi-selection list defaults (#9)
+    runtime = _build_runtime(tmp_path / "sel-dl")
+    try:
+        quest_ref, question_ref = _accept_root_question(runtime, "qsel")
+        memory, graph = runtime.owners.research_memory, runtime.owners.research_graph
+        corpus = tmp_path / "corpus"
+        (corpus / "train").mkdir(parents=True)
+        (corpus / "model.bin").write_bytes(b"\x00ROOT-MODEL")
+        (corpus / "train" / "model.bin").write_bytes(b"\x00TRAIN-MODEL")
+        for idx in range(30):
+            (corpus / f"sub_{idx:02d}").mkdir()
+            (corpus / f"sub_{idx:02d}" / "d.txt").write_text(f"data-{idx}", encoding="utf-8")
+        managed_parent = memory.submit_asset_intake(
+            AssetIntakeRequest(source_kind="local_path", custody_mode="managed", display_name="corpus", source_locator=str(corpus)),
+            idempotency_key="corpus-managed",
+        ).asset.as_binding()
+        graph.accept_asset_role(binding=managed_parent, role="evidence", quest_ref=quest_ref, idempotency_key="role-m")
+        ds = graph.register_dataset(semantic_key="study:dl", name="Sel DL", meaning="Selection download", metadata={}, notes="", quest_ref=quest_ref, idempotency_key="ds-dl")
+        dv_sel = graph.register_dataset_version(
+            dataset_ref=ds["dataset_ref"],
+            version_label="v-train",
+            meaning="Only train subdir",
+            selections=[
+                {"asset_binding": managed_parent.as_dict(), "path": "train"},
+                {"asset_binding": managed_parent.as_dict(), "path": "train/model.bin"},
+            ],
+            notes="",
+            quest_ref=quest_ref,
+            idempotency_key="dv-train",
+        )
+        graph.reference_dataset(dataset_version_ref=dv_sel["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-train")
+        client = _client(runtime)
+        dl_sel = client.get(
+            "/api/v1/research-content/download",
+            params={
+                "quest_ref": quest_ref,
+                "source_ref": dv_sel["dataset_version_ref"],
+                "version_ref": managed_parent.version_ref,
+                "selection_path": "train",
+                "entry_path": "model.bin",
+            },
+        )
+        assert dl_sel.status_code == 200 and dl_sel.content == b"\x00TRAIN-MODEL"
+        dv_single = graph.register_dataset_version(
+            dataset_ref=ds["dataset_ref"],
+            version_label="v-single-file",
+            meaning="Single selected file",
+            selections=[{"asset_binding": managed_parent.as_dict(), "path": "train/model.bin"}],
+            notes="",
+            quest_ref=quest_ref,
+            idempotency_key="dv-single-file",
+        )
+        graph.reference_dataset(dataset_version_ref=dv_single["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-single")
+        dl_single = client.get(
+            "/api/v1/research-content/download",
+            params={
+                "quest_ref": quest_ref,
+                "source_ref": dv_single["dataset_version_ref"],
+                "version_ref": managed_parent.version_ref,
+            },
+        )
+        assert dl_single.status_code == 200 and dl_single.content == b"\x00TRAIN-MODEL"
+
+        # 30 selections (#9): default limit=20 (not 16384), next_offset=20, items have summary_head
+        dv_many = graph.register_dataset_version(
+            dataset_ref=ds["dataset_ref"],
+            version_label="v-many",
+            meaning="30 selections",
+            selections=[{"asset_binding": managed_parent.as_dict(), "path": f"sub_{idx:02d}"} for idx in range(30)],
+            notes="",
+            quest_ref=quest_ref,
+            idempotency_key="dv-many",
+        )
+        graph.reference_dataset(dataset_version_ref=dv_many["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-many")
+        ch = _channel(runtime, _external_context(_scope(runtime, quest_ref=quest_ref)))
+        sel_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=dv_many["dataset_version_ref"], version_ref=managed_parent.version_ref))
+        assert sel_page["kind"] == "selections" and sel_page["limit"] == 20 and len(sel_page["items"]) == 20 and sel_page["total"] == 30 and sel_page["next_offset"] == 20
+        assert {"ref", "label", "kind", "summary", "reader"} <= set(sel_page["items"][0])
+
+        # Linked_local directory listing keeps access_path=None (#3); drift caught by child reader
+        linked_dir = tmp_path / "linked-dir"
+        linked_dir.mkdir()
+        (linked_dir / "obs.bin").write_bytes(b"\x00ORIGINAL")
+        linked_binding = memory.submit_asset_intake(
+            AssetIntakeRequest(source_kind="local_path", custody_mode="linked_local", display_name="linked-dir", source_locator=str(linked_dir)),
+            idempotency_key="linked-dir-up",
+        ).asset.as_binding()
+        graph.accept_asset_role(binding=linked_binding, role="evidence", quest_ref=quest_ref, idempotency_key="role-l")
+        dir_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=linked_binding.version_ref))
+        assert dir_page["entries"][0]["access_path"] is None
+        (linked_dir / "obs.bin").write_bytes(b"\x00MUTATED!")
+        drifted = _call(runtime, ch, dir_page["entries"][0]["reader"]["operation_id"], **dir_page["entries"][0]["reader"]["arguments"])
+        assert drifted["isError"] is True and drifted["structuredContent"]["code"] == "content_drifted"
+    finally:
+        runtime.close()
+
+
+def test_04b_review_creation_cross_quest_and_idle_progress(tmp_path):
+    # Findings #4, #5, #6, #7 regression coverage
+    from meta_research.target_progress import read_target_progress
+
+    # 1) Idle target_progress omits broken raw_reader (#7)
+    idle_logs = SimpleNamespace(
+        list=lambda *_a, **_kw: {
+            "workspace_ref": "ws_1",
+            "target_status": "running",
+            "status": "available",
+            "reason": None,
+            "logs": [],
+            "truncated": False,
+        }
+    )
+    idle = read_target_progress(idle_logs, "target_1", target_run_ref="run_1")
+    assert idle["fragments"] == [] and idle["raw_reader"] is None
+
+    # 2) Chinese-leading + 20KiB + binary raw byte reads without limit=1 UTF-8 failure (#4, #5) + Cross-Quest ReaderRefs (#6)
+    runtime = _build_runtime(tmp_path / "cross-quest")
+    try:
+        quest_a, _ = _accept_root_question(runtime, "qa")
+        quest_b, q_b_ref = _accept_root_question(runtime, "qb")
+        memory, graph = runtime.owners.research_memory, runtime.owners.research_graph
+        hc = runtime.owners.human_collaboration
+        assert hc.query_broad_research_authorization(quest_b)["effective_decision"] == "granted"
+
+        # 20,480-byte UTF-8 asset & Chinese-leading asset + binary asset verified raw reads (#4, #5)
+        zh_binding = _asset(runtime, content=("中文开头" * 20).encode("utf-8"), key="zh-bind")
+        long_binding = _asset(runtime, content=b"A" * 20480, key="long-bind")
+        bin_binding = _asset(runtime, content=b"\x00\xff\x01binary", key="bin-bind")
+        assert memory.read_asset_verified_bytes(zh_binding.version_ref, offset=0, limit=1) == "中".encode("utf-8")[:1]
+        assert memory.read_asset_verified_bytes(bin_binding.version_ref, offset=0, limit=9) == b"\x00\xff\x01binary"
+
+        # Simulated creation_basis.read(view="source") (#4) & _read_source_bytes (#5)
+        full_page = memory.read_asset_content_page(long_binding.version_ref, offset=0, limit=16384)
+        assert full_page["total_bytes"] == 20480 and full_page["complete"] is False and full_page["next_offset"] == 16384
+        synthetic_basis = {
+            "basis_ref": "creation_basis_test_04b",
+            "basis_hash": "b" * 64,
+            "sources": [
+                {"material_key": "M1", "binding": long_binding.as_dict()},
+                {"material_key": "M2", "binding": zh_binding.as_dict()},
+                {"material_key": "M3", "binding": bin_binding.as_dict()},
+            ],
+        }
+        assert memory.creation_bases._read_source_bytes(synthetic_basis, "M2", 0, 1) == "中".encode("utf-8")[:1]
+        assert memory.creation_bases._read_source_bytes(synthetic_basis, "M3", 0, 9) == b"\x00\xff\x01binary"
+        from unittest.mock import patch
+        from sqlalchemy import text as sa_text
+        with memory._database.fenced_write() as conn:
+            conn.execute(
+                sa_text("INSERT OR IGNORE INTO rm_creation_bases(basis_ref, basis_hash, initialization_id, draft_revision, draft_hash, kind, body_json) VALUES(:b, :h, :i, 1, :dh, 'prepared', :body)"),
+                {"b": "creation_basis_test_04b", "h": "b" * 64, "i": "init_04b", "dh": "c" * 64, "body": "{}"},
+            )
+            conn.execute(
+                sa_text("INSERT OR IGNORE INTO rm_question_creation_bases(question_ref, quest_ref, basis_ref, binding_json) VALUES(:q, :qu, :b, :body)"),
+                {"q": "q_synth_04b", "qu": quest_a, "b": "creation_basis_test_04b", "body": "{}"},
+            )
+        comp_a = _channel(runtime, _external_context(_scope(runtime, quest_ref=quest_a, root_kind="companion")))
+        with patch.object(memory.creation_bases, "query", return_value=synthetic_basis):
+            cb_src = _accepted(_call(runtime, comp_a, "research_memory.creation_basis.read",
+                                     basis_ref="creation_basis_test_04b", view="source", material_key="M1"))
+        assert cb_src["total_bytes"] == 20480 and cb_src["complete"] is False and cb_src["next_offset"] == 16384
+
+        # Cross-Quest source_quest_ref=B preserved on directory entries & dataset reader (#6)
+        b_dir = tmp_path / "b-dir"
+        b_dir.mkdir()
+        (b_dir / "item.txt").write_text("Quest B content", encoding="utf-8")
+        b_dir_bind = memory.submit_asset_intake(
+            AssetIntakeRequest(source_kind="local_path", custody_mode="managed", display_name="b-dir", source_locator=str(b_dir)),
+            idempotency_key="b-dir-in",
+        ).asset.as_binding()
+        graph.accept_asset_role(binding=b_dir_bind, role="evidence", quest_ref=quest_b, idempotency_key="b-dir-role")
+        ds_b = graph.register_dataset(semantic_key="study:b", name="B Dataset", meaning="B", metadata={}, notes="", quest_ref=quest_b, idempotency_key="ds-b")
+        dvb1 = graph.register_dataset_version(
+            dataset_ref=ds_b["dataset_ref"], version_label="vb1", meaning="vb1",
+            selections=[{"asset_binding": b_dir_bind.as_dict(), "path": None}], notes="", quest_ref=quest_b, idempotency_key="dvb1",
+        )
+        graph.reference_dataset(dataset_version_ref=dvb1["dataset_version_ref"], question_ref=q_b_ref, idempotency_key="ref-dvb1")
+        comp = _channel(runtime, _external_context(_scope(runtime, quest_ref=quest_a, root_kind="companion")))
+        ds_page = _accepted(_call(runtime, comp, "research_graph.datasets.page", source_quest_ref=quest_b))
+        if isinstance(ds_page["items"][0].get("reader"), dict):
+            assert ds_page["items"][0]["reader"]["arguments"].get("source_quest_ref") == quest_b
+        b_list = _accepted(_call(runtime, comp, "research_memory.content.read", source_quest_ref=quest_b, source_ref=b_dir_bind.version_ref))
+        assert b_list["entries"][0]["reader"]["arguments"].get("source_quest_ref") == quest_b
+        qh = _accepted(_call(runtime, comp, "research_graph.question_history.read", source_quest_ref=quest_b, question_ref=q_b_ref))
+        for cycle in qh["items"]:
+            if isinstance(cycle.get("reader"), dict):
+                assert cycle["reader"]["arguments"].get("source_quest_ref") == quest_b
     finally:
         runtime.close()

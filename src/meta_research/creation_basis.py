@@ -1024,7 +1024,7 @@ class CreationBasisMemory:
             or source["source"]["path"] != witness["path"]
             or source["source"]["observation_ref"] != witness["observation_ref"]):
             raise OwnerConflict("creation_inheritance_invalid")
-        content = self.read_source(predecessor, source_key, witness["offset"], max(1, witness["length"]))["content"]
+        content = self._read_source_bytes(predecessor, source_key, witness["offset"], witness["length"])
         if len(content) != witness["length"] or hashlib.sha256(content).hexdigest() != witness["chunk_sha256"]:
             raise OwnerConflict("creation_inheritance_invalid")
         return source
@@ -1103,7 +1103,7 @@ class CreationBasisMemory:
             inherited_sources = [copy.deepcopy(selected[key]) for key in keys]
             for source in inherited_sources:
                 source["inherited_from"] = self.reference(predecessor)
-                self.read_source(predecessor, source["material_key"], 0, 1)
+                self._read_source_bytes(predecessor, source["material_key"], 0, 1)
             prior_literature = self._literature_relations(predecessor)
             literature_decisions = {item["snapshot_ref"]: item for item in delta["literature_decisions"]}
             if len(literature_decisions) != len(delta["literature_decisions"]) or set(literature_decisions) != set(prior_literature):
@@ -1151,7 +1151,7 @@ class CreationBasisMemory:
                         raise OwnerConflict("creation_inheritance_invalid")
             for source in basis["sources"]:
                 if source.get("inherited_from") is not None and source.get("custody") == "linked_local":
-                    self.read_source(basis, source["material_key"], 0, 1)
+                    self._read_source_bytes(basis, source["material_key"], 0, 1)
             return inputs
 
     def _accept(self, body):
@@ -1424,10 +1424,23 @@ class CreationBasisMemory:
         value = json.loads(row.binding_json)
         return self.query(value["basis"]["basis_ref"], value["basis"]["basis_hash"])
 
-    def read_source(self, basis, material_key, offset=0, limit=65536):
+    @staticmethod
+    def _lookup_source(basis, material_key):
         source = next((entry for entry in basis["sources"] if entry["material_key"] == material_key), None)
         if source is None:
             raise OwnerConflict("creation_source_unbound")
+        return source
+
+    def _read_source_bytes(self, basis, material_key, offset=0, limit=1) -> bytes:
+        source = self._lookup_source(basis, material_key)
+        if source["binding"] is not None:
+            return self._owner.read_asset_verified_bytes(
+                source["binding"]["version_ref"], offset=offset, limit=limit
+            )
+        return self.read_source(basis, material_key, offset, max(1, limit))["content"]
+
+    def read_source(self, basis, material_key, offset=0, limit=65536):
+        source = self._lookup_source(basis, material_key)
         if source["binding"] is None:
             if basis.get("input_identity") is not None:
                 from meta_research.creation_inputs import material_bytes
@@ -1687,11 +1700,16 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments, *, a
             content = page.pop("content", None)
             if "entries" in page:
                 return {**page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
-            if content is None and page.get("text") is None and "media_type" in page:
-                return {**page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
+            if "total_bytes" in page:
+                return {**page, "source_ref": basis["basis_ref"], "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
             if isinstance(content, bytes):
                 obs = page.get("observation")
-                total_bytes = int(obs["size"]) if isinstance(obs, dict) and "size" in obs else req_offset + len(content)
+                raw_total = page.get("total_bytes")
+                total_bytes = (
+                    int(raw_total)
+                    if isinstance(raw_total, int)
+                    else (int(obs["size"]) if isinstance(obs, dict) and "size" in obs else req_offset + len(content))
+                )
                 entry_p = page.get("entry_path") or page.get("path") or None
                 access_p = page.get("access_path")
                 decoded_text, consumed, is_binary = decode_utf8_window(

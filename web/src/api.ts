@@ -6044,6 +6044,7 @@ export function researchContentDownloadUrl(questRef: string, reader: ResearchCon
     source_ref: resolved.source_ref ?? "",
   });
   if (resolved.version_ref) parameters.set("version_ref", resolved.version_ref);
+  if (resolved.selection_path) parameters.set("selection_path", resolved.selection_path);
   const effectiveEntryPath = entryPath ?? resolved.entry_path;
   if (effectiveEntryPath) parameters.set("entry_path", effectiveEntryPath);
   return `/api/v1/research-content/download?${parameters}`;

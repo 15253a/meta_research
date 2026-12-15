@@ -1029,7 +1029,10 @@ class ResearchMemoryInterface(HumanRequestOwnerInterface, Protocol):
     def materialize_asset(self, memory_ref: str) -> MaterializedAsset: ...
 
     def read_asset_content_page(self, memory_ref: str, *, entry_path: str | None = None,
-                                offset: int = 0, limit: int = 8192) -> dict[str, object]: ...
+                                offset: int = 0, limit: int | None = None) -> dict[str, object]: ...
+
+    def read_asset_verified_bytes(self, memory_ref: str, *, entry_path: str | None = None,
+                                  offset: int = 0, limit: int = 1) -> bytes: ...
 
     def describe_asset_export(self, memory_ref: str) -> AssetExportDescription: ...
 
@@ -1474,7 +1477,7 @@ class SQLiteResearchMemoryReceiptVerifier:
         if integrity != "verified" or availability != "available":
             raise OwnerConflict("asset_custody_unavailable")
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=8192):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
         from meta_research.content_selection import ContentSelectionReader
         return ContentSelectionReader(self).read_page(
             binding, path, entry_path=entry_path, offset=offset, limit=limit)
@@ -5003,12 +5006,19 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         )
 
     def read_asset_content_page(self, memory_ref: str, *, entry_path: str | None = None,
-                                offset: int = 0, limit: int = 16384) -> dict[str, object]:
+                                offset: int = 0, limit: int | None = None) -> dict[str, object]:
         """Read an exact bounded page in original custody after receipt verification."""
         page = self._asset_content_pages.read_page(
             memory_ref, entry_path=entry_path, offset=offset, limit=limit)
         asset_ref = page.get("asset_ref") or self.query_asset_version(memory_ref).asset_ref
         return {**page, "lifecycle": self.query_asset_status(asset_ref, memory_ref)}
+
+    def read_asset_verified_bytes(self, memory_ref: str, *, entry_path: str | None = None,
+                                  offset: int = 0, limit: int = 1) -> bytes:
+        """Read verified raw bytes from an accepted asset for internal witness checks."""
+        return self._asset_content_pages.read_verified_bytes(
+            memory_ref, entry_path=entry_path, offset=offset, limit=limit
+        )
 
     def describe_selection(self, binding, path=None):
         return self._receipt_verifier.describe_selection(binding, path)
@@ -5016,7 +5026,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     def describe_selections(self, selections, *, current=False):
         return self._receipt_verifier.describe_selections(selections, current=current)
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=16384):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
         page = self._receipt_verifier.read_selection_page(
             binding, path, entry_path=entry_path, offset=offset, limit=limit)
         return {**page, "lifecycle": self.query_asset_status(binding.asset_ref, binding.version_ref)}
@@ -12501,6 +12511,21 @@ def _materialized_entry_content(
         except (OSError, OwnerConflict):
             continue
     raise OwnerConflict("asset_custody_unavailable")
+
+
+def _managed_entry_access_path(
+    object_store: Path, custodies, entry: dict[str, object],
+) -> str | None:
+    if not any(custody.custody_mode == "managed" for custody in custodies):
+        return None
+    object_path = entry.get("object_path")
+    if not isinstance(object_path, str):
+        object_path = _managed_asset_object_path(str(entry["sha256"]))
+    try:
+        candidate = _managed_object_candidate(object_store, object_path)
+        return str(candidate) if candidate.exists() else None
+    except (OSError, OwnerConflict):
+        return None
 
 
 def _asset_entry_sources(
