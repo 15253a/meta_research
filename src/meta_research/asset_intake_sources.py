@@ -79,10 +79,11 @@ def resolve_intake_source(human, context, selector):
             with workspaces.server_files._open(locator) as (_, observed):
                 return observed
     elif selector.get("kind") == "material" and set(selector) == {"kind", "reference_ref", "path"}:
-        reference = human.query_work_material(selector["reference_ref"])
+        resolved_ref = human._resolve_material_ref_for_context(selector["reference_ref"], context)
+        reference = human.query_work_material(resolved_ref)
         human._authorize_material(reference, context)
         locator = str(Path(reference["source"]["absolute_path"]).joinpath(*parts))
-        provenance = {"kind": "material_selection", "source": dict(selector),
+        provenance = {"kind": "material_selection", "source": {**dict(selector), "reference_ref": resolved_ref},
                       "receiver": reference["receiver"], "original_source": reference["source"]}
 
         def inspect():

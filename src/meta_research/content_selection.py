@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from meta_research.owners.common import (
     AcceptanceReceipt, AcceptedAssetBinding, OwnerConflict, canonical_hash,
 )
+from meta_research.paths import join_logical_relative_path
 from meta_research.target_implementation_bundle import (
     TargetImplementationBundleError,
     validate_bundle_relative_path,
@@ -103,10 +104,17 @@ def selection_tree(kind, entries, directories=(), path=None) -> SelectionTree:
             entries = (AssetExportEntry(PurePosixPath(path).name, matched.sha256, matched.size),)
             directory_set = set()
         elif path in directory_set:
-            prefix = path + "/"
-            entries = tuple(AssetExportEntry(entry.path[len(prefix):], entry.sha256, entry.size)
-                            for entry in entries if entry.path.startswith(prefix))
-            directory_set = {directory[len(prefix):] for directory in directory_set if directory.startswith(prefix)}
+            base = PurePosixPath(path)
+            entries = tuple(
+                AssetExportEntry(PurePosixPath(entry.path).relative_to(base).as_posix(), entry.sha256, entry.size)
+                for entry in entries
+                if PurePosixPath(entry.path).is_relative_to(base) and entry.path != path
+            )
+            directory_set = {
+                PurePosixPath(directory).relative_to(base).as_posix()
+                for directory in directory_set
+                if PurePosixPath(directory).is_relative_to(base) and directory != path
+            }
         else:
             raise OwnerConflict("content_selection_not_found")
     entries = tuple(sorted(entries, key=lambda entry: entry.path))
@@ -203,10 +211,9 @@ class ContentSelectionReader:
         if description.kind == "directory" and (entry_path is None or entry_path in description.directories):
             listing = description if entry_path is None else selection_tree(
                 description.kind, description.entries, description.directories, entry_path)
-            prefix = "" if entry_path is None else entry_path + "/"
             members = sorted(
-                [{"kind": "directory", "path": prefix + directory} for directory in listing.directories]
-                + [{"kind": "file", **asdict(entry), "path": prefix + entry.path} for entry in listing.entries],
+                [{"kind": "directory", "path": join_logical_relative_path(entry_path, directory).as_posix()} for directory in listing.directories]
+                + [{"kind": "file", **asdict(entry), "path": join_logical_relative_path(entry_path, entry.path).as_posix()} for entry in listing.entries],
                 key=lambda entry: entry["path"],
             )
             if offset > len(members):
@@ -227,7 +234,7 @@ class ContentSelectionReader:
             entry = next((entry for entry in description.entries if entry.path == entry_path), None)
             if entry is None:
                 raise OwnerConflict("content_entry_invalid")
-            parent_path = "/".join(part for part in (path, entry_path) if part is not None)
+            parent_path = join_logical_relative_path(path, entry_path).as_posix()
         result = AssetContentPageReader(self._verifier._object_store, self._verifier)._read_verified_page(
             binding.version_ref, source, entry_path=parent_path, offset=offset, limit=limit)
         return {**result, **common, "kind": "file", "entry_path": entry_path}
@@ -251,7 +258,7 @@ class ContentSelectionReader:
                 for entry in description.entries:
                     output = staged / entry.path if description.kind == "directory" else staged
                     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    parent_path = ("/".join(part for part in (path, entry.path) if part is not None)
+                    parent_path = (join_logical_relative_path(path, entry.path).as_posix()
                                    if description.kind == "directory" else path)
                     parent_entry = (manifest["entries"][0] if parent.kind == "file" else parent_entries[parent_path])
                     _export_asset_entry(self._verifier._object_store, row, custodies, manifest, parent_entry, output)

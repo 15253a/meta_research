@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-from meta_research.owners.common import canonical_hash
+from meta_research.owners.common import deterministic_short_ref
 
 
 revision = "0091_part4_goal_refs_and_hot_indexes"
@@ -65,13 +65,14 @@ def upgrade() -> None:
         )
     ).mappings()
     for row in rows:
-        revision_ref = "quest_goal_revision_" + canonical_hash(
+        revision_ref = deterministic_short_ref(
+            "goal_rev",
             {
                 "quest_ref": row["quest_ref"],
                 "draft_revision": int(row["draft_revision"]),
                 "draft_hash": row["draft_hash"],
-            }
-        )[:32]
+            },
+        )
         connection.execute(
             sa.text(
                 "UPDATE rg_quests SET initial_goal_revision_ref = :revision_ref "

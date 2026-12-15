@@ -3801,7 +3801,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 ):
                     raise OwnerConflict("autonomous_proposal_identity_conflict")
             else:
-                proposal_ref = "autonomous_question_proposal_" + proposal_hash[:32]
+                from meta_research.owners.common import short_ref_from_hash
+                proposal_ref = short_ref_from_hash("autonomous_question_proposal", proposal_hash)
                 receipt_ref = new_ref("hc_receipt")
                 receipt_hash = _owner_receipt_hash(
                     AUTONOMOUS_PROPOSAL_RECEIPT_KIND,
@@ -6139,7 +6140,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 ),
             }
         )
-        correlation_ref = f"deepfetch_correlation_{correlation_hash[:32]}"
+        from meta_research.owners.common import short_ref_from_hash
+        correlation_ref = short_ref_from_hash("deepfetch_correlation", correlation_hash)
         request_ref = new_ref("deepfetch_request")
         result_route = "same_quest_initialization_proposal"
         receipt_ref = new_ref("hc_receipt")

@@ -604,7 +604,7 @@ def _deduplicate_metric_result_bindings(
     return deduped
 
 
-_CANONICAL_TARGET_COMMIT_EVIDENCE_REF_RE = re.compile(r"^evidence_[0-9a-f]{32}$")
+_CANONICAL_TARGET_COMMIT_EVIDENCE_REF_RE = re.compile(r"^evidence_(?:[0-9a-z]{12}|[0-9a-f]{32})$")
 _NON_TARGET_COMMIT_PREFIXES = (
     "asset_version_",
     "literature_snapshot_",

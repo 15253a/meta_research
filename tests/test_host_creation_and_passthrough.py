@@ -256,7 +256,8 @@ def test_pillar2_mounted_materials_passthrough_and_resume_updates(tmp_path):
             prompt = runtime.root_workspaces.native_directory_prompt(binding.location)
             assert "Mounted server materials" in prompt
             assert str(source) in prompt
-            assert reference["reference_ref"] in prompt
+            assert '"reference_ref":"M1"' in prompt
+            assert reference["reference_ref"] not in prompt
 
             # Resume runtime conditions surfaces newly mounted material references.
             before = prompt

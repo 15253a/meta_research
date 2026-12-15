@@ -187,6 +187,10 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref, entry_pa
         if source_ref.startswith("soft_constraint_"):
             value = human_collaboration.read_research_guidance(source_ref,
                 quest_ref=quest_ref, version_ref=version_ref)
+            from meta_research.work_materials import project_agent_guidance_materials
+
+            with human_collaboration._database.read() as connection:
+                value = project_agent_guidance_materials(connection, quest_ref, value)
             if reader_source_quest_ref is not None:
                 value["treatments_reader"] = {**value["treatments_reader"], "source_quest_ref": reader_source_quest_ref}
             # Current status and treatment count can change without changing the
@@ -285,7 +289,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref, entry_pa
         reader_source_quest_ref=reader_source_quest_ref)
     if value is not None:
         return {**exact_page(value),"source_ref":source_ref,"version_ref":version_ref}
-    if re.fullmatch(r"(?:bundle_report|formal_plan)_[0-9a-f]{32}", source_ref):
+    if re.fullmatch(r"(?:bundle_report|formal_plan)_(?:[0-9a-z]{12}|[0-9a-f]{32})", source_ref):
         raise OwnerConflict("content_source_unbound", {
             "recovery_owner": "agent",
             "field_path": ["source_ref"],

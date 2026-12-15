@@ -73,8 +73,9 @@ def implementation_binding(entries, paths=None, asserted_revision=None, *, decla
             )
     if not selected:
         raise OwnerConflict('target_root_implementation_missing')
+    from meta_research.owners.common import short_ref_from_hash
     tree_hash = implementation_set_hash(selected)
-    revision = 'target_impl_' + tree_hash
+    revision = short_ref_from_hash('target_impl', tree_hash)
     if asserted_revision is not None and asserted_revision != revision:
         if verify_only:
             raise OwnerConflict('target_formal_implementation_revision_mismatch')

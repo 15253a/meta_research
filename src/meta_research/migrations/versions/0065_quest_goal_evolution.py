@@ -5,7 +5,7 @@ import time
 import sqlalchemy as sa
 from alembic import op
 
-from meta_research.owners.common import canonical_hash
+from meta_research.owners.common import canonical_hash, deterministic_short_ref
 
 
 revision = "0065_quest_goal_evolution"
@@ -199,13 +199,14 @@ def upgrade() -> None:
     for row in connection.execute(
         sa.text("SELECT quest_ref,draft_revision,draft_hash FROM rg_quests")
     ).mappings():
-        revision_ref = "quest_goal_revision_" + canonical_hash(
+        revision_ref = deterministic_short_ref(
+            "goal_rev",
             {
                 "quest_ref": row["quest_ref"],
                 "draft_revision": int(row["draft_revision"]),
                 "draft_hash": row["draft_hash"],
-            }
-        )[:32]
+            },
+        )
         connection.execute(
             sa.text(
                 "INSERT INTO rg_quest_goal_heads "

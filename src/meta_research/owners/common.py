@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
+import secrets
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeAlias, cast
 
@@ -932,8 +932,52 @@ def decoded_object(value: str) -> dict[str, object]:
     return cast(dict[str, object], decoded)
 
 
+BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+SHORT_REF_SUFFIX_LEN = 12
+_BASE36_MOD = 36**SHORT_REF_SUFFIX_LEN
+
+
+def encode_base36(number: int, *, width: int = SHORT_REF_SUFFIX_LEN) -> str:
+    """Encode a non-negative integer as fixed-width lowercase Base36."""
+    if number < 0:
+        raise ValueError("base36_negative")
+    if width < 1:
+        raise ValueError("base36_width_invalid")
+    chars: list[str] = []
+    value = number
+    while value:
+        value, rem = divmod(value, 36)
+        chars.append(BASE36_ALPHABET[rem])
+    encoded = "".join(reversed(chars)) or "0"
+    if len(encoded) > width:
+        encoded = encoded[-width:]
+    return encoded.rjust(width, "0")
+
+
+def random_base36(width: int = SHORT_REF_SUFFIX_LEN) -> str:
+    """Generate a cryptographically uniform lowercase Base36 token."""
+    if width < 1:
+        raise ValueError("base36_width_invalid")
+    return "".join(secrets.choice(BASE36_ALPHABET) for _ in range(width))
+
+
+def short_ref_from_hash(
+    prefix: str, digest_hex: str, *, width: int = SHORT_REF_SUFFIX_LEN
+) -> str:
+    """Deterministically project a hex digest onto `<prefix>_<width lowercase base36>`."""
+    modulus = _BASE36_MOD if width == SHORT_REF_SUFFIX_LEN else 36**width
+    return f"{prefix}_{encode_base36(int(digest_hex, 16) % modulus, width=width)}"
+
+
+def deterministic_short_ref(
+    prefix: str, value: object, *, width: int = SHORT_REF_SUFFIX_LEN
+) -> str:
+    """Deterministically derive a replay-stable `<prefix>_<12 lowercase base36>` ref."""
+    return short_ref_from_hash(prefix, canonical_hash(value), width=width)
+
+
 def new_ref(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex}"
+    return f"{prefix}_{random_base36(SHORT_REF_SUFFIX_LEN)}"
 
 
 def accepted_idea_set_binding_from_public(

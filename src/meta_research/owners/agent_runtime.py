@@ -9592,13 +9592,16 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "stage_completion_rejection_native_session_invalid"
                 )
 
-            candidate_ref = "root_completion_candidate_" + canonical_hash(
+            from meta_research.owners.common import deterministic_short_ref
+
+            candidate_ref = deterministic_short_ref(
+                "root_completion_candidate",
                 {
                     "run_ref": run_ref,
                     "attempt_ref": attempt_ref,
                     "candidate_hash": candidate_hash,
-                }
-            )[:32]
+                },
+            )
             known_facts = {
                 "request_ref": run.request_ref,
                 "context_pack_ref": run.context_pack_ref,

@@ -633,11 +633,13 @@ def _query_immutable_formal_runs(
     metric_value_max_bytes: int,
     include_display_fields: bool = False,
     raw_result_document_json: str | None = None,
+    manifest_reader: Any | None = None,
 ) -> list[dict[str, object]]:
     """Read ONLY immutable committed formal-entity tables (ZERO mutable attribution reads)."""
     from meta_research.formal_entities import _qualitative_evaluations_by_key
 
     qual_cache: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
+    src_tokens_cache: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
     raw_tokens_by_key = (
         _extract_raw_result_metric_tokens(raw_result_document_json)
         if include_display_fields
@@ -696,34 +698,39 @@ def _query_immutable_formal_runs(
         qual_entry: dict[str, str] | None = None
         run_key = str(row.run_key) if row.run_key is not None else None
         attempt_key = str(row.attempt_key) if row.attempt_key is not None else None
+        eval_inputs: dict[str, object] | None = None
+        if row.eval_inputs_json:
+            try:
+                parsed_ei = json.loads(str(row.eval_inputs_json))
+                if isinstance(parsed_ei, dict):
+                    eval_inputs = parsed_ei
+            except (TypeError, ValueError):
+                eval_inputs = None
+        src_manifest_ref = (
+            eval_inputs.get("manifest_ref")
+            if isinstance(eval_inputs, dict)
+            else None
+        )
+        src_run_key = str(eval_inputs.get("run_key") or run_key) if isinstance(eval_inputs, dict) and run_key else run_key
+        src_attempt_key = str(eval_inputs.get("attempt_key") or attempt_key) if isinstance(eval_inputs, dict) and attempt_key else attempt_key
+
         if run_key and attempt_key:
             qual_entry = local_qual.get((run_key, attempt_key))
-            if qual_entry is None and row.eval_inputs_json:
-                try:
-                    eval_inputs = json.loads(str(row.eval_inputs_json))
-                except (TypeError, ValueError):
-                    eval_inputs = None
-                src_manifest_ref = (
-                    eval_inputs.get("manifest_ref")
-                    if isinstance(eval_inputs, dict)
-                    else None
-                )
-                if isinstance(src_manifest_ref, str) and src_manifest_ref:
-                    if src_manifest_ref not in qual_cache:
-                        src_json = connection.execute(
-                            text(
-                                "SELECT result_document_json FROM rm_target_root_completion_manifests "
-                                "WHERE manifest_ref = :mref"
-                            ),
-                            {"mref": src_manifest_ref},
-                        ).scalar_one_or_none()
-                        qual_cache[src_manifest_ref] = (
-                            _qualitative_evaluations_by_key(str(src_json))
-                            if isinstance(src_json, str)
-                            else {}
-                        )
-                    src_run_key = str(eval_inputs.get("run_key") or run_key)
-                    src_attempt_key = str(eval_inputs.get("attempt_key") or attempt_key)
+            if qual_entry is None and isinstance(src_manifest_ref, str) and src_manifest_ref:
+                if src_manifest_ref not in qual_cache:
+                    src_json = connection.execute(
+                        text(
+                            "SELECT result_document_json FROM rm_target_root_completion_manifests "
+                            "WHERE manifest_ref = :mref"
+                        ),
+                        {"mref": src_manifest_ref},
+                    ).scalar_one_or_none()
+                    qual_cache[src_manifest_ref] = (
+                        _qualitative_evaluations_by_key(str(src_json))
+                        if isinstance(src_json, str)
+                        else {}
+                    )
+                if src_run_key and src_attempt_key:
                     qual_entry = qual_cache[src_manifest_ref].get((src_run_key, src_attempt_key))
 
         entry: dict[str, object] = {
@@ -739,6 +746,42 @@ def _query_immutable_formal_runs(
         if metrics_dict is not None:
             entry["metrics"] = metrics_dict
         if include_display_fields:
+            raw_tokens_for_eval = (
+                raw_tokens_by_key.get((run_key, attempt_key))
+                if run_key and attempt_key
+                else None
+            )
+            if (
+                raw_tokens_for_eval is None
+                and isinstance(src_manifest_ref, str)
+                and src_manifest_ref
+                and src_run_key
+                and src_attempt_key
+            ):
+                if src_manifest_ref not in src_tokens_cache:
+                    src_raw_text: str | None = None
+                    if manifest_reader is not None:
+                        src_manifest = manifest_reader.query(src_manifest_ref)
+                        if src_manifest is not None:
+                            src_raw_text = _read_immutable_result_asset_text(
+                                manifest_reader, src_manifest
+                            )
+                    if src_raw_text is None:
+                        src_raw_json = connection.execute(
+                            text(
+                                "SELECT result_document_json FROM rm_target_root_completion_manifests "
+                                "WHERE manifest_ref = :mref"
+                            ),
+                            {"mref": src_manifest_ref},
+                        ).scalar_one_or_none()
+                        if isinstance(src_raw_json, str):
+                            src_raw_text = src_raw_json
+                    src_tokens_cache[src_manifest_ref] = _extract_raw_result_metric_tokens(
+                        src_raw_text
+                    )
+                raw_tokens_for_eval = src_tokens_cache[src_manifest_ref].get(
+                    (src_run_key, src_attempt_key)
+                )
             entry["_method_label"] = _resolve_method_label(
                 run_key=run_key,
                 attempt_key=attempt_key,
@@ -751,11 +794,7 @@ def _query_immutable_formal_runs(
             entry["_metrics_pairs"] = _extract_exact_metric_pairs(
                 str(row.metrics_json) if row.metrics_json else None,
                 fallback_dict=metrics_dict,
-                raw_result_tokens=(
-                    raw_tokens_by_key.get((run_key, attempt_key))
-                    if run_key and attempt_key
-                    else None
-                ),
+                raw_result_tokens=raw_tokens_for_eval,
                 max_value_bytes=min(metric_value_max_bytes, 256),
             )
         if isinstance(qual_entry, dict):
@@ -815,7 +854,7 @@ def _extract_non_executed_runs(
     result_document: dict[str, object] | None,
     *,
     reason_cap: int,
-    max_items: int = 10,
+    max_items: int | None = 10,
 ) -> list[dict[str, object]]:
     if not isinstance(result_document, dict):
         return []
@@ -838,7 +877,7 @@ def _extract_non_executed_runs(
             if reason is not None:
                 entry["reason"] = reason
             non_executed.append(entry)
-            if len(non_executed) >= max_items:
+            if max_items is not None and len(non_executed) >= max_items:
                 break
             continue
         raw_evals = item.get("evaluations")
@@ -861,9 +900,9 @@ def _extract_non_executed_runs(
                 if ev_reason is not None:
                     ev_entry["reason"] = ev_reason
                 non_executed.append(ev_entry)
-                if len(non_executed) >= max_items:
+                if max_items is not None and len(non_executed) >= max_items:
                     break
-            if len(non_executed) >= max_items:
+            if max_items is not None and len(non_executed) >= max_items:
                 break
     return non_executed
 
@@ -1380,3 +1419,17 @@ def project_target_result_summaries_for_commits(
             compact=compact,
         )
     return summaries
+
+
+def project_target_outcome_card(*args, **kwargs) -> dict[str, object]:
+    """Convenience re-export of the shared 6-consumer `TargetOutcomeCard` projector."""
+    from meta_research.target_outcome_card import project_target_outcome_card as _project
+
+    return _project(*args, **kwargs)
+
+
+def project_target_outcome_cards(*args, **kwargs) -> list[dict[str, object]]:
+    """Convenience re-export of the shared batch `TargetOutcomeCard` projector."""
+    from meta_research.target_outcome_card import project_target_outcome_cards as _project_many
+
+    return _project_many(*args, **kwargs)

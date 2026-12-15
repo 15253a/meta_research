@@ -258,6 +258,10 @@ def read_human_interaction(
                     version_ref=version_ref,
                 )
             )
+            from meta_research.work_materials import project_agent_guidance_materials
+
+            with human_collaboration._database.read() as connection:
+                value = project_agent_guidance_materials(connection, quest_ref, value)
             value["treatments_reader"] = _human_reader(
                 {
                     "entry_kind": "treatments",
@@ -620,6 +624,11 @@ def read_human_interaction(
             }
 
         if entry_kind == "materials":
+            from meta_research.work_materials import MATERIAL_KEY_RE, quest_material_aliases, resolve_quest_material_ref
+
+            with human_collaboration._database.read() as connection:
+                material_entries = quest_material_aliases(connection, quest_ref, visible_only=False)
+            alias_by_ref = {entry.reference_ref: entry.material_key for entry in material_entries}
             if reference_ref is None:
                 offset_val = int(decoded_cursor["offset"]) if decoded_cursor else 0
                 page = human_collaboration.discover_work_materials(
@@ -630,9 +639,12 @@ def read_human_interaction(
                 items = []
                 for ref in page["references"]:
                     src = ref["source"]
+                    raw_ref = str(ref["reference_ref"])
+                    public_ref = alias_by_ref.get(raw_ref) or str(ref.get("material_key") or raw_ref)
                     items.append(
                         {
-                            "reference_ref": ref["reference_ref"],
+                            "reference_ref": public_ref,
+                            "material_key": public_ref,
                             "kind": src.get("kind"),
                             "path": src.get("absolute_path"),
                             "description": ref["description"],
@@ -641,7 +653,7 @@ def read_human_interaction(
                             "reader": _human_reader(
                                 {
                                     "entry_kind": "materials",
-                                    "reference_ref": ref["reference_ref"],
+                                    "reference_ref": public_ref,
                                 },
                                 None,
                             ),
@@ -663,17 +675,27 @@ def read_human_interaction(
                     "items": items,
                     "next_cursor": next_cursor,
                 }
+            internal_ref = reference_ref
+            if MATERIAL_KEY_RE.fullmatch(reference_ref):
+                with human_collaboration._database.read() as connection:
+                    matched_entry = resolve_quest_material_ref(
+                        connection, quest_ref, reference_ref, require_visible=True, allow_internal=False
+                    )
+                if matched_entry is None:
+                    raise OwnerConflict("material_not_visible")
+                internal_ref = matched_entry.reference_ref
+            public_ref = alias_by_ref.get(internal_ref, reference_ref)
             mat_path = "" if material_path is None else str(material_path)
             mat_path_hash = canonical_hash({"path": mat_path})
             if cursor is not None:
                 if (
-                    decoded_cursor.get("reference_ref") != reference_ref
+                    decoded_cursor.get("reference_ref") not in {reference_ref, public_ref, internal_ref}
                     or decoded_cursor.get("path_hash") != mat_path_hash
                     or not isinstance(decoded_cursor.get("material_cursor"), str)
                 ):
                     raise OwnerConflict("research_help_cursor_invalid")
                 result = human_collaboration.discover_work_materials(
-                    reference_ref=reference_ref,
+                    reference_ref=internal_ref,
                     path=mat_path,
                     cursor=str(decoded_cursor["material_cursor"]),
                     limit=limit,
@@ -686,7 +708,7 @@ def read_human_interaction(
                 or "byte_limit" in arguments
             ):
                 result = human_collaboration.read_work_material(
-                    reference_ref=reference_ref,
+                    reference_ref=internal_ref,
                     path=mat_path,
                     observation_ref=observation_ref,
                     offset=byte_offset,
@@ -697,7 +719,7 @@ def read_human_interaction(
             else:
                 try:
                     result = human_collaboration.read_work_material(
-                        reference_ref=reference_ref,
+                        reference_ref=internal_ref,
                         path=mat_path,
                         offset=byte_offset,
                         max_bytes=byte_limit,
@@ -709,7 +731,7 @@ def read_human_interaction(
                     if error.code != "material_file_required":
                         raise
                     result = human_collaboration.discover_work_materials(
-                        reference_ref=reference_ref,
+                        reference_ref=internal_ref,
                         path=mat_path,
                         limit=limit,
                         context=context,
@@ -721,7 +743,7 @@ def read_human_interaction(
                     obs = entry.get("observation")
                     entry_reader_args: dict[str, object] = {
                         "entry_kind": "materials",
-                        "reference_ref": reference_ref,
+                        "reference_ref": public_ref,
                         "path": entry.get("path", ""),
                     }
                     if entry.get("kind") == "file" and isinstance(obs, dict) and isinstance(obs.get("observation_ref"), str):
@@ -738,7 +760,7 @@ def read_human_interaction(
                         query_revision="materials",
                         extra={
                             "entry_kind": "materials",
-                            "reference_ref": reference_ref,
+                            "reference_ref": public_ref,
                             "path_hash": mat_path_hash,
                             "material_cursor": str(result["next_cursor"]),
                         },
@@ -748,17 +770,21 @@ def read_human_interaction(
                 )
                 return {
                     **result,
+                    "reference_ref": public_ref,
+                    "material_key": public_ref,
                     "entries": entries,
                     "entry_kind": "materials",
                     "quest_ref": quest_ref,
-                    "source_ref": reference_ref,
+                    "source_ref": public_ref,
                     "next_cursor": next_cursor,
                 }
             return {
                 **result,
+                "reference_ref": public_ref,
+                "material_key": public_ref,
                 "entry_kind": "materials",
                 "quest_ref": quest_ref,
-                "source_ref": reference_ref,
+                "source_ref": public_ref,
                 "offset_unit": "bytes",
             }
 

@@ -13,6 +13,7 @@ from meta_research.owners.common import (
     OwnerConflict,
     canonical_hash,
     canonical_json,
+    deterministic_short_ref,
 )
 from meta_research.owners.research_graph import (
     EvidenceReuseLeaf,
@@ -255,7 +256,7 @@ def verify_plan_evidence_catalog_current_in_transaction(
             or not isinstance(manifest_hash, str)
             or not manifest_hash
             or evidence_ref
-            != "evidence_" + canonical_hash({"target_commit_ref": commit_ref})[:32]
+            != deterministic_short_ref("evidence", {"target_commit_ref": commit_ref})
         ):
             raise OwnerConflict("plan_evidence_catalog_invalid")
         target_bindings.append(
@@ -483,9 +484,8 @@ class TargetCommitEvidenceCatalog(TargetCommitEvidenceAuthority):
                 or role.asset_receipt != asset.receipt
             ):
                 raise OwnerConflict("target_commit_evidence_binding_invalid")
-            evidence_ref = (
-                "evidence_"
-                + canonical_hash({"target_commit_ref": commit.commit_ref})[:32]
+            evidence_ref = deterministic_short_ref(
+                "evidence", {"target_commit_ref": commit.commit_ref}
             )
             candidate = {
                 "schema_ref": EVIDENCE_REF_SCHEMA_REF,

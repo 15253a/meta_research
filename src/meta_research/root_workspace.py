@@ -626,6 +626,11 @@ class RootWorkspaces:
                 ).scalar_one_or_none()
             if quest_ref is None and init_id is None:
                 return {"items": (), "total_count": 0, "offset": offset, "limit": limit, "next_offset": None}
+            from meta_research.work_materials import scope_material_alias_map
+
+            alias_map = scope_material_alias_map(
+                connection, quest_ref=quest_ref, initialization_id=init_id
+            )
             params = {"quest": quest_ref, "init": init_id, "limit": limit + 1, "offset": offset}
             total_count = int(
                 connection.execute(
@@ -650,8 +655,9 @@ class RootWorkspaces:
             seen.add(row.reference_ref)
             selection = json.loads(row.selection_json)
             command = json.loads(row.command_json)
+            public_ref = alias_map.get(str(row.reference_ref), str(row.reference_ref))
             entry: dict[str, object] = {
-                "reference_ref": row.reference_ref,
+                "reference_ref": public_ref,
                 "absolute_path": selection["absolute_path"],
                 "kind": selection["kind"],
                 "access": "read_only",

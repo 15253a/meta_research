@@ -961,64 +961,38 @@ def _build_materials(
     *,
     quest_ref: str,
 ) -> dict[str, object]:
+    from pathlib import Path
+    from meta_research.work_materials import quest_material_aliases
+
     next_reader = {
         "operation_id": "human_interaction.read",
         "arguments": {"entry_kind": "materials", "limit": 12},
     }
     if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
         return {"count": 0, "pointers": [], "next_reader": next_reader}
-    quest_clauses = [
-        "json_extract(s.receiver_json,'$.quest_ref')=:quest",
-        "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root WHERE json_extract(root.value,'$.quest_ref')=:quest)",
-    ]
-    if "rg_quests" in tables:
-        quest_clauses.append(
-            "(s.anchor_kind='creation' AND EXISTS (SELECT 1 FROM rg_quests q WHERE q.initialization_id=s.anchor_ref AND q.quest_ref=:quest))"
-        )
-        req_clauses = [
-            "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root JOIN rg_quests q ON q.initialization_id=json_extract(root.value,'$.initialization_id') WHERE q.quest_ref=:quest)"
-        ]
-        if {"ar_deepfetch_runs", "hc_deepfetch_requests"} <= tables:
-            req_clauses.append(
-                "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root JOIN ar_deepfetch_runs dr ON dr.run_ref=json_extract(root.value,'$.work_ref') JOIN hc_deepfetch_requests d ON d.request_ref=dr.request_ref JOIN rg_quests q ON q.initialization_id=d.initialization_id WHERE q.quest_ref=:quest)"
-            )
-        quest_clauses.append(f"(s.anchor_kind IN ('request','acquired') AND ({' OR '.join(req_clauses)}))")
-    rows = conn.execute(
-        text(
-            "SELECT r.reference_ref, r.selection_json, s.command_json "
-            "FROM hc_work_material_references r "
-            "JOIN hc_work_material_submissions s USING(submission_ref) "
-            "WHERE s.state='ready' AND r.visible_to_agents=1 AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
-            "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') "
-            f"AND ({' OR '.join(quest_clauses)}) "
-            "ORDER BY s.created_at DESC, r.ordinal ASC, r.reference_ref ASC"
-        ),
-        {"quest": quest_ref},
-    ).all()
+    visible_entries = quest_material_aliases(conn, quest_ref, visible_only=True)
     pointers: list[dict[str, object]] = []
-    for row in rows[:2]:
-        sel = _loads(row.selection_json)
-        cmd = _loads(row.command_json)
-        ref = str(row.reference_ref)
-        kind = str(sel.get("kind") or "material")
-        path = str(sel.get("absolute_path") or ref)
-        desc = str(cmd.get("description") or "").strip()
-        label = _trim(path.rsplit("/", 1)[-1] or path, 44)
+    for entry in reversed(visible_entries[-2:]):
+        alias = entry.material_key
+        kind = str(entry.selection.get("kind") or "material")
+        path = str(entry.selection.get("absolute_path") or alias)
+        desc = entry.description
+        label = _trim(Path(path).name or path, 44)
         one_line = _trim(f"[{kind}] {desc or path}", 72)
         pointers.append(
             {
-                "ref": ref,
+                "ref": alias,
                 "label": label,
                 "status": kind,
                 "one_line": one_line,
                 "reader": {
                     "operation_id": "human_interaction.read",
-                    "arguments": {"entry_kind": "materials", "reference_ref": ref},
+                    "arguments": {"entry_kind": "materials", "reference_ref": alias},
                 },
             }
         )
     return {
-        "count": len(rows),
+        "count": len(visible_entries),
         "pointers": pointers,
         "next_reader": next_reader,
     }

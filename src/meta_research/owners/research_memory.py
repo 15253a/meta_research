@@ -81,6 +81,7 @@ from meta_research.owners.common import (
     canonical_json,
     decoded_object,
     new_ref,
+    short_ref_from_hash,
 )
 from meta_research.owners.human_requests import (
     HumanRequestOwnerInterface,
@@ -7917,7 +7918,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         if proposal.get("question") != question:
             raise OwnerConflict("autonomous_question_scope_invalid")
         proposal_hash = canonical_hash(proposal)
-        proposal_ref = f"autonomous_question_proposal_{proposal_hash[:32]}"
+        proposal_ref = short_ref_from_hash("autonomous_question_proposal", proposal_hash)
         request = {
             "reasoning_checkpoint_ref": candidate.checkpoint_ref,
             "reasoning_checkpoint_hash": candidate.checkpoint_hash,
@@ -8444,7 +8445,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             transition = candidate_completion
         if not isinstance(transition, dict):
             raise OwnerConflict("reasoning_transition_invalid")
-        transition_ref = f"reasoning_transition_{transition_hash[:32]}"
+        transition_ref = short_ref_from_hash("reasoning_transition", transition_hash)
         payload = {
             "schema_ref": REASONING_ATTEMPT_EXECUTION_SCHEMA,
             "outcome": outcome,
@@ -8825,9 +8826,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         summary_hash = canonical_hash(summary_document)
         papers_hash = canonical_hash(papers_document)
         fulltexts_hash = canonical_hash(fulltexts_document)
-        summary_ref = f"literature_summary_{summary_hash[:32]}"
-        papers_ref = f"papers_ledger_{papers_hash[:32]}"
-        fulltexts_ref = f"fulltexts_{fulltexts_hash[:32]}"
+        summary_ref = short_ref_from_hash("literature_summary", summary_hash)
+        papers_ref = short_ref_from_hash("papers_ledger", papers_hash)
+        fulltexts_ref = short_ref_from_hash("fulltexts", fulltexts_hash)
         summary_path = self._store_literature_object(
             "summary", summary_hash, canonical_json(summary_document)
         )
@@ -13365,7 +13366,7 @@ def _verify_reasoning_payload(
         or scientific_outcome.get("foreground_epoch")
         != int(row.foreground_epoch)
         or row.transition_ref
-        != f"reasoning_transition_{row.transition_hash[:32]}"
+        != short_ref_from_hash("reasoning_transition", row.transition_hash)
         or row.execution_receipt_kind
         != REASONING_ATTEMPT_EXECUTION_RECEIPT_KIND
     ):
@@ -14281,7 +14282,7 @@ def _accepted_autonomous_question_content(
             subject_ref=row.literature_snapshot_ref,
             payload_hash=row.literature_snapshot_receipt_hash,
         ),
-        proposal_ref=f"autonomous_question_proposal_{row.proposal_hash[:32]}",
+        proposal_ref=short_ref_from_hash("autonomous_question_proposal", row.proposal_hash),
         proposal_hash=row.proposal_hash,
         proposal=proposal,
         content_ref=row.content_ref,

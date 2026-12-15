@@ -2,12 +2,12 @@
 from sqlalchemy import text
 from meta_research.content_selection import ContentSelection
 from meta_research.dataset_contract import dataset_asset_binding
-from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.owners.common import OwnerConflict, deterministic_short_ref
 
 
 def content_selection_ref(selection):
     value = selection.as_dict() if isinstance(selection, ContentSelection) else ContentSelection.from_dict(selection).as_dict()
-    return "content_selection_" + canonical_hash(value)
+    return deterministic_short_ref("content_selection", value)
 
 
 def selection_readers(record, source_ref):

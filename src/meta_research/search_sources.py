@@ -25,7 +25,7 @@ from meta_research.external_mcp import (
     ExternalMcpServiceConfig,
     parse_connection,
 )
-from meta_research.owners.common import canonical_hash, canonical_json
+from meta_research.owners.common import canonical_hash, canonical_json, new_ref
 from meta_research.external_mcp_client import ExternalMcpClientError
 from meta_research.provider_supervisor import SupervisorFileLock, ensure_transport_key
 
@@ -684,7 +684,7 @@ class SearchSourceRegistry:
             if previous_row is not None and previous_row["document"] == document:
                 version = previous_row["version"]
             else:
-                source_id = source_id or "src_" + secrets.token_hex(12)
+                source_id = source_id or new_ref("src")
                 version = 1 if previous_row is None else previous_row["version"] + 1
                 db.execute("INSERT INTO versions VALUES (?,?,?,?)", (source_id, version, token, document))
                 db.execute("INSERT INTO heads VALUES (?,?) ON CONFLICT(source_id) DO UPDATE SET version=excluded.version",
@@ -699,7 +699,7 @@ class SearchSourceRegistry:
         with self._transaction() as db:
             _, previous = self._editable(db, source_id, expected_version)
             source = _parse_form(form, previous)
-        report = {"test_ref": "test_" + secrets.token_hex(16),
+        report = {"test_ref": new_ref("test"),
             "configuration_token": self._token(_source_document(source)), "tested_at": _now(),
             "capabilities": {name: {"status": "unverified", "reason": "not_probed"} for name in _CAPABILITIES},
             "tools": [], "result_count": None}
@@ -867,7 +867,7 @@ class SearchSourceRegistry:
                         and existing_decl.get("run_ref") == run_ref
                         and existing_decl.get("basis") == basis.as_dict()
                     ):
-                        manifest_ref = "manifest_" + secrets.token_hex(16)
+                        manifest_ref = new_ref("manifest")
                         db.execute(
                             "UPDATE manifests SET manifest_ref=?, declaration=?, document=NULL WHERE run_ref=?",
                             (manifest_ref, canonical_json(declaration), run_ref),
@@ -881,7 +881,7 @@ class SearchSourceRegistry:
             else:
                 if recovery:
                     raise SearchSourceError("source_manifest_missing")
-                manifest_ref = "manifest_" + secrets.token_hex(16)
+                manifest_ref = new_ref("manifest")
                 db.execute("INSERT INTO manifests VALUES (?,?,?,NULL)", (run_ref, manifest_ref, canonical_json(declaration)))
             versions = [self._version(db, ref.source_id, ref.source_version) for ref in basis.sources]
             sources = [self._view(db, version) for version in versions]

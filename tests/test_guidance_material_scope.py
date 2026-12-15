@@ -38,12 +38,12 @@ def test_confirmed_material_scope_is_readable_and_retained_without_rebinding_the
                 assert provenance["preserve_conditions"] == []
                 assert reference["receiver"] == receiver
                 listed = _accepted(_call(self.runtime, channel, "human_interaction.read", entry_kind="materials"))
-                item = next(entry for entry in listed["items"] if entry["reference_ref"] == reference["reference_ref"])
+                item = next(entry for entry in listed["items"] if entry["reference_ref"] == "M1")
                 assert item["source_guidance"] == provenance
                 read_mat = _accepted(_call(self.runtime, channel, "human_interaction.read",
-                    entry_kind="materials", reference_ref=reference["reference_ref"], path=""))
+                    entry_kind="materials", reference_ref="M1", path=""))
                 assert read_mat["text"] == "Reported observation requiring independent calibration.\n"
-                observed.update(reference=reference["reference_ref"],
+                observed.update(reference="M1",
                     provenance=provenance, receiver=receiver)
             return super().generate_draft(request)
 

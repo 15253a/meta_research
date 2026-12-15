@@ -179,7 +179,8 @@ def _insert(connection, table, values):
 
 
 def _ref(kind, *parts):
-    return kind + '_' + canonical_hash(list(parts))[:32]
+    from meta_research.owners.common import deterministic_short_ref
+    return deterministic_short_ref(kind, list(parts))
 
 
 def _receipt(kind, subject_ref, bindings):

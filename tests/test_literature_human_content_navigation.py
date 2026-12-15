@@ -109,7 +109,8 @@ def test_human_guidance_work_material_is_reachable_from_history(tmp_path):
         channel = _channel(runtime, _external_context(_scope(runtime, quest_ref=q.quest_ref)))
         listing = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials"))
         ref = listing["items"][0]["reference_ref"]
-        assert ref == accepted["work_materials"][0]["references"][0]["reference_ref"]
+        assert ref == "M1"
+        assert accepted["work_materials"][0]["references"][0]["reference_ref"].startswith("material:")
         directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=ref))
         assert [entry["path"] for entry in directory["entries"]] == ["raw.txt"]
         read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=ref,

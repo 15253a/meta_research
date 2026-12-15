@@ -13,6 +13,7 @@ from meta_research.owners.common import (
     canonical_hash,
     canonical_json,
     decoded_object,
+    deterministic_short_ref,
     new_ref,
 )
 from meta_research.quest_goal import (
@@ -89,13 +90,41 @@ def completion_condition_source(connection, reasoning) -> dict[str, str]:
 
 
 def initial_goal_revision_ref(row) -> str:
-    return "quest_goal_revision_" + canonical_hash(
+    return deterministic_short_ref(
+        "goal_rev",
         {
             "quest_ref": row.quest_ref,
             "draft_revision": int(row.draft_revision),
             "draft_hash": row.draft_hash,
-        }
-    )[:32]
+        },
+    )
+
+
+def evolved_goal_revision_ref(
+    *,
+    quest_ref: str,
+    parent_ref: str,
+    sequence: int,
+    decision_hash: str,
+    author_hash: str,
+) -> str:
+    return deterministic_short_ref(
+        "goal_rev",
+        {
+            "quest_ref": quest_ref,
+            "parent_ref": parent_ref,
+            "sequence": int(sequence),
+            "decision_hash": decision_hash,
+            "author_hash": author_hash,
+        },
+    )
+
+
+def _goal_work_intent_ref(revision_ref: str, work_ref: str) -> str:
+    return deterministic_short_ref(
+        "goal_work_intent",
+        {"revision_ref": revision_ref, "work_ref": work_ref},
+    )
 
 
 def initial_goal_binding(row) -> dict[str, object]:
@@ -349,15 +378,13 @@ def verify_goal_revision_ancestry_in_transaction(
             {"quest_ref": quest_ref, "sequence": int(row.sequence) - 1},
         ).first()
         expected_parent = None if parent is None else parent.revision_ref
-    expected_ref = "quest_goal_revision_" + canonical_hash(
-        {
-            "quest_ref": quest_ref,
-            "parent_ref": row.parent_ref,
-            "sequence": int(row.sequence),
-            "decision_hash": canonical_hash(decision.as_dict()),
-            "author_hash": canonical_hash(author.as_dict()),
-        }
-    )[:48]
+    expected_ref = evolved_goal_revision_ref(
+        quest_ref=str(quest_ref),
+        parent_ref=str(row.parent_ref),
+        sequence=int(row.sequence),
+        decision_hash=canonical_hash(decision.as_dict()),
+        author_hash=canonical_hash(author.as_dict()),
+    )
     if (
         expected_parent is None
         or row.parent_ref != expected_parent
@@ -697,15 +724,52 @@ class QuestGoalOwnerMixin:
             author_document = author.as_dict()
             author_hash = canonical_hash(author_document)
             cause_hash = canonical_hash(cause)
-            revision_ref = "quest_goal_revision_" + canonical_hash(
-                {
-                    "quest_ref": quest_ref,
-                    "parent_ref": head.current_revision_ref,
-                    "sequence": sequence,
-                    "decision_hash": decision_hash,
-                    "author_hash": author_hash,
-                }
-            )[:48]
+            revision_ref = evolved_goal_revision_ref(
+                quest_ref=quest_ref,
+                parent_ref=str(head.current_revision_ref),
+                sequence=sequence,
+                decision_hash=decision_hash,
+                author_hash=author_hash,
+            )
+            quest_cols = {
+                str(r[1])
+                for r in connection.execute(text("PRAGMA table_info(rg_quests)")).all()
+            }
+            if "initial_goal_revision_ref" in quest_cols:
+                colliding_init = connection.execute(
+                    text(
+                        "SELECT quest_ref FROM rg_quests "
+                        "WHERE initial_goal_revision_ref=:ref LIMIT 1"
+                    ),
+                    {"ref": revision_ref},
+                ).first()
+                if colliding_init is not None:
+                    raise InvariantViolation(
+                        "invariant.violated",
+                        detail_kind="corrupt_ledger",
+                        message="Evolved goal revision short ref collides with initial goal revision.",
+                    )
+            else:
+                quest_row = connection.execute(
+                    text("SELECT quest_ref, draft_revision, draft_hash FROM rg_quests WHERE quest_ref=:quest_ref"),
+                    {"quest_ref": quest_ref},
+                ).first()
+                if quest_row is not None and revision_ref == initial_goal_revision_ref(quest_row):
+                    raise InvariantViolation(
+                        "invariant.violated",
+                        detail_kind="corrupt_ledger",
+                        message="Evolved goal revision short ref collides with initial goal revision.",
+                    )
+            existing_rev = connection.execute(
+                text("SELECT quest_ref, sequence, decision_hash, author_hash FROM rg_quest_goal_revisions WHERE revision_ref=:ref"),
+                {"ref": revision_ref},
+            ).first()
+            if existing_rev is not None:
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="Evolved goal revision short ref collision detected.",
+                )
             receipt_ref = new_ref("rg_goal_receipt")
             receipt = _goal_receipt(
                 receipt_ref=receipt_ref,
@@ -759,9 +823,7 @@ class QuestGoalOwnerMixin:
                 )
             for item in expanded_decision.arrangements:
                 item_document = item.as_dict()
-                intent_ref = "goal_work_intent_" + canonical_hash(
-                    {"revision_ref": revision_ref, "work_ref": item.work.work_ref}
-                )[:48]
+                intent_ref = _goal_work_intent_ref(revision_ref, item.work.work_ref)
                 connection.execute(
                     text(
                         "INSERT INTO rg_goal_work_intents "
@@ -812,13 +874,9 @@ class QuestGoalOwnerMixin:
                     "basis_ref": current_work["basis_ref"],
                     "intents": [
                         {
-                            "intent_ref": "goal_work_intent_"
-                            + canonical_hash(
-                                {
-                                    "revision_ref": revision_ref,
-                                    "work_ref": item.work.work_ref,
-                                }
-                            )[:48],
+                            "intent_ref": _goal_work_intent_ref(
+                                revision_ref, item.work.work_ref
+                            ),
                             "decision": item.as_dict(),
                             "actual_status": "pending"
                             if item.kind in {"stop", "do_not_start"}
@@ -1080,7 +1138,7 @@ class QuestGoalOwnerMixin:
         ).all()
         clauses = [_condition_public(row) for row in rows]
         core = {"runtime_conditions": runtime, "enduring": clauses}
-        return {**core, "basis_ref": "goal_conditions_" + canonical_hash(core)[:40]}
+        return {**core, "basis_ref": deterministic_short_ref("goal_conditions", core)}
 
     def _quest_goal_work_in_transaction(
         self, connection, *, quest_ref: str, author: ResearchRoot
@@ -1471,7 +1529,7 @@ class QuestGoalOwnerMixin:
                 "start": start,
                 "end": end,
             }
-            condition_ref = "goal_condition_" + canonical_hash(condition_identity)[:48]
+            condition_ref = deterministic_short_ref("goal_condition", condition_identity)
             if condition_ref in {item["condition_ref"] for item in result}:
                 raise OwnerConflict("goal_condition_duplicate")
             source_document = {
