@@ -96,6 +96,8 @@ class ResearchCandidatePromotionInterface(Protocol):
         quest_ref: str,
     ) -> dict[str, object] | None: ...
 
+    def process_pending_candidate_promotions_once(self) -> bool: ...
+
 
 class ResearchCandidatePromotionMixin:
     def reconcile_candidate_promote(
@@ -121,16 +123,106 @@ class ResearchCandidatePromotionMixin:
         status = str(row.status)
         if status == "applied":
             return {"status": "applied", "result": json.loads(str(row.result_json))}
+        try:
+            in_progress_meta = json.loads(str(row.result_json))
+        except ValueError:
+            in_progress_meta = {}
+        if isinstance(in_progress_meta, dict) and in_progress_meta.get("recovery_exhausted") is True:
+            return {
+                "status": "failed",
+                "result": {
+                    "commit_ref": str(row.commit_ref),
+                    "recovery_exhausted": True,
+                    "message": (
+                        "Background candidate promotion recovery reached the retry limit; "
+                        "human intervention required."
+                    ),
+                },
+            }
         return {
             "status": "in_progress",
             "result": {
                 "commit_ref": str(row.commit_ref),
                 "message": (
-                    "Promotion was interrupted while in progress; retry with the exact same "
-                    "effect_id and arguments to complete idempotently."
+                    "Promotion was interrupted while in progress; background recovery or "
+                    "exact idempotent replay will complete it."
                 ),
             },
         }
+
+    def process_pending_candidate_promotions_once(self) -> bool:
+        """Complete interrupted ``in_progress`` candidate promotions in the background.
+
+        Reuses the frozen ``candidate_ids``, ``notes``, and original ``idempotency_key``
+        WITHOUT checking any retired Attempt Fence. Applies exponential backoff (5-60s)
+        up to 10 attempts before marking ``recovery_exhausted`` for HUMAN_INTERVENE.
+        """
+        now = time.time()
+        with self._database.read() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT idempotency_key, quest_ref, commit_ref, request_hash, result_json "
+                    "FROM rg_candidate_promote_commands "
+                    "WHERE status = 'in_progress' "
+                    "AND COALESCE(json_extract(result_json, '$.recovery_exhausted'), 0) != 1 "
+                    "AND COALESCE(json_extract(result_json, '$.next_retry_at'), 0.0) <= :now "
+                    "ORDER BY recorded_at ASC LIMIT 8"
+                ),
+                {"now": now},
+            ).fetchall()
+        for row in rows:
+            try:
+                meta = json.loads(str(row.result_json))
+            except ValueError:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("recovery_exhausted") is True:
+                continue
+            candidate_ids = meta.get("candidate_ids")
+            if not isinstance(candidate_ids, list) or not candidate_ids:
+                continue
+            next_retry_at = float(meta.get("next_retry_at") or 0.0)
+            if next_retry_at > now:
+                continue
+            notes_value = str(meta.get("notes") or "")
+            attempts = int(meta.get("recovery_attempts") or 0)
+            try:
+                self.promote_target_candidates(
+                    commit_ref=str(row.commit_ref),
+                    candidate_ids=candidate_ids,
+                    quest_ref=str(row.quest_ref),
+                    idempotency_key=str(row.idempotency_key),
+                    notes=notes_value,
+                    effect_scope=None,
+                )
+                return True
+            except Exception as exc:
+                attempts += 1
+                exhausted = attempts >= 10
+                delay = min(60.0, 5.0 * (2 ** max(0, attempts - 1)))
+                updated_meta = {
+                    **meta,
+                    "recovery_attempts": attempts,
+                    "next_retry_at": now + delay,
+                    "recovery_exhausted": exhausted,
+                    "last_error_type": type(exc).__name__,
+                }
+                with self._database.fenced_write() as connection:
+                    connection.execute(
+                        text(
+                            "UPDATE rg_candidate_promote_commands "
+                            "SET result_json = :result_json, recorded_at = :recorded_at "
+                            "WHERE idempotency_key = :key AND status = 'in_progress'"
+                        ),
+                        {
+                            "key": str(row.idempotency_key),
+                            "result_json": canonical_json(updated_meta),
+                            "recorded_at": now,
+                        },
+                    )
+                return True
+        return False
 
     def promote_target_candidates(
         self,
@@ -216,6 +308,25 @@ class ResearchCandidatePromotionMixin:
                     )
                 if str(existing_cmd.status) == "applied":
                     return json.loads(str(existing_cmd.result_json))
+                try:
+                    existing_meta = json.loads(str(existing_cmd.result_json))
+                except ValueError:
+                    existing_meta = {}
+                if (
+                    isinstance(existing_meta, dict)
+                    and existing_meta.get("recovery_exhausted") is True
+                ):
+                    raise OwnerConflict(
+                        "candidate_promote_recovery_exhausted",
+                        details={
+                            "commit_ref": commit_ref,
+                            "recovery_exhausted": True,
+                            "message": (
+                                "Background candidate promotion recovery reached the retry limit; "
+                                "human intervention is required."
+                            ),
+                        },
+                    )
 
             # 2. Full upfront read-only validation BEFORE any DB mutation.
             with self._database.read() as connection:
@@ -469,17 +580,27 @@ class ResearchCandidatePromotionMixin:
                         if str(raced.status) == "applied":
                             return json.loads(str(raced.result_json))
                     else:
+                        in_progress_payload = canonical_json(
+                            {
+                                "candidate_ids": normalized_ids,
+                                "notes": normalized_notes,
+                                "recovery_attempts": 0,
+                                "next_retry_at": 0.0,
+                                "recovery_exhausted": False,
+                            }
+                        )
                         connection.execute(
                             text(
                                 "INSERT INTO rg_candidate_promote_commands "
                                 "(idempotency_key, quest_ref, commit_ref, request_hash, status, result_json, recorded_at) "
-                                "VALUES (:key, :quest, :commit, :req_hash, 'in_progress', '{}', :recorded_at)"
+                                "VALUES (:key, :quest, :commit, :req_hash, 'in_progress', :result_json, :recorded_at)"
                             ),
                             {
                                 "key": idempotency_key,
                                 "quest": quest_ref,
                                 "commit": commit_ref,
                                 "req_hash": request_hash,
+                                "result_json": in_progress_payload,
                                 "recorded_at": time.time(),
                             },
                         )
@@ -505,17 +626,32 @@ class ResearchCandidatePromotionMixin:
                     normalized_sel_dicts = pre["normalized_sel_dicts"]
                     selection = cand["selection"]
 
-                    # Reuse existing parent dataset_ref in current Quest for same semantic_key.
+                    # Recover own dataset creation vs pre-existing parent reuse deterministically.
+                    ds_reg_key = sub_key(cid, "ds-reg")
                     with self._database.read() as connection:
-                        parent_row = connection.execute(
+                        own_ds_cmd = connection.execute(
                             text(
-                                "SELECT dataset_ref FROM rg_datasets "
-                                "WHERE semantic_key = :sk AND origin_quest_ref = :quest "
-                                "ORDER BY accepted_at ASC, dataset_ref ASC LIMIT 1"
+                                "SELECT result_ref FROM rg_dataset_commands "
+                                "WHERE idempotency_key = :key AND operation = 'register'"
                             ),
-                            {"sk": sk, "quest": quest_ref},
+                            {"key": ds_reg_key},
                         ).first()
-                    if parent_row is not None:
+                        parent_row = (
+                            None
+                            if own_ds_cmd is not None
+                            else connection.execute(
+                                text(
+                                    "SELECT dataset_ref FROM rg_datasets "
+                                    "WHERE semantic_key = :sk AND origin_quest_ref = :quest "
+                                    "ORDER BY accepted_at ASC, dataset_ref ASC LIMIT 1"
+                                ),
+                                {"sk": sk, "quest": quest_ref},
+                            ).first()
+                        )
+                    if own_ds_cmd is not None:
+                        dataset_ref = str(own_ds_cmd.result_ref)
+                        reused_parent = False
+                    elif parent_row is not None:
                         dataset_ref = str(parent_row.dataset_ref)
                         reused_parent = True
                     else:
@@ -531,30 +667,45 @@ class ResearchCandidatePromotionMixin:
                             },
                             notes=normalized_notes,
                             quest_ref=quest_ref,
-                            idempotency_key=sub_key(cid, "ds-reg"),
+                            idempotency_key=ds_reg_key,
                             effect_scope=effect_scope,
                         )
                         dataset_ref = str(reg_ds["dataset_ref"])
                         reused_parent = False
 
+                    ds_ver_key = sub_key(cid, "ds-ver")
                     matched_version_ref: str | None = None
                     with self._database.read() as connection:
-                        ver_rows = connection.execute(
+                        own_ver_cmd = connection.execute(
                             text(
-                                "SELECT dataset_version_ref, payload_json FROM rg_dataset_versions "
-                                "WHERE dataset_ref = :ds AND origin_quest_ref = :quest "
-                                "ORDER BY accepted_at ASC, dataset_version_ref ASC"
+                                "SELECT result_ref FROM rg_dataset_commands "
+                                "WHERE idempotency_key = :key AND operation = 'register_version'"
                             ),
-                            {"ds": dataset_ref, "quest": quest_ref},
-                        ).all()
-                    for vrow in ver_rows:
-                        try:
-                            vpayload = json.loads(str(vrow.payload_json))
-                        except (TypeError, ValueError):
-                            continue
-                        if vpayload.get("selections") == normalized_sel_dicts:
-                            matched_version_ref = str(vrow.dataset_version_ref)
-                            break
+                            {"key": ds_ver_key},
+                        ).first()
+                        ver_rows = (
+                            ()
+                            if own_ver_cmd is not None
+                            else connection.execute(
+                                text(
+                                    "SELECT dataset_version_ref, payload_json FROM rg_dataset_versions "
+                                    "WHERE dataset_ref = :ds AND origin_quest_ref = :quest "
+                                    "ORDER BY accepted_at ASC, dataset_version_ref ASC"
+                                ),
+                                {"ds": dataset_ref, "quest": quest_ref},
+                            ).all()
+                        )
+                    if own_ver_cmd is not None:
+                        matched_version_ref = str(own_ver_cmd.result_ref)
+                    else:
+                        for vrow in ver_rows:
+                            try:
+                                vpayload = json.loads(str(vrow.payload_json))
+                            except (TypeError, ValueError):
+                                continue
+                            if vpayload.get("selections") == normalized_sel_dicts:
+                                matched_version_ref = str(vrow.dataset_version_ref)
+                                break
 
                     if matched_version_ref is not None:
                         dataset_version_ref = matched_version_ref
@@ -575,7 +726,7 @@ class ResearchCandidatePromotionMixin:
                             },
                             notes=normalized_notes,
                             quest_ref=quest_ref,
-                            idempotency_key=sub_key(cid, "ds-ver"),
+                            idempotency_key=ds_ver_key,
                             effect_scope=effect_scope,
                         )
                         dataset_version_ref = str(reg_ver["dataset_version_ref"])
@@ -615,51 +766,67 @@ class ResearchCandidatePromotionMixin:
                     env_source = str(pre["env_source"])
                     selection = cand["selection"]
 
+                    env_reg_key = sub_key(cid, "env-reg")
                     matched_env_ref: str | None = None
                     prior_env_ref: str | None = None
                     with self._database.read() as connection:
-                        env_rows = connection.execute(
+                        own_env_cmd = connection.execute(
                             text(
-                                "SELECT environment_ref, payload_json FROM rg_environments "
-                                "WHERE semantic_key = :sk AND origin_quest_ref = :quest "
-                                "ORDER BY accepted_at ASC, environment_ref ASC"
+                                "SELECT result_ref FROM rg_environment_commands "
+                                "WHERE idempotency_key = :key AND operation = 'register'"
                             ),
-                            {"sk": sk, "quest": quest_ref},
-                        ).all()
-                    for erow in env_rows:
-                        prior_env_ref = str(erow.environment_ref)
-                        try:
-                            epayload = json.loads(str(erow.payload_json))
-                        except (TypeError, ValueError):
-                            continue
-                        if epayload.get("selections") == normalized_sel_dicts:
-                            matched_env_ref = str(erow.environment_ref)
-                            break
-
-                    if matched_env_ref is not None:
-                        environment_ref = matched_env_ref
-                        reused_env = True
-                    else:
-                        reg_env = self.register_environment(
-                            semantic_key=sk,
-                            name=name,
-                            meaning=purpose,
-                            source=env_source,
-                            selections=[selection],
-                            metadata={
-                                "origin": "target_candidate_promote",
-                                "commit_ref": commit_ref,
-                                "target_ref": target_ref,
-                                "artifact_path": artifact_path,
-                            },
-                            notes=normalized_notes,
-                            source_environment_ref=prior_env_ref,
-                            quest_ref=quest_ref,
-                            idempotency_key=sub_key(cid, "env-reg"),
-                            effect_scope=effect_scope,
+                            {"key": env_reg_key},
+                        ).first()
+                        env_rows = (
+                            ()
+                            if own_env_cmd is not None
+                            else connection.execute(
+                                text(
+                                    "SELECT environment_ref, payload_json FROM rg_environments "
+                                    "WHERE semantic_key = :sk AND origin_quest_ref = :quest "
+                                    "ORDER BY accepted_at ASC, environment_ref ASC"
+                                ),
+                                {"sk": sk, "quest": quest_ref},
+                            ).all()
                         )
-                        environment_ref = str(reg_env["environment_ref"])
+                    if own_env_cmd is not None:
+                        environment_ref = str(own_env_cmd.result_ref)
                         reused_env = False
+                    else:
+                        for erow in env_rows:
+                            prior_env_ref = str(erow.environment_ref)
+                            try:
+                                epayload = json.loads(str(erow.payload_json))
+                            except (TypeError, ValueError):
+                                continue
+                            if epayload.get("selections") == normalized_sel_dicts:
+                                matched_env_ref = str(erow.environment_ref)
+                                break
+
+                        if matched_env_ref is not None:
+                            environment_ref = matched_env_ref
+                            reused_env = True
+                        else:
+                            reg_env = self.register_environment(
+                                semantic_key=sk,
+                                name=name,
+                                meaning=purpose,
+                                source=env_source,
+                                selections=[selection],
+                                metadata={
+                                    "origin": "target_candidate_promote",
+                                    "commit_ref": commit_ref,
+                                    "target_ref": target_ref,
+                                    "artifact_path": artifact_path,
+                                },
+                                notes=normalized_notes,
+                                source_environment_ref=prior_env_ref,
+                                quest_ref=quest_ref,
+                                idempotency_key=env_reg_key,
+                                effect_scope=effect_scope,
+                            )
+                            environment_ref = str(reg_env["environment_ref"])
+                            reused_env = False
 
                     ref_env = self.reference_environment(
                         environment_ref=environment_ref,
@@ -746,15 +913,16 @@ class ResearchCandidatePromotionMixin:
                 "literature_refs": literature_refs,
             }
 
-            # 5. Phase 2 ledger finalize: transition `in_progress` -> `applied`.
+            # 5. Phase 2 ledger finalize: CAS `in_progress` -> `applied`; return winner on cross-process race.
             with self._database.fenced_write() as connection:
                 if effect_scope is not None:
                     effect_scope()
-                connection.execute(
+                update_result = connection.execute(
                     text(
                         "UPDATE rg_candidate_promote_commands "
                         "SET status = 'applied', result_json = :result_json, recorded_at = :recorded_at "
-                        "WHERE idempotency_key = :key AND quest_ref = :quest AND request_hash = :req_hash"
+                        "WHERE idempotency_key = :key AND quest_ref = :quest "
+                        "AND request_hash = :req_hash AND status = 'in_progress'"
                     ),
                     {
                         "key": idempotency_key,
@@ -764,4 +932,20 @@ class ResearchCandidatePromotionMixin:
                         "recorded_at": time.time(),
                     },
                 )
+                if update_result.rowcount == 0:
+                    winner = connection.execute(
+                        text(
+                            "SELECT status, result_json FROM rg_candidate_promote_commands "
+                            "WHERE idempotency_key = :key AND quest_ref = :quest "
+                            "AND request_hash = :req_hash"
+                        ),
+                        {
+                            "key": idempotency_key,
+                            "quest": quest_ref,
+                            "req_hash": request_hash,
+                        },
+                    ).first()
+                    if winner is not None and str(winner.status) == "applied":
+                        return json.loads(str(winner.result_json))
+                    raise OwnerConflict("candidate_promote_finalize_conflict")
             return result_payload

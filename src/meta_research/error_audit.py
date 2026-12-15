@@ -87,7 +87,7 @@ def _mark_audit_degraded(reason: str) -> None:
         try:
             sys.stderr.write(f"meta-research: error_audit degraded ({reason})\n")
             sys.stderr.flush()
-        except OSError:
+        except Exception:
             pass
 
 
@@ -147,9 +147,20 @@ class ErrorAuditStore:
                 return _record_from_payload(existing.revision, json.loads(existing.payload_json))
             return self.record_in_transaction(connection, contract)
 
-    def record_best_effort(self, contract: ErrorContract) -> ErrorAuditRecord | None:
-        """Persist audit without ever overturning an already-committed fact or raising."""
+    def record_best_effort(
+        self,
+        contract: ErrorContract,
+        *,
+        deduplicate_business_key: bool = False,
+    ) -> ErrorAuditRecord | None:
+        """Persist audit without ever overturning an already-committed fact or raising.
+
+        On write failure (e.g. disk/DB full), degrades strictly to process-memory health
+        signal + rate-limited stderr and never recursively writes back into the database.
+        """
         try:
+            if deduplicate_business_key:
+                return self.record_once_for_business_key(contract)
             return self.record(contract)
         except Exception as exc:
             _mark_audit_degraded(type(exc).__name__)

@@ -960,7 +960,11 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         from meta_research.material_processing import RuntimeMaterialOperation
         reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
         creation = context.phase == "creation_materials"
-        operation = self._creation_material_operation(context) if creation else RuntimeMaterialOperation(self, context)
+        operation = (
+            self._creation_material_operation(context)
+            if creation
+            else RuntimeMaterialOperation(self, context)
+        )
         operation.authorize(context, reference_ref)
         if type(max_bytes) is not int or not 1 <= max_bytes <= 8 * 1024**2:
             raise OwnerConflict("creation_copy_limit_invalid")
@@ -1036,7 +1040,11 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
     def reconcile_creation_copy(self, *, context, effect_id):
         from meta_research.material_processing import RuntimeMaterialOperation
         creation = context.phase == "creation_materials"
-        operation = self._creation_material_operation(context) if creation else RuntimeMaterialOperation(self, context)
+        operation = (
+            self._creation_material_operation(context)
+            if creation
+            else RuntimeMaterialOperation(self, context, read_only=True)
+        )
         key = context.effect_key(effect_id) if creation else self._material_effect_key(context, effect_id, "copy")
         with self._database.read() as connection:
             row = connection.execute(text("SELECT * FROM hc_creation_material_copies WHERE effect_key=:key"), {"key": key}).first()

@@ -499,12 +499,19 @@ def _adjudicate_4d(
 
 def _valid_reconcile_reader(
     reader: Mapping[str, Any] | None,
+    *,
+    failing_operation_id: str | None = None,
 ) -> Mapping[str, Any] | None:
     if not isinstance(reader, Mapping):
         return None
     op_id = reader.get("operation_id")
     args = reader.get("arguments")
     if not isinstance(op_id, str) or not op_id or not isinstance(args, Mapping):
+        return None
+    if failing_operation_id is not None and (
+        failing_operation_id == "effects.reconcile"
+        or failing_operation_id.endswith(".reconcile")
+    ):
         return None
     if op_id == "effects.reconcile" and args.get("operation_id") == "effects.reconcile":
         return None
@@ -538,13 +545,17 @@ def error_contract_from_core_error(
     )
     resolved_scope = impact_scope or error.impact_scope or "operation"
     resolved_resource = resource_key or error.resource_key
-    resolved_reader = _valid_reconcile_reader(reconcile_reader or error.reconcile_reader)
+    resolved_reader = _valid_reconcile_reader(
+        reconcile_reader or error.reconcile_reader,
+        failing_operation_id=operation_id,
+    )
     if (
         resolved_status is EffectStatus.UNKNOWN
         and resolved_reader is None
         and not external_billable
         and effect_id is not None
         and operation_id != "effects.reconcile"
+        and not operation_id.endswith(".reconcile")
     ):
         resolved_reader = {
             "operation_id": "effects.reconcile",
@@ -643,6 +654,12 @@ _P2_BRIDGE_RULES: tuple[_BridgeRule, ...] = (
     _BridgeRule("research_query_changed", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
     _BridgeRule("invalid_cursor", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
     _BridgeRule("asset_download_path_invalid", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
+    _BridgeRule("material_path_invalid", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
+    _BridgeRule("asset_source_selector_invalid", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
+    _BridgeRule("asset_source_payload_ambiguous", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
+    _BridgeRule("root_agent_human_request_condition_invalid", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
+    _BridgeRule("guidance_delivery_required", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
+    _BridgeRule("guidance_effect_id_invalid", "input.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
     _BridgeRule("content_source_unbound", "reference.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
     _BridgeRule("content_version_unbound", "reference.invalid", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.NOT_STARTED),
     # Domain (6)
@@ -671,6 +688,16 @@ _P2_BRIDGE_RULES: tuple[_BridgeRule, ...] = (
     _BridgeRule("target_work_request_invalid", "precondition.failed", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, None),
     _BridgeRule("acquisition_request_identity_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
     _BridgeRule("implementation_content_reconciliation_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("idempotency_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("dataset_idempotency_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("environment_idempotency_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("literature_idempotency_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("candidate_promote_idempotency_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("question_relation_identity_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("asset_intake_idempotency_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("guidance_effect_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("goal_evolution_effect_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
+    _BridgeRule("creation_copy_identity_conflict", "idempotency.conflict", ErrorDisposition.CALLER_FIX, RecoveryOwner.AGENT, EffectStatus.REJECTED),
     # Protocol (3)
     _BridgeRule("semantic_output_schema_mismatch", "output.invalid", ErrorDisposition.SYSTEM_RECOVER, RecoveryOwner.SYSTEM, None),
     _BridgeRule("external_mcp_result_invalid", "output.invalid", ErrorDisposition.SYSTEM_RECOVER, RecoveryOwner.SYSTEM, EffectStatus.UNKNOWN),
@@ -980,13 +1007,18 @@ def error_contract_from_legacy(
 
     resolved_reconcile_reader: Mapping[str, Any] | None = None
     if unknown and not external_billable:
-        resolved_reconcile_reader = _valid_reconcile_reader(reconcile_reader)
+        resolved_reconcile_reader = _valid_reconcile_reader(
+            reconcile_reader,
+            failing_operation_id=operation_id,
+        )
         if resolved_reconcile_reader is None:
             rec_op = raw.get("reconciliation_operation_id")
             if (
                 isinstance(rec_op, str)
                 and rec_op
                 and effect_id is not None
+                and operation_id != "effects.reconcile"
+                and not operation_id.endswith(".reconcile")
                 and not (rec_op == "effects.reconcile" and operation_id == "effects.reconcile")
             ):
                 rec_args: dict[str, Any] = (
@@ -1079,6 +1111,22 @@ def error_contract_from_exception(
             operation_ref=operation_ref,
             effect_id=effect_id,
             correlation_ref=correlation_ref,
+            external_billable=external_billable,
+        )
+
+    from meta_research.database import core_error_from_sqlite
+
+    sqlite_core = core_error_from_sqlite(error)
+    if sqlite_core is not None:
+        return error_contract_from_core_error(
+            sqlite_core,
+            phase=phase,
+            operation_id=operation_id,
+            effect=effect,
+            operation_ref=operation_ref,
+            effect_id=effect_id,
+            correlation_ref=correlation_ref,
+            native_type=type(error).__name__,
             external_billable=external_billable,
         )
 

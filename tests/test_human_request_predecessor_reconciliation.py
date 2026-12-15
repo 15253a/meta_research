@@ -114,10 +114,10 @@ def test_system_help_successor_reconciles_exact_revision_across_logical_phase(
             # predecessor does not cause a fallback search for a convenient key.
             assert _structured(_call(client, original_headers, "effects.reconcile", {"operation_id": "human_request.open", "effect_id": effect_id}))["request_ref"] == third["request_ref"]
             for arguments in [{"operation_id": "human_request.open", "effect_id": effect_id}, {"operation_id": "human_request.open", "effect_id": effect_id, "predecessor_request_ref": "human_request_wrong:r1"}]:
-                rejected = _call(client, headers, "effects.reconcile", arguments)
-                assert rejected["isError"] is True
-                assert rejected["structuredContent"]["code"] == "effect_not_found"
-                assert rejected["structuredContent"]["details"]["effect_status"] == "unknown"
+                missing = _call(client, headers, "effects.reconcile", arguments)
+                assert missing["isError"] is False
+                assert missing["structuredContent"]["status"] == "not_applied"
+                assert missing["structuredContent"]["result"] is None
     finally:
         runtime.close()
 

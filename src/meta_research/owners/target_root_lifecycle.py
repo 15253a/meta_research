@@ -25,7 +25,7 @@ from meta_research.bundle_protocol import (
     TargetRunHandoff,
     projection_plain_value,
 )
-from meta_research.database import Database
+from meta_research.database import Database, raise_for_sqlite_integrity_error
 from meta_research.feed import DurableFeed
 from meta_research.owners.agent_runtime_harness import (
     AgentRuntimeTargetProviderCeilingEvidence,
@@ -385,7 +385,9 @@ class SQLiteTargetRootLifecycleAuthority:
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict("target_root_lifecycle_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_root_lifecycle_conflict"
+            )
         record = self.query(handle.target_ref)
         if record is None or record.lifecycle_ref != lifecycle_ref:
             raise OwnerConflict("target_root_lifecycle_integrity_invalid")
@@ -925,7 +927,9 @@ class SQLiteTargetRootLifecycleAuthority:
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict("target_root_provider_recovery_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_root_provider_recovery_conflict"
+            )
 
         history = self.query_handle_history(old_handle.target_ref)
         transition = (
@@ -1278,7 +1282,9 @@ class SQLiteTargetRootLifecycleAuthority:
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict("target_root_completion_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_root_completion_conflict"
+            )
         accepted = self.query_completion_by_ref(completion_ref)
         if accepted is None or accepted.completion_ref != completion_ref:
             raise OwnerConflict("target_root_completion_integrity_invalid")
@@ -2410,9 +2416,9 @@ class SQLiteTargetRootLifecycleAuthority:
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict(
-                "target_root_completion_rejection_conflict"
-            ) from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_root_completion_rejection_conflict"
+            )
         rejected = self.query_completion_rejection(completion.completion_ref)
         if rejected is None or rejected.rejection_ref != rejection_ref:
             raise OwnerConflict("target_root_completion_rejection_integrity_invalid")
@@ -2486,32 +2492,10 @@ class SQLiteTargetRootLifecycleAuthority:
             operation_ref=completion_ref,
             correlation_ref=correlation_ref,
         )
-        with self._database.read() as connection:
-            existing = connection.execute(
-                text(
-                    "SELECT json_extract(payload_json, '$.audit_ref') AS audit_ref "
-                    "FROM durable_feed WHERE event_type = :event_type "
-                    "AND json_extract(payload_json, '$.correlation_ref') = :correlation_ref "
-                    "AND json_extract(payload_json, '$.legacy_code') = :legacy_code "
-                    "AND (json_extract(payload_json, '$.operation_ref') IS :operation_ref "
-                    "     OR json_extract(payload_json, '$.operation_ref') = :operation_ref) "
-                    "ORDER BY revision DESC LIMIT 1"
-                ),
-                {
-                    "event_type": ERROR_AUDIT_EVENT_TYPE,
-                    "correlation_ref": contract.correlation_ref,
-                    "legacy_code": contract.legacy_code,
-                    "operation_ref": contract.operation_ref,
-                },
-            ).first()
-        if existing is not None and isinstance(existing.audit_ref, str) and existing.audit_ref:
-            audit_ref = existing.audit_ref
-        else:
-            audit_ref = (
-                ErrorAuditStore(self._database, self._feed)
-                .record_once_for_business_key(contract)
-                .audit_ref
-            )
+        recorded = ErrorAuditStore(self._database, self._feed).record_best_effort(
+            contract, deduplicate_business_key=True
+        )
+        audit_ref = recorded.audit_ref if recorded is not None else None
         return {
             "audit_ref": audit_ref,
             "correlation_ref": contract.correlation_ref,

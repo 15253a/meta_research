@@ -78,7 +78,7 @@ def test_requested_copy_is_independent_bounded_and_replay_preserves_edits(tmp_pa
             assert completed.stdout.strip() == "25"
             assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **args)) == receipt
             assert copied.read_bytes() == b"print(5 * 5)\n"
-            assert _value(_call(gateway, connection, "effects.reconcile", effect_id="copy-trial", operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == receipt
+            assert _value(_call(gateway, connection, "effects.reconcile", effect_id="copy-trial", operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {**receipt, "status": "accepted"}
             large = next(item for item in listing["entries"] if item["name"] == "large.bin")
             denied = _call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **{**args,
                 "effect_id": "large", "path": "large.bin", "observation_ref": large["observation"]["observation_ref"]})

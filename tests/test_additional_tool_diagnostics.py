@@ -241,7 +241,7 @@ def test_self_relation_rejected_then_original_effect_can_be_corrected(tmp_path):
         assert "different" in failure["details"]["message"]
         assert json.loads(rejected["content"][0]["text"]) == failure
         absent = _call(runtime, channel, "effects.reconcile", operation_id=operation, effect_id=arguments["effect_id"])
-        assert absent["structuredContent"]["status"] == "not_found"
+        assert absent["structuredContent"]["status"] == "not_applied"
         corrected = _call(runtime, channel, operation, **{**arguments, "right_question_ref": other})
         assert not corrected["isError"], corrected
         original = corrected["structuredContent"]

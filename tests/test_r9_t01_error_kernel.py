@@ -1393,7 +1393,7 @@ def test_codex_review_p0_p1_regressions(tmp_path: Path, caplog: pytest.LogCaptur
     }
     _, r_nan_out = gw.dispatch(ch.token, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": "demo.write", "arguments": {"effect_id": "e2", "mode": "nan"}}})
-    assert r_nan_out["result"]["structuredContent"]["effect_status"] == "unknown"
+    assert r_nan_out["result"]["structuredContent"]["effect_status"] == "applied"
     _, r_nan_in = gw.dispatch(ch.token, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {"name": "demo.write", "arguments": {"effect_id": "e3", "score": float("nan")}}})
     assert r_nan_in["result"]["isError"] is True
@@ -1771,31 +1771,47 @@ def test_premerge_successor_lost_response_reconcile_reader_works_directly(
                 predecessor_request_ref=first["request_ref"],
             )
             failed = _call(client, headers, "human_request.open", open_args)
-            assert failed["isError"] is True
             assert len(committed) == 1
 
-            sc = failed["structuredContent"]
-            reader = sc.get("reconcile_reader") or (sc.get("details") or {}).get("reconcile_reader")
-            assert isinstance(reader, dict), sc
-            assert reader["operation_id"] == "effects.reconcile"
-            assert "predecessor_effect_id" not in reader["arguments"]
-            assert reader["arguments"] == {
-                "operation_id": "human_request.open",
-                "effect_id": effect_id,
-                "predecessor_request_ref": first["request_ref"],
-            }
+            if exit_mode in {"output_schema", "output_nan"}:
+                # H2: Post-commit output corruption rebuilds the authoritative receipt
+                # cleanly from Owner DB without re-executing the effect.
+                assert failed["isError"] is False, failed
+                rebuilt = _structured(failed)
+                assert rebuilt["request_ref"] != first["request_ref"]
+                assert rebuilt["request_ref"] == committed[0]["request_ref"]
+                assert rebuilt["status"] == "condition_reported"
+                expected_receipt = (
+                    committed[0]["receipt"]
+                    if "receipt" in committed[0]
+                    else committed[0]["open_effect"]["receipt"]
+                )
+                assert rebuilt["receipt"] == expected_receipt
+                assert len(committed) == 1
+            else:
+                assert failed["isError"] is True
+                sc = failed["structuredContent"]
+                reader = sc.get("reconcile_reader") or (sc.get("details") or {}).get("reconcile_reader")
+                assert isinstance(reader, dict), sc
+                assert reader["operation_id"] == "effects.reconcile"
+                assert "predecessor_effect_id" not in reader["arguments"]
+                assert reader["arguments"] == {
+                    "operation_id": "human_request.open",
+                    "effect_id": effect_id,
+                    "predecessor_request_ref": first["request_ref"],
+                }
 
-            # Call the returned reconcile_reader DIRECTLY without patching arguments!
-            reconciled = _structured(_call(client, headers, reader["operation_id"], reader["arguments"]))
-            assert reconciled["request_ref"] != first["request_ref"]
-            assert reconciled["request_ref"] == committed[0]["request_ref"]
-            expected_receipt = (
-                committed[0]["receipt"]
-                if "receipt" in committed[0]
-                else committed[0]["open_effect"]["receipt"]
-            )
-            assert reconciled["receipt"] == expected_receipt
-            assert len(committed) == 1
+                # Call the returned reconcile_reader DIRECTLY without patching arguments!
+                reconciled = _structured(_call(client, headers, reader["operation_id"], reader["arguments"]))
+                assert reconciled["request_ref"] != first["request_ref"]
+                assert reconciled["request_ref"] == committed[0]["request_ref"]
+                expected_receipt = (
+                    committed[0]["receipt"]
+                    if "receipt" in committed[0]
+                    else committed[0]["open_effect"]["receipt"]
+                )
+                assert reconciled["receipt"] == expected_receipt
+                assert len(committed) == 1
     finally:
         runtime.close()
 
@@ -1853,7 +1869,8 @@ def test_premerge_effects_reconcile_failure_exits_never_self_reference(tmp_path:
         assert "reconcile_reader" not in sc_self
         assert "reconcile_reader" not in (sc_self.get("details") or {})
 
-        # Real human_request.open reconcile failure must preserve operation_id + effect_id + predecessor_request_ref
+        # Ticket #02 / B3: Reconcile read failures MUST NEVER emit a reconcile_reader
+        # (zero self-referential reconcile tasks).
         _, real_resp = gw.dispatch(ch.token, {
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {
@@ -1866,12 +1883,7 @@ def test_premerge_effects_reconcile_failure_exits_never_self_reference(tmp_path:
             },
         })
         sc_real = real_resp["result"]["structuredContent"]
-        reader = sc_real.get("reconcile_reader") or (sc_real.get("details") or {}).get("reconcile_reader")
-        assert reader == {
-            "operation_id": "effects.reconcile",
-            "arguments": {
-                "operation_id": "human_request.open",
-                "effect_id": mode,
-                "predecessor_request_ref": "human_request_pred:r1",
-            },
-        }, (mode, sc_real)
+        assert "reconcile_reader" not in sc_real, (mode, sc_real)
+        assert "reconcile_reader" not in (sc_real.get("details") or {}), (mode, sc_real)
+        eff_status = sc_real.get("effect_status") or (sc_real.get("details") or {}).get("effect_status")
+        assert eff_status in {"not_applied", "not_started"}, (mode, sc_real)

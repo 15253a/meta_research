@@ -135,7 +135,7 @@ def test_guidance_read_names_missing_selection_before_effect_and_same_operation_
             assert error["code"] == "guidance_delivery_required"
             assert "delivery_ref" in error["details"]["message"]
             assert error["details"]["execution_stage"] == "before_effect_lookup"
-            assert error["details"]["effect_status"] == "unknown"
+            assert error["details"]["effect_status"] == "not_applied"
             assert error["details"]["call_execution"] == "not_started"
         assert observed["reconcile_missing"]["isError"]
         assert observed["reconcile_missing"]["structuredContent"]["code"] == "semantic_input_schema_mismatch"
@@ -169,7 +169,7 @@ def test_human_request_conditions_and_reader_selectors_explain_fields_on_same_ta
             error = rejected["structuredContent"]
             assert error["code"] == "root_agent_human_request_condition_invalid"
             assert field in error["details"]["message"]
-            assert error["details"]["effect_status"] == "unknown"
+            assert error["details"]["effect_status"] == "not_applied"
             assert error["details"]["call_execution"] == "not_started"
 
         request_ref = "request:selected"

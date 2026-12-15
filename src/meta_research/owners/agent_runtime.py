@@ -86,7 +86,7 @@ from meta_research.control_contract import (
     signed_owner_preview,
     validate_control_payload,
 )
-from meta_research.database import Database
+from meta_research.database import Database, raise_for_sqlite_integrity_error
 from meta_research.error_audit import ERROR_AUDIT_EVENT_TYPE, ErrorAuditStore
 from meta_research.error_contract import error_contract_from_legacy
 from meta_research.rejection_backoff import evaluate_rejection_backoff
@@ -1184,7 +1184,64 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         self,
         session_ref: str,
         request_id: str,
+        *,
+        read_only: bool = False,
     ) -> AcquisitionBatchExecution | None: ...
+
+    def reconcile_acquisition_request(
+        self,
+        session_ref: str,
+        request_id: str,
+    ) -> tuple[str | None, AcquisitionBatchExecution | None]: ...
+
+    def reconcile_acquisition_request(
+        self,
+        session_ref: str,
+        request_id: str,
+    ) -> tuple[str | None, AcquisitionBatchExecution | None]:
+        """Atomically inspect one acquisition request from a single read snapshot (strictly read-only)."""
+
+        if not session_ref or not request_id:
+            raise OwnerConflict("acquisition_request_query_invalid")
+        with self._database.read() as connection:
+            request_row = connection.execute(
+                text(
+                    "SELECT * FROM ar_acquisition_requests WHERE "
+                    "request_id = :request_id"
+                ),
+                {"request_id": request_id},
+            ).first()
+            if request_row is None:
+                return None, None
+            if request_row.session_ref != session_ref:
+                raise OwnerConflict("acquisition_request_identity_conflict")
+            session_row = connection.execute(
+                text(
+                    "SELECT * FROM ar_acquisition_sessions WHERE "
+                    "session_ref = :session_ref"
+                ),
+                {"session_ref": session_ref},
+            ).first()
+        if session_row is None:
+            raise OwnerConflict("acquisition_session_not_found")
+        row_status = str(request_row.status)
+        if row_status not in {
+            "obtained",
+            "partial",
+            "waiting_user",
+            "missing",
+        }:
+            return row_status, None
+        execution = _acquisition_execution_from_row(
+            request_row,
+            session_row,
+            self._acquisition_private_root,
+        )
+        try:
+            validate_item_results(execution.request, execution.results)
+        except AcquisitionUnavailable as error:
+            raise OwnerConflict(error.code) from error
+        return row_status, execution
 
     def query_acquisition_request_status(
         self,
@@ -3276,7 +3333,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     raise OwnerConflict("target_run_activation_integrity_invalid")
                 return _target_frontier_from_row(frontier_row, request)
         except IntegrityError as error:
-            raise OwnerConflict("target_run_activation_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_run_activation_conflict"
+            )
 
     def record_target_monitor_observation(
         self,
@@ -3473,7 +3532,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 )
                 return _target_frontier_from_values(frontier, request)
         except IntegrityError as error:
-            raise OwnerConflict("target_monitor_observation_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_monitor_observation_conflict"
+            )
 
     def query_target_run_checkpoint(
         self, target_ref: str
@@ -4418,7 +4479,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 )
                 return _target_frontier_for_local_write(connection, target_ref)
         except IntegrityError as error:
-            raise OwnerConflict("target_run_recovery_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_run_recovery_conflict"
+            )
 
     def publish_target_run_execution_outcome_unknown(
         self,
@@ -5700,7 +5763,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 )
                 return notice
         except IntegrityError as error:
-            raise OwnerConflict("target_run_handoff_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_run_handoff_conflict"
+            )
 
     def query_target_work_notice(
         self, target_ref: str
@@ -8952,13 +9017,13 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             consecutive_rejections=consecutive_rejections,
             ack_gen=ack_gen,
         )
-        audit_ref = (
-            existing_audit_ref
-            if existing_audit_ref is not None
-            else ErrorAuditStore(self._database, self._feed)
-            .record_once_for_business_key(contract)
-            .audit_ref
-        )
+        if existing_audit_ref is not None:
+            audit_ref: str | None = existing_audit_ref
+        else:
+            recorded = ErrorAuditStore(self._database, self._feed).record_best_effort(
+                contract, deduplicate_business_key=True
+            )
+            audit_ref = recorded.audit_ref if recorded is not None else None
         raise OwnerConflict(
             "stage_rejection_limit_reached",
             {
@@ -9585,7 +9650,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         },
                     )
                 except IntegrityError as error:
-                    raise OwnerConflict("native_session_conflict") from error
+                    raise_for_sqlite_integrity_error(
+                        error, unique_conflict_code="native_session_conflict"
+                    )
                 preserved_native_session_ref = native_session_ref
             elif preserved_native_session_ref != native_session_ref:
                 raise OwnerConflict(
@@ -10469,7 +10536,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         "WHERE session_ref=:session AND native_session_ref IS NULL AND status='active'"),
                         {"native": provider_exit["native_session_ref"], "session": session.session_ref, "now": now})
                 except IntegrityError as error:
-                    raise OwnerConflict("native_session_conflict") from error
+                    raise_for_sqlite_integrity_error(
+                        error, unique_conflict_code="native_session_conflict"
+                    )
             connection.execute(
                 text(
                     "UPDATE ar_execution_fences SET status = 'rejected', "
@@ -12000,7 +12069,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "WHERE session_ref = :session_ref"
             ), {"native": native, "now": now, "session_ref": row.root_session_ref})
         except IntegrityError as error:
-            raise OwnerConflict("native_session_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="native_session_conflict"
+            )
         connection.execute(text(
             "INSERT INTO ar_fence_revocations (fence_ref, operation_ref, run_ref, attempt_ref, "
             "reason_code, revoked_at) VALUES (:fence_ref, :operation_ref, :run_ref, :attempt_ref, "
@@ -13548,6 +13619,8 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         self,
         session_ref: str,
         request_id: str,
+        *,
+        read_only: bool = False,
     ) -> AcquisitionBatchExecution | None:
         """Read one persisted request result without invoking a Provider."""
 
@@ -13590,6 +13663,8 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             validate_item_results(execution.request, execution.results)
         except AcquisitionUnavailable as error:
             raise OwnerConflict(error.code) from error
+        if read_only:
+            return execution
         self._finish_recorded_acquisition_frontier(
             session_ref=session_ref,
             request_id=request_id,
@@ -13619,6 +13694,55 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 },
             )
         return execution
+
+    def reconcile_acquisition_request(
+        self,
+        session_ref: str,
+        request_id: str,
+    ) -> tuple[str | None, AcquisitionBatchExecution | None]:
+        """Atomically inspect one acquisition request from a single read snapshot (strictly read-only)."""
+
+        if not session_ref or not request_id:
+            raise OwnerConflict("acquisition_request_query_invalid")
+        with self._database.read() as connection:
+            request_row = connection.execute(
+                text(
+                    "SELECT * FROM ar_acquisition_requests WHERE "
+                    "request_id = :request_id"
+                ),
+                {"request_id": request_id},
+            ).first()
+            if request_row is None:
+                return None, None
+            if request_row.session_ref != session_ref:
+                raise OwnerConflict("acquisition_request_identity_conflict")
+            session_row = connection.execute(
+                text(
+                    "SELECT * FROM ar_acquisition_sessions WHERE "
+                    "session_ref = :session_ref"
+                ),
+                {"session_ref": session_ref},
+            ).first()
+        if session_row is None:
+            raise OwnerConflict("acquisition_session_not_found")
+        row_status = str(request_row.status)
+        if row_status not in {
+            "obtained",
+            "partial",
+            "waiting_user",
+            "missing",
+        }:
+            return row_status, None
+        execution = _acquisition_execution_from_row(
+            request_row,
+            session_row,
+            self._acquisition_private_root,
+        )
+        try:
+            validate_item_results(execution.request, execution.results)
+        except AcquisitionUnavailable as error:
+            raise OwnerConflict(error.code) from error
+        return row_status, execution
 
     def query_acquisition_request_status(
         self,
@@ -16478,7 +16602,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     },
                 )
             except IntegrityError as error:
-                raise OwnerConflict("native_session_conflict") from error
+                raise_for_sqlite_integrity_error(
+                    error, unique_conflict_code="native_session_conflict"
+                )
             connection.execute(
                 text(
                     "UPDATE agent_runtime_state SET revision = revision + 1 "
@@ -18022,7 +18148,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             expected_report=report,
         )
         try:
-            with self._database.write() as connection:
+            with self._database.fenced_write() as connection:
                 replay = connection.execute(
                     text(
                         "SELECT * FROM ar_bundle_reports WHERE idempotency_key = "
@@ -18105,7 +18231,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict("bundle_report_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="bundle_report_conflict"
+            )
         accepted = self.query_bundle_report(report_ref)
         if accepted is None:
             raise OwnerConflict("bundle_report_missing_after_commit")
@@ -20073,7 +20201,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         },
                     )
                 except IntegrityError as error:
-                    raise OwnerConflict("native_session_conflict") from error
+                    raise_for_sqlite_integrity_error(
+                        error, unique_conflict_code="native_session_conflict"
+                    )
                 connection.execute(
                     text(
                         "UPDATE ar_stage_attempts SET primary_draft_json = "
@@ -20502,7 +20632,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         },
                     )
                 except IntegrityError as error:
-                    raise OwnerConflict("native_session_conflict") from error
+                    raise_for_sqlite_integrity_error(
+                        error, unique_conflict_code="native_session_conflict"
+                    )
                 connection.execute(
                     text(
                         "UPDATE ar_stage_attempts SET status = 'executed', "
@@ -31238,22 +31370,25 @@ def _find_existing_rejection_audit_ref(
         consecutive_rejections=consecutive_rejections,
         ack_gen=ack_gen,
     )
-    row = connection.execute(
-        text(
-            "SELECT json_extract(payload_json, '$.audit_ref') AS audit_ref "
-            "FROM durable_feed WHERE event_type = :event_type "
-            "AND json_extract(payload_json, '$.correlation_ref') = :correlation_ref "
-            "AND json_extract(payload_json, '$.operation_ref') = :operation_ref "
-            "AND json_extract(payload_json, '$.legacy_code') = :legacy_code "
-            "ORDER BY revision DESC LIMIT 1"
-        ),
-        {
-            "event_type": ERROR_AUDIT_EVENT_TYPE,
-            "correlation_ref": contract.correlation_ref,
-            "operation_ref": contract.operation_ref,
-            "legacy_code": contract.legacy_code,
-        },
-    ).first()
+    try:
+        row = connection.execute(
+            text(
+                "SELECT json_extract(payload_json, '$.audit_ref') AS audit_ref "
+                "FROM durable_feed WHERE event_type = :event_type "
+                "AND json_extract(payload_json, '$.correlation_ref') = :correlation_ref "
+                "AND json_extract(payload_json, '$.operation_ref') = :operation_ref "
+                "AND json_extract(payload_json, '$.legacy_code') = :legacy_code "
+                "ORDER BY revision DESC LIMIT 1"
+            ),
+            {
+                "event_type": ERROR_AUDIT_EVENT_TYPE,
+                "correlation_ref": contract.correlation_ref,
+                "operation_ref": contract.operation_ref,
+                "legacy_code": contract.legacy_code,
+            },
+        ).first()
+    except Exception:
+        return None
     return str(row.audit_ref) if row is not None and isinstance(row.audit_ref, str) and row.audit_ref else None
 
 

@@ -180,7 +180,7 @@ def test_intake_checks_current_source_authority_and_keeps_declared_provenance_un
             intake={**intake, 'provenance':{'producer_kind':'target_workspace'}})
         assert forged['structuredContent']['code'] == 'target_note_provenance_reserved'
         absent = call('effects.reconcile', operation_id='research_memory.assets.intake', effect_id='unknown')
-        assert absent['structuredContent'] == {'status':'not_found', 'result':None}
+        assert absent['structuredContent'] == {'status':'not_applied', 'result':None}
         accepted = call('research_memory.assets.intake', effect_id='declared',
             intake={**intake, 'provenance':{'claim':'Provided by a collaborator; not independently verified.'}})
         assert not accepted['isError'], accepted
@@ -398,12 +398,13 @@ def test_lost_intake_ack_reconciles_exact_operation_while_suspended_without_orig
             original.unlink()
         reconciled = _call(runtime, resident, 'effects.reconcile', operation_id='research_memory.assets.intake', effect_id='lost-ack')
         assert not reconciled['isError'], reconciled
-        assert reconciled['structuredContent'] == {'status':expected_status, 'result':committed[0]}
+        expected_reconcile_status = 'waiting' if expected_status == 'queued' else expected_status
+        assert reconciled['structuredContent'] == {'status':expected_reconcile_status, 'result':committed[0]}
         new_work = _call(runtime, resident, 'research_memory.assets.intake', **{**args, 'effect_id':'new-work'})
         assert new_work['isError']
         assert new_work['structuredContent']['code'] == 'runtime_run_suspended'
         assert _call(runtime, resident, 'effects.reconcile', operation_id='research_memory.assets.intake', effect_id='unknown')['structuredContent'] == {
-            'status':'not_found', 'result':None}
+            'status':'not_applied', 'result':None}
         stale = context_channel(runtime, replace(context, fence_ref='old-fence'))
         denied = stale('effects.reconcile', operation_id='research_memory.assets.intake', effect_id='lost-ack')
         assert denied['isError'] and 'scope_stale' in denied['structuredContent']['code']

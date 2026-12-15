@@ -25,7 +25,7 @@ from pypdf import PdfReader
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from meta_research.database import Database
+from meta_research.database import Database, raise_for_sqlite_integrity_error
 from meta_research.owners.asset_lifecycle import (
     AssetLifecycleOwnerMixin,
     assert_asset_usable,
@@ -192,6 +192,9 @@ RECEIPT_SCHEMA = "meta-research/owner-acceptance-receipt/v1"
 ASSET_INTAKE_LEASE_SECONDS = 3600.0
 ASSET_INTAKE_MAX_ATTEMPTS = 5
 ASSET_INTAKE_RETRY_BASE_SECONDS = 1.0
+ASSET_INTAKE_FROZEN_RECOVERY_MAX_ATTEMPTS = 10
+ASSET_INTAKE_FROZEN_RECOVERY_BASE_SECONDS = 5.0
+ASSET_INTAKE_FROZEN_RECOVERY_MAX_SECONDS = 60.0
 ASSET_VERIFICATION_INTERVAL_SECONDS = 300.0
 TARGET_WORKSPACE_NOTE_PROVENANCE_SCHEMA = (
     "meta-research/target-workspace-note/v1"
@@ -936,6 +939,7 @@ class ResearchMemoryInterface(HumanRequestOwnerInterface, Protocol):
         *,
         idempotency_key: str,
         effect_scope: Callable[[], None] | None = None,
+        on_accepted_in_transaction: Callable[[Connection, AcceptedAssetBinding], None] | None = None,
     ) -> AssetIntakeResult: ...
 
     def submit_target_note_intake(
@@ -3235,12 +3239,17 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     )
                 except IntegrityError as error:
                     # Uniqueness on exact version/content makes identity relabel
-                    # fail closed even under concurrent callers.
-                    raise OwnerConflict("implementation_content_conflict", {
-                        "implementation_revision_ref": implementation_revision_ref,
-                        "message": "This exact content is already bound to an accepted identity.",
-                        "correction": "Reconcile the original submission; reuse its accepted identity without relabelling.",
-                    }) from error
+                    # fail closed even under concurrent callers; non-unique
+                    # constraint failures escalate as invariant.violated.
+                    raise_for_sqlite_integrity_error(
+                        error,
+                        unique_conflict_code="implementation_content_conflict",
+                        details={
+                            "implementation_revision_ref": implementation_revision_ref,
+                            "message": "This exact content is already bound to an accepted identity.",
+                            "correction": "Reconcile the original submission; reuse its accepted identity without relabelling.",
+                        },
+                    )
                 connection.execute(
                     text(
                         "UPDATE research_memory_state SET revision = revision + 1, "
@@ -3296,6 +3305,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         *,
         idempotency_key: str,
         effect_scope: Callable[[], None] | None = None,
+        on_accepted_in_transaction: Callable[[Connection, AcceptedAssetBinding], None] | None = None,
     ) -> AssetIntakeResult:
         document = _asset_request_document(request)
         provenance = document.get("provenance")
@@ -3310,6 +3320,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             idempotency_key=idempotency_key,
             effect_scope=effect_scope,
             target_note_binding=None,
+            on_accepted_in_transaction=on_accepted_in_transaction,
         )
 
     def submit_target_note_intake(
@@ -3335,6 +3346,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         idempotency_key: str,
         effect_scope: Callable[[], None] | None = None,
         target_note_binding: dict[str, object] | None = None,
+        on_accepted_in_transaction: Callable[[Connection, AcceptedAssetBinding], None] | None = None,
     ) -> AssetIntakeResult:
         if not idempotency_key or len(idempotency_key) > 128:
             raise OwnerConflict("asset_intake_idempotency_key_invalid")
@@ -3368,7 +3380,14 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             if asset_exists is None:
                 raise OwnerConflict("asset_not_found")
         sync_claimed = False
-        with self._database.write() as connection:
+        tx_ctx = (
+            self._database.fenced_write()
+            if target_note_binding is not None and effect_scope is not None
+            else self._database.write()
+        )
+        with tx_ctx as connection:
+            if target_note_binding is not None and effect_scope is not None:
+                effect_scope()
             existing = connection.execute(
                 text(
                     "SELECT * FROM rm_asset_intakes WHERE idempotency_key = "
@@ -3503,7 +3522,20 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     },
                 )
         if sync_claimed:
-            self._process_asset_job(job_ref, already_claimed=True, effect_scope=effect_scope)
+            if target_note_binding is not None:
+                self._process_asset_job(
+                    job_ref,
+                    already_claimed=True,
+                    effect_scope=None,
+                    allow_frozen_recovery=True,
+                )
+            else:
+                self._process_asset_job(
+                    job_ref,
+                    already_claimed=True,
+                    effect_scope=effect_scope,
+                    on_accepted_in_transaction=on_accepted_in_transaction,
+                )
         return self.query_asset_intake(job_ref)
 
     def linked_local_intake_mode(self, source_locator: str) -> str:
@@ -3520,7 +3552,8 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     "NULL, next_attempt_at = :now, updated_at = :now WHERE "
                     "status = 'processing' AND started_at IS NOT NULL AND "
                     "started_at <= :expired_before "
-                    "AND CASE WHEN json_valid(request_json) THEN COALESCE(json_extract(request_json, '$.effect_scope_required'), 0) ELSE 0 END = 0"
+                    "AND (CASE WHEN json_valid(request_json) THEN COALESCE(json_extract(request_json, '$.effect_scope_required'), 0) ELSE 0 END = 0 "
+                    "OR EXISTS (SELECT 1 FROM rm_target_note_intake_effects t WHERE t.job_ref = rm_asset_intakes.job_ref))"
                 ),
                 {
                     "now": now,
@@ -3530,7 +3563,8 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             row = connection.execute(
                 text(
                     "SELECT job_ref FROM rm_asset_intakes WHERE status = 'queued' "
-                    "AND CASE WHEN json_valid(request_json) THEN COALESCE(json_extract(request_json, '$.effect_scope_required'),0) ELSE 0 END=0 "
+                    "AND (CASE WHEN json_valid(request_json) THEN COALESCE(json_extract(request_json, '$.effect_scope_required'),0) ELSE 0 END=0 "
+                    "OR EXISTS (SELECT 1 FROM rm_target_note_intake_effects t WHERE t.job_ref = rm_asset_intakes.job_ref)) "
                     "AND next_attempt_at <= :now ORDER BY next_attempt_at, "
                     "updated_at, created_at, job_ref LIMIT 1"
                 ),
@@ -3538,15 +3572,16 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             ).first()
         if row is None:
             return False
-        self._process_asset_job(row.job_ref)
+        self._process_asset_job(row.job_ref, allow_frozen_recovery=True)
         return True
 
     def verify_asset_inventory_once(self) -> bool:
         """Deep-verify one due version outside the public Snapshot hot path."""
 
         now = time.time()
-        with self._database.write() as connection:
-            due = connection.execute(
+
+        def _claim_due(connection: Connection):
+            due_row = connection.execute(
                 text(
                     "SELECT version_ref FROM "
                     "rm_asset_verification_observations WHERE next_verify_at <= "
@@ -3554,8 +3589,8 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 ),
                 {"now": now},
             ).first()
-            if due is None:
-                return False
+            if due_row is None:
+                return None
             connection.execute(
                 text(
                     "UPDATE rm_asset_verification_observations SET "
@@ -3564,9 +3599,14 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 ),
                 {
                     "claimed_until": now + 60.0,
-                    "version_ref": due.version_ref,
+                    "version_ref": due_row.version_ref,
                 },
             )
+            return due_row
+
+        due = self._database.run_write_with_snapshot_retry(_claim_due)
+        if due is None:
+            return False
         with self._database.read() as connection:
             row = connection.execute(
                 text(
@@ -3596,7 +3636,8 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         except (OSError, OwnerConflict):
             integrity, availability = "failed", "unavailable"
         completed_at = time.time()
-        with self._database.write() as connection:
+
+        def _commit_observation(connection: Connection) -> None:
             current_row = connection.execute(
                 text(
                     "SELECT * FROM rm_asset_versions WHERE version_ref = "
@@ -3612,7 +3653,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 {"version_ref": due.version_ref},
             ).all()
             if current_row is None:
-                return True
+                return
             if (
                 _asset_observation_basis_hash(current_row, current_custodies)
                 != basis_hash
@@ -3624,7 +3665,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     ),
                     {"version_ref": due.version_ref},
                 )
-                return True
+                return
             observation = connection.execute(
                 text(
                     "SELECT integrity, availability, observed_at FROM "
@@ -3675,11 +3716,20 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         "availability": availability,
                     },
                 )
+
+        self._database.run_write_with_snapshot_retry(_commit_observation)
         return True
 
     def _process_asset_job(
-        self, job_ref: str, *, already_claimed: bool = False, effect_scope: Callable[[], None] | None = None
+        self,
+        job_ref: str,
+        *,
+        already_claimed: bool = False,
+        effect_scope: Callable[[], None] | None = None,
+        on_accepted_in_transaction: Callable[[Connection, AcceptedAssetBinding], None] | None = None,
+        allow_frozen_recovery: bool = False,
     ) -> None:
+        frozen_recovery = False
         with self._database.write() as connection:
             row = connection.execute(
                 text(
@@ -3696,7 +3746,22 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             except (TypeError, ValueError):
                 requires_scope = False
             if requires_scope and effect_scope is None:
-                return
+                if allow_frozen_recovery:
+                    frozen_row = connection.execute(
+                        text(
+                            "SELECT idempotency_key, request_hash FROM rm_target_note_intake_effects "
+                            "WHERE job_ref = :job_ref"
+                        ),
+                        {"job_ref": job_ref},
+                    ).first()
+                    if (
+                        frozen_row is not None
+                        and frozen_row.idempotency_key == row.idempotency_key
+                        and frozen_row.request_hash == row.request_hash
+                    ):
+                        frozen_recovery = True
+                if not frozen_recovery:
+                    return
             if already_claimed:
                 if row.status != "processing":
                     return
@@ -3729,20 +3794,46 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
             prepared = self._prepare_asset(request_document)
             phase = "accept_prepared_asset"
-            self._accept_prepared_asset(job_ref, request_document, prepared, effect_scope=effect_scope)
+            self._accept_prepared_asset(
+                job_ref,
+                request_document,
+                prepared,
+                effect_scope=effect_scope,
+                on_accepted_in_transaction=on_accepted_in_transaction,
+                allow_frozen_recovery=frozen_recovery,
+            )
         except OwnerConflict as error:
             if error.code in TRANSIENT_ASSET_INTAKE_CONFLICTS:
-                self._requeue_asset_intake(job_ref, error=error, phase=phase)
+                self._requeue_asset_intake(
+                    job_ref,
+                    error=error,
+                    phase=phase,
+                    frozen_recovery=frozen_recovery,
+                )
             else:
                 self._fail_asset_intake(job_ref, error.code)
         except ValueError:
             self._fail_asset_intake(job_ref, "asset_intake_io_error")
         except Exception as error:
-            self._requeue_asset_intake(job_ref, error=error, phase=phase)
+            if requires_scope and not frozen_recovery:
+                self._fail_asset_intake(job_ref, "asset_intake_transaction_failed")
+            else:
+                self._requeue_asset_intake(
+                    job_ref,
+                    error=error,
+                    phase=phase,
+                    frozen_recovery=frozen_recovery,
+                )
             raise
 
-    def _requeue_asset_intake(self, job_ref: str, *, error: Exception | None = None,
-                             phase: str | None = None) -> None:
+    def _requeue_asset_intake(
+        self,
+        job_ref: str,
+        *,
+        error: Exception | None = None,
+        phase: str | None = None,
+        frozen_recovery: bool = False,
+    ) -> None:
         """Return a claimed job to the durable queue after transient failure."""
 
         with self._database.write() as connection:
@@ -3757,8 +3848,28 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             if row is None:
                 return
             now = time.time()
-            if int(row.attempt_count) >= ASSET_INTAKE_MAX_ATTEMPTS:
-                request_summary_json, request_payload_scrubbed = _failed_asset_request_storage(row)
+            max_attempts = (
+                ASSET_INTAKE_FROZEN_RECOVERY_MAX_ATTEMPTS
+                if frozen_recovery
+                else ASSET_INTAKE_MAX_ATTEMPTS
+            )
+            if int(row.attempt_count) >= max_attempts:
+                has_frozen_target_note = (
+                    connection.execute(
+                        text(
+                            "SELECT 1 FROM rm_target_note_intake_effects "
+                            "WHERE job_ref = :job_ref"
+                        ),
+                        {"job_ref": job_ref},
+                    ).first()
+                    is not None
+                )
+                if has_frozen_target_note:
+                    request_summary_json, request_payload_scrubbed = row.request_json, 0
+                else:
+                    request_summary_json, request_payload_scrubbed = (
+                        _failed_asset_request_storage(row)
+                    )
                 connection.execute(
                     text(
                         "UPDATE rm_asset_intakes SET status = 'failed', "
@@ -3792,9 +3903,16 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     },
                 )
             else:
-                retry_delay = ASSET_INTAKE_RETRY_BASE_SECONDS * (
-                    2 ** max(0, int(row.attempt_count) - 1)
-                )
+                if frozen_recovery:
+                    retry_delay = min(
+                        ASSET_INTAKE_FROZEN_RECOVERY_MAX_SECONDS,
+                        ASSET_INTAKE_FROZEN_RECOVERY_BASE_SECONDS
+                        * (2 ** max(0, int(row.attempt_count) - 1)),
+                    )
+                else:
+                    retry_delay = ASSET_INTAKE_RETRY_BASE_SECONDS * (
+                        2 ** max(0, int(row.attempt_count) - 1)
+                    )
                 connection.execute(
                     text(
                         "UPDATE rm_asset_intakes SET status = 'queued', "
@@ -4013,7 +4131,10 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         job_ref: str,
         request: dict[str, object],
         prepared: _PreparedAsset,
-        *, effect_scope: Callable[[], None] | None = None,
+        *,
+        effect_scope: Callable[[], None] | None = None,
+        on_accepted_in_transaction: Callable[[Connection, AcceptedAssetBinding], None] | None = None,
+        allow_frozen_recovery: bool = False,
     ) -> None:
         selected_source = (
             request.get("effect_scope_required") is True
@@ -4051,8 +4172,6 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         provenance_json = canonical_json(provenance)
         provenance_hash = canonical_hash(provenance)
         with self._database.fenced_write() as connection:
-            if request.get("effect_scope_required") and effect_scope is None:
-                raise OwnerConflict("asset_effect_scope_required")
             if effect_scope is not None:
                 effect_scope()
             job = connection.execute(
@@ -4067,6 +4186,22 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 return
             if job.status != "processing":
                 raise OwnerConflict("asset_intake_not_claimed")
+            if request.get("effect_scope_required") and effect_scope is None:
+                if not allow_frozen_recovery:
+                    raise OwnerConflict("asset_effect_scope_required")
+                frozen_row = connection.execute(
+                    text(
+                        "SELECT idempotency_key, request_hash FROM rm_target_note_intake_effects "
+                        "WHERE job_ref = :job_ref"
+                    ),
+                    {"job_ref": job_ref},
+                ).first()
+                if (
+                    frozen_row is None
+                    or frozen_row.idempotency_key != job.idempotency_key
+                    or frozen_row.request_hash != job.request_hash
+                ):
+                    raise OwnerConflict("asset_effect_scope_required")
             provenance_input = request.get("provenance")
             requested_asset_ref = request.get("asset_ref")
             if requested_asset_ref is None:
@@ -4241,6 +4376,21 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     "receipt_ref": receipt_ref,
                 },
             )
+            if on_accepted_in_transaction is not None:
+                accepted_binding = AcceptedAssetBinding(
+                    asset_ref=asset_ref,
+                    version_ref=version_ref,
+                    content_hash=prepared.content_hash,
+                    manifest_hash=manifest_hash,
+                    receipt=AcceptanceReceipt(
+                        issuer=RM_OWNER,
+                        kind=ASSET_RECEIPT_KIND,
+                        receipt_ref=receipt_ref,
+                        subject_ref=version_ref,
+                        payload_hash=receipt_hash,
+                    ),
+                )
+                on_accepted_in_transaction(connection, accepted_binding)
 
     def _fail_asset_intake(self, job_ref: str, failure_code: str) -> None:
         with self._database.write() as connection:
@@ -4254,7 +4404,22 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             if row is None or row.status in {"accepted", "failed"}:
                 return
             now = time.time()
-            request_summary_json, request_payload_scrubbed = _failed_asset_request_storage(row)
+            has_frozen_target_note = (
+                connection.execute(
+                    text(
+                        "SELECT 1 FROM rm_target_note_intake_effects "
+                        "WHERE job_ref = :job_ref"
+                    ),
+                    {"job_ref": job_ref},
+                ).first()
+                is not None
+            )
+            if has_frozen_target_note:
+                request_summary_json, request_payload_scrubbed = row.request_json, 0
+            else:
+                request_summary_json, request_payload_scrubbed = (
+                    _failed_asset_request_storage(row)
+                )
             connection.execute(
                 text(
                     "UPDATE rm_asset_intakes SET status = 'failed', "

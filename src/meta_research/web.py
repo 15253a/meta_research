@@ -45,7 +45,8 @@ from meta_research.harness import (
     HarnessAdmissionError,
 )
 from meta_research.native_session_cleanup import _NATIVE_DELETE_BATCH_SECONDS
-from meta_research.error_audit import RestrictedDiagnosticLog
+from meta_research.database import core_error_from_sqlite
+from meta_research.error_audit import RestrictedDiagnosticLog, audit_health_status
 from meta_research.error_contract import error_contract_from_core_error
 from meta_research.error_sanitization import format_field_path, redact_text, redact_value
 from meta_research.errors import (
@@ -1383,6 +1384,7 @@ def create_app(
             "status": "ready" if all(check["status"] == "ready" for check in checks) else "unavailable",
             "revision": latest_status_revision,
             "checks": checks,
+            "error_audit": audit_health_status(),
         }
 
     runtime._worker_health_provider = worker_health_status
@@ -1631,9 +1633,10 @@ def create_app(
     @app.exception_handler(Exception)
     async def unhandled_exception(_request: Request, error: Exception) -> JSONResponse:
         # Log ONLY View 1 sanitized frames (never raw exception message or chained secrets).
+        core_error = core_error_from_sqlite(error) or InvariantViolation("internal.error")
         diagnostic_log.record(
             error_contract_from_core_error(
-                InvariantViolation("internal.error"),
+                core_error,
                 phase="http",
                 operation_id="http.unhandled",
                 native_type=type(error).__name__,
@@ -1642,8 +1645,8 @@ def create_app(
         )
         LOGGER.error("unhandled HTTP exception (%s)", type(error).__name__)
         return JSONResponse(
-            status_code=500,
-            content={"detail": {"code": "internal.error"}},
+            status_code=http_status_for_error(core_error),
+            content={"detail": http_detail_for_error(core_error)},
         )
 
     @app.exception_handler(RequestValidationError)
@@ -3903,8 +3906,35 @@ def create_app(
             raise HTTPException(status_code=503, detail={"code": "timeline_summary_unavailable"})
         try:
             return recorder.query(quest_ref)
-        except (OSError, sqlite3.Error) as error:
-            raise HTTPException(status_code=503, detail={"code": "timeline_summary_unavailable"}) from error
+        except sqlite3.Error as error:
+            core_err = core_error_from_sqlite(error, resource_key="research-recorder:summaries.sqlite3")
+            assert core_err is not None
+            diagnostic_log.record(
+                error_contract_from_core_error(
+                    core_err,
+                    phase="http",
+                    operation_id="http.timeline_summaries.read",
+                    native_type=type(error).__name__,
+                ),
+                exc=error,
+            )
+            raise core_err from error
+        except OSError as error:
+            io_err = InfrastructureFailure(
+                "io.failed",
+                resource_key="research-recorder:summaries.sqlite3",
+                message="Timeline summary storage is unavailable.",
+            )
+            diagnostic_log.record(
+                error_contract_from_core_error(
+                    io_err,
+                    phase="http",
+                    operation_id="http.timeline_summaries.read",
+                    native_type=type(error).__name__,
+                ),
+                exc=error,
+            )
+            raise io_err from error
 
 
 
@@ -4536,8 +4566,14 @@ async def _process_research_assets(
     health: ReconciliationHealth,
     on_health_change: Callable[[], None] | None = None,
 ) -> None:
+    def _process_assets_and_promotions_once() -> bool:
+        progressed = runtime.owners.research_memory.process_asset_intake_once()
+        if runtime.owners.research_graph.process_pending_candidate_promotions_once():
+            progressed = True
+        return progressed
+
     await _process_background_operation(
-        runtime.owners.research_memory.process_asset_intake_once,
+        _process_assets_and_promotions_once,
         health=health,
         worker_label='research asset intake',
         timeout_code='asset_intake_io_timeout',

@@ -346,7 +346,7 @@ def test_recovery_attempt_can_reconcile_and_replay_the_original_dataset_effect(r
     assert changed.get("isError") and "dataset_idempotency_conflict" in str(changed)
     another_scope = _scope(runtime, quest_ref=question.quest_ref, run_ref="another-companion", root_ref="another-root", root_kind="idea")
     unrelated = _call(gateway, _channel(gateway, another_scope), "effects.reconcile", operation_id="research_graph.datasets.register", effect_id="lost-response")
-    assert unrelated["structuredContent"]["status"] == "not_found"
+    assert unrelated["structuredContent"]["status"] == "not_applied"
 
 
 def test_dataset_effect_ids_remain_separate_between_operation_families(runtime):

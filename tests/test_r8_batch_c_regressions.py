@@ -576,7 +576,7 @@ def test_f6a_candidates_promote_zero_hash_idempotent_parent_reuse_and_reconcile(
                 effect_id="promote-r8-t1-001",
             )
         )
-        assert rec_applied["status"] == "applied"
+        assert rec_applied["status"] == "accepted"
         assert rec_applied["result"]["dataset_refs"] == first["dataset_refs"]
 
         rec_missing = _accepted(
@@ -938,7 +938,7 @@ def test_p0_1_candidates_promote_in_progress_reconcile_and_idempotency_conflict(
         assert crashed.get("isError") is True
         monkeypatch.setattr(rg, "register_dataset", real_register_dataset)
 
-        # effects.reconcile MUST report in_progress, NEVER not_applied!
+        # effects.reconcile MUST report waiting (unified from in_progress), NEVER not_applied!
         rec = _accepted(
             _call(
                 runtime,
@@ -948,7 +948,7 @@ def test_p0_1_candidates_promote_in_progress_reconcile_and_idempotency_conflict(
                 effect_id=effect_id,
             )
         )
-        assert rec["status"] == "in_progress"
+        assert rec["status"] == "waiting"
         assert rec["result"]["commit_ref"] == commit.commit_ref
 
         # Reusing the same effect_id with a different payload MUST fail with conflict.
@@ -986,7 +986,7 @@ def test_p0_1_candidates_promote_in_progress_reconcile_and_idempotency_conflict(
                 effect_id=effect_id,
             )
         )
-        assert rec_after["status"] == "applied"
+        assert rec_after["status"] == "accepted"
         assert rec_after["result"]["dataset_refs"] == resumed["dataset_refs"]
     finally:
         runtime.close()

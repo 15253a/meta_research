@@ -73,7 +73,12 @@ from meta_research.bundle_target_contract import (
     strategy_update_from_dict,
 )
 from meta_research.control_contract import signed_owner_preview, validate_control_payload
-from meta_research.database import Database
+from meta_research.database import (
+    Database,
+    is_sqlite_unique_constraint,
+    raise_for_sqlite_integrity_error,
+    raise_for_sqlite_operational_error,
+)
 from meta_research.owners.asset_lifecycle import assert_asset_usable
 from meta_research.baseline_identity import (
     BASELINE_METHOD_REJECTION_FEEDBACK,
@@ -1665,6 +1670,16 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
         idempotency_key: str,
         verify_content: bool = True,
         effect_scope=None,
+    ) -> AcceptedAssetRole: ...
+
+    def accept_asset_role_in_transaction(
+        self,
+        connection: Connection,
+        *,
+        binding: AcceptedAssetBinding,
+        role: str,
+        quest_ref: str,
+        idempotency_key: str,
     ) -> AcceptedAssetRole: ...
 
     def query_asset_roles(
@@ -10793,6 +10808,184 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
     ) -> None:
         self._receipt_verifier.verify_accepted_formal_plan_binding(binding)
 
+    def accept_asset_role_in_transaction(
+        self,
+        connection: Connection,
+        *,
+        binding: AcceptedAssetBinding,
+        role: str,
+        quest_ref: str,
+        idempotency_key: str,
+    ) -> AcceptedAssetRole:
+        """Accept an asset role on an already-open same-DB fenced_write connection.
+
+        Used by same-DB RM+RG atomic material intake so both owners commit or roll back
+        together while preserving strict RM/RG table ownership boundaries.
+        """
+        if role not in {"evidence", "quest_source_material"}:
+            raise OwnerConflict("asset_role_invalid")
+        if not idempotency_key or len(idempotency_key) > 128:
+            raise OwnerConflict("asset_role_idempotency_key_invalid")
+        request = {
+            "binding": binding.as_dict(),
+            "role": role,
+            "quest_ref": quest_ref,
+        }
+        request_hash = canonical_hash(request)
+        command = connection.execute(
+            text(
+                "SELECT * FROM rg_asset_role_commands WHERE idempotency_key = "
+                ":idempotency_key"
+            ),
+            {"idempotency_key": idempotency_key},
+        ).first()
+        if command is not None:
+            if command.request_hash != request_hash:
+                raise OwnerConflict("asset_role_idempotency_conflict")
+            existing = connection.execute(
+                text("SELECT * FROM rg_asset_roles WHERE role_ref = :role_ref"),
+                {"role_ref": command.role_ref},
+            ).first()
+            if existing is None:
+                raise OwnerConflict("asset_role_command_invalid")
+            return _accepted_asset_role(existing)
+        quest_row = connection.execute(
+            text("SELECT * FROM rg_quests WHERE quest_ref = :quest_ref"),
+            {"quest_ref": quest_ref},
+        ).first()
+        if quest_row is None:
+            raise OwnerConflict("asset_role_quest_invalid")
+        quest = _accepted_quest(quest_row)
+        self._receipt_verifier.verify_quest_receipt(
+            initialization_id=quest.initialization_id,
+            quest_ref=quest.quest_ref,
+            proposal_ref=quest.proposal_ref,
+            proposal_hash=quest.proposal_hash,
+            confirmation_ref=quest.confirmation.receipt_ref,
+            receipt=quest.receipt,
+        )
+        semantic_replay = connection.execute(
+            text(
+                "SELECT * FROM rg_asset_roles WHERE version_ref = :version_ref "
+                "AND role = :role AND quest_ref = :quest_ref"
+            ),
+            {
+                "version_ref": binding.version_ref,
+                "role": role,
+                "quest_ref": quest_ref,
+            },
+        ).first()
+        if semantic_replay is not None:
+            if semantic_replay.request_hash != request_hash:
+                raise OwnerConflict("asset_role_acceptance_conflict")
+            connection.execute(
+                text(
+                    "INSERT INTO rg_asset_role_commands (idempotency_key, "
+                    "request_hash, role_ref, recorded_at) VALUES "
+                    "(:idempotency_key, :request_hash, :role_ref, :recorded_at)"
+                ),
+                {
+                    "idempotency_key": idempotency_key,
+                    "request_hash": request_hash,
+                    "role_ref": semantic_replay.role_ref,
+                    "recorded_at": time.time(),
+                },
+            )
+            return _accepted_asset_role(semantic_replay)
+        version_role_count = int(
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM rg_asset_roles WHERE "
+                    "version_ref = :version_ref"
+                ),
+                {"version_ref": binding.version_ref},
+            ).scalar_one()
+        )
+        if version_role_count >= MAX_ASSET_ROLES_PER_VERSION:
+            raise OwnerConflict("asset_version_role_limit_reached")
+        role_ref = new_ref("asset_role")
+        assert_asset_usable(connection, binding.version_ref)
+        receipt_ref = new_ref("rg_asset_role_receipt")
+        bindings = {
+            "version_ref": binding.version_ref,
+            "asset_ref": binding.asset_ref,
+            "asset_hash": binding.content_hash,
+            "manifest_hash": binding.manifest_hash,
+            "asset_receipt_kind": binding.receipt.kind,
+            "asset_receipt_ref": binding.receipt.receipt_ref,
+            "asset_receipt_hash": binding.receipt.payload_hash,
+            "role": role,
+            "quest_ref": quest_ref,
+        }
+        receipt_hash = _receipt_hash(ASSET_ROLE_RECEIPT_KIND, role_ref, bindings)
+        now = time.time()
+        connection.execute(
+            text(
+                "INSERT INTO rg_asset_roles (role_ref, version_ref, asset_ref, "
+                "asset_hash, manifest_hash, asset_receipt_kind, "
+                "asset_receipt_ref, asset_receipt_hash, role, quest_ref, "
+                "idempotency_key, request_hash, receipt_ref, receipt_hash, "
+                "accepted_at) VALUES (:role_ref, :version_ref, :asset_ref, "
+                ":asset_hash, :manifest_hash, :asset_receipt_kind, "
+                ":asset_receipt_ref, :asset_receipt_hash, :role, :quest_ref, "
+                ":idempotency_key, :request_hash, :receipt_ref, :receipt_hash, "
+                ":accepted_at)"
+            ),
+            {
+                **bindings,
+                "role_ref": role_ref,
+                "idempotency_key": idempotency_key,
+                "request_hash": request_hash,
+                "receipt_ref": receipt_ref,
+                "receipt_hash": receipt_hash,
+                "accepted_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO rg_asset_role_commands (idempotency_key, "
+                "request_hash, role_ref, recorded_at) VALUES "
+                "(:idempotency_key, :request_hash, :role_ref, :recorded_at)"
+            ),
+            {
+                "idempotency_key": idempotency_key,
+                "request_hash": request_hash,
+                "role_ref": role_ref,
+                "recorded_at": now,
+            },
+        )
+        role_counter = (
+            "evidence_role_count"
+            if role == "evidence"
+            else "source_material_role_count"
+        )
+        connection.execute(
+            text(
+                "UPDATE research_graph_state SET revision = revision + 1, "
+                "asset_role_count = asset_role_count + 1, "
+                f"{role_counter} = {role_counter} + 1 "
+                "WHERE singleton = 'owner'"
+            )
+        )
+        self._feed.record(
+            connection,
+            "research_graph.asset_role_accepted",
+            {
+                "role_ref": role_ref,
+                "version_ref": binding.version_ref,
+                "role": role,
+                "quest_ref": quest_ref,
+                "receipt_ref": receipt_ref,
+            },
+        )
+        inserted = connection.execute(
+            text("SELECT * FROM rg_asset_roles WHERE role_ref = :role_ref"),
+            {"role_ref": role_ref},
+        ).first()
+        if inserted is None:
+            raise OwnerConflict("asset_role_missing_after_commit")
+        return _accepted_asset_role(inserted)
+
     def accept_asset_role(
         self,
         *,
@@ -13588,7 +13781,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     },
                 )
         except IntegrityError as error:
-            raise OwnerConflict("formal_plan_content_acceptance_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="formal_plan_content_acceptance_conflict"
+            )
         accepted = self.query_formal_plan_content_acceptance(formal_plan_ref)
         if accepted is None:
             raise OwnerConflict("formal_plan_content_acceptance_missing_after_commit")
@@ -14021,7 +14216,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict("target_graph_rejection_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_graph_rejection_conflict"
+            )
         rejected = self.query_target_graph_rejection(submission_ref)
         if rejected is None:
             raise OwnerConflict("target_graph_rejection_missing_after_commit")
@@ -15547,9 +15744,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                         },
                     )
         except OperationalError as error:
-            raise OwnerConflict("target_measurement_attempt_stale") from error
+            raise_for_sqlite_operational_error(error)
         except IntegrityError as error:
-            raise OwnerConflict("target_measurement_attempt_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_measurement_attempt_conflict"
+            )
         accepted = self.query_target_measurement_attempt(evaluation_attempt_ref)
         if accepted is None:
             raise OwnerConflict("target_measurement_attempt_missing_after_commit")
@@ -16270,9 +16469,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     ):
                         raise OwnerConflict("target_formal_measurement_conflict")
         except OperationalError as error:
-            raise OwnerConflict("target_formal_measurement_stale") from error
+            raise_for_sqlite_operational_error(error)
         except IntegrityError as error:
-            raise OwnerConflict("target_formal_measurement_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_formal_measurement_conflict"
+            )
         accepted = self.query_target_formal_metric_result(evaluation_attempt_ref)
         if accepted is None:
             raise OwnerConflict("target_formal_measurement_missing_after_commit")
@@ -17723,6 +17924,10 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             # this immutable Owner rejection can reopen the same Root.
             return reject_candidate(error)
         except IntegrityError as error:
+            if not is_sqlite_unique_constraint(error):
+                raise_for_sqlite_integrity_error(
+                    error, unique_conflict_code="target_root_commit_conflict"
+                )
             with self._database.read() as connection:
                 raced = connection.execute(
                     text(
@@ -17732,7 +17937,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     {"target_ref": target.target_ref},
                 ).first()
             if raced is None:
-                raise OwnerConflict("target_root_commit_conflict") from error
+                raise_for_sqlite_integrity_error(
+                    error, unique_conflict_code="target_root_commit_conflict"
+                )
             return self.accept_target_commit_from_root_completion(
                 completion=completion,
                 manifest=manifest,
@@ -18035,10 +18242,12 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     },
                 )
         except OperationalError as error:
-            raise OwnerConflict(
-                "formal_v3_native_execution_closure_stale"
-            ) from error
+            raise_for_sqlite_operational_error(error)
         except IntegrityError as error:
+            if not is_sqlite_unique_constraint(error):
+                raise_for_sqlite_integrity_error(
+                    error, unique_conflict_code="target_commit_conflict"
+                )
             with self._database.read() as connection:
                 raced = connection.execute(
                     text(
@@ -18048,7 +18257,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     {"target_ref": target_ref},
                 ).first()
             if raced is None:
-                raise OwnerConflict("target_commit_conflict") from error
+                raise_for_sqlite_integrity_error(
+                    error, unique_conflict_code="target_commit_conflict"
+                )
             return self.accept_target_commit_from_native_execution_closure(
                 target_ref=target_ref,
                 target_execution_closure_ref=target_execution_closure_ref,

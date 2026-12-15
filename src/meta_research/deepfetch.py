@@ -2837,11 +2837,15 @@ class CodexDeepFetchAdapter:
                         "effect_id": effect_id,
                     },
                 )
-                if execution.get("status") == "running":
+                raw_status = execution.get("status")
+                batch_status = execution.get("batch_status")
+                if raw_status == "running" or (
+                    raw_status == "waiting" and batch_status == "running"
+                ):
                     raise DeepFetchUnavailable("deepfetch_provider_reconciliation_pending")
-                if execution.get("status") == "unknown_outcome":
+                if raw_status in {"unknown_outcome", "not_applied"}:
                     continue
-                if execution.get("status") == "waiting_user" or (
+                if raw_status == "waiting_user" or batch_status == "waiting_user" or (
                     isinstance(execution.get("results"), list)
                     and any(
                         isinstance(item, dict) and item.get("status") == "waiting_user"
@@ -2897,13 +2901,17 @@ class CodexDeepFetchAdapter:
                         "effect_id": effect_id,
                     },
                 )
-                if execution.get("status") == "running":
+                raw_status = execution.get("status")
+                batch_status = execution.get("batch_status")
+                if raw_status == "running" or (
+                    raw_status == "waiting" and batch_status == "running"
+                ):
                     raise DeepFetchUnavailable(
                         "deepfetch_provider_reconciliation_pending"
                     )
-                if execution.get("status") == "unknown_outcome":
+                if raw_status in {"unknown_outcome", "not_applied"}:
                     continue
-                if execution.get("status") == "waiting_user" or (
+                if raw_status == "waiting_user" or batch_status == "waiting_user" or (
                     isinstance(execution.get("results"), list)
                     and any(
                         isinstance(item, dict) and item.get("status") == "waiting_user"
@@ -4321,9 +4329,16 @@ def _semantic_acquisition_item_proofs(
 ) -> tuple[dict[str, object], ...]:
     results = execution.get("results")
     request_id = execution.get("request_id")
-    status = execution.get("status")
+    raw_status = execution.get("status")
+    batch_status = execution.get("batch_status")
+    allowed_keys = (
+        {"effect_id", "request_id", "status", "batch_status", "results"}
+        if "batch_status" in execution
+        else {"effect_id", "request_id", "status", "results"}
+    )
+    status = batch_status if (raw_status == "accepted" and isinstance(batch_status, str)) else raw_status
     if (
-        set(execution) != {"effect_id", "request_id", "status", "results"}
+        set(execution) != allowed_keys
         or execution.get("effect_id") != effect_id
         or not isinstance(request_id, str)
         or not request_id

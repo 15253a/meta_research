@@ -42,11 +42,15 @@ class MaterialProcessingMixin:
 
 class RuntimeMaterialOperation:
     """Adapt the common observed-file copy to an authenticated research work."""
-    def __init__(self, human, context):
+    def __init__(self, human, context, *, read_only: bool = False):
         self.human, self.context = human, context
         self.operation_ref = context.run_ref
         self.fence_ref = canonical_hash({"run_ref": context.run_ref, "root_session_ref": context.root_session_ref})
-        self.work = RuntimeMaterialWork(human._root_workspaces.bind_runtime(context).location)
+        self.work = RuntimeMaterialWork(
+            human._root_workspaces.bind_runtime(
+                context, create_directory=not read_only
+            ).location
+        )
 
     def authorize(self, context, reference_ref):
         self.human._material_scope(context)

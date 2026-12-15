@@ -276,8 +276,8 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                 if sum(name in values for name in ("text", "source", "target_workspace_note")) != 1:
                     raise OwnerConflict("asset_source_payload_ambiguous", {
                         "message": "intake requires exactly one of text, source or target_workspace_note.",
-                        "correction": "If previously submitted, reconcile the original arguments first. Keep only the payload matching the intended source.",
-                        "execution_stage": "before_source_resolution", "call_execution": "not_started", "effect_status": "unknown",
+                        "correction": "Keep only the payload matching the intended source. This submission did not start an effect.",
+                        "execution_stage": "before_source_resolution", "call_execution": "not_started", "effect_status": "not_applied",
                     })
                 selector = values.pop("target_workspace_note", None)
                 source_selector = values.pop("source", None)
@@ -337,27 +337,26 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     for binding in change.get("evidence_bindings", []):
                         scope(context, binding["version_ref"])
 
-                def _accept_material_role(intake_result) -> None:
-                    if (
-                        isinstance(source_selector, dict)
-                        and source_selector.get("kind") == "material"
-                        and intake_result.status == "accepted"
-                        and intake_result.asset is not None
-                    ):
-                        graph.accept_asset_role(
-                            binding=intake_result.asset.as_binding(),
-                            role="quest_source_material",
-                            quest_ref=quest,
-                            idempotency_key=canonical_hash(
-                                {"intake_effect_key": effect_key, "role": "quest_source_material"}
-                            ),
-                            verify_content=False,
-                        )
+                is_material_source = (
+                    isinstance(source_selector, dict)
+                    and source_selector.get("kind") == "material"
+                )
+                role_idempotency_key = canonical_hash(
+                    {"intake_effect_key": effect_key, "role": "quest_source_material"}
+                )
+
+                def _accept_material_role_in_tx(connection, binding) -> None:
+                    graph.accept_asset_role_in_transaction(
+                        connection,
+                        binding=binding,
+                        role="quest_source_material",
+                        quest_ref=quest,
+                        idempotency_key=role_idempotency_key,
+                    )
 
                 if selected_source is not None:
                     replay = memory.query_asset_intake_by_idempotency_key(effect_key, request)
                     if replay is not None and replay.status in {"accepted", "failed"}:
-                        _accept_material_role(replay)
                         return replay.as_public_dict()
                     observed_source = selected_source.inspect()
 
@@ -382,15 +381,25 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                         for binding in change.get("evidence_bindings", []):
                             scope(context, binding["version_ref"])
 
-                submit = (
-                    memory.submit_target_note_intake
-                    if selector is not None
-                    else memory.submit_asset_intake
-                )
-                result = submit(
-                    request, idempotency_key=effect_key, effect_scope=effect_scope
-                )
-                _accept_material_role(result)
+                if selector is not None:
+                    result = memory.submit_target_note_intake(
+                        request,
+                        idempotency_key=effect_key,
+                        effect_scope=effect_scope,
+                    )
+                elif is_material_source:
+                    result = memory.submit_asset_intake(
+                        request,
+                        idempotency_key=effect_key,
+                        effect_scope=effect_scope,
+                        on_accepted_in_transaction=_accept_material_role_in_tx,
+                    )
+                else:
+                    result = memory.submit_asset_intake(
+                        request,
+                        idempotency_key=effect_key,
+                        effect_scope=effect_scope,
+                    )
                 return result.as_public_dict()
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error

@@ -211,7 +211,7 @@ class HumanRequestOwnerInterface(Protocol):
 
     def reconcile_human_request_effect(
         self, effect_key: str, *, follow_current_revision: bool = True
-    ) -> dict[str, object]: ...
+    ) -> dict[str, object] | None: ...
 
 
 
@@ -292,7 +292,7 @@ class HumanRequestOwnerMixin:
 
     def reconcile_human_request_effect(
         self, effect_key: str, *, follow_current_revision: bool = True
-    ) -> dict[str, object]:
+    ) -> dict[str, object] | None:
         return self._human_request_owner.reconcile_human_request_effect(
             effect_key, follow_current_revision=follow_current_revision
         )
@@ -1477,8 +1477,12 @@ class SQLiteHumanRequestOwner:
 
     def reconcile_human_request_effect(
         self, effect_key: str, *, follow_current_revision: bool = True
-    ) -> dict[str, object]:
-        """Read a matching effect, optionally following its current revision."""
+    ) -> dict[str, object] | None:
+        """Read a matching effect, optionally following its current revision.
+
+        Returns ``None`` when the authoritative ledger confirms no matching
+        effect was submitted (distinct from DB read errors, which propagate).
+        """
 
         _validate_idempotency_key(effect_key)
         with self._database.read() as connection:
@@ -1488,7 +1492,7 @@ class SQLiteHumanRequestOwner:
                 effect_key=effect_key,
             )
         if row is None:
-            raise OwnerConflict("effect_not_found")
+            return None
         request = self.query_human_request(
             cast(str, row.request_ref),
             materialize_expiration=False,

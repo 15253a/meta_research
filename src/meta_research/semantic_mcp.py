@@ -701,7 +701,7 @@ class SemanticMcpGateway:
             details = dict(error.details or {})
             if error.code in operation.error_descriptions:
                 details.setdefault("message", operation.error_descriptions[error.code])
-            if operation.access_mode in {"effect", "reconcile"}:
+            if operation.access_mode == "effect":
                 # The wrapper cannot infer transaction outcome from an Owner code.
                 # Keep any more precise phase/outcome supplied by that Owner.
                 recovery = _post_handler_failure(operation, arguments, "handler")
@@ -718,6 +718,11 @@ class SemanticMcpGateway:
                         "This operation is not authorized for the current root or phase and did not start an effect. "
                         "Stop calling it from this root or hand off to an authorized root."
                     )
+            elif operation.access_mode == "reconcile":
+                details.setdefault("operation_id", operation.semantic_operation_id)
+                details.setdefault("execution_stage", "handler")
+                details.setdefault("effect_status", "not_applied")
+                details.setdefault("call_execution", "not_started")
             effect_id = (
                 arguments.get("effect_id")
                 if isinstance(arguments.get("effect_id"), str)
@@ -739,17 +744,20 @@ class SemanticMcpGateway:
                 ),
             }
         except Exception as error:
+            from meta_research.database import core_error_from_sqlite
+
             effect_id = (
                 arguments.get("effect_id")
                 if isinstance(arguments.get("effect_id"), str)
                 else None
             )
             reconcile_reader = _build_reconcile_reader(operation, arguments, effect_id)
+            core_err = core_error_from_sqlite(error) or InvariantViolation("internal.error")
             return 200, {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": _core_tool_error(
-                    InvariantViolation("internal.error"),
+                    core_err,
                     context=context,
                     operation=operation,
                     phase="handler",
@@ -761,60 +769,113 @@ class SemanticMcpGateway:
                     diagnostic_log=self._diagnostic_log,
                 ),
             }
-        output_problem = _schema_problem(result, operation.output_schema)
-        if output_problem is not None:
-            effect_id = (
-                arguments.get("effect_id")
-                if isinstance(arguments.get("effect_id"), str)
-                else None
-            )
-            reconcile_reader = _build_reconcile_reader(operation, arguments, effect_id)
-            return 200, {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": _contract_tool_error("semantic_output_schema_mismatch", {
-                    **_post_handler_failure(operation, arguments, "output_validation"),
-                    **output_problem}, context=context, operation=operation,
-                    phase="output_validation",
-                    effect_id=effect_id,
-                    reconcile_reader=reconcile_reader,
-                    error_audit_store=self._error_audit_store),
-            }
+        # Post-commit output validation & UTF-8 JSON serialization (strictly orthogonal to committed effect).
+        effect_id = (
+            arguments.get("effect_id")
+            if isinstance(arguments.get("effect_id"), str)
+            else None
+        )
+        output_problem: dict[str, object] | None = None
+        encoded: str | None = None
+        serialize_error: Exception | None = None
         try:
-            encoded = json.dumps(
-                result, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-            )
-        except (TypeError, ValueError) as error:
-            effect_id = (
-                arguments.get("effect_id")
-                if isinstance(arguments.get("effect_id"), str)
-                else None
-            )
-            reconcile_reader = _build_reconcile_reader(operation, arguments, effect_id)
+            output_problem = _schema_problem(result, operation.output_schema)
+            if output_problem is None:
+                encoded = json.dumps(
+                    result, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+                )
+                encoded.encode("utf-8")
+        except Exception as error:
+            serialize_error = error
+        if output_problem is not None or serialize_error is not None:
+            if operation.access_mode == "effect":
+                rebuild_effect_id = effect_id or _derived_reconcile_effect_id(
+                    operation.semantic_operation_id, arguments
+                )
+                if rebuild_effect_id is not None:
+                    rebuilt = self._try_rebuild_effect_output(
+                        context=context,
+                        operation=operation,
+                        arguments=arguments,
+                        effect_id=rebuild_effect_id,
+                    )
+                    if rebuilt is not None:
+                        rebuilt_payload, rebuilt_encoded = rebuilt
+                        return 200, {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {
+                                "content": [{"type": "text", "text": rebuilt_encoded}],
+                                "structuredContent": rebuilt_payload,
+                                "isError": False,
+                            },
+                        }
+            if serialize_error is not None:
+                return 200, {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": _core_tool_error(
+                        ProtocolViolation(
+                            "output.invalid",
+                            message="Handler output could not be serialized to valid UTF-8 JSON.",
+                        ),
+                        context=context,
+                        operation=operation,
+                        phase="output_validation",
+                        effect_id=effect_id,
+                        effect_status=(
+                            EffectStatus.APPLIED
+                            if operation.access_mode == "effect"
+                            else EffectStatus.NOT_STARTED
+                        ),
+                        reconcile_reader=None,
+                        native_type=type(serialize_error).__name__,
+                        raw_exc=serialize_error,
+                        error_audit_store=self._error_audit_store,
+                        diagnostic_log=self._diagnostic_log,
+                    ),
+                }
+            assert output_problem is not None
+            if operation.access_mode == "effect":
+                return 200, {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": _core_tool_error(
+                        ProtocolViolation(
+                            "output.invalid",
+                            path=output_problem.get("path"),
+                            expected=output_problem.get("expected"),
+                            message="Handler output violates its contract after commit.",
+                            legacy_code="semantic_output_schema_mismatch",
+                        ),
+                        context=context,
+                        operation=operation,
+                        phase="output_validation",
+                        effect_id=effect_id,
+                        effect_status=EffectStatus.APPLIED,
+                        reconcile_reader=None,
+                        error_audit_store=self._error_audit_store,
+                        diagnostic_log=self._diagnostic_log,
+                    ),
+                }
             return 200, {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": _core_tool_error(
-                    ProtocolViolation(
-                        "output.invalid",
-                        message="Handler output could not be serialized to JSON.",
-                    ),
+                "result": _contract_tool_error(
+                    "semantic_output_schema_mismatch",
+                    {
+                        **_post_handler_failure(operation, arguments, "output_validation"),
+                        **output_problem,
+                    },
                     context=context,
                     operation=operation,
                     phase="output_validation",
                     effect_id=effect_id,
-                    effect_status=(
-                        EffectStatus.UNKNOWN
-                        if operation.access_mode in {"effect", "reconcile"}
-                        else EffectStatus.NOT_STARTED
-                    ),
-                    reconcile_reader=reconcile_reader,
-                    native_type=type(error).__name__,
-                    raw_exc=error,
+                    reconcile_reader=None,
                     error_audit_store=self._error_audit_store,
-                    diagnostic_log=self._diagnostic_log,
                 ),
             }
+        assert encoded is not None
         return 200, {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -824,6 +885,127 @@ class SemanticMcpGateway:
                 "isError": False,
             },
         }
+
+    def _try_rebuild_effect_output(
+        self,
+        *,
+        context: SemanticCallContext,
+        operation: SemanticOperation,
+        arguments: dict[str, object],
+        effect_id: str,
+    ) -> tuple[dict[str, object], str] | None:
+        """Attempt read-only authoritative receipt reconstruction after post-commit output failure.
+
+        Never synthesizes success from a failed/waiting inner result or mismatched effect_id,
+        and never allows validation/serialization exceptions to escape.
+        """
+        try:
+            rec_op_id = operation.reconciliation_operation_id or "effects.reconcile"
+            rec_op = self._operations.get(rec_op_id)
+            if rec_op is None or rec_op.access_mode != "reconcile":
+                return None
+            rec_args: dict[str, object] = (
+                {"operation_id": operation.semantic_operation_id, "effect_id": effect_id}
+                if rec_op_id == "effects.reconcile"
+                else {"effect_id": effect_id}
+            )
+            _append_reconcile_extras(rec_args, operation.semantic_operation_id, arguments)
+            reconciled = rec_op.handler(replace(context, operation_id=rec_op_id), rec_args)
+            if not isinstance(reconciled, dict):
+                return None
+            rec_status = reconciled.get("status")
+            if not isinstance(rec_status, str) or rec_status not in {
+                "accepted",
+                "applied",
+                "effect_confirmed",
+            }:
+                return None
+            reconciled_effect_id = reconciled.get("effect_id")
+            if (
+                reconciled_effect_id is not None
+                and reconciled_effect_id != effect_id
+            ):
+                return None
+            non_success_statuses = {
+                "failed",
+                "waiting",
+                "queued",
+                "processing",
+                "running",
+                "in_progress",
+                "pending",
+                "not_applied",
+                "not_found",
+                "unknown",
+                "unknown_outcome",
+            }
+            inner = reconciled.get("result")
+            if isinstance(inner, dict):
+                inner_status = inner.get("status")
+                if inner_status is not None and (
+                    not isinstance(inner_status, str)
+                    or inner_status in non_success_statuses
+                ):
+                    return None
+                inner_effect_id = inner.get("effect_id")
+                if inner_effect_id is not None and inner_effect_id != effect_id:
+                    return None
+            schema = operation.output_schema
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            required_fields = (
+                set(schema.get("required", ())) if isinstance(schema, dict) else set()
+            )
+            expects_result_envelope = (
+                "result" in required_fields
+                or (isinstance(props, dict) and "result" in props)
+            )
+            candidates: list[dict[str, object]] = []
+            # 1. If the operation returns an unwrapped record (schema does not define a
+            #    `result` envelope), prefer the authoritative inner `result` dict directly.
+            if not expects_result_envelope and isinstance(inner, dict):
+                if _schema_problem(inner, schema) is None:
+                    candidates.append(inner)
+            # 2. Otherwise (or when no unwrapped `result` exists), validate the top-level
+            #    reconciled payload (restoring batch_status for acquisition when present).
+            if not candidates and (expects_result_envelope or inner is None):
+                top_candidate = dict(reconciled)
+                if (
+                    operation.semantic_operation_id == "agent_runtime.acquisition.request"
+                    and isinstance(top_candidate.get("batch_status"), str)
+                ):
+                    batch_status = str(top_candidate.pop("batch_status"))
+                    top_candidate["status"] = batch_status
+                if _schema_problem(top_candidate, schema) is None:
+                    candidates.append(top_candidate)
+                elif rec_status == "accepted" and isinstance(props, dict):
+                    status_schema = props.get("status")
+                    status_const = (
+                        status_schema.get("const")
+                        if isinstance(status_schema, dict)
+                        else None
+                    )
+                    if not isinstance(status_const, str) and isinstance(status_schema, dict):
+                        status_enum = status_schema.get("enum")
+                        if (
+                            isinstance(status_enum, (list, tuple))
+                            and len(status_enum) == 1
+                            and isinstance(status_enum[0], str)
+                        ):
+                            status_const = status_enum[0]
+                    if isinstance(status_const, str):
+                        restored = {**top_candidate, "status": status_const}
+                        if _schema_problem(restored, schema) is None:
+                            candidates.append(restored)
+            if not candidates:
+                return None
+            chosen = candidates[0]
+            rebuilt_encoded = json.dumps(
+                chosen, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
+            rebuilt_encoded.encode("utf-8")
+            return chosen, rebuilt_encoded
+        except Exception:
+            return None
 
     def _unavailable_reason(self, operation_id: str, context: SemanticCallContext) -> str | None:
         operation = self._operations.get(operation_id)
@@ -1582,8 +1764,11 @@ def _post_handler_failure(
         if isinstance(arguments.get("effect_id"), str):
             details["effect_id"] = arguments["effect_id"]
     elif operation.access_mode == "reconcile":
-        details.update({"effect_status": "unknown",
-                        "correction": "Restore reconciliation first. Keep the original operation_id and effect_id; the outcome is still unknown."})
+        details.update({
+            "effect_status": "not_applied",
+            "call_execution": "not_started",
+            "correction": "Reconciliation read failed without modifying state; retry the read once the underlying issue clears.",
+        })
         if isinstance(arguments.get("effect_id"), str):
             details["effect_id"] = arguments["effect_id"]
     return details
@@ -1615,45 +1800,51 @@ def _append_reconcile_extras(
             args["delivery_ref"] = delivery_ref.strip()
 
 
+def _derived_reconcile_effect_id(
+    target_operation_id: str,
+    arguments: dict[str, object],
+) -> str | None:
+    """Reuse existing business-key derivation when caller omitted optional effect_id."""
+    if target_operation_id == "human_guidance.read":
+        delivery_ref = arguments.get("delivery_ref")
+        if isinstance(delivery_ref, str) and delivery_ref.strip():
+            return f"delivery-read:{delivery_ref.strip()}"
+    elif target_operation_id == "human_request.open":
+        target_ref = arguments.get("target_ref")
+        if isinstance(target_ref, str) and target_ref.strip():
+            return f"cap-auth:{target_ref.strip()}"
+    return None
+
+
 def _build_reconcile_reader(
     operation: SemanticOperation,
     arguments: dict[str, object],
     effect_id: str | None,
 ) -> dict[str, object] | None:
-    """Derive a valid, non-self-referential reconciliation reader from operation & arguments."""
-    if operation.access_mode == "effect":
-        if effect_id is None:
-            return None
-        rec_op = operation.reconciliation_operation_id or "effects.reconcile"
-        if rec_op == "effects.reconcile" and operation.semantic_operation_id == "effects.reconcile":
-            return None
-        args: dict[str, object] = (
-            {"operation_id": operation.semantic_operation_id, "effect_id": effect_id}
-            if rec_op == "effects.reconcile"
-            else {"effect_id": effect_id}
-        )
-        _append_reconcile_extras(args, operation.semantic_operation_id, arguments)
-        return {"operation_id": rec_op, "arguments": args}
-    if operation.access_mode == "reconcile":
-        if operation.semantic_operation_id == "effects.reconcile":
-            orig_op = arguments.get("operation_id")
-            orig_eff = arguments.get("effect_id")
-            if (
-                isinstance(orig_op, str)
-                and orig_op
-                and orig_op != "effects.reconcile"
-                and isinstance(orig_eff, str)
-                and orig_eff
-            ):
-                args = {"operation_id": orig_op, "effect_id": orig_eff}
-                _append_reconcile_extras(args, orig_op, arguments)
-                return {"operation_id": "effects.reconcile", "arguments": args}
-            return None
-        if effect_id is not None:
-            args = {"effect_id": effect_id}
-            _append_reconcile_extras(args, operation.semantic_operation_id, arguments)
-            return {"operation_id": operation.semantic_operation_id, "arguments": args}
-    return None
+    """Derive a valid, non-self-referential reconciliation reader for mutating effects only.
+
+    Reconcile read failures (`access_mode == "reconcile"`) MUST NEVER emit a self-referential
+    reconcile_reader or spawn a reconcile task targeting reconcile itself.
+    """
+    if operation.access_mode != "effect":
+        return None
+    resolved_effect_id = (
+        effect_id
+        if isinstance(effect_id, str) and effect_id.strip()
+        else _derived_reconcile_effect_id(operation.semantic_operation_id, arguments)
+    )
+    if resolved_effect_id is None:
+        return None
+    rec_op = operation.reconciliation_operation_id or "effects.reconcile"
+    if rec_op == "effects.reconcile" and operation.semantic_operation_id == "effects.reconcile":
+        return None
+    args: dict[str, object] = (
+        {"operation_id": operation.semantic_operation_id, "effect_id": resolved_effect_id}
+        if rec_op == "effects.reconcile"
+        else {"effect_id": resolved_effect_id}
+    )
+    _append_reconcile_extras(args, operation.semantic_operation_id, arguments)
+    return {"operation_id": rec_op, "arguments": args}
 
 
 def _tool_error(code: str, details: dict[str, object] | None = None) -> dict[str, object]:
@@ -1718,8 +1909,9 @@ def _audit_best_effort(
     contract,
     *,
     effect: bool,
+    reconcile: bool = False,
 ) -> None:
-    if error_audit_store is None:
+    if error_audit_store is None or reconcile:
         return
     if not effect and contract.recovery_owner is RecoveryOwner.AGENT:
         return
@@ -1773,7 +1965,7 @@ def _core_tool_error(
         if context is not None and context.operation_id
         else "mcp"
     )
-    effect = operation is not None and operation.access_mode in {"effect", "reconcile"}
+    effect = operation is not None and operation.access_mode == "effect"
     operation_ref = context.operation_ref(effect_id) if context is not None else None
     scope_refs = (
         {
@@ -1796,7 +1988,12 @@ def _core_tool_error(
         scope_refs=scope_refs,
         native_type=native_type,
     )
-    _audit_best_effort(error_audit_store, contract, effect=effect)
+    _audit_best_effort(
+        error_audit_store,
+        contract,
+        effect=effect,
+        reconcile=(operation is not None and operation.access_mode == "reconcile"),
+    )
     if diagnostic_log is not None and (
         raw_exc is not None or contract.recovery_owner is not RecoveryOwner.AGENT
     ):
@@ -1822,7 +2019,7 @@ def _contract_tool_error(
         if context is not None and context.operation_id
         else "mcp"
     )
-    effect = operation is not None and operation.access_mode in {"effect", "reconcile"}
+    effect = operation is not None and operation.access_mode == "effect"
     operation_ref = (
         context.operation_ref(effect_id)
         if context is not None
@@ -1843,7 +2040,12 @@ def _contract_tool_error(
         correlation_ref=(context.correlation_ref() if context is not None else None),
         reconcile_reader=reconcile_reader,
     )
-    _audit_best_effort(error_audit_store, contract, effect=effect)
+    _audit_best_effort(
+        error_audit_store,
+        contract,
+        effect=effect,
+        reconcile=(operation is not None and operation.access_mode == "reconcile"),
+    )
 
     envelope = contract.as_agent_envelope()
     projected: dict[str, object] = {
