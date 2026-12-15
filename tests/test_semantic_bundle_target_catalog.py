@@ -645,6 +645,7 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
     # Name each operation so a new unconstrained output cannot silently pass.
     owner_record_outputs = {
         "effects.reconcile",
+        "research_graph.candidates.promote",
         "research_graph.quest_goal.read",
         "research_graph.quest_goal.evolve",
         "human_guidance.read",

@@ -606,6 +606,17 @@ class SearchSourceRegistry:
                     document TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS receipts (sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                     receipt_ref TEXT UNIQUE NOT NULL, manifest_ref TEXT NOT NULL, document TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS billable_api_calls (
+                    call_ref TEXT PRIMARY KEY,
+                    scope_ref TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('in_flight', 'completed', 'unknown', 'not_sent')),
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL);
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_billable_api_unresolved
+                    ON billable_api_calls(scope_ref, source_id, request_hash)
+                    WHERE state IN ('in_flight', 'unknown');
             """)
         self._database.chmod(0o600)
 
@@ -1011,9 +1022,94 @@ class SearchSourceRegistry:
         failure_details = None
         outcome = "results"
         result_kind = "opaque_mcp_result" if isinstance(source, _Mcp) else "page_content"
+        logical_scope_ref = f"deepfetch:{stored['manifest_ref']}"
+        private = _private_values(source)
+        api_call_ref: str | None = None
+        receipt: dict | None = None
+        receipt_persisted = False
+
+        def _build_receipt(
+            *,
+            rec_records: list[dict],
+            rec_content: object,
+            rec_outcome: str,
+            rec_result_kind: str,
+            rec_limitation: str | None,
+            rec_failure_details: dict | None,
+        ) -> tuple[dict, list[dict], object]:
+            safe_records = _redact(rec_records, private)
+            safe_content = _redact(rec_content, private)
+            built = {
+                "receipt_ref": "receipt_" + secrets.token_hex(16),
+                "manifest_ref": stored["manifest_ref"],
+                "job_ref": job_ref,
+                "source_id": source_id,
+                "source_version": refs[source_id],
+                "operation": operation,
+                "safe_request": _redact(safe_request, private),
+                "started_at": started,
+                "finished_at": _now(),
+                "outcome": rec_outcome,
+                "result_kind": rec_result_kind,
+                "result_digest": canonical_hash({"records": safe_records, "content": safe_content}),
+                "result_count": len(safe_records) if isinstance(source, _Api) else None,
+                "limitation": rec_limitation,
+                "records": safe_records,
+            }
+            if rec_failure_details is not None:
+                built["failure"] = _redact(rec_failure_details, private)
+            return built, safe_records, safe_content
+
         try:
             if isinstance(source, _Api):
-                result_kind = json.loads(source.contract_json)["result_kind"]
+                contract = json.loads(source.contract_json)
+                result_kind = contract["result_kind"]
+                is_billable_api = contract.get("auth", {}).get("kind", "none") != "none"
+                if is_billable_api:
+                    if source.credential is None:
+                        raise _ReadFailure("credential_missing")
+                    api_request_hash = canonical_hash(
+                        {
+                            "source_id": source_id,
+                            "source_version": refs[source_id],
+                            "query": query,
+                            "limit": limit,
+                        }
+                    )
+                    with self._transaction() as db:
+                        existing_call = db.execute(
+                            "SELECT call_ref FROM billable_api_calls "
+                            "WHERE scope_ref=? AND source_id=? AND request_hash=? "
+                            "AND state IN ('in_flight', 'unknown') LIMIT 1",
+                            (logical_scope_ref, source_id, api_request_hash),
+                        ).fetchone()
+                        if existing_call is not None:
+                            raise _ReadFailure(
+                                "billable_api_call_unresolved",
+                                details={
+                                    "call_ref": str(existing_call["call_ref"]),
+                                    "effect_status": "unknown",
+                                    "message": (
+                                        "An earlier billable API search with the same request has an "
+                                        "unresolved outcome; blind re-dispatch is blocked."
+                                    ),
+                                },
+                            )
+                        api_call_ref = "apicall_" + secrets.token_hex(12)
+                        now_ts = _now()
+                        db.execute(
+                            "INSERT INTO billable_api_calls "
+                            "(call_ref, scope_ref, source_id, request_hash, state, created_at, updated_at) "
+                            "VALUES (?,?,?,?, 'in_flight', ?,?)",
+                            (
+                                api_call_ref,
+                                logical_scope_ref,
+                                source_id,
+                                api_request_hash,
+                                now_ts,
+                                now_ts,
+                            ),
+                        )
                 records, result_kind = _search(source, query, limit)
                 if not records:
                     outcome, limitation = "empty", "empty_results"
@@ -1023,38 +1119,91 @@ class SearchSourceRegistry:
             else:
                 if self._external_mcp is None or "source_mcp_snapshot" not in stored:
                     raise _ReadFailure("mcp_runtime_unavailable")
+
+                def _persist_mcp_receipt_before_complete(raw_result: dict) -> None:
+                    nonlocal receipt, records, content, limitation, outcome, receipt_persisted
+                    encoded_result = canonical_json(raw_result)
+                    if len(encoded_result.encode()) > _MAX_BYTES:
+                        raise _ReadFailure("response_too_large", connected=True)
+                    built, safe_records, safe_content = _build_receipt(
+                        rec_records=[],
+                        rec_content=raw_result,
+                        rec_outcome="limited",
+                        rec_result_kind=result_kind,
+                        rec_limitation="opaque_result_requires_independent_identity",
+                        rec_failure_details=None,
+                    )
+                    with self._transaction() as db:
+                        db.execute(
+                            "INSERT INTO receipts(receipt_ref,manifest_ref,document) VALUES (?,?,?)",
+                            (built["receipt_ref"], stored["manifest_ref"], canonical_json(built)),
+                        )
+                    receipt = built
+                    records = safe_records
+                    content = safe_content
+                    limitation = "opaque_result_requires_independent_identity"
+                    outcome = "limited"
+                    receipt_persisted = True
+
                 try:
-                    content = self._external_mcp.call_direct(binding=stored["source_mcp_snapshot"],
-                        service_id=source_id, tool_name=tool_name, arguments=arguments)
+                    raw_mcp_content = self._external_mcp.call_direct(
+                        binding=stored["source_mcp_snapshot"],
+                        service_id=source_id,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        scope_ref=logical_scope_ref,
+                        on_before_complete=_persist_mcp_receipt_before_complete,
+                    )
+                except _ReadFailure:
+                    raise
                 except ExternalMcpError as error:
                     raise _ReadFailure(error.code, details=error.details) from None
                 except (ExternalMcpClientError, OSError, TimeoutError):
                     raise _ReadFailure("mcp_call_failed") from None
-                if content.get("isError") is True:
-                    details = content.get("structuredContent", {}).get("failure")
-                    raise _ReadFailure("mcp_tool_error", connected=True,
-                        details=details if isinstance(details, dict) else None)
-                encoded = canonical_json(content)
-                if len(encoded.encode()) > _MAX_BYTES:
-                    raise _ReadFailure("response_too_large", connected=True)
-                limitation = "opaque_result_requires_independent_identity"
-                outcome = "limited"
+                if not receipt_persisted:
+                    content = raw_mcp_content
+                    if content.get("isError") is True:
+                        details = content.get("structuredContent", {}).get("failure")
+                        raise _ReadFailure("mcp_tool_error", connected=True,
+                            details=details if isinstance(details, dict) else None)
+                    encoded = canonical_json(content)
+                    if len(encoded.encode()) > _MAX_BYTES:
+                        raise _ReadFailure("response_too_large", connected=True)
+                    limitation = "opaque_result_requires_independent_identity"
+                    outcome = "limited"
         except _ReadFailure as failure:
             outcome, limitation = "failed", failure.reason
             failure_details = failure.details
             content = None
-        private = _private_values(source)
-        records, content = _redact(records, private), _redact(content, private)
-        receipt = {"receipt_ref": "receipt_" + secrets.token_hex(16), "manifest_ref": stored["manifest_ref"],
-            "job_ref": job_ref, "source_id": source_id, "source_version": refs[source_id], "operation": operation,
-            "safe_request": _redact(safe_request, private), "started_at": started, "finished_at": _now(),
-            "outcome": outcome, "result_kind": result_kind, "result_digest": canonical_hash({"records": records, "content": content}),
-            "result_count": len(records) if isinstance(source, _Api) else None, "limitation": limitation, "records": records}
-        if failure_details is not None:
-            receipt["failure"] = _redact(failure_details, private)
-        with self._transaction() as db:
-            db.execute("INSERT INTO receipts(receipt_ref,manifest_ref,document) VALUES (?,?,?)",
-                (receipt["receipt_ref"], stored["manifest_ref"], canonical_json(receipt)))
+        except BaseException:
+            if api_call_ref is not None:
+                with self._transaction() as db:
+                    db.execute(
+                        "UPDATE billable_api_calls SET state='unknown', updated_at=? WHERE call_ref=?",
+                        (_now(), api_call_ref),
+                    )
+            raise
+        if not receipt_persisted:
+            receipt, records, content = _build_receipt(
+                rec_records=records,
+                rec_content=content,
+                rec_outcome=outcome,
+                rec_result_kind=result_kind,
+                rec_limitation=limitation,
+                rec_failure_details=failure_details,
+            )
+            with self._transaction() as db:
+                db.execute(
+                    "INSERT INTO receipts(receipt_ref,manifest_ref,document) VALUES (?,?,?)",
+                    (receipt["receipt_ref"], stored["manifest_ref"], canonical_json(receipt)),
+                )
+                if api_call_ref is not None:
+                    final_api_state = "unknown" if outcome == "failed" else "completed"
+                    db.execute(
+                        "UPDATE billable_api_calls SET state=?, updated_at=? WHERE call_ref=?",
+                        (final_api_state, _now(), api_call_ref),
+                    )
+        assert receipt is not None
         return {"receipt": receipt, "records": records, "content": content, "limitations": [limitation] if limitation else []}
 
     def receipts(self, manifest: dict) -> list[dict]:

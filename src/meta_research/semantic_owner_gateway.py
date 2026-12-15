@@ -1159,7 +1159,7 @@ def _root_agent_acquisition_operations(
                 "are selected by the server. New or waiting batches require a configured Provider; "
                 "otherwise acquisition_provider_unavailable is returned. An already recorded result "
                 "can still be replayed without a Provider; effects.reconcile never invokes one "
-                "and returns status='running' while an active batch is still executing."
+                "and returns status='waiting' (with batch_status='running') while an active batch is still executing."
             ),
             input_schema=_root_acquisition_request_input_schema(),
             output_schema=_root_acquisition_output_schema(),
@@ -1231,19 +1231,31 @@ def _reconcile_root_agent_acquisition(
     )
     request_id = _root_agent_acquisition_request_id(effect_key)
     try:
-        execution = owner.query_acquisition_request(session_ref, request_id)
-        row_status = (
-            owner.query_acquisition_request_status(session_ref, request_id)
-            if execution is None and hasattr(owner, "query_acquisition_request_status")
-            else None
+        row_status, execution = owner.reconcile_acquisition_request(
+            session_ref, request_id
         )
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
     if execution is None:
+        if row_status is None:
+            return {
+                "effect_id": effect_id,
+                "request_id": request_id,
+                "status": "not_applied",
+                "result": None,
+            }
+        if row_status == "failed":
+            return {
+                "effect_id": effect_id,
+                "request_id": request_id,
+                "status": "failed",
+                "batch_status": row_status,
+            }
         return {
             "effect_id": effect_id,
             "request_id": request_id,
-            "status": "running" if row_status == "running" else "unknown_outcome",
+            "status": "waiting",
+            "batch_status": row_status,
         }
     return _root_agent_acquisition_result(
         effect_id=effect_id,
@@ -1558,7 +1570,11 @@ def _reconcile_root_agent_human_request(
             effect_key, follow_current_revision=predecessor is None
         )
     except OwnerConflict as error:
+        if error.code == "effect_not_found":
+            return {"status": "not_applied", "effect_id": effect_id, "result": None}
         raise SemanticMcpError(error.code, error.details) from error
+    if request is None:
+        return {"status": "not_applied", "effect_id": effect_id, "result": None}
     open_effect = request.get("open_effect")
     if not isinstance(open_effect, dict) or open_effect.get("effect_id") != effect_id:
         raise SemanticMcpError("human_request_open_effect_invalid")
@@ -1624,21 +1640,21 @@ def _root_human_request_command(
             "category": "arguments",
             "message": "research_time_extension requires condition.time_extension; other kinds omit it.",
             "correction": "Read advancement_engine.research_time.read and supply its budget_revision plus requested_additional_seconds.",
-            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "not_applied",
         })
     if request_kind == "capability_authorization" and authorization is None:
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments",
             "message": "capability_authorization requires required_authorization.",
             "correction": "Describe the exact capability, destination, duration and exclusions being authorized (or target scope for execute_high_risk_target).",
-            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "not_applied",
         })
     if request_kind != "capability_authorization" and authorization is not None:
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments",
             "message": "required_authorization is only valid for request_kind=capability_authorization.",
             "correction": "Omit required_authorization or select request_kind=capability_authorization.",
-            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "not_applied",
         })
     if target_bound and (
         request_kind != "capability_authorization"
@@ -1648,7 +1664,7 @@ def _root_human_request_command(
             "category": "arguments",
             "message": "Target-bound authorization requests require request_kind=capability_authorization and required_authorization with capability='execute_high_risk_target' and exact target scope.",
             "correction": "Provide matching required_authorization.capability/scope for the target-bound request, or omit target-bound condition fields for a generic request.",
-            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "not_applied",
         })
     if (
         not target_bound
@@ -1659,7 +1675,7 @@ def _root_human_request_command(
             "category": "arguments",
             "message": "Generic capability_authorization requires required_authorization with capability, destination, duration and exclusions.",
             "correction": "Provide capability, destination, duration and exclusions in required_authorization.",
-            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "not_applied",
         })
     if (
         request_kind not in HUMAN_REQUEST_KINDS
@@ -1692,8 +1708,8 @@ def _root_human_request_command(
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments",
             "message": "HumanRequest arguments failed validation (generic requests require condition.impact; target-bound requests require schema_ref, root, condition).",
-            "correction": "Fix the invalid field and submit again; use effects.reconcile only if a prior open result was lost.",
-            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+            "correction": "Fix the invalid field and submit again. This submission did not start an effect.",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "not_applied",
         })
     normalized_conditions = tuple(
         str(item).strip() for item in acceptance_conditions
@@ -1701,8 +1717,8 @@ def _root_human_request_command(
     if len(set(normalized_conditions)) != len(normalized_conditions):
         raise SemanticMcpError("root_agent_human_request_condition_invalid", {
             "category": "arguments", "message": "acceptance_conditions must be unique after trimming.",
-            "correction": "Remove repeated conditions.",
-            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "unknown",
+            "correction": "Remove repeated conditions. This submission did not start an effect.",
+            "execution_stage": "before_owner_submission", "call_execution": "not_started", "effect_status": "not_applied",
         })
     if target_bound:
         business_purpose = _TARGET_AUTHORIZATION_PURPOSE
@@ -3025,6 +3041,10 @@ def _effects_reconcile_input_schema() -> dict[str, object]:
                 "description": "Exact active write operation_id whose uncertain outcome should be reconciled.",
             },
             "effect_id": _string(max_length=128),
+            "target_ref": {
+                **_string(max_length=128),
+                "description": "Optional target_ref; only valid for operation_id='human_request.open' capability_authorization lookups (derives effect_id='cap-auth:{target_ref}').",
+            },
             "predecessor_request_ref": {
                 **_string(max_length=96),
                 "description": "Optional predecessor_request_ref; only valid for operation_id='human_request.open' successor lookups.",
@@ -3034,11 +3054,145 @@ def _effects_reconcile_input_schema() -> dict[str, object]:
                 "description": "Optional delivery_ref; only valid for human_guidance.read or human_guidance.feedback.",
             },
         },
-        required=("operation_id", "effect_id"),
+        required=("operation_id",),
+    )
+
+
+def _normalize_effects_reconcile_result(
+    target_op: str,
+    raw: dict[str, object],
+    effect_id: str,
+) -> dict[str, object]:
+    """Normalize every `effects.reconcile` return to top-level status in
+    {not_applied, waiting, accepted, failed}.
+    """
+    if target_op == "research_workspace.materials.copy":
+        state = raw.get("state")
+        if state == "absent":
+            return {"status": "not_applied", "state": "absent", "result": None}
+        if state == "pending":
+            return {**raw, "status": "waiting"}
+        if state == "failed":
+            return {**raw, "status": "failed"}
+        return {**raw, "status": "accepted"}
+
+    if target_op == "agent_runtime.acquisition.request":
+        raw_status = raw.get("status")
+        if raw_status in {"unknown_outcome", "not_found", "not_applied", None}:
+            return {**raw, "status": "not_applied", "result": None}
+        if raw_status in {"running", "waiting_user", "waiting", "queued", "processing"}:
+            batch = raw.get("batch_status") or raw_status
+            return {**raw, "status": "waiting", "batch_status": batch}
+        if raw_status == "failed":
+            batch = raw.get("batch_status") or raw_status
+            return {**raw, "status": "failed", "batch_status": batch}
+        batch = raw.get("batch_status") or raw_status
+        return {**raw, "status": "accepted", "batch_status": batch}
+
+    if target_op == "human_request.open":
+        raw_status = raw.get("status")
+        if raw_status in {"not_applied", "not_found", None}:
+            return {"status": "not_applied", "effect_id": effect_id, "result": None}
+        if raw_status in {"waiting", "queued", "processing", "in_progress"}:
+            return {**raw, "status": "waiting"}
+        if raw_status == "failed":
+            return {**raw, "status": "failed"}
+        return {**raw, "status": "accepted"}
+
+    if target_op in {"human_guidance.read", "human_guidance.feedback"}:
+        raw_status = raw.get("status")
+        if raw_status in {"not_found", "not_applied"}:
+            return {"status": "not_applied", "effect_id": effect_id, "result": None}
+        if raw_status in {"waiting", "queued", "processing"}:
+            return {**raw, "status": "waiting"}
+        if raw_status == "failed":
+            return {**raw, "status": "failed"}
+        return {**raw, "status": "accepted"}
+
+    raw_status = raw.get("status")
+    if raw_status in {"not_found", "unknown_outcome", "not_applied", "absent", None}:
+        return {**raw, "status": "not_applied"}
+    if raw_status in {
+        "queued",
+        "processing",
+        "running",
+        "in_progress",
+        "pending",
+        "waiting",
+        "waiting_user",
+    }:
+        return {**raw, "status": "waiting"}
+    if raw_status == "failed":
+        return {**raw, "status": "failed"}
+    return {**raw, "status": "accepted"}
+
+
+def _resolve_reconcile_effect_id(arguments: dict[str, object]) -> str:
+    target_op = str(arguments["operation_id"])
+    raw_effect_id = arguments.get("effect_id")
+    target_ref = arguments.get("target_ref")
+    if target_ref is not None and target_op != "human_request.open":
+        raise SemanticMcpError(
+            "semantic_input_schema_mismatch",
+            {
+                "path": ["target_ref"],
+                "message": "target_ref is only valid when operation_id='human_request.open'.",
+                "correction": "Omit target_ref or pass operation_id='human_request.open'.",
+                "execution_stage": "input_validation",
+                "call_execution": "not_started",
+                "effect_status": "not_applied",
+            },
+        )
+    if isinstance(raw_effect_id, str) and raw_effect_id.strip():
+        return raw_effect_id
+    if (
+        target_op == "human_request.open"
+        and isinstance(target_ref, str)
+        and target_ref.strip()
+    ):
+        return f"cap-auth:{target_ref.strip()}"
+    raise SemanticMcpError(
+        "semantic_input_schema_mismatch",
+        {
+            "path": ["effect_id"],
+            "requirement": "required",
+            "expected": "present",
+            "message": "effect_id is required (or pass target_ref for human_request.open capability_authorization).",
+            "correction": "Supply effect_id from the original write call.",
+            "execution_stage": "input_validation",
+            "call_execution": "not_started",
+            "effect_status": "not_applied",
+        },
     )
 
 
 def _dispatch_effects_reconcile(
+    *,
+    context: SemanticCallContext,
+    arguments: dict[str, object],
+    agent_runtime: AgentRuntimeInterface,
+    research_graph: ResearchGraphInterface,
+    research_memory: ResearchMemoryInterface | None,
+    human_collaboration: object | None,
+) -> dict[str, object]:
+    effect_id = _resolve_reconcile_effect_id(arguments)
+    resolved_args = {**arguments, "effect_id": effect_id}
+    raw = _dispatch_effects_reconcile_raw(
+        context=context,
+        arguments=resolved_args,
+        agent_runtime=agent_runtime,
+        research_graph=research_graph,
+        research_memory=research_memory,
+        human_collaboration=human_collaboration,
+    )
+    return _normalize_effects_reconcile_result(
+        str(arguments["operation_id"]),
+        raw,
+        effect_id,
+    )
+
+
+def _dispatch_effects_reconcile_raw(
     *,
     context: SemanticCallContext,
     arguments: dict[str, object],

@@ -271,8 +271,8 @@ class HumanGuidanceMixin:
                 raise OwnerConflict("guidance_delivery_required", {
                     "category": "arguments",
                     "message": "delivery_ref is required with effect_id, offset or reconciliation.",
-                    "correction": "If previously submitted, reconcile the original arguments first. List without effect_id at offset=0, then select a delivery_ref.",
-                    "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "unknown",
+                    "correction": "List without effect_id at offset=0, then select a delivery_ref. This call did not start an effect.",
+                    "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "not_applied",
                 })
             return {"binding": binding.as_dict(), "summary_only": True,
                 "deliveries": [_summary(item) for item in cut.deliveries]}
@@ -646,8 +646,8 @@ def _effect_key(binding, kind, effect_id):
         raise OwnerConflict("guidance_effect_id_invalid", {
             "category": "arguments",
             "message": "effect_id must contain 1–128 characters.",
-            "correction": "If previously submitted, call effects.reconcile with the original operation_id and effect_id. Supply a stable effect_id for this read or feedback.",
-            "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "unknown",
+            "correction": "Supply a stable effect_id for this read or feedback. This call did not start an effect.",
+            "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "not_applied",
         })
     return "guidance_effect_" + canonical_hash({"identity": vars(binding.identity),
         "snapshot_ref": binding.snapshot_ref, "kind": kind, "effect_id": effect_id})

@@ -316,8 +316,9 @@ def test_live_effects_reconcile_returns_running_while_acquisition_executes(tmp_p
 
         assert observed_during_acquire["row_status"] == "running"
         assert observed_during_acquire["query_request"] is None
-        assert observed_during_acquire["reconcile_running"]["status"] == "running"
-        assert observed_during_acquire["reconcile_absent"]["status"] == "unknown_outcome"
+        assert observed_during_acquire["reconcile_running"]["status"] == "waiting"
+        assert observed_during_acquire["reconcile_running"]["batch_status"] == "running"
+        assert observed_during_acquire["reconcile_absent"]["status"] == "not_applied"
     finally:
         client.close()
         runtime.close()

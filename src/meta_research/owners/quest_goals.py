@@ -528,9 +528,21 @@ class QuestGoalOwnerMixin:
         try:
             receipt = decoded_object(row.receipt_json)
         except (TypeError, ValueError) as error:
-            raise OwnerConflict("goal_evolution_effect_invalid") from error
+            from meta_research.errors import InvariantViolation
+
+            raise InvariantViolation(
+                "invariant.violated",
+                detail_kind="corrupt_ledger",
+                message="Stored goal evolution receipt JSON is invalid.",
+            ) from error
         if canonical_hash(receipt) != row.receipt_hash:
-            raise OwnerConflict("goal_evolution_effect_conflict")
+            from meta_research.errors import InvariantViolation
+
+            raise InvariantViolation(
+                "invariant.violated",
+                detail_kind="corrupt_ledger",
+                message="Stored goal evolution receipt hash does not match stored receipt.",
+            )
         return {**receipt, "replayed": True}
 
     def evolve_quest_goal(
@@ -1821,12 +1833,25 @@ def _goal_effect_replay(connection, effect_key: str, command: dict[str, object])
         stored_command = decoded_object(row.command_json)
         receipt = decoded_object(row.receipt_json)
     except (TypeError, ValueError) as error:
-        raise OwnerConflict("goal_evolution_effect_invalid") from error
+        from meta_research.errors import InvariantViolation
+
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Stored goal evolution command/receipt JSON is invalid.",
+        ) from error
     if (
-        stored_command != command
-        or canonical_hash(command) != row.command_hash
+        canonical_hash(stored_command) != row.command_hash
         or canonical_hash(receipt) != row.receipt_hash
     ):
+        from meta_research.errors import InvariantViolation
+
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Stored goal evolution command/receipt hash integrity mismatch.",
+        )
+    if stored_command != command or canonical_hash(command) != row.command_hash:
         raise OwnerConflict("goal_evolution_effect_conflict")
     return receipt
 

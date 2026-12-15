@@ -35,7 +35,7 @@ from meta_research.target_execution_contract import (
     validate_target_result_draft_core,
     validate_target_result_tree,
 )
-from meta_research.database import Database
+from meta_research.database import Database, raise_for_sqlite_integrity_error
 from meta_research.owners.asset_lifecycle import assert_asset_payload_usable
 from meta_research.research_notes import (
     FINAL_STATEMENT_PATH, research_note_metadata, research_note_metadata_from_path,
@@ -746,7 +746,9 @@ class SQLiteTargetRootCompletionMemoryAuthority:
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict("target_root_manifest_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_root_manifest_conflict"
+            )
         accepted = self.query(manifest_ref)
         if accepted is None:
             raise OwnerConflict("target_root_manifest_integrity_invalid")

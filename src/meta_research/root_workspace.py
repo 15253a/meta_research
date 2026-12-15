@@ -113,7 +113,7 @@ class RootWorkspaces:
         from meta_research.creation_work import ProtectedCreation
         return ProtectedCreation(self, binding, inputs, operation_ref)
 
-    def bind_runtime(self, context: SemanticCallContext) -> WorkspaceBinding:
+    def bind_runtime(self, context: SemanticCallContext, *, create_directory: bool = True) -> WorkspaceBinding:
         try:
             facts = self._ar.verify_root_agent_runtime_scope(
                 root_kind=context.root_kind, run_ref=context.run_ref,
@@ -129,10 +129,11 @@ class RootWorkspaces:
                 if (workspace_ref, directory) != (location.workspace_ref, location.directory):
                     raise OwnerConflict("workspace_scope_stale")
             else:
-                location = self._runtime_location(context.run_ref)
+                location = self._runtime_location(context.run_ref, create_directory=create_directory)
             if location.root_session_ref != context.root_session_ref:
                 raise OwnerConflict("workspace_scope_stale")
-            self._ensure_directory(location.directory)
+            if create_directory:
+                self._ensure_directory(location.directory)
             return WorkspaceBinding(location, canonical_hash({
                 "run_ref": context.run_ref, "attempt_ref": context.attempt_ref,
                 "root_session_ref": context.root_session_ref, "fence_ref": context.fence_ref,
@@ -140,7 +141,7 @@ class RootWorkspaces:
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
 
-    def _runtime_location(self, run_ref: str) -> WorkspaceLocation:
+    def _runtime_location(self, run_ref: str, *, create_directory: bool = True) -> WorkspaceLocation:
         managed = self._ar.query_managed_run(run_ref)
         if managed is None:
             raise OwnerConflict("workspace_work_missing")
@@ -159,14 +160,21 @@ class RootWorkspaces:
         if kind == "acquisition":
             acquisition = self._ar.query_acquisition_session(session_ref=managed["root_session_ref"])
             if acquisition is not None:
-                session = self.bind_acquisition_session(acquisition.session_ref).location
+                session = self.bind_acquisition_session(
+                    acquisition.session_ref,
+                    create_directory=create_directory,
+                ).location
                 return WorkspaceLocation(session.workspace_ref, kind, session.root_session_ref,
                     session.work_ref, session.directory, quest_ref=quest_ref, request_ref=run_ref,
                     initialization_id=session.initialization_id)
         if kind == "companion":
             facts = self._hc.query_companion_work_context(managed["root_session_ref"])
             if facts is not None:
-                session = self.bind_companion_session(facts["scope_ref"], managed["root_session_ref"]).location
+                session = self.bind_companion_session(
+                    facts["scope_ref"],
+                    managed["root_session_ref"],
+                    create_directory=create_directory,
+                ).location
                 if session.quest_ref != quest_ref:
                     raise OwnerConflict("workspace_lineage_invalid")
                 return WorkspaceLocation(session.workspace_ref, kind, session.root_session_ref,
@@ -322,8 +330,15 @@ class RootWorkspaces:
             context_generation, require_open=False).location, "human_collaboration", context_ref, root_session_ref,
             "manual_question_creation")
 
-    def bind_companion_session(self, scope_ref: str, root_session_ref: str) -> WorkspaceBinding:
-        return self._companion_session_binding(scope_ref, root_session_ref, require_open=True)
+    def bind_companion_session(
+        self, scope_ref: str, root_session_ref: str, *, create_directory: bool = True
+    ) -> WorkspaceBinding:
+        return self._companion_session_binding(
+            scope_ref,
+            root_session_ref,
+            require_open=True,
+            create_directory=create_directory,
+        )
 
     def save_companion_conversation(self, scope_ref: str, root_session_ref: str,
                                     generation: int, document: dict[str, object]) -> dict[str, object]:
@@ -361,7 +376,7 @@ class RootWorkspaces:
             "sha256": hashlib.sha256(content).hexdigest()}
 
     def _companion_session_binding(self, scope_ref: str, root_session_ref: str,
-                                   *, require_open: bool) -> WorkspaceBinding:
+                                   *, require_open: bool, create_directory: bool = True) -> WorkspaceBinding:
         if (not isinstance(scope_ref, str) or not scope_ref
             or not isinstance(root_session_ref, str) or not root_session_ref):
             raise SemanticMcpError("workspace_companion_scope_invalid")
@@ -385,11 +400,14 @@ class RootWorkspaces:
         location = WorkspaceLocation(workspace_ref, "companion",
             root_session_ref, root_session_ref, directory,
             quest_ref=facts["quest_ref"], request_ref=scope_ref, initialization_id=initialization_id)
-        self._ensure_directory(location.directory)
+        if create_directory:
+            self._ensure_directory(location.directory)
         return WorkspaceBinding(location, canonical_hash({"owner": "human_collaboration",
             **identity, "scope_ref": scope_ref}))
 
-    def bind_acquisition_session(self, session_ref: str) -> WorkspaceBinding:
+    def bind_acquisition_session(
+        self, session_ref: str, *, create_directory: bool = True
+    ) -> WorkspaceBinding:
         session = self._ar.query_acquisition_session(session_ref=session_ref)
         if session is None:
             raise SemanticMcpError("workspace_acquisition_session_missing")
@@ -397,7 +415,8 @@ class RootWorkspaces:
             "acquisition", session.session_ref, session.session_ref,
             self._bases["acquisition"] / canonical_hash({"acquisition_session_ref": session.session_ref}),
             initialization_id=session.initialization_id)
-        self._ensure_directory(location.directory)
+        if create_directory:
+            self._ensure_directory(location.directory)
         return WorkspaceBinding(location, canonical_hash({"owner": "agent_runtime",
             "acquisition_session_ref": session.session_ref}))
 

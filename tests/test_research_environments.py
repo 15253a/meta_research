@@ -347,7 +347,7 @@ def test_recovered_real_root_reconciles_both_effect_families_without_duplicate_s
     assert changed.get("isError") and "environment_idempotency_conflict" in str(changed)
     other_scope = _scope(runtime, quest_ref=question.quest_ref, run_ref="other-companion", root_ref="other-root", root_kind="idea")
     unrelated = _call(gateway, _channel(gateway, other_scope), "effects.reconcile", operation_id="research_graph.environments.register", effect_id="lost-response")
-    assert unrelated["structuredContent"]["status"] == "not_found"
+    assert unrelated["structuredContent"]["status"] == "not_applied"
 
 
 def test_accepted_target_environment_and_dataset_share_content_and_actual_run(accepted_research):

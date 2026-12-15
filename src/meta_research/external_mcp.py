@@ -10,7 +10,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import threading
+import time
 from typing import Any, Callable, Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -429,6 +431,126 @@ class _ExternalGrant:
     tools: dict[str, tuple[FrozenExternalService, dict[str, Any]]]
     is_current: Callable[[], bool]
     configured_service: bool = True
+    scope_ref: str | None = None
+
+
+class _ExternalBillableCallLedger:
+    """Minimal durable pre-send ledger preventing blind re-dispatch of unresolved billable calls.
+
+    Persists ``{call_ref, scope_ref, request_hash, state}`` before invoking an upstream
+    external MCP tool. Only ``in_flight`` and ``unknown`` rows block blind re-dispatch across
+    retries or process restarts; ``completed``, ``completed_error``, and ``not_sent`` rows do not block fresh calls.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+        self._lock = threading.Lock()
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self._path), timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _ensure_schema(self) -> None:
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS external_billable_calls ("
+                    "call_ref TEXT PRIMARY KEY, "
+                    "scope_ref TEXT NOT NULL, "
+                    "service_id TEXT NOT NULL, "
+                    "tool_name TEXT NOT NULL, "
+                    "request_hash TEXT NOT NULL, "
+                    "state TEXT NOT NULL CHECK (state IN ('in_flight', 'completed', 'completed_error', 'unknown', 'not_sent')), "
+                    "created_at REAL NOT NULL, "
+                    "updated_at REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_external_billable_unresolved "
+                    "ON external_billable_calls(scope_ref, service_id, tool_name, request_hash) "
+                    "WHERE state IN ('in_flight', 'unknown')"
+                )
+            finally:
+                conn.close()
+
+    def begin_call(
+        self,
+        *,
+        scope_ref: str,
+        service_id: str,
+        tool_name: str,
+        request_hash: str,
+    ) -> tuple[bool, str]:
+        """Atomically reserve an in-flight call record before sending to upstream.
+
+        Returns ``(True, call_ref)`` if newly reserved and safe to send, or
+        ``(False, existing_call_ref)`` if an earlier unresolved (``in_flight`` or
+        ``unknown``) billable call already exists for this scope & request.
+        """
+        now = time.time()
+        call_ref = "extcall_" + secrets.token_hex(12)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT call_ref FROM external_billable_calls "
+                    "WHERE scope_ref = ? AND service_id = ? AND tool_name = ? "
+                    "AND request_hash = ? AND state IN ('in_flight', 'unknown') "
+                    "LIMIT 1",
+                    (scope_ref, service_id, tool_name, request_hash),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("ROLLBACK")
+                    return False, str(existing[0])
+                conn.execute(
+                    "INSERT INTO external_billable_calls "
+                    "(call_ref, scope_ref, service_id, tool_name, request_hash, state, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'in_flight', ?, ?)",
+                    (call_ref, scope_ref, service_id, tool_name, request_hash, now, now),
+                )
+                conn.execute("COMMIT")
+                return True, call_ref
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def finish_call(self, call_ref: str, state: str) -> None:
+        if state not in {"completed", "completed_error", "unknown", "not_sent"}:
+            raise ValueError(f"invalid_billable_call_state:{state}")
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE external_billable_calls SET state = ?, updated_at = ? "
+                    "WHERE call_ref = ?",
+                    (state, now, call_ref),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
 
 
 def parse_connection(value: object) -> dict[str, Any]:
@@ -601,6 +723,9 @@ class ExternalMcpRuntime:
         self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._operations = self._root / "operations"
         self._operations.mkdir(exist_ok=True, mode=0o700)
+        self._billable_ledger = _ExternalBillableCallLedger(
+            self._root / "billable_calls.sqlite3"
+        )
         _, self._key = ensure_transport_key(self._root)
         self._client = client or ExternalMcpClient()
         self._lock = threading.RLock()
@@ -803,17 +928,42 @@ class ExternalMcpRuntime:
                 raise ExternalMcpError("external_mcp_snapshot_conflict")
             return snapshot
 
-    def call_direct(self, *, binding: dict[str, str], service_id: str, tool_name: str,
-        arguments: dict[str, Any]) -> dict[str, Any]:
+    def call_direct(
+        self,
+        *,
+        binding: dict[str, str],
+        service_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        scope_ref: str | None = None,
+        on_before_complete: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         snapshot = self.restore_snapshot(binding, root_kind="deepfetch")
         tools = {exposed_tool_name(frozen.service.service_id, tool["name"]): (frozen, tool)
             for frozen in snapshot.services for tool in json.loads(frozen.catalog_json)}
         token = secrets.token_urlsafe(32)
         with self._lock:
-            self._grants[token] = _ExternalGrant(snapshot, tools, lambda: True, configured_service=False)
+            self._grants[token] = _ExternalGrant(
+                snapshot,
+                tools,
+                lambda: True,
+                configured_service=False,
+                scope_ref=scope_ref,
+            )
         try:
-            _, response, _ = self.dispatch_http(token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": exposed_tool_name(service_id, tool_name), "arguments": arguments}})
+            _, response, _ = self.dispatch_http(
+                token,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": exposed_tool_name(service_id, tool_name),
+                        "arguments": arguments,
+                    },
+                },
+                _on_before_complete=on_before_complete,
+            )
             if response is None:
                 raise ExternalMcpError("external_mcp_result_invalid")
             if "error" in response:
@@ -1007,24 +1157,39 @@ class ExternalMcpRuntime:
                            "service_failures": "Read the returned service, stage, reason_code and outcome. A tools/call transport failure may have committed; reconcile the original operation rather than repeating effects."},
                 "recovery_guidance": grant.snapshot.recovery_guidance or _TOOL_GUIDANCE}
 
-    def dispatch_http(self, token: str | None, message: object) -> tuple[int, dict[str, Any] | None, str | None]:
+    @staticmethod
+    def _auth_required_response() -> tuple[int, dict[str, Any], None]:
+        contract = error_contract_from_core_error(
+            DomainRejected(
+                "access.denied",
+                detail_kind="channel_auth",
+                message="External MCP channel authentication failed.",
+                legacy_code="external_mcp_authentication_required",
+            ),
+            phase="authentication",
+            operation_id="external_mcp.authentication",
+        )
+        return 401, {"error": {
+            "code": "external_mcp_authentication_required",
+            "data": {"error": contract.as_agent_envelope()},
+        }}, None
+
+    def dispatch_http(
+        self,
+        token: str | None,
+        message: object,
+        *,
+        _on_before_complete: Callable[[dict[str, Any]], None] | None = None,
+    ) -> tuple[int, dict[str, Any] | None, str | None]:
         with self._lock:
             grant = self._grants.get(token or "")
         if grant is None or not grant.is_current():
-            contract = error_contract_from_core_error(
-                DomainRejected(
-                    "access.denied",
-                    detail_kind="channel_auth",
-                    message="External MCP channel authentication failed.",
-                    legacy_code="external_mcp_authentication_required",
-                ),
-                phase="authentication",
-                operation_id="external_mcp.authentication",
-            )
-            return 401, {"error": {
-                "code": "external_mcp_authentication_required",
-                "data": {"error": contract.as_agent_envelope()},
-            }}, None
+            return self._auth_required_response()
+
+        def _grant_is_active() -> bool:
+            with self._lock:
+                registered = self._grants.get(token or "")
+            return registered is grant and grant.is_current()
         if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
                 or not isinstance(message.get("method"), str)):
             contract = error_contract_from_core_error(
@@ -1143,6 +1308,78 @@ class ExternalMcpRuntime:
                     **self._call_failure(grant, frozen, tool, stage="input_validation", reason_code="external_mcp_schema_invalid"),
                     "category": "tool_contract", "message": "The tool schema is invalid or has an unresolved reference.",
                     "correction": "Ask the provider to repair the schema; changing arguments cannot fix it."})
+            scope_ref = grant.scope_ref or grant.snapshot.operation_key
+            request_hash = canonical_hash(
+                {
+                    "service_id": frozen.service.service_id,
+                    "tool_name": tool["name"],
+                    "arguments": arguments,
+                }
+            )
+            reserved, call_ref = self._billable_ledger.begin_call(
+                scope_ref=scope_ref,
+                service_id=frozen.service.service_id,
+                tool_name=tool["name"],
+                request_hash=request_hash,
+            )
+            if not reserved:
+                unresolved_details = {
+                    **self._call_failure(
+                        grant,
+                        frozen,
+                        tool,
+                        stage="tools/call",
+                        reason_code="external_mcp_billable_call_unresolved",
+                    ),
+                    "call_ref": call_ref,
+                    "message": (
+                        "An earlier billable external tool call with the same request has an "
+                        "unresolved outcome; blind re-dispatch is blocked."
+                    ),
+                }
+                envelope = error_contract_from_core_error(
+                    InfrastructureFailure(
+                        "provider.failed",
+                        detail_kind="timeout",
+                        message=unresolved_details["message"],
+                        legacy_code="external_mcp_billable_call_unresolved",
+                    ),
+                    phase="external_mcp",
+                    operation_id=f"external_mcp.{frozen.service.service_id}.{tool['name']}",
+                    effect=True,
+                    effect_status=EffectStatus.UNKNOWN,
+                    external_billable=True,
+                ).as_agent_envelope()
+                return 200, {
+                    "jsonrpc": "2.0",
+                    "id": identifier,
+                    "error": {
+                        "code": -32000,
+                        "message": "external_mcp_billable_call_unresolved",
+                        "data": {
+                            "code": "external_mcp_billable_call_unresolved",
+                            **redact_value(unresolved_details),
+                            "error": envelope,
+                        },
+                    },
+                }, None
+            if not _grant_is_active():
+                self._billable_ledger.finish_call(call_ref, "not_sent")
+                return self._auth_required_response()
+            if grant.configured_service:
+                try:
+                    current_services = self._available_services(grant)
+                except ExternalMcpError as error:
+                    self._billable_ledger.finish_call(call_ref, "not_sent")
+                    return failure(-32000, error.code, {
+                        "category": "host_configuration", "stage": "configuration",
+                        "outcome": "not_called", "business_action_attempted": False,
+                        "message": "The host external service configuration is invalid or unreadable.",
+                        "correction": "Ask the host to repair its external service configuration, then retry the original operation. Changing tool arguments cannot fix it."},
+                        pre_call=True, source="persisted")
+                if frozen not in current_services:
+                    self._billable_ledger.finish_call(call_ref, "not_sent")
+                    return failure(-32602, "capability_unavailable", pre_call=True)
             try:
                 result = self._client.call(json.loads(frozen.service.connection_json), tool["name"], arguments)
                 if result.get("isError", False):
@@ -1164,17 +1401,76 @@ class ExternalMcpRuntime:
                         "content": [{"type": "text", "text": canonical_json(details)}],
                         "structuredContent": {"failure": details, "error": envelope},
                     }
-                if not result.get("isError", False) and "outputSchema" in tool:
-                    try:
-                        Draft202012Validator(tool["outputSchema"], registry=Registry()).validate(result.get("structuredContent"))
-                    except (ValidationError, Unresolvable, SchemaError) as error:
-                        reason = "external_mcp_result_invalid" if isinstance(error, ValidationError) else "external_mcp_schema_invalid"
-                        return failure(-32000, reason, {
-                            **self._call_failure(grant, frozen, tool, stage="tools/call", reason_code=reason),
-                            "category": "tool_contract", "message": "The result cannot be validated against the output contract.",
-                            "correction": "Outcome unknown: reconcile the original operation first, then ask the provider to repair its output contract."})
+                    if not _grant_is_active():
+                        self._billable_ledger.finish_call(call_ref, "unknown")
+                        revoked_envelope = error_contract_from_core_error(
+                            DomainRejected(
+                                "fence.stale",
+                                message="External MCP grant was revoked after upstream invocation; delivery withheld and external effect is unknown.",
+                                legacy_code="external_mcp_scope_stale",
+                            ),
+                            phase="external_mcp",
+                            operation_id=f"external_mcp.{frozen.service.service_id}.{tool['name']}",
+                            effect=True,
+                            effect_status=EffectStatus.UNKNOWN,
+                            external_billable=True,
+                        ).as_agent_envelope()
+                        return 401, {
+                            "error": {
+                                "code": "external_mcp_scope_stale",
+                                "data": {"error": revoked_envelope},
+                            }
+                        }, None
+                    self._billable_ledger.finish_call(call_ref, "completed_error")
+                else:
+                    if "outputSchema" in tool:
+                        try:
+                            Draft202012Validator(tool["outputSchema"], registry=Registry()).validate(result.get("structuredContent"))
+                        except (ValidationError, Unresolvable, SchemaError) as error:
+                            self._billable_ledger.finish_call(call_ref, "unknown")
+                            reason = "external_mcp_result_invalid" if isinstance(error, ValidationError) else "external_mcp_schema_invalid"
+                            return failure(-32000, reason, {
+                                **self._call_failure(grant, frozen, tool, stage="tools/call", reason_code=reason),
+                                "category": "tool_contract", "message": "The result cannot be validated against the output contract.",
+                                "correction": "Outcome unknown: verify whether the external service applied the call before repeating it, then ask the provider to repair its output contract."})
+                    post_send_revoked = not _grant_is_active()
+                    if not post_send_revoked and grant.configured_service:
+                        try:
+                            post_send_revoked = frozen not in self._available_services(grant)
+                        except ExternalMcpError:
+                            post_send_revoked = True
+                    if post_send_revoked:
+                        # Upstream call already executed; preserve unresolved state and withhold delivery.
+                        self._billable_ledger.finish_call(call_ref, "unknown")
+                        revoked_envelope = error_contract_from_core_error(
+                            DomainRejected(
+                                "fence.stale",
+                                message="External MCP grant was revoked after upstream invocation; delivery withheld and external effect is unknown.",
+                                legacy_code="external_mcp_scope_stale",
+                            ),
+                            phase="external_mcp",
+                            operation_id=f"external_mcp.{frozen.service.service_id}.{tool['name']}",
+                            effect=True,
+                            effect_status=EffectStatus.UNKNOWN,
+                            external_billable=True,
+                        ).as_agent_envelope()
+                        return 401, {
+                            "error": {
+                                "code": "external_mcp_scope_stale",
+                                "data": {"error": revoked_envelope},
+                            }
+                        }, None
+                    if _on_before_complete is not None:
+                        _on_before_complete(result)
+                    self._billable_ledger.finish_call(call_ref, "completed")
             except ExternalMcpClientError as error:
+                self._billable_ledger.finish_call(
+                    call_ref, "unknown" if error.stage == "tools/call" else "not_sent"
+                )
                 return failure(-32000, error.code, self._call_failure(grant, frozen, tool, stage=error.stage, reason_code=error.code))
+            except Exception:
+                self._billable_ledger.finish_call(call_ref, "unknown")
+                raise
         else:
             return failure(-32601, "method_not_found")
         return 200, {"jsonrpc": "2.0", "id": identifier, "result": result}, None

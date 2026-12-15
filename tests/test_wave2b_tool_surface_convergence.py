@@ -641,7 +641,7 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
                         split_runtime, creation_channel, "effects.reconcile",
                         operation_id="research_workspace.materials.copy", effect_id="copy-fresh",
                     ))
-                    assert reconciled_copy == copied
+                    assert reconciled_copy == {**copied, "status": "accepted"}
 
                     manual_resp = split_client.post(
                         "/api/v1/manual-question-creations",

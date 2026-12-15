@@ -63,7 +63,11 @@ from meta_research.bundle_target_contract import (
     formal_target_candidate_from_dict,
     normalized_completion_contract_to_dict,
 )
-from meta_research.database import Database
+from meta_research.database import (
+    Database,
+    raise_for_sqlite_integrity_error,
+    raise_for_sqlite_operational_error,
+)
 from meta_research.harness_adapters import _target_review_sandbox_modes
 from meta_research.owners.asset_lifecycle import assert_asset_usable
 from meta_research.read_snapshot_cache import snapshot_cached
@@ -740,9 +744,10 @@ class SQLiteTargetRunMemoryAuthority:
                         },
                     )
                 except IntegrityError as error:
-                    raise OwnerConflict(
-                        "target_implementation_artifact_conflict"
-                    ) from error
+                    raise_for_sqlite_integrity_error(
+                        error,
+                        unique_conflict_code="target_implementation_artifact_conflict",
+                    )
                 connection.execute(
                     text(
                         "UPDATE research_memory_state SET revision = revision + 1, "
@@ -1827,7 +1832,9 @@ class SQLiteTargetRunGraphAuthority:
                     },
                 )
         except IntegrityError as error:
-            raise OwnerConflict("target_formal_plan_projection_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_formal_plan_projection_conflict"
+            )
         accepted = self.query_formal_plan_projection(graph_ref=graph_ref)
         if accepted is None:
             raise OwnerConflict("target_formal_plan_projection_missing_after_commit")
@@ -2132,7 +2139,9 @@ class SQLiteTargetRunGraphAuthority:
                     },
                 )
         except IntegrityError as error:
-            raise OwnerConflict("target_candidate_projection_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_candidate_projection_conflict"
+            )
         accepted = self.query_candidate_projection(target_ref=target_ref)
         if accepted is None:
             raise OwnerConflict("target_candidate_projection_missing_after_commit")
@@ -8708,19 +8717,11 @@ class SQLiteTargetRunAgentAuthority:
                         },
                     )
         except IntegrityError as error:
-            raise OwnerConflict("target_native_execution_closure_conflict") from error
+            raise_for_sqlite_integrity_error(
+                error, unique_conflict_code="target_native_execution_closure_conflict"
+            )
         except OperationalError as error:
-            import sqlite3
-
-            sqlite_error_code = getattr(error.orig, "sqlite_errorcode", None)
-            if sqlite_error_code in {
-                sqlite3.SQLITE_BUSY,
-                getattr(sqlite3, "SQLITE_BUSY_SNAPSHOT", 517),
-            }:
-                raise OwnerConflict(
-                    "target_native_execution_closure_stale"
-                ) from error
-            raise
+            raise_for_sqlite_operational_error(error)
         accepted = self.query_target_native_execution_closure(closure_ref)
         if accepted is None:
             raise OwnerConflict("target_native_execution_closure_missing")

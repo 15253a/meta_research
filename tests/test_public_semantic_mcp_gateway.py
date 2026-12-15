@@ -810,7 +810,7 @@ def test_lost_effect_response_reconciles_before_replay_without_duplication(
             )
             replayed = call(client, 3, "agent_runtime.host_compute.observe")
 
-        assert reconciled["status"] == "effect_confirmed"
+        assert reconciled["status"] == "accepted"
         assert replayed["status"] == "effect_confirmed"
         assert reconciled["result"]["snapshot_ref"] == replayed["result"][
             "snapshot_ref"
@@ -1015,7 +1015,11 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
             "effects.reconcile",
             {"operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0], "effect_id": "idea-fulltext-1"},
         )
-        assert reconciled["structuredContent"] == first_value
+        assert reconciled["structuredContent"] == {
+            **first_value,
+            "status": "accepted",
+            "batch_status": first_value["status"],
+        }
         assert len(provider.batches) == 1
 
         # Acquisition provider root itself is NOT permitted to invoke recursive acquisition.request.
@@ -1187,7 +1191,8 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
             {"operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0], "effect_id": "idea-fulltext-1"},
         )
         assert drifted["isError"] is False
-        assert drifted["structuredContent"]["status"] == "missing"
+        assert drifted["structuredContent"]["status"] == "accepted"
+        assert drifted["structuredContent"]["batch_status"] == "missing"
         assert drifted["structuredContent"]["results"] == [
             {
                 "paper_id": "paper:idea-fulltext-1",
@@ -1206,9 +1211,11 @@ def test_two_root_kinds_share_one_quest_acquisition_effect_and_reconcile(
             ROOT_AGENT_ACQUISITION_OPERATION_IDS[0],
             first_arguments,
         )
-        assert replay_after_drift["structuredContent"] == drifted[
-            "structuredContent"
-        ]
+        assert {
+            **replay_after_drift["structuredContent"],
+            "status": "accepted",
+            "batch_status": replay_after_drift["structuredContent"]["status"],
+        } == drifted["structuredContent"]
         assert len(provider.batches) == 2
     finally:
         client.close()
@@ -1311,7 +1318,7 @@ def test_common_acquisition_effect_resumes_only_after_its_human_waiter(
             4,
             "effects.reconcile",
             {"operation_id": ROOT_AGENT_ACQUISITION_OPERATION_IDS[0], "effect_id": "human-resume-fulltext"},
-        ) == settled
+        ) == {**settled, "status": "accepted", "batch_status": settled["status"]}
         assert len(provider.reconciliations) == 1
     finally:
         client.close()

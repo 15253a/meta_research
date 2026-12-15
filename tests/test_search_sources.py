@@ -456,11 +456,15 @@ class DirectRuntime:
             raise ExternalMcpError("interrupted_after_seal")
         return snapshot
 
-    def call_direct(self, *, binding, service_id, tool_name, arguments):
+    def call_direct(self, *, binding, service_id, tool_name, arguments, scope_ref=None, on_before_complete=None):
+        del scope_ref
         snapshot = self.snapshots[binding["operation_key"]]
         service = next(item.service for item in snapshot.services if item.service.service_id == service_id)
         self.calls.append({"connection": json.loads(service.connection_json), "arguments": arguments, "tool": tool_name})
-        return {"content": [{"type": "text", "text": "Opaque lead with MCP_PRIVATE_SENTINEL"}]}
+        result = {"content": [{"type": "text", "text": "Opaque lead with MCP_PRIVATE_SENTINEL"}]}
+        if on_before_complete is not None:
+            on_before_complete(result)
+        return result
 
 
 def test_direct_mcp_probe_is_catalog_only_and_private_connection_stays_frozen(tmp_path):

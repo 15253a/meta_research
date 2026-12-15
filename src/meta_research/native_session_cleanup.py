@@ -14,6 +14,12 @@ from uuid import UUID
 
 from sqlalchemy import bindparam, text
 
+from meta_research.database import (
+    extract_sqlite_ext_code,
+    is_sqlite_busy,
+    is_sqlite_corrupt,
+    is_sqlite_full,
+)
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.advancement_engine import recent_workspace_cycles
 from meta_research.owners.agent_runtime import _bundle_inbox_checkpoint_from_row
@@ -186,6 +192,7 @@ def rotate_codex_logs_db(
     # wal_checkpoint to report busy=1), then switch to DELETE mode so SQLite
     # itself flushes and removes -wal/-shm sidecars safely.
     conn = None
+    close_error: sqlite3.Error | None = None
     try:
         conn = sqlite3.connect(str(logs_db), timeout=0.0, isolation_level=None)
         conn.execute("PRAGMA busy_timeout = 0")
@@ -209,28 +216,59 @@ def rotate_codex_logs_db(
                 "action": "skipped",
                 "reason": "codex_logs_db_busy",
             }]
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as error:
+        ext_code = extract_sqlite_ext_code(error)
+        if is_sqlite_busy(error):
+            reason = "codex_logs_db_locked"
+        elif is_sqlite_full(error):
+            reason = "codex_logs_db_full"
+        elif is_sqlite_corrupt(error):
+            reason = "codex_logs_db_corrupt"
+        else:
+            reason = "codex_logs_db_error"
         return [{
             "root_kind": "codex_logs_db",
             "path": str(logs_db),
             "bytes": total_bytes,
             "action": "skipped",
-            "reason": "codex_logs_db_locked",
+            "reason": reason,
+            "sqlite_ext_code": ext_code,
         }]
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as error:
+        ext_code = extract_sqlite_ext_code(error)
+        reason = "codex_logs_db_corrupt" if is_sqlite_corrupt(error) else "codex_logs_db_invalid"
         return [{
             "root_kind": "codex_logs_db",
             "path": str(logs_db),
             "bytes": total_bytes,
             "action": "skipped",
-            "reason": "codex_logs_db_invalid",
+            "reason": reason,
+            "sqlite_ext_code": ext_code,
         }]
     finally:
         if conn is not None:
             try:
                 conn.close()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as error:
+                close_error = error
+    if close_error is not None:
+        ext_code = extract_sqlite_ext_code(close_error)
+        if is_sqlite_busy(close_error):
+            reason = "codex_logs_db_locked"
+        elif is_sqlite_full(close_error):
+            reason = "codex_logs_db_full"
+        elif is_sqlite_corrupt(close_error):
+            reason = "codex_logs_db_corrupt"
+        else:
+            reason = "codex_logs_db_close_error"
+        return [{
+            "root_kind": "codex_logs_db",
+            "path": str(logs_db),
+            "bytes": total_bytes,
+            "action": "skipped",
+            "reason": reason,
+            "sqlite_ext_code": ext_code,
+        }]
     if any(_other_process_holds_path(p) for p in (logs_db, wal_path, shm_path) if p.exists()):
         return [{
             "root_kind": "codex_logs_db",
@@ -447,12 +485,25 @@ def delete_codex_sessions(root, executable, native_ids, *, dry_run, protected_pa
                     try:
                         with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=0) as db:
                             absent = db.execute("SELECT 1 FROM threads WHERE id=?", (ref,)).fetchone() is None
-                    except sqlite3.Error:
+                    except sqlite3.Error as error:
                         absent = False
+                        ext_code = extract_sqlite_ext_code(error)
+                        if ext_code is not None:
+                            record["sqlite_ext_code"] = ext_code
                     if absent:
                         cleared.add(ref)
                         record.update(bytes=size, action="removed", reason="retired_native_session")
-            except (OSError, sqlite3.Error, subprocess.SubprocessError):
+            except sqlite3.Error as error:
+                ext_code = extract_sqlite_ext_code(error)
+                if is_sqlite_corrupt(error):
+                    record["reason"] = "native_index_corrupt"
+                elif is_sqlite_full(error):
+                    record["reason"] = "native_index_full"
+                else:
+                    record["reason"] = "native_delete_unavailable"
+                if ext_code is not None:
+                    record["sqlite_ext_code"] = ext_code
+            except (OSError, subprocess.SubprocessError):
                 record["reason"] = "native_delete_unavailable"
     if cursors is not None and not dry_run:
         cursors.pop(batch, None)
@@ -907,7 +958,18 @@ class NativeSessionCleanup:
         try:
             return delete_codex_sessions(self.root, self.executable, ids, dry_run=dry_run,
                                          protected_paths=protected_paths, cursors=self._delete_cursors)
-        except (OSError, sqlite3.Error, ValueError):
+        except sqlite3.Error as error:
+            ext_code = extract_sqlite_ext_code(error)
+            if is_sqlite_corrupt(error):
+                reason = "native_index_corrupt"
+            elif is_sqlite_full(error):
+                reason = "native_index_full"
+            else:
+                reason = "native_index_unavailable"
+            return [{"root_kind": "native_session", "path": str(self.root.codex_home),
+                     "action": "skipped", "reason": reason, "bytes": 0,
+                     "sqlite_ext_code": ext_code}]
+        except (OSError, ValueError):
             return [{"root_kind": "native_session", "path": str(self.root.codex_home),
                      "action": "skipped", "reason": "native_index_unavailable", "bytes": 0}]
 
@@ -966,17 +1028,43 @@ class NativeSessionCleanup:
                             "action": "skipped",
                             "reason": "codex_logs_db_in_use",
                         }]
-            except sqlite3.Error:
+            except sqlite3.Error as error:
+                ext_code = extract_sqlite_ext_code(error)
+                if is_sqlite_busy(error):
+                    reason = "codex_logs_db_in_use"
+                elif is_sqlite_corrupt(error):
+                    reason = "recorder_db_corrupt"
+                elif is_sqlite_full(error):
+                    reason = "recorder_db_full"
+                else:
+                    reason = "recorder_db_unavailable"
                 return [{
                     "root_kind": "codex_logs_db",
                     "path": str(logs_db),
                     "bytes": _codex_logs_db_total_bytes(self.root.codex_home),
                     "action": "skipped",
-                    "reason": "codex_logs_db_in_use",
+                    "reason": reason,
+                    "sqlite_ext_code": ext_code,
                 }]
         try:
             return rotate_codex_logs_db(self.root, dry_run=dry_run, protected_paths=protected)
-        except (OSError, sqlite3.Error, ValueError):
+        except sqlite3.Error as error:
+            ext_code = extract_sqlite_ext_code(error)
+            if is_sqlite_corrupt(error):
+                reason = "codex_logs_db_corrupt"
+            elif is_sqlite_full(error):
+                reason = "codex_logs_db_full"
+            else:
+                reason = "codex_logs_db_unavailable"
+            return [{
+                "root_kind": "codex_logs_db",
+                "path": str(logs_db),
+                "bytes": 0,
+                "action": "skipped",
+                "reason": reason,
+                "sqlite_ext_code": ext_code,
+            }]
+        except (OSError, ValueError):
             return [{
                 "root_kind": "codex_logs_db",
                 "path": str(logs_db),

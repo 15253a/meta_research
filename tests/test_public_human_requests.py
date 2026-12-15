@@ -1444,8 +1444,7 @@ def test_root_human_request_open_effect_is_frozen_and_not_contract_reused(
         )
         assert reconciled["request_ref"] == first["request_ref"]
         assert reconciled["open_receipt"] == first["open_receipt"]
-        with pytest.raises(OwnerConflict, match="effect_not_found"):
-            owner.reconcile_human_request_effect("mcp-effect:missing")
+        assert owner.reconcile_human_request_effect("mcp-effect:missing") is None
     finally:
         runtime.close()
 

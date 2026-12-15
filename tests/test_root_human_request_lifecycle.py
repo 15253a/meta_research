@@ -280,7 +280,7 @@ def test_each_root_catalog_routes_one_common_human_request_through_owner(
                     request_id=11,
                 )
             )
-            assert reconciled == opened
+            assert reconciled == {**opened, "status": "accepted"}
     finally:
         runtime.close()
 
@@ -429,7 +429,7 @@ def test_non_root_session_opens_all_kinds_and_reconciles_frozen_effect(
                     },
                     request_id=index + 100,
                 )
-                assert _structured(reconciled) == value
+                assert _structured(reconciled) == {**value, "status": "accepted"}
                 runtime.owners.human_collaboration.respond_to_human_request(
                     str(value["request_ref"]),
                     decision="declined",
@@ -448,11 +448,10 @@ def test_non_root_session_opens_all_kinds_and_reconciles_frozen_effect(
                 },
                 request_id=60,
             )
-            assert missing["isError"] is True
-            assert missing["structuredContent"]["code"] == "effect_not_found"
-            assert missing["structuredContent"]["details"]["operation_id"] == "effects.reconcile"
-            assert missing["structuredContent"]["details"]["effect_status"] == "unknown"
-            assert missing["structuredContent"]["details"]["effect_id"] == "effect-that-was-never-opened"
+            assert missing["isError"] is False
+            assert missing["structuredContent"]["status"] == "not_applied"
+            assert missing["structuredContent"]["effect_id"] == "effect-that-was-never-opened"
+            assert missing["structuredContent"]["result"] is None
 
             forged = _tool_call(
                 client,

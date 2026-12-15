@@ -105,7 +105,7 @@ def test_creation_grant_corrects_copy_limit_and_reconciles_without_overwriting_w
             assert failure["details"]["call_execution"] == "not_started"
             assert json.loads(rejected["content"][0]["text"]) == failure
             assert _value(_call(gateway, connection, "effects.reconcile",
-                effect_id=arguments["effect_id"], operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {"state": "absent"}
+                effect_id=arguments["effect_id"], operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {"status": "not_applied", "state": "absent", "result": None}
 
             arguments["max_bytes"] = len(original)
             accepted = _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **arguments))
@@ -121,7 +121,7 @@ def test_creation_grant_corrects_copy_limit_and_reconciles_without_overwriting_w
             assert size_details["required_bytes"] == len(original)
             assert "Reconcile" in size_details["correction"]
             assert _value(_call(gateway, connection, "effects.reconcile",
-                effect_id="size-check", operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {"state": "failed"}
+                effect_id="size-check", operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {"status": "failed", "state": "failed"}
             # Only after the original copy is confirmed failed is a new copy
             # identity used for a changed size limit.
             resized = _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2],
@@ -138,7 +138,7 @@ def test_creation_grant_corrects_copy_limit_and_reconciles_without_overwriting_w
             assert details["reconciliation_operation_id"] == "effects.reconcile"
             assert json.loads(conflict["content"][0]["text"]) == conflict["structuredContent"]
             assert _value(_call(gateway, connection, "effects.reconcile",
-                effect_id=arguments["effect_id"], operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == accepted
+                effect_id=arguments["effect_id"], operation_id=CREATION_MATERIAL_OPERATION_IDS[2])) == {**accepted, "status": "accepted"}
             assert _value(_call(gateway, connection, CREATION_MATERIAL_OPERATION_IDS[2], **arguments)) == accepted
             assert copied.read_bytes() == b"Retained analysis using the original observation.\n"
             assert source.read_bytes() == original
