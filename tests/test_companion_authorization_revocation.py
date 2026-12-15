@@ -43,26 +43,26 @@ def test_cross_quest_readers_and_discovery_recheck_confirmed_human_revocation(tm
                 _accepted(_call(runtime, channel, copy.pop("operation"), **copy))
         exact = _accepted(_call(runtime, channel, "research_memory.content.read", source_quest_ref=other,
             source_ref=asset.version_ref, version_ref=asset.version_ref))["selected_evidence_binding"]["reader"]
-        assert _accepted(_call(runtime, channel, exact["operation"], **exact["args"]))["text"] == "Other Quest exact original."
+        assert _accepted(_call(runtime, channel, exact["operation_id"], **exact["arguments"]))["text"] == "Other Quest exact original."
         asset_page = _accepted(_call(runtime, channel, "research_memory.assets.page", source_quest_ref=other))
         asset_reader = asset_page["items"][0]["reader"]
-        assert asset_reader["args"]["source_quest_ref"] == other
-        assert _accepted(_call(runtime, channel, asset_reader["operation"],
-            **asset_reader["args"]))["text"] == "Other Quest exact original."
+        assert asset_reader["arguments"]["source_quest_ref"] == other
+        assert _accepted(_call(runtime, channel, asset_reader["operation_id"],
+            **asset_reader["arguments"]))["text"] == "Other Quest exact original."
         asset_lifecycle = _accepted(_call(runtime, channel, "research_memory.assets.lifecycle", source_quest_ref=other,
             version_ref=asset.version_ref))
         assert asset_lifecycle["current_version_ref"] == asset.version_ref
-        content = _accepted(_call(runtime, channel, exact["operation"], **exact["args"]))
+        content = _accepted(_call(runtime, channel, exact["operation_id"], **exact["arguments"]))
         for value in (asset_page["items"][0], content):
             history = value["lifecycle"]["history_reader"]
-            lifecycle = _accepted(_call(runtime, channel, history["operation"], **history["args"]))
+            lifecycle = _accepted(_call(runtime, channel, history["operation_id"], **history["arguments"]))
             assert lifecycle["current_version_ref"] == asset.version_ref
         original_page = _accepted(_call(runtime, channel, "research_graph.questions.page", entry_kind="quests", limit=1))
         assert original_page["next_offset"] == 1
 
         revoke_quest_authority(runtime.owners.human_collaboration, other)
 
-        denied = _call(runtime, channel, asset_reader["operation"], **asset_reader["args"])
+        denied = _call(runtime, channel, asset_reader["operation_id"], **asset_reader["arguments"])
         assert denied["isError"] and denied["structuredContent"]["code"] == "content_quest_not_authorized"
         for operation, args in readers:
             denied = _call(runtime, channel, operation, source_quest_ref=other, **args)

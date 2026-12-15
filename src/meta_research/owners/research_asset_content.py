@@ -1,12 +1,21 @@
 """Bounded exact asset pages owned by RM, without exporting original custody."""
 from __future__ import annotations
 
-import base64
 from dataclasses import asdict
+import mimetypes
 from pathlib import Path
 
 from meta_research.owners.common import OwnerConflict
 from meta_research.owners.verified_content_pages import VerifiedContentPages
+from meta_research.research_pagination import (
+    DEFAULT_BYTE_PAGE_LIMIT,
+    MAX_LIST_PAGE_LIMIT,
+    binary_byte_page,
+    canonical_reader,
+    decode_utf8_window,
+    page_envelope,
+    text_byte_page,
+)
 
 
 class AssetContentPageReader:
@@ -22,11 +31,11 @@ class AssetContentPageReader:
         self._receipt_verifier = receipt_verifier
         self._pages = VerifiedContentPages()
 
-    def read_page(self, memory_ref: str, *, entry_path=None, offset=0, limit=8192):
+    def read_page(self, memory_ref: str, *, entry_path=None, offset=0, limit=DEFAULT_BYTE_PAGE_LIMIT):
         source = self._receipt_verifier._asset_export_source(memory_ref)
         return self._read_verified_page(memory_ref, source, entry_path=entry_path, offset=offset, limit=limit)
 
-    def _read_verified_page(self, memory_ref: str, verified_source, *, entry_path=None, offset=0, limit=8192):
+    def _read_verified_page(self, memory_ref: str, verified_source, *, entry_path=None, offset=0, limit=DEFAULT_BYTE_PAGE_LIMIT):
         """Use the same verified RM source when a selection has already resolved it."""
         from meta_research.owners.research_memory import (
             _accepted_asset, _asset_entry_sources, _open_asset_regular_file,
@@ -40,11 +49,55 @@ class AssetContentPageReader:
         binding = _accepted_asset(row, custodies).as_binding().as_dict()
         entries = manifest["entries"]
         if entry_path is None and description.kind == "directory":
-            count = min(limit, 100)
-            return {"kind": "directory", "version_ref": memory_ref, "asset_binding": binding,
-                    "content_hash": description.content_hash, "manifest_hash": description.manifest_hash,
-                    "entries": [asdict(entry) for entry in description.entries[offset:offset + count]],
-                    "offset_unit": "entries", "next_offset": offset + count if offset + count < len(entries) else None}
+            count = min(limit, MAX_LIST_PAGE_LIMIT)
+            slice_entries = description.entries[offset:offset + count]
+            dir_entries = []
+            for item in slice_entries:
+                item_dict = asdict(item)
+                acc = next(
+                    (
+                        str(candidate)
+                        for candidate in _asset_entry_sources(
+                            self._object_store, row, custodies, manifest, item_dict
+                        )
+                        if candidate.exists()
+                    ),
+                    None,
+                )
+                dir_entries.append(
+                    {
+                        "kind": "file",
+                        "path": item.path,
+                        "size": item.size,
+                        "access_path": acc,
+                        "reader": canonical_reader(
+                            "research_memory.content.read",
+                            {
+                                "source_ref": memory_ref,
+                                "version_ref": memory_ref,
+                                "entry_path": item.path,
+                            },
+                        ),
+                    }
+                )
+            total = len(description.entries)
+            next_offset = offset + len(dir_entries) if dir_entries and offset + len(dir_entries) < total else None
+            return page_envelope(
+                items=dir_entries,
+                entries=dir_entries,
+                total=total,
+                offset=offset,
+                limit=count,
+                next_offset=next_offset,
+                kind="directory",
+                source_ref=memory_ref,
+                version_ref=memory_ref,
+                asset_ref=row.asset_ref,
+                asset_binding=binding,
+                content_hash=description.content_hash,
+                manifest_hash=description.manifest_hash,
+                offset_unit="entries",
+            )
         selected = [entry for entry in entries if entry_path is None or entry["path"] == entry_path]
         if len(selected) != 1:
             raise OwnerConflict("content_entry_invalid")
@@ -59,7 +112,9 @@ class AssetContentPageReader:
             attempted.add(candidate)
             try:
                 with _open_asset_regular_file(candidate, "content_unavailable") as source:
-                    data = self._pages.read_page(source, candidate, entry, offset, limit)
+                    raw = self._pages.read_page(source, candidate, entry, offset, max(limit, 4))
+                    data = raw[:limit]
+                    peek = raw
             except OSError:
                 continue
             except OwnerConflict as error:
@@ -68,24 +123,51 @@ class AssetContentPageReader:
                 elif error.code not in {"content_unavailable", "asset_source_entry_unsupported"}:
                     raise
                 continue
-            encoding = "utf-8"
-            try:
-                body = data.decode("utf-8")
-            except UnicodeDecodeError as error:
-                if error.reason == "unexpected end of data" and error.start > 0:
-                    data = data[:error.start]
-                    body = data.decode("utf-8")
-                else:
-                    encoding = "base64"
-                    body = base64.b64encode(data).decode("ascii")
-            next_offset = offset + len(data)
-            return {"kind": "file", "source_ref": memory_ref, "version_ref": memory_ref, "asset_binding": binding,
-                    "entry_path": entry["path"],
-                    "content_hash": description.content_hash, "entry_hash": entry["sha256"],
-                    "encoding": encoding, "text": body, "offset": offset, "offset_unit": "bytes",
-                    "returned_bytes": len(data), "total_bytes": entry["size"],
-                    "next_offset": None if next_offset >= entry["size"] else next_offset,
-                    "complete": next_offset >= entry["size"],
-                    "custody_modes": [custody.custody_mode for custody in custodies],
-                    "access_path": str(candidate)}
+            guessed_media = mimetypes.guess_type(entry["path"])[0]
+            if not guessed_media and entry_path is None and description.kind == "file":
+                guessed_media = getattr(row, "media_type", None) or "application/octet-stream"
+            decoded_text, consumed, is_binary = decode_utf8_window(
+                data,
+                offset=offset,
+                limit=limit,
+                total_bytes=entry["size"],
+                peek=peek,
+                media_type=guessed_media,
+                entry_path=entry["path"],
+            )
+            if is_binary:
+                return binary_byte_page(
+                    source_ref=memory_ref,
+                    entry_path=entry["path"],
+                    media_type=guessed_media or "application/octet-stream",
+                    total_bytes=entry["size"],
+                    access_path=str(candidate),
+                    kind="file",
+                    version_ref=memory_ref,
+                    asset_ref=row.asset_ref,
+                    asset_binding=binding,
+                    content_hash=description.content_hash,
+                    entry_hash=entry["sha256"],
+                    custody_modes=[custody.custody_mode for custody in custodies],
+                )
+            complete = (entry["size"] == 0 and offset == 0) or (offset + consumed >= entry["size"])
+            next_offset = None if complete else offset + consumed
+            return text_byte_page(
+                source_ref=memory_ref,
+                entry_path=entry["path"],
+                text=decoded_text or "",
+                offset=offset,
+                next_offset=next_offset,
+                total_bytes=entry["size"],
+                complete=complete,
+                access_path=str(candidate),
+                kind="file",
+                version_ref=memory_ref,
+                asset_ref=row.asset_ref,
+                asset_binding=binding,
+                content_hash=description.content_hash,
+                entry_hash=entry["sha256"],
+                custody_modes=[custody.custody_mode for custody in custodies],
+                offset_unit="utf8_bytes",
+            )
         raise OwnerConflict("content_drifted" if drifted else "content_unavailable")

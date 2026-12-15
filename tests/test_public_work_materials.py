@@ -197,7 +197,7 @@ print(json.dumps(call({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
 """
         output = subprocess.check_output([sys.executable, "-c", child, f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", channel.connection.token, json.dumps(child_arguments)], text=True, timeout=20)
         value = json.loads(output)["result"]["structuredContent"]
-        assert (value["text"], value["bytes"]) == ("Original observation", 20)
+        assert (value["text"], value["next_offset"], value["total_bytes"], value["complete"]) == ("Original observation", 20, 33, False)
         server.should_exit = True
         thread.join(5)
         assert not thread.is_alive()

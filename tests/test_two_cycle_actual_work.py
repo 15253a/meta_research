@@ -215,8 +215,8 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
             'quest_ref':quest['quest_ref'],'question_ref':quest['question_ref']})
         assert history.status_code==200,history.text
         item=next(item for item in history.json()['items'] if item['source_ref']==first_commit.outcome_ref)
-        assert item['summary'] and item['reader']['version_ref']==item['source_ref']
-        outcome_body=client.get('/api/v1/research-content',params={'quest_ref':quest['quest_ref'],**item['reader']})
+        assert item['summary'] and item['reader']['arguments']['version_ref']==item['source_ref']
+        outcome_body=client.get('/api/v1/research-content',params={'quest_ref':quest['quest_ref'],**item['reader']['arguments']})
         assert outcome_body.status_code==200,outcome_body.text
         assert 'claim' in outcome_body.json()['text']
         library=discover_literature(graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'])

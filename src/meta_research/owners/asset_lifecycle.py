@@ -409,8 +409,8 @@ class AssetLifecycleOwnerMixin:
                 'applicability': [{key: change[key] for key in
                     ('kind', 'explanation', 'error', 'scope', 'change_ref', 'version_ref', 'predecessor_version_ref') if key in change}
                     for change in changes],
-                'history_reader': {'operation': 'research_memory.assets.lifecycle',
-                    'args': {'version_ref': version_ref}}}
+                'history_reader': {'operation_id': 'research_memory.assets.lifecycle',
+                    'arguments': {'version_ref': version_ref}}}
 
     def query_asset_lifecycle(self, asset_ref):
         with self._database.read_snapshot() as connection:
@@ -443,6 +443,19 @@ class AssetLifecycleOwnerMixin:
                 "asset_ref": asset_ref,
                 "revision": head.revision if head else 0,
                 "current_version_ref": head.current_version_ref if head else None,
+                **(
+                    {
+                        "current_reader": {
+                            "operation_id": "research_memory.content.read",
+                            "arguments": {
+                                "source_ref": head.current_version_ref,
+                                "version_ref": head.current_version_ref,
+                            },
+                        }
+                    }
+                    if head and head.current_version_ref
+                    else {}
+                ),
                 "changes": changes,
                 "versions": [
                     {
@@ -452,7 +465,13 @@ class AssetLifecycleOwnerMixin:
                         else states[v.version_ref],
                         "predecessor_version_ref": predecessors.get(v.version_ref),
                         "successor_version_refs": successors.get(v.version_ref, []),
-                        "changes": by_version[v.version_ref],
+                        "reader": {
+                            "operation_id": "research_memory.content.read",
+                            "arguments": {
+                                "source_ref": v.version_ref,
+                                "version_ref": v.version_ref,
+                            },
+                        },
                     }
                     for v in versions
                 ],

@@ -19,7 +19,7 @@ const scientificOriginal = '{\n  "summary": "Dataset original contents.",\n  "bo
 const server=createServer(async(req,res)=>{
   const u=new URL(req.url,"http://fixture");
   const send=(body,status=200)=>{
-    if(u.pathname.startsWith("/api/v1/research-library/") && status===200) body={...body,query_revision:"a".repeat(64)};
+    if(u.pathname.startsWith("/api/v1/research-library/") && status===200) body={...body,query_revision:"qrev_0123456789ab"};
     res.writeHead(status,{"Content-Type":"application/json","Set-Cookie":"meta_research_csrf=fixture; Path=/"});res.end(JSON.stringify(body));
   };
   if(u.pathname.startsWith("/api/")){
@@ -31,44 +31,44 @@ const server=createServer(async(req,res)=>{
     if(u.pathname.startsWith("/api/v1/research-library/")){
       const entry=u.pathname.split("/").at(-1);
       const offset=Number(u.searchParams.get("offset")??0);
-      if(offset>0) assert.equal(u.searchParams.get("query_revision"),"a".repeat(64),"continuations must carry the Owner query revision: "+u.href);
+      if(offset>0) assert.equal(u.searchParams.get("query_revision"),"qrev_0123456789ab","continuations must carry the Owner query revision: "+u.href);
       if(u.searchParams.get("query")==="no-library-match")return send({items:[],next_offset:null});
       if(entry==="human"&&u.searchParams.has("request_ref")) {
         assert.equal(u.searchParams.get("request_ref"),"request-with-history");
         return send({items:Array.from({length:offset===0?12:1},(_,index)=>({
           ref:"historical-response-"+(offset+index),name:"Historical response "+(offset+index),
           request_ref:"request-with-history",summary:"Preserved human collaboration.",
-          reader:{source_ref:"historical-response-"+(offset+index),version_ref:"response-version-"+(offset+index)},
+          reader:{operation_id:"research_content.read",arguments:{source_ref:"historical-response-"+(offset+index),version_ref:"response-version-"+(offset+index)}},
         })),next_offset:offset===0?12:null});
       }
       if(entry==="human"&&u.searchParams.has("request_cursor"))return send({items:[{ref:"later-response",name:"Later request response",summary:"A second page of human guidance."}],next_offset:null,request_next_cursor:null});
-      if(entry==="human"&&u.searchParams.has("constraint_ref")) return send({items:[{ref:"treatment-1",treatment_ref:"treatment-1",name:"plan",root_kind:"plan",run_ref:"plan-retained",disposition:"considered",goal_impact:"none",reader:{source_ref:"treatment-1",version_ref:"receipt-1"}}],next_offset:null});
+      if(entry==="human"&&u.searchParams.has("constraint_ref")) return send({items:[{ref:"treatment-1",treatment_ref:"treatment-1",name:"plan",root_kind:"plan",run_ref:"plan-retained",disposition:"considered",goal_impact:"none",reader:{operation_id:"human_collaboration.read",arguments:{source_ref:"treatment-1",version_ref:"receipt-1"}}}],next_offset:null});
       if(entry==="human"&&u.searchParams.has("guidance_offset")) {
-        assert.equal(u.searchParams.get("guidance_query_revision"),"b".repeat(64));
-        return send({items:[{ref:"guidance-pending",name:"Pending formal guidance",reader:{source_ref:"guidance-pending",version_ref:"guide-v2"}}],next_offset:null,guidance_next_offset:null});
+        assert.equal(u.searchParams.get("guidance_query_revision"),"qrev_bcdef0123456");
+        return send({items:[{ref:"guidance-pending",name:"Pending formal guidance",reader:{operation_id:"human_collaboration.read",arguments:{source_ref:"guidance-pending",version_ref:"guide-v2"}}}],next_offset:null,guidance_next_offset:null});
       }
-      if(entry==="human")return send({items:[{ref:"guidance-1",name:"Confirmed formal guidance",reader:{source_ref:"guidance-1",version_ref:"guide-v1"}},{ref:"request-with-history",request_ref:"request-with-history",
+      if(entry==="human")return send({items:[{ref:"guidance-1",name:"Confirmed formal guidance",reader:{operation_id:"human_collaboration.read",arguments:{source_ref:"guidance-1",version_ref:"guide-v1"}}},{ref:"request-with-history",request_ref:"request-with-history",
         name:"A request with preserved replies",summary:"Latest response summary.",response_count:13,
-        reader:{source_ref:"historical-response-12",version_ref:"response-version-12"}}],next_offset:null,request_next_cursor:"request-page-2",guidance_next_offset:12,guidance_query_revision:"b".repeat(64)});
+        reader:{operation_id:"research_content.read",arguments:{source_ref:"historical-response-12",version_ref:"response-version-12"}}}],next_offset:null,request_next_cursor:"request-page-2",guidance_next_offset:12,guidance_query_revision:"qrev_bcdef0123456"});
       if(entry==="questions") return send({items:u.searchParams.has("question_ref")
-        ?[{ref:"outcome-"+offset,name:"Preserved conclusion "+offset,summary:"A previous accepted research finding.",reader:{source_ref:"outcome-"+offset,version_ref:"outcome-"+offset}}]
-        :[{question_ref:"question-library-"+offset,name:"questions material "+offset,reader:{source_ref:"question-library-"+offset,version_ref:"question-content-"+offset},history_reader:{operation:"research_graph.question_history.read",question_ref:"question-library-"+offset,offset:0,limit:12}}],next_offset:offset===0?12:null});
+        ?[{ref:"outcome-"+offset,name:"Preserved conclusion "+offset,summary:"A previous accepted research finding.",reader:{operation_id:"research_content.read",arguments:{source_ref:"outcome-"+offset,version_ref:"outcome-"+offset}}}]
+        :[{question_ref:"question-library-"+offset,name:"questions material "+offset,reader:{operation_id:"research_content.read",arguments:{source_ref:"question-library-"+offset,version_ref:"question-content-"+offset}},history_reader:{operation_id:"research_graph.question_history.read",arguments:{question_ref:"question-library-"+offset,offset:0,limit:12}}}],next_offset:offset===0?12:null});
       if(entry==="baselines"){
-        const items=u.searchParams.has("variant_ref")?[{baseline_ref:"b1",variant_ref:"v1",name:"Selected method",runs:[{variant_run_ref:"run1",name:"A real method run",reader:{operation:"research_graph.formal_results.read",ref:"run1"}}]}]:u.searchParams.has("baseline_ref")?[{baseline_ref:"b1",variant_ref:"v1",name:"Selected method"}]:[{baseline_ref:"b1",name:"Reference method"}];
+        const items=u.searchParams.has("variant_ref")?[{baseline_ref:"b1",variant_ref:"v1",name:"Selected method",runs:[{variant_run_ref:"run1",name:"A real method run",reader:{operation_id:"research_graph.formal_results.read",arguments:{ref:"run1"}}}]}]:u.searchParams.has("baseline_ref")?[{baseline_ref:"b1",variant_ref:"v1",name:"Selected method"}]:[{baseline_ref:"b1",name:"Reference method"}];
         return send({items,next_offset:null});
       }
-      if(entry==="datasets") return send({items:u.searchParams.has("dataset_ref")?[{dataset_ref:"dataset_test",dataset_version_ref:"dv1",name:"Data version one",readers:[{source_ref:"dv1",version_ref:"asset_v1"}],reader:{source_ref:"dv1",version_ref:"asset_v1"}}]:[{dataset_ref:"dataset_test",name:"Comparison measurements",summary:"Two measured values."}],next_offset:null});
+      if(entry==="datasets") return send({items:u.searchParams.has("dataset_ref")?[{dataset_ref:"dataset_test",dataset_version_ref:"dv1",name:"Data version one",readers:[{operation_id:"research_datasets.content.read",arguments:{source_ref:"dv1",version_ref:"asset_v1"}}],reader:{operation_id:"research_datasets.content.read",arguments:{source_ref:"dv1",version_ref:"asset_v1"}}}]:[{dataset_ref:"dataset_test",name:"Comparison measurements",summary:"Two measured values."}],next_offset:null});
       if(entry==="environments") return send({items:u.searchParams.has("environment_ref")
         ?[{environment_reference_ref:"use-"+offset,environment_ref:u.searchParams.get("environment_ref"),question_ref:"question-library",research_ref:"run-calibration",summary:"Calibration use "+offset}]
         :[{environment_ref:"environment-room",name:"Existing imaging room",summary:"An available physical imaging facility.",source:"Building A, room 12",notes:"Book a supervised session.",metadata:{access:"Weekday booking"},asset_bindings:[],readers:[]},
-          {environment_ref:"environment-simulator",name:"Reusable simulator",summary:"A simulation environment with exact preserved instructions.",source:"Accepted simulation package",reader:{source_ref:"environment-simulator",version_ref:"asset-env-manual"},readers:[{source_ref:"environment-simulator",version_ref:"asset-env-manual"},{source_ref:"environment-simulator",version_ref:"asset-env-config"}]}],next_offset:u.searchParams.has("environment_ref")&&offset===0?12:null});
-      return send({items:[{ref:entry+"-"+offset,name:entry+" material "+offset,summary:"A saved research observation.",reader:{source_ref:entry+"-source",version_ref:"precise-v1"}}],next_offset:offset===0?12:null,request_next_cursor:entry==="human"?"request-page-2":null});
+          {environment_ref:"environment-simulator",name:"Reusable simulator",summary:"A simulation environment with exact preserved instructions.",source:"Accepted simulation package",reader:{operation_id:"research_environments.content.read",arguments:{source_ref:"environment-simulator",version_ref:"asset-env-manual"}},readers:[{operation_id:"research_environments.content.read",arguments:{source_ref:"environment-simulator",version_ref:"asset-env-manual"}},{operation_id:"research_environments.content.read",arguments:{source_ref:"environment-simulator",version_ref:"asset-env-config"}}]}],next_offset:u.searchParams.has("environment_ref")&&offset===0?12:null});
+      return send({items:[{ref:entry+"-"+offset,name:entry+" material "+offset,summary:"A saved research observation.",reader:{operation_id:"research_content.read",arguments:{source_ref:entry+"-source",version_ref:"precise-v1"}}}],next_offset:offset===0?12:null,request_next_cursor:entry==="human"?"request-page-2":null});
     }
-    if(u.pathname==="/api/v1/research-formal")return send({result:{variant_run_ref:"run1"},items:[{ref:"artifact1",name:"Preserved run output",reader:{source_ref:"run-output",version_ref:"exact-run-v1"}}],next_offset:null});
+    if(u.pathname==="/api/v1/research-formal")return send({result:{variant_run_ref:"run1"},items:[{ref:"artifact1",name:"Preserved run output",reader:{operation_id:"research_content.read",arguments:{source_ref:"run-output",version_ref:"exact-run-v1"}}}],next_offset:null});
     if(u.pathname==="/api/v1/research-content"){
       assert.ok(u.searchParams.get("source_ref")&&!['undefined','null'].includes(u.searchParams.get("source_ref")));
       assert.ok(u.searchParams.get("version_ref"));
-      if(u.searchParams.get("source_ref")==="guidance-1") return send({text:JSON.stringify({meaning:"formally_submitted_guidance",constraint_ref:"guidance-1",guidance_hash:"guide-v1",guidance:{text:"Compare uncertainty before selecting the method.",strength:3,semantic_scope:{kind:"quest",quest_ref:"quest-retained"}},treatment_count:1,treatments_reader:{constraint_ref:"guidance-1",version_ref:"guide-v1"}}),complete:true,next_offset:null});
+      if(u.searchParams.get("source_ref")==="guidance-1") return send({text:JSON.stringify({meaning:"formally_submitted_guidance",constraint_ref:"guidance-1",guidance_hash:"guide-v1",guidance:{text:"Compare uncertainty before selecting the method.",strength:3,semantic_scope:{kind:"quest",quest_ref:"quest-retained"}},treatment_count:1,treatments_reader:{operation_id:"human_collaboration.read",arguments:{constraint_ref:"guidance-1",version_ref:"guide-v1"}}}),complete:true,next_offset:null});
       if(u.searchParams.get("source_ref")==="guidance-pending") return send({text:JSON.stringify({meaning:"formally_submitted_guidance",constraint_ref:"guidance-pending",guidance_hash:"guide-v2",guidance:{text:"Untreated confirmed instruction.",strength:2},treatment_count:0}),complete:true,next_offset:null});
       if(u.searchParams.get("source_ref")==="treatment-1") return send({text:JSON.stringify({disposition:"considered",understanding:"We compared the uncertainty.",reasons:"The evidence does not support changing methods.",changes:"The comparison now includes confidence intervals.",continuing_work:"Continue the original method.",goal_impact:"none",binding:{identity:{root_kind:"plan",run_ref:"plan-retained",operation_ref:"operation-retained"}},guide_ref:{constraint_ref:"guidance-1",guidance_hash:"guide-v1"},receipt:{payload_hash:"receipt-1"}}),complete:true,next_offset:null});
       if(u.searchParams.get("source_ref").startsWith("historical-response-")) {

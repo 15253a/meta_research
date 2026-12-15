@@ -8,10 +8,12 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import time
 from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json, new_ref
+from meta_research.research_pagination import bind_page
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 from meta_research.work_material_contract import WORK_MATERIAL_OPERATION_IDS, CREATION_MATERIAL_OPERATION_IDS
 from meta_research.material_processing import MaterialProcessingMixin, material_treatments
@@ -307,7 +309,7 @@ def project_agent_guidance_materials(
                         },
                     }
                 )
-            if visible_refs:
+            if visible_refs or not raw_refs:
                 projected_submissions.append({**sub, "references": visible_refs})
         projected["work_materials"] = projected_submissions
     raw_guidance = projected.get("guidance")
@@ -536,13 +538,36 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                     raise OwnerConflict("material_unsafe")
                 if hashlib.sha256(target.read_bytes()).hexdigest() == digest:
                     reuse = True
+            if reuse:
+                try:
+                    os.chmod(target, 0o444)
+                except OSError:
+                    pass
             if not reuse:
                 tmp_path = target.parent / (".upload-" + secrets.token_hex(8))
-                with open(tmp_path, "wb") as stream:
-                    stream.write(content)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(tmp_path, target)
+                try:
+                    with open(tmp_path, "wb") as stream:
+                        stream.write(content)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    try:
+                        os.chmod(tmp_path, 0o444)
+                    except OSError:
+                        pass
+                    os.replace(tmp_path, target)
+                    if os.name == "posix":
+                        dir_fd = os.open(str(target.parent), os.O_RDONLY)
+                        try:
+                            os.fsync(dir_fd)
+                        finally:
+                            os.close(dir_fd)
+                except BaseException:
+                    try:
+                        if tmp_path.exists():
+                            os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
             selection = self._root_workspaces.server_files.inspect(
                 str(target.resolve()),
                 description=description or str(upload["relative_path"]),
@@ -850,51 +875,148 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                 connection, quest_ref=quest_ref, initialization_id=init_id
             )
 
-    def discover_work_materials(self, *, reference_ref=None, path="", cursor=None, limit=50, context=None, actor="browser", offset=0):
+    def discover_work_materials(
+        self,
+        *,
+        reference_ref=None,
+        path="",
+        cursor=None,
+        limit=50,
+        query="",
+        query_revision=None,
+        context=None,
+        actor="browser",
+        offset=0,
+    ):
         if reference_ref is None:
-            if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            if (
+                type(offset) is not int
+                or offset < 0
+                or type(limit) is not int
+                or not 1 <= limit <= 100
+                or not isinstance(query, str)
+                or len(query) > 1024
+            ):
                 raise OwnerConflict("material_page_invalid")
+            query_low = query.strip().casefold()
             if context is not None and context.phase == "creation_materials":
                 operation = self._creation_material_operation(context)
-                refs = operation.inputs.references[offset:offset + limit]
-                return {"references": [
-                    {**operation.reference_view(item["reference_ref"]), "material_key": str(item.get("material_key") or f"M{offset + idx + 1}")}
-                    for idx, item in enumerate(refs)
-                ],
-                        "next_offset": offset + limit if len(operation.inputs.references) > offset + limit else None,
-                        "material_set_hash": operation.inputs.set_hash}
+                all_refs = [
+                    {
+                        **operation.reference_view(item["reference_ref"]),
+                        "material_key": str(item.get("material_key") or f"M{idx + 1}"),
+                    }
+                    for idx, item in enumerate(operation.inputs.references)
+                ]
+                if query_low:
+                    filtered_refs = [
+                        item
+                        for item in all_refs
+                        if query_low
+                        in " ".join(
+                            (
+                                str(item.get("material_key") or ""),
+                                str(item.get("reference_ref") or ""),
+                                str(item.get("description") or ""),
+                                str((item.get("source") or {}).get("absolute_path") or ""),
+                            )
+                        ).casefold()
+                    ]
+                else:
+                    filtered_refs = all_refs
+                revision = bind_page(
+                    {
+                        "entry": "creation_materials",
+                        "set_hash": operation.inputs.set_hash,
+                        "query": query,
+                    },
+                    [[item.get("reference_ref"), item.get("material_key")] for item in filtered_refs],
+                    offset=offset,
+                    query_revision=query_revision,
+                )
+                total = len(filtered_refs)
+                page_refs = filtered_refs[offset : offset + limit]
+                next_offset = offset + len(page_refs) if page_refs and offset + len(page_refs) < total else None
+                return {
+                    "references": page_refs,
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "next_offset": next_offset,
+                    "query_revision": revision,
+                    "material_set_hash": operation.inputs.set_hash,
+                }
             visible = None if context is None else sorted(self._material_visible_workspaces(context))
             directories = [] if context is None else sorted(self._quest_directory_references(context))
             with self._database.read() as connection:
-                query = "SELECT r.reference_ref FROM hc_work_material_references r JOIN hc_work_material_submissions s USING(submission_ref) WHERE s.state='ready'"
-                params = {"offset": offset, "limit": limit + 1}
+                sql_query = (
+                    "SELECT r.reference_ref, s.submission_ref "
+                    "FROM hc_work_material_references r "
+                    "JOIN hc_work_material_submissions s USING(submission_ref) "
+                    "WHERE s.state='ready'"
+                )
+                params: dict[str, object] = {}
                 if visible is not None:
-                    query += " AND r.visible_to_agents=1 AND (EXISTS (SELECT 1 FROM hc_work_material_roots w WHERE w.submission_ref=s.submission_ref AND w.workspace_ref IN (SELECT value FROM json_each(:visible))) OR r.reference_ref IN (SELECT value FROM json_each(:directories)))"
+                    sql_query += (
+                        " AND r.visible_to_agents=1 AND ("
+                        "EXISTS (SELECT 1 FROM hc_work_material_roots w "
+                        "WHERE w.submission_ref=s.submission_ref "
+                        "AND w.workspace_ref IN (SELECT value FROM json_each(:visible))) "
+                        "OR r.reference_ref IN (SELECT value FROM json_each(:directories)))"
+                    )
                     params["visible"] = json.dumps(visible)
                     params["directories"] = json.dumps(directories)
-                rows = connection.execute(
-                    text(
-                        query
-                        + " ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC LIMIT :limit OFFSET :offset"
-                    ),
+                all_rows = connection.execute(
+                    text(sql_query + " ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC"),
                     params,
                 ).all()
             alias_map = self._alias_map_for_context(context)
-            retained = []
-            if context is not None:
-                quest = self._material_scope(context).get("quest_ref")
-                if quest:
-                    retained = material_treatments(self._database, quest_ref=quest, offset=offset, limit=limit + 1, selected_only=True)
-            references_out = []
-            for row in rows[:limit]:
+            quest_scope = self._material_scope(context).get("quest_ref") if context is not None else None
+            revision = bind_page(
+                {"entry": "work_materials", "quest_ref": quest_scope, "query": query},
+                [[str(row.reference_ref), str(row.submission_ref)] for row in all_rows],
+                offset=offset,
+                query_revision=query_revision,
+            )
+            all_items = []
+            for row in all_rows:
                 item = self.query_work_material(row.reference_ref)
                 alias = alias_map.get(str(row.reference_ref))
                 if alias is not None:
                     item = {**item, "material_key": alias}
-                references_out.append(item)
-            return {"references": references_out,
-                    "next_offset": offset + limit if len(rows) > limit or len(retained) > limit else None,
-                    "retained_treatments": retained[:limit]}
+                if query_low:
+                    haystack = " ".join(
+                        (
+                            str(item.get("material_key") or ""),
+                            str(item.get("reference_ref") or ""),
+                            str(item.get("description") or ""),
+                            str((item.get("source") or {}).get("absolute_path") or ""),
+                        )
+                    ).casefold()
+                    if query_low not in haystack:
+                        continue
+                all_items.append(item)
+            total = len(all_items)
+            references_out = all_items[offset : offset + limit]
+            next_offset = offset + len(references_out) if references_out and offset + len(references_out) < total else None
+            retained = []
+            if context is not None and quest_scope:
+                retained = material_treatments(
+                    self._database,
+                    quest_ref=quest_scope,
+                    offset=offset,
+                    limit=limit + 1,
+                    selected_only=True,
+                )
+            return {
+                "references": references_out,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "next_offset": next_offset,
+                "query_revision": revision,
+                "retained_treatments": retained[:limit],
+            }
         reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
         reference = self.query_work_material(reference_ref)
         self._authorize_material(reference, context)
@@ -910,6 +1032,113 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         self._authorize_material(reference, context)
         public_ref = self._alias_map_for_context(context).get(reference_ref, reference_ref) if (context is not None and context.phase != "creation_materials") else reference_ref
         return {"reference_ref": public_ref, **result, "read_state": reference["read_state"]}
+
+    def inspect_work_material_kind(self, *, reference_ref, path="", context=None) -> str:
+        reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
+        reference = self.query_work_material(reference_ref)
+        self._authorize_material(reference, context)
+        if context is not None and context.phase == "creation_materials":
+            reference = self._creation_material_operation(context).reference_view(reference_ref)
+        return self._root_workspaces.server_files.inspect_reference_kind(reference["source"], path=path)
+
+    def list_work_material_directory(self, *, reference_ref, path="", offset=0, limit=20, context=None, actor="browser"):
+        reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
+        reference = self.query_work_material(reference_ref)
+        self._authorize_material(reference, context)
+        if context is not None and context.phase == "creation_materials":
+            reference = self._creation_material_operation(context).reference_view(reference_ref)
+        actor = context.run_ref if context is not None else actor
+        try:
+            result = self._root_workspaces.server_files.list_directory_page(
+                reference["source"], path=path, offset=offset, limit=limit
+            )
+        except OwnerConflict as error:
+            self._record_material_access(
+                reference_ref,
+                actor,
+                path,
+                {"operation": "discover", "error": error.code, "availability": error.code, "path": path},
+            )
+            raise
+        self._record_material_access(
+            reference_ref, actor, path, {"operation": "discover", "availability": "available", "path": path}
+        )
+        self._authorize_material(reference, context)
+        public_ref = (
+            self._alias_map_for_context(context).get(reference_ref, reference_ref)
+            if (context is not None and context.phase != "creation_materials")
+            else reference_ref
+        )
+        return {"reference_ref": public_ref, **result, "read_state": reference["read_state"]}
+
+    def read_work_material_byte_page(
+        self,
+        *,
+        reference_ref,
+        path="",
+        observation_ref=None,
+        offset=0,
+        limit=16384,
+        context=None,
+        actor="browser",
+    ):
+        reference_ref = self._resolve_material_ref_for_context(reference_ref, context)
+        reference = self.query_work_material(reference_ref)
+        self._authorize_material(reference, context)
+        actor = context.run_ref if context is not None else actor
+        try:
+            value = self._root_workspaces.server_files.read_byte_page(
+                reference["source"],
+                path=path,
+                observation_ref=observation_ref,
+                offset=offset,
+                limit=limit,
+            )
+        except OwnerConflict as error:
+            self._record_material_access(
+                reference_ref,
+                actor,
+                path,
+                {"operation": "read", "error": error.code, "availability": error.code, "path": path},
+            )
+            raise
+        witness = None
+        self._authorize_material(reference, context)
+        if context is not None and context.phase == "creation_materials":
+            operation = self._creation_material_operation(context)
+            legacy_like = {
+                "observation": value.get("observation"),
+                "offset": offset,
+                "eof": bool(value.get("complete")),
+            }
+            witness = operation.witness(reference_ref, path, legacy_like)
+        self._record_material_access(
+            reference_ref,
+            actor,
+            path,
+            {
+                "operation": "read",
+                "path": path,
+                "reader_kind": "root" if context is not None else "browser",
+                "observation_ref": (value.get("observation") or {}).get("observation_ref"),
+                "offset": offset,
+                "bytes": len(value["text"].encode("utf-8")) if isinstance(value.get("text"), str) else 0,
+                "eof": bool(value.get("complete")),
+                "availability": "available",
+                **({"witness": witness.as_dict(), "fence_ref": operation.fence_ref} if witness else {}),
+            },
+        )
+        public_ref = (
+            self._alias_map_for_context(context).get(reference_ref, reference_ref)
+            if (context is not None and context.phase != "creation_materials")
+            else reference_ref
+        )
+        return {
+            **value,
+            "source_ref": public_ref,
+            "reference_ref": public_ref,
+            **({"read_witness": witness.as_dict()} if witness else {}),
+        }
 
     def read_work_material(self, *, reference_ref, path="", observation_ref=None, offset=0, max_bytes=65536, context=None, actor="browser", record_file_required_error: bool = True):
         reference_ref = self._resolve_material_ref_for_context(reference_ref, context)

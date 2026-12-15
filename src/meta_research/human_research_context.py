@@ -4,13 +4,23 @@ from __future__ import annotations
 from meta_research.research_content import _reading_quest
 from meta_research.context_presentation import bounded_text, context_read_page
 from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.research_pagination import (
+    DEFAULT_BYTE_PAGE_LIMIT,
+    DEFAULT_LIST_PAGE_LIMIT,
+    canonical_reader,
+    summary_head,
+    with_reader_quest,
+)
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
 HUMAN_RESEARCH_READ_OPERATION = "human_interaction.read"
 
 
 def human_research_reader() -> dict[str, object]:
-    return {"operation_id": HUMAN_RESEARCH_READ_OPERATION, "arguments": {"entry_kind": "requests", "limit": 12}}
+    return canonical_reader(
+        HUMAN_RESEARCH_READ_OPERATION,
+        {"entry_kind": "requests", "limit": DEFAULT_LIST_PAGE_LIMIT},
+    )
 
 
 def read_human_research_context(agent_runtime, human_collaboration, context, arguments):
@@ -66,6 +76,7 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
             page_fields = ("guidance_offset", "query_revision")
             value = human_collaboration.query_research_guidance(quest_ref=quest_ref,
                 query=arguments.get("query", ""), offset=arguments.get("guidance_offset", 0),
+                limit=arguments.get("limit", DEFAULT_LIST_PAGE_LIMIT),
                 query_revision=arguments.get("query_revision"))
             source_ref = quest_ref
         elif arguments.get("entry_kind") == "responses":
@@ -77,6 +88,7 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
             page_fields = ("response_offset", "query_revision")
             value = human_collaboration.query_research_response_page(quest_ref=quest_ref,
                 request_ref=request_ref, offset=arguments.get("response_offset", 0),
+                limit=arguments.get("limit", DEFAULT_LIST_PAGE_LIMIT),
                 query_revision=arguments.get("query_revision"))
             value = {**value, "items": [_response_summary(response, request_ref) for response in value["items"]]}
             source_ref = request_ref
@@ -89,17 +101,24 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
                     "correction": "Use both references from the exact response reader.",
                 })
             page_fields = ("cursor", "cursor")
+            req_offset = arguments.get("offset", 0)
+            req_limit = arguments.get("limit", DEFAULT_LIST_PAGE_LIMIT)
             page = human_collaboration.query_research_help_page(
-                quest_ref=quest_ref, cursor=arguments.get("cursor"),
+                quest_ref=quest_ref, offset=req_offset, cursor=arguments.get("cursor"),
+                limit=req_limit,
+                query_revision=arguments.get("query_revision"),
                 **({"query": arguments["query"]} if arguments.get("query") else {}))
+            items = [_request_summary(item) for item in page["items"]]
             value = {"schema_ref": "meta-research/human-research-context/v1",
-                     "summary_only": True, "items": [_request_summary(item) for item in page["items"]],
-                     "formal_guidance_reader": {"operation": HUMAN_RESEARCH_READ_OPERATION,
-                                                "entry_kind": "guidance"},
-                     "next_cursor": page["next_cursor"], "selection": "recent_quest_requests"}
-            for key in ("query_revision", "result_state", "scan_complete"):
-                if key in page:
-                    value[key] = page[key]
+                     "summary_only": True, "items": items,
+                     "total": page.get("total", len(items)),
+                     "offset": page.get("offset", req_offset),
+                     "limit": page.get("limit", req_limit),
+                     "next_offset": page.get("next_offset"),
+                     "formal_guidance_reader": canonical_reader(HUMAN_RESEARCH_READ_OPERATION, {"entry_kind": "guidance"}),
+                     "next_cursor": page.get("next_cursor"), "selection": "recent_quest_requests"}
+            if "query_revision" in page:
+                value["query_revision"] = page["query_revision"]
             source_ref = quest_ref
         else:
             if arguments.get("cursor") is not None:
@@ -159,13 +178,13 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
             entries = [value, *value.get("items", [])]
             for item in entries:
                 for key in ("reader", "responses_reader", "formal_guidance_reader", "treatments_reader", "content_reader"):
-                    if key in item:
-                        item[key] = {**item[key], "source_quest_ref": quest_ref}
+                    if key in item and isinstance(item[key], dict):
+                        item[key] = with_reader_quest(item[key], quest_ref)
                 latest = item.get("latest_response")
-                if latest is not None and "reader" in latest:
-                    latest["reader"] = {**latest["reader"], "source_quest_ref": quest_ref}
+                if latest is not None and isinstance(latest.get("reader"), dict):
+                    latest["reader"] = with_reader_quest(latest["reader"], quest_ref)
         chunk = context_read_page(value, path=[], offset=arguments.get("offset", 0),
-                                  limit=arguments.get("limit", 8192))
+                                  limit=arguments.get("limit", DEFAULT_BYTE_PAGE_LIMIT))
     except (OwnerConflict, ValueError) as error:
         code = getattr(error, "code", str(error))
         details = getattr(error, "details", None)
@@ -181,9 +200,10 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
             else:
                 details["correction"] = f"Restart with {offset_field}=0 and offset=0, without {revision_field}; use the new revision."
         raise SemanticMcpError(code, details) from error
-    return {key: item for key, item in {
-        **chunk, "quest_ref": quest_ref, "source_ref": source_ref,
-        "next_cursor": value.get("next_cursor")}.items() if item is not None}
+    result = {**chunk, "quest_ref": quest_ref, "source_ref": source_ref}
+    if value.get("next_cursor") is not None:
+        result["next_cursor"] = value.get("next_cursor")
+    return result
 
 
 def _request_content_hash(request):
@@ -198,13 +218,31 @@ def _response_summary(response, request_ref):
     note_text = str(response.get("note") or "").strip()
     facts_brief = summarize_structured_dict(response.get("facts") or {}, max_chars=100) if not note_text else ""
     one_line = compact_one_line(f"[{decision}]" if decision else None, note_text or facts_brief, max_chars=160)
-    return {"response_ref": response["response_ref"], "decision": decision,
-            "one_line": one_line,
-            "note": bounded_text(response.get("note", ""), 1024),
-            "facts": bounded_text(response.get("facts", {}), 512),
-            "response_content_hash": canonical_hash(response),
-            "reader": {**human_research_reader(), "request_ref": request_ref,
-                       "response_ref": response["response_ref"], "version_ref": canonical_hash(response)}}
+    resp_hash = (
+        str(response["response_content_hash"])
+        if isinstance(response.get("response_content_hash"), str)
+        else canonical_hash(response)
+    )
+    reader = canonical_reader(
+        HUMAN_RESEARCH_READ_OPERATION,
+        {"entry_kind": "responses", "request_ref": request_ref,
+         "response_ref": response["response_ref"], "version_ref": resp_hash},
+    )
+    return {
+        **summary_head(
+            ref=str(response["response_ref"]),
+            label=str(decision or response["response_ref"]),
+            kind="HumanResponse",
+            summary=one_line or str(response["response_ref"]),
+            reader=reader,
+        ),
+        "response_ref": response["response_ref"], "decision": decision,
+        "one_line": one_line,
+        "note": bounded_text(response.get("note", ""), 1024),
+        "facts": bounded_text(response.get("facts", {}), 512),
+        "response_content_hash": resp_hash,
+        "reader": reader,
+    }
 
 
 def _request_summary(request):
@@ -220,15 +258,30 @@ def _request_summary(request):
     else:
         answered = "待答复"
     one_line = compact_one_line(f"[{request['status']}] 请求: {asked}", answered, max_chars=200)
-    return {"request_ref": request["request_ref"], "kind": request["kind"],
-            "status": request["status"], "current": request.get("current"),
-            "one_line": one_line,
-            "request_content_hash": _request_content_hash(request),
-            "obligation": bounded_text(request["obligation"], 512),
-            "business_purpose": bounded_text(request["business_purpose"], 1024),
-            "response_count": request.get("response_count", len(responses)),
-            "latest_response": latest,
-            "responses_reader": {"operation": HUMAN_RESEARCH_READ_OPERATION, "entry_kind": "responses",
-                                 "request_ref": request["request_ref"], "response_offset": 0},
-            "reader": {**human_research_reader(), "request_ref": request["request_ref"],
-                       "version_ref": _request_content_hash(request)}}
+    reader = canonical_reader(
+        HUMAN_RESEARCH_READ_OPERATION,
+        {"entry_kind": "requests", "request_ref": request["request_ref"],
+         "version_ref": _request_content_hash(request)},
+    )
+    return {
+        **summary_head(
+            ref=str(request["request_ref"]),
+            label=str(request.get("kind") or request["request_ref"]),
+            kind="HumanRequest",
+            summary=one_line,
+            reader=reader,
+        ),
+        "request_ref": request["request_ref"], "kind": request["kind"],
+        "status": request["status"], "current": request.get("current"),
+        "one_line": one_line,
+        "request_content_hash": _request_content_hash(request),
+        "obligation": bounded_text(request["obligation"], 512),
+        "business_purpose": bounded_text(request["business_purpose"], 1024),
+        "response_count": request.get("response_count", len(responses)),
+        "latest_response": latest,
+        "responses_reader": canonical_reader(
+            HUMAN_RESEARCH_READ_OPERATION,
+            {"entry_kind": "responses", "request_ref": request["request_ref"], "offset": 0},
+        ),
+        "reader": reader,
+    }

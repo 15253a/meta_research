@@ -76,6 +76,10 @@ def _version(graph, dataset, binding, *, label="collection-2026", key="version")
         selections=[{"asset_binding": binding.as_dict(), "path": None}], notes="One observer did not finish the final visit.", idempotency_key=key)
 
 
+def _strip_summary_head(items):
+    return [{k: v for k, v in item.items() if k not in {"ref", "label", "kind", "summary", "reader"}} for item in items]
+
+
 def test_dataset_is_discoverable_only_after_same_quest_origin_and_reference(runtime):
     graph = runtime.owners.research_graph
     one, two = _quest(runtime, "one"), _quest(runtime, "two")
@@ -86,8 +90,8 @@ def test_dataset_is_discoverable_only_after_same_quest_origin_and_reference(runt
     usage = graph.reference_dataset(dataset_version_ref=version["dataset_version_ref"],
         question_ref=one.question_ref, purpose="Interpret collected observations in their original scope",
         notes="Same Quest research material", idempotency_key="usage-one")
-    assert graph.query_datasets(question_ref=one.question_ref, quest_ref=one.quest_ref)["items"] == [usage]
-    assert graph.query_datasets(query="Qualitative", quest_ref=one.quest_ref)["items"] == [dataset]
+    assert _strip_summary_head(graph.query_datasets(question_ref=one.question_ref, quest_ref=one.quest_ref)["items"]) == [usage]
+    assert _strip_summary_head(graph.query_datasets(query="Qualitative", quest_ref=one.quest_ref)["items"]) == [dataset]
     assert graph.query_datasets(quest_ref=two.quest_ref)["items"] == []
     assert graph.query_dataset_version(version["dataset_version_ref"], quest_ref=two.quest_ref) is None
     inventory = runtime.owners.research_memory.query_asset_inventory()
@@ -260,7 +264,7 @@ def test_dataset_mcp_effect_read_reconcile_and_stale_scope(runtime):
     accepted = first["structuredContent"]["result"]
     assert call("effects.reconcile", {"operation_id": "research_graph.datasets.register", "effect_id": "register"})["structuredContent"]["result"] == accepted
     # Own Quest immediately discovers its registered identity even before referencing.
-    assert call("page", {"query": "observations"})["structuredContent"]["items"] == [accepted]
+    assert _strip_summary_head(call("page", {"query": "observations"})["structuredContent"]["items"]) == [accepted]
     binding = _asset(runtime)
     graph.accept_asset_role(binding=binding, role="evidence", quest_ref=question.quest_ref, idempotency_key="mcp-origin")
     version = call("register_version", {"effect_id": "version", "dataset_ref": accepted["dataset_ref"],
@@ -272,7 +276,7 @@ def test_dataset_mcp_effect_read_reconcile_and_stale_scope(runtime):
     assert call("read", {"dataset_ref": accepted["dataset_ref"]})["structuredContent"]["result"]["notes"] == args["notes"]
     assert call("read", {"dataset_version_ref": version["dataset_version_ref"]})["structuredContent"]["result"]["asset_bindings"] == [binding.as_dict()]
     assert call("effects.reconcile", {"operation_id": "research_graph.datasets.reference", "effect_id": "use"})["structuredContent"]["result"] == usage
-    assert call("page", {"question_ref": question.question_ref})["structuredContent"]["items"] == [usage]
+    assert _strip_summary_head(call("page", {"question_ref": question.question_ref})["structuredContent"]["items"]) == [usage]
     state["valid"] = False
     assert call("register", {**args, "effect_id": "stale"})["isError"]
     assert state["checks"] == 14

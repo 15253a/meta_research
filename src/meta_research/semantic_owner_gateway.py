@@ -520,29 +520,29 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
     return (
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.page", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 在当前 Quest 发现可复用的 Baseline 方法版本。query 匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明及 Artifact 描述。文本或内容匹配只提供候选，由 Agent 明确选择；沿分页发现，再用选中的 baseline_ref 读取完整不可变方法合同及关联实体。返回的 reader 与 matched_hits[].reader 采用 {\"operation_id\", \"arguments\"} 结构，直接以该 operation_id 与 arguments 调用。",
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 在当前 Quest 发现可复用的 Baseline 方法版本（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。query 匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明及 Artifact 描述。返回的 reader 与 matched_hits[].reader 统一采用 {\"operation_id\", \"arguments\"} 结构。",
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
                 "query": {"type": "string", "maxLength": 1024},
                 "method_contract_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
                 "offset": {"type": "integer", "minimum": 0}}, "additionalProperties": False},
             output_schema={"type": "object", "properties": {
                 "items": {"type": "array", "items": {"type": "object"}},
+                "total": {"type": "integer", "minimum": 0},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25},
                 "offset_unit": {"type": "string", "enum": ["items"]},
                 "next_offset": {"type": ["integer", "null"], "minimum": 0},
-                "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "result_state": {"type": "string", "enum": ["matches", "page_pending", "exhausted", "no_match", "no_records"]},
-                "scan_complete": {"type": "boolean"},
+                "query_revision": {"type": "string"},
                 "selection_required": {"type": "boolean"},
                 "automatic_merge": {"type": "boolean"},
-            }, "required": ["items", "offset_unit", "next_offset", "query_revision", "result_state",
-                              "scan_complete", "selection_required", "automatic_merge"],
+            }, "required": ["items", "total", "offset", "limit", "next_offset"],
                "additionalProperties": False},
             handler=lambda context, arguments: read(context, arguments, page=True)),
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Baseline 方法版本，并用 variant_ref、relation、query、offset 和 limit 按需筛选展开关联实体。Bundle 可在 Target 候选的可选 reference_baseline_refs 中推荐已有 baseline_ref 供 Target 参考；Target 在 outputs/result.json 顶层或 formal_runs 的 baseline_forward_contract 中声明或复用实际 Baseline（复用已有 baseline_ref 或已登记的 (method_key, method_version) 时可省略 method_contract，由系统自动绑定），或用 variant_ref / variant_run_ref 复用精确 Variant/Run，遵循正式工作交接契约。relation 可独立选择 variants/runs/evaluations/attempts/metrics/artifacts；更深 ref 过滤须提供 relation；可选 query 直接按语义词元筛选目标子层。按返回 reader 调用：含 operation_id/arguments 时以该 operation_id 与 arguments 调用，含 operation/args 时以该 operation 与 args 调用。以 next_offset 和 query_revision 续页，保持过滤与limit；缺修订 research_query_revision_required，范围或Owner记录变化 research_query_changed 后从0重开。result_state 区分 matches/page_pending/no_match/no_records/exhausted，scan_complete 只说明本查询扫描结束。每次实际工作的数据和证据另行绑定。",
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Baseline 方法版本，并用 variant_ref、relation、query、offset 和 limit（默认 20、上限 25，next_offset == null 判到底）按需筛选展开关联实体。relation 可独立选择 variants/runs/evaluations/attempts/metrics/artifacts；更深 ref 过滤须提供 relation；返回 reader 统一采用 {\"operation_id\", \"arguments\"}，可直接 tools.call；可选 query_revision（qrev_）检测变更，变更后从 0 重开。",
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "baseline_ref": _string(max_length=1024),
                 "variant_ref": _string(max_length=1024),
                 "variant_run_ref": _string(max_length=1024),
@@ -550,8 +550,8 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 "evaluation_attempt_ref": _string(max_length=1024),
                 "relation": {"type":"string","enum":["variants","runs","evaluations","attempts","metrics","artifacts"]},
                 "query": {"type": "string", "maxLength": 1024},
-                "query_revision": {"type":"string","pattern":"^[0-9a-f]{64}$"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25},
                 "offset": {"type": "integer", "minimum": 0}},
                 "required": ["baseline_ref"], "additionalProperties": False},
             output_schema={"type": "object", "properties": {
@@ -561,11 +561,21 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: read(context, arguments, page=False)),
         SemanticOperation(
             semantic_operation_id="research_graph.target_formal_results.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Target 的已接纳 VariantRun、适用的 EvaluationAttempt／MetricResult、不可变输入绑定与 TargetCommit。implementation_artifacts 给出每个 Run 实际选择的已保管实现范围、精确父版本和 content.read reader；reader.selection_path 固定子范围，entry_path 相对于该范围，复用 Run 保留原实施的代码。resource_candidates 提供已接纳 manifest 中 Dataset／Environment 候选含义、精确 asset_binding、selection 与实际来源。登记子范围时将 selection 放入 selections，保留其原父 binding/path；implementation_snapshot 表示采用过的快照，不是作者证明。候选不自动登记或授权采用。包括已实施但尚未评价的 Run，评价或指标可为空；正式执行采用登记后返回的 selection_ref。",
-            input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "target_ref": _string(max_length=1024)},
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Target 的完整正式结果卡（items）与分页产物列表（artifacts，artifacts_offset/artifacts_limit 默认 20/上限 25）。每个 reader 采用 {\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}。",
+            input_schema={"type": "object", "properties": {
+                "source_quest_ref": _string(max_length=256),
+                "target_ref": _string(max_length=1024),
+                "artifacts_offset": {"type": "integer", "minimum": 0, "default": 0},
+                "artifacts_limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
+            },
                 "required": ["target_ref"], "additionalProperties": False},
             output_schema={"type": "object", "properties": {
                 "items": {"type": "array", "items": {"type": "object"}},
+                "artifacts": {"type": "array", "items": {"type": "object"}},
+                "artifacts_total": {"type": "integer", "minimum": 0},
+                "artifacts_offset": {"type": "integer", "minimum": 0},
+                "artifacts_limit": {"type": "integer", "minimum": 1, "maximum": 25},
+                "next_artifacts_offset": {"type": ["integer", "null"], "minimum": 0},
                 "execution_registration": {"type": ["object", "null"]},
                 "resource_candidates": {"type": "object"},
                 "target_commit_ref": {"type": ["string", "null"]},
@@ -575,7 +585,7 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration)),
         SemanticOperation(
             semantic_operation_id="research_graph.formal_results.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix, including target-root refs) with its verified lineage: a metric result resolves to its evaluation attempt and variant run, a variant run to its Target context. implementation_artifacts exposes the retained code entries actually selected by that run, with exact versions and content.read readers; a run may select multiple archives, and a reused run retains its original code. Uses the same receipt-verified reads as target_formal_results.read.",
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix) with verified lineage under items[] (no duplicate top-level primary copy) and canonical {\"operation_id\", \"arguments\"} artifact readers.",
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "ref": _string(max_length=1024)},
                 "required": ["ref"], "additionalProperties": False},
             output_schema={"type": "object", "properties": {
@@ -627,7 +637,30 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
         quest_ref = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
             human_collaboration=human_collaboration)
         result = research_graph.query_target_result_handoff(arguments["target_ref"], quest_ref=quest_ref)
-        return _target_content_readers(result, arguments.get("source_quest_ref"))
+        projected = _target_content_readers(result, arguments.get("source_quest_ref"))
+        artifacts_offset = int(arguments.get("artifacts_offset", 0))
+        artifacts_limit = int(arguments.get("artifacts_limit", 20))
+        all_artifacts = []
+        for card in projected.get("items", []):
+            run_ref = card.get("variant_run_ref")
+            for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts"):
+                for entry in card.get(key, []):
+                    all_artifacts.append({**entry, "artifact_group": key, **({"variant_run_ref": run_ref} if run_ref else {})})
+        artifacts_total = len(all_artifacts)
+        paged_artifacts = all_artifacts[artifacts_offset : artifacts_offset + artifacts_limit]
+        next_artifacts_offset = (
+            artifacts_offset + len(paged_artifacts)
+            if paged_artifacts and artifacts_offset + len(paged_artifacts) < artifacts_total
+            else None
+        )
+        return {
+            **projected,
+            "artifacts": paged_artifacts,
+            "artifacts_total": artifacts_total,
+            "artifacts_offset": artifacts_offset,
+            "artifacts_limit": artifacts_limit,
+            "next_artifacts_offset": next_artifacts_offset,
+        }
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
 
@@ -655,12 +688,11 @@ def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments
 
 
 def _asset_reader(binding, *, source_ref=None, source_quest_ref=None):
+    from meta_research.research_pagination import canonical_reader
     args = {"source_ref": source_ref or binding["version_ref"], "version_ref": binding["version_ref"]}
     if "selection" in binding:
         args["selection_path"] = binding["selection"]["path"]
-    if source_quest_ref is not None:
-        args["source_quest_ref"] = source_quest_ref
-    return {"operation": "research_memory.content.read", "args": args}
+    return canonical_reader("research_memory.content.read", args, source_quest_ref=source_quest_ref)
 
 
 def _target_fact_readers(fact, source_quest_ref):
@@ -684,23 +716,14 @@ def _target_content_readers(result, source_quest_ref):
 def _dataset_content_readers(result, source_quest_ref):
     if "asset_bindings" not in result:
         return result
+    from meta_research.research_pagination import with_reader_quest
     from meta_research.resource_selections import selection_readers
     readers = selection_readers(result, result["dataset_version_ref"])
     if source_quest_ref is not None:
-        updated_readers = []
-        for item in readers["selection_readers"]:
-            reader = dict(item["reader"])
-            if isinstance(reader.get("arguments"), dict):
-                args = dict(reader["arguments"])
-                args.setdefault("source_quest_ref", source_quest_ref)
-                reader["arguments"] = args
-            elif isinstance(reader.get("args"), dict):
-                args = dict(reader["args"])
-                args.setdefault("source_quest_ref", source_quest_ref)
-                reader["args"] = args
-            else:
-                reader.setdefault("source_quest_ref", source_quest_ref)
-            updated_readers.append({**item, "reader": reader})
+        updated_readers = [
+            {**item, "reader": with_reader_quest(item["reader"], source_quest_ref)}
+            for item in readers["selection_readers"]
+        ]
         readers = {**readers, "selection_readers": updated_readers}
     return {**result, **readers}
 
@@ -753,28 +776,25 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
     result.extend((
         SemanticOperation(
             semantic_operation_id="research_graph.datasets.page", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 分页发现当前 Quest 登记或使用的 Dataset。支持 query 语义搜索（可与 question_ref 组合筛选某问题关联的数据集）、semantic_key 按键列快照、dataset_ref 列精确版本、question_ref 列研究用途，或 dataset_version_ref 列派生关系；其余过滤模式互斥。direction 仅用于派生模式：sources 查该版本的输入，derived 查下游数据，默认 both。以 next_offset/query_revision 续页，保持查询与limit；research_query_changed 后从0重开，缺修订返回 research_query_revision_required。result_state/scan_complete 区分空结果与扫描结束。保留 notes 和 metadata；发现记录仍须经正式证据和执行输入绑定才能采用。",
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 分页发现当前 Quest 登记或使用的 Dataset（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。支持 query 语义搜索（可与 question_ref 组合筛选）、semantic_key、dataset_ref、question_ref 或 dataset_version_ref（互斥）。返回 reader 统一 {\"operation_id\", \"arguments\"}。",
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
                 "query": {"type": "string", "maxLength": 1024}, "semantic_key": _string(max_length=1024),
                 "dataset_ref": _string(max_length=1024),
                 "question_ref": _string(max_length=1024), "dataset_version_ref": _string(max_length=1024),
                 "direction": {"type": "string", "enum": ["sources", "derived", "both"]},
-                "query_revision": {"type":"string","pattern":"^[0-9a-f]{64}$"},
+                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20}},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
                     "kind": {"type": "string", "enum": ["register", "register_version", "reference", "derive"]},
                     "items": {"type": "array", "items": {"type": "object"}},
                     "total": {"type": "integer", "minimum": 0},
                     "offset": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 25},
                     "offset_unit": {"type": "string", "enum": ["items"]},
                     "next_offset": {"type": ["integer", "null"], "minimum": 0},
-                    "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                    "result_state": {"type": "string", "enum": ["matches", "page_pending", "exhausted", "no_match", "no_records"]},
-                    "scan_complete": {"type": "boolean"},
-                }, "required": ["kind", "items", "total", "offset", "limit", "offset_unit", "next_offset",
-                                  "query_revision", "result_state", "scan_complete"],
+                    "query_revision": {"type": "string"},
+                }, "required": ["kind", "items", "total", "offset", "limit", "offset_unit", "next_offset"],
                    "additionalProperties": False},
             handler=lambda context, arguments: _dataset_read(research_graph, agent_runtime, context, arguments, page=True, human_collaboration=human_collaboration)),
         SemanticOperation(

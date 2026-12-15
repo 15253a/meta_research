@@ -47,8 +47,8 @@ class PlanContractError(ValueError):
 
 def adoption_binding_with_reader_quest(binding, quest_ref):
     """Keep the accepted source identity when making its reader Quest explicit."""
-    reader = binding["reader"]
-    return {**binding, "reader": {**reader, "args": {**reader["args"], "source_quest_ref": quest_ref}}}
+    from meta_research.research_pagination import with_reader_quest
+    return {**binding, "reader": with_reader_quest(binding["reader"], quest_ref)}
 
 
 def validate_plan_context_pack(
@@ -582,13 +582,22 @@ def _validate_selected_evidence_binding(
             ),
         )
     reader = _object(entry.get("reader"), code, path=f"{path}.reader")
-    _exact_keys(reader, {"operation", "args"}, code, path=f"{path}.reader")
-    _require_text(reader.get("operation"), code, field_name=f"{path}.reader.operation")
-    if not isinstance(reader.get("args"), dict) or not reader["args"]:
-        raise PlanContractError(
-            code,
-            diagnostic=f"{path}.reader.args must be a non-empty JSON object.",
-        )
+    if "operation_id" in reader or "arguments" in reader:
+        _exact_keys(reader, {"operation_id", "arguments"}, code, path=f"{path}.reader")
+        _require_text(reader.get("operation_id"), code, field_name=f"{path}.reader.operation_id")
+        if not isinstance(reader.get("arguments"), dict) or not reader["arguments"]:
+            raise PlanContractError(
+                code,
+                diagnostic=f"{path}.reader.arguments must be a non-empty JSON object.",
+            )
+    else:
+        _exact_keys(reader, {"operation", "args"}, code, path=f"{path}.reader")
+        _require_text(reader.get("operation"), code, field_name=f"{path}.reader.operation")
+        if not isinstance(reader.get("args"), dict) or not reader["args"]:
+            raise PlanContractError(
+                code,
+                diagnostic=f"{path}.reader.args must be a non-empty JSON object.",
+            )
 
 
 def validate_plan_document(

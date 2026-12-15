@@ -74,8 +74,8 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
         selected = _accepted(call, "research_graph.baselines.read", baseline_ref=baseline, relation="runs")
         runs = selected["result"]["reusable_entities"]
         run = runs["items"][0]
-        assert run["reader"]["operation"] == "research_graph.formal_results.read"
-        lineage = _accepted(call, run["reader"]["operation"], **run["reader"]["args"])["result"]
+        assert run["reader"]["operation_id"] == "research_graph.formal_results.read"
+        lineage = _accepted(call, run["reader"]["operation_id"], **run["reader"]["arguments"])["result"]["items"][0]
         assert lineage["variant_run"]["implementation_revision_ref"] == manifest.implementation_revision_ref
         implementations = lineage.get("implementation_artifacts", [])
         assert [item["version_ref"] for item in implementations] == [expected.binding.version_ref], (
@@ -83,20 +83,20 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
             "for its accepted managed code snapshot."
         )
         reader = implementations[0]["reader"]
-        assert reader["operation"] == "research_memory.content.read"
+        assert reader["operation_id"] == "research_memory.content.read"
         local_implementation = (workspace / "implementation").resolve()
         assert local_implementation.is_relative_to(tmp_path.resolve())
         shutil.rmtree(local_implementation)
-        content = _accepted(call, reader["operation"], **reader["args"])
+        content = _accepted(call, reader["operation_id"], **reader["arguments"])
         assert content["kind"] == "directory"
         assert any(entry["path"] == "train.py" for entry in content["entries"])
-        file_content = _accepted(call, reader["operation"], **reader["args"], entry_path="train.py")
+        file_content = _accepted(call, reader["operation_id"], **reader["arguments"], entry_path="train.py")
         assert file_content["text"] == "print('train')\n"
 
         foreign_call = _channel(runtime, "foreign-quest")
-        absent = _accepted(foreign_call, run["reader"]["operation"], **run["reader"]["args"])
+        absent = _accepted(foreign_call, run["reader"]["operation_id"], **run["reader"]["arguments"])
         assert absent["status"] == "not_found" and absent["result"] is None
-        denied = foreign_call(reader["operation"], **reader["args"])
+        denied = foreign_call(reader["operation_id"], **reader["arguments"])
         assert denied.get("isError"), denied
         assert "asset_quest_scope_invalid" in str(denied), denied
     finally:
@@ -134,7 +134,7 @@ def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
         }
         revisions = {}
         for key, run in runs.items():
-            lineage = _accepted(call, run["reader"]["operation"], **run["reader"]["args"])["result"]
+            lineage = _accepted(call, run["reader"]["operation_id"], **run["reader"]["arguments"])["result"]["items"][0]
             implementations = lineage.get("implementation_artifacts", [])
             assert {item["version_ref"] for item in implementations} == {
                 entry.binding.version_ref for entry in expected[key]}, key
@@ -142,10 +142,10 @@ def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
             revisions[key] = lineage["variant_run"]["implementation_revision_ref"]
             assert (lineage["evaluation_attempt"] is not None) is (key == "second")
             for item in implementations:
-                content = _accepted(call, item["reader"]["operation"], **item["reader"]["args"])
+                content = _accepted(call, item["reader"]["operation_id"], **item["reader"]["arguments"])
                 assert content["content_hash"] == item["content_hash"]
                 assert any(entry["path"] == "calculate.py" for entry in content["entries"])
-                file_content = _accepted(call, item["reader"]["operation"], **item["reader"]["args"], entry_path="calculate.py")
+                file_content = _accepted(call, item["reader"]["operation_id"], **item["reader"]["arguments"], entry_path="calculate.py")
                 assert file_content["text"]
         assert len(set(revisions.values())) == 3
 
@@ -154,7 +154,7 @@ def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
                 for item in target["items"]} == {
             key: {entry.binding.version_ref for entry in entries} for key, entries in expected.items()}
         for fact in target["items"]:
-            assert all(entry["reader"]["operation"] == "research_memory.content.read"
+            assert all(entry["reader"]["operation_id"] == "research_memory.content.read"
                        for entry in fact["implementation_artifacts"])
     finally:
         runtime.close()

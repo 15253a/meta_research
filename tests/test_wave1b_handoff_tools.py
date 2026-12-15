@@ -509,20 +509,33 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
                 assert rg_six <= common_ids, f"{role} missing RG entries in common_operations: {rg_six - common_ids}"
 
                 # Default catalog operations: 0 uncallable, 0 reconcile, 0 hidden probes.
-                _, page_resp = gateway.dispatch(
-                    conn.token,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "tools.catalog.page",
-                            "arguments": {"view": "operations", "limit": 100},
+                items = []
+                offset = 0
+                catalog_hash = None
+                while True:
+                    req_args = {"view": "operations", "limit": 25, "offset": offset}
+                    if catalog_hash is not None:
+                        req_args["catalog_hash"] = catalog_hash
+                    _, page_resp = gateway.dispatch(
+                        conn.token,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2 + offset,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "tools.catalog.page",
+                                "arguments": req_args,
+                            },
                         },
-                    },
-                )
-                assert page_resp["result"]["isError"] is False
-                items = page_resp["result"]["structuredContent"]["items"]
+                    )
+                    assert page_resp["result"]["isError"] is False
+                    page_data = page_resp["result"]["structuredContent"]
+                    if catalog_hash is None:
+                        catalog_hash = page_data["catalog_hash"]
+                    items.extend(page_data["items"])
+                    if page_data["next_offset"] is None:
+                        break
+                    offset = page_data["next_offset"]
                 ids = {item["operation_id"] for item in items}
                 assert all(item["callable_in_current_session"] is True for item in items), role
                 assert all(item["access_mode"] != "reconcile" for item in items), role
@@ -535,20 +548,33 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
                 )
 
                 # Explicit view="all_contracts" exposes granted contracts (reconcile & exact readers) without probes.
-                _, all_resp = gateway.dispatch(
-                    conn.token,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "tools.catalog.page",
-                            "arguments": {"view": "all_contracts", "limit": 100},
+                all_items = []
+                all_offset = 0
+                all_hash = None
+                while True:
+                    all_args = {"view": "all_contracts", "limit": 25, "offset": all_offset}
+                    if all_hash is not None:
+                        all_args["catalog_hash"] = all_hash
+                    _, all_resp = gateway.dispatch(
+                        conn.token,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3 + all_offset,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "tools.catalog.page",
+                                "arguments": all_args,
+                            },
                         },
-                    },
-                )
-                assert all_resp["result"]["isError"] is False
-                all_items = all_resp["result"]["structuredContent"]["items"]
+                    )
+                    assert all_resp["result"]["isError"] is False
+                    all_page = all_resp["result"]["structuredContent"]
+                    if all_hash is None:
+                        all_hash = all_page["catalog_hash"]
+                    all_items.extend(all_page["items"])
+                    if all_page["next_offset"] is None:
+                        break
+                    all_offset = all_page["next_offset"]
                 all_ids = {item["operation_id"] for item in all_items}
                 assert not (all_ids & hidden_probes), (role, all_ids & hidden_probes)
                 if role == "companion":
@@ -564,7 +590,8 @@ def test_t1_rg1_and_t2_live_production_gateway_summaries_catalog_and_assets(tmp_
 
         # 4. T2 schema defaults check on live ProductionRuntime gateway.
         schemas = {op.semantic_operation_id: op.input_schema for op in all_ops}
-        assert set(schemas["research_memory.stage_context.read"]["required"]) == {"context_pack_ref", "source"}
+        assert set(schemas["research_memory.stage_context.read"]["required"]) == {"source"}
+        assert "context_pack_ref" in schemas["research_memory.stage_context.read"]["properties"]
         assert "offset" not in schemas["research_memory.stage_context.read"]["required"]
         assert "limit" not in schemas["research_memory.stage_context.read"]["required"]
         assert "path" not in schemas["research_memory.stage_context.read"]["required"]
@@ -642,12 +669,20 @@ def test_t2_reasoning_evidence_bounded_and_readers_have_safe_defaults(tmp_path):
     assert sc_resp["result"]["structuredContent"]["offset"] == 0
     assert sc_resp["result"]["structuredContent"]["offset_unit"] == "utf8_bytes"
 
-    # Missing context_pack_ref STILL fails closed.
-    _, sc_bad = gateway.dispatch(
+    # Omitting context_pack_ref works on the bound stage channel; wrong context_pack_ref STILL fails closed.
+    _, sc_omitted = gateway.dispatch(
         conn_r.token,
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "research_memory.stage_context.read",
             "arguments": {"source": "context_pack"},
+        }},
+    )
+    assert sc_omitted["result"]["isError"] is False
+    _, sc_bad = gateway.dispatch(
+        conn_r.token,
+        {"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {
+            "name": "research_memory.stage_context.read",
+            "arguments": {"source": "context_pack", "context_pack_ref": "ctx:wrong"},
         }},
     )
     assert sc_bad["result"]["isError"] is True

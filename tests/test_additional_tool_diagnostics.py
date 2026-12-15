@@ -115,7 +115,7 @@ def test_owner_pagination_details_survive_actual_reader_and_grant(tmp_path, read
         rejected = _call(runtime, channel, operation, **arguments, query_revision="0" * 64)
         failure = rejected["structuredContent"]
         assert rejected["isError"] and failure["code"] == "research_query_changed"
-        assert failure["details"]["path"] == ["offset"]
+        assert failure["details"]["path"] == ["query_revision"]
         assert failure["details"]["owner"] == "agent"
         assert failure["details"]["effect_status"] == "not_applied"
         assert failure["details"]["message"] and failure["details"]["correction"]

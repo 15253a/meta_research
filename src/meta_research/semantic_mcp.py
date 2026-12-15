@@ -11,7 +11,7 @@ from typing import Callable, Literal
 
 from meta_research.human_guidance import FrozenGuidanceBinding
 from meta_research import __version__
-from meta_research.owners.common import canonical_hash, new_ref
+from meta_research.owners.common import OwnerConflict, canonical_hash, new_ref
 from meta_research.root_capabilities import (
     ALL_ROOT_ROLE_OPERATION_IDS,
     ROOT_AGENT_KINDS,
@@ -1045,9 +1045,8 @@ class SemanticMcpGateway:
         return (
             SemanticOperation(
                 "tools.catalog.page", "harness",
-                "Start with currently available research purposes and a few common operations. Select purpose/topic to expand relevant operations; query searches directly; view=operations enumerates all granted operations. "
-                "Continue using next_offset and catalog_hash from this page; tool_catalog_changed requires restarting at offset 0. "
-                "Discovery grants no permission and is never required before a known reader call.",
+                "Start with currently available research purposes and a few common operations (offset/limit default 20, max 25, next_offset == null ends). Select purpose/topic or non-blank query to search authorized operations including exact readers; blank/whitespace query stays in overview. "
+                "Optional query_revision (qrev_) detects catalog changes without binding limit; tool_catalog_changed requires restarting at offset 0.",
                 self._catalog_page,
                 {"type": "object", "additionalProperties": False, "properties": {
                     "purpose": {"type": "string", "enum": list(PURPOSES), "description": "Research purpose from the overview; expands only this purpose's registered operations."},
@@ -1055,29 +1054,34 @@ class SemanticMcpGateway:
                     "view": {"type": "string", "enum": ["overview", "operations", "all_contracts"],
                              "description": "Default overview without filters; operations enumerates callable non-reconcile operations; all_contracts inspects all granted contracts including effects.reconcile and reader-driven exact readers."},
                     "include_reconcile": {"type": "boolean", "default": False,
-                                          "description": "Default false: hide effects.reconcile recovery from default discovery. Pass true (or view=all_contracts) to include it."},
+                                          "description": "Default false: hide effects.reconcile recovery from default discovery. Does not expose internal/exact-only operations."},
                     "detail": {"type": "boolean", "default": False,
                                "description": "Default false: return concise summaries. Pass true to include compact input_schema and returns summary inline on each item so callers can skip tools.contracts.read."},
                     "offset": {"type": "integer", "minimum": 0, "default": 0,
-                               "description": "Entry offset. A nonzero offset requires this filtered page's catalog_hash."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20,
-                              "description": "Maximum operations returned per page."},
+                               "description": "Entry offset (0-based) for operations, all_contracts, or overview."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20,
+                              "description": "Maximum operations returned per page (default 20, max 25)."},
                     "query": {"type": "string", "maxLength": 1024, "default": "",
-                              "description": "Case-insensitive substring of operation id, owner or description."},
-                    "catalog_hash": {"type": "string", "minLength": 64, "maxLength": 64,
-                                     "description": "Hash from the preceding page, bound to this grant, filters and available contracts; never an authorization."},
+                              "description": "Search text across authorized operation id, owner, or description (blank/whitespace keeps overview)."},
+                    "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$",
+                                       "description": "Optional qrev_ token returned by the first page; not bound to limit."},
+                    "catalog_hash": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$",
+                                     "description": "Alias for query_revision from the preceding page; never an authorization."},
                 }},
-                {"type": "object", "required": ["items", "offset", "next_offset", "total", "catalog_hash"],
+                {"type": "object", "required": ["items", "offset", "next_offset", "total"],
                  "properties": {"items": {"type": "array", "items": {"type": "object"}},
                     "purposes": {"type": "array", "items": {"type": "object"}},
                     "topics": {"type": "array", "items": {"type": "object"}},
                     "current_root_kind": {"type": "string"},
                     "callable_total": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                    "overview_total": {"type": "integer"},
+                    "query_revision": {"type": "string"},
                     "offset": {"type": "integer"}, "next_offset": {"type": ["integer", "null"]},
                     "total": {"type": "integer"}, "catalog_hash": {"type": "string"}},
                  "additionalProperties": False},
-                return_description="The overview returns purposes with callable readers and a few common items, not all operations. A purpose/filter or view=operations returns compact operation summaries and related topics. next_offset=null ends that view; total counts available operations in the selected scope. Preserve all filters/view and catalog_hash on continuation.",
-                error_descriptions={"tool_catalog_changed": "A continuation omitted its hash or the grant, filters or available contracts changed. Restart from offset 0."}),
+                return_description="Overview returns purposes with callable readers and paginated common items. Purpose/filter or view=operations returns paginated compact operation summaries; next_offset=null ends the page and total==0 means no match.",
+                error_descriptions={"tool_catalog_changed": "The grant, filters or available contracts changed vs supplied query_revision/catalog_hash. Restart from offset 0."}),
             SemanticOperation(
                 "tools.contracts.read", "harness",
                 "Read the live schema, return and error contract for one exact currently granted operation_id. "
@@ -1145,6 +1149,7 @@ class SemanticMcpGateway:
         callable_only: bool = True,
         include_reconcile: bool | None = None,
         include_internal: bool = False,
+        include_exact_readers: bool = False,
     ):
         operations = self._catalog_operations(context)
         if callable_only:
@@ -1156,9 +1161,10 @@ class SemanticMcpGateway:
         if not include_internal:
             visible_ids = {op.semantic_operation_id for op in operations}
             hidden = set(_CATALOG_DEFAULT_HIDDEN_OPERATION_IDS)
-            for exact_reader_id, parent_page_id in _READER_DRIVEN_EXACT_READERS.items():
-                if parent_page_id in visible_ids:
-                    hidden.add(exact_reader_id)
+            if not include_exact_readers:
+                for exact_reader_id, parent_page_id in _READER_DRIVEN_EXACT_READERS.items():
+                    if parent_page_id in visible_ids:
+                        hidden.add(exact_reader_id)
             operations = [
                 op
                 for op in operations
@@ -1196,7 +1202,13 @@ class SemanticMcpGateway:
         return [operation.tool() for operation in operations]
 
     def _catalog_page(self, context: SemanticCallContext, arguments: dict[str, object]) -> dict[str, object]:
-        query = str(arguments.get("query", "")).casefold()
+        from meta_research.research_pagination import (
+            DEFAULT_LIST_PAGE_LIMIT,
+            MAX_LIST_PAGE_LIMIT,
+            bind_page,
+        )
+        raw_query = str(arguments.get("query") or "")
+        query = raw_query.strip().casefold()
         purpose, topic = arguments.get("purpose"), arguments.get("topic")
         raw_view = arguments.get("view")
         all_contracts = raw_view == "all_contracts"
@@ -1210,32 +1222,50 @@ class SemanticMcpGateway:
             )
         else:
             include_reconcile = bool(raw_include_reconcile)
-        include_internal = all_contracts or raw_include_reconcile is True
+        include_internal = all_contracts
+        include_exact_readers = all_contracts or bool(query)
         available = self._filtered_catalog_operations(
             context,
             callable_only=callable_only,
             include_reconcile=include_reconcile,
             include_internal=include_internal,
+            include_exact_readers=include_exact_readers,
         )
         operations = [operation for operation in available
                       if (purpose is None or any(p == purpose for p, _ in purpose_paths(operation.semantic_operation_id, operation.owning_module, operation.access_mode)))
                       and (topic is None or any(t == topic and (purpose is None or p == purpose)
                            for p, t in purpose_paths(operation.semantic_operation_id, operation.owning_module, operation.access_mode)))
-                      and query in (operation.semantic_operation_id + " " + operation.owning_module + " " + operation.description).casefold()]
+                      and (not query or query in (operation.semantic_operation_id + " " + operation.owning_module + " " + operation.description).casefold())]
         view = "operations" if all_contracts else (raw_view or ("operations" if purpose or topic or query else "overview"))
         detail = bool(arguments.get("detail", False))
-        catalog_hash = canonical_hash({"grant": context.channel_grant_ref, "query": query,
-            "purpose": purpose, "topic": topic, "view": raw_view or view,
-            "callable_only": callable_only, "include_reconcile": include_reconcile,
-            "include_internal": include_internal, "detail": detail,
-            "registered_catalog": self._catalog_hash,
-            "operations": [operation.semantic_operation_id for operation in operations]})
-        offset, limit = int(arguments.get("offset", 0)), int(arguments.get("limit", 20))
-        if offset < 0 or not 1 <= limit <= 100:
+        offset, limit = int(arguments.get("offset", 0)), int(arguments.get("limit", DEFAULT_LIST_PAGE_LIMIT))
+        if offset < 0 or not 1 <= limit <= MAX_LIST_PAGE_LIMIT:
             raise SemanticMcpError("semantic_input_schema_mismatch")
-        expected = arguments.get("catalog_hash")
-        if (offset > 0 and expected is None) or (expected is not None and expected != catalog_hash):
-            raise SemanticMcpError("tool_catalog_changed", {"restart_offset": 0})
+        expected = arguments.get("query_revision") or arguments.get("catalog_hash")
+        try:
+            qrev = bind_page(
+                {
+                    "entry": "tools_catalog",
+                    "grant": context.channel_grant_ref,
+                    "query": query,
+                    "purpose": purpose,
+                    "topic": topic,
+                    "view": raw_view or view,
+                    "callable_only": callable_only,
+                    "include_reconcile": include_reconcile,
+                    "include_internal": include_internal,
+                    "detail": detail,
+                },
+                {
+                    "registered": self._catalog_hash,
+                    "ops": [operation.semantic_operation_id for operation in operations],
+                },
+                offset=offset,
+                query_revision=expected,
+                require_revision=False,
+            )
+        except OwnerConflict as error:
+            raise SemanticMcpError("tool_catalog_changed", {"restart_offset": 0}) from error
         if view == "overview":
             callable_ids = {
                 op.semantic_operation_id
@@ -1243,10 +1273,16 @@ class SemanticMcpGateway:
                 if self._unavailable_reason(op.semantic_operation_id, context) is None
             }
             by_name = {op.semantic_operation_id: op for op in operations}
-            overview_items = [
+            all_overview_items = [
                 self._operation_summary(by_name[item["operation_id"]], context, detail=detail)
                 for item in common_operations(operations)
             ]
+            paged_overview = all_overview_items[offset:offset + limit]
+            next_overview_offset = (
+                offset + len(paged_overview)
+                if paged_overview and offset + len(paged_overview) < len(all_overview_items)
+                else None
+            )
             enriched_purposes = []
             for entry in purpose_overview(operations):
                 purpose_name = entry["purpose"]
@@ -1275,21 +1311,26 @@ class SemanticMcpGateway:
                 )
             return {
                 "purposes": enriched_purposes,
-                "items": overview_items,
+                "items": paged_overview,
                 "current_root_kind": context.root_kind,
                 "callable_total": len(callable_ids),
-                "offset": 0,
-                "next_offset": None,
+                "offset": offset,
+                "limit": limit,
+                "next_offset": next_overview_offset,
                 "total": len(operations),
-                "catalog_hash": catalog_hash,
+                "overview_total": len(all_overview_items),
+                "query_revision": qrev,
+                "catalog_hash": qrev,
             }
         topics = sorted({t for operation in operations for p, t in purpose_paths(operation.semantic_operation_id, operation.owning_module, operation.access_mode)
                          if p == purpose}) if purpose else []
-        return {"items": [self._operation_summary(operation, context, detail=detail) for operation in operations[offset:offset + limit]],
+        paged_ops = operations[offset:offset + limit]
+        return {"items": [self._operation_summary(operation, context, detail=detail) for operation in paged_ops],
                 "topics": [{"topic": value, "reader": {"operation_id": "tools.catalog.page", "arguments": {"purpose": purpose, "topic": value}}}
                            for value in topics],
-                "offset": offset, "next_offset": offset + limit if offset + limit < len(operations) else None,
-                "total": len(operations), "catalog_hash": catalog_hash}
+                "offset": offset, "limit": limit,
+                "next_offset": offset + len(paged_ops) if paged_ops and offset + len(paged_ops) < len(operations) else None,
+                "total": len(operations), "query_revision": qrev, "catalog_hash": qrev}
 
     def _operation_summary(
         self, operation: SemanticOperation, context: SemanticCallContext, *, detail: bool = False

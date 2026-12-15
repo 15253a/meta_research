@@ -33,15 +33,15 @@ def test_authenticated_user_can_explicitly_add_guidance_and_choose_output_langua
   assert len(page["items"]) == 1
   assert "work_materials" in page
   reader = page["items"][0]["reader"]
-  body = client.get("/api/v1/research-content", params={"quest_ref": q.quest_ref, **reader})
+  body = client.get("/api/v1/research-content", params={"quest_ref": q.quest_ref, **reader["arguments"]})
   assert body.status_code == 200, body.text
   assert "Isolated test user" in body.json()["text"]
-  assert client.get("/api/v1/research-content", params={"quest_ref": other.quest_ref, **reader}).status_code == 409
+  assert client.get("/api/v1/research-content", params={"quest_ref": other.quest_ref, **reader["arguments"]}).status_code == 409
   questions = client.get("/api/v1/research-library/questions", params={"quest_ref": q.quest_ref}).json()
   assert questions["items"][0]["question_ref"] == q.question_ref
-  assert questions["items"][0]["history_reader"]["question_ref"] == q.question_ref
-  assert questions["items"][0]["history_reader"]["operation"] == "research_graph.question_history.read"
-  assert questions["items"][0]["reader"]["source_ref"] == q.question_ref
+  assert questions["items"][0]["history_reader"]["arguments"]["question_ref"] == q.question_ref
+  assert questions["items"][0]["history_reader"]["operation_id"] == "research_graph.question_history.read"
+  assert questions["items"][0]["reader"]["arguments"]["source_ref"] == q.question_ref
   history = client.get("/api/v1/research-library/questions", params={"quest_ref": q.quest_ref, "question_ref": q.question_ref})
   assert history.status_code == 200 and history.json()["items"] == []
   assert client.get("/api/v1/research-library/questions", params={"quest_ref": q.quest_ref, "question_ref": other.question_ref}).status_code == 409

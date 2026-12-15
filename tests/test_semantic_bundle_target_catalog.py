@@ -442,7 +442,7 @@ def test_every_native_session_can_page_the_complete_live_catalog(root_kind):
     if root_kind in {"target", "companion"}:
         expected.remove("assistant.content.generate")
     assert seen == expected
-    default_page = _call(gateway, connection, "tools.catalog.page", {"view": "operations", "limit": 100})
+    default_page = _call(gateway, connection, "tools.catalog.page", {"view": "operations", "limit": 25})
     assert default_page["isError"] is False
     default_items = default_page["structuredContent"]["items"]
     assert all(item["callable_in_current_session"] is True for item in default_items)
@@ -813,24 +813,7 @@ def test_target_handler_rereads_frontier_and_rejects_a_stale_context_identity():
         {"target_ref": "target:1"},
     )
     assert result["isError"] is False
-    assert result["structuredContent"]["work_summary"]["handle"] == {
-        "target_ref": "target:1",
-        "target_run_ref": "bundle-run:1",
-        "root_session_ref": "bundle-session:1",
-        "execution_attempt_ref": "bundle-attempt:1",
-        "execution_fence_ref": "bundle-fence:1",
-        "execution_input_binding_ref": "execution-input:1",
-        "execution_input_binding_receipt": {
-            "receipt_ref": "rg:execution-input-receipt",
-            "subject_ref": "execution-input:1",
-            "verified": True,
-            "currentness_known": True,
-            "current": True,
-        },
-        "accepted_input_target_commit_refs": [],
-        "accepted_input_asset_proofs": [],
-        "recoverable": True,
-    }
+    assert "handle" not in result["structuredContent"]["work_summary"]
 
     runtime.frontier = replace(
         runtime.frontier,

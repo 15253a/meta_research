@@ -198,33 +198,85 @@ class ContentSelectionReader:
                 source=parents[binding.version_ref])[0])
         return tuple(descriptions)
 
-    def read_page(self, binding, path=None, *, entry_path=None, offset=0, limit=8192):
+    def read_page(self, binding, path=None, *, entry_path=None, offset=0, limit=16384):
         from meta_research.owners.research_asset_content import AssetContentPageReader
+        from meta_research.owners.research_memory import _asset_entry_sources
+        from meta_research.research_pagination import (
+            MAX_LIST_PAGE_LIMIT,
+            canonical_reader,
+            page_envelope,
+        )
         if (type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 65536):
             raise OwnerConflict("content_page_invalid")
         description, source = self._source(binding, path)
+        _parent_desc, row, custodies, manifest = source
         entry_path = selection_path(entry_path)
         common = {"source_ref": binding.version_ref, "version_ref": binding.version_ref,
-                  "asset_binding": binding.as_dict(), "selection": ContentSelection(binding, path).as_dict(),
+                  "asset_ref": binding.asset_ref, "asset_binding": binding.as_dict(),
+                  "selection": ContentSelection(binding, path).as_dict(),
                   "content_hash": binding.content_hash, "manifest_hash": binding.manifest_hash,
                   "selected_hash": description.selected_hash}
         if description.kind == "directory" and (entry_path is None or entry_path in description.directories):
             listing = description if entry_path is None else selection_tree(
                 description.kind, description.entries, description.directories, entry_path)
-            members = sorted(
-                [{"kind": "directory", "path": join_logical_relative_path(entry_path, directory).as_posix()} for directory in listing.directories]
-                + [{"kind": "file", **asdict(entry), "path": join_logical_relative_path(entry_path, entry.path).as_posix()} for entry in listing.entries],
+            manifest_by_path = {item["path"]: item for item in manifest["entries"]}
+            raw_members = sorted(
+                [{"kind": "directory", "path": join_logical_relative_path(entry_path, directory).as_posix(),
+                  "size": None, "parent_path": join_logical_relative_path(path, join_logical_relative_path(entry_path, directory)).as_posix()}
+                 for directory in listing.directories]
+                + [{"kind": "file", "path": join_logical_relative_path(entry_path, entry.path).as_posix(),
+                    "size": entry.size, "parent_path": join_logical_relative_path(path, join_logical_relative_path(entry_path, entry.path)).as_posix()}
+                   for entry in listing.entries],
                 key=lambda entry: entry["path"],
             )
-            if offset > len(members):
+            if offset > len(raw_members):
                 raise OwnerConflict("content_offset_invalid")
-            count = min(limit, 100)
-            page = members[offset:offset + count]
-            return {**common, "kind": "directory", "entry_path": entry_path,
-                    "entries": page,
-                    "directories": [entry["path"] for entry in page if entry["kind"] == "directory"],
-                    "offset": offset, "offset_unit": "entries",
-                    "next_offset": offset + count if offset + count < len(members) else None}
+            count = min(limit, MAX_LIST_PAGE_LIMIT)
+            dir_entries = []
+            for member in raw_members[offset:offset + count]:
+                acc = None
+                if member["kind"] == "file":
+                    manifest_entry = manifest_by_path.get(member["parent_path"])
+                    if manifest_entry is not None:
+                        acc = next(
+                            (
+                                str(candidate)
+                                for candidate in _asset_entry_sources(
+                                    self._verifier._object_store, row, custodies, manifest, manifest_entry
+                                )
+                                if candidate.exists()
+                            ),
+                            None,
+                        )
+                dir_entries.append({
+                    "kind": member["kind"],
+                    "path": member["path"],
+                    "size": member["size"],
+                    "access_path": acc,
+                    "reader": canonical_reader(
+                        "research_memory.content.read",
+                        {
+                            "source_ref": binding.version_ref,
+                            "version_ref": binding.version_ref,
+                            "selection_path": path,
+                            "entry_path": member["path"],
+                        },
+                    ),
+                })
+            next_offset = offset + len(dir_entries) if dir_entries and offset + len(dir_entries) < len(raw_members) else None
+            return page_envelope(
+                items=dir_entries,
+                entries=dir_entries,
+                total=len(raw_members),
+                offset=offset,
+                limit=count,
+                next_offset=next_offset,
+                kind="directory",
+                entry_path=entry_path,
+                directories=[member["path"] for member in raw_members[offset:offset + count] if member["kind"] == "directory"],
+                offset_unit="entries",
+                **common,
+            )
         if description.kind == "file":
             if entry_path is not None:
                 raise OwnerConflict("content_entry_invalid")

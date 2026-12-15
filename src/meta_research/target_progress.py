@@ -88,6 +88,16 @@ def read_target_progress(logs: TargetExperimentLogs, target_ref: str, *, target_
         streams[ref] = [page['stream_ref'], page['next_offset']]
         fragment = {key: page[key] for key in ('log_ref', 'relative_path', 'kind', 'stream_ref', 'offset',
                     'next_offset', 'source_bytes', 'text', 'has_more', 'pending_utf8_bytes')}
+        fragment['raw_reader'] = {
+            'operation_id': 'agent_runtime.target_run.progress',
+            'arguments': {
+                'target_ref': target_ref,
+                'mode': 'raw',
+                'log_ref': page['log_ref'],
+                'stream_ref': page['stream_ref'],
+                'before': page['offset'],
+            },
+        }
         fragment['anomalies'] = [line[:512] for line in page['text'].splitlines() if _ANOMALY.search(line)][:8]
         fragment['initial_tail'] = previous is None or reset
         fragments.append(fragment)
@@ -95,11 +105,14 @@ def read_target_progress(logs: TargetExperimentLogs, target_ref: str, *, target_
         has_more |= page['has_more']
     value = {'target_ref': target_ref, 'target_run_ref': target_run_ref, 'streams': streams, 'state': state, 'next_log': next_log}
     encoded = base64.urlsafe_b64encode(json.dumps(value, separators=(',', ':')).encode()).decode()
+    first_raw = fragments[0]['raw_reader'] if fragments else {
+        'operation_id': 'agent_runtime.target_run.progress',
+        'arguments': {'target_ref': target_ref, 'mode': 'raw'},
+    }
     return {'schema_ref': 'meta-research/target-progress/v1', 'target_ref': target_ref,
             'target_run_ref': target_run_ref, 'target_status': listed['target_status'],
             'availability': listed['status'], 'reason': listed['reason'],
             'state_changed': state != prior['state'], 'fragments': fragments, 'notices': notices,
             'cursor': encoded, 'has_more': has_more, 'discovery_truncated': listed['truncated'],
             'suggested_poll_seconds': 2 if has_more else 15 if fragments or state != prior['state'] else 30,
-            'raw_reader': {'operation': 'agent_runtime.target_run.progress', 'mode': 'raw',
-                           'target_ref': target_ref, 'required': ['log_ref', 'stream_ref', 'before']}}
+            'raw_reader': first_raw}

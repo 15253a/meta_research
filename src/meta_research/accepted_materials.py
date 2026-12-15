@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 
 from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.research_pagination import canonical_reader
 from meta_research.semantic_mcp import SemanticCallContext
 
 
@@ -98,7 +99,8 @@ class DeepFetchAcceptedMaterials:
         request = self._current(context)
         if "source_quest_ref" in arguments:
             raise OwnerConflict("content_quest_not_authorized")
-        source, version = arguments["source_ref"], arguments["version_ref"]
+        source = arguments["source_ref"]
+        version = arguments.get("version_ref") or source
         binding = next((item for item in request.accepted_material_bindings
                         if item["version_ref"] == version), None)
         if source != version or binding is None:
@@ -121,7 +123,8 @@ class DeepFetchAcceptedMaterials:
             return None
         if scope.get("quest_ref") != request.quest_ref:
             raise OwnerConflict("content_quest_scope_required")
-        source, version = arguments.get("source_ref"), arguments.get("version_ref")
+        source = arguments.get("source_ref")
+        version = arguments.get("version_ref") or source
         if source != version:
             return None
         binding = next((item for item in request.accepted_material_bindings
@@ -146,6 +149,6 @@ class DeepFetchAcceptedMaterials:
             path = selected_material_path(self.memory, asset, workspace_root, current.request_ref,
                 directory="provided-materials", error_prefix="deepfetch_input")
             materials.append({"binding": binding, "path": str(path), "media_type": asset.media_type,
-                "reader": {"operation": "research_memory.content.read", "args": {
-                    "source_ref": asset.version_ref, "version_ref": asset.version_ref}}})
+                "reader": canonical_reader("research_memory.content.read", {
+                    "source_ref": asset.version_ref, "version_ref": asset.version_ref})})
         return materials

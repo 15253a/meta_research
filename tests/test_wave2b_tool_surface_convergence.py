@@ -198,9 +198,8 @@ def test_2b_pagination_cursor_and_optional_query_revision_with_strict_mismatch_c
     scope = {"entry": "questions", "quest_ref": "q:1"}
     rev1 = bind_page(scope, ["r1", "r2"], offset=0)
 
-    # Omitting both query_revision and cursor on offset > 0 MUST still guard ledger scans.
-    with pytest.raises(OwnerConflict, match="research_query_revision_required"):
-        bind_page(scope, ["r1", "r2"], offset=12)
+    # Omitting query_revision on offset > 0 succeeds when data is unchanged (optional qrev_).
+    assert bind_page(scope, ["r1", "r2"], offset=12) == rev1
 
     # Opaque cursor round-trips offset + query_revision and verifies revision strictly.
     cursor = encode_page_cursor(offset=12, query_revision=rev1, extra={"entry_kind": "inputs"})
@@ -292,7 +291,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
 
         # Exact request read via returned reader
         exact_req = _accepted(_call(gw, channel.connection.token, "tools.call", req_p1["items"][0]["reader"]))
-        assert exact_req["offset_unit"] == "utf8_bytes"
+        assert exact_req["complete"] is True
         assert json.loads(exact_req["text"])["request_ref"] == req_p1["items"][0]["request_ref"]
 
         # 2. entry_kind="responses" paginated via opaque cursor
@@ -310,7 +309,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         assert len(resp_p2["items"]) == 1
         assert resp_p2["items"][0]["response_ref"] != resp_p1["items"][0]["response_ref"]
         exact_resp = _accepted(_call(gw, channel.connection.token, "tools.call", resp_p1["items"][0]["reader"]))
-        assert exact_resp["offset_unit"] == "utf8_bytes"
+        assert exact_resp["complete"] is True
         assert json.loads(exact_resp["text"])["response"]["response_ref"] == resp_p1["items"][0]["response_ref"]
 
         # 3. Removed entry_kind="inputs" fails closed with schema/parameter error
@@ -323,7 +322,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         )
         assert len(guide_p1["items"]) == 1
         exact_guide = _accepted(_call(gw, channel.connection.token, "tools.call", guide_p1["items"][0]["reader"]))
-        assert exact_guide["offset_unit"] == "utf8_bytes"
+        assert exact_guide["complete"] is True
         guide_doc = json.loads(exact_guide["text"])
         assert guide_doc["constraint_ref"] == extra_guide["constraint_ref"]
 
@@ -801,12 +800,12 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
             "offset": byte_offset,
             "limit": 10,  # 10 bytes splits mid-UTF-8; reader must clamp cleanly on char boundary!
         }))
-        assert bpage["offset_unit"] == "utf8_bytes"
+        assert isinstance(bpage["text"], str)
         assert bpage["offset"] == byte_offset
         chunks_bytes.append(bpage["text"].encode("utf-8"))
         if bpage["next_offset"] is None:
             break
-        assert bpage["next_offset"] == byte_offset + bpage["returned_bytes"]
+        assert bpage["next_offset"] == byte_offset + len(bpage["text"].encode("utf-8"))
         byte_offset = bpage["next_offset"]
     assert json.loads(b"".join(chunks_bytes).decode("utf-8")) == plan_pack["question"]
 
@@ -814,13 +813,13 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
     q_page = _accepted(_call(gateway, conn_p.token, "research_memory.stage_context.read", {
         "context_pack_ref": "ctx:p1", "source": "question",
     }))
-    assert q_page["offset_unit"] == "utf8_bytes"
+    assert q_page["complete"] is True
     assert json.loads(q_page["text"])["question"] == "中文问题正文"
 
     so_page = _accepted(_call(gateway, conn_r.token, "research_memory.stage_context.read", {
         "context_pack_ref": "ctx:r1", "source": "scientific_outcome", "source_ref": "outcome:1",
     }))
-    assert so_page["offset_unit"] == "utf8_bytes"
+    assert so_page["complete"] is True
     assert json.loads(so_page["text"])["summary"] == "中文结论"
 
     # 4. Independent research_memory.research_notes.read handles BOTH Stage (with context_pack_ref) and Target (without)!
@@ -847,14 +846,12 @@ def test_5_stage_context_convergence_offset_unit_chinese_utf8_and_legacy_forward
         assert err["isError"] is True
         assert err["structuredContent"]["code"] == "semantic_input_schema_mismatch"
 
-    # 6. Omitting context_pack_ref raises recoverable schema mismatch with path; wrong context_pack_ref fails closed.
+    # 6. Omitting context_pack_ref succeeds when bound on the channel; wrong context_pack_ref still fails closed.
     missing_cp = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
         "source": "question",
     })
-    assert missing_cp["isError"] is True
-    assert missing_cp["structuredContent"]["code"] == "semantic_input_schema_mismatch"
-    assert missing_cp["structuredContent"]["details"]["path"] == ["context_pack_ref"]
-    assert missing_cp["structuredContent"]["details"]["correction"]
+    assert missing_cp["isError"] is False
+    assert json.loads(missing_cp["structuredContent"]["text"])["question"] == "中文问题正文"
 
     wrong_cp = _call(gateway, conn_p.token, "research_memory.stage_context.read", {
         "context_pack_ref": "ctx:wrong", "source": "question",
@@ -976,8 +973,14 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                 phase="primary",
             )
             try:
-                page = _accepted(_call(gateway, conn.token, "tools.catalog.page", {"view": "operations", "limit": 100}))
-                items = page["items"]
+                items = []
+                offset = 0
+                while True:
+                    page = _accepted(_call(gateway, conn.token, "tools.catalog.page", {"view": "operations", "offset": offset, "limit": 25}))
+                    items.extend(page["items"])
+                    if page["next_offset"] is None:
+                        break
+                    offset = page["next_offset"]
                 ids = {item["operation_id"] for item in items}
                 counts[role] = len(items)
 
@@ -1047,12 +1050,19 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                     assert "research_memory.assets.page" in ids
                     assert "research_memory.stage_context.read" not in ids
                     assert "research_memory.research_notes.read" not in ids
-                    all_page = _accepted(
-                        _call(gateway, conn.token, "tools.catalog.page", {"view": "all_contracts", "limit": 100})
-                    )
-                    all_ids = {item["operation_id"] for item in all_page["items"]}
+                    all_items = []
+                    all_off = 0
+                    while True:
+                        all_page = _accepted(
+                            _call(gateway, conn.token, "tools.catalog.page", {"view": "all_contracts", "offset": all_off, "limit": 25})
+                        )
+                        all_items.extend(all_page["items"])
+                        if all_page["next_offset"] is None:
+                            break
+                        all_off = all_page["next_offset"]
+                    all_ids = {item["operation_id"] for item in all_items}
                     assert all_ids == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"]) - {"assistant.content.generate"}
-                    assert all(item["access_mode"] != "reconcile" for item in all_page["items"])
+                    assert all(item["access_mode"] != "reconcile" for item in all_items)
                     # Companion effects remain denied!
                     denied = _call(gateway, conn.token, "human_request.open", {})
                     assert denied["isError"] is True
@@ -1079,8 +1089,15 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             phase="creation_materials",
         )
         try:
-            pc_page = _accepted(_call(gateway, pc_conn.token, "tools.catalog.page", {"view": "operations", "limit": 50}))
-            pc_ids = {item["operation_id"] for item in pc_page["items"]}
+            pc_items = []
+            pc_off = 0
+            while True:
+                pc_page = _accepted(_call(gateway, pc_conn.token, "tools.catalog.page", {"view": "operations", "offset": pc_off, "limit": 25}))
+                pc_items.extend(pc_page["items"])
+                if pc_page["next_offset"] is None:
+                    break
+                pc_off = pc_page["next_offset"]
+            pc_ids = {item["operation_id"] for item in pc_items}
             assert "research_memory.creation_basis.read" in pc_ids
             assert "research_memory.content.read" in pc_ids
         finally:
@@ -1102,7 +1119,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             phase="primary",
         )
         try:
-            nhc_page = _accepted(_call(gateway, narrow_hc.token, "tools.catalog.page", {"view": "operations", "limit": 50}))
+            nhc_page = _accepted(_call(gateway, narrow_hc.token, "tools.catalog.page", {"view": "operations", "limit": 25}))
             nhc_ids = {item["operation_id"] for item in nhc_page["items"]}
             assert "human_interaction.read" in nhc_ids
         finally:
@@ -1338,14 +1355,15 @@ def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
         fake_memory, fake_runtime, None, fake_ctx,
         {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "source", "material_key": "bin_key"},
     )
-    assert bin_res["offset_unit"] == "bytes"
-    assert "content_base64" in bin_res
+    assert bin_res["text"] is None
+    assert bin_res["complete"] is True and bin_res["next_offset"] is None
+    assert "content_base64" not in bin_res and "hint" in bin_res
 
     und_res = read_creation_basis(
         fake_memory, fake_runtime, None, fake_ctx,
         {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "understanding"},
     )
-    assert und_res["offset_unit"] == "utf8_bytes"
+    assert isinstance(und_res["text"], str) and und_res["complete"] is True
 
 
 def test_rg6_materials_deep_multibyte_path_pagination(tmp_path):
@@ -1384,24 +1402,22 @@ def test_rg6_materials_deep_multibyte_path_pagination(tmp_path):
                 runtime, channel, "human_interaction.read",
                 entry_kind="materials", reference_ref=ref, path=deep_rel_path, limit=2,
             ))
-            cursor1 = page1["next_cursor"]
-            assert isinstance(cursor1, str) and len(cursor1) <= 2048
+            assert page1["total"] == 5 and page1["next_offset"] == 2
             assert len(page1["entries"]) == 2
 
             page2 = ws_accepted(ws_call(
                 runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=ref, path=deep_rel_path, cursor=cursor1, limit=2,
+                entry_kind="materials", reference_ref=ref, path=deep_rel_path, offset=page1["next_offset"], limit=2,
             ))
-            assert len(page2["entries"]) == 2
-            names1 = {entry["name"] for entry in page1["entries"]}
-            names2 = {entry["name"] for entry in page2["entries"]}
+            assert len(page2["entries"]) == 2 and page2["next_offset"] == 4
+            names1 = {entry["path"] for entry in page1["entries"]}
+            names2 = {entry["path"] for entry in page2["entries"]}
             assert names1.isdisjoint(names2)
 
-            mismatch = ws_call(
+            bad = ws_call(
                 runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=ref, path="", cursor=cursor1, limit=2,
+                entry_kind="materials", reference_ref=ref, path="../bad", limit=2,
             )
-            assert mismatch["isError"] is True
-            assert mismatch["structuredContent"]["code"] == "research_help_cursor_invalid"
+            assert bad["isError"] is True
     finally:
         runtime.close()

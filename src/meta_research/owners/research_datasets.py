@@ -267,9 +267,9 @@ class ResearchDatasetOwnerMixin:
         return result
 
     def query_datasets(self, *, query="", semantic_key=None, dataset_ref=None, question_ref=None,
-                       dataset_version_ref=None, direction="both", offset=0, limit=50, quest_ref=None, query_revision=None):
+                       dataset_version_ref=None, direction="both", offset=0, limit=20, quest_ref=None, query_revision=None):
         """Page identities, versions, Question usage, or exact version lineage."""
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 25:
             raise OwnerConflict("dataset_page_invalid")
         dataset_text(query, "query", optional=True)
         filters = (semantic_key, dataset_ref, question_ref, dataset_version_ref)
@@ -308,12 +308,18 @@ class ResearchDatasetOwnerMixin:
             params["quest_scope"] = quest_ref
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._database.read_snapshot() as connection:
-            from meta_research.research_pagination import bind_page, page_state
+            from meta_research.research_pagination import (
+                bind_page,
+                canonical_reader,
+                page_envelope,
+                summary_head,
+                with_reader_quest,
+            )
             if parsed.is_empty:
                 identities = connection.execute(text(f"SELECT {key},payload_hash FROM {table}{where} ORDER BY {key}"), params).all()
                 revision = bind_page({"entry":"datasets","quest_ref":quest_ref,"query":query,"semantic_key":semantic_key,
                     "dataset_ref":dataset_ref,"question_ref":question_ref,"dataset_version_ref":dataset_version_ref,
-                    "direction":direction,"limit":limit},[list(row) for row in identities],offset=offset,query_revision=query_revision)
+                    "direction":direction},[list(row) for row in identities],offset=offset,query_revision=query_revision)
                 total = len(identities)
                 rows = connection.execute(text(f"SELECT * FROM {table}{where} ORDER BY accepted_at, {key} LIMIT :limit OFFSET :offset"), params).all()
                 items = [self._dataset_record(operation, row) for row in rows]
@@ -392,15 +398,48 @@ class ResearchDatasetOwnerMixin:
                 dedup_identities = [list(pair) for pair in sorted({(str(a), str(b)) for a, b in revision_identities})]
                 revision = bind_page({"entry":"datasets","quest_ref":quest_ref,"query":query,"semantic_key":semantic_key,
                     "dataset_ref":dataset_ref,"question_ref":question_ref,"dataset_version_ref":dataset_version_ref,
-                    "direction":direction,"limit":limit}, dedup_identities, offset=offset, query_revision=query_revision)
+                    "direction":direction}, dedup_identities, offset=offset, query_revision=query_revision)
                 # Time-neutral relevance ranking: score DESC, deterministic stable ref ASC
                 scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
                 total = len(scored)
                 items = [self._dataset_record(operation, entry[2]) for entry in scored[offset:offset + limit]]
-        next_offset = offset + len(items) if offset + len(items) < total else None
-        return {"kind": operation, "items": items, "total": total, "offset": offset,
-                "limit": limit, "offset_unit": "items", "next_offset": next_offset, "query_revision":revision,
-                **page_state(items,next_offset,offset=offset,query=query)}
+        kind_map = {
+            "register": "Dataset",
+            "register_version": "DatasetVersion",
+            "reference": "DatasetReference",
+            "derive": "DatasetDerivation",
+        }
+        headed = []
+        for item in items:
+            ref_id = str(item[key])
+            label = str(item.get("name") or item.get("version_label") or item.get("dataset_version_ref") or ref_id)
+            sel_readers = item.get("selection_readers")
+            if isinstance(sel_readers, list) and sel_readers:
+                reader = with_reader_quest(sel_readers[0]["reader"])
+            else:
+                reader = canonical_reader("research_graph.datasets.read", {key: ref_id})
+            headed.append({
+                **summary_head(
+                    ref=ref_id,
+                    label=label,
+                    kind=kind_map[operation],
+                    summary=item.get("one_line") or item.get("meaning") or item.get("purpose") or "",
+                    reader=reader,
+                ),
+                **item,
+                "reader": reader,
+            })
+        next_offset = offset + len(headed) if headed and offset + len(headed) < total else None
+        return page_envelope(
+            items=headed,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=revision,
+            kind=operation,
+            offset_unit="items",
+        )
 
     def _verify_dataset_asset(self, binding, *, current):
         verify = self._asset_verifier.verify_asset_binding if current else self._asset_verifier.verify_asset_receipt

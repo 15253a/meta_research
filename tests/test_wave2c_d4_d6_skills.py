@@ -355,7 +355,7 @@ def test_d6_end_to_end_plan_stage_auto_backfills_all_source_kinds_and_rejects_fo
         assert selected[0]["source_kind"] == kind
         assert isinstance(selected[0]["source_ref"], str) and selected[0]["source_ref"]
         assert isinstance(selected[0]["source_binding"], dict) and selected[0]["source_binding"]
-        assert isinstance(selected[0]["reader"], dict) and selected[0]["reader"].get("operation")
+        assert isinstance(selected[0]["reader"], dict) and selected[0]["reader"].get("operation_id")
 
         leaves = runtime.owners.research_graph.resolve_plan_evidence_reuse_leaves(
             quest_ref=quest_ref,
@@ -750,14 +750,14 @@ def test_patch_plan_accepts_canonical_operation_id_arguments_reader_and_normaliz
         },
     }
     expected_full = target_adoption_binding(raw_evidence)
-    canonical_args = copy.deepcopy(expected_full["reader"]["args"])
+    canonical_args = copy.deepcopy(expected_full["reader"]["arguments"])
     canonical_entry = {
         "evidence_ref": expected_full["evidence_ref"],
         "source_kind": expected_full["source_kind"],
         "source_ref": expected_full["source_ref"],
         "source_binding": copy.deepcopy(expected_full["source_binding"]),
         "reader": {
-            "operation_id": expected_full["reader"]["operation"],
+            "operation_id": expected_full["reader"]["operation_id"],
             "arguments": canonical_args,
         },
     }
@@ -807,7 +807,7 @@ def test_patch_plan_accepts_canonical_operation_id_arguments_reader_and_normaliz
     adapter_req = replace(req, runtime_binding=adapter.runtime_binding())
     res = adapter.execute(adapter_req)
     assert res.final_plan["source_bindings"]["selected_evidence_bindings"] == [expected_full]
-    assert set(res.final_plan["source_bindings"]["selected_evidence_bindings"][0]["reader"]) == {"operation", "args"}
+    assert set(res.final_plan["source_bindings"]["selected_evidence_bindings"][0]["reader"]) == {"operation_id", "arguments"}
 
 
 def test_patch_complete_five_field_binding_outside_catalog_verified_live_and_catalog_errors_recoverable(

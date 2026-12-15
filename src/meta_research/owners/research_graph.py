@@ -6956,11 +6956,11 @@ class SQLiteResearchGraphReceiptVerifier:
             "selection": "recent_quest_evidence", "complete": len(rows)==total,
             "references_hash": canonical_hash(list(refs))}, refs
 
-    def query_question_research_history(self, *, quest_ref, question_ref, offset=0, limit=12,
+    def query_question_research_history(self, *, quest_ref, question_ref, offset=0, limit=20,
                                         query_revision=None):
-        from meta_research.research_pagination import bind_page, page_state
+        from meta_research.research_pagination import bind_page, page_envelope
 
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 12:
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
             raise OwnerConflict("research_history_page_invalid")
         where = "decision='accepted' AND json_extract(transition_json,'$.source_quest_ref')=:quest_ref AND json_extract(transition_json,'$.source_question_ref')=:question_ref"
         params = {"quest_ref": quest_ref, "question_ref": question_ref, "offset": offset, "limit": limit}
@@ -6985,9 +6985,17 @@ class SQLiteResearchGraphReceiptVerifier:
                                                 next_action=decoded_object(row.transition_json)))
         total = len(revisions)
         next_offset = offset + len(items) if offset + len(items) < total else None
-        return {"items": items, "total_count": total, "shown_count": len(items), "offset": offset,
-                "next_offset": next_offset, "query_revision": token, "summary_only": True,
-                **page_state(items, next_offset, offset=offset)}
+        return page_envelope(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=token,
+            total_count=total,
+            shown_count=len(items),
+            summary_only=True,
+        )
 
     def _verified_reasoning_history_source(self, row):
         if row.decision != "accepted" or row.receipt_hash != _reasoning_decision_receipt_hash(row):
@@ -8170,12 +8178,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     "target_ref": primary["target_ref"],
                     "target_commit_ref": commit_refs[0] if commit_refs else None,
                     "target_commit_refs": commit_refs,
-                    "variant_run": primary["variant_run"],
-                    "evaluation_attempt": primary["evaluation_attempt"],
-                    "metric_result": primary["metric_result"],
-                    "implementation_artifacts": primary["implementation_artifacts"],
-                    "run_artifacts": primary["run_artifacts"],
-                    "evaluation_artifacts": primary["evaluation_artifacts"],
                     "items": matching_items,
                 }
         with self._database.read() as connection:

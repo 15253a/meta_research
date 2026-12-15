@@ -1,5 +1,6 @@
 """Selected Stage material travels through the public intake and exact reader."""
 import base64
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -133,22 +134,22 @@ def test_selected_workspace_binary_or_directory_has_exact_reader_and_replay(tmp_
         assert accepted['status'] == 'accepted', accepted
         assert accepted['asset']['custody_modes'] == [custody]
         assert 'producer_kind' not in accepted['asset']['provenance']
-        reader = dict(accepted['reader'])
-        operation = reader.pop('operation')
+        reader = accepted['reader']
+        args_read = dict(reader['arguments'])
         if directory:
-            manifest = call(operation, **reader)['structuredContent']
+            manifest = call(reader['operation_id'], **args_read)['structuredContent']
             assert {entry['path'] for entry in manifest['entries']} == {'data.bin', 'notes.txt'}
-            reader['entry_path'] = 'data.bin'
-        page = call(operation, **reader)
+            args_read['entry_path'] = 'data.bin'
+        page = call(reader['operation_id'], **args_read)
         assert not page['isError'], page
-        assert page['structuredContent']['encoding'] == 'base64'
-        assert base64.b64decode(page['structuredContent']['text']) == literal
+        assert page['structuredContent']['text'] is None and page['structuredContent']['complete'] is True
+        assert 'encoding' not in page['structuredContent'] and Path(page['structuredContent']['access_path']).read_bytes() == literal
         assert call('research_memory.assets.intake', **args)['structuredContent'] == accepted
         assert call('effects.reconcile', operation_id='research_memory.assets.intake', effect_id='select')['structuredContent']['result'] == accepted
         if not directory:
             source.unlink()
             assert call('effects.reconcile', operation_id='research_memory.assets.intake', effect_id='select')['structuredContent']['result'] == accepted
-            after = call(operation, **reader)
+            after = call(reader['operation_id'], **args_read)
             assert after['isError'] is (custody == 'linked_local')
     finally:
         runtime.close()
@@ -224,9 +225,9 @@ def test_material_directory_intake_retains_original_receiver_and_selected_subtre
         )
         assert len(roles) == 1
         assert roles[0].quest_ref == confirmed['quest_ref']
-        reader = dict(value['reader']); operation = reader.pop('operation')
-        page = call(operation, **reader)
-        assert base64.b64decode(page['structuredContent']['text']) == b'\xfeexternal'
+        reader = value['reader']
+        page = call(reader['operation_id'], **reader['arguments'])
+        assert page['structuredContent']['text'] is None and Path(page['structuredContent']['access_path']).read_bytes() == b'\xfeexternal'
         assert (original / 'not-selected.bin').read_bytes() == b'untouched'
         (original / 'keep.bin').unlink()
         assert call('effects.reconcile', operation_id='research_memory.assets.intake', effect_id='external')['structuredContent']['result'] == value

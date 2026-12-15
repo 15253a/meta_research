@@ -3,6 +3,7 @@ from sqlalchemy import text
 from meta_research.content_selection import ContentSelection
 from meta_research.dataset_contract import dataset_asset_binding
 from meta_research.owners.common import OwnerConflict, deterministic_short_ref
+from meta_research.research_pagination import canonical_reader
 
 
 def content_selection_ref(selection):
@@ -12,9 +13,10 @@ def content_selection_ref(selection):
 
 def selection_readers(record, source_ref):
     return {"selection_readers": [{"selection_ref": content_selection_ref(value),
-        "selection": value, "reader": {"source_ref": source_ref,
+        "selection": value, "reader": canonical_reader("research_memory.content.read", {
+            "source_ref": source_ref,
             "version_ref": value["asset_binding"]["version_ref"],
-            "selection_path": value["path"]}} for value in record["selections"]]}
+            "selection_path": value["path"]})} for value in record["selections"]]}
 
 
 def resource_selections(values, *, asset_bindings=None):
