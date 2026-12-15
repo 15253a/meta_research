@@ -2115,7 +2115,7 @@ def test_authenticated_manual_detail_reports_missing_context_as_not_found(
         assert response.status_code == 404
         detail = response.json()["detail"]
         assert detail["code"] == "manual_question_creation_not_found"
-        assert detail["error_contract"]["code"] == "manual_question_creation_not_found"
+        assert "error_contract" not in detail
     finally:
         client.close()
         runtime.close()

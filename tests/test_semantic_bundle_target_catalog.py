@@ -464,8 +464,9 @@ def test_live_bundle_channel_gates_other_role_effect_and_reconcile():
     )
     owner_gated = _call(gateway, explicit, "research_graph.question_relations.record", {})
     assert owner_gated["isError"] is True
-    assert owner_gated["structuredContent"]["code"] == "capability_unavailable"
-    assert owner_gated["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+    assert owner_gated["structuredContent"]["code"] == "access.denied"
+    assert owner_gated["structuredContent"]["owner"] == "agent"
+    assert owner_gated["structuredContent"]["effect_status"] == "not_applied"
 
 
 def test_external_content_generation_is_owner_gated_before_provider_call():
@@ -497,8 +498,9 @@ def test_external_content_generation_is_owner_gated_before_provider_call():
         {"messages": [{"role": "user", "content": "should not run"}]},
     )
     assert owner_gated["isError"] is True
-    assert owner_gated["structuredContent"]["code"] == "capability_unavailable"
-    assert owner_gated["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+    assert owner_gated["structuredContent"]["code"] == "access.denied"
+    assert owner_gated["structuredContent"]["owner"] == "agent"
+    assert owner_gated["structuredContent"]["effect_status"] == "not_applied"
 
 
 @pytest.mark.parametrize(
@@ -560,8 +562,9 @@ def test_role_only_readers_report_owner_scope_before_handler(
 
     rejected = _call(gateway, connection, operation_id, {})
     assert rejected["isError"] is True
-    assert rejected["structuredContent"]["code"] == "capability_unavailable"
-    assert rejected["structuredContent"]["details"]["reason"] == "root_kind_not_owner"
+    assert rejected["structuredContent"]["code"] == "access.denied"
+    assert rejected["structuredContent"]["owner"] == "agent"
+    assert rejected["structuredContent"]["effect_status"] == "not_applied"
 
 
 @pytest.mark.parametrize(

@@ -95,7 +95,7 @@ def test_question_entry_reaches_idea_plan_and_bundle_exact_content(committed_tar
         assert rejection["isError"]
         assert rejection["structuredContent"]["code"] == "content_source_unbound"
         details = rejection["structuredContent"]["details"]
-        assert (details["recovery_owner"], details["next_action"]) == ("agent", "correct_input")
+        assert (details["owner"], details["effect_status"]) == ("agent", "not_applied")
         assert details["field_path"] == ["source_ref"]
         assert "research_graph.question_history.read" in details["correction"]
     print("QUESTION_NAVIGATION idea+plan+bundle+source_selector+exact_byte_pages passed")

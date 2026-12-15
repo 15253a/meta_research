@@ -2489,15 +2489,29 @@ class SQLiteTargetRootLifecycleAuthority:
         with self._database.read() as connection:
             existing = connection.execute(
                 text(
-                    "SELECT 1 FROM durable_feed WHERE event_type = :event_type "
-                    "AND json_extract(payload_json, '$.audit_ref') = :audit_ref LIMIT 1"
+                    "SELECT json_extract(payload_json, '$.audit_ref') AS audit_ref "
+                    "FROM durable_feed WHERE event_type = :event_type "
+                    "AND json_extract(payload_json, '$.correlation_ref') = :correlation_ref "
+                    "AND json_extract(payload_json, '$.legacy_code') = :legacy_code "
+                    "AND (json_extract(payload_json, '$.operation_ref') IS :operation_ref "
+                    "     OR json_extract(payload_json, '$.operation_ref') = :operation_ref) "
+                    "ORDER BY revision DESC LIMIT 1"
                 ),
-                {"event_type": ERROR_AUDIT_EVENT_TYPE, "audit_ref": contract.audit_ref},
+                {
+                    "event_type": ERROR_AUDIT_EVENT_TYPE,
+                    "correlation_ref": contract.correlation_ref,
+                    "legacy_code": contract.legacy_code,
+                    "operation_ref": contract.operation_ref,
+                },
             ).first()
-        if existing is not None:
-            audit_ref = contract.audit_ref
+        if existing is not None and isinstance(existing.audit_ref, str) and existing.audit_ref:
+            audit_ref = existing.audit_ref
         else:
-            audit_ref = ErrorAuditStore(self._database, self._feed).record(contract).audit_ref
+            audit_ref = (
+                ErrorAuditStore(self._database, self._feed)
+                .record_once_for_business_key(contract)
+                .audit_ref
+            )
         return {
             "audit_ref": audit_ref,
             "correlation_ref": contract.correlation_ref,

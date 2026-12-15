@@ -225,9 +225,10 @@ def test_companion_effect_is_rejected_before_owner_handler(tmp_path):
         rejected = _call(gateway, channel, "research_memory.assets.intake", arguments)
         assert rejected["isError"] is True
         structured = rejected["structuredContent"]
-        assert set(structured) == {"code", "details"}
-        assert structured["code"] == "capability_unavailable"
-        assert structured["details"]["reason"] == "root_kind_not_owner"
+        assert set(structured) <= {"code", "owner", "effect_status", "path", "expected", "message"}
+        assert structured["code"] == "access.denied"
+        assert structured["owner"] == "agent"
+        assert structured["effect_status"] == "not_applied"
     finally:
         runtime.close()
 

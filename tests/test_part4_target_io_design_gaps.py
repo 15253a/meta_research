@@ -839,8 +839,9 @@ def test_configurable_bounded_rejection_backoff_for_target_and_stage(
             corr_w = f"stage_run:{run_w.run_ref}:attempt:{run_w.attempt_ref}"
             audits_w = audit_store.query_correlation(corr_w)
             assert len(audits_w) == 1
-            assert audits_w[0].payload["contract"]["details"]["operator_required"] is True
-            assert audits_w[0].payload["contract"]["details"]["recovery_owner"] == "operator"
+            assert audits_w[0].payload["schema_ref"] == "meta-research/error-audit/v2"
+            assert audits_w[0].payload["disposition"] == "HUMAN_INTERVENE"
+            assert audits_w[0].payload["owner"] == "operator"
 
             write_calls: list[str] = []
             from contextlib import contextmanager
@@ -1647,16 +1648,24 @@ def test_pr320_p2_5_readonly_audit_skip_and_p2_6_unauthorized_agent_routing(
 
         _, ro_resp = gw.dispatch(ch.token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ro.test", "arguments": {}}})
         ro_details = ro_resp["result"]["structuredContent"]["details"]
-        assert ro_details["audit_ref"] is None
-        assert ro_details["audit_status"] == "skipped_read_only"
+        assert ro_details["owner"] == "agent"
+        assert ro_details["effect_status"] == "not_applied"
+        assert "audit_ref" not in ro_details
+        assert "audit_status" not in ro_details
         assert fw_count == 0
 
         _, op_resp = gw.dispatch(ch.token, {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "ro.operator_fail", "arguments": {}}})
         op_details = op_resp["result"]["structuredContent"]["details"]
-        assert isinstance(op_details.get("audit_ref"), str) and op_details["audit_ref"]
-        assert op_details.get("audit_status") != "skipped_read_only"
-        assert op_details["recovery_owner"] == "operator"
+        assert op_details["owner"] == "system"
+        assert "audit_ref" not in op_details
+        assert "audit_status" not in op_details
         assert fw_count >= 1
+        op_corr = "mcp-correlation:" + canonical_hash(
+            {"run_ref": "r1", "root_session_ref": "s1", "root_kind": "idea"}
+        )
+        op_audits = store.query_correlation(op_corr)
+        assert len(op_audits) == 1
+        assert op_audits[0].payload["owner"] == "operator"
 
         for code in (
             "quest_goal_root_unauthorized",
@@ -1677,12 +1686,11 @@ def test_pr320_p2_5_readonly_audit_skip_and_p2_6_unauthorized_agent_routing(
             ch.token, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "eff.unauth", "arguments": {"effect_id": "e1"}}}
         )
         eff_details = eff_resp["result"]["structuredContent"]["details"]
-        assert eff_details["effect_status"] == "rejected"
-        assert eff_details["recovery_owner"] == "agent"
-        assert eff_details["next_action"] == "correct_input"
-        assert eff_details["retry_allowed"] is False
-        assert eff_details["reconcile_same_effect"] is False
-        assert eff_details["feedback_stage_agent"] is True
+        assert eff_details["effect_status"] == "not_applied"
+        assert eff_details["owner"] == "agent"
+        assert "reconcile_reader" not in eff_details
+        assert "operator_required" not in eff_details
+        assert "audit_ref" not in eff_details
         internal = error_contract_from_legacy("idea_runtime_binding_unauthorized", effect=True)
         assert internal.recovery_owner.value != "agent"
     finally:

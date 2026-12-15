@@ -88,17 +88,31 @@ def test_post_handler_failure_preserves_original_effect_for_reconciliation(failu
             inputs, outputs, access_mode="reconcile")))
     channel = make_channel(gateway, gateway.operation_ids, root_kind="plan")
     result = call(gateway, channel, "example.write", effect_id="original-effect")
-    details = result["structuredContent"]["details"]
-    assert details["execution_stage"] == ("handler" if failure == "exception" else "output_validation")
-    assert details["effect_status"] == "unknown"
-    assert details["operation_id"] == "example.write"
-    assert details["effect_id"] == "original-effect"
-    assert details["reconciliation_operation_id"] == "example.write.reconcile"
-    if failure != "exception":
-        assert details["path"] == ["status"]
-        assert details["requirement"] == "required"
     assert "secret-canary" not in json.dumps(result)
     assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
     expected = "not_found" if failure == "before_effect" else "accepted"
-    assert call(gateway, channel, details["reconciliation_operation_id"], effect_id=details["effect_id"])["structuredContent"] == {"status": expected}
+    if failure == "exception":
+        payload = result["structuredContent"]
+        assert payload["code"] == "internal.error"
+        assert payload["owner"] == "system"
+        assert payload["effect_status"] == "unknown"
+        assert "details" not in payload
+        assert payload["reconcile_reader"] == {
+            "operation_id": "example.write.reconcile",
+            "arguments": {"effect_id": "original-effect"},
+        }
+        reconcile_op = payload["reconcile_reader"]["operation_id"]
+        reconcile_effect = payload["reconcile_reader"]["arguments"]["effect_id"]
+    else:
+        details = result["structuredContent"]["details"]
+        assert details["execution_stage"] == "output_validation"
+        assert details["effect_status"] == "unknown"
+        assert details["operation_id"] == "example.write"
+        assert details["effect_id"] == "original-effect"
+        assert details["reconciliation_operation_id"] == "example.write.reconcile"
+        assert details["path"] == ["status"]
+        assert details["requirement"] == "required"
+        reconcile_op = details["reconciliation_operation_id"]
+        reconcile_effect = details["effect_id"]
+    assert call(gateway, channel, reconcile_op, effect_id=reconcile_effect)["structuredContent"] == {"status": expected}
     assert len(effects) == (0 if failure == "before_effect" else 1)

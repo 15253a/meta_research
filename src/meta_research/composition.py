@@ -31,7 +31,7 @@ from meta_research.deepfetch import (
     DeepFetchRunRequest,
 )
 from meta_research.feed import DurableFeed
-from meta_research.error_audit import ErrorAuditStore
+from meta_research.error_audit import ErrorAuditStore, RestrictedDiagnosticLog
 from meta_research.first_question_deepfetch import FirstQuestionDeepFetchWorker
 from meta_research.harness import HarnessRuntime
 from meta_research.goal_work_reconciler import GoalWorkReconciler
@@ -586,6 +586,7 @@ def build_production_runtime(
     feed = DurableFeed(database)
     feed.ensure_initialized()
     error_audit_store = ErrorAuditStore(database, feed)
+    diagnostic_log = RestrictedDiagnosticLog(data_root.daemon_log.parent / "diagnostics.jsonl")
     runtime_protection = RuntimeProtection(
         database=database,
         feed=feed,
@@ -1003,6 +1004,7 @@ def build_production_runtime(
         human_collaboration=owners.human_collaboration,
         target_run_agent=target_run_agent,
         error_audit_store=error_audit_store,
+        diagnostic_log=diagnostic_log,
     )
     recorder_channels.gateway = semantic_gateway
     root_workspaces.bind_creation_gateway(semantic_gateway)

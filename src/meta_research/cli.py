@@ -225,26 +225,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _stop_daemon(data_root)
             return _emit(result, args.as_json, human=f"Daemon is {result['status']}")
     except (CliError, DataRootError) as error:
-        if getattr(args, "as_json", False):
-            from meta_research.error_contract import error_contract_from_exception
+        from meta_research.error_sanitization import redact_text
 
-            contract = error_contract_from_exception(
-                error,
-                phase="cli",
-                operation_id="cli." + str(args.command),
+        safe_message = redact_text(str(error))
+        if getattr(args, "as_json", False):
+            raw_code = getattr(error, "code", None)
+            code = (
+                raw_code
+                if isinstance(raw_code, str) and raw_code
+                else ("precondition.failed" if isinstance(error, DataRootError) else "input.invalid")
             )
             print(
                 json.dumps(
                     {
                         "status": "error",
-                        "reason": str(error),
-                        "error_contract": contract.as_public_dict(),
+                        "code": code,
+                        "message": safe_message,
+                        "reason": safe_message,
                     },
                     separators=(",", ":"),
                 )
             )
         else:
-            print(f"meta-research: {error}", file=sys.stderr)
+            print(f"meta-research: {safe_message}", file=sys.stderr)
         return 1
 
     raise AssertionError(f"unhandled command: {args.command}")

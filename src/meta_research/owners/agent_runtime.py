@@ -8955,7 +8955,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         audit_ref = (
             existing_audit_ref
             if existing_audit_ref is not None
-            else ErrorAuditStore(self._database, self._feed).record(contract).audit_ref
+            else ErrorAuditStore(self._database, self._feed)
+            .record_once_for_business_key(contract)
+            .audit_ref
         )
         raise OwnerConflict(
             "stage_rejection_limit_reached",
@@ -9295,14 +9297,17 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             "schema_ref"
         ) != "meta-research/provider-native-turn-terminal/v1":
             return False
+        from meta_research.error_sanitization import sanitize_native_error
+
         native_error = provider_exit.get("native_error")
         native_turn_status = provider_exit.get("native_turn_status")
         if not isinstance(native_error, dict) or not isinstance(native_turn_status, str):
             return False
+        normalized_error = sanitize_native_error(native_error, strip_request_ids=True)
         try:
             fingerprint = canonical_hash({
                 "native_turn_status": native_turn_status,
-                "native_error": native_error,
+                "native_error": normalized_error,
             })
         except (TypeError, ValueError):
             return False
@@ -9334,10 +9339,11 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             previous_status = previous_exit.get("native_turn_status")
             if not isinstance(previous_error, dict) or not isinstance(previous_status, str):
                 continue
+            normalized_previous = sanitize_native_error(previous_error, strip_request_ids=True)
             try:
                 previous_fingerprint = canonical_hash({
                     "native_turn_status": previous_status,
-                    "native_error": previous_error,
+                    "native_error": normalized_previous,
                 })
             except (TypeError, ValueError):
                 continue
@@ -10231,11 +10237,22 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "bundle_strategy_revision_not_ready": "revise_strategy: wait for actual outstanding work or evidence; only an open strategy with no frontier and every existing Target committed can return to the next target batch.",
             }
             if provider_exit.get("schema_ref") == "meta-research/provider-native-turn-terminal/v1":
+                from meta_research.error_sanitization import sanitize_native_error
+
+                status_label = str(provider_exit["native_turn_status"])
+                safe_err = sanitize_native_error(provider_exit.get("native_error"))
+                safe_code = None
+                if isinstance(safe_err, dict):
+                    raw_code = safe_err.get("code") or safe_err.get("type")
+                    if isinstance(raw_code, str):
+                        candidate = raw_code.strip()
+                        if re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", candidate):
+                            safe_code = candidate
+                code_suffix = f" (code: {safe_code})" if safe_code else ""
                 repair_hint = (
-                    "The original native turn ended " + provider_exit["native_turn_status"]
-                    + "; continue the exact work in the same native session. Native error: "
-                    + canonical_json(provider_exit["native_error"])
-                    + ". Reconcile original external effects before repeating them."
+                    f"The original native turn ended {status_label}{code_suffix}; "
+                    "continue the exact work in the same native session. "
+                    "Reconcile original external effects before repeating them."
                 )
             elif diagnostic is not None:
                 diag_text = (
@@ -30198,7 +30215,12 @@ def _validated_stage_provider_hard_ceiling(
                 or (provider_exit.get("native_error") is not None and not isinstance(provider_exit["native_error"], dict))):
             raise OwnerConflict("stage_provider_hard_ceiling_invalid")
         try:
-            return decoded_object(canonical_json(provider_exit))
+            from meta_research.error_sanitization import sanitize_native_error
+
+            sanitized_exit = dict(provider_exit)
+            if sanitized_exit.get("native_error") is not None:
+                sanitized_exit["native_error"] = sanitize_native_error(sanitized_exit["native_error"])
+            return decoded_object(canonical_json(sanitized_exit))
         except (TypeError, ValueError) as error:
             raise OwnerConflict("stage_provider_hard_ceiling_invalid") from error
     schema_valid = False
@@ -30312,6 +30334,10 @@ def _validated_stage_provider_hard_ceiling(
         raise OwnerConflict("stage_provider_hard_ceiling_invalid") from error
     if not isinstance(value, dict):
         raise OwnerConflict("stage_provider_hard_ceiling_invalid")
+    if isinstance(value.get("contract_failure_diagnostic"), str):
+        from meta_research.error_sanitization import redact_text
+
+        value["contract_failure_diagnostic"] = redact_text(value["contract_failure_diagnostic"])
     return cast(dict[str, object], value)
 
 
@@ -31211,12 +31237,21 @@ def _find_existing_rejection_audit_ref(
     )
     row = connection.execute(
         text(
-            "SELECT 1 FROM durable_feed WHERE event_type = :event_type "
-            "AND json_extract(payload_json, '$.audit_ref') = :audit_ref LIMIT 1"
+            "SELECT json_extract(payload_json, '$.audit_ref') AS audit_ref "
+            "FROM durable_feed WHERE event_type = :event_type "
+            "AND json_extract(payload_json, '$.correlation_ref') = :correlation_ref "
+            "AND json_extract(payload_json, '$.operation_ref') = :operation_ref "
+            "AND json_extract(payload_json, '$.legacy_code') = :legacy_code "
+            "ORDER BY revision DESC LIMIT 1"
         ),
-        {"event_type": ERROR_AUDIT_EVENT_TYPE, "audit_ref": contract.audit_ref},
+        {
+            "event_type": ERROR_AUDIT_EVENT_TYPE,
+            "correlation_ref": contract.correlation_ref,
+            "operation_ref": contract.operation_ref,
+            "legacy_code": contract.legacy_code,
+        },
     ).first()
-    return contract.audit_ref if row is not None else None
+    return str(row.audit_ref) if row is not None and isinstance(row.audit_ref, str) and row.audit_ref else None
 
 
 def _stage_rejection_backoff_state(

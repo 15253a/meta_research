@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, cast
 
+from meta_research.error_sanitization import StreamRedactor, is_sensitive_key
 from meta_research.linux_provider_tree import LinuxProviderJob, ProviderTreeError
 
 
@@ -1584,26 +1585,59 @@ def _terminate_posix_process_group(process_group: int) -> bool:
     return not platform.process_group_running(process_group)
 
 
+def _sensitive_env_secrets(environment: Mapping[str, str]) -> tuple[bytes, ...]:
+    values = {
+        val.encode("utf-8")
+        for key, val in environment.items()
+        if isinstance(key, str)
+        and isinstance(val, str)
+        and is_sensitive_key(key)
+        and 6 <= len(val.encode("utf-8")) <= 4096
+    }
+    return tuple(sorted(values, key=len, reverse=True))
+
+
 def _bounded_stdout_drain(
     stream,
     destination,
     maximum_bytes: int,
     exceeded: threading.Event,
     errors: list[BaseException],
+    *,
+    redact: bool = False,
+    extra_secrets: tuple[bytes, ...] = (),
 ) -> None:
     written = 0
     # BufferedReader.read(n) waits for n bytes or EOF, hiding short live replies.
     # read1 consumes the bytes currently available without filling the buffer.
     read_available = getattr(stream, "read1", stream.read)
+    flush_cap = min(64 * 1024, max(maximum_bytes, 4096))
+    redactor = StreamRedactor(extra_secrets=extra_secrets, flush_threshold=flush_cap) if redact else None
     try:
         while chunk := read_available(64 * 1024):
+            if written >= maximum_bytes:
+                exceeded.set()
+                continue
+            out_chunk = redactor.feed(chunk) if redactor is not None else chunk
+            if not out_chunk:
+                continue
             remaining = maximum_bytes - written
             if remaining > 0:
-                accepted = chunk[:remaining]
+                accepted = out_chunk[:remaining]
                 destination.write(accepted)
                 written += len(accepted)
-            if len(chunk) > max(remaining, 0):
+            if len(out_chunk) > max(remaining, 0):
                 exceeded.set()
+        if redactor is not None and written < maximum_bytes:
+            out_chunk = redactor.flush()
+            if out_chunk:
+                remaining = maximum_bytes - written
+                if remaining > 0:
+                    accepted = out_chunk[:remaining]
+                    destination.write(accepted)
+                    written += len(accepted)
+                if len(out_chunk) > max(remaining, 0):
+                    exceeded.set()
     except BaseException as error:
         errors.append(error)
     finally:
@@ -2058,6 +2092,10 @@ def _supervise_locked(
                             stderr_exceeded,
                             stderr_errors,
                         ),
+                        kwargs={
+                            "redact": True,
+                            "extra_secrets": _sensitive_env_secrets(provider_environment),
+                        },
                     )
                 if result_read_fd is not None:
                     result_source = os.fdopen(result_read_fd, "rb", buffering=0)

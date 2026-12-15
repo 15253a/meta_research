@@ -69,7 +69,7 @@ from meta_research.semantic_mcp import (
     SemanticMcpGateway,
     SemanticOperation,
 )
-from meta_research.error_audit import ErrorAuditStore
+from meta_research.error_audit import ErrorAuditStore, RestrictedDiagnosticLog
 from meta_research.root_capabilities import (
     ROOT_AGENT_KINDS,
     RootAgentKind,
@@ -256,6 +256,7 @@ def create_semantic_owner_gateway(
     recorder_channels=None,
     writing_credentials=None,
     error_audit_store: ErrorAuditStore | None = None,
+    diagnostic_log: RestrictedDiagnosticLog | None = None,
 ) -> SemanticMcpGateway:
     """Bind semantic operations to public Owner interfaces only.
 
@@ -390,7 +391,9 @@ def create_semantic_owner_gateway(
     if recorder_channels is not None:
         operations.append(recorder_channels.operation)
     return SemanticMcpGateway(
-        tuple(operations), error_audit_store=error_audit_store
+        tuple(operations),
+        error_audit_store=error_audit_store,
+        diagnostic_log=diagnostic_log,
     )
 
 

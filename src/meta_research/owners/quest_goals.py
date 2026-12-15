@@ -7,6 +7,7 @@ from typing import Callable
 
 from sqlalchemy import text
 
+from meta_research.errors import ContractViolation, InvariantViolation
 from meta_research.owners.common import (
     OwnerConflict,
     canonical_hash,
@@ -101,9 +102,19 @@ def initial_goal_binding(row) -> dict[str, object]:
     try:
         goal = decoded_object(row.goal_json)
     except (TypeError, ValueError) as error:
-        raise OwnerConflict("quest_goal_revision_invalid") from error
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Persisted initial quest goal JSON is corrupted.",
+            legacy_code="quest_goal_revision_invalid",
+        ) from error
     if not isinstance(goal, dict) or canonical_hash(goal) != row.draft_hash:
-        raise OwnerConflict("quest_goal_revision_invalid")
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Persisted initial quest goal hash mismatch.",
+            legacy_code="quest_goal_revision_invalid",
+        )
     identity = {
         "quest_ref": row.quest_ref,
         "draft_revision": int(row.draft_revision),
@@ -191,7 +202,12 @@ def _evolved_goal_binding(row, quest) -> dict[str, object]:
         cause = decoded_object(row.cause_json)
         receipt = decoded_object(row.receipt_json)
     except (TypeError, ValueError) as error:
-        raise OwnerConflict("quest_goal_revision_invalid") from error
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Persisted evolved quest goal revision JSON is corrupted.",
+            legacy_code="quest_goal_revision_invalid",
+        ) from error
     if (
         not isinstance(decision, dict)
         or not isinstance(author, dict)
@@ -204,10 +220,20 @@ def _evolved_goal_binding(row, quest) -> dict[str, object]:
         or decision.get("expected_revision") != row.parent_ref
         or decision.get("cause") != cause
     ):
-        raise OwnerConflict("quest_goal_revision_invalid")
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Persisted evolved quest goal revision failed integrity verification.",
+            legacy_code="quest_goal_revision_invalid",
+        )
     replacement = decision.get("replacement")
     if not isinstance(replacement, dict):
-        raise OwnerConflict("quest_goal_revision_invalid")
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Persisted evolved quest goal replacement is malformed.",
+            legacy_code="quest_goal_revision_invalid",
+        )
     binding = {
         "kind": "QuestGoalRevision",
         "goal_revision_ref": row.revision_ref,
@@ -237,7 +263,12 @@ def _evolved_goal_binding(row, quest) -> dict[str, object]:
         cause_hash=row.cause_hash,
     )
     if receipt != expected_receipt:
-        raise OwnerConflict("quest_goal_revision_invalid")
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Persisted evolved quest goal receipt hash does not match ledger.",
+            legacy_code="quest_goal_revision_invalid",
+        )
     return binding
 
 
@@ -301,7 +332,12 @@ def verify_goal_revision_ancestry_in_transaction(
         decision = parse_evolution_decision(decoded_object(row.decision_json))
         author = parse_research_root(decoded_object(row.author_json))
     except (TypeError, ValueError, OwnerConflict) as error:
-        raise OwnerConflict("quest_goal_revision_invalid") from error
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="corrupt_ledger",
+            message="Persisted quest goal revision JSON is corrupted.",
+            legacy_code="quest_goal_revision_invalid",
+        ) from error
     if int(row.sequence) == 1:
         expected_parent = initial_ref
     else:
@@ -328,7 +364,12 @@ def verify_goal_revision_ancestry_in_transaction(
         or decision.expected_revision != expected_parent
         or row.revision_ref != expected_ref
     ):
-        raise OwnerConflict("quest_goal_revision_invalid")
+        raise InvariantViolation(
+            "invariant.violated",
+            detail_kind="ancestor_corrupt",
+            message="Persisted quest goal revision ancestry hash is inconsistent.",
+            legacy_code="quest_goal_revision_invalid",
+        )
 class QuestGoalOwnerMixin:
     def query_runtime_conditions_revision(self, quest_ref: str) -> str:
         with self._database.read() as connection:
@@ -337,7 +378,14 @@ class QuestGoalOwnerMixin:
     def query_current_quest_goal_revision(
         self, quest_ref: str
     ) -> dict[str, object] | None:
-        _required_ref(quest_ref, "quest_goal_revision_invalid")
+        if not isinstance(quest_ref, str) or not quest_ref.strip() or len(quest_ref) > 128:
+            raise ContractViolation(
+                "input.invalid",
+                path="quest_ref",
+                expected="non-empty quest_ref string (<= 128 chars)",
+                message="quest_ref must be a non-empty string.",
+                legacy_code="quest_goal_revision_invalid",
+            )
         with self._database.read() as connection:
             binding = query_goal_revision_in_transaction(
                 connection, quest_ref=quest_ref
@@ -349,7 +397,14 @@ class QuestGoalOwnerMixin:
     def query_quest_goal_revision(
         self, revision_ref: str
     ) -> dict[str, object] | None:
-        _required_ref(revision_ref, "quest_goal_revision_invalid")
+        if not isinstance(revision_ref, str) or not revision_ref.strip() or len(revision_ref) > 128:
+            raise ContractViolation(
+                "input.invalid",
+                path="revision_ref",
+                expected="non-empty revision_ref string (<= 128 chars)",
+                message="revision_ref must be a non-empty string.",
+                legacy_code="quest_goal_revision_invalid",
+            )
         with self._database.read() as connection:
             binding = query_goal_revision_by_ref_in_transaction(
                 connection, revision_ref

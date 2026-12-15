@@ -43,8 +43,9 @@ def test_error_audit_is_idempotent_and_survives_restart(tmp_path) -> None:
     first_feed.ensure_initialized()
     first_store = ErrorAuditStore(first_database, first_feed)
 
-    first = first_store.record(_contract())
-    replay = first_store.record(_contract())
+    contract = _contract()
+    first = first_store.record(contract)
+    replay = first_store.record(contract)
 
     restarted_database = Database(path)
     restarted_store = ErrorAuditStore(restarted_database, DurableFeed(restarted_database))
@@ -85,8 +86,6 @@ def test_field_diagnostics_keep_distinct_receipts_and_replay_old_fact(tmp_path) 
     path = tmp_path / "field-errors.sqlite3"
     database = _database(path)
     store = ErrorAuditStore(database)
-    legacy_ref = "error:b3f66188d7ca999efe7fa86c3b38a04b"
-    historical = store.record(diagnostic("target_commit_ref", "present", audit_ref=legacy_ref))
     facts = [
         diagnostic("target_commit_ref", "present"),
         diagnostic("asset_version_ref", "present"),
@@ -94,20 +93,21 @@ def test_field_diagnostics_keep_distinct_receipts_and_replay_old_fact(tmp_path) 
         diagnostic("role_ref", {"reader": {"input": {"kind": "artifact"}}}),
         diagnostic("role_ref", {"reader": {"input": {"kind": "metadata"}}}),
         replace(diagnostic("target_commit_ref", "present"), audit_ref="explicit-replacement"),
-        diagnostic("target_commit_ref", "present", audit_ref="error:caller-assigned"),
+        diagnostic("target_commit_ref", "present", audit_ref="audit_callerassign"),
     ]
     recorded = [store.record(fact) for fact in facts]
-    assert recorded[0] == historical
     assert recorded[-2].audit_ref == "explicit-replacement"
-    assert recorded[-1].audit_ref == "error:caller-assigned"
+    assert recorded[-1].audit_ref == "audit_callerassign"
     assert len({item.audit_ref for item in recorded}) == len(facts)
+    # Monotonic Base36 short IDs for generated audit_refs
+    assert recorded[0].audit_ref < recorded[1].audit_ref < recorded[2].audit_ref
     database.close()
 
     reopened = Database(path)
     try:
         store = ErrorAuditStore(reopened)
         assert [store.record(fact) for fact in facts] == recorded
-        assert store.query(legacy_ref) == historical
+        assert store.query("audit_callerassign") == recorded[-1]
         assert store.query_correlation("plan-session") == tuple(recorded)
     finally:
         reopened.close()

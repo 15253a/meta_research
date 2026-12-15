@@ -6070,8 +6070,12 @@ export const fetchExternalMcp = (signal?: AbortSignal) =>
   readResearchJson<ExternalMcpConfiguration>("/api/v1/external-mcp", signal);
 export const saveExternalMcp = (services: ExternalMcpService[], expected_revision: string) =>
   writeJson<ExternalMcpConfiguration>("/api/v1/external-mcp", "PUT", { services, expected_revision });
-export const testExternalMcpConnection = (connection: ExternalMcpConnection) =>
-  writeJson<ExternalMcpConnectionTest>("/api/v1/external-mcp/test-connection", "POST", { connection });
+export const testExternalMcpConnection = (connection: ExternalMcpConnection, serviceId?: string) =>
+  writeJson<ExternalMcpConnectionTest>(
+    "/api/v1/external-mcp/test-connection",
+    "POST",
+    serviceId ? { connection, service_id: serviceId } : { connection },
+  );
 
 export type SearchSourceCredential = { mode: "keep" | "clear" } | { mode: "replace"; value: string };
 export type SearchSourceApiContract = {

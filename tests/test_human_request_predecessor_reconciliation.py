@@ -141,7 +141,14 @@ def test_lost_response_after_effect_still_requires_reconciliation(
             monkeypatch.setattr(owner, "open_human_request_effect", lose_response)
             result = _call(client, headers, "human_request.open", _open_arguments("lost-response", "system_operation_help"))
             assert result["isError"] is True
-            assert result["structuredContent"]["details"]["effect_status"] == "unknown"
+            payload = result["structuredContent"]
+            assert payload["code"] == "internal.error"
+            assert payload["owner"] == "system"
+            assert payload["effect_status"] == "unknown"
+            assert payload["reconcile_reader"] == {
+                "operation_id": "effects.reconcile",
+                "arguments": {"operation_id": "human_request.open", "effect_id": "lost-response"},
+            }
             reconciled = _structured(_call(client, headers, "effects.reconcile", {"operation_id": "human_request.open", "effect_id": "lost-response"}))
             assert len(receipts) == 1
             assert reconciled["request_ref"] == receipts[0]["request_ref"]
