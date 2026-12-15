@@ -867,9 +867,15 @@ class PublicProjection:
                     )
             except Exception:
                 submission_revision = None
-        health_alerts, hard_block = summarize_health_alerts(
+        health_alerts, _ = summarize_health_alerts(
             checks, foreground=current_foreground
         )
+        authoritative_blocks = []
+        if "agent_runtime" in getattr(self, "_owners", {}):
+            try:
+                authoritative_blocks = self._owners["agent_runtime"].list_authoritative_blocks()
+            except Exception:
+                authoritative_blocks = []
         snapshot: dict[str, object] = {
             "product": {"name": "meta-research-vnext", "version": __version__},
             "revision": revision,
@@ -878,7 +884,7 @@ class PublicProjection:
                 "checks": checks,
             },
             "health_alerts": health_alerts,
-            "hard_block": hard_block,
+            "authoritative_blocks": authoritative_blocks,
             "submission_revision": submission_revision,
             "research_space": research_space,
             "owners": {

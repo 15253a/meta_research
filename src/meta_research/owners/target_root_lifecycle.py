@@ -26,6 +26,13 @@ from meta_research.bundle_protocol import (
     projection_plain_value,
 )
 from meta_research.database import Database, raise_for_sqlite_integrity_error
+from meta_research.errors import DomainRejected
+from meta_research.execution_ledgers import (
+    find_effective_target_revocation,
+    mark_target_blocks_terminated,
+    query_target_formal_rejection_state,
+    upsert_authoritative_block,
+)
 from meta_research.feed import DurableFeed
 from meta_research.owners.agent_runtime_harness import (
     AgentRuntimeTargetProviderCeilingEvidence,
@@ -68,7 +75,7 @@ def _current_goal_work_intent(
 ) -> dict[str, object]:
     row = connection.execute(
         text(
-            "SELECT i.*,r.quest_ref,h.current_revision_ref FROM "
+            "SELECT i.*,r.quest_ref,r.sequence,h.current_sequence,h.current_revision_ref FROM "
             "rg_goal_work_intents i JOIN rg_quest_goal_revisions r ON "
             "r.revision_ref=i.revision_ref JOIN rg_quest_goal_heads h ON "
             "h.quest_ref=r.quest_ref WHERE i.intent_ref=:intent_ref"
@@ -78,7 +85,7 @@ def _current_goal_work_intent(
     if (
         row is None
         or row.decision_kind != decision_kind
-        or row.revision_ref != row.current_revision_ref
+        or int(row.sequence) > int(row.current_sequence)
     ):
         raise OwnerConflict("goal_work_intent_obsolete")
     try:
@@ -253,6 +260,13 @@ class SQLiteTargetRootLifecycleAuthority:
                 ).first()
                 if launch is None:
                     raise OwnerConflict("target_root_launch_not_admitted")
+                revocation = find_effective_target_revocation(
+                    connection,
+                    target_ref=handle.target_ref,
+                    target_run_ref=handle.target_run_ref,
+                )
+                if revocation is not None:
+                    raise OwnerConflict("target_admission_blocked_by_goal")
                 row = connection.execute(
                     text(
                         "SELECT * FROM ar_target_root_lifecycles WHERE "
@@ -581,7 +595,28 @@ class SQLiteTargetRootLifecycleAuthority:
                         or lifecycle.status != "running"
                         or lifecycle.completion_ref is not None
                         or lifecycle.cancel_ref is not None
-                        or lifecycle.target_run_ref != old_handle.target_run_ref
+                    ):
+                        raise OwnerConflict(
+                            "target_root_provider_recovery_stale"
+                        )
+                    revocation = find_effective_target_revocation(
+                        connection,
+                        target_ref=old_handle.target_ref,
+                        target_run_ref=old_handle.target_run_ref,
+                    )
+                    if revocation is not None:
+                        if (
+                            revocation.get("kind") == "goal_work_intent"
+                            and revocation.get("decision_kind") == "stop"
+                            and isinstance(revocation.get("intent_ref"), str)
+                        ):
+                            raise OwnerConflict(
+                                "target_admission_blocked_by_goal",
+                                {"pending_stop_intent_ref": revocation["intent_ref"]},
+                            )
+                        raise OwnerConflict("target_admission_blocked_by_goal")
+                    if (
+                        lifecycle.target_run_ref != old_handle.target_run_ref
                         or lifecycle.root_session_ref
                         != old_handle.root_session_ref
                         or lifecycle.target_attempt_ref
@@ -926,6 +961,16 @@ class SQLiteTargetRootLifecycleAuthority:
                             "failure_code": issued.evidence.failure_code,
                         },
                     )
+        except OwnerConflict as error:
+            if (
+                error.code == "target_admission_blocked_by_goal"
+                and isinstance(error.details, dict)
+                and isinstance(error.details.get("pending_stop_intent_ref"), str)
+            ):
+                self.request_cancel_exact(
+                    intent_ref=str(error.details["pending_stop_intent_ref"])
+                )
+            raise
         except IntegrityError as error:
             raise_for_sqlite_integrity_error(
                 error, unique_conflict_code="target_root_provider_recovery_conflict"
@@ -978,10 +1023,13 @@ class SQLiteTargetRootLifecycleAuthority:
             expected_target_run_ref=handle.target_run_ref,
             require_implementation=not is_semantic_barrier,
         )
-        self._target_agent.verify_current_target_run_handle(handle)
         history = self.query_handle_history(handle.target_ref)
         if history is None or history.handle_history[-1] != handle:
-            raise OwnerConflict("target_root_completion_handle_invalid")
+            raise DomainRejected(
+                "fence.stale",
+                message="Target work handle is no longer current.",
+            )
+        self._target_agent.verify_current_target_run_handle(handle)
         refs = (
             harness_operation_ref,
             evidence_ref,
@@ -1073,7 +1121,10 @@ class SQLiteTargetRootLifecycleAuthority:
                     != handle.execution_attempt_ref
                     or lifecycle.target_fence_ref != handle.execution_fence_ref
                 ):
-                    raise OwnerConflict("target_root_completion_handle_invalid")
+                    raise DomainRejected(
+                        "fence.stale",
+                        message="Target execution fence is stale.",
+                    )
                 row = connection.execute(
                     text(
                         "SELECT * FROM ar_target_root_completions WHERE "
@@ -1881,11 +1932,36 @@ class SQLiteTargetRootLifecycleAuthority:
             ).first()
             generation = connection.execute(
                 text(
-                    "SELECT MAX(ordinal) FROM ar_target_run_handles WHERE "
-                    "target_ref=:target_ref"
+                    "SELECT MAX(ordinal) FROM ar_target_root_handle_history WHERE "
+                    "target_ref=:target_ref AND target_run_ref=:target_run_ref"
                 ),
-                {"target_ref": work["target_ref"]},
+                {"target_ref": work["target_ref"], "target_run_ref": work["run_ref"]},
             ).scalar_one()
+            if generation is None:
+                generation = connection.execute(
+                    text(
+                        "SELECT MAX(ordinal) FROM ar_target_run_handles WHERE "
+                        "target_ref=:target_ref"
+                    ),
+                    {"target_ref": work["target_ref"]},
+                ).scalar_one()
+            attempt_matched = False
+            if row is not None and row.target_attempt_ref == work["attempt_ref"]:
+                attempt_matched = True
+            elif row is not None:
+                hist_attempt = connection.execute(
+                    text(
+                        "SELECT 1 FROM ar_target_root_handle_history WHERE "
+                        "target_ref=:target_ref AND target_run_ref=:target_run_ref "
+                        "AND execution_attempt_ref=:attempt_ref"
+                    ),
+                    {
+                        "target_ref": work["target_ref"],
+                        "target_run_ref": work["run_ref"],
+                        "attempt_ref": work["attempt_ref"],
+                    },
+                ).first()
+                attempt_matched = hist_attempt is not None
             frontier = connection.execute(
                 text(
                     "SELECT state_revision,state,terminal_fact_ref,currentness_known,"
@@ -1904,11 +1980,13 @@ class SQLiteTargetRootLifecycleAuthority:
                 or row.completion_ref is not None
                 or row.cancel_ref is not None
                 or row.target_run_ref != work["run_ref"]
-                or row.target_attempt_ref != work["attempt_ref"]
-                or generation != work["lifecycle_generation"]
+                or not attempt_matched
+                or generation is None
+                or work.get("lifecycle_generation") is None
+                or int(generation) < int(work["lifecycle_generation"])
                 or work["state"] != "running"
                 or frontier is None
-                or int(frontier.state_revision) != work["state_revision"]
+                or int(frontier.state_revision) < int(work["state_revision"])
                 or frontier.state != "running"
                 or frontier.terminal_fact_ref is not None
                 or bool(frontier.currentness_known) is not True
@@ -1922,7 +2000,7 @@ class SQLiteTargetRootLifecycleAuthority:
                         "UPDATE ar_target_root_lifecycles SET cancel_ref=:cancel_ref,"
                         "cancel_reason=:reason,cancel_requested_at=:now,updated_at=:now,"
                         "cancel_goal_intent_ref=:intent_ref WHERE target_ref=:target_ref "
-                        "AND target_run_ref=:target_run_ref AND target_attempt_ref=:attempt_ref "
+                        "AND target_run_ref=:target_run_ref "
                         "AND status='running' AND completion_ref IS NULL AND "
                         "cancel_ref IS NULL AND cancel_goal_intent_ref IS NULL"
                     ),
@@ -1933,7 +2011,6 @@ class SQLiteTargetRootLifecycleAuthority:
                         "intent_ref": intent_ref,
                         "target_ref": work["target_ref"],
                         "target_run_ref": work["run_ref"],
-                        "attempt_ref": work["attempt_ref"],
                     },
                 )
                 if updated.rowcount != 1:
@@ -2078,74 +2155,17 @@ class SQLiteTargetRootLifecycleAuthority:
             return self.verify_unknown_failure_handoff(connection, handle, history)
 
     def verify_unknown_failure_handoff(self, connection, handle, history) -> TargetRunHandoff:
-        """Bind failed logical work to the original unresolved native operation.
-
-        This receipt records interruption and reconciliation responsibility. It
-        does not certify process termination or an external effect outcome.
-        """
-        row = connection.execute(text(
-            "SELECT l.*,o.operation_ref,o.invocation_hash,o.status AS operation_status,"
-            "o.outcome_code,h.attempt_ref AS harness_attempt,h.fence_ref AS harness_fence,"
-            "f.state AS frontier_state,f.terminal_fact_ref "
-            "FROM ar_target_root_lifecycles l JOIN ar_harness_runs h "
-            "ON h.run_ref=l.target_run_ref JOIN ar_harness_provider_operations o "
-            "ON o.run_ref=h.run_ref JOIN ar_target_frontier_entries f ON f.target_ref=l.target_ref "
-            "WHERE l.target_ref=:target AND o.generation="
-            "(SELECT MAX(generation) FROM ar_harness_provider_operations WHERE run_ref=h.run_ref)"
-        ), {"target": handle.target_ref}).first()
-        if (row is None or row.status not in {"running", "failed"}
-                or row.cancel_ref is None or row.cancel_requested_at is None
-                or row.completion_ref is not None or row.cancelled_at is not None
-                or (row.status == "running" and (
-                    row.operation_status != "unknown_outcome"
-                    or row.outcome_code != "provider_terminal_proof_missing"))
-                or (row.target_run_ref, row.root_session_ref, row.target_attempt_ref, row.target_fence_ref)
-                != (handle.target_run_ref, handle.root_session_ref, handle.execution_attempt_ref, handle.execution_fence_ref)
-                or row.harness_attempt != handle.execution_attempt_ref
-                or row.harness_fence != handle.execution_fence_ref):
-            raise OwnerConflict("target_root_unknown_failure_invalid")
-        digest = canonical_hash({"cancel_ref": row.cancel_ref, "operation_ref": row.operation_ref,
-                                 "invocation_hash": row.invocation_hash,
-                                 "handle": projection_plain_value(handle)})
-        blocker_ref = "target-root-interruption:" + digest
-        # Once published, this is a historical interruption fact. A later
-        # authenticated receipt may reconcile this same operation in place;
-        # it cannot erase the already accepted failure or create new work.
-        if row.status == "failed" and (
-                row.frontier_state != "terminal" or row.terminal_fact_ref != blocker_ref):
-            raise OwnerConflict("target_root_unknown_failure_integrity_invalid")
-        blocker = TechnicalBlocker(
-            target_ref=handle.target_ref, target_run_ref=handle.target_run_ref,
-            execution_attempt_ref=handle.execution_attempt_ref, execution_fence_ref=handle.execution_fence_ref,
-            blocker_ref=blocker_ref,
-            blocker_receipt=ReceiptProof("target-root-failure:" + digest, blocker_ref, True, True, True),
-            reason="provider_terminal_proof_missing", recovery_ready=False,
-            bundle_decision_required=True, escalation_scope="authority",
-            pending_obligation_refs=(str(row.operation_ref),),
-        )
-        escalation_hash = _bundle_escalation_digest(blocker)
-        blocker = replace(blocker,
-            escalation_evidence=ContentBindingProof(str(row.operation_ref), escalation_hash),
-            escalation_receipt=ReceiptProof("target-root-escalation:" + digest, escalation_hash, True, True, True))
-        return TargetRunHandoff(
-            handle_history=history.handle_history, code_review_preflights=(), stop_decisions=(),
-            recovered_blockers=history.recovered_blockers,
-            recovery_evidence_refs=tuple(sorted(set(history.recovery_evidence_refs) |
-                                              set(_validate_terminal_blocker(blocker, handle)))),
-            terminal=blocker,
+        """Refuse fabricating TechnicalBlocker when provider process tree closure proof is missing."""
+        raise DomainRejected(
+            "precondition.failed",
+            message="Cannot fabricate TechnicalBlocker without verified process tree closure; route to HUMAN_INTERVENE.",
         )
 
     def mark_failed_unknown(self, *, target_ref: str) -> TargetRootLifecycleRecord:
-        publisher = self._work_disposition_publisher
-        if publisher is None:
-            raise OwnerConflict("target_root_unknown_failure_authority_unavailable")
-        handoff = self.query_unknown_failure_handoff(target_ref)
-        publisher.publish_target_run_handoff(
-            handoff, idempotency_key=handoff.terminal.blocker_ref)
-        failed = self.query(target_ref)
-        if failed is None or failed.status != "failed":
-            raise OwnerConflict("target_root_unknown_failure_integrity_invalid")
-        return failed
+        raise DomainRejected(
+            "precondition.failed",
+            message="Cannot mark target failed_unknown or emit TechnicalBlocker without verified process tree closure; route to HUMAN_INTERVENE.",
+        )
 
     def mark_cancelled(self, *, target_ref: str) -> TargetRootLifecycleRecord:
         """Record a verified mechanical stop without minting formal results."""
@@ -2219,6 +2239,7 @@ class SQLiteTargetRootLifecycleAuthority:
                         "1 WHERE singleton = 'owner'"
                     )
                 )
+                mark_target_blocks_terminated(connection, target_ref=target_ref, now=now)
                 self._feed.record(
                     connection,
                     "agent_runtime.target_root_cancelled",
@@ -2427,43 +2448,23 @@ class SQLiteTargetRootLifecycleAuthority:
     def query_consecutive_candidate_rejections(
         self, *, target_ref: str, target_run_ref: str,
     ) -> tuple[int, float | None]:
-        """Count trailing candidate-rejected completions since the latest operator ack."""
+        """Count trailing formal completion rejections since the latest operator ack."""
         with self._database.read() as connection:
-            ack_row = connection.execute(
-                text(
-                    "SELECT json_extract(payload_json, '$.acknowledged_up_to_generation') AS ack_gen "
-                    "FROM durable_feed WHERE event_type = :event_type "
-                    "AND json_extract(payload_json, '$.target_ref') = :target_ref "
-                    "AND json_extract(payload_json, '$.target_run_ref') = :target_run_ref "
-                    "ORDER BY revision DESC LIMIT 1"
-                ),
-                {
-                    "event_type": TARGET_REJECTION_LIMIT_ACK_EVENT,
-                    "target_ref": target_ref,
-                    "target_run_ref": target_run_ref,
-                },
-            ).first()
-            ack_gen = int(ack_row.ack_gen) if ack_row is not None and ack_row.ack_gen is not None else 0
-            rows = connection.execute(
-                text(
-                    "SELECT c.generation, c.accepted_at, "
-                    "EXISTS (SELECT 1 FROM ar_target_root_completion_rejections r "
-                    "WHERE r.completion_ref = c.completion_ref) AS is_rejected "
-                    "FROM ar_target_root_completions c "
-                    "WHERE c.target_ref = :target_ref AND c.target_run_ref = :target_run_ref "
-                    "ORDER BY c.generation DESC"
-                ),
-                {"target_ref": target_ref, "target_run_ref": target_run_ref},
-            ).all()
-        count = 0
-        latest_at: float | None = None
-        for row in rows:
-            if not row.is_rejected or int(row.generation) <= ack_gen:
-                break
-            count += 1
-            if latest_at is None and row.accepted_at is not None:
-                latest_at = float(row.accepted_at)
-        return count, latest_at
+            state = query_target_formal_rejection_state(
+                connection,
+                target_ref=target_ref,
+                target_run_ref=target_run_ref,
+            )
+        return state.consecutive_rejections, state.latest_at
+
+    def query_consecutive_completion_rejections(
+        self, *, target_ref: str, target_run_ref: str,
+    ) -> tuple[int, float | None]:
+        """Alias of query_consecutive_candidate_rejections reading the same ledger."""
+        return self.query_consecutive_candidate_rejections(
+            target_ref=target_ref,
+            target_run_ref=target_run_ref,
+        )
 
     def record_target_rejection_limit_audit(
         self,
@@ -2473,7 +2474,7 @@ class SQLiteTargetRootLifecycleAuthority:
         consecutive_rejections: int,
         completion_ref: str | None = None,
     ) -> dict[str, object]:
-        """Persist one idempotent operator-routed audit record without write-thrash."""
+        """Persist one idempotent operator-routed audit record and authoritative block."""
         from meta_research.error_audit import ERROR_AUDIT_EVENT_TYPE, ErrorAuditStore
         from meta_research.error_contract import error_contract_from_legacy
 
@@ -2496,6 +2497,25 @@ class SQLiteTargetRootLifecycleAuthority:
             contract, deduplicate_business_key=True
         )
         audit_ref = recorded.audit_ref if recorded is not None else None
+        with self._database.fenced_write() as connection:
+            upsert_authoritative_block(
+                connection,
+                block_id=f"target:{target_ref}:target_rejection_limit_reached",
+                scope_kind="target",
+                scope_ref=target_ref,
+                run_ref=target_run_ref,
+                target_ref=target_ref,
+                block_reason="target_rejection_limit_reached",
+                allowed_actions=("acknowledge_and_continue",),
+                summary=f"Target {target_ref} paused after {consecutive_rejections} consecutive formal rejections.",
+                summary_zh=f"子课题工位 {target_ref} 连续 {consecutive_rejections} 次正式错卷已暂停。",
+                action_hint_zh="请查看失败与评审反馈，在确认调整后点击继续执行。",
+                details={
+                    "target_run_ref": target_run_ref,
+                    "consecutive_rejections": consecutive_rejections,
+                    "completion_ref": completion_ref,
+                },
+            )
         return {
             "audit_ref": audit_ref,
             "correlation_ref": contract.correlation_ref,
@@ -2508,17 +2528,62 @@ class SQLiteTargetRootLifecycleAuthority:
         target_ref: str,
         target_run_ref: str,
         operator_note: str | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, object]:
         """Record explicit operator acknowledgement to reset trailing rejection pause."""
         now = time.time()
         with self._database.fenced_write() as connection:
+            lc_row = connection.execute(
+                text(
+                    "SELECT status FROM ar_target_root_lifecycles WHERE target_ref = :t"
+                ),
+                {"t": target_ref},
+            ).first()
+            if lc_row is not None and lc_row.status in {"completed", "cancelled", "failed"}:
+                raise DomainRejected(
+                    "precondition.failed",
+                    message="Target is already terminal and cannot be reopened.",
+                )
+            block_id = f"target:{target_ref}:target_rejection_limit_reached"
+            block_row = connection.execute(
+                text(
+                    "SELECT status, generation FROM ar_authoritative_blocks WHERE block_id = :bid"
+                ),
+                {"bid": block_id},
+            ).first()
+            if block_row is not None:
+                if block_row.status == "terminated":
+                    raise DomainRejected(
+                        "precondition.failed",
+                        message="Target is already terminal and cannot be reopened.",
+                    )
+                if expected_generation is not None and (
+                    block_row.status != "active"
+                    or int(block_row.generation) != expected_generation
+                ):
+                    raise DomainRejected(
+                        "resource.conflict",
+                        detail_kind="version_stale",
+                        message="Authoritative block generation is stale.",
+                    )
+                if block_row.status == "active":
+                    connection.execute(
+                        text(
+                            "UPDATE ar_authoritative_blocks SET status = 'resolved', "
+                            "generation = generation + 1, resolved_at = :now, "
+                            "resolved_action = 'acknowledge_and_continue', updated_at = :now "
+                            "WHERE block_id = :bid AND status = 'active'"
+                        ),
+                        {"bid": block_id, "now": now},
+                    )
             max_gen = connection.execute(
                 text(
                     "SELECT COALESCE(MAX(c.generation), 0) "
                     "FROM ar_target_root_completions c "
-                    "JOIN ar_target_root_completion_rejections r "
+                    "LEFT JOIN ar_target_root_completion_rejections r "
                     "ON r.completion_ref = c.completion_ref "
-                    "WHERE c.target_ref = :target_ref AND c.target_run_ref = :target_run_ref"
+                    "WHERE c.target_ref = :target_ref AND c.target_run_ref = :target_run_ref "
+                    "AND (r.completion_ref IS NOT NULL OR c.candidate_rejection_code IS NOT NULL)"
                 ),
                 {"target_ref": target_ref, "target_run_ref": target_run_ref},
             ).scalar_one()
@@ -2533,6 +2598,12 @@ class SQLiteTargetRootLifecycleAuthority:
                 connection,
                 TARGET_REJECTION_LIMIT_ACK_EVENT,
                 payload,
+            )
+            connection.execute(
+                text(
+                    "UPDATE agent_runtime_state SET revision = revision + 1 "
+                    "WHERE singleton = 'owner'"
+                )
             )
         return {"revision": revision, **payload}
 
@@ -2758,6 +2829,7 @@ class SQLiteTargetRootLifecycleAuthority:
                     "WHERE singleton = 'owner'"
                 )
             )
+            mark_target_blocks_terminated(connection, target_ref=target_ref, now=now)
             self._feed.record(
                 connection,
                 "agent_runtime.target_root_lifecycle_completed",

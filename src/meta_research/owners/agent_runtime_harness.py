@@ -12,6 +12,11 @@ from sqlalchemy import text
 
 from meta_research.bundle_protocol import TargetWorkHandle, projection_plain_value
 from meta_research.database import Database
+from meta_research.execution_ledgers import (
+    find_effective_target_revocation,
+    record_technical_retry_attempt,
+    target_max_extra_rotations,
+)
 from meta_research.feed import DurableFeed
 from meta_research.error_contract import PROVIDER_INSUFFICIENT_BALANCE, error_contract_from_legacy
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json, new_ref
@@ -470,6 +475,8 @@ class AgentRuntimeHarnessInterface(Protocol):
     def verify_operation_terminal(self, operation_ref: str) -> None: ...
 
     def target_run_failed(self, run_ref: str) -> bool: ...
+
+    def target_run_reconcilable(self, run_ref: str) -> bool: ...
 
     def reconcile_failed_target_operation(
         self, operation_ref: str, transport_receipt: dict[str, object] | None,
@@ -1547,6 +1554,42 @@ class SQLiteAgentRuntimeHarness:
         old_handle: TargetWorkHandle,
         recovery_ref: str,
     ) -> AgentRuntimeHarnessRun:
+        try:
+            return self._reserve_target_successor_tx(
+                old_handle=old_handle, recovery_ref=recovery_ref
+            )
+        except AgentRuntimeHarnessError as error:
+            if str(error) == "target_rotation_limit_exhausted":
+                now = time.time()
+                max_rot = target_max_extra_rotations()
+                with self._database.fenced_write() as connection:
+                    record_technical_retry_attempt(
+                        connection,
+                        ledger_key=f"target_rotation:{old_handle.target_ref}:{old_handle.target_run_ref}",
+                        ledger_kind="target_rotation",
+                        scope_kind="target",
+                        scope_ref=old_handle.target_ref,
+                        max_retries=max_rot,
+                        error_code="target_rotation_limit_exhausted",
+                        base_delay_seconds=0.0,
+                        block_scope_kind="target",
+                        block_run_ref=old_handle.target_run_ref,
+                        block_target_ref=old_handle.target_ref,
+                        block_reason="target_rotation_limit_exhausted",
+                        block_allowed_actions=("reset_retry_budget",),
+                        block_summary=f"Target {old_handle.target_ref} exhausted {max_rot} technical rotations.",
+                        block_summary_zh=f"子课题工位 {old_handle.target_ref} 技术/崩溃轮换已耗尽（上限 {max_rot} 次）。",
+                        block_action_hint_zh="确认环境或上游限制恢复后，点击重置轮换预算继续执行。",
+                        now=now,
+                    )
+            raise
+
+    def _reserve_target_successor_tx(
+        self,
+        *,
+        old_handle: TargetWorkHandle,
+        recovery_ref: str,
+    ) -> AgentRuntimeHarnessRun:
         """Fence one failed Target root and reserve its exact successor.
 
         The existing Harness Run remains the sole Run identity.  This rotates
@@ -1632,6 +1675,13 @@ class SQLiteAgentRuntimeHarness:
                 raise AgentRuntimeHarnessError(
                     "target_harness_recovery_conflict"
                 )
+            revocation = find_effective_target_revocation(
+                connection,
+                target_ref=str(row.bound_target_ref),
+                target_run_ref=target_run_ref,
+            )
+            if revocation is not None:
+                raise AgentRuntimeHarnessError("target_admission_blocked_by_goal")
             ceiling_operation = (
                 connection.execute(
                     text(
@@ -1723,6 +1773,19 @@ class SQLiteAgentRuntimeHarness:
                         "harness_family": str(row.harness_family), "run_ref": target_run_ref,
                         "provider_transport_receipts": receipts,
                     }
+            allowed, exhausted, _ = record_technical_retry_attempt(
+                connection,
+                ledger_key=f"target_rotation:{row.bound_target_ref}:{target_run_ref}",
+                ledger_kind="target_rotation",
+                scope_kind="target",
+                scope_ref=str(row.bound_target_ref),
+                max_retries=target_max_extra_rotations(),
+                error_code=str(row.failure_code or "target_rotation"),
+                base_delay_seconds=0.0,
+                now=now,
+            )
+            if not allowed or exhausted:
+                raise AgentRuntimeHarnessError("target_rotation_limit_exhausted")
             generation = int(row.attempt_generation) + 1
             attempt_ref = new_ref("harness_attempt")
             root_session_ref = new_ref("harness_session")
@@ -2716,13 +2779,52 @@ class SQLiteAgentRuntimeHarness:
         invocation_material: dict[str, object] | None = None,
     ) -> None:
         now = time.time()
-        write = self._database.fenced_write if generation > 1 else self._database.write
-        with write() as connection:
-            failed_target = connection.execute(text(
-                "SELECT 1 FROM ar_target_root_lifecycles WHERE target_run_ref=:run_ref AND status='failed'"
-            ), {"run_ref": run_ref}).first()
-            if failed_target is not None:
-                raise AgentRuntimeHarnessError("target_root_lifecycle_unavailable")
+        with self._database.fenced_write() as connection:
+            lifecycle_row = connection.execute(
+                text(
+                    "SELECT target_ref, status, cancel_ref, cancel_goal_intent_ref "
+                    "FROM ar_target_root_lifecycles WHERE target_run_ref = :run_ref"
+                ),
+                {"run_ref": run_ref},
+            ).first()
+            if lifecycle_row is not None:
+                if lifecycle_row.status == "failed":
+                    raise AgentRuntimeHarnessError("target_root_lifecycle_unavailable")
+                if (
+                    lifecycle_row.status == "cancelled"
+                    or lifecycle_row.cancel_ref is not None
+                    or lifecycle_row.cancel_goal_intent_ref is not None
+                ):
+                    raise AgentRuntimeHarnessError("target_admission_blocked_by_goal")
+            resolved_target_ref = (
+                str(lifecycle_row.target_ref) if lifecycle_row is not None else None
+            )
+            if resolved_target_ref is None:
+                launch_row = connection.execute(
+                    text(
+                        "SELECT target_ref FROM ar_target_launches WHERE target_run_ref = :run_ref"
+                    ),
+                    {"run_ref": run_ref},
+                ).first()
+                if launch_row is not None:
+                    resolved_target_ref = str(launch_row.target_ref)
+            if resolved_target_ref is None:
+                adm_row = connection.execute(
+                    text(
+                        "SELECT target_ref FROM ar_target_harness_admissions WHERE target_run_ref = :run_ref"
+                    ),
+                    {"run_ref": run_ref},
+                ).first()
+                if adm_row is not None:
+                    resolved_target_ref = str(adm_row.target_ref)
+            if resolved_target_ref is not None:
+                revocation = find_effective_target_revocation(
+                    connection,
+                    target_ref=resolved_target_ref,
+                    target_run_ref=run_ref,
+                )
+                if revocation is not None:
+                    raise AgentRuntimeHarnessError("target_admission_blocked_by_goal")
             row = connection.execute(
                 text(
                     "SELECT status, invocation_hash FROM "
@@ -2880,6 +2982,13 @@ class SQLiteAgentRuntimeHarness:
                 "SELECT 1 FROM ar_target_root_lifecycles WHERE target_run_ref=:ref AND status='failed'"
             ), {"ref": run_ref}).first() is not None
 
+    def target_run_reconcilable(self, run_ref: str) -> bool:
+        with self._database.read() as connection:
+            return connection.execute(text(
+                "SELECT 1 FROM ar_target_root_lifecycles WHERE target_run_ref=:ref "
+                "AND (status='failed' OR (status='running' AND cancel_ref IS NOT NULL))"
+            ), {"ref": run_ref}).first() is not None
+
     def reconcile_failed_target_operation(
         self, operation_ref: str, transport_receipt: dict[str, object] | None,
     ) -> AgentRuntimeHarnessOperation:
@@ -2890,7 +2999,8 @@ class SQLiteAgentRuntimeHarness:
                 "FROM ar_harness_provider_operations AS operations JOIN ar_harness_runs AS runs "
                 "ON runs.run_ref=operations.run_ref JOIN ar_target_root_lifecycles AS lifecycle "
                 "ON lifecycle.target_run_ref=runs.run_ref WHERE operations.operation_ref=:ref "
-                "AND lifecycle.status='failed' AND lifecycle.root_session_ref=runs.root_session_ref "
+                "AND (lifecycle.status='failed' OR (lifecycle.status='running' AND lifecycle.cancel_ref IS NOT NULL)) "
+                "AND lifecycle.root_session_ref=runs.root_session_ref "
                 "AND lifecycle.target_attempt_ref=runs.attempt_ref AND lifecycle.target_fence_ref=runs.fence_ref "
                 "AND operations.generation=(SELECT MAX(generation) FROM ar_harness_provider_operations "
                 "WHERE run_ref=runs.run_ref)"

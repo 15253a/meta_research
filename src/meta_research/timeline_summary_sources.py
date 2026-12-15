@@ -411,17 +411,20 @@ class TimelineSummarySourceReader:
         fg = runtime_status.get("foreground") if isinstance(runtime_status, dict) else None
         same_quest_fg = isinstance(fg, dict) and fg.get("quest_ref") == quest_ref
         active_revision = runtime_status.get("submission_revision") if same_quest_fg else None
+        active_blocks = runtime_status.get("authoritative_blocks") if same_quest_fg else None
         runtime_blocker = (
             {
                 "state": runtime_status.get("state"),
                 "waiting_reason": runtime_status.get("waiting_reason"),
-                "hard_block": runtime_status.get("hard_block"),
+                "authoritative_blocks": active_blocks or [],
+                "health_alerts": runtime_status.get("health_alerts") or [],
                 "submission_revision": active_revision,
             }
             if same_quest_fg
             and (
                 runtime_status.get("state") == "failed"
-                or runtime_status.get("hard_block")
+                or bool(active_blocks)
+                or bool(runtime_status.get("health_alerts"))
                 or active_revision
             )
             else None
@@ -544,7 +547,12 @@ class TimelineSummarySourceReader:
                 if matched is not None:
                     tfacts = _compact_target(matched)
                     if is_fg_cycle and runtime_blocker and (
-                        runtime_blocker.get("hard_block")
+                        any(
+                            b.get("target_ref") == t_ref or b.get("scope_kind") == "resource"
+                            for b in (runtime_blocker.get("authoritative_blocks") or [])
+                            if isinstance(b, dict)
+                        )
+                        or bool(runtime_blocker.get("health_alerts"))
                         or (active_revision and active_revision.get("target_ref") == t_ref)
                     ):
                         tfacts["active_blocker"] = runtime_blocker

@@ -3,6 +3,7 @@ import {
   decideQuestCompletion,
   fetchCurrentQuestCompletion,
   ProductError,
+  resolveAuthoritativeBlockWithRefresh,
   startQuestCompletion,
   type QuestCompletionView,
 } from "./api";
@@ -12,7 +13,9 @@ import { canObserveActiveTarget, observedActiveTarget, TARGET_OBSERVATION_INTERV
 import {
   describeHealthCheckZh,
   findHardBlockAlerts,
+  formatBlockActionLabelZh,
   formatSubmissionRevisionBanner,
+  type AuthoritativeBlock,
   type HealthAlert,
   type HealthCheckItem,
   type SubmissionRevisionInfo,
@@ -53,7 +56,7 @@ export type RuntimeStatus = {
   } | null;
   submission_revision?: SubmissionRevisionInfo | null;
   health_alerts?: HealthAlert[];
-  hard_block?: HealthAlert | null;
+  authoritative_blocks?: AuthoritativeBlock[];
   health: Health;
 };
 
@@ -308,10 +311,27 @@ export function StatusHome() {
   const unhealthyAlerts = status?.health_alerts?.length
     ? status.health_alerts
     : unhealthy.map(check => describeHealthCheckZh(check));
-  const hardBlock = status?.hard_block
-    ?? findHardBlockAlerts(status?.health.checks, status?.foreground, status?.health_alerts)[0]
-    ?? null;
+  const authBlocks = status?.authoritative_blocks ?? [];
+  const primaryAuthBlock = authBlocks[0] ?? null;
+  const checkAlert = findHardBlockAlerts(status?.health.checks, status?.foreground, status?.health_alerts)[0] ?? null;
   const revisionBanner = formatSubmissionRevisionBanner(status?.submission_revision);
+  const [unlockBusyKey, setUnlockBusyKey] = useState<string | null>(null);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const handleUnlockAction = async (block: AuthoritativeBlock, action: string) => {
+    const busyKey = `${block.block_id}:${action}`;
+    setUnlockBusyKey(busyKey);
+    setUnlockError(null);
+    try {
+      await resolveAuthoritativeBlockWithRefresh(block, action, async () => {
+        refresh.current();
+        refreshRoots.current();
+      });
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : "操作未能完成，请重试。");
+    } finally {
+      setUnlockBusyKey(null);
+    }
+  };
   return <div className="status-home">
     <header className="status-home-header">
       <a href="/" aria-label="Meta Research 首页"><span className="lumen-logo" aria-hidden="true"><MetaTrace variant="signature" /></span><span><b>Meta Research</b><small>LUMEN WORKSPACE</small></span></a>
@@ -333,13 +353,35 @@ export function StatusHome() {
           </span>
         </div>
         <h1 id="current-task-title">{status?.current_task?.title ?? (status ? "还没有运行中的研究任务" : error ? "暂时无法读取运行状态" : "正在读取当前任务")}</h1>
-        {hardBlock ? (
+        {authBlocks.length > 0 ? (
+          <div className="status-home-error" role="alert" data-testid="status-home-authoritative-blocks">
+            {authBlocks.map(block => (
+              <div key={`${block.block_id}:${block.generation}`}>
+                <b>{block.summary_zh}</b>
+                <p>{block.action_hint_zh}</p>
+                <div className="status-home-actions">
+                  {block.allowed_actions.map(action => (
+                    <button
+                      key={action}
+                      type="button"
+                      disabled={unlockBusyKey === `${block.block_id}:${action}`}
+                      onClick={() => void handleUnlockAction(block, action)}
+                    >
+                      {unlockBusyKey === `${block.block_id}:${action}` ? "处理中…" : formatBlockActionLabelZh(action)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+            {unlockError ? <p className="error">{unlockError}</p> : null}
+          </div>
+        ) : checkAlert ? (
           <div className="status-home-error" role="alert" data-testid="status-home-hard-block">
-            <b>{hardBlock.component_label}受阻：{hardBlock.reason_zh}</b>
-            <p>{hardBlock.action_zh}</p>
+            <b>{checkAlert.component_label}受阻：{checkAlert.reason_zh}</b>
+            <p>{checkAlert.action_zh}</p>
           </div>
         ) : null}
-        {!hardBlock && revisionBanner ? (
+        {authBlocks.length === 0 && !checkAlert && revisionBanner ? (
           <p className="status-home-autonomous-deepfetch" role="status" data-severity={revisionBanner.severity} data-testid="status-home-submission-revision">
             {revisionBanner.text}
           </p>
@@ -371,7 +413,7 @@ export function StatusHome() {
         <div className="home-detail-title"><span>运行摘要{status?.foreground ? ` / ${stages[status.foreground.stage] ?? status.foreground.stage}` : ""}</span><button type="button" disabled={loading} onClick={() => { refresh.current(); refreshRoots.current(); }}>{loading ? "刷新中…" : "刷新状态"}</button></div>
         <dl className="status-home-facts">
           <div><dt>任务状态{error && status ? " · 上次记录" : ""}</dt><dd>{status ? states[status.state] ?? status.state : "待确认"}</dd></div>
-          <div><dt>等待原因</dt><dd>{hardBlock ? hardBlock.reason_zh : status ? status.waiting_reason ?? "未记录等待原因" : "待确认"}</dd></div>
+          <div><dt>等待原因</dt><dd>{primaryAuthBlock ? primaryAuthBlock.summary_zh : checkAlert ? checkAlert.reason_zh : status ? status.waiting_reason ?? "未记录等待原因" : "待确认"}</dd></div>
           {targetObservation ? <div><dt>执行观测时间</dt><dd><time dateTime={targetObservation.observedAt}>{timeLabel(targetObservation.observedAt)}</time></dd></div> : null}
           <div><dt>数据更新时间</dt><dd><time dateTime={status?.updated_at}>{status ? timeLabel(status.updated_at) : "—"}</time></dd></div>
         </dl>

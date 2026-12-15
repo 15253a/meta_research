@@ -7,7 +7,14 @@ import type {
   ManualQuestionCreationView,
 } from "./ManualCreation";
 
-import type { HealthAlert, SubmissionRevisionInfo } from "./runtimeAlerts";
+import {
+  resolveAuthoritativeBlockWithRefresh as resolveBlockCore,
+  type AuthoritativeBlock,
+  type AuthoritativeBlockActionPayload,
+  type AuthoritativeBlockActionResult,
+  type HealthAlert,
+  type SubmissionRevisionInfo,
+} from "./runtimeAlerts";
 
 export type ReadinessCheck = {
   name: string;
@@ -1794,7 +1801,7 @@ export type PublicSnapshot = {
   revision: number;
   readiness: { status: "ready" | "unavailable"; checks: ReadinessCheck[] };
   health_alerts?: HealthAlert[];
-  hard_block?: HealthAlert | null;
+  authoritative_blocks?: AuthoritativeBlock[];
   submission_revision?: SubmissionRevisionInfo | null;
   research_space: {
     status: "empty" | "active";
@@ -6137,5 +6144,28 @@ function searchSourceScopePath(scope: SearchSourceScope) {
 }
 export const fetchSearchSourceSelection = (scope: SearchSourceScope, signal?: AbortSignal) =>
   readResearchJson<{ selection: SearchSourceSelection; sources: SearchSourceView[] }>(searchSourceScopePath(scope), signal);
+export type { AuthoritativeBlockActionPayload, AuthoritativeBlockActionResult };
+
+export function performAuthoritativeBlockAction(
+  payload: AuthoritativeBlockActionPayload,
+  signal?: AbortSignal,
+): Promise<AuthoritativeBlockActionResult> {
+  return writeJson<AuthoritativeBlockActionResult>(
+    "/api/v1/authoritative-blocks/actions",
+    "POST",
+    payload,
+    signal ? { signal, retainPending: () => false, onRetained: () => undefined } : undefined,
+  );
+}
+
+export function resolveAuthoritativeBlockWithRefresh(
+  block: Pick<AuthoritativeBlock, "block_id" | "scope_kind" | "scope_ref" | "run_ref" | "target_ref" | "resource_key" | "generation">,
+  action: string,
+  onRefresh: () => void | Promise<void>,
+  executor: (payload: AuthoritativeBlockActionPayload) => Promise<AuthoritativeBlockActionResult> = performAuthoritativeBlockAction,
+): Promise<AuthoritativeBlockActionResult | null> {
+  return resolveBlockCore(block, action, onRefresh, executor);
+}
+
 export const saveSearchSourceSelection = (scope: SearchSourceScope, allowed_source_ids: string[], expected_revision: number) =>
   writeJson<SearchSourceSelectionResult>(searchSourceScopePath(scope), "PUT", { allowed_source_ids, expected_revision });

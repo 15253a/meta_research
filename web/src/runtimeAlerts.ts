@@ -1,3 +1,18 @@
+export type AuthoritativeBlock = {
+  block_id: string;
+  scope_kind: "stage" | "target" | "resource";
+  scope_ref: string;
+  run_ref?: string | null;
+  target_ref?: string | null;
+  resource_key?: string | null;
+  block_reason: string;
+  generation: number;
+  allowed_actions: string[];
+  summary: string;
+  summary_zh: string;
+  action_hint_zh: string;
+};
+
 export type HealthCheckItem = {
   name: string;
   status: string;
@@ -180,6 +195,89 @@ export function findHardBlockAlerts(
     alerts.push(describeHealthCheckZh(check));
   }
   return alerts;
+}
+
+export function formatBlockActionLabelZh(action: string): string {
+  switch (action) {
+    case "acknowledge_and_continue":
+      return "确认并继续";
+    case "reset_retry_budget":
+      return "重置重试配额并继续";
+    case "confirm_process_closed_and_retry_cancel":
+      return "确认进程已关闭并重试取消";
+    case "confirm_process_closed_and_resume":
+      return "确认进程已关闭并恢复";
+    default:
+      return action;
+  }
+}
+
+export function findAuthoritativeBlocksForStage(
+  blocks: readonly AuthoritativeBlock[] | null | undefined,
+  stage: string | null | undefined,
+): AuthoritativeBlock[] {
+  if (!Array.isArray(blocks) || blocks.length === 0) return [];
+  const normalizedStage = (stage ?? "").toLowerCase();
+  return blocks.filter(block => {
+    if (block.scope_kind === "resource") return true;
+    if (block.scope_kind === "target") return normalizedStage === "bundle" || normalizedStage === "";
+    return true;
+  });
+}
+
+export type AuthoritativeBlockActionPayload = {
+  block_id?: string;
+  scope_kind?: "stage" | "target" | "resource";
+  scope_ref?: string;
+  run_ref?: string | null;
+  target_ref?: string | null;
+  resource_key?: string | null;
+  action: string;
+  expected_generation: number;
+  operator_note?: string;
+};
+
+export type AuthoritativeBlockActionResult = {
+  status: string;
+  block_id: string;
+  scope_kind: string;
+  scope_ref: string;
+  run_ref: string | null;
+  target_ref: string | null;
+  resource_key: string | null;
+  block_reason: string;
+  action: string;
+  previous_generation: number;
+  generation: number;
+  resolved_at: number;
+};
+
+export async function resolveAuthoritativeBlockWithRefresh(
+  block: Pick<AuthoritativeBlock, "block_id" | "scope_kind" | "scope_ref" | "run_ref" | "target_ref" | "resource_key" | "generation">,
+  action: string,
+  onRefresh: () => void | Promise<void>,
+  executor: (payload: AuthoritativeBlockActionPayload) => Promise<AuthoritativeBlockActionResult>,
+): Promise<AuthoritativeBlockActionResult | null> {
+  try {
+    const result = await executor({
+      block_id: block.block_id,
+      scope_kind: block.scope_kind,
+      scope_ref: block.scope_ref,
+      run_ref: block.run_ref ?? undefined,
+      target_ref: block.target_ref ?? undefined,
+      resource_key: block.resource_key ?? undefined,
+      action,
+      expected_generation: block.generation,
+    });
+    await onRefresh();
+    return result;
+  } catch (error) {
+    if (error && typeof error === "object" && "httpStatus" in error && (error as { httpStatus?: unknown }).httpStatus === 409) {
+      await onRefresh();
+      return null;
+    }
+    throw error;
+  }
 }
 
 export function formatSubmissionRevisionBanner(

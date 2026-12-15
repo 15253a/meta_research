@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, fields, is_dataclass, replace
+from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace, UnionType
 from typing import Any, Callable, Protocol, Union, cast, get_args, get_origin, get_type_hints
@@ -89,6 +90,19 @@ from meta_research.control_contract import (
 from meta_research.database import Database, raise_for_sqlite_integrity_error
 from meta_research.error_audit import ERROR_AUDIT_EVENT_TYPE, ErrorAuditStore
 from meta_research.error_contract import error_contract_from_legacy
+from meta_research.errors import DomainRejected
+from meta_research.execution_ledgers import (
+    apply_authoritative_block_action,
+    find_effective_target_revocation,
+    list_active_authoritative_blocks,
+    mark_stage_blocks_terminated,
+    mark_target_blocks_terminated,
+    query_stage_formal_rejection_state,
+    query_stage_formal_rejection_watermark,
+    record_technical_retry_attempt,
+    stage_max_extra_rotations,
+    upsert_authoritative_block,
+)
 from meta_research.rejection_backoff import evaluate_rejection_backoff
 from meta_research.root_capabilities import (
     RootAgentKind,
@@ -1038,6 +1052,24 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         self,
         *,
         run_ref: str,
+        operator_note: str | None = None,
+        expected_generation: int | None = None,
+    ) -> dict[str, object]: ...
+
+    def list_authoritative_blocks(self) -> list[dict[str, object]]: ...
+
+    def apply_authoritative_block_action(
+        self,
+        *,
+        idempotency_key: str,
+        action: str,
+        expected_generation: int,
+        block_id: str | None = None,
+        scope_kind: str | None = None,
+        scope_ref: str | None = None,
+        run_ref: str | None = None,
+        target_ref: str | None = None,
+        resource_key: str | None = None,
         operator_note: str | None = None,
     ) -> dict[str, object]: ...
 
@@ -2255,6 +2287,24 @@ class TargetRootCompletionReader(Protocol):
     def verify_unknown_failure_handoff(
         self, connection, handle: TargetWorkHandle, history,
     ) -> TargetRunHandoff: ...
+
+
+def _with_stage_rotation_block_persistence(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except OwnerConflict as error:
+            if error.code == "stage_rotation_limit_exhausted" and isinstance(error.details, dict):
+                run_ref = error.details.get("run_ref")
+                if isinstance(run_ref, str) and run_ref:
+                    self._persist_stage_rotation_exhausted_block(
+                        run_ref=run_ref,
+                        reason_code=str(error.details.get("reason_code") or "stage_rotation_limit_exhausted"),
+                    )
+            raise
+
+    return wrapper
 
 
 class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
@@ -3646,7 +3696,8 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "FROM ar_target_root_lifecycles AS lifecycle JOIN "
                 "ar_harness_provider_operations AS operations ON "
                 "operations.run_ref=lifecycle.target_run_ref WHERE "
-                "lifecycle.status='failed' AND (operations.status='unknown_outcome' OR "
+                "(lifecycle.status='failed' OR (lifecycle.status='running' AND lifecycle.cancel_ref IS NOT NULL)) "
+                "AND (operations.status='unknown_outcome' OR "
                 "(operations.status='failed' AND operations.outcome_code='provider_terminal_reconciled' "
                 "AND EXISTS (SELECT 1 FROM ar_execution_responsibilities AS effects WHERE "
                 "effects.root_run_ref=lifecycle.target_run_ref AND "
@@ -4884,7 +4935,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 intent_ref=intent_ref,
                 disposition="not_started",
                 terminal_fact_ref=intent_ref,
-                require_current=True,
+                require_current=False,
             )
         handoff = TargetRunHandoff(
             handle_history=(),
@@ -5014,7 +5065,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         intent_ref=terminal.goal_work_intent_ref,
                         disposition=terminal.disposition,
                         terminal_fact_ref=terminal.terminal_fact_ref,
-                        require_current=terminal.disposition == "not_started",
+                        require_current=False,
                     )
                     if verified_terminal != terminal:
                         raise OwnerConflict(
@@ -5747,6 +5798,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         "UPDATE agent_runtime_state SET revision = revision + 1 "
                         "WHERE singleton = 'owner'"
                     )
+                )
+                mark_target_blocks_terminated(
+                    connection, target_ref=target_ref, now=now
                 )
                 self._feed.record(
                     connection,
@@ -9024,6 +9078,31 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 contract, deduplicate_business_key=True
             )
             audit_ref = recorded.audit_ref if recorded is not None else None
+        block_id = f"stage:{run_ref}:stage_rejection_limit_reached"
+        with self._database.read() as connection:
+            existing_block = connection.execute(
+                text("SELECT status FROM ar_authoritative_blocks WHERE block_id = :bid"),
+                {"bid": block_id},
+            ).first()
+        if existing_block is None or existing_block.status != "active":
+            with self._database.fenced_write() as connection:
+                upsert_authoritative_block(
+                    connection,
+                    block_id=block_id,
+                    scope_kind="stage",
+                    scope_ref=run_ref,
+                    run_ref=run_ref,
+                    block_reason="stage_rejection_limit_reached",
+                    allowed_actions=("acknowledge_and_continue",),
+                    summary=f"Stage {run_ref} paused after {consecutive_rejections} consecutive formal rejections.",
+                    summary_zh=f"阶段 {run_ref} 连续 {consecutive_rejections} 次正式错卷已暂停。",
+                    action_hint_zh="请检查评审反馈并调整思路或物料后，点击确认继续执行。",
+                    details={
+                        "attempt_ref": attempt_ref,
+                        "consecutive_rejections": consecutive_rejections,
+                        "acknowledged_up_to_generation": ack_gen,
+                    },
+                )
         raise OwnerConflict(
             "stage_rejection_limit_reached",
             {
@@ -9044,26 +9123,61 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         *,
         run_ref: str,
         operator_note: str | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, object]:
         """Record explicit operator acknowledgement to reset trailing rejection pause."""
         now = time.time()
         with self._database.fenced_write() as connection:
             run_row = connection.execute(
                 text(
-                    "SELECT run_ref, stage, current_attempt_ref FROM ar_stage_runs "
+                    "SELECT run_ref, stage, status, current_attempt_ref FROM ar_stage_runs "
                     "WHERE run_ref = :run_ref"
                 ),
                 {"run_ref": run_ref},
             ).first()
             if run_row is None:
                 raise OwnerConflict("stage_run_not_found")
-            max_gen = connection.execute(
+            if run_row.status in {"completed", "cancelled", "terminated"}:
+                raise DomainRejected(
+                    "precondition.failed",
+                    message="Stage run is already terminal and cannot be reopened.",
+                )
+            block_id = f"stage:{run_ref}:stage_rejection_limit_reached"
+            block_row = connection.execute(
                 text(
-                    "SELECT COALESCE(MAX(generation), 0) FROM ar_stage_attempts "
-                    "WHERE run_ref = :run_ref AND status = 'rejected'"
+                    "SELECT status, generation FROM ar_authoritative_blocks "
+                    "WHERE block_id = :bid"
                 ),
-                {"run_ref": run_ref},
-            ).scalar_one()
+                {"bid": block_id},
+            ).first()
+            if block_row is not None:
+                if block_row.status == "terminated":
+                    raise DomainRejected(
+                        "precondition.failed",
+                        message="Stage run is already terminal and cannot be reopened.",
+                    )
+                if expected_generation is not None and (
+                    block_row.status != "active"
+                    or int(block_row.generation) != expected_generation
+                ):
+                    raise DomainRejected(
+                        "resource.conflict",
+                        detail_kind="version_stale",
+                        message="Stage authoritative block generation is stale.",
+                    )
+                if block_row.status == "active":
+                    connection.execute(
+                        text(
+                            "UPDATE ar_authoritative_blocks SET status = 'resolved', "
+                            "generation = generation + 1, resolved_at = :now, "
+                            "resolved_action = 'acknowledge_and_continue', updated_at = :now "
+                            "WHERE block_id = :bid AND status = 'active'"
+                        ),
+                        {"bid": block_id, "now": now},
+                    )
+            max_gen = query_stage_formal_rejection_watermark(
+                connection, run_ref=run_ref
+            )
             payload = {
                 "run_ref": run_ref,
                 "stage": str(run_row.stage),
@@ -9077,7 +9191,71 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 STAGE_REJECTION_LIMIT_ACK_EVENT,
                 payload,
             )
+            connection.execute(
+                text(
+                    "UPDATE agent_runtime_state SET revision = revision + 1 "
+                    "WHERE singleton = 'owner'"
+                )
+            )
         return {"revision": revision, **payload}
+
+    def list_authoritative_blocks(self) -> list[dict[str, object]]:
+        with self._database.read() as connection:
+            return list_active_authoritative_blocks(connection)
+
+    def apply_authoritative_block_action(
+        self,
+        *,
+        idempotency_key: str,
+        action: str,
+        expected_generation: int,
+        block_id: str | None = None,
+        scope_kind: str | None = None,
+        scope_ref: str | None = None,
+        run_ref: str | None = None,
+        target_ref: str | None = None,
+        resource_key: str | None = None,
+        operator_note: str | None = None,
+    ) -> dict[str, object]:
+        return apply_authoritative_block_action(
+            self._database,
+            self._feed,
+            idempotency_key=idempotency_key,
+            action=action,
+            expected_generation=expected_generation,
+            block_id=block_id,
+            scope_kind=scope_kind,
+            scope_ref=scope_ref,
+            run_ref=run_ref,
+            target_ref=target_ref,
+            resource_key=resource_key,
+            operator_note=operator_note,
+        )
+
+    def _persist_stage_rotation_exhausted_block(
+        self, *, run_ref: str, reason_code: str = "stage_rotation_limit_exhausted"
+    ) -> None:
+        now = time.time()
+        max_rot = stage_max_extra_rotations()
+        with self._database.fenced_write() as connection:
+            record_technical_retry_attempt(
+                connection,
+                ledger_key=f"stage_rotation:{run_ref}",
+                ledger_kind="stage_rotation",
+                scope_kind="stage",
+                scope_ref=run_ref,
+                max_retries=max_rot,
+                error_code=reason_code,
+                base_delay_seconds=0.0,
+                block_scope_kind="stage",
+                block_run_ref=run_ref,
+                block_reason="stage_rotation_limit_exhausted",
+                block_allowed_actions=("reset_retry_budget",),
+                block_summary=f"Stage {run_ref} exhausted {max_rot} technical rotations.",
+                block_summary_zh=f"阶段 {run_ref} 技术/故障轮换次数已耗尽（上限 {max_rot} 次）。",
+                block_action_hint_zh="确认运行环境或上游限制恢复后，点击重置轮换预算继续执行。",
+                now=now,
+            )
 
     def record_stage_provider_hard_ceiling(
         self,
@@ -10353,6 +10531,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "repair_hint": repair_hint,
             }
 
+    @_with_stage_rotation_block_persistence
     def _record_stage_provider_correction(
         self,
         *,
@@ -10573,6 +10752,10 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "ON CONFLICT(fence_ref) DO NOTHING"
                 ), {"fence": fence_ref, "operation": safe_operation_ref, "run": run_ref,
                     "attempt": attempt_ref, "now": now})
+            physical_ceiling_correction = provider_exit.get("schema_ref") in {
+                "meta-research/provider-hard-ceiling/v1",
+                "meta-research/provider-native-turn-terminal/v1",
+            }
             replacement = self._replace_fenced_managed_attempt(
                 connection,
                 control,
@@ -10581,6 +10764,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 reuse_operation_refs=False,
                 preserve_native_session=not native_replacement,
                 replacement_reason_code="native_session_unavailable" if native_replacement else "provider_result_correction",
+                charge_technical_rotation=(native_replacement or physical_ceiling_correction),
             )
             connection.execute(
                 text(
@@ -11469,6 +11653,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             "created_at": float(row.created_at),
         }
 
+    @_with_stage_rotation_block_persistence
     def apply_runtime_control(
         self,
         *,
@@ -11752,6 +11937,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         row = self._replace_fenced_managed_attempt(
                             connection, row, now, reuse_checkpoint=True,
                             reuse_operation_refs=False, preserve_native_session=True,
+                            replacement_reason_code="operator_stopped_resume",
                         )
                         self._feed.record(connection, "agent_runtime.paused_bundle_checkpoint_resumed", {
                             "run_ref": row.run_ref, "root_session_ref": row.root_session_ref,
@@ -11779,6 +11965,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                             ),
                             reuse_operation_refs=False if usage_wait or stopped else None,
                             preserve_native_session=True if usage_wait or stopped else None,
+                            replacement_reason_code="operator_stopped_resume" if stopped else "runtime_fence_replaced",
                         )
                     next_status = "suspended" if human_wait_pending else "running"
                     cleanup_status = "none"
@@ -12188,6 +12375,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         reuse_operation_refs: bool | None = None,
         preserve_native_session: bool | None = None,
         replacement_reason_code: str = "runtime_fence_replaced",
+        charge_technical_rotation: bool | None = None,
     ):
         if control.run_kind == "deepfetch":
             run = connection.execute(
@@ -12249,6 +12437,32 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             raise OwnerConflict("runtime_attempt_missing")
         if old_attempt.status not in {"running", "executed"}:
             raise OwnerConflict("runtime_reconciliation_required")
+        should_charge_rotation = (
+            charge_technical_rotation
+            if charge_technical_rotation is not None
+            else (replacement_reason_code in {"runtime_fence_replaced", "native_session_unavailable"})
+        )
+        if (
+            should_charge_rotation
+            and control.status not in {"paused", "suspended"}
+            and control.terminal_reason not in {"codex_operation_stopped", "human_request_wait", "codex_usage_limit"}
+        ):
+            allowed, exhausted, _ = record_technical_retry_attempt(
+                connection,
+                ledger_key=f"stage_rotation:{run.run_ref}",
+                ledger_kind="stage_rotation",
+                scope_kind="stage",
+                scope_ref=str(run.run_ref),
+                max_retries=stage_max_extra_rotations(),
+                error_code=str(control.terminal_reason or replacement_reason_code),
+                base_delay_seconds=0.0,
+                now=now,
+            )
+            if not allowed or exhausted:
+                raise OwnerConflict(
+                    "stage_rotation_limit_exhausted",
+                    {"run_ref": str(run.run_ref), "reason_code": replacement_reason_code},
+                )
         old_invocations = connection.execute(
             text(
                 "SELECT phase, operation_ref FROM "
@@ -12396,7 +12610,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         )
         return SimpleNamespace(
             **{
-                **dict(control._mapping),
+                **(dict(control._mapping) if hasattr(control, "_mapping") else vars(control)),
                 "attempt_ref": attempt_ref,
                 "fence_ref": fence_ref,
             }
@@ -18426,6 +18640,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             expected_stage="bundle",
         )
 
+    @_with_stage_rotation_block_persistence
     def _admit_stage(
         self,
         request: StageRunRequest,
@@ -21951,6 +22166,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     ),
                     {"updated_at": now, "run_ref": run_ref},
                 )
+                mark_stage_blocks_terminated(connection, run_ref=run_ref, now=now)
                 _record_stage_command(
                     connection,
                     idempotency_key,
@@ -26545,7 +26761,7 @@ def _goal_work_disposition_from_intent(
     expected_kind = "stop" if disposition == "cancelled" else "do_not_start"
     row = connection.execute(
         text(
-            "SELECT i.*,r.quest_ref,h.current_revision_ref FROM "
+            "SELECT i.*,r.quest_ref,r.sequence,h.current_revision_ref,h.current_sequence FROM "
             "rg_goal_work_intents i JOIN rg_quest_goal_revisions r ON "
             "r.revision_ref=i.revision_ref JOIN rg_quest_goal_heads h ON "
             "h.quest_ref=r.quest_ref WHERE i.intent_ref=:intent_ref"
@@ -26555,6 +26771,7 @@ def _goal_work_disposition_from_intent(
     if (
         row is None
         or row.decision_kind != expected_kind
+        or int(row.sequence) > int(row.current_sequence)
         or (require_current and row.revision_ref != row.current_revision_ref)
     ):
         raise OwnerConflict("goal_work_intent_obsolete")
@@ -26607,6 +26824,14 @@ def _goal_work_disposition_from_intent(
     fence_ref: str | None = None
     retention_kind: str | None = None
     custody_refs: set[str] = set()
+    if disposition == "not_started" and row.revision_ref != row.current_revision_ref:
+        effective = find_effective_target_revocation(
+            connection,
+            target_ref=target_ref,
+            target_run_ref=target_run_ref,
+        )
+        if effective is None or effective.get("intent_ref") != intent_ref:
+            raise OwnerConflict("goal_work_intent_obsolete")
     if disposition == "cancelled":
         lifecycle = connection.execute(
             text(
@@ -26615,10 +26840,31 @@ def _goal_work_disposition_from_intent(
             ),
             {"target_ref": target_ref},
         ).first()
+        stored_attempt_ref = stored_work.get("attempt_ref")
+        attempt_matched = False
+        if lifecycle is not None:
+            if lifecycle.target_attempt_ref == stored_attempt_ref:
+                attempt_matched = True
+            elif isinstance(stored_attempt_ref, str) and stored_attempt_ref:
+                attempt_matched = (
+                    connection.execute(
+                        text(
+                            "SELECT 1 FROM ar_target_root_handle_history WHERE "
+                            "target_ref=:target_ref AND target_run_ref=:target_run_ref "
+                            "AND execution_attempt_ref=:attempt_ref"
+                        ),
+                        {
+                            "target_ref": target_ref,
+                            "target_run_ref": target_run_ref,
+                            "attempt_ref": stored_attempt_ref,
+                        },
+                    ).first()
+                    is not None
+                )
         if (
             lifecycle is None
             or lifecycle.target_run_ref != target_run_ref
-            or lifecycle.target_attempt_ref != stored_work.get("attempt_ref")
+            or not attempt_matched
             or lifecycle.cancel_ref != terminal_fact_ref
             or lifecycle.cancel_goal_intent_ref != intent_ref
         ):
@@ -31399,39 +31645,13 @@ def _stage_rejection_backoff_state(
     attempt_ref: str | None,
     now: float,
 ) -> tuple[str | None, float | None, int, int]:
-    ack_row = connection.execute(
-        text(
-            "SELECT json_extract(payload_json, '$.acknowledged_up_to_generation') AS ack_gen "
-            "FROM durable_feed WHERE event_type = :event_type "
-            "AND json_extract(payload_json, '$.run_ref') = :run_ref "
-            "ORDER BY revision DESC LIMIT 1"
-        ),
-        {"event_type": STAGE_REJECTION_LIMIT_ACK_EVENT, "run_ref": run_ref},
-    ).first()
-    ack_gen = int(ack_row.ack_gen) if ack_row is not None and ack_row.ack_gen is not None else 0
-    attempt_rows = connection.execute(
-        text(
-            "SELECT generation, attempt_ref, status, closed_at FROM ar_stage_attempts "
-            "WHERE run_ref = :run_ref ORDER BY generation DESC"
-        ),
-        {"run_ref": run_ref},
-    ).all()
-    consecutive_rejections = 0
-    anchor_at: float | None = None
-    for row in attempt_rows:
-        if row.attempt_ref == attempt_ref:
-            continue
-        if row.status != "rejected" or int(row.generation) <= ack_gen:
-            break
-        consecutive_rejections += 1
-        if anchor_at is None and row.closed_at is not None:
-            anchor_at = float(row.closed_at)
-    decision, next_retry_at = evaluate_rejection_backoff(
-        consecutive_rejections=consecutive_rejections,
-        anchor_at=now if anchor_at is None else anchor_at,
+    state = query_stage_formal_rejection_state(
+        connection,
+        run_ref=run_ref,
+        current_attempt_ref=attempt_ref,
         now=now,
     )
-    return decision, next_retry_at, consecutive_rejections, ack_gen
+    return state.decision, state.next_retry_at, state.consecutive_rejections, state.ack_gen
 
 
 def _assert_runtime_control_allows(connection, run_ref: str, fence_ref: str) -> None:

@@ -17,6 +17,7 @@ import {
   type OverviewTargetMetricRow,
 } from "./targetResearchFacts";
 import {
+  findAuthoritativeBlocksForStage,
   findHardBlockAlerts,
   formatSubmissionRevisionBanner,
 } from "./runtimeAlerts";
@@ -378,14 +379,17 @@ export function ResearchBrief({ snapshot, overview, error, rootConversations, on
       && session.question_ref === foreground?.question_ref && session.is_current !== false && spectrumStage(session.stage) === stage && session.status === "failed"
       && (session.kind === "target" ? snapshot.bundle_stage?.target_graph.targets.some(target => target.target_ref === session.target_ref && target.target_run_ref === session.run_ref && target.status === "failed")
         : session.kind === "stage" && projection?.run?.run_ref === session.run_ref));
-  const hardBlock = rootConversations?.context.hardBlock
-    ?? findHardBlockAlerts(rootConversations?.context.checks, foreground, rootConversations?.context.healthAlerts)[0]
-    ?? null;
+  const authBlock = findAuthoritativeBlocksForStage(
+    rootConversations?.context.authoritativeBlocks ?? snapshot.authoritative_blocks,
+    stage,
+  )[0] ?? null;
+  const hardBlock = findHardBlockAlerts(rootConversations?.context.checks, foreground, rootConversations?.context.healthAlerts)[0] ?? null;
   const revisionBanner = formatSubmissionRevisionBanner(rootConversations?.context.submissionRevision);
-  const wait = hardBlock ? `${hardBlock.component_label}受阻：${hardBlock.reason_zh}`
-    : ownRequests.length ? `${ownRequests.length} 项求助待处理`
-      : revisionBanner ? revisionBanner.text
-        : failed ? "有工作受阻" : "";
+  const wait = authBlock ? authBlock.summary_zh
+    : hardBlock ? `${hardBlock.component_label}受阻：${hardBlock.reason_zh}`
+      : ownRequests.length ? `${ownRequests.length} 项求助待处理`
+        : revisionBanner ? revisionBanner.text
+          : failed ? "有工作受阻" : "";
   const finding = latestFinding(data?.findings.cycle ?? []) ?? latestFinding((data?.findings.question ?? []).filter(item => item.question_ref === foreground?.question_ref));
   const confirmed = Boolean(finding && ["affirmed", "supported", "denied", "refuted", "answered"].includes(finding.disposition));
   const [findingOpen, setFindingOpen] = useState(false);
@@ -443,6 +447,11 @@ function currentStageStatus(stage: OverviewStage, snapshot: PublicSnapshot, mode
   const observedControl = model?.context.foreground ?? foreground;
   if (["paused", "suspended"].includes(observedControl?.status ?? "") || observedControl?.grant_status === "suspended") return { state: "paused", label: "已暂停" };
   if (["completed", "closed"].includes(observedControl?.status ?? "")) return { state: "completed", label: "本轮已结束" };
+  const authBlocks = findAuthoritativeBlocksForStage(
+    model?.context.authoritativeBlocks ?? snapshot.authoritative_blocks,
+    stage,
+  );
+  if (authBlocks.length > 0) return { state: "blocked", label: "受阻" };
   const hardBlocks = findHardBlockAlerts(
     model?.context.checks ?? snapshot.readiness.checks,
     { stage, status: observedControl?.status },

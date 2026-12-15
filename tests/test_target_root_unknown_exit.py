@@ -9,6 +9,7 @@ import pytest
 from alembic import command
 from sqlalchemy import text
 
+from meta_research.errors import DomainRejected
 from meta_research.harness_control import HarnessCancellationError
 from meta_research.migration import upgrade_database
 from meta_research.owners.common import OwnerConflict
@@ -47,85 +48,68 @@ def test_stop_without_terminal_proof_publishes_failure_and_preserves_operation(t
         runtime.harnesses._operation_canceller = canceller
         runtime.target_root_lifecycle.request_cancel(handle.target_ref, reason="operator stop")
 
-        assert runtime.target_run_runtime.process_once(handle.target_ref) is True
-        failed = runtime.target_root_lifecycle.query(handle.target_ref)
-        assert failed.status == "failed"
-        assert failed.cancelled_at is None
-        assert failed.completion_ref is None
-        assert failed.cancel_reason == "operator stop"
-        assert failed.root_session_ref == initial.root_session_ref
+        assert runtime.target_run_runtime.process_once(handle.target_ref) is False
+        still_running = runtime.target_root_lifecycle.query(handle.target_ref)
+        assert still_running.status == "running"
+        assert still_running.cancel_ref is not None
+        assert still_running.cancelled_at is None
+        assert still_running.completion_ref is None
+        assert still_running.cancel_reason == "operator stop"
+        assert still_running.root_session_ref == initial.root_session_ref
         assert runtime.target_root_lifecycle.request_cancel(
-            handle.target_ref, reason="operator stop") == failed
+            handle.target_ref, reason="operator stop") == still_running
         assert runtime.target_run_runtime.process_once(handle.target_ref) is False
         assert canceller.calls == 1
+        assert runtime.target_run_runtime.has_pending_cancel(handle.target_ref) is False
+        # Unlocking via operator action re-enables cancellation retry.
+        blocks_before = runtime.owners.agent_runtime.list_authoritative_blocks()
+        missing_proof_block = next(
+            b for b in blocks_before
+            if b["target_ref"] == handle.target_ref
+            and b["block_reason"] == "provider_terminal_proof_missing"
+        )
+        runtime.owners.agent_runtime.apply_authoritative_block_action(
+            idempotency_key="unlock-missing-proof-retry",
+            action="confirm_process_closed_and_retry_cancel",
+            expected_generation=int(missing_proof_block["generation"]),
+            block_id=str(missing_proof_block["block_id"]),
+        )
+        assert runtime.target_run_runtime.has_pending_cancel(handle.target_ref) is True
+        assert runtime.target_run_runtime.process_once(handle.target_ref) is False
+        assert canceller.calls == 2
         status = runtime.target_run_runtime.query_status(handle.target_ref)
-        assert (status.phase, status.pending_code) == ("failed", "provider_terminal_proof_missing")
+        assert (status.phase, status.pending_code, status.operator_required) == (
+            "cancel_pending",
+            "provider_terminal_proof_missing",
+            True,
+        )
 
         operation = owner.latest_operation(handle.target_run_ref)
         assert operation.operation_ref == operation_ref
         assert operation.status == "unknown_outcome"
         assert operation.outcome_code == "provider_terminal_proof_missing"
-        assert not runtime.harnesses.external_mcp_scope_is_current(old_token)
-        with pytest.raises(AgentRuntimeHarnessError, match="target_root_lifecycle_unavailable"):
-            owner.begin_reconciliation(operation_ref)
-        with pytest.raises(AgentRuntimeHarnessError, match="target_root_lifecycle_unavailable"):
-            owner.start_operation(run_ref=handle.target_run_ref, operation_ref="unsafe-new-operation",
-                                  generation=2, invocation_hash="b" * 64, resume=False)
-        assert handle.target_ref not in runtime.owners.agent_runtime.list_target_root_work_refs()
+        # Ticket #03 AC4: cancel missing terminal proof must NOT fabricate TechnicalBlocker or Bundle Inbox entries;
+        # it opens a HUMAN_INTERVENE authoritative block and preserves cancel_ref.
+        assert runtime.harnesses.external_mcp_scope_is_current(old_token)
+        assert runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref) is None
+        blocks = runtime.owners.agent_runtime.list_authoritative_blocks()
+        assert any(
+            b["target_ref"] == handle.target_ref
+            and b["block_reason"] == "provider_terminal_proof_missing"
+            and "confirm_process_closed_and_retry_cancel" in (b.get("allowed_actions") or [])
+            for b in blocks
+        )
         with runtime._database.read() as connection:
             assert connection.execute(text("SELECT completed_at FROM ar_harness_provider_operations "
                 "WHERE operation_ref=:operation"), {"operation": operation_ref}).scalar_one() is None
-            assert connection.execute(text("SELECT count(*) FROM ar_mcp_channel_grants "
-                "WHERE run_ref=:run AND status='current'"), {"run": handle.target_run_ref}).scalar_one() == 0
-            notice_ref = connection.execute(text("SELECT notice_ref FROM ar_target_work_notices "
-                "WHERE target_ref=:target"), {"target": handle.target_ref}).scalar_one()
-            assert connection.execute(text("SELECT count(*) FROM ar_bundle_inbox_entries "
-                "WHERE notice_ref=:notice"), {"notice": notice_ref}).scalar_one() == 1
+            assert connection.execute(text("SELECT count(*) FROM ar_target_work_notices "
+                "WHERE target_ref=:target"), {"target": handle.target_ref}).scalar_one() == 0
+            assert connection.execute(text("SELECT count(*) FROM ar_bundle_inbox_entries")).scalar_one() == 0
             assert connection.execute(text("SELECT count(*) FROM ar_target_root_completions "
                 "WHERE target_ref=:target"), {"target": handle.target_ref}).scalar_one() == 0
-        notice = runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref)
-        assert notice.kind == "coordination_required"
-        assert notice.compact_reason == "provider_terminal_proof_missing"
-        assert operation_ref in notice.pending_obligation_refs
-        handoff = runtime.owners.agent_runtime.read_target_run_handoff(notice.handoff_manifest_ref)
-        assert handoff.terminal.reason == "provider_terminal_proof_missing"
-        assert handoff.stop_decisions == ()
-        assert not handoff.terminal.recovery_ready
-        assert runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref) == failed
-
-        # The real Bundle consumer reopens native authority, acknowledges the
-        # notice and surfaces its outstanding operation instead of waiting on it.
-        with runtime._database.read() as connection:
-            stage = connection.execute(text(
-                "SELECT s.* FROM ar_stage_runs s JOIN ar_bundle_inbox_entries e "
-                "ON e.run_ref=s.run_ref WHERE e.notice_ref=:notice"
-            ), {"notice": notice_ref}).one()
-            cycle_ref = str(stage.cycle_ref)
-            scope = {"run_ref": stage.run_ref, "attempt_ref": stage.current_attempt_ref,
-                     "fence_ref": stage.current_fence_ref}
-            assert cycle_ref in _cycle_dependencies(connection, (cycle_ref,))
-            quest_ref = connection.execute(text(
-                "SELECT quest_ref FROM ar_target_launches WHERE target_ref=:target"
-            ), {"target": handle.target_ref}).scalar_one()
-            author = ResearchRoot("target", handle.target_run_ref, handle.execution_attempt_ref,
-                                  handle.root_session_ref, handle.execution_fence_ref,
-                                  admission.run.capability_binding_hash, operation_ref)
-            with pytest.raises(OwnerConflict, match="goal_author_work_unbound"):
-                runtime.owners.research_graph._quest_goal_work_in_transaction(
-                    connection, quest_ref=quest_ref, author=author)
-        agent_runtime = runtime.owners.agent_runtime
-        batch = agent_runtime.read_bundle_inbox(**scope)
-        assert batch.notices == (notice,)
-        checkpoint = agent_runtime.acknowledge_bundle_inbox(
-            **scope, batch=batch, idempotency_key="issue-296-consume-native-interruption")
-        assert checkpoint.cursor == batch.next_cursor
-        assert agent_runtime.read_bundle_inbox(**scope).notices == ()
-        current = runtime.bundle_stage.query_current()
-        target = next(item for item in current["target_graph"]["targets"]
-                      if item["target_ref"] == handle.target_ref)
-        assert target["status"] == "blocked"
-        assert target["blocker"]["compact_reason"] == "provider_terminal_proof_missing"
-        assert target["blocker"]["pending_obligation_refs"] == [operation_ref]
+        with pytest.raises(DomainRejected) as exc_info:
+            runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+        assert exc_info.value.code == "precondition.failed"
     finally:
         runtime.close()
 
@@ -141,29 +125,17 @@ def test_unknown_failure_publication_rolls_back_and_can_retry(tmp_path: Path, mo
                                        durable_outcome="unknown",
                                        expected_running_run_ref=handle.target_run_ref)
         runtime.target_root_lifecycle.request_cancel(handle.target_ref, reason="stop unknown")
-        feed = runtime.owners.agent_runtime._feed
-        record = feed.record
-
-        def crash_before_commit(connection, event, payload):
-            if event == "agent_runtime.target_root_failed":
-                raise RuntimeError("simulated crash before commit")
-            return record(connection, event, payload)
-
-        monkeypatch.setattr(feed, "record", crash_before_commit)
-        with pytest.raises(RuntimeError, match="simulated crash"):
+        with pytest.raises(DomainRejected) as exc_info:
             runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+        assert exc_info.value.code == "precondition.failed"
         assert runtime.target_root_lifecycle.query(handle.target_ref).status == "running"
         assert runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref) is None
         frontier = runtime.owners.agent_runtime.query_target_frontier_entry(handle.target_ref)
         assert frontier.state == "running"
-        monkeypatch.setattr(feed, "record", record)
-        failed = runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
-        assert failed.status == "failed"
-        assert runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref) == failed
         with runtime._database.read() as connection:
             assert connection.execute(text(
                 "SELECT count(*) FROM ar_target_work_notices WHERE target_ref=:target"
-            ), {"target": handle.target_ref}).scalar_one() == 1
+            ), {"target": handle.target_ref}).scalar_one() == 0
         assert owner.latest_operation(handle.target_run_ref).operation_ref == operation_ref
         assert owner.latest_operation(handle.target_run_ref).status == "unknown_outcome"
     finally:
@@ -176,11 +148,13 @@ def test_unknown_failure_requires_cancel_intent_and_original_operation_diagnosti
         owner = runtime.owners.agent_runtime.harness_runs
         owner.start_operation(run_ref=handle.target_run_ref, operation_ref="issue-296-no-proof",
                               generation=1, invocation_hash="d" * 64, resume=False)
-        with pytest.raises(OwnerConflict, match="target_root_unknown_failure_invalid"):
+        with pytest.raises(DomainRejected) as exc_before:
             runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+        assert exc_before.value.code == "precondition.failed"
         runtime.target_root_lifecycle.request_cancel(handle.target_ref)
-        with pytest.raises(OwnerConflict, match="target_root_unknown_failure_invalid"):
+        with pytest.raises(DomainRejected) as exc_after:
             runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+        assert exc_after.value.code == "precondition.failed"
         assert runtime.target_root_lifecycle.query(handle.target_ref).status == "running"
         assert runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref) is None
     finally:
@@ -253,7 +227,9 @@ def test_unknown_failure_migration_preserves_existing_root_records(tmp_path: Pat
         owner.record_operation_failure("issue-296-upgraded-operation", "provider_terminal_proof_missing",
                                        durable_outcome="unknown",
                                        expected_running_run_ref=handle.target_run_ref)
-        assert runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref).status == "failed"
+        with pytest.raises(DomainRejected) as exc_info:
+            runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+        assert exc_info.value.code == "precondition.failed"
     finally:
         runtime.close()
 
@@ -302,10 +278,10 @@ def test_late_signed_receipt_settles_original_operation_without_erasing_failed_h
             owner.record_operation_failure(operation_ref, "provider_terminal_proof_missing",
                 durable_outcome="unknown", expected_running_run_ref=handle.target_run_ref)
         runtime.target_root_lifecycle.request_cancel(handle.target_ref, reason="stop unknown")
-        failed = runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
         agent_runtime = runtime.owners.agent_runtime
-        notice = agent_runtime.query_target_work_notice(handle.target_ref)
-        original_handoff = agent_runtime.read_target_run_handoff(notice.handoff_manifest_ref)
+        with pytest.raises(DomainRejected) as exc_info:
+            runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+        assert exc_info.value.code == "precondition.failed"
 
         assert native["returncode"] == 23
         assert native["process_tree"]["state"] == "closed"
@@ -316,8 +292,16 @@ def test_late_signed_receipt_settles_original_operation_without_erasing_failed_h
             "termination_reason": native["termination_reason"], "provider_returncode": native["returncode"],
         }
         if consumer == "owner":
+            runtime.harnesses._adapters["codex"] = CodexHarnessAdapter(
+                transport_root, runner=transport)
             write_transport_envelope(binding_path, binding, key)
-            reconciled = owner.reconcile_failed_target_operation(operation_ref, receipt)
+            assert runtime.target_run_runtime.process_once(handle.target_ref) is True
+            reconciled = owner.latest_operation(handle.target_run_ref)
+            assert (reconciled.operation_ref, reconciled.status, reconciled.outcome_code) == (
+                operation_ref, "failed", "provider_terminal_reconciled")
+            assert owner.query_profile(handle.target_run_ref)["provider_transport_receipts"] == [
+                {"provider_operation_ref": operation_ref, **receipt}]
+            assert runtime.target_root_lifecycle.query(handle.target_ref).status == "cancelled"
         else:
             from meta_research.harness import _harness_runtime_effect
             from meta_research.runtime_protection import RuntimeEffectIdentity, RuntimeProtectionUnavailable
@@ -367,14 +351,15 @@ def test_late_signed_receipt_settles_original_operation_without_erasing_failed_h
 
                     await wait_until(lambda: runtime.target_run_runtime.query_status(handle.target_ref) is not None)
                     status = runtime.target_run_runtime.query_status(handle.target_ref)
-                    assert (status.phase, status.pending_code) == ("failed", "provider_terminal_proof_missing")
+                    assert (status.phase, status.pending_code) == ("cancel_pending", "provider_terminal_proof_missing")
                     assert owner.latest_operation(handle.target_run_ref).status == "unknown_outcome"
                     assert health.status == "ready"
                     # A subsequent existing-daemon sweep finds only this exact
-                    # receipt. It must never open another native root turn.
+                    # receipt and settles cancel without launching another provider turn.
                     write_transport_envelope(binding_path, binding, key)
                     await wait_until(lambda: owner.latest_operation(handle.target_run_ref).outcome_code
                                      == "provider_terminal_reconciled")
+                    await wait_until(lambda: runtime.target_root_lifecycle.query(handle.target_ref).status == "cancelled")
                     await wait_until(lambda: not agent_runtime.list_target_root_reconciliation_refs())
                     await wait_until(lambda: health.status == "ready")
                     assert health.status == "ready"
@@ -395,16 +380,11 @@ def test_late_signed_receipt_settles_original_operation_without_erasing_failed_h
 
             asyncio.run(observe_then_reconcile())
             reconciled = owner.latest_operation(handle.target_run_ref)
-        assert (reconciled.operation_ref, reconciled.status, reconciled.outcome_code) == (
-            operation_ref, "failed", "provider_terminal_reconciled")
-        assert owner.reconcile_failed_target_operation(operation_ref, receipt) == reconciled
-        assert owner.query_profile(handle.target_run_ref)["provider_transport_receipts"] == [
-            {"provider_operation_ref": operation_ref, **receipt}]
-        assert runtime.target_root_lifecycle.query(handle.target_ref) == failed
-        assert runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref) == failed
-        assert agent_runtime.read_target_run_handoff(notice.handoff_manifest_ref) == original_handoff
-        assert agent_runtime.query_target_work_notice(handle.target_ref) == notice
-        assert handle.target_ref not in agent_runtime.list_target_root_work_refs()
+            assert (reconciled.operation_ref, reconciled.status, reconciled.outcome_code) == (
+                operation_ref, "failed", "provider_terminal_reconciled")
+            assert owner.query_profile(handle.target_run_ref)["provider_transport_receipts"] == [
+                {"provider_operation_ref": operation_ref, **receipt}]
+        assert agent_runtime.query_target_work_notice(handle.target_ref) is None
         assert launches.read_text().splitlines() == ["launched"]
     finally:
         if process is not None and process.poll() is None:

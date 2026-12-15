@@ -36,6 +36,7 @@ from meta_research.target_execution_contract import (
     validate_target_result_tree,
 )
 from meta_research.database import Database, raise_for_sqlite_integrity_error
+from meta_research.errors import DomainRejected
 from meta_research.owners.asset_lifecycle import assert_asset_payload_usable
 from meta_research.research_notes import (
     FINAL_STATEMENT_PATH, research_note_metadata, research_note_metadata_from_path,
@@ -149,6 +150,15 @@ class TargetRootResultDocument:
         }
 
 
+def _file_generation_tuple(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (
+        int(info.st_dev),
+        int(info.st_ino),
+        int(info.st_size),
+        int(info.st_mtime_ns),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _ResultCapturePlan:
     """Invocation-local plan, bound to the one safely read immutable result."""
@@ -158,6 +168,7 @@ class _ResultCapturePlan:
     raw: bytes
     raw_hash: str
     physical: tuple[TargetCompletionArtifact, ...]
+    result_file_generation: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1128,7 +1139,7 @@ class TargetRunFinalizer:
                     evidence=evidence,
                 )
             )
-        except OwnerConflict:
+        except (OwnerConflict, DomainRejected):
             raise
         except Exception as error:
             raise OwnerConflict("target_root_completion_evidence_invalid") from error
@@ -1197,7 +1208,28 @@ class TargetRunFinalizer:
 
         if handoff is None:
             try:
-                pinned_workspace = self._resolve_workspace(handle)
+                try:
+                    pinned_workspace = self._resolve_workspace(handle)
+                except OwnerConflict as workspace_error:
+                    if workspace_error.code == "target_run_workspace_unavailable":
+                        history_query = getattr(
+                            self._lifecycle, "query_handle_history", None
+                        )
+                        history = (
+                            history_query(handle.target_ref)
+                            if callable(history_query)
+                            else None
+                        )
+                        if (
+                            history is not None
+                            and getattr(history, "handle_history", None)
+                            and handle in history.handle_history[:-1]
+                        ):
+                            raise DomainRejected(
+                                "fence.stale",
+                                message="Target work handle superseded by newer generation.",
+                            ) from workspace_error
+                    raise
                 if evidence.workspace_ref != pinned_workspace.workspace_ref:
                     raise OwnerConflict(
                         "target_root_completion_evidence_invalid"
@@ -1230,7 +1262,7 @@ class TargetRunFinalizer:
                     require_implementation=not capture_plan.result.is_semantic_barrier,
                 )
                 canonical_json(projection_plain_value(handoff))
-            except OwnerConflict:
+            except (OwnerConflict, DomainRejected):
                 if pinned_workspace is not None:
                     os.close(pinned_workspace.descriptor)
                 raise
@@ -1268,6 +1300,27 @@ class TargetRunFinalizer:
                         retained_completion=completion,
                         capture_plan=capture_plan,
                     )
+                    if capture_plan is not None:
+                        expected_gen = getattr(capture_plan, "result_file_generation", None)
+                        if expected_gen is not None:
+                            try:
+                                res_desc, res_info = _open_workspace_artifact(
+                                    pinned_workspace.descriptor, "outputs/result.json"
+                                )
+                            except OwnerConflict as error:
+                                raise DomainRejected(
+                                    "fence.stale",
+                                    message="Workspace outputs/result.json missing or replaced mid-finalization.",
+                                ) from error
+                            try:
+                                current_gen = _file_generation_tuple(res_info)
+                            finally:
+                                os.close(res_desc)
+                            if current_gen != expected_gen:
+                                raise DomainRejected(
+                                    "fence.stale",
+                                    message="Workspace outputs/result.json generation changed mid-finalization.",
+                                )
                 except DeclaredCandidateIssue as error:
                     if completion is not None:
                         raise OwnerConflict("target_root_artifact_integrity_invalid") from error
@@ -1857,6 +1910,13 @@ def _declared_target_completion_candidate(*, handle, evidence, root_descriptor):
         result_document_path='outputs/result.json',
         summary='System-bound invalid Target declaration; final_text_sha256=' + evidence.final_text_sha256 + '.')
     try:
+        gen_desc, gen_info = _open_workspace_artifact(root_descriptor, 'outputs/result.json')
+    except OwnerConflict:
+        result_file_generation = None
+    else:
+        os.close(gen_desc)
+        result_file_generation = _file_generation_tuple(gen_info)
+    try:
         raw = _read_result_draft_bytes(root_descriptor)
         try:
             result = _decode_result_document_bytes(raw)
@@ -1877,7 +1937,8 @@ def _declared_target_completion_candidate(*, handle, evidence, root_descriptor):
         return DeclaredCandidate(handoff, _ResultCapturePlan(
             handoff=handoff, result=result, raw=raw,
             raw_hash=hashlib.sha256(raw).hexdigest(),
-            physical=_physical_capture_declarations(handoff.artifacts)))
+            physical=_physical_capture_declarations(handoff.artifacts),
+            result_file_generation=result_file_generation))
     except DeclaredCandidateIssue as issue:
         return InvalidDeclaredCandidate(fallback, issue)
 

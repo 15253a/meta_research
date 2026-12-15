@@ -1011,7 +1011,7 @@ def test_s1a_unpark_hook_wakes_parked_worker_and_readiness_surfaces_parked_warni
             # Unpark via wake hook -> must wake IMMEDIATELY (not wait 60s!)
             fail_flag[0] = False
             started = time.monotonic()
-            health.wake()
+            health.wake(clear_parked=True, clear_backoff=True)
             await asyncio.wait_for(resumed_event.wait(), timeout=2.0)
             assert (time.monotonic() - started) < 2.0
             assert health.parked is False

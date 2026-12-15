@@ -550,6 +550,7 @@ def _run_bridge_with_short_retry(
     passthrough_exec: bool = False,
     schema_path: Path | None = None,
     last_message_path: Path | None = None,
+    max_reconnect_retries: int | None = 24,
 ) -> subprocess.CompletedProcess[str]:
     cli_args = [
         "native_codex_bridge",
@@ -565,9 +566,15 @@ def _run_bridge_with_short_retry(
     if passthrough_exec:
         cli_args.append("--passthrough-exec")
     cli_args.append("-")
+    retry_override = (
+        f"b.MAX_RECONNECT_RETRY_ATTEMPTS = {int(max_reconnect_retries)}; "
+        if max_reconnect_retries is not None
+        else ""
+    )
     script = (
         "import sys, meta_research.native_codex_bridge as b; "
         "b.DEFAULT_RECONNECT_RETRY_SECONDS = 0.15; "
+        f"{retry_override}"
         f"sys.argv = {cli_args!r}; "
         "raise SystemExit(b.main())"
     )
@@ -588,6 +595,7 @@ def test_native_codex_bridge_app_server_30s_reconnect_retry_and_guards(
     if os.name != "posix":
         pytest.skip("The production durable provider process boundary runs on Linux")
     assert native_codex_bridge.DEFAULT_RECONNECT_RETRY_SECONDS == 30.0
+    assert native_codex_bridge.MAX_RECONNECT_RETRY_ATTEMPTS == 0
 
     server = tmp_path / f"codex-{mode}"
     server.write_text("#!" + sys.executable + "\n" + _APP_SERVER_SCRIPT, encoding="utf-8")

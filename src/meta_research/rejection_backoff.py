@@ -31,11 +31,12 @@ def evaluate_rejection_backoff(
     if consecutive_rejections >= max_consecutive:
         return "limit_reached", None
     if consecutive_rejections >= backoff_after and base_seconds > 0.0:
+        effective_anchor = min(float(anchor_at), float(now))
         delay = min(
             base_seconds * (2 ** min(consecutive_rejections - backoff_after, 30)),
             max_seconds,
         )
-        next_retry_at = anchor_at + delay
+        next_retry_at = min(effective_anchor + delay, float(now) + max_seconds)
         if now < next_retry_at:
             return "backoff_pending", next_retry_at
     return None, None

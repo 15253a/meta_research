@@ -2144,7 +2144,7 @@ class HarnessRuntime:
         self._require_target_request(request_ref)
         try:
             record = self._owner.query_run(request_ref)
-            if record is None or not self._owner.target_run_failed(record.run_ref):
+            if record is None or not self._owner.target_run_reconcilable(record.run_ref):
                 raise HarnessAdmissionError("target_root_failed_reconciliation_required")
             operation = self._owner.latest_operation(record.run_ref)
             if operation is None:

@@ -11,12 +11,20 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import time
 from typing import Protocol
 
+from sqlalchemy import text
+
 from meta_research.database import Database
+from meta_research.execution_ledgers import (
+    find_effective_target_revocation,
+    upsert_authoritative_block,
+)
 from meta_research.rejection_backoff import evaluate_rejection_backoff
+from meta_research.streaming_provider_supervisor import check_same_boot_closure_unproven
 from meta_research.codex_runtime import DEFAULT_STAGE_MODEL
 from meta_research.runtime_conditions import selected_stage_model
 from meta_research.context_presentation import STAGE_CONTEXT_DELIVERY_GUIDANCE
@@ -30,6 +38,7 @@ from meta_research.target_execution_contract import (
     target_execution_context, target_execution_skill_text,
 )
 from meta_research.harness import HarnessAdmissionError, HarnessRuntime
+from meta_research.harness_control import HarnessCancellationError
 from meta_research.resource_preparation import resource_preparation
 from meta_research.root_capabilities import root_capability_profile
 from meta_research.owners.agent_runtime import AgentRuntimeInterface
@@ -106,7 +115,14 @@ class TargetRunRuntime:
         native_cleanup=None,
     ) -> None:
         self._agent_runtime = agent_runtime
-        self._database = database
+        self._database = (
+            database
+            if database is not None
+            else (
+                getattr(target_root_lifecycle, "_database", None)
+                or getattr(agent_runtime, "_database", None)
+            )
+        )
         self._root_workspaces = root_workspaces
         self._advancement_engine = advancement_engine
         self._protected_storage_roots = protected_storage_roots
@@ -141,11 +157,30 @@ class TargetRunRuntime:
         """Expose only the mechanical wake bit, never the operator's reason."""
 
         lifecycle = self._target_root_lifecycle.query(target_ref)
-        return bool(
+        if not (
             lifecycle is not None
             and lifecycle.status == "running"
             and getattr(lifecycle, "cancel_ref", None) is not None
-        )
+        ):
+            return False
+        if self._is_missing_terminal_proof_block_active(target_ref):
+            return False
+        return True
+
+    def _is_missing_terminal_proof_block_active(self, target_ref: str) -> bool:
+        if self._database is None:
+            return False
+        with self._database.read() as connection:
+            return (
+                connection.execute(
+                    text(
+                        "SELECT 1 FROM ar_authoritative_blocks "
+                        "WHERE block_id = :bid AND status = 'active'"
+                    ),
+                    {"bid": f"target:{target_ref}:provider_terminal_proof_missing"},
+                ).first()
+                is not None
+            )
 
     @resource_preparation
     def process_once(self, target_ref: str) -> bool:
@@ -177,6 +212,108 @@ class TargetRunRuntime:
                 return False
             self._set_status(target_ref, "failed", "provider_terminal_reconciled")
             return True
+        if (
+            lifecycle is not None
+            and lifecycle.status == "running"
+            and getattr(lifecycle, "cancel_ref", None) is not None
+        ):
+            harness = self._target_agent.query_target_harness_admission(target_ref)
+            if harness is not None:
+                harnesses_owner = getattr(self._harnesses, "_owner", None)
+                latest_op = (
+                    harnesses_owner.latest_operation(launch.target_run_ref)
+                    if harnesses_owner is not None
+                    else None
+                )
+                if latest_op is not None and (
+                    latest_op.status == "unknown_outcome"
+                    or (
+                        latest_op.status == "failed"
+                        and latest_op.outcome_code == "provider_terminal_reconciled"
+                    )
+                ):
+                    try:
+                        settled = self._harnesses.reconcile_failed_target_operation(
+                            harness.harness_request_ref
+                        )
+                    except HarnessAdmissionError as rec_error:
+                        if rec_error.code != "provider_terminal_proof_missing":
+                            self._set_status(
+                                target_ref,
+                                "cancel_pending",
+                                rec_error.code,
+                                next_retry_at=rec_error.next_retry_at,
+                            )
+                            return False
+                        if self._harnesses._operation_canceller is None:
+                            self._record_missing_terminal_proof_block(
+                                target_ref=target_ref,
+                                run_ref=launch.target_run_ref,
+                                cancel_ref=getattr(lifecycle, "cancel_ref", None),
+                            )
+                            return False
+                    else:
+                        if settled.status != "unknown_outcome":
+                            return self._complete_cancelled_target(
+                                target_ref=target_ref,
+                            )
+                        if self._harnesses._operation_canceller is None:
+                            self._record_missing_terminal_proof_block(
+                                target_ref=target_ref,
+                                run_ref=launch.target_run_ref,
+                                cancel_ref=getattr(lifecycle, "cancel_ref", None),
+                            )
+                            return False
+                if self._is_missing_terminal_proof_block_active(target_ref):
+                    self._set_status(
+                        target_ref,
+                        "cancel_pending",
+                        "provider_terminal_proof_missing",
+                        operator_required=True,
+                    )
+                    return False
+                try:
+                    acknowledged = self._harnesses.cancel_target_root(
+                        harness.harness_request_ref
+                    )
+                except (HarnessAdmissionError, HarnessCancellationError) as error:
+                    if error.code == "provider_terminal_proof_missing":
+                        self._record_missing_terminal_proof_block(
+                            target_ref=target_ref,
+                            run_ref=launch.target_run_ref,
+                            cancel_ref=getattr(lifecycle, "cancel_ref", None),
+                        )
+                        return False
+                    self._set_status(
+                        target_ref,
+                        "cancel_pending",
+                        error.code,
+                        next_retry_at=getattr(error, "next_retry_at", None),
+                    )
+                    return False
+                if not acknowledged:
+                    self._set_status(target_ref, "cancel_pending")
+                    return False
+                return self._complete_cancelled_target(target_ref=target_ref)
+        # Defense 1: Lightweight read-only revocation precheck before admission/activation/turn
+        if self._database is not None and not (
+            lifecycle is not None
+            and lifecycle.status == "running"
+            and getattr(lifecycle, "cancel_ref", None) is not None
+        ):
+            with self._database.read() as connection:
+                revocation = find_effective_target_revocation(
+                    connection,
+                    target_ref=target_ref,
+                    target_run_ref=launch.target_run_ref,
+                )
+            if revocation is not None:
+                self._set_status(
+                    target_ref,
+                    "blocked_by_goal",
+                    "target_admission_blocked_by_goal",
+                )
+                return False
         # Receipt verification also consumes the installed capability identity.
         # Prepare it once before those reads and reuse it through this wake.
         try:
@@ -258,40 +395,6 @@ class TargetRunRuntime:
             # next receipt-only sweep performs reconciliation above.
             self._set_status(target_ref, "failed", "provider_terminal_proof_missing")
             return False
-        if (
-            lifecycle is not None
-            and lifecycle.status == "running"
-            and getattr(lifecycle, "cancel_ref", None) is not None
-        ):
-            # Operator cancellation bypasses provider/channel retry policy.
-            # A terminal failed operation is already drained, so Harness can
-            # acknowledge it without recovering or invoking the provider.
-            try:
-                acknowledged = self._harnesses.cancel_target_root(
-                    harness.harness_request_ref
-                )
-            except HarnessAdmissionError as error:
-                if error.code == "provider_terminal_proof_missing":
-                    self._target_root_lifecycle.mark_failed_unknown(target_ref=target_ref)
-                    self._set_status(target_ref, "failed", error.code)
-                    return True
-                self._set_status(
-                    target_ref,
-                    "cancel_pending",
-                    error.code,
-                    next_retry_at=error.next_retry_at,
-                )
-                return False
-            if not acknowledged:
-                self._set_status(target_ref, "cancel_pending")
-                return False
-            cancelled = self._target_root_lifecycle.mark_cancelled(
-                target_ref=target_ref
-            )
-            if cancelled.status != "cancelled":
-                raise OwnerConflict("target_root_cancel_integrity_invalid")
-            self._set_status(target_ref, "cancelled")
-            return True
 
         if getattr(harness, "status", None) == "suspended":
             # The issuing Owner parks a root while its HumanRequest is open.
@@ -519,6 +622,71 @@ class TargetRunRuntime:
             )
             self._set_status(target_ref, "root_activated")
             return True
+        if workspace is not None and self._database is not None:
+            target_ws_fn = getattr(self._target_agent, "target_workspace_path", None)
+            ws_dir = (
+                target_ws_fn(workspace.workspace_ref)
+                if callable(target_ws_fn)
+                else None
+            )
+            if ws_dir is not None:
+                for req_file in _iter_target_supervisor_request_paths(
+                    Path(ws_dir),
+                    self._harnesses,
+                    target_ref,
+                    database=self._database,
+                    target_run_ref=handle.target_run_ref,
+                ):
+                    unproven = check_same_boot_closure_unproven(req_file)
+                    if unproven is not None:
+                        block_id = f"target:{target_ref}:same_boot_process_tree_closure_unproven"
+                        op_name = req_file.parent.name
+                        with self._database.read() as connection:
+                            existing_block = connection.execute(
+                                text(
+                                    "SELECT status, details_json FROM ar_authoritative_blocks WHERE block_id = :bid"
+                                ),
+                                {"bid": block_id},
+                            ).first()
+                        resolved_for_op = False
+                        active_for_op = False
+                        if existing_block is not None and existing_block.details_json:
+                            try:
+                                parsed_details = json.loads(str(existing_block.details_json))
+                            except (TypeError, ValueError):
+                                parsed_details = None
+                            if isinstance(parsed_details, dict) and parsed_details.get("operation_dir") == op_name:
+                                resolved_for_op = existing_block.status == "resolved"
+                                active_for_op = existing_block.status == "active"
+                        if resolved_for_op:
+                            continue
+                        if not active_for_op:
+                            with self._database.fenced_write() as connection:
+                                upsert_authoritative_block(
+                                    connection,
+                                    block_id=block_id,
+                                    scope_kind="target",
+                                    scope_ref=target_ref,
+                                    run_ref=handle.target_run_ref,
+                                    target_ref=target_ref,
+                                    block_reason="same_boot_process_tree_closure_unproven",
+                                    allowed_actions=("confirm_process_closed_and_resume",),
+                                    summary=f"Target {target_ref} workspace reuse blocked: same-boot process tree closure unproven.",
+                                    summary_zh=f"子课题工位 {target_ref} 同开机周期内旧进程树未证实关闭，已禁止复用原工位。",
+                                    action_hint_zh="确认宿主机残留进程已终止后，点击确认关闭并恢复。",
+                                    details={
+                                        "host": unproven.get("host"),
+                                        "closure_state": unproven.get("closure_state"),
+                                        "operation_dir": op_name,
+                                    },
+                                )
+                        self._set_status(
+                            target_ref,
+                            "workspace_blocked",
+                            "same_boot_process_tree_closure_unproven",
+                            operator_required=True,
+                        )
+                        return False
         completion = self._harnesses.query_target_root_completion_evidence(target_ref)
         if completion is not None:
             revision = self._finalize(handle=handle, evidence=completion)
@@ -1013,6 +1181,156 @@ class TargetRunRuntime:
             correlation_ref=correlation_ref,
             upstream_classification=upstream_classification,
         )
+
+    def _record_missing_terminal_proof_block(
+        self,
+        *,
+        target_ref: str,
+        run_ref: str,
+        cancel_ref: str | None,
+    ) -> None:
+        if self._database is not None and not self._is_missing_terminal_proof_block_active(target_ref):
+            with self._database.fenced_write() as connection:
+                upsert_authoritative_block(
+                    connection,
+                    block_id=f"target:{target_ref}:provider_terminal_proof_missing",
+                    scope_kind="target",
+                    scope_ref=target_ref,
+                    run_ref=run_ref,
+                    target_ref=target_ref,
+                    block_reason="provider_terminal_proof_missing",
+                    allowed_actions=("confirm_process_closed_and_retry_cancel",),
+                    summary=f"Target {target_ref} cancel aborted without terminal process proof; manual check required.",
+                    summary_zh=f"子课题工位 {target_ref} 停止取消时缺少进程终话证明，请人工确认进程关闭。",
+                    action_hint_zh="确认宿主机上对应子进程已全部终止后，点击确认并重试取消。",
+                    details={
+                        "target_run_ref": run_ref,
+                        "cancel_ref": cancel_ref,
+                    },
+                )
+        self._set_status(
+            target_ref,
+            "cancel_pending",
+            "provider_terminal_proof_missing",
+            operator_required=True,
+        )
+
+    def _complete_cancelled_target(self, *, target_ref: str) -> bool:
+        cancelled = self._target_root_lifecycle.mark_cancelled(target_ref=target_ref)
+        if cancelled.status != "cancelled":
+            raise OwnerConflict("target_root_cancel_integrity_invalid")
+        if self._database is not None:
+            now = time.time()
+            with self._database.fenced_write() as connection:
+                connection.execute(
+                    text(
+                        "UPDATE ar_authoritative_blocks "
+                        "SET status = 'resolved', resolved_at = :now, "
+                        "resolved_action = 'late_receipt_reconciled', updated_at = :now "
+                        "WHERE block_id = :bid AND status = 'active'"
+                    ),
+                    {
+                        "bid": f"target:{target_ref}:provider_terminal_proof_missing",
+                        "now": now,
+                    },
+                )
+        self._set_status(target_ref, "cancelled")
+        return True
+
+
+def _iter_target_supervisor_request_paths(
+    workspace_path: Path,
+    harnesses: object,
+    target_ref: str,
+    *,
+    database: Database | None = None,
+    target_run_ref: str | None = None,
+):
+    """Yield local and harness-adapter supervisor-request.json paths belonging to this target."""
+    from meta_research.provider_supervisor import (
+        ProviderSupervisorError,
+        read_supervisor_request,
+        read_transport_envelope,
+    )
+
+    seen: set[Path] = set()
+    ws_ops_dir = workspace_path / "provider-operations"
+    if ws_ops_dir.is_dir():
+        for pattern in ("*/supervisor-request.json", "*/*/supervisor-request.json"):
+            for req_file in ws_ops_dir.glob(pattern):
+                resolved = req_file.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    yield req_file
+
+    adapters = getattr(harnesses, "_adapters", None)
+    if not isinstance(adapters, dict):
+        return
+    inv_hashes: list[str] = []
+    if database is not None and target_run_ref:
+        with database.read() as connection:
+            inv_hashes = [
+                str(r[0])
+                for r in connection.execute(
+                    text(
+                        "SELECT DISTINCT invocation_hash FROM ar_harness_provider_operations "
+                        "WHERE run_ref = :run_ref AND invocation_hash IS NOT NULL"
+                    ),
+                    {"run_ref": target_run_ref},
+                ).all()
+                if r[0]
+            ]
+    try:
+        resolved_ws = str(workspace_path.resolve())
+    except OSError:
+        resolved_ws = str(workspace_path)
+    for adapter in adapters.values():
+        candidates = (adapter, getattr(adapter, "_runner", None))
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            cand_ws = getattr(candidate, "_workspace", None)
+            transport_key = getattr(candidate, "_transport_key", None)
+            if cand_ws is None or not isinstance(transport_key, (bytes, bytearray)):
+                continue
+            cand_root = Path(cand_ws)
+            key_bytes = bytes(transport_key)
+            for inv_hash in inv_hashes:
+                if len(inv_hash) < 2:
+                    continue
+                binding_file = cand_root / "owner-invocation-bindings" / inv_hash[:2] / f"{inv_hash}.json"
+                if not binding_file.is_file():
+                    continue
+                try:
+                    binding = read_transport_envelope(binding_file, key_bytes)
+                except (OSError, ValueError, ProviderSupervisorError):
+                    continue
+                digest = binding.get("transport_invocation_hash")
+                if not isinstance(digest, str) or len(digest) < 2:
+                    continue
+                req_file = cand_root / "provider-operations" / digest[:2] / digest / "supervisor-request.json"
+                if req_file.is_file():
+                    resolved = req_file.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        yield req_file
+            adapter_ops_dir = cand_root / "provider-operations"
+            if not adapter_ops_dir.is_dir():
+                continue
+            for req_file in adapter_ops_dir.glob("*/*/supervisor-request.json"):
+                resolved = req_file.resolve()
+                if resolved in seen:
+                    continue
+                try:
+                    envelope = read_supervisor_request(req_file, key_bytes)
+                except (OSError, ValueError, ProviderSupervisorError):
+                    continue
+                scope = envelope.get("operation_scope")
+                if envelope.get("working_directory") == resolved_ws or (
+                    isinstance(scope, dict) and scope.get("target_ref") == target_ref
+                ):
+                    seen.add(resolved)
+                    yield req_file
 
 
 __all__ = [
