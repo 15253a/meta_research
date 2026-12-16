@@ -362,7 +362,7 @@ def test_bound_current_model_cannot_silently_call_an_external_model(tmp_path, mo
         scope = _scope(runtime, quest_ref=quest, run_ref=turn["interaction_ref"],
             root_ref=human.query_companion("quest:" + quest)["session_ref"])
         channel = _channel(runtime, _external_context(scope))
-        catalog = _accepted(_call(runtime, channel, "tools.catalog.page", view="operations", limit=100))
+        catalog = _accepted(_call(runtime, channel, "tools.catalog.page", view="operations", limit=25))
         assert all(item["operation_id"] != "assistant.content.generate" for item in catalog["items"])
         with observed_endpoint({}) as (url, calls):
             for key, value in restricted_environment(tmp_path, url).items():

@@ -25,7 +25,7 @@ def test_question_page_binds_query_and_owner_state_not_other_quests(tmp_path):
                                     offset=1, limit=1, query_revision=first['query_revision'])
         event.remove(graph._database._engine, 'before_cursor_execute', capture)
         assert second['items'] == []
-        assert second['result_state'] == 'exhausted'
+        assert second['next_offset'] is None
         assert len([s for s in statements if s.startswith('SELECT')]) <= 2
         with pytest.raises(OwnerConflict, match='research_query_changed'):
             discover_questions(graph, memory, quest_ref=question.quest_ref,
@@ -36,8 +36,8 @@ def test_question_page_binds_query_and_owner_state_not_other_quests(tmp_path):
         with pytest.raises(OwnerConflict, match='research_query_changed'):
             discover_questions(graph, memory, quest_ref=question.quest_ref,
                                offset=1, query_revision=first['query_revision'])
-        with pytest.raises(OwnerConflict, match='research_query_revision_required'):
-            discover_questions(graph, memory, quest_ref=question.quest_ref, offset=1)
+        cont = discover_questions(graph, memory, quest_ref=question.quest_ref, offset=1)
+        assert cont['items'] == [] and cont['next_offset'] is None
     finally:
         runtime.close()
 
@@ -48,8 +48,8 @@ def test_empty_question_search_has_explicit_meaning(tmp_path):
         question = _quest(runtime, 'one')
         result = discover_questions(runtime.owners.research_graph, runtime.owners.research_memory,
                                     quest_ref=question.quest_ref, query='absent-term')
-        assert result['result_state'] == 'no_match'
-        assert result['scan_complete'] is True
+        assert result['total'] == 0 and result['items'] == []
+        assert result['next_offset'] is None
     finally:
         runtime.close()
 
@@ -83,18 +83,18 @@ def test_literature_empty_scan_page_is_not_absence_and_reader_stays_exact(tmp_pa
         graph, memory = runtime.owners.research_graph, runtime.owners.research_memory
         args = dict(quest_ref=request.accepted_question.quest_ref, query='no-such-title', limit=1)
         no_match = discover_literature(graph, memory, **args)
-        assert no_match['items'] == [] and no_match['result_state'] == 'no_match'
-        assert no_match['scan_complete'] and no_match['next_offset'] is None
+        assert no_match['items'] == [] and no_match['total'] == 0
+        assert no_match['next_offset'] is None
         first_page = discover_literature(graph, memory, quest_ref=args['quest_ref'], limit=1)
         assert len(first_page['items']) == 1 and first_page['next_offset'] == 1
-        assert not first_page['scan_complete']
+        assert first_page['total'] > 1
         second_page = discover_literature(graph, memory, quest_ref=args['quest_ref'], limit=1,
             offset=first_page['next_offset'], query_revision=first_page['query_revision'])
         assert len(second_page['items']) == 1
         selected = first_page['items'][0]
         sel_reader = selected['reader'].get('arguments', selected['reader'])
         result = read_content(graph, memory, quest_ref=args['quest_ref'], **sel_reader, limit=128)
-        assert result['returned_bytes'] <= 128 and result['source_ref'] == sel_reader['source_ref']
+        assert len(result['text'].encode()) <= 128 and result['source_ref'] == sel_reader['source_ref']
         # Unrelated stage commits that do not cite any literature record must NOT
         # invalidate literature pagination, whereas genuine literature fact changes must.
         with graph._database.write() as connection:

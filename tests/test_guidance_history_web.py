@@ -30,7 +30,7 @@ def test_human_library_discovers_exact_guidance_without_consuming_it(tmp_path):
         assert page.status_code == 200, page.text
         assert len(page.json()["items"]) == 1
         item = next(item for item in page.json()["items"] if item.get("constraint_ref") == guide["constraint_ref"])
-        reader = item["reader"]
+        reader = item["reader"]["arguments"]
         exact = client.get("/api/v1/research-content", params={"quest_ref": quest, **reader})
         assert exact.status_code == 200, exact.text
         original = json.loads(exact.json()["text"])
@@ -40,7 +40,7 @@ def test_human_library_discovers_exact_guidance_without_consuming_it(tmp_path):
         treatments = client.get("/api/v1/research-library/human", params={
             "quest_ref": quest, "constraint_ref": guide["constraint_ref"], "version_ref": reader["version_ref"]})
         assert treatments.status_code == 200, treatments.text
-        assert treatments.json()["result_state"] == "no_records"
+        assert treatments.json()["total"] == 0 and treatments.json()["items"] == []
         assert client.get("/api/v1/research-content", params={"quest_ref": foreign, **reader}).status_code == 409
         assert client.get("/api/v1/research-content", params={"quest_ref": quest, **reader, "version_ref": "wrong"}).status_code == 409
         assert anonymous.get("/api/v1/research-content", params={"quest_ref": quest, **reader}).status_code == 401
@@ -57,7 +57,7 @@ def test_guidance_pages_bind_query_and_keep_empty_states_distinct(tmp_path):
         hc = runtime.owners.human_collaboration
         client = _client(runtime)
         empty = client.get("/api/v1/research-library/human", params={"quest_ref": quest}).json()
-        assert empty["result_state"] == "no_records"
+        assert empty["total"] == 0 and empty["items"] == []
         for index in range(3):
             hc.submit_human_guidance(quest_ref=quest, original_text=f"Preserve uncertainty {index}.",
                                      strength=3, idempotency_key=f"formal-{index}")
@@ -75,7 +75,7 @@ def test_guidance_pages_bind_query_and_keep_empty_states_distinct(tmp_path):
                                  strength=3, idempotency_key="later")
         assert client.get("/api/v1/research-library/human", params=continuation).status_code == 409
         no_match = client.get("/api/v1/research-library/human", params={**args, "query": "absent term"}).json()
-        assert no_match["result_state"] == "no_match"
+        assert no_match["total"] == 0 and no_match["items"] == []
     finally:
         runtime.close()
 
@@ -96,10 +96,10 @@ def test_http_treatment_pages_read_all_actual_root_receipts(tmp_path):
             assert response.status_code == 200, response.text
             page = response.json()
             for item in page["items"]:
-                exact = client.get("/api/v1/research-content", params={"quest_ref": quest, **item["reader"]})
+                exact = client.get("/api/v1/research-content", params={"quest_ref": quest, **item["reader"]["arguments"]})
                 assert exact.status_code == 200, exact.text
                 receipts.append(json.loads(exact.json()["text"]))
-                denied = client.get("/api/v1/research-content", params={"quest_ref": "quest_foreign", **item["reader"]})
+                denied = client.get("/api/v1/research-content", params={"quest_ref": "quest_foreign", **item["reader"]["arguments"]})
                 assert denied.status_code == 409
             if page["next_offset"] is None:
                 break

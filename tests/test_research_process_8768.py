@@ -43,13 +43,13 @@ def test_human_reply_reaches_any_entry_with_exact_content_and_scope(stage):
     runtime = NS(verify_root_agent_runtime_scope=Mock(return_value={"quest_ref": "quest"}))
     preview = read_human_research_context(runtime, owner, _context(stage), {})
     assert json.loads(preview["text"])["formal_guidance_reader"] == {
-        "operation": "human_interaction.read",
-        "entry_kind": "guidance",
+        "operation_id": "human_interaction.read",
+        "arguments": {"entry_kind": "guidance"},
     }
     owner.query_research_guidance.assert_not_called()
     summary = json.loads(preview["text"])["items"][0]
     assert summary["latest_response"]["note"]["truncated"]
-    args = {key: value for key, value in summary["latest_response"]["reader"].items() if key != "operation"}
+    args = {key: value for key, value in summary["latest_response"]["reader"]["arguments"].items() if key != "entry_kind"}
     chunks = []
     while True:
         chunk = read_human_research_context(runtime, owner, _context(stage), args)
@@ -199,10 +199,10 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
             facts={"advice": "先检验局部机制"}, note="保留失败观察，允许评价稍后继续。",
             idempotency_key="mentor-response")
         skill.human_response_ref = response["response_ref"]
-        first = human.query_research_help_page(quest_ref=quest["quest_ref"])
+        first = human.query_research_help_page(quest_ref=quest["quest_ref"], limit=12)
         assert len(first["items"]) == 12 and first["next_cursor"]
         assert first["items"][0]["responses"][-1]["response_ref"] == response["response_ref"]
-        second = human.query_research_help_page(quest_ref=quest["quest_ref"], cursor=first["next_cursor"])
+        second = human.query_research_help_page(quest_ref=quest["quest_ref"], cursor=first["next_cursor"], limit=12)
         assert len(second["items"]) == 3 and second["next_cursor"] is None
         assert not {item["request_ref"] for item in first["items"]} & {item["request_ref"] for item in second["items"]}
         source_request = current["stage_run_request"]["request_ref"]

@@ -47,7 +47,7 @@ def test_public_content_pages_are_exact_quest_scoped_and_fenced(tmp_path):
             result=call(source_ref=asset.version_ref,version_ref=asset.version_ref,offset=offset,limit=1024)
             assert not result.get("isError"),result
             page=result["structuredContent"];chunks.append(page["text"])
-            assert page["returned_bytes"]<=1024
+            assert len(page["text"].encode("utf-8")) <= 1024
             if page["complete"]:break
             assert page["next_offset"]>offset
             offset=page["next_offset"]

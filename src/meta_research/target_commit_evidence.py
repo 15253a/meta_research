@@ -42,11 +42,12 @@ TARGET_COMMIT_EVIDENCE_CAPABILITIES = (
 
 
 def target_adoption_binding(binding):
+    from meta_research.research_pagination import canonical_reader
     return {"evidence_ref": binding.get("evidence_ref"), "source_kind": "TargetCommit",
             "source_ref": binding.get("target_commit_root_ref"), "source_binding": binding,
-            "reader": {"operation": "research_memory.content.read", "args": {
+            "reader": canonical_reader("research_memory.content.read", {
                 "source_ref": binding.get("target_commit_root_ref"),
-                "version_ref": binding.get("asset_version_ref")}}}
+                "version_ref": binding.get("asset_version_ref")})}
 
 
 def _matches_adoption_binding(item, expected, quest_ref):

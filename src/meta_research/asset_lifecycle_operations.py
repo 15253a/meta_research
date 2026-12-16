@@ -140,14 +140,27 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
             quest = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
                 human_collaboration=human_collaboration)
             def status(asset_ref, version_ref=None):
+                from meta_research.research_pagination import with_reader_quest
                 value = memory.query_asset_status(asset_ref, version_ref=version_ref)
                 history = value["history_reader"]
-                return {**value, "history_reader": {**history,
-                    "args": _reader(history["args"], arguments.get("source_quest_ref"))}}
+                return {**value, "history_reader": with_reader_quest(history, arguments.get("source_quest_ref"))}
             if action == "page":
-                offset, limit = arguments.get("offset", 0), arguments.get("limit", 20)
+                from meta_research.research_pagination import (
+                    DEFAULT_LIST_PAGE_LIMIT,
+                    MAX_LIST_PAGE_LIMIT,
+                    bind_page,
+                    canonical_reader,
+                    page_envelope,
+                    summary_head,
+                )
+                offset = arguments.get("offset", 0)
+                limit = arguments.get("limit", DEFAULT_LIST_PAGE_LIMIT)
+                if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_LIST_PAGE_LIMIT:
+                    raise OwnerConflict("content_page_invalid")
+                query = str(arguments.get("query", ""))
+                query_revision = arguments.get("query_revision")
                 with memory._database.read() as connection:
-                    refs = (
+                    all_refs = (
                         connection.execute(
                             text(
                                 "WITH family_scope AS ("
@@ -176,19 +189,24 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                                 "(SELECT 1 FROM family_scope f WHERE f.asset_ref=m.asset_ref)) WHERE selected=1) "
                                 "SELECT c.asset_ref,c.exact_version_ref FROM candidates c "
                                 "JOIN rm_assets a ON a.asset_ref=c.asset_ref "
-                                "ORDER BY a.created_at DESC,a.asset_ref LIMIT :limit OFFSET :offset"
+                                "ORDER BY a.created_at DESC,a.asset_ref"
                             ),
                             {
                                 "quest": quest,
-                                "query": arguments.get("query", ""),
-                                "limit": limit + 1,
-                                "offset": offset,
+                                "query": query,
                             },
                         )
                         .all()
                     )
+                qrev = bind_page(
+                    {"entry": "assets", "quest_ref": quest, "query": query},
+                    [[str(row[0]), str(row[1] or "")] for row in all_refs],
+                    offset=offset,
+                    query_revision=query_revision,
+                )
+                total = len(all_refs)
                 items = []
-                for asset_ref, exact_version_ref in refs[:limit]:
+                for asset_ref, exact_version_ref in all_refs[offset : offset + limit]:
                     # A Target manifest grants its exact version, not every
                     # later version in the same asset family.
                     lifecycle = status(asset_ref, exact_version_ref)
@@ -196,67 +214,72 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     graph.verify_asset_quest_scope(version_ref, quest_ref=quest)
                     asset = memory.query_asset_version(version_ref)
                     lifecycle_state = lifecycle['state']
+                    reader = canonical_reader(
+                        "research_memory.content.read",
+                        {"source_ref": version_ref, "version_ref": version_ref},
+                        source_quest_ref=arguments.get("source_quest_ref"),
+                    )
                     items.append(
                         {
+                            **summary_head(
+                                ref=version_ref,
+                                label=str(asset.display_name or asset_ref),
+                                kind="AssetVersion",
+                                summary=f"[{lifecycle_state}] {asset.media_type} ({asset.source_kind})",
+                                reader=reader,
+                            ),
                             "asset": {
                                 **asset.as_public_dict(),
                                 "lifecycle_state": lifecycle_state,
                             },
                             "lifecycle": lifecycle,
-                            "reader": {"operation": "research_memory.content.read",
-                                "args": _reader({"source_ref": version_ref, "version_ref": version_ref},
-                                                arguments.get("source_quest_ref"))},
+                            "reader": reader,
                         }
                     )
-                return {
-                    "items": items,
-                    "offset": offset,
-                    "next_offset": offset + limit if len(refs) > limit else None,
-                }
+                next_offset = offset + len(items) if items and offset + len(items) < total else None
+                return page_envelope(
+                    items=items,
+                    total=total,
+                    offset=offset,
+                    limit=limit,
+                    next_offset=next_offset,
+                    query_revision=qrev,
+                )
             version_ref = arguments["version_ref"]
             graph.verify_asset_quest_scope(version_ref, quest_ref=quest)
             asset = memory.query_asset_version(version_ref)
             if action == "lifecycle":
+                from meta_research.research_pagination import with_reader_quest
                 lifecycle = dict(memory.query_asset_lifecycle(asset.asset_ref))
                 lifecycle["reference_revision"] = graph.query_asset_reference_revision()
                 source_quest_ref = arguments.get("source_quest_ref")
-                if source_quest_ref is not None:
-                    versions = []
-                    for item in lifecycle.get("versions", []):
-                        entry = dict(item)
-                        entry_reader = entry.get("reader")
-                        if isinstance(entry_reader, dict):
-                            updated_reader = dict(entry_reader)
-                            if isinstance(updated_reader.get("arguments"), dict):
-                                args = dict(updated_reader["arguments"])
-                                args.setdefault("source_quest_ref", source_quest_ref)
-                                updated_reader["arguments"] = args
-                            elif isinstance(updated_reader.get("args"), dict):
-                                args = dict(updated_reader["args"])
-                                args.setdefault("source_quest_ref", source_quest_ref)
-                                updated_reader["args"] = args
-                            else:
-                                updated_reader.setdefault("source_quest_ref", source_quest_ref)
-                            entry["reader"] = updated_reader
-                        else:
-                            entry["reader"] = {
+                versions = []
+                for item in lifecycle.get("versions", []):
+                    entry = dict(item)
+                    entry.pop("changes", None)
+                    entry_reader = entry.get("reader")
+                    if isinstance(entry_reader, dict):
+                        entry["reader"] = with_reader_quest(entry_reader, source_quest_ref)
+                    else:
+                        entry["reader"] = with_reader_quest(
+                            {
                                 "operation_id": "research_memory.content.read",
-                                "arguments": _reader(
-                                    {"source_ref": entry["version_ref"], "version_ref": entry["version_ref"]},
-                                    source_quest_ref,
-                                ),
-                            }
-                        versions.append(entry)
-                    lifecycle["versions"] = versions
-                    if isinstance(lifecycle.get("current_version_ref"), str) and lifecycle["current_version_ref"]:
-                        curr_ref = lifecycle["current_version_ref"]
-                        lifecycle["current_reader"] = {
+                                "arguments": {"source_ref": entry["version_ref"], "version_ref": entry["version_ref"]},
+                            },
+                            source_quest_ref,
+                        )
+                    versions.append(entry)
+                lifecycle["versions"] = versions
+                if isinstance(lifecycle.get("current_version_ref"), str) and lifecycle["current_version_ref"]:
+                    curr_ref = lifecycle["current_version_ref"]
+                    lifecycle["current_reader"] = with_reader_quest(
+                        lifecycle.get("current_reader")
+                        or {
                             "operation_id": "research_memory.content.read",
-                            "arguments": _reader(
-                                {"source_ref": curr_ref, "version_ref": curr_ref},
-                                source_quest_ref,
-                            ),
-                        }
+                            "arguments": {"source_ref": curr_ref, "version_ref": curr_ref},
+                        },
+                        source_quest_ref,
+                    )
                 return lifecycle
             lifecycle = status(asset.asset_ref)
             current = memory.query_current_asset(asset.asset_ref)
@@ -406,23 +429,29 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
 
     read_descriptions = {
         "page": (
-            "Page accepted asset families in the current Quest with exact content readers; optional query matches display names. "
+            "Page accepted asset families in the current Quest with canonical {\"operation_id\", \"arguments\"} readers (offset/limit, default 20, max 25, next_offset == null ends, total == 0 means no match; optional qrev_ query_revision). "
             "Family-authorized assets use lifecycle selection while manifest-only assets use the newest matching accepted version. "
             "Companion may select source_quest_ref for another currently HC-authorized Quest and carry it in returned readers."
         ),
         "lifecycle": (
-            "Read the lifecycle history, supersession chain, correction explanations, and retirement status for one exact asset version_ref. "
+            "Read the lifecycle history (single top-level changes[]), supersession chain, correction explanations, and per-version canonical {\"operation_id\", \"arguments\"} readers for one exact asset version_ref. "
             "Exact historical content.read keeps original bytes. "
             "Companion may select source_quest_ref for another currently HC-authorized Quest."
         ),
     }
     operations = []
+    from meta_research.research_pagination import (
+        DEFAULT_LIST_PAGE_LIMIT,
+        MAX_LIST_PAGE_LIMIT,
+        QUERY_REVISION_PATTERN,
+    )
     for action in ("page", "lifecycle"):
         properties = (
             {
                 "query": {"type": "string", "maxLength": 1024},
                 "offset": integer,
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_PAGE_LIMIT, "default": DEFAULT_LIST_PAGE_LIMIT},
+                "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
             }
             if action == "page"
             else {"version_ref": string}

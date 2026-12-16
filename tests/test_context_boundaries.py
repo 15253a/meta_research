@@ -144,13 +144,13 @@ def test_reader_pages_reconstruct_exact_unicode_bytes_and_hash():
     ctx,ar,ae=auth_objects(pack);raw=canonical_json(pack).encode();chunks=[];offset=0
     while True:
         out=read_stage_context(ae,ar,None,None,ctx,{'context_pack_ref':'ctx','source':'context_pack','path':[],'offset':offset,'limit':127})
-        assert out['returned_bytes']<=127 and out['content_hash']==hashlib.sha256(raw).hexdigest()
+        assert len(out['text'].encode())<=127 and out['content_hash']==hashlib.sha256(raw).hexdigest()
         chunks.append(out['text'].encode())
         if out['next_offset'] is None:break
         assert out['next_offset']>offset
         offset=out['next_offset']
     assert b''.join(chunks)==raw
-    assert not out['complete']
+    assert out['complete'] is True
     out=read_stage_context(ae,ar,None,None,ctx,{'context_pack_ref':'ctx','source':'context_pack','path':['rows','0'],'offset':0,'limit':200})
     assert out['content_hash']==canonical_hash(pack['rows'][0])
 

@@ -2110,7 +2110,15 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             raise
 
     def query_research_help_page(
-        self, *, quest_ref: str, cursor: str | None = None, limit: int = 12, query: str = "", status: str | None = None
+        self,
+        *,
+        quest_ref: str,
+        cursor: str | None = None,
+        offset: int | None = None,
+        limit: int = 20,
+        query: str = "",
+        status: str | None = None,
+        query_revision: str | None = None,
     ) -> dict[str, object]:
         """Read a bounded cross-issuer page, including answered prior requests.
 
@@ -2119,22 +2127,24 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         """
         if not isinstance(quest_ref, str) or not quest_ref or len(quest_ref) > 256:
             raise OwnerConflict("human_request_quest_ref_invalid")
-        if (type(limit) is not int or not 1 <= limit <= 100
+        if (type(limit) is not int or not 1 <= limit <= 25
                 or not isinstance(query, str) or len(query) > 1024
+                or (offset is not None and (type(offset) is not int or offset < 0))
                 or (status is not None and status not in {"open", "closed"})):
             raise OwnerConflict("research_help_page_invalid")
-        from meta_research.research_pagination import bind_page, page_state
+        from meta_research.research_pagination import bind_page, page_envelope, summary_head
         from meta_research.rg_semantic_search import extract_semantic_fields, parse_query, score_semantic_fields
         parsed = parse_query(query)
-        parameters = {"quest_ref": quest_ref, "limit": limit + 1, "query": query}
+        effective_offset = 0 if offset is None else offset
+        parameters: dict[str, object] = {"quest_ref": quest_ref, "limit": limit + 1, "offset": effective_offset, "query": query}
         status_clause = (
             " AND status = 'open'" if status == "open"
             else " AND status != 'open'" if status == "closed"
             else ""
         )
         clause = ""
-        previous_revision = None
-        cursor_offset = 0
+        previous_revision = query_revision
+        use_legacy_cursor = cursor is not None and offset is None
         if cursor is not None:
             try:
                 before = json.loads(cursor)
@@ -2143,16 +2153,19 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     or not isinstance(before[1], str) or not before[1]
                     or len(before[1]) > 96 or not isinstance(before[2], str)):
                     raise ValueError("cursor")
-                previous_revision = before[2]
+                if previous_revision is None:
+                    previous_revision = before[2]
                 if parsed.is_empty:
-                    parameters.update(before_time=before[0], before_ref=before[1])
+                    if offset is None:
+                        parameters.update(before_time=before[0], before_ref=before[1])
                 else:
                     if type(before[0]) is not int or before[0] < 0:
                         raise ValueError("cursor")
-                    cursor_offset = before[0]
+                    if offset is None:
+                        effective_offset = before[0]
             except (TypeError, ValueError) as error:
                 raise OwnerConflict("research_help_cursor_invalid") from error
-            if parsed.is_empty:
+            if parsed.is_empty and use_legacy_cursor:
                 clause = " AND (created_at < :before_time OR (created_at = :before_time AND request_ref < :before_ref))"
         with self._database.read_snapshot() as connection:
             requests = connection.execute(text(
@@ -2167,15 +2180,29 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             ), parameters).all()
             revision = bind_page({"entry": "human_requests", "quest_ref": quest_ref, "query": query, "status": status},
                 {"requests": [list(row) for row in requests], "responses": [list(row) for row in responses]},
-                offset=int(cursor is not None), query_revision=previous_revision)
+                offset=effective_offset if not use_legacy_cursor else 1, query_revision=previous_revision)
             if parsed.is_empty:
-                rows = connection.execute(text(
-                    "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref"
-                    + status_clause + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
-                ), parameters).all()
-                items = [self._research_help_summary(connection, row) for row in rows[:limit]]
+                total = int(connection.execute(text(
+                    "SELECT count(*) FROM owner_human_requests WHERE quest_ref = :quest_ref" + status_clause
+                ), {"quest_ref": quest_ref}).scalar_one())
+                if use_legacy_cursor:
+                    rows = connection.execute(text(
+                        "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref"
+                        + status_clause + clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit"
+                    ), parameters).all()
+                else:
+                    rows = connection.execute(text(
+                        "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref"
+                        + status_clause + " ORDER BY created_at DESC, request_ref DESC LIMIT :limit OFFSET :offset"
+                    ), parameters).all()
+                raw_items = [self._research_help_summary(connection, row) for row in rows[:limit]]
                 tail = rows[limit - 1] if len(rows) > limit else None
                 next_cursor = None if tail is None else canonical_json([float(tail.created_at), tail.request_ref, revision])
+                next_offset = (
+                    effective_offset + len(raw_items)
+                    if (not use_legacy_cursor and raw_items and len(rows) > limit and effective_offset + len(raw_items) < total)
+                    else (1 if use_legacy_cursor and tail is not None else None)
+                )
             else:
                 all_rows = connection.execute(text(
                     "SELECT * FROM owner_human_requests WHERE quest_ref = :quest_ref" + status_clause + " ORDER BY request_ref"
@@ -2218,18 +2245,40 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                         scored.append((match.sort_key, req_ref, row))
                 # Time-neutral relevance ranking: score DESC, request_ref ASC
                 scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
-                page_entries = scored[cursor_offset:cursor_offset + limit]
-                items = [self._research_help_summary(connection, entry[2]) for entry in page_entries]
-                has_more = cursor_offset + limit < len(scored)
+                total = len(scored)
+                page_entries = scored[effective_offset:effective_offset + limit]
+                raw_items = [self._research_help_summary(connection, entry[2]) for entry in page_entries]
+                has_more = effective_offset + len(raw_items) < total
                 next_cursor = (
-                    canonical_json([cursor_offset + limit, page_entries[-1][1], revision])
+                    canonical_json([effective_offset + len(raw_items), page_entries[-1][1], revision])
                     if has_more and page_entries
                     else None
                 )
-        return {"items": items, "limit": limit,
-                "query_revision": revision,
-                **page_state(items, 1 if next_cursor is not None else None, offset=int(cursor is not None), query=query),
-                "next_cursor": next_cursor}
+                next_offset = effective_offset + len(raw_items) if raw_items and has_more else None
+            items = [
+                {
+                    **summary_head(
+                        ref=str(item["request_ref"]),
+                        label=str(item.get("kind") or item["request_ref"]),
+                        kind="HumanRequest",
+                        summary=str(item.get("business_purpose") or item.get("obligation") or item["request_ref"]),
+                        reader={"operation_id": "human_interaction.read", "arguments": {
+                            "entry_kind": "requests", "request_ref": item["request_ref"],
+                        }},
+                    ),
+                    **item,
+                }
+                for item in raw_items
+            ]
+        return page_envelope(
+            items=items,
+            total=total,
+            offset=effective_offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=revision,
+            next_cursor=next_cursor,
+        )
 
     def _research_help_summary(self, connection, row, *, include_latest=True):
         """Verify the issuing Owner's request artifact without preparing its lifecycle."""
@@ -2254,8 +2303,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "acceptance_conditions", "required_authorization", "status", "current")},
             "response_count": response_count,
             "responses": [] if latest is None else [_public_human_response(latest)],
-            "responses_reader": {"operation": "human_interaction.read", "entry_kind": "responses",
-                                 "request_ref": row.request_ref}}
+            "responses_reader": {"operation_id": "human_interaction.read",
+                                 "arguments": {"entry_kind": "responses", "request_ref": row.request_ref}}}
 
     def query_research_help_request(self, request_ref, *, quest_ref):
         with self._database.read_snapshot() as connection:
@@ -2299,11 +2348,11 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             response = _public_human_response(response_row)
             return {"response": response, "evaluation": request["evaluation"], "disposition": request["disposition"]}
 
-    def query_research_response_page(self, *, quest_ref, request_ref, offset=0, limit=12,
+    def query_research_response_page(self, *, quest_ref, request_ref, offset=0, limit=20,
                                     query_revision=None):
         """Read only the selected request's bounded replies, with exact HC receipts."""
-        from meta_research.research_pagination import bind_page, page_state
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        from meta_research.research_pagination import bind_page, page_envelope, summary_head
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
             raise OwnerConflict("research_help_page_invalid")
         with self._database.read_snapshot() as connection:
             request = connection.execute(text(
@@ -2318,6 +2367,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "LEFT JOIN hc_reply_deliveries d ON d.response_ref=s.response_ref "
                 "WHERE s.request_ref=:ref ORDER BY s.response_ref"
             ), {"ref": request_ref}).all()
+            total = len(revisions)
             revision = bind_page({"entry": "human_responses", "quest_ref": quest_ref,
                 "request_ref": request_ref}, [list(row) for row in revisions],
                 offset=offset, query_revision=query_revision)
@@ -2328,10 +2378,35 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "AND deliveries.state='ready' WHERE responses.request_ref=:ref "
                 "ORDER BY responses.created_at DESC,responses.rowid DESC LIMIT :limit OFFSET :offset"
             ), {"ref": request_ref, "limit": limit + 1, "offset": offset}).all()
-            items = [_public_human_response(row) for row in rows[:limit]]
-            next_offset = offset + limit if len(rows) > limit else None
-            return {"items": items, "offset": offset, "next_offset": next_offset,
-                    "query_revision": revision, **page_state(items, next_offset, offset=offset)}
+            raw_items = [_public_human_response(row) for row in rows[:limit]]
+            items = []
+            for resp in raw_items:
+                resp_hash = canonical_hash(resp)
+                items.append(
+                    {
+                        **summary_head(
+                            ref=str(resp["response_ref"]),
+                            label=str(resp.get("decision") or resp["response_ref"]),
+                            kind="HumanResponse",
+                            summary=str(resp.get("note") or resp.get("decision") or resp["response_ref"]),
+                            reader={"operation_id": "human_interaction.read", "arguments": {
+                                "entry_kind": "responses", "request_ref": request_ref,
+                                "response_ref": resp["response_ref"], "version_ref": resp_hash,
+                            }},
+                        ),
+                        **resp,
+                        "response_content_hash": resp_hash,
+                    }
+                )
+            next_offset = offset + len(items) if items and len(rows) > limit and offset + len(items) < total else None
+            return page_envelope(
+                items=items,
+                total=total,
+                offset=offset,
+                limit=limit,
+                next_offset=next_offset,
+                query_revision=revision,
+            )
 
     def send_companion_message(
         self,
@@ -2564,8 +2639,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "current_question": current_question,
             "observed_at": time.time(),
             "observation_source": "current Owner projections",
-            "authorized_research_reader": {"operation": "research_graph.questions.page",
-                "args": {"entry_kind": "quests", "offset": 0, "limit": 12}},
+            "authorized_research_reader": {"operation_id": "research_graph.questions.page",
+                "arguments": {"entry_kind": "quests", "offset": 0, "limit": 20}},
             "activity": {
                 "foreground": foreground,
                 "research_targets": research_targets,

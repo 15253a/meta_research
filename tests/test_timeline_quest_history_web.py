@@ -90,7 +90,7 @@ def test_public_timeline_history_keeps_a_pruned_formal_question_without_a_cycle_
             assert second['next_offset'] is None
             overview = client.get('/api/v1/research-overview', params={'quest_ref': root.quest_ref}).json()
             assert all(item['question_ref'] != child.question_ref for item in overview['cycles'])
-            original = client.get('/api/v1/research-content', params={'quest_ref': root.quest_ref, **pruned['reader']})
+            original = client.get('/api/v1/research-content', params={'quest_ref': root.quest_ref, **pruned['reader']['arguments']})
             assert original.status_code == 200
             assert original.json()['text']
     finally:

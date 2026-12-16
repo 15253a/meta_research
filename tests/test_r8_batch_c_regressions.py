@@ -429,7 +429,7 @@ def test_f5a_rg_overview_and_literature_page_expose_snapshot_short_cards_without
         )
         assert empty_page["items"] == []
         assert empty_page["snapshots"] == []
-        assert empty_page["result_state"] == "no_match"
+        assert empty_page["total"] == 0 and "result_state" not in empty_page
 
         # Foreign Quest cannot see this Quest's LiteratureSnapshot on either shelf.
         foreign_overview = build_rg_overview(rg, rm, quest_ref="quest_foreign_isolated")
@@ -1158,7 +1158,7 @@ def test_p0_3_p1_11_literature_shelf_tampered_revision_blocked_and_snapshot_pagi
         snap_only = discover_literature(rg, rm, quest_ref=quest["quest_ref"], query="LiteratureSnapshot", limit=5)
         assert snap_only["items"] == []
         assert len(snap_only["snapshots"]) == 1
-        assert snap_only["result_state"] == "matches"
+        assert "result_state" not in snap_only
         page_after = discover_literature(
             rg,
             rm,

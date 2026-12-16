@@ -96,7 +96,7 @@ def test_current_target_reads_own_saved_note_through_real_mcp_without_stage_cont
             return response["result"]
 
         catalog_page = full_call("tools.catalog.page", {
-            "view": "operations", "query": "research_", "offset": 0, "limit": 100,
+            "view": "operations", "query": "research_", "offset": 0, "limit": 25,
         })
         assert not catalog_page.get("isError"), catalog_page
         operation_names = {item["operation_id"] for item in catalog_page["structuredContent"]["items"]}

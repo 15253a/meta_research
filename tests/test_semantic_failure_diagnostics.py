@@ -63,8 +63,8 @@ def test_real_catalog_range_diagnostic_leads_to_success_on_same_channel():
     details = rejected["structuredContent"]["details"]
     assert details["path"] == ["limit"]
     assert details["requirement"] == "maximum"
-    assert details["expected"] == 100
-    assert call(gateway, channel, "tools.catalog.page", limit=100)["isError"] is False
+    assert details["expected"] == 25
+    assert call(gateway, channel, "tools.catalog.page", limit=25)["isError"] is False
 
 
 @pytest.mark.parametrize("failure", ["output", "exception", "before_effect"])

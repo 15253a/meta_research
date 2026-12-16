@@ -74,7 +74,7 @@ def test_discovery_and_pages_do_not_load_the_corpus(tmp_path,monkeypatch):
         item=page["items"][0]
         item_reader=item["reader"].get("arguments",item["reader"])
         content=read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,offset=0,limit=8192)
-        assert content["offset_unit"]=="bytes" and content["returned_bytes"]<=8192
+        assert content["offset_unit"] == "utf8_bytes" and len(content["text"].encode("utf-8")) <= 8192
         selected=content["access_path"]
         assert set(reads)=={selected} and reads[selected]==Path(selected).stat().st_size
         first_reads=reads[selected]

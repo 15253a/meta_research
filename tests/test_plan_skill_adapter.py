@@ -314,7 +314,8 @@ def test_adapter_preserves_the_complete_adopted_set_and_derives_skip_from_empty_
 
     normalized = _with_derived_answer_contract_hash(plan, _request())
 
-    assert normalized["source_bindings"]["selected_evidence_bindings"] == selected
+    expected = [{**item, "reader": {"operation_id": item["reader"]["operation"], "arguments": item["reader"]["args"]}} for item in selected]
+    assert normalized["source_bindings"]["selected_evidence_bindings"] == expected
     assert "selected_evidence_bindings" not in normalized
     assert normalized["evidence_reuse_set"] == []
     assert normalized["gap_set"] == ["cross-device"]
@@ -715,7 +716,8 @@ def test_production_adapter_decodes_the_owners_binding_without_losing_source_fie
     result = adapter.execute(request)
 
     validate_plan_skill_result(request, result)
-    assert result.final_plan["source_bindings"]["selected_evidence_bindings"] == [selected]
+    expected_selected = {**selected, "reader": {"operation_id": selected["reader"]["operation"], "arguments": selected["reader"]["args"]}}
+    assert result.final_plan["source_bindings"]["selected_evidence_bindings"] == [expected_selected]
     assert result.final_plan["evidence_reuse_set"] == []
 
 

@@ -115,7 +115,8 @@ def test_linked_original_keeps_ancestors_but_releases_unrelated_workspace_bytes(
         args = {'entry_kind': 'materials', 'reference_ref': registered, 'path': entry['path'],
                 'observation_ref': entry['observation']['observation_ref']}
         read = 'human_interaction.read'
-        assert _accepted(_call(runtime, channel, read, **args))['text'] == '\x00human original'
+        page = _accepted(_call(runtime, channel, read, **args))
+        assert page['text'] is None and Path(page['access_path']).read_bytes() == b'\x00human original'
         foreign = _external_context(_scope(runtime, quest_ref='another-quest',
                                            run_ref='foreign-reader', root_ref='foreign-root'))
         assert _call(runtime, _channel(runtime, foreign), read, **args)['structuredContent']['code'] == 'material_not_visible'

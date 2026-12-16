@@ -750,16 +750,32 @@ class ContextReadError(ValueError):
         self.details = {"path": [field], "message": message, "correction": correction}
 
 
-def context_read_page(value: object, *, path: list[str | int], offset: int,
-                      limit: int, cache: ExactContextPages | None = None,
-                      identity: tuple | None = None) -> dict[str, object]:
+def context_read_page(
+    value: object,
+    *,
+    path: list[str | int],
+    offset: int,
+    limit: int,
+    cache: ExactContextPages | None = None,
+    identity: tuple | None = None,
+    source_ref: str = "context",
+    entry_path: str | None = None,
+    access_path: str | None = None,
+) -> dict[str, object]:
     """Exact JSON text byte page, not a filesystem path or object truncation."""
+    from meta_research.owners.common import OwnerConflict
+    from meta_research.research_pagination import (
+        MAX_BYTE_PAGE_LIMIT,
+        decode_utf8_window,
+        text_byte_page,
+    )
+
     if type(offset) is not int or offset < 0:
         raise ContextReadError("stage_context_page_invalid", "offset",
             "offset must be a nonnegative integer.", "Use 0 or the returned next_offset.")
-    if type(limit) is not int or not 1 <= limit <= 16384:
+    if type(limit) is not int or not 1 <= limit <= MAX_BYTE_PAGE_LIMIT:
         raise ContextReadError("stage_context_page_invalid", "limit",
-            "limit must be between 1 and 16384 bytes.", "Use limit=8192.")
+            f"limit must be between 1 and {MAX_BYTE_PAGE_LIMIT} bytes.", "Use limit=16384.")
     if not isinstance(path, list) or len(path) > 16:
         raise ContextReadError("stage_context_path_invalid", "path",
             "path must be a JSON path with at most 16 segments.", "Use path=[] to read the root.")
@@ -781,16 +797,47 @@ def context_read_page(value: object, *, path: list[str | int], offset: int,
         raise ContextReadError("stage_context_offset_invalid", "offset",
             "offset is outside the source or splits a UTF-8 character.", "Use 0 or the returned next_offset.")
     chunk = raw[offset:offset + limit]
-    text = chunk.decode("utf-8", errors="ignore")
-    consumed = len(text.encode())
-    if not consumed and offset < len(raw):
-        raise ContextReadError("stage_context_limit_too_small", "limit",
-            "limit cannot fit the next UTF-8 character.", "Keep offset and use limit=8192.")
-    return {"text": text, "encoding": "canonical-json-utf8-bytes",
-            "content_hash": content_hash, "path": path,
-            "offset": offset, "offset_unit": "utf8_bytes", "returned_bytes": consumed, "total_bytes": len(raw),
-            "next_offset": offset + consumed if offset + consumed < len(raw) else None,
-            "complete": offset == 0 and consumed == len(raw)}
+    peek = raw[offset:offset + min(4, len(raw) - offset)]
+    try:
+        decoded_text, consumed, is_binary = decode_utf8_window(
+            chunk,
+            offset=offset,
+            limit=limit,
+            total_bytes=len(raw),
+            peek=peek,
+        )
+    except OwnerConflict as error:
+        if error.code == "content_page_invalid":
+            raise ContextReadError(
+                "stage_context_limit_too_small",
+                "limit",
+                "limit cannot fit the next UTF-8 character.",
+                "Keep offset and increase limit.",
+            ) from error
+        raise ContextReadError(
+            "stage_context_offset_invalid",
+            "offset",
+            "offset is outside the source or splits a UTF-8 character.",
+            "Use 0 or the returned next_offset.",
+        ) from error
+    if is_binary or decoded_text is None:
+        decoded_text = chunk.decode("utf-8", errors="strict")
+        consumed = len(chunk)
+    complete = (len(raw) == 0 and offset == 0) or (offset + consumed >= len(raw))
+    next_offset = None if complete else offset + consumed
+    return text_byte_page(
+        source_ref=source_ref,
+        entry_path=entry_path,
+        text=decoded_text,
+        offset=offset,
+        next_offset=next_offset,
+        total_bytes=len(raw),
+        complete=complete,
+        access_path=access_path,
+        content_hash=content_hash,
+        path=path,
+        offset_unit="utf8_bytes",
+    )
 
 
 def reasoning_handoff_reference(binding: dict) -> dict[str, object]:

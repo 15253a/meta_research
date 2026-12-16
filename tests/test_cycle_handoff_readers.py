@@ -51,7 +51,7 @@ def test_dataset_discovery_returns_callable_pinned_readers(tmp_path):
         result = _dataset_read(graph, agent, context,
             {"dataset_version_ref": version["dataset_version_ref"]}, page=False)["result"]
         selection_reader, = result["selection_readers"]
-        reader_args = {"source_ref": selection_reader["reader"]["source_ref"], "version_ref": selection_reader["reader"]["version_ref"]}
+        reader_args = {"source_ref": selection_reader["reader"]["arguments"]["source_ref"], "version_ref": selection_reader["reader"]["arguments"]["version_ref"]}
         assert content.handler(context, reader_args)["text"] == "原行 λ=0.1; missing value retained"
         newer = _asset(runtime, content=b"Changed later observation", key="new-version", asset_ref=asset.asset_ref)
         assert newer.version_ref != reader_args["version_ref"]
@@ -90,19 +90,19 @@ def test_target_artifact_entry_reader_reads_original_and_rejects_wrong_version(t
         assert artifacts, handoff
         artifact = next(item for item in artifacts if item["role"] == "log_asset")
         reader = artifact["reader"]
-        assert reader["operation"] == "research_memory.content.read"
-        assert content.handler(context, reader["args"])["text"] == "epoch 1 complete\n"
+        assert reader["operation_id"] == "research_memory.content.read"
+        assert content.handler(context, reader["arguments"])["text"] == "epoch 1 complete\n"
         exact = _formal_result_by_ref_read(graph, agent, context, {"ref": handoff["items"][0]["variant_run_ref"]})
-        assert exact["result"]["run_artifacts"] == handoff["items"][0]["run_artifacts"]
+        assert exact["result"]["items"][0]["run_artifacts"] == handoff["items"][0]["run_artifacts"]
         assert _formal_result_by_ref_read(graph, agent, context, {"ref": "absent"}) == {"status": "not_found", "result": None}
         foreign = SimpleNamespace(verify_root_agent_runtime_scope=lambda **_: {"quest_ref": "foreign"})
         with pytest.raises(SemanticMcpError, match="formal_result_quest_scope_invalid"):
             _formal_results_read(graph, foreign, context, {"target_ref": handle.target_ref})
         with pytest.raises(SemanticMcpError, match="content_.*unbound"):
-            content.handler(context, {**reader["args"], "version_ref": "asset_version_wrong"})
+            content.handler(context, {**reader["arguments"], "version_ref": "asset_version_wrong"})
         state["valid"] = False
         with pytest.raises(SemanticMcpError, match="scope_stale"):
-            content.handler(context, reader["args"])
+            content.handler(context, reader["arguments"])
     finally:
         runtime.close()
 

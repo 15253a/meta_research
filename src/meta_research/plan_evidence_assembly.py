@@ -109,21 +109,21 @@ def normalize_selected_evidence_binding(
                 )
             keys = set(value)
             if (
-                keys == {"operation", "args"}
-                and _nonempty_str(value.get("operation"))
-                and isinstance(value.get("args"), dict)
-                and value["args"]
-            ):
-                normalized[key] = deepcopy(value)
-            elif (
                 keys == {"operation_id", "arguments"}
                 and _nonempty_str(value.get("operation_id"))
                 and isinstance(value.get("arguments"), dict)
                 and value["arguments"]
             ):
+                normalized[key] = deepcopy(value)
+            elif (
+                keys == {"operation", "args"}
+                and _nonempty_str(value.get("operation"))
+                and isinstance(value.get("args"), dict)
+                and value["args"]
+            ):
                 normalized[key] = {
-                    "operation": value["operation_id"],
-                    "args": deepcopy(value["arguments"]),
+                    "operation_id": value["operation"],
+                    "arguments": deepcopy(value["args"]),
                 }
             else:
                 raise PlanContractError(
@@ -156,12 +156,16 @@ def _merge_and_verify_binding(
             )
     result = deepcopy(authoritative)
     if "reader" in supplied:
-        allowed_readers = [authoritative["reader"]]
+        from meta_research.research_pagination import with_reader_quest
+        allowed_readers = [with_reader_quest(authoritative["reader"])]
         if quest_ref:
             allowed_readers.append(
-                adoption_binding_with_reader_quest(authoritative, quest_ref)["reader"]
+                with_reader_quest(
+                    adoption_binding_with_reader_quest(authoritative, quest_ref)["reader"]
+                )
             )
-        if supplied["reader"] not in allowed_readers:
+        normalized_supplied = with_reader_quest(supplied["reader"])
+        if normalized_supplied not in allowed_readers:
             raise PlanContractError(
                 "plan_selected_evidence_conflict",
                 diagnostic=(
@@ -169,7 +173,7 @@ def _merge_and_verify_binding(
                     f"{evidence_ref!r} conflicts with the authoritative Owner record."
                 ),
             )
-        result["reader"] = deepcopy(supplied["reader"])
+        result["reader"] = deepcopy(normalized_supplied)
     return result
 
 

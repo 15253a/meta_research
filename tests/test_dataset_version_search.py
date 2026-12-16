@@ -26,6 +26,10 @@ def referenced_version(runtime, dataset, question, key, **fields):
     return version
 
 
+def _strip_summary_head(items):
+    return [{k: v for k, v in item.items() if k not in {"ref", "label", "kind", "summary", "reader"}} for item in items]
+
+
 @pytest.mark.parametrize("field,value", [
     ("version_label", "2026 NDA-4143 qualification"),
     ("meaning", "Public NDA collection 4143 evidence."),
@@ -39,9 +43,9 @@ def test_version_keyword_returns_parent_dataset_card(runtime, field, value):
     version = referenced_version(runtime, dataset, question, "qualification", **{field: value})
     page = graph.query_datasets(query="nda", quest_ref=question.quest_ref)
     assert page["kind"] == "register"
-    assert page["items"] == [dataset]
+    assert _strip_summary_head(page["items"]) == [dataset]
     assert page["total"] == 1
-    assert graph.query_datasets(dataset_ref=dataset["dataset_ref"], quest_ref=question.quest_ref)["items"] == [version]
+    assert _strip_summary_head(graph.query_datasets(dataset_ref=dataset["dataset_ref"], quest_ref=question.quest_ref)["items"]) == [version]
 
 
 def test_dataset_identity_keyword_still_matches(runtime):
@@ -49,7 +53,7 @@ def test_dataset_identity_keyword_still_matches(runtime):
     question = _quest(runtime, "identity-search")
     dataset = _dataset(graph)
     referenced_version(runtime, dataset, question, "ordinary-version")
-    assert graph.query_datasets(query="Qualitative", quest_ref=question.quest_ref)["items"] == [dataset]
+    assert _strip_summary_head(graph.query_datasets(query="Qualitative", quest_ref=question.quest_ref)["items"]) == [dataset]
     assert graph.query_datasets(query="not-in-any-record", quest_ref=question.quest_ref)["items"] == []
 
 
@@ -61,11 +65,11 @@ def test_version_keyword_cannot_match_another_quests_version_of_visible_dataset(
     referenced_version(runtime, shared, two, "other-version", notes="NDA-only-in-other-quest")
     hidden = _dataset(graph, "hidden")
     referenced_version(runtime, hidden, two, "other-dataset", meaning="NDA other material")
-    assert graph.query_datasets(quest_ref=one.quest_ref)["items"] == [shared]
+    assert _strip_summary_head(graph.query_datasets(quest_ref=one.quest_ref)["items"]) == [shared]
     assert graph.query_datasets(query="NDA", quest_ref=one.quest_ref)["items"] == []
     expected_pair = sorted([shared, hidden], key=lambda item: item["dataset_ref"])
-    assert graph.query_datasets(query="NDA", quest_ref=two.quest_ref)["items"] == expected_pair
-    assert graph.query_datasets(query="NDA")["items"] == expected_pair
+    assert _strip_summary_head(graph.query_datasets(query="NDA", quest_ref=two.quest_ref)["items"]) == expected_pair
+    assert _strip_summary_head(graph.query_datasets(query="NDA")["items"]) == expected_pair
 
 
 def test_matching_versions_do_not_duplicate_cards_or_change_pagination(runtime):
@@ -77,11 +81,11 @@ def test_matching_versions_do_not_duplicate_cards_or_change_pagination(runtime):
     referenced_version(runtime, second, question, "second-a", notes="NDA second")
     expected_order = sorted([first, second], key=lambda item: item["dataset_ref"])
     page = graph.query_datasets(query="NDA", quest_ref=question.quest_ref, offset=0, limit=1)
-    assert page["items"] == [expected_order[0]]
+    assert _strip_summary_head(page["items"]) == [expected_order[0]]
     assert page["total"] == 2
     assert page["next_offset"] == 1
     page = graph.query_datasets(query="NDA", quest_ref=question.quest_ref, offset=1, limit=1,
                                 query_revision=page["query_revision"])
-    assert page["items"] == [expected_order[1]]
+    assert _strip_summary_head(page["items"]) == [expected_order[1]]
     assert page["total"] == 2
     assert page["next_offset"] is None

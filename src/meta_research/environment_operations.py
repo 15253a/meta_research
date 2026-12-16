@@ -1,6 +1,12 @@
 """Environment indexing through the existing scoped Root owner gateway."""
 from meta_research.research_content import _reading_quest
 from meta_research.owners.common import OwnerConflict
+from meta_research.research_pagination import (
+    DEFAULT_LIST_PAGE_LIMIT,
+    MAX_LIST_PAGE_LIMIT,
+    QUERY_REVISION_PATTERN,
+    with_reader_quest,
+)
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
 
@@ -116,11 +122,11 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
             output_schema={"type": "object"},
             handler=lambda context, arguments, action=action: effect(context, arguments, action, False)))
     operations.append(SemanticOperation(semantic_operation_id="research_graph.environments.page", owning_module="research_graph",
-        description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 分页发现本 Quest 登记或使用的 Environment。query 按语义搜索含义/来源（可与 question_ref 组合筛选某问题关联的环境），semantic_key 查看同资源不可变快照，environment_ref 或 question_ref 查看用途（其余过滤模式互斥）。有 selections 时使用 selection_readers 的准确 content.read 参数；entry_path 相对于所选范围，selection_ref 可作为 Target 的 direct_accepted_input_asset_refs。整个资产的 reader.selection_path 为 null。用 next_offset/query_revision 续页并保持过滤与limit；research_query_changed 后从0重开，research_query_revision_required 表示缺修订。result_state/scan_complete 区分空结果与扫描结束。物理设备、服务或现成目录可仅有资源说明，hash不证明实体状态。",
+        description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 分页发现本 Quest 登记或使用的 Environment。query 按语义搜索含义/来源（可与 question_ref 组合筛选某问题关联的环境），semantic_key 查看同资源不可变快照，environment_ref 或 question_ref 查看用途（其余过滤模式互斥）。有 selections 时使用 selection_readers 的准确 content.read 参数（统一 {\"operation_id\", \"arguments\"}）；entry_path 相对于所选范围，selection_ref 可作为 Target 的 direct_accepted_input_asset_refs。整个资产的 selection_path 为 null。用 offset/limit 续页（默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配）；可选 query_revision（qrev_）检测变更，research_query_changed 后从 0 重开。物理设备、服务或现成目录可仅有资源说明，hash 不证明实体状态。",
         input_schema={"type": "object", "properties": {"source_quest_ref": string, "query": {"type": "string", "maxLength": 1024},
             "semantic_key": string, "environment_ref": string, "question_ref": string,
-            "query_revision": {"type":"string","pattern":"^[0-9a-f]{64}$"},
-            "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+            "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
+            "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_PAGE_LIMIT, "default": DEFAULT_LIST_PAGE_LIMIT}},
             "additionalProperties": False}, output_schema={"type": "object"},
         handler=lambda context, arguments: read(context, arguments, True)))
     operations.append(SemanticOperation(semantic_operation_id="research_graph.environments.read", owning_module="research_graph",
@@ -133,16 +139,7 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
 
 def _carry_selection_quest(record, source_quest_ref):
     if source_quest_ref is not None and record is not None:
+        if isinstance(record.get("reader"), dict):
+            record["reader"] = with_reader_quest(record["reader"], source_quest_ref)
         for item in record.get("selection_readers", []):
-            reader = dict(item["reader"])
-            if isinstance(reader.get("arguments"), dict):
-                args = dict(reader["arguments"])
-                args.setdefault("source_quest_ref", source_quest_ref)
-                reader["arguments"] = args
-            elif isinstance(reader.get("args"), dict):
-                args = dict(reader["args"])
-                args.setdefault("source_quest_ref", source_quest_ref)
-                reader["args"] = args
-            else:
-                reader.setdefault("source_quest_ref", source_quest_ref)
-            item["reader"] = reader
+            item["reader"] = with_reader_quest(item["reader"], source_quest_ref)

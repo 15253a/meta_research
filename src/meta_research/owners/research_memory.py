@@ -347,9 +347,11 @@ class AssetIntakeResult:
             "attempt_count": self.attempt_count,
             "asset": None if self.asset is None else self.asset.as_public_dict(),
             "reader": None if self.asset is None else {
-                "operation": "research_memory.content.read",
-                "source_ref": self.asset.version_ref,
-                "version_ref": self.asset.version_ref,
+                "operation_id": "research_memory.content.read",
+                "arguments": {
+                    "source_ref": self.asset.version_ref,
+                    "version_ref": self.asset.version_ref,
+                },
             },
             "failure": (
                 None if self.failure_code is None else {"code": self.failure_code}
@@ -1027,7 +1029,10 @@ class ResearchMemoryInterface(HumanRequestOwnerInterface, Protocol):
     def materialize_asset(self, memory_ref: str) -> MaterializedAsset: ...
 
     def read_asset_content_page(self, memory_ref: str, *, entry_path: str | None = None,
-                                offset: int = 0, limit: int = 8192) -> dict[str, object]: ...
+                                offset: int = 0, limit: int | None = None) -> dict[str, object]: ...
+
+    def read_asset_verified_bytes(self, memory_ref: str, *, entry_path: str | None = None,
+                                  offset: int = 0, limit: int = 1) -> bytes: ...
 
     def describe_asset_export(self, memory_ref: str) -> AssetExportDescription: ...
 
@@ -1472,7 +1477,7 @@ class SQLiteResearchMemoryReceiptVerifier:
         if integrity != "verified" or availability != "available":
             raise OwnerConflict("asset_custody_unavailable")
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=8192):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
         from meta_research.content_selection import ContentSelectionReader
         return ContentSelectionReader(self).read_page(
             binding, path, entry_path=entry_path, offset=offset, limit=limit)
@@ -5001,11 +5006,19 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         )
 
     def read_asset_content_page(self, memory_ref: str, *, entry_path: str | None = None,
-                                offset: int = 0, limit: int = 8192) -> dict[str, object]:
+                                offset: int = 0, limit: int | None = None) -> dict[str, object]:
         """Read an exact bounded page in original custody after receipt verification."""
         page = self._asset_content_pages.read_page(
             memory_ref, entry_path=entry_path, offset=offset, limit=limit)
-        return {**page, "lifecycle": self.query_asset_status(page['asset_binding']['asset_ref'], memory_ref)}
+        asset_ref = page.get("asset_ref") or self.query_asset_version(memory_ref).asset_ref
+        return {**page, "lifecycle": self.query_asset_status(asset_ref, memory_ref)}
+
+    def read_asset_verified_bytes(self, memory_ref: str, *, entry_path: str | None = None,
+                                  offset: int = 0, limit: int = 1) -> bytes:
+        """Read verified raw bytes from an accepted asset for internal witness checks."""
+        return self._asset_content_pages.read_verified_bytes(
+            memory_ref, entry_path=entry_path, offset=offset, limit=limit
+        )
 
     def describe_selection(self, binding, path=None):
         return self._receipt_verifier.describe_selection(binding, path)
@@ -5013,7 +5026,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     def describe_selections(self, selections, *, current=False):
         return self._receipt_verifier.describe_selections(selections, current=current)
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=8192):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
         page = self._receipt_verifier.read_selection_page(
             binding, path, entry_path=entry_path, offset=offset, limit=limit)
         return {**page, "lifecycle": self.query_asset_status(binding.asset_ref, binding.version_ref)}
@@ -9497,7 +9510,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     def read_literature_content_page(
         self, snapshot_ref: str, *, record_ref: str | None = None,
         evidence_basis_ref: str | None = None, entry_path: str | None = None,
-        offset: int = 0, limit: int = 8192,
+        offset: int = 0, limit: int = 16384,
     ) -> dict[str, object]:
         from meta_research.context_presentation import context_read_page
 
@@ -9524,8 +9537,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 if evidence_basis_ref not in {None, record_ref}:
                     raise OwnerConflict("content_source_unbound")
                 return {
-                    **context_read_page(paper, path=[], offset=offset, limit=min(limit, 16384),
-                        cache=self._json_content_pages, identity=(snapshot_ref, record_ref, 'paper-metadata')),
+                    **context_read_page(paper, path=[], offset=offset, limit=limit,
+                        cache=self._json_content_pages, identity=(snapshot_ref, record_ref, 'paper-metadata'),
+                        source_ref=record_ref or snapshot_ref),
                     "paper": paper,
                 }
             if evidence_basis_ref is not None and evidence_basis_ref != selected["content_hash"]:
@@ -9544,11 +9558,12 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
         body = metadata["summary_body"] if selected is None else selected["body"]
         result = self._literature_content_pages.read_page(body, offset=offset, limit=limit)
+        resolved_entry = "summary.md" if selected is None else "fulltexts/" + selected["content_hash"]
         return {
             **result, "source_ref": record_ref or snapshot_ref, "version_ref": snapshot_ref,
             "content_hash": metadata["summary_hash"] if selected is None else selected["content_hash"],
             "snapshot_hash": metadata["snapshot_hash"], "paper": paper,
-            "entry_path": "summary.md" if selected is None else "fulltexts/" + selected["content_hash"],
+            "entry_path": resolved_entry,
         }
 
     def read_literature_snapshot(self, snapshot_ref: str) -> dict[str, object]:

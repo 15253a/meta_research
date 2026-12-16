@@ -63,9 +63,9 @@ def test_guidance_pages_bind_query_scope_and_detect_changed_records(tmp_path):
             hc.submit_human_guidance(quest_ref=quest, original_text=f"negative finding {i}",
                                      idempotency_key=f"guide-{i}")
         first = hc.query_research_guidance(quest_ref=quest, query="negative", limit=1)
-        assert first["result_state"] == "matches"
-        with pytest.raises(OwnerConflict, match="research_query_revision_required"):
-            hc.query_research_guidance(quest_ref=quest, query="negative", limit=1, offset=first["next_offset"])
+        assert first["total"] >= 1 and first["offset"] == 0 and first["limit"] == 1
+        cont = hc.query_research_guidance(quest_ref=quest, query="negative", limit=1, offset=first["next_offset"])
+        assert first["items"][0]["constraint_ref"] != cont["items"][0]["constraint_ref"]
         second = hc.query_research_guidance(quest_ref=quest, query="negative", limit=1,
             offset=first["next_offset"], query_revision=first["query_revision"])
         assert first["items"][0]["constraint_ref"] != second["items"][0]["constraint_ref"]
@@ -107,7 +107,7 @@ def test_request_history_versions_replies_and_rejects_stale_continuation(tmp_pat
             hc.query_research_help_page(quest_ref=quest, limit=1, cursor=first["next_cursor"])
         listed = json.loads(_read(runtime, quest, {"query": "negative observation"})["text"])
         item = next(item for item in listed["items"] if item["request_ref"] == request["request_ref"])
-        args = {k: v for k, v in item["latest_response"]["reader"].items() if k != "operation"}
+        args = {k: v for k, v in item["latest_response"]["reader"]["arguments"].items() if k != "entry_kind"}
         exact = json.loads(_read(runtime, quest, args)["text"])
         assert exact["response"]["response_ref"] == response["response_ref"]
         assert exact["response"]["facts"]["observation"] == "A negative control did not reproduce the effect."
@@ -137,8 +137,8 @@ def test_guidance_pages_keep_withdrawn_meaning_without_delivery_side_effects(tmp
         assert exact["status"] == "withdrawn"
         assert exact["guidance"]["text"] == "Keep the control."
         assert hc.query_guidance_deliveries(accepted["constraint_ref"]) == []
-        assert hc.query_research_guidance(quest_ref=quest, query="absent")["result_state"] == "no_match"
-        assert hc.query_research_guidance(quest_ref="quest_other")["result_state"] == "no_records"
+        assert hc.query_research_guidance(quest_ref=quest, query="absent")["total"] == 0
+        assert hc.query_research_guidance(quest_ref="quest_other")["total"] == 0
     finally:
         runtime.close()
 
@@ -225,13 +225,13 @@ def test_request_directory_does_not_prepare_lifecycle_or_all_replies(tmp_path):
         assert len(item["responses"]) == 1
         assert item["responses"][0]["response_ref"] == submitted[-1]
         seen = []
-        args = {k: v for k, v in item["responses_reader"].items() if k != "operation"}
+        args = dict(item["responses_reader"]["arguments"])
         while True:
             result = json.loads(_read(runtime, quest, args)["text"])
             seen.extend(response["response_ref"] for response in result["items"])
             if result["next_offset"] is None:
                 break
-            args.update(response_offset=result["next_offset"], query_revision=result["query_revision"])
+            args.update(offset=result["next_offset"], query_revision=result["query_revision"])
         assert seen == list(reversed(submitted))
         first_replies = hc.query_research_response_page(quest_ref=quest,
             request_ref=request["request_ref"], limit=2)
@@ -254,7 +254,7 @@ def test_request_directory_does_not_prepare_lifecycle_or_all_replies(tmp_path):
             assert second_http.status_code == 200, second_http.text
             assert [item["ref"] for item in first_http["items"] + second_http.json()["items"]] == list(reversed(submitted))[0:4]
             exact_http = client.get("/api/v1/research-content", params={"quest_ref": quest,
-                **first_http["items"][0]["reader"]})
+                **first_http["items"][0]["reader"]["arguments"]})
             assert exact_http.status_code == 200, exact_http.text
             assert json.loads(exact_http.json()["text"])["response_ref"] == submitted[-1]
         hc.respond_to_human_request(request["request_ref"], decision="deferred",

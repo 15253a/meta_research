@@ -77,8 +77,9 @@ def test_current_initialization_reads_and_delivers_only_frozen_materials(tmp_pat
             if inspection == "reader":
                 value = _accepted(_call(runtime, channel, "research_memory.content.read",
                     source_ref=selected.version_ref, version_ref=selected.version_ref, offset=8, limit=257))
-                assert value["encoding"] == "base64"
-                assert base64.b64decode(value["text"]) == original[8:265]
+                assert value["text"] is None and value["complete"] is True and value["next_offset"] is None
+                assert Path(value["access_path"]).read_bytes() == original
+                assert "encoding" not in value and "base64" not in value
                 assert value["asset_binding"] == selected.as_binding().as_dict()
                 for source, version in [(selected.asset_ref, selected.version_ref),
                         (foreign.version_ref, foreign.version_ref), (newer.version_ref, newer.version_ref)]:
@@ -114,7 +115,7 @@ def test_current_initialization_reads_and_delivers_only_frozen_materials(tmp_pat
                     request.job_ref, context.capability_binding_hash))
                 assert path.read_bytes() == original
                 assert material["binding"] == selected.as_binding().as_dict()
-                assert material["reader"] == {"operation": "research_memory.content.read", "args": {
+                assert material["reader"] == {"operation_id": "research_memory.content.read", "arguments": {
                     "source_ref": selected.version_ref, "version_ref": selected.version_ref}}
                 assert str(path) in prompt
                 assert old_path.read_bytes() == old_bytes

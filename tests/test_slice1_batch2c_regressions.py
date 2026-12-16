@@ -418,8 +418,8 @@ def test_qualitative_evaluation_projects_summary_verdict_without_new_tables(
             facts[0]["metric_result_ref"], quest_ref=quest_ref
         )
         assert by_ref is not None
-        assert by_ref["evaluation_attempt"]["summary"] == facts[0]["summary"]
-        assert by_ref["evaluation_attempt"]["verdict"] == "supported"
+        assert by_ref["items"][0]["evaluation_attempt"]["summary"] == facts[0]["summary"]
+        assert by_ref["items"][0]["evaluation_attempt"]["verdict"] == "supported"
         assert graph.query_target_root_commit_transition(handle.target_ref) is not None
     finally:
         runtime.close()
@@ -1260,13 +1260,13 @@ def test_gateway_formal_results_read_attaches_readers_to_all_shared_run_items(
         items = exact["result"]["items"]
         assert len(items) == 2
         assert all(
-            entry["reader"]["operation"] == "research_memory.content.read"
+            entry["reader"]["operation_id"] == "research_memory.content.read"
             for row in items
             for entry in row["evaluation_artifacts"]
         )
         second_reader = items[1]["evaluation_artifacts"][0]["reader"]
         second_content = ws_accepted(
-            ws_call(runtime, channel, second_reader["operation"], **second_reader["args"])
+            ws_call(runtime, channel, second_reader["operation_id"], **second_reader["arguments"])
         )
         assert second_content["text"] == "Unique Evaluation B analysis report."
     finally:

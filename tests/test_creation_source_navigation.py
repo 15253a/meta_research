@@ -57,9 +57,8 @@ def test_directory_reference_navigates_retained_files_through_exact_authorized_r
             assert rejected["isError"] and "creation_source_file_required" in str(rejected)
             assert selected["material_key"] in str(rejected)
 
-        reader = dict(retained["reader"])
-        operation = reader.pop("operation")
-        assert _accepted(_call(runtime, channel, operation, **reader))["text"] == original.decode()
+        reader = retained["reader"]
+        assert _accepted(_call(runtime, channel, reader["operation_id"], **reader["arguments"]))["text"] == original.decode()
         selected_page = _accepted(_call(runtime, channel, "research_memory.creation_basis.read",
             **{**arguments, "material_key": selected["material_key"]}))
         assert selected_page["text"] == original.decode()
@@ -70,7 +69,7 @@ def test_directory_reference_navigates_retained_files_through_exact_authorized_r
             run_ref="foreign-root", root_ref="foreign-root")))
         rejected = _call(runtime, foreign, "research_memory.creation_basis.read", **arguments)
         assert rejected["isError"] and "creation_basis_unbound" in str(rejected)
-        rejected = _call(runtime, foreign, operation, **reader)
+        rejected = _call(runtime, foreign, reader["operation_id"], **reader["arguments"])
         assert rejected["isError"] and "asset_quest_scope_invalid" in str(rejected)
 
         # Other original files are separate references, even when their relative path matches.

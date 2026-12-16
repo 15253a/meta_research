@@ -176,7 +176,7 @@ def _reconstruct_via_paged_reader(ae, ar, ctx, *, context_pack_ref: str, path: l
                 "limit": limit,
             },
         )
-        assert page["returned_bytes"] <= limit
+        assert len(page["text"].encode("utf-8")) <= limit
         assert page["context_pack_ref"] == context_pack_ref
         if expected_hash is None:
             expected_hash = page["content_hash"]

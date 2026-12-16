@@ -58,7 +58,7 @@ def test_primary_may_explicitly_select_an_existing_cross_baseline_variant(tmp_pa
         assert len(baselines)>=2
         selected=graph.query_baseline_variants(baseline,quest_ref=quest,variant_ref=variant)['items'][0]
         assert selected['recipe'] and any(run['variant_run_ref']==fact['variant_run_ref'] for run in selected['runs'])
-        assert graph.query_formal_result_by_ref(fact['variant_run_ref'],quest_ref=quest)['variant_run']['variant_ref']==variant
+        assert graph.query_formal_result_by_ref(fact['variant_run_ref'],quest_ref=quest)['items'][0]['variant_run']['variant_ref']==variant
         if evaluated:
             assert fact['evaluation_attempt']['evaluation_ref'] != initial_evaluation
             with runtime._database.read() as connection:

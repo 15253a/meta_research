@@ -1,6 +1,7 @@
 """Read research explanations only through a Target's authenticated input scope."""
 from meta_research.context_presentation import context_read_page
 from meta_research.owners.common import OwnerConflict
+from meta_research.research_pagination import DEFAULT_BYTE_PAGE_LIMIT
 from meta_research.semantic_mcp import SemanticMcpError
 
 
@@ -38,7 +39,8 @@ def read_target_research_notes(agent_runtime, research_memory, context, argument
                                      for proof in handle.accepted_input_asset_proofs),
             offset=arguments.get("index_offset", 0), version_ref=version_ref)
         page = context_read_page(value, path=arguments.get("path", []),
-            offset=arguments.get("offset", 0), limit=min(int(arguments.get("limit", 8192)), 16384))
+            offset=arguments.get("offset", 0), limit=int(arguments.get("limit", DEFAULT_BYTE_PAGE_LIMIT)),
+            source_ref=str(version_ref or handle.target_ref))
     except (OwnerConflict, ValueError) as error:
         raise SemanticMcpError(str(error)) from error
     return {**page, "target_ref": handle.target_ref, "target_run_ref": handle.target_run_ref,

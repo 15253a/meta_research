@@ -54,10 +54,11 @@ def test_human_directory_remains_quest_scoped_after_receiving_work_ends(tmp_path
             context = _external_context(scope)
             channel = _channel(runtime, context)
             listed = _accepted(_call(runtime, channel, 'human_interaction.read', entry_kind='materials'))
-            assert reference in {item['reference_ref'] for item in listed['items']}
-            page = _accepted(_call(runtime, channel, 'human_interaction.read', entry_kind='materials', reference_ref=reference))
-            note = next(item for item in page['entries'] if item['name'] == 'note.txt')
-            args = dict(entry_kind='materials', reference_ref=reference, path='note.txt', observation_ref=note['observation']['observation_ref'])
+            material_ref = listed['items'][0]['reference_ref']
+            assert material_ref == 'M1'
+            page = _accepted(_call(runtime, channel, 'human_interaction.read', entry_kind='materials', reference_ref=material_ref))
+            note = next(item for item in page['entries'] if item['path'] == 'note.txt')
+            args = dict(entry_kind='materials', reference_ref=material_ref, path='note.txt', observation_ref=note['observation']['observation_ref'])
             assert _accepted(_call(runtime, channel, 'human_interaction.read', **args))['text'] == 'Human original remains read only.'
             runtime.owners.agent_runtime.complete_external_root_task_scope(root_kind='companion', root_runtime_scope=scope)
             status, _, _ = runtime.harnesses.dispatch_mcp_http(channel.connection.token,
@@ -155,10 +156,11 @@ def test_guidance_directory_is_readable_by_later_stage_without_expanding_file_sc
                 ref = saved['references'][0]['reference_ref']
                 channel = _channel(self.runtime, context)
                 listing = _accepted(_call(self.runtime, channel, 'human_interaction.read', entry_kind='materials'))
-                assert ref in {item['reference_ref'] for item in listing['items']}
-                page = _accepted(_call(self.runtime, channel, 'human_interaction.read', entry_kind='materials', reference_ref=ref))
+                material_ref = listing['items'][0]['reference_ref']
+                assert material_ref == 'M1'
+                page = _accepted(_call(self.runtime, channel, 'human_interaction.read', entry_kind='materials', reference_ref=material_ref))
                 value = _accepted(_call(self.runtime, channel, 'human_interaction.read',
-                    entry_kind='materials', reference_ref=ref, path='note.txt', observation_ref=page['entries'][0]['observation']['observation_ref']))
+                    entry_kind='materials', reference_ref=material_ref, path='note.txt', observation_ref=page['entries'][0]['observation']['observation_ref']))
                 assert value['text'] == 'Guidance original.'
             self.observed = True
             return super().generate_draft(request)

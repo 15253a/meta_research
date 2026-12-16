@@ -2,7 +2,7 @@
 
 
 def catalog_operations(dispatch, token, **filters):
-    arguments = {"view": "operations", "limit": 100, **filters}
+    arguments = {"view": "operations", "limit": 25, **filters}
     items = []
     while True:
         status, response = dispatch(token, {"jsonrpc": "2.0", "id": "catalog",

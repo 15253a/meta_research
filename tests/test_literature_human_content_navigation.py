@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,14 +25,17 @@ def _json_call(runtime, channel, operation, **arguments):
 
 
 def _uploaded_bytes(runtime, channel, descriptor):
-    result = bytearray()
-    args = {**descriptor["args"], "limit": 5}
-    while True:
-        page = _accepted(_call(runtime, channel, descriptor["operation"], **args))
-        result.extend(base64.b64decode(page["text"]) if page["encoding"] == "base64" else page["text"].encode("utf-8"))
-        if page["complete"]:
-            return bytes(result)
-        args["offset"] = page["next_offset"]
+    args = dict(descriptor.get("arguments") or descriptor.get("args") or {})
+    op_id = descriptor.get("operation_id") or descriptor.get("operation")
+    first = _accepted(_call(runtime, channel, op_id, **{**args, "limit": 5}))
+    if first.get("text") is None:
+        return Path(first["access_path"]).read_bytes()
+    result = bytearray(first["text"].encode("utf-8"))
+    while not first.get("complete", True):
+        args["offset"] = first["next_offset"]
+        first = _accepted(_call(runtime, channel, op_id, **{**args, "limit": 5}))
+        result.extend(first["text"].encode("utf-8"))
+    return bytes(result)
 
 
 def _directory_asset(runtime, tmp_path, quest, key):
@@ -58,8 +62,8 @@ def _assert_directory_content(runtime, channel, reader):
     assert original["text"] == "An original with a negative observation."
     binary = _accepted(_call(runtime, channel, "research_memory.content.read",
         **args, entry_path="appendix.bin"))
-    assert binary["encoding"] == "base64"
-    assert base64.b64decode(binary["text"]) == b"\xff\x00appendix\x80"
+    assert binary["text"] is None and binary["complete"] is True
+    assert Path(binary["access_path"]).read_bytes() == b"\xff\x00appendix\x80"
 
 
 @pytest.mark.parametrize("selected", ["original", "reading"])
@@ -113,8 +117,7 @@ def test_human_guidance_work_material_is_reachable_from_history(tmp_path):
         assert accepted["work_materials"][0]["references"][0]["reference_ref"].startswith("material:")
         directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=ref))
         assert [entry["path"] for entry in directory["entries"]] == ["raw.txt"]
-        read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=ref,
-            path="raw.txt", observation_ref=directory["entries"][0]["observation"]["observation_ref"], byte_limit=1000))
+        read = _accepted(_call(runtime, channel, "human_interaction.read", **directory["entries"][0]["reader"]["arguments"], limit=1000))
         assert read["text"] == "Keep the original and appendix."
     finally:
         runtime.close()
@@ -141,8 +144,7 @@ def test_human_request_reply_directory_is_reachable_from_history(tmp_path):
         directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference))
         assert {entry["path"] for entry in directory["entries"]} == {"raw.txt", "notes.txt"}
         for entry in directory["entries"]:
-            read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=reference,
-                path=entry["path"], observation_ref=entry["observation"]["observation_ref"], byte_limit=1000))
+            read = _accepted(_call(runtime, channel, "human_interaction.read", **entry["reader"]["arguments"], limit=1000))
             assert read["text"] == (original / entry["path"]).read_text()
     finally:
         runtime.close()
@@ -209,12 +211,10 @@ def test_human_guidance_and_input_original_directories_are_reachable_from_histor
         directory = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=dir_ref))
         assert {entry["path"] for entry in directory["entries"]} == {"raw.txt", "notes.txt"}
         for entry in directory["entries"]:
-            read = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=dir_ref,
-                path=entry["path"], observation_ref=entry["observation"]["observation_ref"], byte_limit=1000))
+            read = _accepted(_call(runtime, channel, "human_interaction.read", **entry["reader"]["arguments"], limit=1000))
             assert read["text"] == (source / entry["path"]).read_text()
-        upload_page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=upload_ref, byte_limit=1000))
-        literal = base64.b64decode(upload_page["base64"]) if upload_page["encoding"] == "base64" else upload_page["text"].encode()
-        assert literal == b"\xffhuman measurement\x80"
+        upload_page = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials", reference_ref=upload_ref, limit=1000))
+        assert upload_page["text"] is None and Path(upload_page["access_path"]).read_bytes() == b"\xffhuman measurement\x80"
     finally:
         runtime.close()
 
@@ -251,16 +251,16 @@ def test_human_upload_reader_rejects_wrong_identity_path_and_corrupt_command(tmp
             corrupt_code = "human_response_spool_invalid"
         arguments = {"quest_ref": quest, "source_ref": source, "version_ref": version}
         descriptor, = human_upload_readers(human, **arguments, source_quest_ref=quest)
-        assert descriptor["reader"]["args"]["source_quest_ref"] == quest
+        assert descriptor["reader"]["arguments"]["source_quest_ref"] == quest
         content = read_human_upload(human, **arguments, entry_path=descriptor["path"])
-        assert base64.b64decode(content["text"]) == literal
+        assert content["text"] is None and Path(content["access_path"]).read_bytes() == literal
         with pytest.raises(OwnerConflict, match="content_version_unbound"):
             read_human_upload(human, **{**arguments, "version_ref": "wrong"}, entry_path=descriptor["path"])
         with pytest.raises(OwnerConflict, match="content_source_unbound|research_help_request_unbound"):
             read_human_upload(human, **{**arguments, "quest_ref": "foreign"}, entry_path=descriptor["path"])
         with pytest.raises(OwnerConflict, match="content_entry_invalid"):
             read_human_upload(human, **arguments, entry_path="../unselected.txt")
-        with pytest.raises(OwnerConflict, match="content_page_invalid"):
+        with pytest.raises(OwnerConflict, match="content_offset_invalid|content_page_invalid"):
             read_human_upload(human, **arguments, entry_path=descriptor["path"], offset=len(literal) + 1)
         with runtime._database.write() as connection:
             connection.execute(text(corrupt_sql), {"ref": source})

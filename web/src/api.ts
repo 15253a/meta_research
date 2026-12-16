@@ -5998,7 +5998,57 @@ export function followProjection(
 
 export type OutputLanguage = "zh" | "en";
 export type ResearchLibraryEntry = "questions" | "baselines" | "datasets" | "literature" | "human" | "environments";
-export type ResearchContentReader = { source_ref?: string; version_ref?: string | null; entry_path?: string; selection_path?: string | null; ref?: string; operation?: string; question_ref?: string; basis_ref?: string; expected_basis_hash?: string };
+export type ResearchContentReaderFields = {
+  operation_id?: string;
+  source_ref?: string;
+  version_ref?: string | null;
+  entry_path?: string;
+  selection_path?: string | null;
+  ref?: string;
+  operation?: string;
+  question_ref?: string;
+  basis_ref?: string;
+  expected_basis_hash?: string;
+  constraint_ref?: string;
+  treatment_ref?: string;
+  request_ref?: string;
+  response_ref?: string;
+};
+export type ResearchContentReader =
+  | { operation_id: string; arguments: Record<string, unknown> }
+  | ResearchContentReaderFields;
+export function readResearchRef(reader?: ResearchContentReader | null): ResearchContentReaderFields {
+  if (!reader || typeof reader !== "object") return {};
+  if ("arguments" in reader && reader.arguments && typeof reader.arguments === "object") {
+    const args = reader.arguments as ResearchContentReaderFields;
+    return {
+      ...args,
+      operation_id: typeof reader.operation_id === "string" ? reader.operation_id : args.operation_id,
+    };
+  }
+  return reader as ResearchContentReaderFields;
+}
+export function withReaderEntryPath(reader: ResearchContentReader, entryPath: string): ResearchContentReader {
+  if ("arguments" in reader && reader.arguments && typeof reader.arguments === "object") {
+    return {
+      operation_id: reader.operation_id,
+      arguments: { ...reader.arguments, entry_path: entryPath },
+    };
+  }
+  return { ...reader, entry_path: entryPath };
+}
+export function researchContentDownloadUrl(questRef: string, reader: ResearchContentReader, entryPath?: string): string {
+  const resolved = readResearchRef(reader);
+  const parameters = new URLSearchParams({
+    quest_ref: questRef,
+    source_ref: resolved.source_ref ?? "",
+  });
+  if (resolved.version_ref) parameters.set("version_ref", resolved.version_ref);
+  if (resolved.selection_path) parameters.set("selection_path", resolved.selection_path);
+  const effectiveEntryPath = entryPath ?? resolved.entry_path;
+  if (effectiveEntryPath) parameters.set("entry_path", effectiveEntryPath);
+  return `/api/v1/research-content/download?${parameters}`;
+}
 export type ResearchLibraryItem = Record<string, unknown> & {
   ref?: string; title?: string; name?: string; summary?: string; status?: string;
   request_ref?: string; response_count?: number;
@@ -6007,9 +6057,10 @@ export type ResearchLibraryItem = Record<string, unknown> & {
   creation_basis_reader?: ResearchContentReader | null;
   relation_count?: number;
 };
-export type ResearchLibraryPage = { items: ResearchLibraryItem[]; next_offset: number | null; query_revision?: string; result_state?: string; total_count?: number; request_next_cursor?: string | null; guidance_next_offset?: number | null; guidance_query_revision?: string; creation_basis_reader?: ResearchContentReader | null; work_materials?: WorkMaterialReference[] };
+export type ResearchLibraryPage = { items: ResearchLibraryItem[]; total?: number; offset?: number; limit?: number; next_offset: number | null; query_revision?: string; total_count?: number; request_next_cursor?: string | null; guidance_next_offset?: number | null; guidance_query_revision?: string; creation_basis_reader?: ResearchContentReader | null; work_materials?: WorkMaterialReference[] };
 export type ResearchContentPage = {
-  text?: string; content?: unknown; next_offset: number | null; status?: string;
+  text?: string | null; content?: unknown; next_offset: number | null; status?: string;
+  complete?: boolean; media_type?: string; total_bytes?: number; access_path?: string | null; hint?: string;
   [key: string]: unknown;
 };
 async function readResearchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -6041,16 +6092,17 @@ export function fetchResearchLibrary(entry: ResearchLibraryEntry, questRef: stri
     const parameters = new URLSearchParams({ quest_ref: questRef, ref: scope.formal_ref });
     return readResearchJson<ResearchLibraryPage>(`/api/v1/research-formal?${parameters}`, signal);
   }
-  const parameters = new URLSearchParams({ quest_ref: questRef, query, offset: String(offset), limit: "12", ...scope });
+  const parameters = new URLSearchParams({ quest_ref: questRef, query, offset: String(offset), limit: "20", ...scope });
   return readResearchJson<ResearchLibraryPage>(`/api/v1/research-library/${entry}?${parameters}`, signal);
 }
 export function fetchResearchContent(questRef: string, reader: ResearchContentReader, offset: number, signal?: AbortSignal) {
-  if (!reader.source_ref || !reader.version_ref) throw new ProductError("research_content_reference_invalid");
-  const parameters = new URLSearchParams({ quest_ref: questRef, source_ref: reader.source_ref, offset: String(offset), limit: "16384" });
-  if (reader.version_ref) parameters.set("version_ref", reader.version_ref);
-  if (reader.entry_path) parameters.set("entry_path", reader.entry_path);
-  if ("selection_path" in reader && reader.selection_path !== undefined) {
-    parameters.set("selection_path", reader.selection_path ?? "");
+  const resolved = readResearchRef(reader);
+  if (!resolved.source_ref) throw new ProductError("research_content_reference_invalid");
+  const parameters = new URLSearchParams({ quest_ref: questRef, source_ref: resolved.source_ref, offset: String(offset), limit: "16384" });
+  if (resolved.version_ref) parameters.set("version_ref", resolved.version_ref);
+  if (resolved.entry_path) parameters.set("entry_path", resolved.entry_path);
+  if ("selection_path" in resolved && resolved.selection_path !== undefined) {
+    parameters.set("selection_path", resolved.selection_path ?? "");
   }
   return readResearchJson<ResearchContentPage>(`/api/v1/research-content?${parameters}`, signal);
 }

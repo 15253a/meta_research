@@ -27,15 +27,15 @@ def test_asset_reader_supplies_complete_adoption_and_authority_checks_it(tmp_pat
             adopted = page["selected_evidence_binding"]
             assert adopted["source_kind"] == "AssetVersion"
             assert adopted["source_binding"] == asset.as_binding().as_dict()
-            assert adopted["reader"] == {"operation": "research_memory.content.read",
-                "args": {"source_ref": asset.version_ref, "version_ref": asset.version_ref}}
+            assert adopted["reader"] == {"operation_id": "research_memory.content.read",
+                "arguments": {"source_ref": asset.version_ref, "version_ref": asset.version_ref}}
             entries.append(adopted)
         authority = TargetCommitEvidenceCatalog(graph, memory)
         authority.verify_plan_evidence_catalog(quest_ref=quest["quest_ref"],
             evidence_catalog=entries, expected_reference_revision=33,
             require_complete=False, selected_evidence_refs=frozenset(e["evidence_ref"] for e in entries))
         forged = deepcopy(entries)
-        forged[0]["reader"]["args"]["version_ref"] = entries[1]["source_ref"]
+        forged[0]["reader"]["arguments"]["version_ref"] = entries[1]["source_ref"]
         with pytest.raises(OwnerConflict):
             authority.verify_plan_evidence_catalog(quest_ref=quest["quest_ref"],
                 evidence_catalog=forged, expected_reference_revision=33, require_complete=False)

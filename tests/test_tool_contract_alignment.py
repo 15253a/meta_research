@@ -142,7 +142,7 @@ def test_public_content_keeps_three_distinct_pagination_endings_and_exact_errors
             if page["next_offset"] is None:
                 break
             offset = page["next_offset"]
-        assert offset > 0 and page["complete"] is False
+        assert offset > 0 and page["complete"] is True
         assert hashlib.sha256(b"".join(chunks)).hexdigest() == page["content_hash"]
         assert json.loads(b"".join(chunks)) == memory.read_question_content(
             question.content_ref, question.content_hash)
@@ -178,10 +178,8 @@ def test_public_content_keeps_three_distinct_pagination_endings_and_exact_errors
         assert bad_version["isError"] is True
         assert bad_version["structuredContent"]["code"] == "content_version_unbound"
         diagnosis = bad_version["structuredContent"]["details"]["message"]
-        assert "source/version" in diagnosis
-        assert "research_graph.questions.page" in diagnosis
-        assert "exact reader arguments" in diagnosis and "source_quest_ref" in diagnosis
-        assert "Other content may exist" in diagnosis
+        assert "version_ref" in diagnosis
+        assert "ReaderRef" in diagnosis and "arguments" in diagnosis
         assert json.loads(bad_version["content"][0]["text"]) == bad_version["structuredContent"]
         assert _call(gateway, channel, operation, source)["isError"] is False
         for unavailable in ("research_graph.literature.page", "unregistered.read"):

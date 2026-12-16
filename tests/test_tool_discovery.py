@@ -87,15 +87,15 @@ def test_real_root_can_page_contracts_and_call_known_reader_first(tmp_path):
             if op != "assistant.content.generate"
         )
         assert [item["operation_id"] for item in items] == expected_companion_ops
-        default_ops = call(runtime, channel, "tools.catalog.page", view="operations", limit=100)["structuredContent"]["items"]
+        default_ops = call(runtime, channel, "tools.catalog.page", view="operations", limit=25)["structuredContent"]["items"]
         assert all(item["callable_in_current_session"] is True and item["access_mode"] != "reconcile" for item in default_ops)
         contract = call(runtime, channel, "tools.contracts.read", operation_id=reader)
         assert contract["isError"] is False, contract
         value = contract["structuredContent"]
         assert value["name"] == reader
-        assert {"source_ref", "version_ref"} <= set(value["inputSchema"]["required"])
-        assert "asset_ref" in value["inputSchema"]["properties"]["source_ref"]["description"]
-        assert "version_ref" in value["errors"]["operation_codes"]["content_source_unbound"]
+        assert "source_ref" in set(value["inputSchema"]["required"]) and "version_ref" in set(value["inputSchema"]["properties"])
+        assert "ReaderRef" in value["inputSchema"]["properties"]["source_ref"]["description"]
+        assert "ReaderRef" in value["errors"]["operation_codes"]["content_source_unbound"]
         assert value["outputSchema"]["type"] == "object"
         projected = call(runtime, channel, "tools.call", operation_id=reader,
                          arguments={"source_ref": question.question_ref, "version_ref": question.content_ref})

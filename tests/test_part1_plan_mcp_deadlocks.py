@@ -1089,7 +1089,7 @@ def test_schema_problem_enforces_oneof_anyof_pattern_const_minitems_with_field_d
         assert p_payload["code"] == "semantic_input_schema_mismatch"
         assert p_payload["details"]["path"] == ["query_revision"]
         assert p_payload["details"]["requirement"] == "pattern"
-        assert p_payload["details"]["expected"] == "^[0-9a-f]{64}$"
+        assert p_payload["details"]["expected"] == "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"
 
         # 2) minItems on research_graph.quest_goal.evolve
         res_min = call_op(
@@ -1353,21 +1353,25 @@ def test_tools_catalog_overview_exposes_session_call_permissions(tmp_path: Path)
             assert isinstance(overview["callable_total"], int)
             assert 0 < overview["callable_total"] == overview["total"]
             assert all(item.get("callable_in_current_session") is True for item in overview["items"])
-            _, all_resp = gateway.dispatch(
-                conn.token,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "tools.catalog.page",
-                        "arguments": {"view": "all_contracts", "limit": 100},
+            all_items = []
+            next_off = 0
+            while next_off is not None:
+                _, all_resp = gateway.dispatch(
+                    conn.token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "tools.catalog.page",
+                            "arguments": {"view": "all_contracts", "offset": next_off, "limit": 25},
+                        },
                     },
-                },
-            )
-            assert all_resp is not None and all_resp["result"]["isError"] is False
-            all_contracts = all_resp["result"]["structuredContent"]
-            all_items = all_contracts["items"]
+                )
+                assert all_resp is not None and all_resp["result"]["isError"] is False
+                all_contracts = all_resp["result"]["structuredContent"]
+                all_items.extend(all_contracts["items"])
+                next_off = all_contracts["next_offset"]
             assert len(all_items) == all_contracts["total"]
             assert all(item.get("callable_in_current_session") is True for item in all_items)
             by_purpose = {entry["purpose"]: entry for entry in overview["purposes"]}

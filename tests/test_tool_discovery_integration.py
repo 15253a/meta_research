@@ -95,11 +95,27 @@ def test_bundle_discovery_tracks_human_wait_and_same_root_resume(tmp_path):
                 return _tool_call(client, headers, operation_id=name,
                                   arguments=arguments, request_id=20)
 
-            before = _structured(call("tools.catalog.page", {"view": "operations", "limit": 100}))
-            before_ids = {item["operation_id"] for item in before["items"]}
+            def collect_catalog_pages(**extra):
+                all_items = []
+                offset = 0
+                catalog_hash = None
+                while True:
+                    args = {"view": "operations", "limit": 25, "offset": offset, **extra}
+                    if catalog_hash is not None:
+                        args["catalog_hash"] = catalog_hash
+                    page = _structured(call("tools.catalog.page", args))
+                    if catalog_hash is None:
+                        catalog_hash = page["catalog_hash"]
+                    all_items.extend(page["items"])
+                    if page["next_offset"] is None:
+                        return all_items, catalog_hash
+                    offset = page["next_offset"]
+
+            before_items, before_catalog_hash = collect_catalog_pages()
+            before_ids = {item["operation_id"] for item in before_items}
             assert all(not op.endswith(".reconcile") for op in before_ids)
-            before_with_reconcile = _structured(call("tools.catalog.page", {"view": "operations", "include_reconcile": True, "limit": 100}))
-            before_with_reconcile_ids = {item["operation_id"] for item in before_with_reconcile["items"]}
+            before_with_reconcile_items, _ = collect_catalog_pages(include_reconcile=True)
+            before_with_reconcile_ids = {item["operation_id"] for item in before_with_reconcile_items}
             first_page = _structured(call("tools.catalog.page", {"view": "operations", "limit": 1}))
             assert first_page["next_offset"] == 1
             reader = "research_graph.datasets.page"
@@ -110,14 +126,14 @@ def test_bundle_discovery_tracks_human_wait_and_same_root_resume(tmp_path):
             assert opened["condition"]["request_status"] == "open"
             assert opened["task_yield"]["status"] == "yielded"
 
-            waiting = _structured(call("tools.catalog.page", {"view": "operations", "limit": 100}))
-            waiting_ids = {item["operation_id"] for item in waiting["items"]}
+            waiting_items, waiting_catalog_hash = collect_catalog_pages()
+            waiting_ids = {item["operation_id"] for item in waiting_items}
             assert waiting_ids < before_with_reconcile_ids
             assert {"tools.catalog.page", "tools.contracts.read",
                     "effects.reconcile"} <= waiting_ids
             assert reader not in waiting_ids
             assert "human_request.open" not in waiting_ids
-            assert waiting["catalog_hash"] != before["catalog_hash"]
+            assert waiting_catalog_hash != before_catalog_hash
             stale_page = call("tools.catalog.page", {
                 "view": "operations",
                 "offset": first_page["next_offset"], "limit": 1,
@@ -165,8 +181,8 @@ def test_bundle_discovery_tracks_human_wait_and_same_root_resume(tmp_path):
                 idempotency_key="resume-discovery-root",
             )
             assert response["decision"] == "deferred"
-            resumed = _structured(call("tools.catalog.page", {"view": "operations", "limit": 100}))
-            assert {item["operation_id"] for item in resumed["items"]} == before_ids
+            resumed_items, _ = collect_catalog_pages()
+            assert {item["operation_id"] for item in resumed_items} == before_ids
             assert call(reader, {})["isError"] is False
             assert call("tools.call", {"operation_id": reader, "arguments": {}})["isError"] is False
     finally:
