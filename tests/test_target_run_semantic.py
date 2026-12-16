@@ -184,7 +184,6 @@ def test_progress_tool_derives_run_and_verifies_scope_before_and_after_read():
             'execution_attempt_ref': 'target-attempt:1',
             'currentness_known': True,
             'current': True,
-            'handle': projection_plain_value(entry.current_handle),
         },
     }
     assert agent.context_checks == 2
@@ -205,7 +204,7 @@ def test_observe_returns_exact_current_root_context() -> None:
     work = content["work_summary"]
     assert work["currentness_known"] is True
     assert work["current"] is True
-    assert work["handle"] == projection_plain_value(entry.current_handle)
+    assert "handle" not in work
     assert work["target_ref"] == entry.target_ref
     assert work["target_run_ref"] == entry.current_handle.target_run_ref
     assert runtime.query_count == 1

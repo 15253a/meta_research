@@ -1,5 +1,6 @@
 """Follow resource indexes to immutable, paged directory contents over MCP."""
 import base64
+from pathlib import Path
 import shutil
 
 import pytest
@@ -141,7 +142,7 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
             exact = _read(call, prefix + ".read", **{ref_field: ref})["result"]
             if resource == "datasets":
                 item, = exact["selection_readers"]
-                args = item["reader"]
+                args = item["reader"]["arguments"]
                 assert {k: v for k, v in args.items() if k != "selection_path"} == {"source_ref": ref, "version_ref": expected[ref][0]}
                 assert args.get("selection_path") is None
             else:
@@ -173,7 +174,11 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
                 offset = 0
                 while True:
                     page = _read(call, "research_memory.content.read", **args, entry_path=path, offset=offset, limit=3)
-                    data += base64.b64decode(page["text"]) if page["encoding"] == "base64" else page["text"].encode()
+                    if page["text"] is None:
+                        data = Path(page["access_path"]).read_bytes()
+                        assert page["complete"] is True and page["next_offset"] is None
+                        break
+                    data += page["text"].encode()
                     if page["complete"]:
                         break
                     offset = page["next_offset"]

@@ -14,6 +14,13 @@ from sqlalchemy import text
 
 from meta_research.context_presentation import ContextReadError, context_read_page
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
+from meta_research.research_pagination import (
+    DEFAULT_BYTE_PAGE_LIMIT,
+    binary_byte_page,
+    canonical_reader,
+    decode_utf8_window,
+    text_byte_page,
+)
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 from meta_research.resource_preparation import prepared_resource
 
@@ -1017,7 +1024,7 @@ class CreationBasisMemory:
             or source["source"]["path"] != witness["path"]
             or source["source"]["observation_ref"] != witness["observation_ref"]):
             raise OwnerConflict("creation_inheritance_invalid")
-        content = self.read_source(predecessor, source_key, witness["offset"], max(1, witness["length"]))["content"]
+        content = self._read_source_bytes(predecessor, source_key, witness["offset"], witness["length"])
         if len(content) != witness["length"] or hashlib.sha256(content).hexdigest() != witness["chunk_sha256"]:
             raise OwnerConflict("creation_inheritance_invalid")
         return source
@@ -1096,7 +1103,7 @@ class CreationBasisMemory:
             inherited_sources = [copy.deepcopy(selected[key]) for key in keys]
             for source in inherited_sources:
                 source["inherited_from"] = self.reference(predecessor)
-                self.read_source(predecessor, source["material_key"], 0, 1)
+                self._read_source_bytes(predecessor, source["material_key"], 0, 1)
             prior_literature = self._literature_relations(predecessor)
             literature_decisions = {item["snapshot_ref"]: item for item in delta["literature_decisions"]}
             if len(literature_decisions) != len(delta["literature_decisions"]) or set(literature_decisions) != set(prior_literature):
@@ -1144,7 +1151,7 @@ class CreationBasisMemory:
                         raise OwnerConflict("creation_inheritance_invalid")
             for source in basis["sources"]:
                 if source.get("inherited_from") is not None and source.get("custody") == "linked_local":
-                    self.read_source(basis, source["material_key"], 0, 1)
+                    self._read_source_bytes(basis, source["material_key"], 0, 1)
             return inputs
 
     def _accept(self, body):
@@ -1417,10 +1424,23 @@ class CreationBasisMemory:
         value = json.loads(row.binding_json)
         return self.query(value["basis"]["basis_ref"], value["basis"]["basis_hash"])
 
-    def read_source(self, basis, material_key, offset=0, limit=65536):
+    @staticmethod
+    def _lookup_source(basis, material_key):
         source = next((entry for entry in basis["sources"] if entry["material_key"] == material_key), None)
         if source is None:
             raise OwnerConflict("creation_source_unbound")
+        return source
+
+    def _read_source_bytes(self, basis, material_key, offset=0, limit=1) -> bytes:
+        source = self._lookup_source(basis, material_key)
+        if source["binding"] is not None:
+            return self._owner.read_asset_verified_bytes(
+                source["binding"]["version_ref"], offset=offset, limit=limit
+            )
+        return self.read_source(basis, material_key, offset, max(1, limit))["content"]
+
+    def read_source(self, basis, material_key, offset=0, limit=65536):
+        source = self._lookup_source(basis, material_key)
         if source["binding"] is None:
             if basis.get("input_identity") is not None:
                 from meta_research.creation_inputs import material_bytes
@@ -1428,17 +1448,24 @@ class CreationBasisMemory:
                 reference = source["reference"]
                 with self.workspaces.server_files._open_reference(reference["source"], "") as (_, details):
                     if details["kind"] != "file":
+                        retained = self._retained_original_files(basis, reference["reference_ref"])
+                        retained_keys = ", ".join(item["material_key"] for item in retained if item.get("material_key"))
+                        correction = "This reference describes a directory, not file content. Use a retained file's exact reader. entry_path does not select creation source files."
+                        if retained_keys:
+                            correction = f"{correction} Retained material_keys: {retained_keys}."
                         raise OwnerConflict("creation_source_file_required", {
                             "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"],
                             "material_key": material_key,
-                            "correction": "This reference describes a directory, not file content. Use a retained file's exact reader. entry_path does not select creation source files.",
-                            "retained_files": self._retained_original_files(basis, reference["reference_ref"]),
+                            "correction": correction,
+                            "retained_files": retained,
                         })
                 page = self.workspaces.server_files.read(reference["source"], path="",
                     observation_ref=details["observation_ref"], offset=offset, max_bytes=limit)
                 return {**page, "content": material_bytes(page)}
             return self.read_workspace(basis, source, offset, limit)
         page = self._owner.read_asset_content_page(source["binding"]["version_ref"], offset=offset, limit=limit)
+        if page.get("text") is None and "media_type" in page:
+            return {**page, "content": None}
         content = page.get("text")
         if isinstance(content, str):
             content = base64.b64decode(content) if page.get("encoding") == "base64" else content.encode("utf-8")
@@ -1459,13 +1486,14 @@ class CreationBasisMemory:
                 and item.get("source", {}).get("kind") == "original_file"
                 and item["source"]["reference_ref"] == reference_ref
             ):
-                reader = {
-                    "operation": "research_memory.content.read",
-                    "source_ref": item["binding"]["version_ref"],
-                    "version_ref": item["binding"]["version_ref"],
-                }
-                if source_quest_ref is not None:
-                    reader.setdefault("source_quest_ref", source_quest_ref)
+                reader = canonical_reader(
+                    "research_memory.content.read",
+                    {
+                        "source_ref": item["binding"]["version_ref"],
+                        "version_ref": item["binding"]["version_ref"],
+                    },
+                    source_quest_ref=source_quest_ref,
+                )
                 files.append(
                     {
                         "material_key": item["material_key"],
@@ -1480,11 +1508,23 @@ class CreationBasisMemory:
         views = []
         for source in basis["sources"]:
             binding = source["binding"]
-            reader = ({"operation": "research_memory.content.read", "source_ref": binding["version_ref"], "version_ref": binding["version_ref"]}
-                if binding is not None else {"operation": "research_memory.creation_basis.read", "basis_ref": basis["basis_ref"],
-                    "expected_basis_hash": basis["basis_hash"], "view": "source", "material_key": source["material_key"]})
-            if source_quest_ref is not None:
-                reader.setdefault("source_quest_ref", source_quest_ref)
+            if binding is not None:
+                reader = canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": binding["version_ref"], "version_ref": binding["version_ref"]},
+                    source_quest_ref=source_quest_ref,
+                )
+            else:
+                reader = canonical_reader(
+                    "research_memory.creation_basis.read",
+                    {
+                        "basis_ref": basis["basis_ref"],
+                        "expected_basis_hash": basis["basis_hash"],
+                        "view": "source",
+                        "material_key": source["material_key"],
+                    },
+                    source_quest_ref=source_quest_ref,
+                )
             view = {**source, "reader": reader}
             reference = source.get("reference", {})
             if binding is None and reference.get("source", {}).get("kind") == "directory":
@@ -1541,8 +1581,8 @@ class CreationBasisMemory:
         self.require_current(basis)
         payload = {"basis": self.reference(basis), "literature": literature}
         documents = {"basis.json": canonical_json({**self.reference(basis), "input_identity": basis.get("input_identity"),
-            "reader": {"operation": "research_memory.creation_basis.read", "basis_ref": basis["basis_ref"],
-                "expected_basis_hash": basis["basis_hash"], "view": "understanding"}}).encode(),
+            "reader": canonical_reader("research_memory.creation_basis.read", {"basis_ref": basis["basis_ref"],
+                "expected_basis_hash": basis["basis_hash"], "view": "understanding"})}).encode(),
             "understanding.json": canonical_json(basis["understanding"]).encode(),
             "sources.json": canonical_json(self.source_views(basis)).encode()}
         if basis.get("applicability") is not None:
@@ -1550,15 +1590,15 @@ class CreationBasisMemory:
         if basis.get("inherited_literature"):
             documents["inherited-literature.json"] = canonical_json([{
                 **item, "evidence": self._owner.read_literature_proposal_evidence(item["snapshot"]["snapshot_ref"]),
-                "reader": {"operation": "research_memory.content.read", "source_ref": item["snapshot"]["snapshot_ref"],
-                    "version_ref": item["snapshot"]["snapshot_ref"]}} for item in basis["inherited_literature"]]).encode()
+                "reader": canonical_reader("research_memory.content.read", {"source_ref": item["snapshot"]["snapshot_ref"],
+                    "version_ref": item["snapshot"]["snapshot_ref"]})} for item in basis["inherited_literature"]]).encode()
         if literature is not None:
             documents["literature.json"] = canonical_json(literature).encode()
             snapshot_ref = literature["source_snapshot"]["snapshot_ref"]
             metadata = self._owner.read_literature_snapshot_metadata(snapshot_ref)
             documents["papers.json"] = canonical_json(metadata.get("papers_ledger") or metadata["papers"]).encode()
-            documents["literature-reader.json"] = canonical_json({"operation": "research_memory.content.read",
-                "source_ref": snapshot_ref, "version_ref": snapshot_ref}).encode()
+            documents["literature-reader.json"] = canonical_json(canonical_reader("research_memory.content.read",
+                {"source_ref": snapshot_ref, "version_ref": snapshot_ref})).encode()
         manifest = []
         if binding.location.context_generation is not None:
             destination = self.workspaces.destination_for_manual_creation(binding.location.request_ref,
@@ -1578,12 +1618,18 @@ class CreationBasisMemory:
 
 def read_creation_basis(memory, runtime, collaboration, context, arguments, *, advancement_engine=None):
     try:
-        basis = memory.creation_bases.query(arguments["basis_ref"], arguments["expected_basis_hash"])
+        basis_ref = arguments.get("basis_ref")
+        expected_basis_hash = arguments.get("expected_basis_hash")
         exact_request_basis = None
         if context.phase == "creation_materials":
             operation = collaboration._creation_material_operation(context)
             operation.authorize(context)
             work = getattr(operation, "work", None)
+            if basis_ref is None and work is not None and isinstance(work.read_basis, dict):
+                basis_ref = work.read_basis.get("basis_ref")
+            if not isinstance(basis_ref, str) or not basis_ref:
+                raise OwnerConflict("creation_basis_missing")
+            basis = memory.creation_bases.query(basis_ref, expected_basis_hash)
             historical = work is not None and work.read_basis_historical
             identity = basis.get("input_identity")
             if work is not None and work.read_basis != memory.creation_bases.reference(basis):
@@ -1626,6 +1672,11 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments, *, a
                     if request is None:
                         raise OwnerConflict("creation_basis_unbound")
                     exact_request_basis = request.scope.get("creation_basis")
+                    if basis_ref is None and isinstance(exact_request_basis, dict):
+                        basis_ref = exact_request_basis.get("basis_ref")
+            if not isinstance(basis_ref, str) or not basis_ref:
+                raise OwnerConflict("creation_basis_missing")
+            basis = memory.creation_bases.query(basis_ref, expected_basis_hash)
         if exact_request_basis is not None:
             if exact_request_basis != memory.creation_bases.reference(basis):
                 raise OwnerConflict("creation_basis_unbound")
@@ -1643,15 +1694,57 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments, *, a
                     "path": ["material_key"], "message": "material_key is required for view=source.",
                     "correction": "Use a material_key from this basis's sources.",
                 })
-            page = memory.creation_bases.read_source(basis, arguments["material_key"], arguments.get("offset", 0), min(int(arguments.get("limit", 8192)), 65536))
-            content = page.pop("content")
+            req_offset = int(arguments.get("offset", 0))
+            req_limit = int(arguments.get("limit", DEFAULT_BYTE_PAGE_LIMIT))
+            page = memory.creation_bases.read_source(basis, arguments["material_key"], req_offset, req_limit)
+            content = page.pop("content", None)
+            if "entries" in page:
+                return {**page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
+            if "total_bytes" in page:
+                return {**page, "source_ref": basis["basis_ref"], "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
             if isinstance(content, bytes):
-                try:
-                    page["text"] = content.decode("utf-8")
-                except UnicodeDecodeError:
-                    page["content_base64"] = base64.b64encode(content).decode()
-            # Preserve "entries" for directory listings; default to raw "bytes" for file byte windows.
-            return {"offset_unit": "bytes", **page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
+                obs = page.get("observation")
+                raw_total = page.get("total_bytes")
+                total_bytes = (
+                    int(raw_total)
+                    if isinstance(raw_total, int)
+                    else (int(obs["size"]) if isinstance(obs, dict) and "size" in obs else req_offset + len(content))
+                )
+                entry_p = page.get("entry_path") or page.get("path") or None
+                access_p = page.get("access_path")
+                decoded_text, consumed, is_binary = decode_utf8_window(
+                    content,
+                    offset=req_offset,
+                    limit=req_limit,
+                    total_bytes=total_bytes,
+                    peek=content[:4],
+                    entry_path=entry_p,
+                )
+                if is_binary:
+                    return binary_byte_page(
+                        source_ref=basis["basis_ref"],
+                        entry_path=entry_p,
+                        media_type="application/octet-stream",
+                        total_bytes=total_bytes,
+                        access_path=access_p,
+                        basis_ref=basis["basis_ref"],
+                        basis_hash=basis["basis_hash"],
+                    )
+                complete = (total_bytes == 0 and req_offset == 0) or (req_offset + consumed >= total_bytes)
+                return text_byte_page(
+                    source_ref=basis["basis_ref"],
+                    entry_path=entry_p,
+                    text=decoded_text or "",
+                    offset=req_offset,
+                    next_offset=None if complete else req_offset + consumed,
+                    total_bytes=total_bytes,
+                    complete=complete,
+                    access_path=access_p,
+                    basis_ref=basis["basis_ref"],
+                    basis_hash=basis["basis_hash"],
+                    offset_unit="utf8_bytes",
+                )
+            return {**page, "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
         if arguments["view"] == "literature":
             relation = memory.creation_bases._literature_relations(basis).get(arguments.get("snapshot_ref"))
             if relation is None:
@@ -1660,9 +1753,8 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments, *, a
             if memory.query_literature_snapshot(snapshot["snapshot_ref"]).snapshot_hash != snapshot["snapshot_hash"]:
                 raise OwnerConflict("creation_literature_unbound")
             page = memory.read_literature_content_page(snapshot["snapshot_ref"],
-                entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=min(int(arguments.get("limit", 8192)), 65536))
-            # Preserve page offset_unit if supplied (e.g. "utf8_bytes" or "bytes"); default to raw "bytes".
-            return {"offset_unit": "bytes", **page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
+                entry_path=arguments.get("entry_path"), offset=arguments.get("offset", 0), limit=int(arguments.get("limit", DEFAULT_BYTE_PAGE_LIMIT)))
+            return {**page, "snapshot": snapshot, "original_basis": relation["original_basis"]}
         value = {"understanding": memory.creation_bases.understanding_view(basis),
             "sources": memory.creation_bases.source_views(basis, source_quest_ref=arguments.get("source_quest_ref")),
             "corrections": basis["corrections"], "search_assessment": basis["search_assessment"],
@@ -1670,7 +1762,7 @@ def read_creation_basis(memory, runtime, collaboration, context, arguments, *, a
             "applicability": basis.get("applicability"), "inherited_literature": basis.get("inherited_literature", []),
             "prepared_understanding": (None if basis["predecessor"] is None else memory.creation_bases.query(
                 basis["predecessor"]["basis_ref"], basis["predecessor"]["basis_hash"])["understanding"])}
-        return {**context_read_page(value, path=[], offset=arguments.get("offset", 0), limit=min(arguments.get("limit", 8192), 16384)),
+        return {**context_read_page(value, path=[], offset=arguments.get("offset", 0), limit=int(arguments.get("limit", DEFAULT_BYTE_PAGE_LIMIT)), source_ref=basis["basis_ref"]),
             "basis_ref": basis["basis_ref"], "basis_hash": basis["basis_hash"]}
     except (OwnerConflict, ContextReadError) as error:
         raise SemanticMcpError(error.code, error.details) from error
@@ -1689,11 +1781,11 @@ def creation_basis_operations(memory, runtime, collaboration, *, advancement_eng
             advancement_engine=advancement_engine,
         )
     return (SemanticOperation(semantic_operation_id="research_memory.creation_basis.read", owning_module="research_memory",
-        description="Read the exact authorized existing-work basis, source or prior literature. Companion may pass source_quest_ref for another currently HC-authorized Quest. Applicability distinguishes retained claims, changed scope and unresolved creation limits. Protected reassessment can read only its exact historical predecessor. DeepFetch can read its bound basis and exact prior snapshots with view=literature and snapshot_ref; reuse never creates a new run or snapshot binding. Unselected or linked historical bytes may be unavailable. Imported work retains external provenance.",
+        description="Read the exact authorized existing-work basis, source or prior literature (basis_ref/expected_basis_hash are optional when bound on the channel or unique). Companion may pass source_quest_ref for another currently HC-authorized Quest. DeepFetch can read its bound basis and exact prior snapshots with view=literature and snapshot_ref.",
         input_schema={"type": "object", "additionalProperties": False, "properties": {
             "source_quest_ref": {"type": "string", "minLength": 1, "maxLength": 256},
-            "basis_ref": {"type": "string", "minLength": 1}, "expected_basis_hash": {"type": "string", "minLength": 64, "maxLength": 64},
+            "basis_ref": {"type": "string", "minLength": 1, "maxLength": 256}, "expected_basis_hash": {"type": "string", "minLength": 1, "maxLength": 256},
             "view": {"type": "string", "enum": ["understanding", "source", "literature"]}, "material_key": {"type": "string"},
             "snapshot_ref": {"type": "string", "minLength": 1}, "entry_path": {"type": "string", "minLength": 1},
-            "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 65536}},
-            "required": ["basis_ref", "expected_basis_hash", "view"]}, output_schema={"type": "object"}, handler=read),)
+            "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 65536, "default": DEFAULT_BYTE_PAGE_LIMIT}},
+            "required": ["view"]}, output_schema={"type": "object"}, handler=read),)

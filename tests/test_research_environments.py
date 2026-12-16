@@ -80,6 +80,10 @@ def test_existing_equipment_directory_and_service_need_no_asset_or_build_target(
     assert graph.query_environments(question_ref=question.question_ref)["total"] == 3
 
 
+def _strip_summary_head(items):
+    return [{k: v for k, v in item.items() if k not in {"ref", "label", "kind", "summary", "reader"}} for item in items]
+
+
 def test_environment_pages_preserve_metadata_and_do_not_discover_other_quests(runtime):
     graph = runtime.owners.research_graph
     one, two = _quest(runtime, "one"), _quest(runtime, "two")
@@ -95,7 +99,7 @@ def test_environment_pages_preserve_metadata_and_do_not_discover_other_quests(ru
     assert {item["environment_ref"] for item in items} == expected
     assert all(item["metadata"]["conditions"] == "Booking required" for item in items)
     assert graph.query_environment(foreign["environment_ref"], quest_ref=one.quest_ref) is None
-    assert graph.query_environments(query="EEG-7", quest_ref=two.quest_ref)["items"] == [foreign]
+    assert _strip_summary_head(graph.query_environments(query="EEG-7", quest_ref=two.quest_ref)["items"]) == [foreign]
     for arguments in ({"limit": 101}, {"offset": -1}, {"environment_ref": "e", "question_ref": "q"}):
         with pytest.raises(OwnerConflict, match="environment_page"):
             graph.query_environments(**arguments)
@@ -126,7 +130,7 @@ def test_new_snapshot_and_machine_adaptation_preserve_original_content_and_usage
     assert usage["environment_ref"] == original["environment_ref"]
     assert original["asset_bindings"][0]["version_ref"] == original_asset.version_ref
     assert adapted["asset_bindings"][0]["version_ref"] == adapted_asset.version_ref
-    assert graph.query_environments(semantic_key=original["semantic_key"], quest_ref=question.quest_ref)["items"] == [original, adapted]
+    assert _strip_summary_head(graph.query_environments(semantic_key=original["semantic_key"], quest_ref=question.quest_ref)["items"]) == [original, adapted]
     assert runtime.owners.research_memory.materialize_asset(original_asset.version_ref).content == b"Simulator configured for machine A."
     assert {item.version_ref for item in runtime.owners.research_memory.query_asset_inventory()} == (
         assets_before | {original_asset.version_ref, adapted_asset.version_ref})
@@ -208,7 +212,7 @@ def test_real_root_mcp_blocks_foreign_resources_content_and_question_writes(runt
     channel = _channel(gateway, _scope(runtime, quest_ref=one.quest_ref, root_kind="idea"))
     assert _accepted(_call(gateway, channel, "read", environment_ref=own["environment_ref"])) == own
     assert _call(gateway, channel, "read", environment_ref=foreign["environment_ref"])["structuredContent"]["status"] == "not_found"
-    assert _call(gateway, channel, "page")["structuredContent"]["items"] == [own]
+    assert _strip_summary_head(_call(gateway, channel, "page")["structuredContent"]["items"]) == [own]
     cases = (
         ("reference", dict(environment_ref=foreign["environment_ref"], question_ref=one.question_ref), "asset_quest_scope_invalid"),
         ("reference", dict(environment_ref=own["environment_ref"], question_ref=two.question_ref), "environment_question_scope_invalid"),
@@ -245,7 +249,7 @@ def test_real_root_can_adopt_exact_equipment_from_another_quest_without_new_asse
 
     assert usage["environment_ref"] == equipment["environment_ref"]
     assert _accepted(_call(gateway, channel, "read", environment_ref=equipment["environment_ref"])) == equipment
-    assert _call(gateway, channel, "page")["structuredContent"]["items"] == [equipment]
+    assert _strip_summary_head(_call(gateway, channel, "page")["structuredContent"]["items"]) == [equipment]
     assert graph.query_environment(equipment["environment_ref"], quest_ref=origin.quest_ref) == equipment
     assert graph.query_environments()["total"] == 1
     assert {item.version_ref for item in runtime.owners.research_memory.query_asset_inventory()} == assets_before
@@ -292,7 +296,7 @@ def test_cross_quest_digital_adoption_needs_every_binding_and_keeps_exact_shared
             source_ref=environment["environment_ref"], version_ref=binding.version_ref)
         assert page["asset_binding"] == binding.as_dict()
         assert page["text"] == expected
-    assert graph.query_environments()["items"] == [environment]
+    assert _strip_summary_head(graph.query_environments()["items"]) == [environment]
     assert {item.version_ref for item in memory.query_asset_inventory()} == assets_before
 
 
@@ -341,7 +345,7 @@ def test_recovered_real_root_reconciles_both_effect_families_without_duplicate_s
         assert reconciled["structuredContent"] == original["structuredContent"]
         assert _call(gateway, current, action, **payload)["structuredContent"] == original["structuredContent"]
     assert _accepted(_call(gateway, current, "read", environment_reference_ref=usage["environment_reference_ref"])) == usage
-    assert _call(gateway, current, "page", question_ref=question.question_ref)["structuredContent"]["items"] == [usage]
+    assert _strip_summary_head(_call(gateway, current, "page", question_ref=question.question_ref)["structuredContent"]["items"]) == [usage]
     assert graph.query_environments(semantic_key="recovery:eeg")["total"] == 1
     changed = _call(gateway, current, "register", **{**arguments, "meaning": "A different request"})
     assert changed.get("isError") and "environment_idempotency_conflict" in str(changed)

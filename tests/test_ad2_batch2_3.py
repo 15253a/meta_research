@@ -378,7 +378,7 @@ def test_ad2_1_unified_direct_guidance_browser_upload_and_cuts_legacy_inputs(
         read_detail = runtime.owners.human_collaboration.read_research_guidance(
             first_item["constraint_ref"],
             quest_ref=quest_ref,
-            version_ref=first_item["content_reader"]["version_ref"],
+            version_ref=first_item["content_reader"]["arguments"]["version_ref"],
         )
         assert read_detail["guidance"]["text"] == body["text"]
     finally:

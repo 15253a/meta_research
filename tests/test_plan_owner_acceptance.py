@@ -144,7 +144,8 @@ class _DoiInsteadOfSnapshotPlan(_GenericPlan):
             wrong_ref = "doi:10.1234/read-paper"
             selected["evidence_ref"] = selected["source_ref"] = wrong_ref
             selected["source_binding"]["ref"] = wrong_ref
-            selected["reader"]["args"]["source_ref"] = selected["reader"]["args"]["version_ref"] = wrong_ref
+            reader_args = selected["reader"].get("arguments") or selected["reader"]["args"]
+            reader_args["source_ref"] = reader_args["version_ref"] = wrong_ref
             for use in document["evidence_reuse_set"]:
                 use["evidence_ref"] = wrong_ref
             for coverage in document["coverage"]:

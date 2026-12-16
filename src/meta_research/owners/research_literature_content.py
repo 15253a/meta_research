@@ -9,6 +9,12 @@ import tempfile
 
 from meta_research.owners.common import OwnerConflict
 from meta_research.owners.verified_content_pages import VerifiedContentPages
+from meta_research.research_pagination import (
+    DEFAULT_BYTE_PAGE_LIMIT,
+    binary_byte_page,
+    decode_utf8_window,
+    text_byte_page,
+)
 
 
 def validate_body(body):
@@ -29,7 +35,7 @@ def store_body(object_store: Path, content: str):
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if destination.exists():
         reader = LiteratureContentPageReader(object_store)
-        reader.read_page(body, offset=0, limit=1)
+        reader.read_page(body, offset=0, limit=4)
         return body
     descriptor, temporary_name = tempfile.mkstemp(prefix=".body-", dir=destination.parent)
     temporary = Path(temporary_name)
@@ -68,31 +74,48 @@ class LiteratureContentPageReader:
             raise OwnerConflict("literature_content_unavailable")
         return candidate
 
-    def read_page(self, body, *, offset=0, limit=8192):
+    def read_page(self, body, *, offset=0, limit=DEFAULT_BYTE_PAGE_LIMIT):
         from meta_research.owners.research_memory import _open_asset_regular_file
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 65536:
             raise OwnerConflict("content_page_invalid")
         path = self._path(body)
         try:
             with _open_asset_regular_file(path, "literature_content_unavailable") as source:
-                data = self._pages.read_page(source, path, body, offset, limit)
+                raw = self._pages.read_page(source, path, body, offset, max(limit, 4))
+                data = raw[:limit]
+                peek = raw
         except OSError as error:
             raise OwnerConflict("literature_content_unavailable") from error
-        encoding = "utf-8"
-        try:
-            value = data.decode("utf-8")
-        except UnicodeDecodeError as error:
-            if error.reason == "unexpected end of data" and error.start > 0:
-                data = data[:error.start]
-                value = data.decode("utf-8")
-            else:
-                encoding = "base64"
-                value = base64.b64encode(data).decode("ascii")
-        end = offset + len(data)
-        return {"text": value, "encoding": encoding, "entry_hash": body["sha256"],
-                "offset": offset, "offset_unit": "bytes", "returned_bytes": len(data),
-                "total_bytes": body["size"], "next_offset": end if end < body["size"] else None,
-                "complete": end >= body["size"], "access_path": str(path)}
+        decoded_text, consumed, is_binary = decode_utf8_window(
+            data,
+            offset=offset,
+            limit=limit,
+            total_bytes=body["size"],
+            peek=peek,
+            entry_path=body["path"],
+        )
+        if is_binary:
+            return binary_byte_page(
+                source_ref=body["path"],
+                entry_path=None,
+                media_type="application/octet-stream",
+                total_bytes=body["size"],
+                access_path=str(path),
+                entry_hash=body["sha256"],
+            )
+        complete = (body["size"] == 0 and offset == 0) or (offset + consumed >= body["size"])
+        return text_byte_page(
+            source_ref=body["path"],
+            entry_path=None,
+            text=decoded_text or "",
+            offset=offset,
+            next_offset=None if complete else offset + consumed,
+            total_bytes=body["size"],
+            complete=complete,
+            access_path=str(path),
+            entry_hash=body["sha256"],
+            offset_unit="utf8_bytes",
+        )
 
     def read_all(self, body):
         # Only the explicitly full snapshot API uses this method.

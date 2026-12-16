@@ -138,11 +138,10 @@ def test_history_retains_superseded_assessments_and_actual_multiple_roots(tmp_pa
         assert observed[0] in exact
         for item in seen:
             content = read_content(runtime.owners.research_graph, runtime.owners.research_memory,
-                human_collaboration=human, quest_ref=quest, **item['content_reader'])
+                human_collaboration=human, quest_ref=quest, **item['content_reader']['arguments'])
             assert json.loads(content['text']) in observed
         _assert_progressive_readers_and_revocation(runtime, quest, observed)
-        with pytest.raises(OwnerConflict, match='research_query_revision_required'):
-            human.query_research_guidance_treatments(guide['constraint_ref'], **args, offset=1)
+        assert human.query_research_guidance_treatments(guide['constraint_ref'], **args, offset=1)['items']
         human.submit_human_guidance(quest_ref=quest, original_text='Unrelated later guidance.', idempotency_key='later')
         # A different guidance does not invalidate this exact guidance's treatment page.
         assert human.query_research_guidance_treatments(guide['constraint_ref'], **args,

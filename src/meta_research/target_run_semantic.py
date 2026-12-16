@@ -60,9 +60,38 @@ def _progress_operation(
     agent_runtime: AgentRuntimeInterface,
     target_agent: SQLiteTargetRunAgentAuthority,
 ) -> SemanticOperation:
+    def _resolve_channel_target(context: SemanticCallContext) -> str | None:
+        verify_scope = getattr(agent_runtime, "verify_root_agent_runtime_scope", None)
+        if not callable(verify_scope):
+            return None
+        try:
+            scope = verify_scope(
+                root_kind=context.root_kind,
+                run_ref=context.run_ref,
+                attempt_ref=context.attempt_ref,
+                root_session_ref=context.root_session_ref,
+                fence_ref=context.fence_ref,
+                runtime_binding_hash=context.capability_binding_hash,
+            )
+            value = scope.get("target_ref") if isinstance(scope, dict) else None
+            return value if isinstance(value, str) and value else None
+        except OwnerConflict as error:
+            raise SemanticMcpError("semantic_call_scope_stale") from error
+
     def read(context, arguments):
         from meta_research.experiment_logs import ExperimentLogError
-        target_ref = _ref(arguments['target_ref'], 96)
+        raw_target_ref = arguments.get("target_ref")
+        if raw_target_ref is None:
+            raw_target_ref = _resolve_channel_target(context)
+            if raw_target_ref is None:
+                raise SemanticMcpError(
+                    "semantic_input_schema_mismatch",
+                    {
+                        "path": ["target_ref"],
+                        "message": "target_ref could not be inferred from this channel; pass target_ref.",
+                    },
+                )
+        target_ref = _ref(raw_target_ref, 96)
         candidate = _verify_target_context(target_agent, context, target_ref)
         raw = arguments.get('mode', 'progress') == 'raw'
         if raw:
@@ -96,7 +125,6 @@ def _progress_operation(
                 _verify_handle(target_agent, context, target_ref, handle)
                 work_summary['currentness_known'] = bool(entry.currentness_known)
                 work_summary['current'] = bool(entry.current)
-                work_summary['handle'] = projection_plain_value(handle)
             if isinstance(candidate, dict):
                 if 'question_ref' in candidate:
                     work_summary['question_ref'] = candidate['question_ref']
@@ -107,14 +135,13 @@ def _progress_operation(
 
     return SemanticOperation(
         semantic_operation_id='agent_runtime.target_run.progress', owning_module='agent_runtime',
-        description='Read structured Target work status (work_summary), new training/evaluation log fragments, and observed Target status with a cursor. '
+        description='Read structured Target work status (work_summary without internal proof handles), new training/evaluation log fragments, and canonical raw_reader handles. '
+                    'target_ref is optional on authenticated Target runtime channels. '
                     'Reuse the returned cursor and choose the next observation time for the experiment; '
-                    'the suggested interval is optional. Unchanged polls return no old text. '
-                    'Initial read gives bounded tails. For earlier raw bytes use mode=raw with exact log_ref, '
-                    'stream_ref and before=the prior offset. File names and log text are observations, not evaluation acceptance.',
+                    'for earlier raw bytes follow raw_reader ({"operation_id": "agent_runtime.target_run.progress", "arguments": {...}}) or pass mode=raw with exact log_ref, stream_ref and before. File names and log text are observations, not evaluation acceptance.',
         input_schema=_closed({'target_ref': _string(96), 'cursor': _string(32768),
             'mode': _string(enum=('progress', 'raw')), 'log_ref': _string(128), 'stream_ref': _string(128),
-            'before': {'type': 'integer', 'minimum': 0}}, required=('target_ref',)),
+            'before': {'type': 'integer', 'minimum': 0}}, required=()),
         output_schema={'type': 'object'}, handler=read)
 
 

@@ -75,7 +75,7 @@ def test_asset_directory_finds_exact_accepted_target_implementation(tmp_path):
         content = read_content(graph, runtime.owners.research_memory, quest_ref=quest,
                                source_ref=binding.version_ref, version_ref=binding.version_ref)
         assert content["content_hash"] == binding.content_hash
-        response = call("research_memory.assets.page", query="target-root-artifact-0000", limit=50)
+        response = call("research_memory.assets.page", query="target-root-artifact-0000", limit=25)
         assert not response.get("isError"), response
         page = response["structuredContent"]
         assert page["next_offset"] is None
@@ -84,7 +84,7 @@ def test_asset_directory_finds_exact_accepted_target_implementation(tmp_path):
         )
         selected = page["items"][0]
         reader = selected["reader"]
-        exact = call(reader["operation"], **reader["args"])
+        exact = call(reader["operation_id"], **reader["arguments"])
         assert not exact.get("isError"), exact
         assert exact["structuredContent"]["content_hash"] == binding.content_hash
 

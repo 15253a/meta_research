@@ -225,7 +225,7 @@ def test_run_only_6role_environment_and_flat_literature_candidates_roundtrip(tmp
         def call_gw(op: str, **args: object) -> dict[str, object]:
             return _accepted(_call(runtime, bundle_channel, op, **args))
 
-        read_args = obtained["reader"]["args"]
+        read_args = obtained["reader"]["arguments"]
         content = call_gw("research_memory.content.read", **read_args, offset=0, limit=1024)
         assert content["text"] == "Paper A full text\n"
 

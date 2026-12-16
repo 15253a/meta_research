@@ -1438,13 +1438,12 @@ def test_patch_canonical_operation_id_arguments_readers_and_human_interaction_li
         assert web_page.status_code == 200, web_page.text
         web_item = web_page.json()["items"][0]
         assert web_item["reader"] == {
-            "operation": "research_graph.baselines.read",
-            "baseline_ref": b_ref,
+            "operation_id": "research_graph.baselines.read",
+            "arguments": {"baseline_ref": b_ref},
         }
         for web_hit in web_item["matched_hits"]:
-            assert isinstance(web_hit["reader"], dict)
-            assert web_hit["reader"]["operation"].startswith("research_graph.")
-            assert "operation_id" not in web_hit["reader"] and "arguments" not in web_hit["reader"]
+            assert set(web_hit["reader"]) == {"operation_id", "arguments"}
+            assert web_hit["reader"]["operation_id"].startswith("research_graph.")
     finally:
         runtime.close()
 
@@ -2097,7 +2096,7 @@ def test_patch_punctuation_only_query_does_not_match_all_records(tmp_path):
                 ("human_requests", h_res),
             ):
                 assert page["items"] == [], (label, probe, page)
-                assert page["result_state"] == "no_match", (label, probe, page)
+                assert page["total"] == 0 and page["next_offset"] is None, (label, probe, page)
     finally:
         runtime.close()
 

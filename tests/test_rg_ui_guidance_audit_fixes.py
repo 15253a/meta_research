@@ -682,43 +682,55 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         by_record = {item["record_ref"]: item for item in lit_page.json()["items"]}
 
         obtained_card = by_record["doi:10.5555/ord-obtained"]
-        assert obtained_card["reader"]["source_ref"] == pdf_binding.version_ref
-        assert obtained_card["reader"]["version_ref"] == pdf_binding.version_ref
+        assert obtained_card["reader"]["operation_id"] == "research_memory.content.read"
+        assert obtained_card["reader"]["arguments"]["source_ref"] == pdf_binding.version_ref
+        assert obtained_card["reader"]["arguments"]["version_ref"] == pdf_binding.version_ref
         pdf_resp = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **obtained_card["reader"]},
+            params={"quest_ref": quest_ref, **obtained_card["reader"]["arguments"]},
         )
         assert pdf_resp.status_code == 200, pdf_resp.text
-        assert "Exact ordinary paper body" in pdf_resp.json()["text"]
+        assert pdf_resp.json()["text"] is None and pdf_resp.json()["media_type"] == "application/pdf"
+        pdf_dl = client.get(
+            "/api/v1/research-content/download",
+            params={"quest_ref": quest_ref, **obtained_card["reader"]["arguments"]},
+        )
+        assert pdf_dl.status_code == 200 and b"Exact ordinary paper body" in pdf_dl.content
 
         assert len(obtained_card["judgments"]) == 1
         judgment = obtained_card["judgments"][0]
         assert judgment["reader"] == {
-            "source_ref": lit_usage["ref"],
-            "version_ref": lit_usage["payload_hash"],
+            "operation_id": "research_memory.content.read",
+            "arguments": {
+                "source_ref": lit_usage["ref"],
+                "version_ref": lit_usage["payload_hash"],
+            },
         }
         j_resp = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **judgment["reader"]},
+            params={"quest_ref": quest_ref, **judgment["reader"]["arguments"]},
         )
         assert j_resp.status_code == 200, j_resp.text
         assert "Confirmed key bound" in j_resp.json()["text"]
         assert len(judgment["readers"]) == 1
         note_resp = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **judgment["readers"][0]},
+            params={"quest_ref": quest_ref, **judgment["readers"][0]["arguments"]},
         )
         assert note_resp.status_code == 200, note_resp.text
         assert "Verified ordinary reading note body" in note_resp.json()["text"]
 
         missing_card = by_record["doi:10.5555/ord-missing"]
         assert missing_card["reader"] == {
-            "source_ref": missing_lit["ref"],
-            "version_ref": missing_lit["payload_hash"],
+            "operation_id": "research_memory.content.read",
+            "arguments": {
+                "source_ref": missing_lit["ref"],
+                "version_ref": missing_lit["payload_hash"],
+            },
         }
         miss_resp = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **missing_card["reader"]},
+            params={"quest_ref": quest_ref, **missing_card["reader"]["arguments"]},
         )
         assert miss_resp.status_code == 200, miss_resp.text
         assert "Ordinary Missing Paper" in miss_resp.json()["text"]
@@ -727,14 +739,14 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         assert (
             client.get(
                 "/api/v1/research-content",
-                params={"quest_ref": foreign.quest_ref, **missing_card["reader"]},
+                params={"quest_ref": foreign.quest_ref, **missing_card["reader"]["arguments"]},
             ).status_code
             == 409
         )
         assert (
             client.get(
                 "/api/v1/research-content",
-                params={"quest_ref": foreign.quest_ref, **judgment["reader"]},
+                params={"quest_ref": foreign.quest_ref, **judgment["reader"]["arguments"]},
             ).status_code
             == 409
         )
@@ -746,7 +758,7 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         )
         assert ds_vers.status_code == 200, ds_vers.text
         dv_card = ds_vers.json()["items"][0]
-        assert {r["selection_path"] for r in dv_card["readers"]} == {"one", "two", None}
+        assert {r["arguments"].get("selection_path") for r in dv_card["readers"]} == {"one", "two", None}
         assert len(dv_card["readers"]) == 3
         assert dv_card["reader"] == dv_card["readers"][0]
 
@@ -778,14 +790,15 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         assert sel_index.status_code == 200, sel_index.text
         assert sel_index.json()["kind"] == "selections"
         for item in sel_index.json()["items"]:
+            r_args = item["reader"]["arguments"]
             r_params = {
                 "quest_ref": quest_ref,
-                "source_ref": item["reader"]["source_ref"],
-                "version_ref": item["reader"]["version_ref"],
+                "source_ref": r_args["source_ref"],
+                "version_ref": r_args["version_ref"],
                 "selection_path": (
                     ""
-                    if item["reader"]["selection_path"] is None
-                    else item["reader"]["selection_path"]
+                    if r_args.get("selection_path") is None
+                    else r_args["selection_path"]
                 ),
             }
             sub = client.get("/api/v1/research-content", params=r_params)
@@ -801,7 +814,7 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
             for i in env_page.json()["items"]
             if i["environment_ref"] == env["environment_ref"]
         )
-        assert [r["selection_path"] for r in env_card["readers"]] == ["one", "two"]
+        assert [r["arguments"].get("selection_path") for r in env_card["readers"]] == ["one", "two"]
         env_sel = client.get(
             "/api/v1/research-content",
             params={
@@ -865,8 +878,7 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         hit = discover_literature(
             graph, rm, quest_ref=quest_ref, query="needle-tail-token", limit=2
         )
-        assert hit["result_state"] == "matches"
-        assert hit["scan_complete"] is True
+        assert hit["total"] == 1 and hit["next_offset"] is None
         assert hit["next_offset"] is None
         assert [item["record_ref"] for item in hit["items"]] == ["arxiv:2601.1000"]
 
@@ -874,8 +886,7 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
             graph, rm, quest_ref=quest_ref, query="totally-nonexistent-clue", limit=2
         )
         assert miss["items"] == []
-        assert miss["result_state"] == "no_match"
-        assert miss["scan_complete"] is True
+        assert miss["total"] == 0
         assert miss["next_offset"] is None
 
         # Dual-track merge: DeepFetch has "doi:10.1000/example.one" on q1_ref.
@@ -1114,12 +1125,12 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
         hist_data = hist["structuredContent"]
         assert hist_data["creation_basis"]["basis_ref"] == expected_cb["basis_ref"]
         cb_reader = hist_data["creation_basis"]["reader"]
-        assert cb_reader["source_quest_ref"] == quest_ref
+        assert cb_reader["arguments"]["source_quest_ref"] == quest_ref
         cb_op_read = _mcp_call(
             runtime,
             comp_other,
-            cb_reader["operation"],
-            **{k: v for k, v in cb_reader.items() if k != "operation"},
+            cb_reader["operation_id"],
+            **cb_reader["arguments"],
         )
         assert not cb_op_read.get("isError"), cb_op_read
 
@@ -1135,18 +1146,18 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
             item["stage"] == "idea" and item["disposition"] == "completed"
             for item in wh["items"]
         )
-        assert wh["creation_basis_reader"]["source_ref"] == expected_cb["basis_ref"]
+        assert wh["creation_basis_reader"]["arguments"]["source_ref"] == expected_cb["basis_ref"]
         idea_item = next(item for item in wh["items"] if item["stage"] == "idea")
         assert (
             client.get(
                 "/api/v1/research-content",
-                params={"quest_ref": quest_ref, **idea_item["reader"]},
+                params={"quest_ref": quest_ref, **idea_item["reader"]["arguments"]},
             ).status_code
             == 200
         )
         cb_web = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **wh["creation_basis_reader"]},
+            params={"quest_ref": quest_ref, **wh["creation_basis_reader"]["arguments"]},
         )
         assert cb_web.status_code == 200, cb_web.text
 
@@ -1465,7 +1476,7 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
             limit=1,
         )
         assert not tr_p1.get("isError"), tr_p1
-        assert tr_p1["structuredContent"]["result_state"] == "no_records"
+        assert tr_p1["structuredContent"]["total"] == 0 and tr_p1["structuredContent"]["items"] == []
 
         op = hc_runtime.harnesses._gateway._operations["human_interaction.read"]
         paths = purpose_paths("human_interaction.read", op.owning_module, op.access_mode)
@@ -1599,15 +1610,15 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
         assert formal.status_code == 200, formal.text
         f_data = formal.json()
         impl_versions = {
-            art["version_ref"] for art in f_data["result"]["implementation_artifacts"]
+            art["version_ref"] for art in f_data["result"]["items"][0]["implementation_artifacts"]
         }
         assert impl_versions
-        item_versions = {item["reader"]["version_ref"] for item in f_data["items"]}
+        item_versions = {item["reader"]["arguments"]["version_ref"] for item in f_data["items"]}
         assert impl_versions <= item_versions
         for item in f_data["items"]:
             content_resp = client.get(
                 "/api/v1/research-content",
-                params={"quest_ref": quest_ref, **item["reader"]},
+                params={"quest_ref": quest_ref, **item["reader"]["arguments"]},
             )
             assert content_resp.status_code == 200, content_resp.text
     finally:

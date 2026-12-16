@@ -92,7 +92,7 @@ def test_two_child_selections_have_distinct_exact_readers_and_no_implicit_parent
     assert page["kind"] == "selections"
     assert len({item["selection_ref"] for item in page["items"]}) == 2
     for item, expected in zip(page["items"], ("first selected content", "second selected content")):
-        content = read_content(graph, memory, quest_ref=quest.quest_ref, **item["reader"], entry_path="source.py")
+        content = read_content(graph, memory, quest_ref=quest.quest_ref, **item["reader"]["arguments"], entry_path="source.py")
         assert content["text"] == expected
     for kwargs, code in (({"entry_path": "source.py"}, "content_selection_required"),
                          ({"selection_path": "empty"}, "content_selection_unbound"),
@@ -140,7 +140,7 @@ def test_whole_asset_registration_uses_the_same_selection_contract(runtime):
     binding = _asset(runtime)
     environment = _environment(graph, selections=[_selection(binding, None)])
     assert environment["selections"] == [_selection(binding, None)]
-    assert environment["selection_readers"][0]["reader"]["selection_path"] is None
+    assert environment["selection_readers"][0]["reader"]["arguments"]["selection_path"] is None
     assert graph.query_environment(environment["environment_ref"]) == environment
 
 

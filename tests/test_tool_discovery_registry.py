@@ -61,8 +61,9 @@ def test_catalog_filters_and_cursor_parameters_are_validated():
     page = call(gateway, channel, "tools.catalog.page", view="operations", query="EVIDENCE")["structuredContent"]
     assert [item["operation_id"] for item in page["items"]] == ["example.read"]
     assert page["next_offset"] is None
-    assert call(gateway, channel, "tools.catalog.page", offset=1)["structuredContent"]["code"] == "tool_catalog_changed"
-    for args in ({"offset": -1}, {"limit": 0}, {"limit": 101}, {"unexpected": True}):
+    cont = call(gateway, channel, "tools.catalog.page", offset=1)["structuredContent"]
+    assert cont["items"] == [] and cont["next_offset"] is None
+    for args in ({"offset": -1}, {"limit": 0}, {"limit": 26}, {"limit": 101}, {"unexpected": True}):
         assert call(gateway, channel, "tools.catalog.page", **args)["structuredContent"]["code"] == "semantic_input_schema_mismatch"
 
 

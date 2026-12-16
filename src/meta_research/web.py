@@ -3334,68 +3334,203 @@ def create_app(
 
     @app.get("/api/v1/research-formal")
     def read_research_formal(quest_ref: str,ref: str) -> dict[str,object]:
+        from meta_research.research_pagination import canonical_reader
         graph=runtime.owners.research_graph
         result=graph.query_formal_result_by_ref(ref,quest_ref=quest_ref)
         if result is None:raise OwnerConflict("formal_result_quest_scope_invalid")
         items=[]
-        artifacts=(result.get("implementation_artifacts",[])
-                   +result.get("run_artifacts",[])
-                   +result.get("evaluation_artifacts",[]))
-        for artifact in artifacts:
-            version=artifact.get("version_ref") or artifact.get("asset_version_ref")
-            if version:
-                rel_path=artifact.get("declared_relative_path",artifact.get("relative_path",""))
-                reader: dict[str,object]={"source_ref":version,"version_ref":version}
-                selection=artifact.get("selection")
-                if isinstance(selection,dict) and "path" in selection:
-                    reader["selection_path"]=selection["path"]
-                items.append({
-                    "ref":artifact.get("role_ref") or f"{artifact.get('role','artifact')}:{version}:{rel_path}",
-                    "name":artifact.get("role","Research product"),
-                    "summary":rel_path,
-                    "reader":reader,
-                    "details":artifact,
-                })
+        sources = result.get("items") or [result]
+        for entry_card in sources:
+            artifacts=(entry_card.get("implementation_artifacts",[])
+                       +entry_card.get("run_artifacts",[])
+                       +entry_card.get("evaluation_artifacts",[]))
+            for artifact in artifacts:
+                version=artifact.get("version_ref") or artifact.get("asset_version_ref")
+                if version:
+                    rel_path=artifact.get("declared_relative_path",artifact.get("relative_path",""))
+                    read_args: dict[str,object]={"source_ref":version,"version_ref":version}
+                    selection=artifact.get("selection")
+                    if isinstance(selection,dict) and "path" in selection:
+                        read_args["selection_path"]=selection["path"]
+                    items.append({
+                        "ref":artifact.get("role_ref") or f"{artifact.get('role','artifact')}:{version}:{rel_path}",
+                        "name":artifact.get("role","Research product"),
+                        "summary":rel_path,
+                        "reader":canonical_reader("research_memory.content.read",read_args),
+                        "details":artifact,
+                    })
         return {"result":result,"items":items,"next_offset":None}
 
     @app.get("/api/v1/research-content")
-    def read_research_content(request: Request,quest_ref: str,source_ref: str,version_ref: str,
-            offset: int=Query(default=0,ge=0),limit: int=Query(default=8192,ge=1,le=65536),
+    def read_research_content(request: Request,quest_ref: str,source_ref: str,version_ref: str | None = None,
+            offset: int=Query(default=0,ge=0),limit: int=Query(default=16384,ge=1,le=65536),
             entry_path: str|None=None,selection_path: str|None=None) -> dict[str, object]:
         from meta_research.research_content import _UNSELECTED, read_content
         selected=((None if selection_path in {None,""} else selection_path)
                   if "selection_path" in request.query_params else _UNSELECTED)
         return read_content(runtime.owners.research_graph,runtime.owners.research_memory,
             quest_ref=quest_ref,source_ref=source_ref,version_ref=version_ref,offset=offset,limit=limit,
-            entry_path=entry_path,selection_path=selected,human_collaboration=runtime.owners.human_collaboration)
+            entry_path=entry_path,selection_path=selected,human_collaboration=runtime.owners.human_collaboration,
+            respect_visibility=False)
+
+    @app.get("/api/v1/research-content/download")
+    async def download_research_content(
+        quest_ref: str,
+        source_ref: str,
+        version_ref: str | None = None,
+        entry_path: str | None = None,
+        selection_path: str | None = None,
+    ) -> Response:
+        from pathlib import PurePosixPath
+        from urllib.parse import quote
+        from fastapi.responses import FileResponse
+        from sqlalchemy import text
+        from meta_research.content_selection import (
+            ContentSelection,
+            join_logical_relative_path,
+            selection_path as normalize_selection_path,
+        )
+        from meta_research.human_upload_content import materialize_human_upload
+
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        hc = runtime.owners.human_collaboration
+        if graph.query_quest_by_ref(quest_ref) is None:
+            raise HTTPException(status_code=409, detail={"code": "research_library_quest_invalid"})
+
+        with hc._database.read_snapshot() as connection:
+            response_row = connection.execute(
+                text("SELECT request_ref FROM hc_human_request_responses WHERE response_ref=:ref"),
+                {"ref": source_ref},
+            ).first()
+        if response_row is not None:
+            if not entry_path:
+                raise HTTPException(status_code=409, detail={"code": "content_entry_invalid"})
+            target, upload, content, _digest = materialize_human_upload(
+                hc,
+                quest_ref=quest_ref,
+                source_ref=source_ref,
+                version_ref=version_ref,
+                entry_path=entry_path,
+                respect_visibility=False,
+            )
+            file_name = PurePosixPath(entry_path).name or "download"
+            media_type = str(upload.get("media_type") or "application/octet-stream")
+            disposition = "attachment; filename*=UTF-8''" + quote(file_name, safe="")
+            if target is not None and target.is_file():
+                return FileResponse(
+                    str(target),
+                    media_type=media_type,
+                    headers={"Content-Disposition": disposition},
+                )
+            return Response(
+                content=content,
+                media_type=media_type,
+                headers={"Content-Disposition": disposition},
+            )
+
+        resolved_asset_ref: str | None = None
+        selected_record: dict[str, object] | None = None
+        if source_ref.startswith("target_commit_"):
+            if version_ref is None:
+                raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
+            _, catalog = graph.query_plan_evidence_catalog(
+                quest_ref=quest_ref, target_commit_refs=(source_ref,), current_only=False
+            )
+            binding = next((item for item in catalog if item["asset_version_ref"] == version_ref), None)
+            if binding is None:
+                raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
+            resolved_asset_ref = version_ref
+        elif (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
+            resolved = version_ref or source_ref
+            graph.verify_asset_quest_scope(resolved, quest_ref=quest_ref)
+            resolved_asset_ref = resolved
+        else:
+            dataset = graph.query_dataset_version(source_ref, quest_ref=quest_ref)
+            if dataset is not None:
+                if version_ref is None or version_ref not in {b["version_ref"] for b in dataset["asset_bindings"]}:
+                    raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
+                graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
+                resolved_asset_ref = version_ref
+                selected_record = dataset
+            else:
+                env = graph.query_environment(source_ref, quest_ref=quest_ref)
+                if env is not None:
+                    if version_ref is None or version_ref not in {b["version_ref"] for b in env["asset_bindings"]}:
+                        raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
+                    graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
+                    resolved_asset_ref = version_ref
+                    selected_record = env
+
+        if resolved_asset_ref is None:
+            raise HTTPException(status_code=409, detail={"code": "content_source_unbound"})
+        effective_entry = entry_path
+        norm_sel: str | None = None
+        if selection_path is not None and selection_path != "":
+            norm_sel = normalize_selection_path(selection_path)
+            if selected_record is not None:
+                allowed = any(
+                    item.get("asset_binding", {}).get("version_ref") == resolved_asset_ref
+                    and normalize_selection_path(item.get("path")) == norm_sel
+                    for item in selected_record.get("selections", ())
+                )
+                if not allowed:
+                    raise HTTPException(status_code=409, detail={"code": "content_selection_unbound"})
+        elif selected_record is not None:
+            matching = [
+                item
+                for item in selected_record.get("selections", ())
+                if item.get("asset_binding", {}).get("version_ref") == resolved_asset_ref
+            ]
+            if len(matching) == 1:
+                norm_sel = normalize_selection_path(matching[0].get("path"))
+            elif len(matching) > 1:
+                raise HTTPException(status_code=409, detail={"code": "content_selection_required"})
+        if norm_sel is not None:
+            asset_binding = memory.query_asset_version(resolved_asset_ref).as_binding()
+            memory.describe_selections([ContentSelection(asset_binding, norm_sel)])
+            norm_entry = normalize_selection_path(entry_path) if entry_path else None
+            joined = join_logical_relative_path(norm_sel, norm_entry)
+            effective_entry = joined.as_posix() if joined is not None else None
+        return AssetDownloadResponse(
+            memory=memory,
+            memory_ref=resolved_asset_ref,
+            root=runtime.data_root.run / "asset-downloads",
+            slots=asset_io_slots,
+            entry_path=effective_entry,
+        )
 
     @app.get("/api/v1/research-library/{entry}")
     def query_research_library(entry: str,quest_ref: str,query: str="",offset: int=Query(default=0,ge=0),
-            limit: int=Query(default=12,ge=1,le=100),dataset_ref: str|None=None,environment_ref: str|None=None,
+            limit: int=Query(default=20,ge=1,le=25),dataset_ref: str|None=None,environment_ref: str|None=None,
             baseline_ref: str|None=None,variant_ref: str|None=None,question_ref: str|None=None,
             relation: str|None=None,view: str|None=None,
-            query_revision: str|None=Query(default=None,pattern="^[0-9a-f]{64}$"),
+            query_revision: str|None=Query(default=None,pattern="^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"),
             request_cursor: str|None=Query(default=None,max_length=512),
             request_ref: str|None=Query(default=None,min_length=1,max_length=256),
             constraint_ref: str|None=Query(default=None,min_length=1,max_length=256),
             version_ref: str|None=Query(default=None,min_length=1,max_length=256),
             guidance_offset: int|None=Query(default=None,ge=0),
-            guidance_query_revision: str|None=Query(default=None,pattern="^[0-9a-f]{64}$")) -> dict[str,object]:
+            guidance_query_revision: str|None=Query(default=None,pattern="^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$")) -> dict[str,object]:
         from meta_research.historical_research import discover_question_cycles
         from meta_research.question_relations import question_creation_basis_descriptor
         from meta_research.research_content import discover_questions,discover_literature
+        from meta_research.research_pagination import (
+            MAX_LIST_PAGE_LIMIT,
+            canonical_reader,
+            page_envelope,
+            summary_head,
+            with_reader_quest,
+        )
         graph=runtime.owners.research_graph;memory=runtime.owners.research_memory
         if graph.query_quest_by_ref(quest_ref) is None:raise OwnerConflict("research_library_quest_invalid")
         args={"quest_ref":quest_ref,"query":query,"offset":offset,"limit":limit,"query_revision":query_revision}
-        def _unwrap_library_reader(reader):
-            if (isinstance(reader,dict) and reader.get("operation_id")=="research_memory.content.read"
-                    and isinstance(reader.get("arguments"),dict)):
-                return dict(reader["arguments"])
-            return reader
+        def _keep_canonical_reader(reader):
+            return with_reader_quest(reader) if isinstance(reader, dict) else reader
         if entry=="questions":
             if view=="relations":
                 page=graph.query_question_relations(quest_ref=quest_ref,question_ref=question_ref,
-                                                    offset=offset,query_revision=query_revision)
+                                                    offset=offset,limit=limit,query_revision=query_revision)
                 page["items"]=[{
                     **rel,
                     "ref":rel["relation_ref"],
@@ -3409,7 +3544,7 @@ def create_app(
                 if question is None or question.quest_ref!=quest_ref:
                     raise OwnerConflict("research_history_source_unbound")
                 page=discover_question_cycles(graph,quest_ref=quest_ref,question_ref=question_ref,
-                                              offset=offset,limit=min(limit,12),query_revision=query_revision)
+                                              offset=offset,limit=limit,query_revision=query_revision)
                 items=[]
                 for cycle in page["items"]:
                     for stage in cycle["stages"]:
@@ -3424,86 +3559,89 @@ def create_app(
                             entry_item["ref"]=outcome_ref
                             entry_item["source_ref"]=outcome_ref
                             entry_item["summary"]=str(summary or "")
-                            entry_item["reader"]={"source_ref":outcome_ref,"version_ref":outcome_ref}
+                            entry_item["reader"]=canonical_reader("research_memory.content.read",{"source_ref":outcome_ref,"version_ref":outcome_ref})
                         else:
                             reader=stage.get("reader")
                             entry_item["ref"]=(stage.get("commit_ref") or stage.get("request_ref")
                                                or f"{cycle['cycle_ref']}:{stage['stage']}:{stage['epoch']}")
-                            if isinstance(reader,dict) and reader.get("source_ref"):
-                                entry_item["source_ref"]=reader["source_ref"]
+                            if isinstance(reader,dict):
+                                norm_reader = with_reader_quest(reader)
+                                entry_item["reader"] = norm_reader
+                                if norm_reader["arguments"].get("source_ref"):
+                                    entry_item["source_ref"] = norm_reader["arguments"]["source_ref"]
                             entry_item["summary"]=f"{stage['stage']} · {stage.get('disposition','')}"
                         items.append(entry_item)
                 cb=question_creation_basis_descriptor(graph,memory,quest_ref=quest_ref,question_ref=question_ref)
                 result={**page,"cycles":page["items"],"items":items}
                 if cb is not None:
                     result["creation_basis"]=cb
-                    result["creation_basis_reader"]={"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]}
+                    result["creation_basis_reader"]=canonical_reader("research_memory.content.read",{"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]})
                 return result
             page=discover_questions(graph,memory,**args)
             for item in page["items"]:
-                if "reader" in item:
-                    item["reader"]=_unwrap_library_reader(item["reader"])
-                hr=item.get("history_reader")
-                if isinstance(hr,dict) and isinstance(hr.get("arguments"),dict):
-                    item["history_reader"]={"operation":hr.get("operation_id"),**hr["arguments"]}
+                if isinstance(item.get("reader"), dict):
+                    item["reader"]=_keep_canonical_reader(item["reader"])
+                if isinstance(item.get("history_reader"), dict):
+                    item["history_reader"]=_keep_canonical_reader(item["history_reader"])
                 cb=item.get("creation_basis")
                 if isinstance(cb,dict) and cb.get("basis_ref") and cb.get("basis_hash"):
-                    item["creation_basis_reader"]={"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]}
+                    item["creation_basis_reader"]=canonical_reader("research_memory.content.read",{"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]})
             return page
         if entry=="literature":
             page=discover_literature(graph,memory,**args)
+            def _is_content_reader(reader):
+                return (isinstance(reader, dict)
+                        and reader.get("operation_id") == "research_memory.content.read"
+                        and isinstance(reader.get("arguments"), dict)
+                        and bool(reader["arguments"].get("source_ref")))
             for item in page["items"]:
-                if "reader" in item:
-                    item["reader"]=_unwrap_library_reader(item["reader"])
-                readers=[_unwrap_library_reader(r) for r in (item.get("readers") or [])]
+                if isinstance(item.get("reader"), dict):
+                    item["reader"]=_keep_canonical_reader(item["reader"])
+                readers=[_keep_canonical_reader(r) for r in (item.get("readers") or []) if isinstance(r, dict)]
                 item["readers"]=readers
-                deepfetch_reader=_unwrap_library_reader(item.get("deepfetch_reader"))
+                deepfetch_reader=_keep_canonical_reader(item.get("deepfetch_reader")) if isinstance(item.get("deepfetch_reader"), dict) else None
                 if deepfetch_reader is not None:
                     item["deepfetch_reader"]=deepfetch_reader
-                if not (isinstance(item.get("reader"),dict) and item["reader"].get("source_ref")):
+                if not _is_content_reader(item.get("reader")):
                     if readers:
                         item["reader"]=dict(readers[0])
-                    elif isinstance(deepfetch_reader,dict) and deepfetch_reader.get("source_ref"):
+                    elif isinstance(deepfetch_reader,dict) and _is_content_reader(deepfetch_reader):
                         item["reader"]=dict(deepfetch_reader)
                     elif item.get("literature_ref") and item.get("literature_payload_hash"):
-                        item["reader"]={"source_ref":item["literature_ref"],"version_ref":item["literature_payload_hash"]}
-                    else:
+                        item["reader"]=canonical_reader("research_memory.content.read",{"source_ref":item["literature_ref"],"version_ref":item["literature_payload_hash"]})
+                    elif not isinstance(item.get("reader"), dict):
                         item["reader"]=None
-                if isinstance(deepfetch_reader,dict) and deepfetch_reader.get("source_ref") and readers:
-                    if not any(r.get("source_ref")==deepfetch_reader.get("source_ref")
-                               and r.get("version_ref")==deepfetch_reader.get("version_ref") for r in readers):
+                if isinstance(deepfetch_reader,dict) and readers:
+                    if not any(r.get("arguments")==deepfetch_reader.get("arguments") for r in readers):
                         item["readers"]=[*readers,dict(deepfetch_reader)]
                 for judgment in item.get("judgments") or []:
                     if "readers" in judgment:
-                        judgment["readers"]=[_unwrap_library_reader(r) for r in (judgment.get("readers") or [])]
-                    j_reader=_unwrap_library_reader(judgment.get("reader"))
+                        judgment["readers"]=[_keep_canonical_reader(r) for r in (judgment.get("readers") or []) if isinstance(r, dict)]
+                    j_reader=_keep_canonical_reader(judgment.get("reader")) if isinstance(judgment.get("reader"), dict) else None
                     judgment["reader"]=j_reader
-                    if not (isinstance(j_reader,dict) and j_reader.get("source_ref")):
+                    if not _is_content_reader(j_reader):
                         if judgment.get("reference_ref") and judgment.get("payload_hash"):
-                            judgment["reader"]={"source_ref":judgment["reference_ref"],"version_ref":judgment["payload_hash"]}
+                            judgment["reader"]=canonical_reader("research_memory.content.read",{"source_ref":judgment["reference_ref"],"version_ref":judgment["payload_hash"]})
                         elif judgment.get("readers"):
                             judgment["reader"]=dict(judgment["readers"][0])
-                        else:
+                        elif j_reader is None:
                             judgment["reader"]=None
             return page
         if entry=="baselines":
-            def _flatten_baseline_reader(record: dict[str,object]) -> dict[str,object]:
+            def _canonical_baseline_record(record: dict[str,object]) -> dict[str,object]:
                 raw_reader=record.get("reader")
                 if isinstance(raw_reader,dict):
-                    if isinstance(raw_reader.get("arguments"),dict):
-                        return {**record,"reader":{"operation":raw_reader.get("operation_id"),**raw_reader["arguments"]}}
-                    if isinstance(raw_reader.get("args"),dict):
-                        return {**record,"reader":{"operation":raw_reader.get("operation"),**raw_reader["args"]}}
+                    return {**record,"reader":with_reader_quest(raw_reader)}
                 return record
             if baseline_ref:
                 result=graph.query_baseline(baseline_ref,quest_ref=quest_ref)
-                if result is None:return {"items":[],"next_offset":None}
+                if result is None:return page_envelope(items=[],total=0,offset=offset,limit=limit,next_offset=None)
                 if relation is not None:
                     page=graph.query_baseline_relations(baseline_ref,relation=relation,variant_ref=variant_ref,
                         quest_ref=quest_ref,query=query,offset=offset,limit=limit,query_revision=query_revision)
                     normalized=[]
                     for item in page["items"]:
-                        row=_flatten_baseline_reader(item)
+                        row=_canonical_baseline_record(item)
                         ref=(row.get("variant_run_ref") or row.get("evaluation_ref") or row.get("variant_ref")
                              or row.get("evaluation_attempt_ref") or row.get("metric_result_ref") or row.get("role_ref"))
                         normalized.append({**row,"ref":ref,"name":row.get("name") or row.get("display_name") or row.get("role") or ref})
@@ -3512,7 +3650,7 @@ def create_app(
                 if variant_ref is None:
                     page=graph.query_baseline_relations(baseline_ref,relation="variants",
                         quest_ref=quest_ref,query=query,offset=offset,limit=limit,query_revision=query_revision)
-                    page["items"]=[{**_flatten_baseline_reader(item),"ref":item["variant_ref"]} for item in page["items"]]
+                    page["items"]=[{**_canonical_baseline_record(item),"ref":item["variant_ref"]} for item in page["items"]]
                     return page
                 variant_page=graph.query_baseline_relations(baseline_ref,relation="variants",variant_ref=variant_ref,
                     quest_ref=quest_ref,offset=0,limit=1)
@@ -3523,22 +3661,28 @@ def create_app(
                 evals_page=graph.query_baseline_relations(baseline_ref,relation="evaluations",variant_ref=variant_ref,
                     quest_ref=quest_ref,offset=0,limit=limit)
                 variant_item={
-                    **_flatten_baseline_reader(variant_page["items"][0]),
+                    **_canonical_baseline_record(variant_page["items"][0]),
                     "ref":variant_ref,
-                    "runs":[_flatten_baseline_reader(r) for r in runs_page["items"]],
+                    "runs":[_canonical_baseline_record(r) for r in runs_page["items"]],
                     "runs_next_offset":runs_page["next_offset"],
-                    "evaluations":[_flatten_baseline_reader(e) for e in evals_page["items"]],
+                    "evaluations":[_canonical_baseline_record(e) for e in evals_page["items"]],
                     "evaluations_next_offset":evals_page["next_offset"],
                 }
-                return {"items":[variant_item],"next_offset":None,"query_revision":variant_page["query_revision"],
-                        "result_state":"matches","scan_complete":True}
-            def _flatten_baseline_list_item(record: dict[str,object]) -> dict[str,object]:
-                item={**_flatten_baseline_reader(record),"name":record.get("method_key") or record["baseline_ref"],"ref":record["baseline_ref"]}
+                return page_envelope(
+                    items=[variant_item],
+                    total=1,
+                    offset=0,
+                    limit=1,
+                    next_offset=None,
+                    query_revision=variant_page.get("query_revision"),
+                )
+            def _canonical_baseline_list_item(record: dict[str,object]) -> dict[str,object]:
+                item={**_canonical_baseline_record(record),"name":record.get("method_key") or record["baseline_ref"],"ref":record["baseline_ref"]}
                 if isinstance(item.get("matched_hits"),list):
-                    item["matched_hits"]=[_flatten_baseline_reader(hit) if isinstance(hit,dict) else hit for hit in item["matched_hits"]]
+                    item["matched_hits"]=[_canonical_baseline_record(hit) if isinstance(hit,dict) else hit for hit in item["matched_hits"]]
                 return item
             page=graph.query_baselines(**args)
-            page["items"]=[_flatten_baseline_list_item(x) for x in page["items"]]
+            page["items"]=[_canonical_baseline_list_item(x) for x in page["items"]]
             return page
         if entry=="datasets":
             if dataset_ref:args={**args,"dataset_ref":dataset_ref,"query":""}
@@ -3549,12 +3693,12 @@ def create_app(
                 item["ref"]=item.get("dataset_version_ref",item.get("dataset_ref"))
                 selection_readers=item.get("selection_readers") or []
                 if selection_readers:
-                    item["readers"]=[dict(entry["reader"]) for entry in selection_readers]
+                    item["readers"]=[_keep_canonical_reader(sel["reader"]) for sel in selection_readers]
                     item["reader"]=dict(item["readers"][0])
                 else:
                     bindings=item.get("asset_bindings",[])
                     if bindings:
-                        item["readers"]=[{"source_ref":item["dataset_version_ref"],"version_ref":b["version_ref"]} for b in bindings]
+                        item["readers"]=[canonical_reader("research_memory.content.read",{"source_ref":item["dataset_version_ref"],"version_ref":b["version_ref"]}) for b in bindings]
                         item["reader"]=dict(item["readers"][0])
             return page
         if entry=="environments":
@@ -3564,16 +3708,19 @@ def create_app(
                 if "environment_reference_ref" in item:
                     item["summary"]=item["purpose"]
                     item["ref"]=item["environment_reference_ref"]
+                    item.pop("reader",None)
                     continue
                 item["summary"]=item["meaning"]
                 item["ref"]=item["environment_ref"]
                 selection_readers=item.get("selection_readers") or []
-                item["readers"]=([dict(entry["reader"]) for entry in selection_readers]
+                item["readers"]=([_keep_canonical_reader(sel["reader"]) for sel in selection_readers]
                                  if selection_readers
-                                 else [{"source_ref":item["environment_ref"],"version_ref":binding["version_ref"]}
+                                 else [canonical_reader("research_memory.content.read",{"source_ref":item["environment_ref"],"version_ref":binding["version_ref"]})
                                        for binding in item["asset_bindings"]])
                 if item["readers"]:
                     item["reader"]=dict(item["readers"][0])
+                else:
+                    item.pop("reader",None)
             return page
         if entry=="human":
             hc=runtime.owners.human_collaboration
@@ -3583,14 +3730,14 @@ def create_app(
                 treatments=hc.query_research_guidance_treatments(constraint_ref,quest_ref=quest_ref,
                     version_ref=version_ref,offset=offset,limit=limit,query_revision=query_revision)
                 treatments["items"]=[{**item,"ref":item["treatment_ref"],
-                    "name":item["root_kind"],"reader":item["content_reader"]}
+                    "name":item["root_kind"],"reader":_keep_canonical_reader(item["content_reader"])}
                     for item in treatments["items"]]
                 return treatments
             if guidance_offset is not None:
                 guidance=hc.query_research_guidance(quest_ref=quest_ref,query=query,
                     offset=guidance_offset,limit=limit,query_revision=guidance_query_revision)
                 return {**guidance,"items":[{**item,"ref":item["constraint_ref"],
-                    "reader":item["content_reader"]} for item in guidance["items"]],
+                    "reader":_keep_canonical_reader(item["content_reader"])} for item in guidance["items"]],
                     "next_offset":None,"guidance_next_offset":guidance["next_offset"],
                     "guidance_query_revision":guidance["query_revision"]}
             if request_ref is not None:
@@ -3601,46 +3748,124 @@ def create_app(
                 responses["items"]=[{"ref":response["response_ref"],"request_ref":request_ref,
                     "name":response.get("note","")[:80] or "Human response",
                     "summary":response.get("note","")[:1200],"decision":response.get("decision"),
-                    "reader":{"source_ref":response["response_ref"],"version_ref":canonical_hash(response)}}
+                    "reader":canonical_reader("research_memory.content.read",{"source_ref":response["response_ref"],"version_ref":response.get("response_content_hash") or canonical_hash(response)})}
                     for response in responses["items"]]
                 return responses
-            page = {
-                "items": [],
-                "offset": offset,
-                "next_offset": None,
-                "work_materials": (
-                    hc.query_quest_work_materials(quest_ref)
-                    if offset == 0 and request_cursor is None
-                    else []
-                ),
-            }
-            if offset==0 and request_cursor is None:
-                guidance=hc.query_research_guidance(quest_ref=quest_ref,query=query,limit=limit)
-                page["items"].extend({**item,"ref":item["constraint_ref"],
-                    "reader":item["content_reader"]} for item in guidance["items"])
-                page["guidance_next_offset"]=guidance["next_offset"]
-                page["guidance_query_revision"]=guidance["query_revision"]
-            if offset==0 or request_cursor is not None:
-                from meta_research.human_research_context import _request_content_hash
-                requests=hc.query_research_help_page(quest_ref=quest_ref,cursor=request_cursor,query=query)
-                for request in requests["items"]:
-                    latest=request["responses"][-1] if request["responses"] else None
-                    page["items"].append({"ref":request["request_ref"],"request_ref":request["request_ref"],
-                        "name":request.get("obligation","Human request"),"status":request["status"],
-                        "response_count":request["response_count"],
-                        "summary":(latest.get("note","") if latest is not None else request.get("business_purpose",""))[:1200],
-                        "reader":{"source_ref":request["request_ref"],
-                            "version_ref":_request_content_hash(request)}})
-                page["request_next_cursor"]=requests["next_cursor"]
-                page["scan_complete"]=(page["next_offset"] is None and requests["next_cursor"] is None
-                    and page.get("guidance_next_offset") is None)
-                if page["items"]:
-                    page["result_state"]="matches"
-                elif not page["scan_complete"]:
-                    page["result_state"]="page_pending"
-                else:
-                    page["result_state"]="no_match" if query else "no_records"
-            return page
+            from meta_research.human_research_context import _request_content_hash
+
+            def _format_req_item(req_item):
+                latest = req_item["responses"][-1] if req_item["responses"] else None
+                req_reader = canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": req_item["request_ref"], "version_ref": _request_content_hash(req_item)},
+                )
+                return {
+                    **summary_head(
+                        ref=req_item["request_ref"],
+                        label=req_item.get("obligation", "Human request"),
+                        kind="HumanRequest",
+                        summary=(latest.get("note", "") if latest is not None else req_item.get("business_purpose", "")),
+                        reader=req_reader,
+                    ),
+                    "ref": req_item["request_ref"],
+                    "request_ref": req_item["request_ref"],
+                    "name": req_item.get("obligation", "Human request"),
+                    "status": req_item["status"],
+                    "response_count": req_item["response_count"],
+                    "summary": (latest.get("note", "") if latest is not None else req_item.get("business_purpose", ""))[:1200],
+                    "reader": req_reader,
+                }
+
+            combined_items = []
+            guidance_meta = {"guidance_next_offset": None, "guidance_query_revision": None, "total": 0}
+            req_meta: dict[str, object] = {"request_next_cursor": None, "total": 0}
+            qrev_val = None
+            if request_cursor is not None:
+                requests = hc.query_research_help_page(quest_ref=quest_ref, cursor=request_cursor, limit=limit, query=query)
+                req_meta = {
+                    "request_next_cursor": requests.get("next_cursor"),
+                    "total": int(requests.get("total", len(requests["items"]))),
+                }
+                qrev_val = requests.get("query_revision")
+                combined_items = [_format_req_item(req_item) for req_item in requests["items"]]
+                combined_total = int(req_meta["total"])
+                next_off = None
+            else:
+                # Combined numeric pagination over [guidance (0..g_total), requests (g_total..g_total+r_total)].
+                g_first = hc.query_research_guidance(
+                    quest_ref=quest_ref,
+                    query=query,
+                    offset=0,
+                    limit=limit if offset == 0 else MAX_LIST_PAGE_LIMIT,
+                )
+                g_total = int(g_first.get("total", len(g_first["items"])))
+                if offset == 0:
+                    guidance_meta = {
+                        "guidance_next_offset": g_first["next_offset"],
+                        "guidance_query_revision": g_first.get("query_revision"),
+                        "total": g_total,
+                    }
+                    qrev_val = g_first.get("query_revision")
+                if offset < g_total:
+                    g_end = min(g_total, offset + limit)
+                    g_slice = list(g_first["items"])
+                    g_cur_off = len(g_slice)
+                    while g_cur_off < g_end and g_slice:
+                        nxt = hc.query_research_guidance(
+                            quest_ref=quest_ref, query=query, offset=g_cur_off, limit=MAX_LIST_PAGE_LIMIT
+                        )
+                        if not nxt["items"]:
+                            break
+                        g_slice.extend(nxt["items"])
+                        g_cur_off += len(nxt["items"])
+                    for item in g_slice[offset:g_end]:
+                        c_reader = _keep_canonical_reader(item["content_reader"])
+                        combined_items.append({**item, "ref": item["constraint_ref"], "reader": c_reader})
+
+                remaining_slots = limit - len(combined_items)
+                req_start = max(0, offset - g_total)
+                req_limit = min(MAX_LIST_PAGE_LIMIT, max(1, remaining_slots)) if remaining_slots > 0 else 1
+                r_first = hc.query_research_help_page(
+                    quest_ref=quest_ref, offset=0, limit=req_limit, query=query
+                )
+                r_total = int(r_first.get("total", len(r_first["items"])))
+                if offset == 0:
+                    req_meta["request_next_cursor"] = r_first.get("next_cursor")
+                if r_first.get("query_revision") and offset == 0:
+                    qrev_val = r_first.get("query_revision")
+                if remaining_slots > 0 and req_start < r_total:
+                    r_end = min(r_total, req_start + remaining_slots)
+                    r_slice = list(r_first["items"])
+                    r_cur_off = len(r_slice)
+                    while r_cur_off < r_end:
+                        nxt = hc.query_research_help_page(
+                            quest_ref=quest_ref, offset=r_cur_off, limit=MAX_LIST_PAGE_LIMIT, query=query
+                        )
+                        if not nxt["items"]:
+                            break
+                        r_slice.extend(nxt["items"])
+                        r_cur_off += len(nxt["items"])
+                    for req_item in r_slice[req_start:r_end]:
+                        combined_items.append(_format_req_item(req_item))
+
+                combined_total = g_total + r_total
+                next_off = (
+                    offset + len(combined_items)
+                    if combined_items and offset + len(combined_items) < combined_total
+                    else None
+                )
+            return page_envelope(
+                items=combined_items,
+                total=combined_total,
+                offset=offset,
+                limit=limit,
+                next_offset=next_off,
+                query_revision=qrev_val,
+                work_materials=(hc.query_quest_work_materials(quest_ref) if offset == 0 and request_cursor is None else []),
+                guidance_next_offset=guidance_meta["guidance_next_offset"],
+                guidance_query_revision=guidance_meta["guidance_query_revision"],
+                request_next_cursor=req_meta["request_next_cursor"],
+            )
         raise OwnerConflict("research_library_entry_invalid")
 
     @app.get("/api/v1/literature-snapshots/{snapshot_ref}")

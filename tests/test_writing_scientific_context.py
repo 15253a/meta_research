@@ -24,12 +24,12 @@ from test_research_overview import CurrentReasoningSkill, reader
 
 
 def read_exact(runtime, quest_ref, reference):
-    assert reference["operation"] == "research_memory.content.read"
+    assert reference["operation_id"] == "research_memory.content.read"
     parts, offset = [], 0
     with runtime._database.read_snapshot():
         while True:
             page = read_content(runtime.owners.research_graph, runtime.owners.research_memory,
-                quest_ref=quest_ref, **reference["args"], offset=offset, limit=16384)
+                quest_ref=quest_ref, **reference["arguments"], offset=offset, limit=16384)
             parts.append(page["text"])
             offset = page["next_offset"]
             if offset is None:
@@ -157,4 +157,4 @@ def test_large_protocol_valid_bundle_does_not_inline_execution_provenance():
     assert len(message) < 256 * 1024
     assert "provenance" not in message
     assert artifact["scientific_fields"]["metric_result_refs"] == ["metric"]
-    assert artifact["reader"]["args"] == {"source_ref": "bundle-commit", "version_ref": "a" * 64}
+    assert artifact["reader"]["arguments"] == {"source_ref": "bundle-commit", "version_ref": "a" * 64}

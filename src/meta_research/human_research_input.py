@@ -42,13 +42,18 @@ def _verified_treatment(row):
 
 
 class HumanResearchInputMixin:
-    def query_research_guidance(self, *, quest_ref, query="", offset=0, limit=12,
+    def query_research_guidance(self, *, quest_ref, query="", offset=0, limit=20,
                                 query_revision=None):
         """Discover confirmed guidance without claiming delivery or reading it."""
-        from meta_research.research_pagination import bind_page, page_state
+        from meta_research.research_pagination import (
+            bind_page,
+            canonical_reader,
+            page_envelope,
+            summary_head,
+        )
         from meta_research.owners.human_collaboration_ladder import guidance_binding_from_row
         if (type(offset) is not int or offset < 0 or type(limit) is not int
-                or not 1 <= limit <= 100 or not isinstance(query, str) or len(query) > 1024):
+                or not 1 <= limit <= 25 or not isinstance(query, str) or len(query) > 1024):
             raise OwnerConflict("human_input_page_invalid")
         with self._database.read_snapshot() as connection:
             revisions = connection.execute(text(
@@ -63,6 +68,10 @@ class HumanResearchInputMixin:
             ), {"scope": "quest:" + quest_ref}).all()
             revision = bind_page({"entry": "guidance", "quest_ref": quest_ref, "query": query},
                 [list(row) for row in (*revisions, *treatments)], offset=offset, query_revision=query_revision)
+            total = int(connection.execute(text(
+                "SELECT count(*) FROM hc_soft_constraints WHERE scope_ref=:scope "
+                "AND (:query='' OR instr(lower(guidance_json),lower(:query))>0)"
+            ), {"scope": "quest:" + quest_ref, "query": query}).scalar_one())
             rows = connection.execute(text(
                 "SELECT * FROM hc_soft_constraints WHERE scope_ref=:scope "
                 "AND (:query='' OR instr(lower(guidance_json),lower(:query))>0) "
@@ -72,18 +81,41 @@ class HumanResearchInputMixin:
             for row in rows[:limit]:
                 binding = guidance_binding_from_row(row)
                 guide = binding["guidance"]
-                items.append({"constraint_ref": row.constraint_ref,
-                    "name": guide.get("text", "")[:80],
-                    "summary": guide.get("text", "")[:1200], "strength": guide.get("strength", 3),
+                reader = canonical_reader(
+                    "human_interaction.read",
+                    {"entry_kind": "guidance", "constraint_ref": row.constraint_ref,
+                     "version_ref": row.guidance_hash},
+                )
+                content_reader = canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": row.constraint_ref, "version_ref": row.guidance_hash},
+                )
+                text_val = guide.get("text", "")
+                items.append({
+                    **summary_head(
+                        ref=row.constraint_ref,
+                        label=str(text_val[:80] or row.constraint_ref),
+                        kind="HumanGuidance",
+                        summary=text_val,
+                        reader=reader,
+                    ),
+                    "constraint_ref": row.constraint_ref,
+                    "name": text_val[:80],
+                    "summary": text_val[:1200], "strength": guide.get("strength", 3),
                     "semantic_scope": guide.get("semantic_scope"), "status": row.status,
                     "meaning": "formally_submitted_guidance", "revision": row.revision,
-                    "content_reader": {"source_ref": row.constraint_ref, "version_ref": row.guidance_hash},
-                    "reader": {"operation_id": "human_interaction.read", "arguments": {
-                        "entry_kind": "guidance", "constraint_ref": row.constraint_ref,
-                        "version_ref": row.guidance_hash}}})
-            next_offset = offset + limit if len(rows) > limit else None
-        return {"items": items, "offset": offset, "next_offset": next_offset,
-                "query_revision": revision, **page_state(items, next_offset, offset=offset, query=query)}
+                    "content_reader": content_reader,
+                    "reader": reader,
+                })
+            next_offset = offset + len(items) if items and len(rows) > limit and offset + len(items) < total else None
+        return page_envelope(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=revision,
+        )
 
     def read_research_guidance(self, constraint_ref, *, quest_ref, version_ref):
         """Read the retained formal instruction; current status is explicit."""
@@ -110,11 +142,24 @@ class HumanResearchInputMixin:
                     "work_materials": material_submissions_for(self._database, "guidance", row.constraint_ref)}
 
     def query_research_guidance_treatments(self, constraint_ref, *, quest_ref, version_ref,
-                                          offset=0, limit=12, query_revision=None):
+                                          query="", offset=0, limit=20, query_revision=None):
         """Discover every retained feedback, including assessments later resolved."""
-        from meta_research.research_pagination import bind_page, page_state
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        from meta_research.research_pagination import (
+            bind_page,
+            canonical_reader,
+            page_envelope,
+            summary_head,
+        )
+        from meta_research.rg_semantic_search import (
+            compact_one_line,
+            extract_semantic_fields,
+            parse_query,
+            score_semantic_fields,
+        )
+        if (type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25
+                or not isinstance(query, str) or len(query) > 1024):
             raise OwnerConflict("human_input_page_invalid")
+        parsed = parse_query(query)
         with self._database.read_snapshot() as connection:
             self.read_research_guidance(constraint_ref, quest_ref=quest_ref, version_ref=version_ref)
             params = {"quest": quest_ref, "ref": constraint_ref, "version": version_ref}
@@ -123,26 +168,74 @@ class HumanResearchInputMixin:
                 "SELECT e.effect_key,e.receipt_hash" + _TREATMENT_JOIN + selection + " ORDER BY e.effect_key"
             ), params).all()
             revision = bind_page({"entry": "guidance_treatments", "quest_ref": quest_ref,
-                "constraint_ref": constraint_ref, "version_ref": version_ref},
+                "constraint_ref": constraint_ref, "version_ref": version_ref, "query": query},
                 [[row.effect_key, row.receipt_hash] for row in revisions], offset=offset,
                 query_revision=query_revision)
-            rows = connection.execute(text(_TREATMENT_SELECT + selection
-                + " ORDER BY e.created_at DESC,e.effect_key LIMIT :limit OFFSET :offset"),
-                {**params, "limit": limit + 1, "offset": offset}).all()
+            if parsed.is_empty:
+                total = len(revisions)
+                rows = connection.execute(text(_TREATMENT_SELECT + selection
+                    + " ORDER BY e.created_at DESC,e.effect_key LIMIT :limit OFFSET :offset"),
+                    {**params, "limit": limit + 1, "offset": offset}).all()
+                selected_rows = rows[:limit]
+            else:
+                all_rows = connection.execute(text(_TREATMENT_SELECT + selection
+                    + " ORDER BY e.created_at DESC,e.effect_key"), params).all()
+                scored = []
+                for row in all_rows:
+                    receipt = _verified_treatment(row)
+                    fields = [
+                        ("treatment_ref", str(row.effect_key), 1),
+                        ("root_kind", str(row.root_kind), 1),
+                        ("run_ref", str(row.run_ref), 1),
+                        *extract_semantic_fields(receipt, allow_hex64=parsed.allow_hex64),
+                    ]
+                    match = score_semantic_fields(parsed, fields)
+                    if match is not None:
+                        scored.append((match.sort_key, str(row.effect_key), row))
+                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+                total = len(scored)
+                selected_rows = [entry[2] for entry in scored[offset:offset + limit]]
             items = []
-            for row in rows[:limit]:
+            for row in selected_rows:
                 receipt = _verified_treatment(row)
-                items.append({"treatment_ref": row.effect_key,
+                reader = canonical_reader(
+                    "human_interaction.read",
+                    {"entry_kind": "treatments", "constraint_ref": constraint_ref,
+                     "treatment_ref": row.effect_key, "version_ref": row.receipt_hash},
+                )
+                content_reader = canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": row.effect_key, "version_ref": row.receipt_hash},
+                )
+                summary_text = compact_one_line(
+                    f"[{receipt['disposition']}] {receipt['goal_impact']}",
+                    receipt.get("understanding"),
+                    max_chars=200,
+                )
+                items.append({
+                    **summary_head(
+                        ref=row.effect_key,
+                        label=f"{row.root_kind}:{row.disposition if hasattr(row, 'disposition') else receipt['disposition']}",
+                        kind="GuidanceTreatment",
+                        summary=summary_text,
+                        reader=reader,
+                    ),
+                    "treatment_ref": row.effect_key,
                     "root_kind": row.root_kind, "run_ref": row.run_ref, "operation_ref": row.operation_ref,
                     "disposition": receipt["disposition"], "goal_impact": receipt["goal_impact"],
                     "created_at": row.created_at,
-                    "reader": {"operation_id": "human_interaction.read", "arguments": {
-                        "entry_kind": "treatments", "constraint_ref": constraint_ref,
-                        "treatment_ref": row.effect_key, "version_ref": row.receipt_hash}},
-                    "content_reader": {"source_ref": row.effect_key, "version_ref": row.receipt_hash}})
-            next_offset = offset + limit if len(rows) > limit else None
-        return {"items": items, "offset": offset, "next_offset": next_offset,
-            "query_revision": revision, **page_state(items, next_offset, offset=offset)}
+                    "reader": reader,
+                    "content_reader": content_reader,
+                })
+            next_offset = offset + len(items) if items and offset + len(items) < total else None
+        return page_envelope(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=revision,
+        )
 
     def read_research_guidance_treatment(self, treatment_ref, *, quest_ref, version_ref, constraint_ref=None):
         with self._database.read_snapshot() as connection:

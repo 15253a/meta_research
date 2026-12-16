@@ -27,6 +27,10 @@ def _derive(graph, question, source, derived, *, key="derive", **extra):
         idempotency_key=key, **extra)
 
 
+def _strip_summary_head(items):
+    return [{k: v for k, v in item.items() if k not in {"ref", "label", "kind", "summary", "reader"}} for item in items]
+
+
 def test_data_lineage_supports_multiple_sources_cross_quest_reuse_and_exact_pages(runtime):
     graph = runtime.owners.research_graph
     one, two = _quest(runtime, "original"), _quest(runtime, "reuse")
@@ -37,13 +41,13 @@ def test_data_lineage_supports_multiple_sources_cross_quest_reuse_and_exact_page
     third = _derive(graph, two, raw, split, key="original-as-second-source")
     usage = graph.reference_dataset(dataset_version_ref=split["dataset_version_ref"],
         question_ref=two.question_ref, purpose="New Question evaluates the retained split", idempotency_key="use")
-    assert graph.query_datasets(question_ref=two.question_ref)["items"] == [usage]
+    assert _strip_summary_head(graph.query_datasets(question_ref=two.question_ref)["items"]) == [usage]
     page = graph.query_datasets(dataset_version_ref=split["dataset_version_ref"], direction="sources", limit=1)
     next_page = graph.query_datasets(dataset_version_ref=split["dataset_version_ref"], direction="sources",
         offset=page["next_offset"], limit=1, query_revision=page["query_revision"])
-    assert [*page["items"], *next_page["items"]] == [second, third]
+    assert _strip_summary_head([*page["items"], *next_page["items"]]) == [second, third]
     assert next_page["next_offset"] is None
-    assert graph.query_datasets(dataset_version_ref=raw["dataset_version_ref"], direction="derived")["items"] == [first, third]
+    assert _strip_summary_head(graph.query_datasets(dataset_version_ref=raw["dataset_version_ref"], direction="derived")["items"]) == [first, third]
     assert graph.query_dataset_derivation(second["dataset_derivation_ref"]) == second
     assert _derive(graph, one, raw, annotated) == first
     assert _derive(graph, one, raw, annotated, key="semantic-replay") == first
@@ -114,7 +118,7 @@ def test_data_derivation_tool_replays_after_root_recovery_and_rejects_wrong_ques
     assert _call(gateway, current, "effects.reconcile", operation_id="research_graph.datasets.derive", effect_id=args["effect_id"])["structuredContent"] == accepted["structuredContent"]
     assert _call(gateway, current, "derive", **args)["structuredContent"] == accepted["structuredContent"]
     assert _call(gateway, current, "read", dataset_derivation_ref=result["dataset_derivation_ref"])["structuredContent"]["result"] == result
-    assert _call(gateway, current, "page", dataset_version_ref=annotated["dataset_version_ref"], direction="sources")["structuredContent"]["items"] == [result]
+    assert _strip_summary_head(_call(gateway, current, "page", dataset_version_ref=annotated["dataset_version_ref"], direction="sources")["structuredContent"]["items"]) == [result]
     denied = _call(gateway, current, "derive", **{**args, "effect_id": "other-quest", "question_ref": other.question_ref})
     assert denied.get("isError") and "dataset_question_scope_invalid" in str(denied)
     usage = _call(gateway, current, "reference", effect_id="use", dataset_version_ref=annotated["dataset_version_ref"],

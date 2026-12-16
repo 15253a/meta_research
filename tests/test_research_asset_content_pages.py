@@ -62,7 +62,7 @@ def test_real_owner_each_page_verifies_once_and_never_copies_asset(owner,tmp_pat
     assert io['bytes']==3*len(body),io
     assert {str(p.relative_to(owner._object_store)) for p in owner._object_store.rglob('*')}==before
     assert path.read_bytes()==body
-    print('ASSET_PAGE_IO',{'custody':custody,'asset_bytes':len(body),'returned_bytes':sum(p['returned_bytes'] for p in pages),'read_bytes':io['bytes']})
+    print('ASSET_PAGE_IO',{'custody':custody,'asset_bytes':len(body),'returned_bytes':sum(len(p['text'].encode()) for p in pages),'read_bytes':io['bytes']})
 
 
 def test_same_size_mtime_change_and_restoration_reverify_original(owner,tmp_path,monkeypatch):
@@ -161,7 +161,7 @@ def test_directory_metadata_then_exact_entry_is_bounded(owner,tmp_path,monkeypat
     listing=owner.read_asset_content_page(asset.version_ref,limit=1)
     assert listing['offset_unit']=='entries' and listing['next_offset']==1 and io['bytes']==0
     page=owner.read_asset_content_page(asset.version_ref,entry_path='b.txt',offset=1,limit=3)
-    assert page['text']=='eco' and page['returned_bytes']==3
+    assert page['text']=='eco' and len(page['text'].encode())==3
     with pytest.raises(OwnerConflict,match='content_entry_invalid'):
         owner.read_asset_content_page(asset.version_ref,entry_path='../b.txt')
 

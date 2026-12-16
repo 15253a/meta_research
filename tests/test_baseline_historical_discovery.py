@@ -42,7 +42,7 @@ def test_research_clues_from_actual_runs_and_assessments_find_parent_baseline(co
     for clue in ("spectral-diagnostic-run", "calibration-assessment", "negative-observation", "result_content"):
         page = graph.query_baselines(quest_ref=quest, query=clue)
         assert [item["baseline_ref"] for item in page["items"]] == [baseline], clue
-        assert page["result_state"] == "matches"
+        assert page["total"] == 1 and page["next_offset"] is None
 
 
 def test_registered_baseline_contract_accepts_deep_relations_and_rejects_unbound_filters(completed_work):
@@ -76,7 +76,7 @@ def test_each_deep_relation_pages_independently_and_returns_callable_exact_reade
     runtime, graph, quest, baseline, variant = completed_work
     nested = graph.query_baseline_variants(baseline, quest_ref=quest, variant_ref=variant, limit=1)
     assert nested['items'][0]['next_run_offset'] == 1
-    assert nested['scan_complete'] is False
+    assert nested['next_offset'] is None
     runs = graph.query_baseline_relations(baseline, quest_ref=quest, variant_ref=variant,
                                           relation="runs", limit=1)
     first_run = runs["items"][0]
@@ -85,8 +85,8 @@ def test_each_deep_relation_pages_independently_and_returns_callable_exact_reade
     assert len(second["items"]) == 1 and second["next_offset"] is None
     assert second["items"][0]["variant_run_ref"] != first_run["variant_run_ref"]
     for item in [first_run, second["items"][0]]:
-        assert item["reader"]["operation"] == "research_graph.formal_results.read"
-        assert graph.query_formal_result_by_ref(quest_ref=quest, **item["reader"]["args"])
+        assert item["reader"]["operation_id"] == "research_graph.formal_results.read"
+        assert graph.query_formal_result_by_ref(quest_ref=quest, **item["reader"]["arguments"])
     attempts = graph.query_baseline_relations(baseline, quest_ref=quest, relation="attempts", limit=1)
     assert attempts["next_offset"] == 1
     later = graph.query_baseline_relations(baseline, quest_ref=quest, relation="attempts", limit=1,
@@ -96,8 +96,8 @@ def test_each_deep_relation_pages_independently_and_returns_callable_exact_reade
     artifacts = graph.query_baseline_relations(baseline, quest_ref=quest, relation="artifacts", limit=1)
     from meta_research.research_content import read_content
     artifact = artifacts["items"][0]
-    assert artifact["reader"]["operation"] == "research_memory.content.read"
-    exact = read_content(graph, runtime.owners.research_memory, quest_ref=quest, **artifact["reader"]["args"])
+    assert artifact["reader"]["operation_id"] == "research_memory.content.read"
+    exact = read_content(graph, runtime.owners.research_memory, quest_ref=quest, **artifact["reader"]["arguments"])
     assert exact["content_hash"] == artifact["content_hash"]
     assert "lifecycle_history" not in artifact
 
@@ -108,8 +108,7 @@ def test_continuation_detects_insert_delete_and_scope_change_but_not_other_owner
     runtime, graph, quest, baseline, variant = completed_work
     _baseline(runtime, SimpleNamespace(quest_ref=quest), "newer-method", accepted_at=9999999999.0)
     first = graph.query_baselines(quest_ref=quest, limit=1)
-    with pytest.raises(OwnerConflict, match="research_query_revision_required"):
-        graph.query_baselines(quest_ref=quest, limit=1, offset=1)
+    assert graph.query_baselines(quest_ref=quest, limit=1, offset=1)["items"][0]["baseline_ref"] == baseline
     with runtime._database.write() as connection:
         connection.execute(text("UPDATE research_graph_state SET revision=revision+1 WHERE singleton='owner'"))
     second = graph.query_baselines(quest_ref=quest, limit=1, offset=1, query_revision=first["query_revision"])

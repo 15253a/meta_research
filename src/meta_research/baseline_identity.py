@@ -11,7 +11,12 @@ import json
 from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json, new_ref
-from meta_research.research_pagination import bind_page, page_state
+from meta_research.research_pagination import (
+    bind_page,
+    canonical_reader,
+    page_envelope,
+    summary_head,
+)
 from meta_research.rg_semantic_search import (
     compact_one_line,
     extract_semantic_fields,
@@ -266,7 +271,7 @@ class BaselineIdentityQueries:
         """Page one relationship independently; exact readers retain Owner custody."""
         if (relation not in _BASELINE_RELATIONS or not isinstance(query, str) or len(query) > 1024
                 or type(offset) is not int or offset < 0
-                or type(limit) is not int or not 1 <= limit <= 100):
+                or type(limit) is not int or not 1 <= limit <= 25):
             raise OwnerConflict("baseline_query_invalid")
         _ref(baseline_ref, "baseline_reference_invalid")
         selected = {"variant_ref": variant_ref, "variant_run_ref": variant_run_ref,
@@ -281,7 +286,7 @@ class BaselineIdentityQueries:
                     raise OwnerConflict("baseline_query_invalid")
         parsed = parse_query(query)
         scope = {"operation": "baseline_relations", "baseline_ref": baseline_ref,
-                 "quest_ref": quest_ref, "relation": relation, **selected, "query": query, "limit": limit}
+                 "quest_ref": quest_ref, "relation": relation, **selected, "query": query}
         with self._database.read_snapshot() as connection:
             if self.query_baseline(baseline_ref, quest_ref=quest_ref) is None:
                 raise OwnerConflict("baseline_reference_not_found")
@@ -318,12 +323,16 @@ class BaselineIdentityQueries:
                     revision_data.append([list(row) for row in manifest_rows])
             revision = bind_page(scope, revision_data, offset=offset, query_revision=query_revision)
             if parsed.is_empty:
+                total = int(connection.execute(
+                    text("SELECT count(*) FROM (SELECT DISTINCT " + metadata + source + where + ")"),
+                    params,
+                ).scalar_one())
                 rows = connection.execute(text("SELECT DISTINCT " + fields + source + where
                     + " ORDER BY " + order + " LIMIT :limit OFFSET :offset"), params).all()
                 items = [_baseline_relation_item(connection, relation, row, baseline_ref,
                                                  exact_evaluation=evaluation_ref is not None)
                          for row in rows[:limit]]
-                next_offset = offset + limit if len(rows) > limit else None
+                next_offset = offset + len(items) if items and len(rows) > limit and offset + len(items) < total else None
             else:
                 all_rows = connection.execute(text("SELECT DISTINCT " + fields + source + where
                     + " ORDER BY " + order), params).all()
@@ -338,6 +347,7 @@ class BaselineIdentityQueries:
                     ref_id = str(getattr(row, ref_key, ""))
                     scored.append((match.sort_key, ref_id, match.best_text, row))
                 scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+                total = len(scored)
                 page_entries = scored[offset:offset + limit]
                 items = []
                 for _sort_key, _ref_id, best_text, row in page_entries:
@@ -345,14 +355,21 @@ class BaselineIdentityQueries:
                                                    exact_evaluation=evaluation_ref is not None)
                     item["snippet"] = extract_snippet(best_text, parsed.terms, max_chars=140)
                     items.append(item)
-                next_offset = offset + limit if offset + limit < len(scored) else None
-        return {"items": items, "relation": relation, "offset": offset, "next_offset": next_offset,
-                "query_revision": revision, **page_state(items, next_offset, offset=offset, query=query)}
+                next_offset = offset + len(items) if offset + len(items) < total else None
+        return page_envelope(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=revision,
+            relation=relation,
+        )
 
     def query_baseline_variants(self, baseline_ref, *, variant_ref=None, query="", limit=20, offset=0, quest_ref=None, query_revision=None):
         """Page recipes, or read one selected recipe with a page of evaluations."""
         if (not isinstance(query, str) or len(query) > 1024
-                or type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0):
+                or type(limit) is not int or not 1 <= limit <= 25 or type(offset) is not int or offset < 0):
             raise OwnerConflict("baseline_query_invalid")
         if variant_ref is not None:
             _ref(variant_ref, "variant_reference_invalid")
@@ -361,10 +378,14 @@ class BaselineIdentityQueries:
             if self.query_baseline(baseline_ref, quest_ref=quest_ref) is None:
                 raise OwnerConflict("baseline_reference_not_found")
             revision = bind_page({"operation": "baseline_variants", "baseline_ref": baseline_ref,
-                "variant_ref": variant_ref, "query": query, "quest_ref": quest_ref, "limit": limit},
+                "variant_ref": variant_ref, "query": query, "quest_ref": quest_ref},
                 _baseline_metadata(connection, quest_ref=quest_ref, baseline_ref=baseline_ref),
                 offset=offset, query_revision=query_revision)
             if parsed.is_empty or variant_ref is not None:
+                total = int(connection.execute(text(
+                    "SELECT count(*) FROM rg_experiment_variants WHERE baseline_ref = :baseline "
+                    "AND (:variant IS NULL OR variant_ref = :variant)"),
+                    {"baseline": baseline_ref, "variant": variant_ref}).scalar_one())
                 rows = connection.execute(text(
                     "SELECT * FROM rg_experiment_variants WHERE baseline_ref = :baseline "
                     "AND (:variant IS NULL OR variant_ref = :variant) "
@@ -387,6 +408,7 @@ class BaselineIdentityQueries:
                     [(score, v_ref, snippet) for v_ref, (score, snippet) in variant_scores.items() if v_ref in by_ref],
                     key=lambda entry: (tuple(-x for x in entry[0]), entry[1]),
                 )
+                total = len(ranked_variants)
                 page_slice = ranked_variants[offset:offset + limit]
                 selected_rows = [by_ref[entry[1]] for entry in page_slice]
                 snippets_by_variant = {entry[1]: entry[2] for entry in page_slice}
@@ -397,7 +419,18 @@ class BaselineIdentityQueries:
                 if row.recipe_hash != canonical_hash(recipe) or row.recipe_json != canonical_json(recipe):
                     raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
                 recipe_one_line = summarize_structured_dict(recipe, max_chars=200) or row.variant_ref
-                item = {"variant_ref": row.variant_ref, "baseline_ref": baseline_ref,
+                item = {
+                    **summary_head(
+                        ref=row.variant_ref,
+                        label=str(recipe.get("name") or row.variant_ref),
+                        kind="Variant",
+                        summary=recipe_one_line,
+                        reader=canonical_reader(
+                            "research_graph.baselines.read",
+                            {"baseline_ref": baseline_ref, "variant_ref": row.variant_ref},
+                        ),
+                    ),
+                    "variant_ref": row.variant_ref, "baseline_ref": baseline_ref,
                     "recipe_hash": row.recipe_hash, "one_line": recipe_one_line, "recipe_summary": recipe_one_line}
                 if row.variant_ref in snippets_by_variant:
                     item["snippet"] = snippets_by_variant[row.variant_ref]
@@ -408,8 +441,13 @@ class BaselineIdentityQueries:
                             "SELECT variant_run_ref FROM rg_variant_runs WHERE variant_ref=:variant "
                             "ORDER BY created_at DESC,variant_run_ref LIMIT :limit OFFSET :offset"),
                             {"variant":variant_ref,"limit":limit+1,"offset":offset}).scalars().all()
-                        item["runs"] = [{"variant_run_ref":ref,"reader":{"operation":"research_graph.formal_results.read","ref":ref}}
-                                        for ref in runs[:limit]]
+                        item["runs"] = [
+                            {
+                                "variant_run_ref": ref,
+                                "reader": canonical_reader("research_graph.formal_results.read", {"ref": ref}),
+                            }
+                            for ref in runs[:limit]
+                        ]
                         item["next_run_offset"] = offset+limit if len(runs)>limit else None
                         evaluations = connection.execute(text(
                             "SELECT e.evaluation_ref, p.* FROM rg_evaluations e "
@@ -437,7 +475,11 @@ class BaselineIdentityQueries:
                                 matched_runs.append((rmatch.sort_key, rrow.variant_run_ref, extract_snippet(rmatch.best_text, parsed.terms, max_chars=140)))
                         matched_runs.sort(key=lambda e: (tuple(-x for x in e[0]), e[1]))
                         item["runs"] = [
-                            {"variant_run_ref": ref, "snippet": snip, "reader": {"operation": "research_graph.formal_results.read", "ref": ref}}
+                            {
+                                "variant_run_ref": ref,
+                                "snippet": snip,
+                                "reader": canonical_reader("research_graph.formal_results.read", {"ref": ref}),
+                            }
                             for _, ref, snip in matched_runs[offset:offset + limit]
                         ]
                         item["next_run_offset"] = offset + limit if offset + limit < len(matched_runs) else None
@@ -473,14 +515,18 @@ class BaselineIdentityQueries:
                     item["next_evaluation_offset"] = offset + limit if has_more_evals else None
                 variants.append(item)
         next_offset = offset + limit if has_more_variants else None
-        pending = next((item[key] for item in variants for key in ("next_run_offset", "next_evaluation_offset")
-                        if item.get(key) is not None), next_offset)
-        return {"items": variants, "query_revision": revision, "next_offset": next_offset,
-                **page_state(variants, pending, offset=offset, query=query)}
+        return page_envelope(
+            items=variants,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=revision,
+        )
 
     def query_baselines(self, *, query="", method_contract_hash=None, limit=20, offset=0, quest_ref=None, query_revision=None):
         if (not isinstance(query, str) or len(query) > 1024 or type(limit) is not int
-                or not 1 <= limit <= 100 or type(offset) is not int or offset < 0):
+                or not 1 <= limit <= 25 or type(offset) is not int or offset < 0):
             raise OwnerConflict("baseline_query_invalid")
         if method_contract_hash is not None and (not isinstance(method_contract_hash, str)
                 or len(method_contract_hash) != 64 or any(c not in "0123456789abcdef" for c in method_contract_hash)):
@@ -491,12 +537,16 @@ class BaselineIdentityQueries:
             base_where += "AND COALESCE(m.method_contract_hash, b.forward_contract_hash) = :hash "
         with self._database.read_snapshot() as connection:
             revision = bind_page({"operation": "baselines", "quest_ref": quest_ref,
-                "query": query, "method_contract_hash": method_contract_hash, "limit": limit},
+                "query": query, "method_contract_hash": method_contract_hash},
                 _baseline_metadata(connection, quest_ref=quest_ref),
                 offset=offset, query_revision=query_revision)
             hits_by_baseline: dict[str, list[dict[str, object]]] = {}
             if parsed.is_empty:
                 # Fast path for unfiltered / method_contract_hash lookup: no child-table scan.
+                total = int(connection.execute(text(
+                    "SELECT count(*) FROM rg_experiment_baselines b LEFT JOIN rg_baseline_method_versions m "
+                    "ON m.baseline_ref = b.baseline_ref " + base_where),
+                    {"quest": quest_ref, "hash": method_contract_hash}).scalar_one())
                 refs = connection.execute(text(
                     "SELECT b.baseline_ref FROM rg_experiment_baselines b LEFT JOIN rg_baseline_method_versions m "
                     "ON m.baseline_ref = b.baseline_ref " + base_where +
@@ -511,6 +561,7 @@ class BaselineIdentityQueries:
                     method_contract_hash=method_contract_hash,
                     parsed=parsed,
                 )
+                total = len(ranked)
                 page_entries = ranked[offset:offset + limit]
                 selected_refs = [entry[1] for entry in page_entries]
                 hits_by_baseline = {entry[1]: entry[2] for entry in page_entries}
@@ -520,19 +571,36 @@ class BaselineIdentityQueries:
                 item = self.query_baseline(ref)
                 contract = item.pop("method_contract")
                 one_line = _baseline_one_line(item, contract)
-                item["one_line"] = one_line
-                item["summary"] = one_line
-                item["match_kind"] = "exact_content_candidate" if method_contract_hash else "text_candidate"
-                item["reader"] = {
-                    "operation_id": "research_graph.baselines.read",
-                    "arguments": {"baseline_ref": ref},
+                reader = canonical_reader("research_graph.baselines.read", {"baseline_ref": ref})
+                label = str(item.get("method_key") or ref)
+                if item.get("method_version"):
+                    label = f"{label}@{item['method_version']}"
+                headed = {
+                    **summary_head(
+                        ref=ref,
+                        label=label,
+                        kind="Baseline",
+                        summary=one_line,
+                        reader=reader,
+                    ),
+                    **item,
+                    "one_line": one_line,
+                    "match_kind": "exact_content_candidate" if method_contract_hash else "text_candidate",
                 }
                 if ref in hits_by_baseline:
-                    item["matched_hits"] = hits_by_baseline[ref]
-                items.append(item)
-        return {"items": items, "offset_unit": "items", "next_offset": next_offset, "query_revision": revision,
-                **page_state(items, next_offset, offset=offset, query=query or method_contract_hash or ""),
-                "selection_required": True, "automatic_merge": False}
+                    headed["matched_hits"] = hits_by_baseline[ref]
+                items.append(headed)
+        return page_envelope(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=revision,
+            offset_unit="items",
+            selection_required=True,
+            automatic_merge=False,
+        )
 
 
 _VARIANTS = " FROM rg_experiment_baselines b JOIN rg_experiment_variants v ON v.baseline_ref=b.baseline_ref"
@@ -617,10 +685,15 @@ def _baseline_relation_item(connection, relation, row, baseline_ref, *, exact_ev
         if canonical_hash(recipe) != row.recipe_hash:
             raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
         one_line = summarize_structured_dict(recipe, max_chars=200) or row.variant_ref
-        return {"variant_ref": row.variant_ref, "baseline_ref": baseline_ref,
-                "recipe_hash": row.recipe_hash, "one_line": one_line, "summary": one_line,
-                "reader": {"operation": "research_graph.baselines.read",
-                           "args": {"baseline_ref": baseline_ref, "variant_ref": row.variant_ref}}}
+        reader = canonical_reader(
+            "research_graph.baselines.read",
+            {"baseline_ref": baseline_ref, "variant_ref": row.variant_ref},
+        )
+        return {
+            **summary_head(ref=row.variant_ref, label=str(recipe.get("name") or row.variant_ref), kind="Variant", summary=one_line, reader=reader),
+            "variant_ref": row.variant_ref, "baseline_ref": baseline_ref,
+            "recipe_hash": row.recipe_hash, "one_line": one_line,
+        }
     if relation == "evaluations":
         protocol, metrics = json.loads(row.protocol_json), json.loads(row.required_metrics_json)
         if canonical_hash(protocol) != row.protocol_hash or canonical_hash(metrics) != row.required_metrics_hash:
@@ -630,12 +703,17 @@ def _baseline_relation_item(connection, relation, row, baseline_ref, *, exact_ev
             f"metrics={','.join(str(k) for k in metrics[:4])}" if metrics else None,
             max_chars=200,
         ) or row.evaluation_ref
-        return {"evaluation_ref": row.evaluation_ref, "variant_ref": row.variant_ref,
-                "protocol_version_ref": row.protocol_version_ref, "protocol_hash": row.protocol_hash,
-                "one_line": one_line, "summary": one_line,
-                **({"protocol": protocol, "required_metric_keys": metrics} if exact_evaluation else {}),
-                "reader": {"operation": "research_graph.baselines.read", "args": {
-                    "baseline_ref": baseline_ref, "relation": "evaluations", "evaluation_ref": row.evaluation_ref}}}
+        reader = canonical_reader(
+            "research_graph.baselines.read",
+            {"baseline_ref": baseline_ref, "relation": "evaluations", "evaluation_ref": row.evaluation_ref},
+        )
+        return {
+            **summary_head(ref=row.evaluation_ref, label=row.evaluation_ref, kind="Evaluation", summary=one_line, reader=reader),
+            "evaluation_ref": row.evaluation_ref, "variant_ref": row.variant_ref,
+            "protocol_version_ref": row.protocol_version_ref, "protocol_hash": row.protocol_hash,
+            "one_line": one_line,
+            **({"protocol": protocol, "required_metric_keys": metrics} if exact_evaluation else {}),
+        }
     if relation == "artifacts":
         from meta_research.owners.research_graph import (
             _accepted_experiment_asset_role_tolerant, _role_adjustment_original_subject,
@@ -647,23 +725,34 @@ def _baseline_relation_item(connection, relation, row, baseline_ref, *, exact_ev
         original = _role_adjustment_original_subject(connection, row.role_ref) or (row.subject_kind, row.subject_ref)
         _verify_resource_candidate_adjustments(row, adjustments, original_subject=original)
         one_line = compact_one_line(row.display_name, f"role={row.role}", f"{row.subject_kind}:{row.subject_ref}", max_chars=200)
-        return {key: value for key, value in {
+        reader = canonical_reader(
+            "research_memory.content.read",
+            {"source_ref": row.version_ref, "version_ref": row.version_ref},
+        )
+        return {
+            **summary_head(ref=row.role_ref, label=str(row.display_name or row.role_ref), kind="Artifact", summary=one_line, reader=reader),
             "role_ref": row.role_ref, "role": row.role, "subject_kind": row.subject_kind,
             "subject_ref": row.subject_ref, "asset_ref": row.asset_ref, "version_ref": row.version_ref,
             "content_hash": row.content_hash, "display_name": row.display_name, "one_line": one_line,
-            "reader": {"operation": "research_memory.content.read", "args": {
-                "source_ref": row.version_ref, "version_ref": row.version_ref}},
-        }.items()}
+        }
     key = {"runs": "variant_run_ref", "attempts": "evaluation_attempt_ref", "metrics": "metric_result_ref"}[relation]
-    result = {key: getattr(row, key), "reader": {"operation": "research_graph.formal_results.read",
-              # Native measurement readers resolve their one exact MetricResult
-              # through its accepted EvaluationAttempt, just like root results.
-              "args": {"ref": row.evaluation_attempt_ref if relation == "metrics" else getattr(row, key)}}}
+    ref_val = getattr(row, key)
+    # Native measurement readers resolve their one exact MetricResult
+    # through its accepted EvaluationAttempt, just like root results.
+    reader = canonical_reader(
+        "research_graph.formal_results.read",
+        {"ref": row.evaluation_attempt_ref if relation == "metrics" else ref_val},
+    )
+    kind_label = {"runs": "VariantRun", "attempts": "EvaluationAttempt", "metrics": "MetricResult"}[relation]
+    result = {key: ref_val, "reader": reader}
+    one_line = ref_val
+    label = ref_val
     if relation in {"runs", "attempts"}:
         inputs = json.loads(row.inputs_json)
         if canonical_hash(inputs) != row.inputs_hash:
             raise OwnerConflict("target_formal_entity_integrity_invalid")
-        run_or_attempt = inputs.get("run_key") or inputs.get("attempt_key") or getattr(row, key)
+        run_or_attempt = inputs.get("run_key") or inputs.get("attempt_key") or ref_val
+        label = str(run_or_attempt)
         one_line = compact_one_line(f"[{row.status}] {run_or_attempt}", summarize_structured_dict(inputs, max_chars=120), max_chars=200)
         result.update(status=row.status, input_binding_ref=row.input_binding_ref,
                       one_line=one_line,
@@ -671,13 +760,14 @@ def _baseline_relation_item(connection, relation, row, baseline_ref, *, exact_ev
     if relation == "metrics":
         metrics_obj = _safe_json(getattr(row, "metrics_json", None))
         metric_summary = ", ".join(f"{k}={v}" for k, v in list(metrics_obj.items())[:5]) if isinstance(metrics_obj, dict) else ""
-        result["one_line"] = compact_one_line(row.metric_result_ref, metric_summary, max_chars=200)
+        one_line = compact_one_line(row.metric_result_ref, metric_summary, max_chars=200)
+        result["one_line"] = one_line
     if relation == "runs":
         result["variant_ref"] = row.variant_ref
     if relation in {"attempts", "metrics"}:
         result["evaluation_attempt_ref" if relation == "metrics" else "variant_run_ref"] = (
             row.evaluation_attempt_ref if relation == "metrics" else row.variant_run_ref)
-    return result
+    return {**summary_head(ref=ref_val, label=label, kind=kind_label, summary=one_line, reader=reader), **result}
 
 
 def _safe_json(raw):

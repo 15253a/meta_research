@@ -8,6 +8,16 @@ from sqlalchemy import text
 
 from meta_research.research_content import _reading_quest
 from meta_research.owners.common import OwnerConflict, canonical_hash, new_ref
+from meta_research.research_pagination import (
+    DEFAULT_LIST_PAGE_LIMIT,
+    MAX_LIST_PAGE_LIMIT,
+    QUERY_REVISION_PATTERN,
+    bind_page,
+    canonical_reader,
+    page_envelope,
+    summary_head,
+    with_reader_quest,
+)
 from meta_research.root_capabilities import ROOT_AGENT_KINDS
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
@@ -108,9 +118,9 @@ class QuestionRelationOwnerMixin:
                               {key: values[key] for key in ("relation_ref", "quest_ref", "left_question_ref", "right_question_ref", "source_run_ref")})
         return {**values, "kind": kind}
 
-    def query_question_relations(self, *, quest_ref, question_ref=None, offset=0, limit=12,
+    def query_question_relations(self, *, quest_ref, question_ref=None, offset=0, limit=20,
                                  source_run_ref=None, effect_id=None, query_revision=None):
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
             raise OwnerConflict("question_relation_page_invalid")
         parameters = {"quest_ref": quest_ref, "question_ref": question_ref, "offset": offset,
                       "limit_plus_one": limit + 1, "source_run_ref": source_run_ref, "effect_id": effect_id}
@@ -122,21 +132,27 @@ class QuestionRelationOwnerMixin:
             where += " AND (left_question_ref=:question_ref OR right_question_ref=:question_ref)"
         if effect_id is not None:
             where += " AND source_run_ref=:source_run_ref AND effect_id=:effect_id"
-        from meta_research.research_pagination import bind_page, page_state
         with self._database.read_snapshot() as connection:
             revisions = connection.execute(text("SELECT relation_ref,content_hash FROM rg_question_relations WHERE "
                 + where + " ORDER BY relation_ref"), parameters).all()
             token = bind_page({"operation": "question_relations", "quest_ref": quest_ref,
                                "question_ref": question_ref, "source_run_ref": source_run_ref,
-                               "effect_id": effect_id, "limit": limit}, [list(row) for row in revisions],
+                               "effect_id": effect_id}, [list(row) for row in revisions],
                               offset=offset, query_revision=query_revision)
             rows = connection.execute(text("SELECT * FROM rg_question_relations WHERE " + where
                 + " ORDER BY created_at,relation_ref LIMIT :limit_plus_one OFFSET :offset"), parameters).all()
+        total = len(revisions)
         items = [_relation(row) for row in rows[:limit]]
-        next_offset = offset + limit if len(rows) > limit else None
-        return {"items": items, "offset": offset, "limit": limit, "offset_unit": "items",
-                "query_revision": token, "next_offset": next_offset,
-                **page_state(items, next_offset, offset=offset)}
+        next_offset = offset + limit if len(rows) > limit and offset + len(items) < total else None
+        return page_envelope(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+            next_offset=next_offset,
+            query_revision=token,
+            offset_unit="items",
+        )
 
 
 def _relation(row):
@@ -197,14 +213,15 @@ def question_creation_basis_descriptor(research_graph, research_memory, *, quest
             basis_ref_info = json.loads(row.binding_json).get("basis")
     if basis_ref_info is None:
         return None
-    reader = {
-        "operation": "research_memory.creation_basis.read",
-        "basis_ref": basis_ref_info["basis_ref"],
-        "expected_basis_hash": basis_ref_info["basis_hash"],
-        "view": "understanding",
-    }
-    if source_quest_ref is not None:
-        reader["source_quest_ref"] = source_quest_ref
+    reader = canonical_reader(
+        "research_memory.creation_basis.read",
+        {
+            "basis_ref": basis_ref_info["basis_ref"],
+            "expected_basis_hash": basis_ref_info["basis_hash"],
+            "view": "understanding",
+        },
+        source_quest_ref=source_quest_ref,
+    )
     return {
         "basis_ref": basis_ref_info["basis_ref"],
         "basis_hash": basis_ref_info["basis_hash"],
@@ -214,18 +231,7 @@ def question_creation_basis_descriptor(research_graph, research_memory, *, quest
 
 
 def _with_source_quest_ref(reader: dict, quest_ref: str) -> dict:
-    updated = dict(reader)
-    if "arguments" in updated and isinstance(updated["arguments"], dict):
-        args = dict(updated["arguments"])
-        args.setdefault("source_quest_ref", quest_ref)
-        updated["arguments"] = args
-    elif "args" in updated and isinstance(updated["args"], dict):
-        args = dict(updated["args"])
-        args.setdefault("source_quest_ref", quest_ref)
-        updated["args"] = args
-    else:
-        updated.setdefault("source_quest_ref", quest_ref)
-    return updated
+    return with_reader_quest(reader, quest_ref)
 
 
 def question_history_operations(*, research_graph, agent_runtime, human_collaboration=None, research_memory=None):
@@ -236,16 +242,17 @@ def question_history_operations(*, research_graph, agent_runtime, human_collabor
             question = research_graph.query_question_history_by_ref(
                 arguments["question_ref"])
             if question is None or question.quest_ref != quest_ref:
-                return {"status": "not_visible", "question": None, "items": [],
-                        "result_state": "not_visible", "scan_complete": False}
+                return {"status": "not_visible", "question": None, "items": []}
             # Reads deliberately include pruned questions; history stays exact.
             from meta_research.historical_research import discover_question_cycles
             history = discover_question_cycles(
                 research_graph, quest_ref=question.quest_ref, question_ref=question.question_ref,
-                offset=arguments.get("offset", 0), limit=arguments.get("limit", 12),
+                offset=arguments.get("offset", 0), limit=arguments.get("limit", DEFAULT_LIST_PAGE_LIMIT),
                 query_revision=arguments.get("query_revision"))
             if arguments.get("source_quest_ref") is not None:
                 for cycle in history["items"]:
+                    if isinstance(cycle.get("reader"), dict):
+                        cycle["reader"] = _with_source_quest_ref(cycle["reader"], quest_ref)
                     for stage in cycle["stages"]:
                         for key in ("reader", "basis_reader"):
                             if key in stage:
@@ -266,13 +273,13 @@ def question_history_operations(*, research_graph, agent_runtime, human_collabor
 
     return SemanticOperation(
         semantic_operation_id=QUESTION_HISTORY_OPERATION_ID, owning_module="research_graph",
-        description="Companion may select another HC-authorized source_quest_ref and carry it when following returned readers. Read one accepted Question of this Quest (including a question set aside), its attached creation_basis reader when present, and a bounded page of historical Cycles. Each Cycle lists stage dispositions and exact readers. Pass query_revision with next_offset; changed scope or Owner facts require restarting at offset 0. Bundle readers resolve the stored AE closure/report, independent of current Sessions.",
+        description="Companion may select another HC-authorized source_quest_ref and carry it when following returned readers. Read one accepted Question of this Quest (including a question set aside), its attached creation_basis reader when present, and a bounded page of historical Cycles (offset/limit, default 20, max 25, next_offset == null ends). Each Cycle lists stage dispositions and canonical {\"operation_id\", \"arguments\"} readers. Optional query_revision (qrev_) detects changed scope/Owner facts; Bundle readers resolve stored AE closures independent of current Sessions.",
         input_schema={"type": "object", "properties": {
             "source_quest_ref": {"type": "string", "minLength": 1, "maxLength": 256},
             "question_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-            "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "offset": {"type":"integer","minimum":0},
-            "limit": {"type":"integer","minimum":1,"maximum":12}},
+            "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_PAGE_LIMIT, "default": DEFAULT_LIST_PAGE_LIMIT}},
             "required": ["question_ref"], "additionalProperties": False},
         output_schema={"type": "object"}, access_mode="read",
         handler=lambda context, arguments: read(context, arguments))
@@ -320,8 +327,8 @@ def question_relation_operations(*, research_graph, agent_runtime, human_collabo
     schemas = (
         {"type": "object", "properties": {"source_quest_ref": ref, "question_ref": ref,
          "offset": {"type": "integer", "minimum": 0, "default": 0},
-         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 12},
-         "query_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}, "additionalProperties": False},
+         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_PAGE_LIMIT, "default": DEFAULT_LIST_PAGE_LIMIT},
+         "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN}}, "additionalProperties": False},
         {"type": "object", "properties": {"effect_id": effect, "left_question_ref": ref,
          "right_question_ref": ref, "kind": {"type": "string", "enum": list(QUESTION_RELATION_KINDS)},
          "notes": {"type": "string", "minLength": 1, "maxLength": 8000}},

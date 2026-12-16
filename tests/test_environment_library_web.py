@@ -45,14 +45,14 @@ def test_environment_entry_reads_multiple_exact_bindings_and_rejects_foreign_que
         assert item["source"] == "/mnt/research/simulator"
         assert item["summary"] == environment["meaning"]
         assert item["reader"] == item["readers"][0]
-        assert {reader["version_ref"] for reader in item["readers"]} == {material.version_ref, instructions.version_ref}
+        assert {reader["arguments"]["version_ref"] for reader in item["readers"]} == {material.version_ref, instructions.version_ref}
         originals = {}
         for reader in item["readers"]:
-            response = client.get("/api/v1/research-content", params={"quest_ref": quest.quest_ref, **reader})
+            response = client.get("/api/v1/research-content", params={"quest_ref": quest.quest_ref, **reader["arguments"]})
             assert response.status_code == 200, response.text
-            originals[reader["version_ref"]] = response.json()["text"]
+            originals[reader["arguments"]["version_ref"]] = response.json()["text"]
             assert response.json()["source_ref"] == environment["environment_ref"]
-            assert client.get("/api/v1/research-content", params={"quest_ref": foreign.quest_ref, **reader}).status_code == 409
+            assert client.get("/api/v1/research-content", params={"quest_ref": foreign.quest_ref, **reader["arguments"]}).status_code == 409
         assert originals == {material.version_ref: "Original installed simulator configuration.",
                              instructions.version_ref: "Use the persistent installation; adapt hardware in the next Target."}
         assert client.get("/api/v1/research-content", params={"quest_ref": quest.quest_ref,

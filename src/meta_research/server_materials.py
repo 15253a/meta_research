@@ -247,28 +247,153 @@ class ServerFiles:
                 raise OwnerConflict("material_source_changed")
         return result
 
-    def read(self, selection, *, path: str, observation_ref: str | None = None, offset=0, max_bytes=65536):
-        if type(offset) is not int or not 0 <= offset <= 2**63 - 1 or type(max_bytes) is not int or not 1 <= max_bytes <= 65536:
+    def inspect_reference_kind(self, selection, *, path: str = "") -> str:
+        """Return whether the referenced material target is a 'file' or 'directory'."""
+        with self._open_reference(selection, path) as (_, observed):
+            return str(observed["kind"])
+
+    def list_directory_page(
+        self,
+        selection,
+        *,
+        path: str = "",
+        offset: int = 0,
+        limit: int = 20,
+    ) -> dict[str, object]:
+        """Return a deterministic non-recursive page of directory entries."""
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
+            raise OwnerConflict("material_page_invalid")
+        absolute = self._referenced_path(selection, path)
+        with self._open_reference(selection, path) as (descriptor, before):
+            if before["kind"] != "directory":
+                raise OwnerConflict("material_directory_required")
+            dup_fd = os.dup(descriptor)
+            try:
+                with os.scandir(dup_fd) as scanner:
+                    names = sorted(entry.name for entry in scanner)
+            finally:
+                os.close(dup_fd)
+            total = len(names)
+            entries: list[dict[str, object]] = []
+            for name in names[offset : offset + limit]:
+                rel_path = f"{path}/{name}" if path else name
+                entry_abs = absolute.rstrip("/") + "/" + name
+                try:
+                    st = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                    kind = "file" if stat.S_ISREG(st.st_mode) else "directory" if stat.S_ISDIR(st.st_mode) else "unsupported"
+                    size = int(st.st_size) if kind == "file" else None
+                    obs = observation(st)
+                    availability = "available" if kind != "unsupported" else "unsafe"
+                except OSError as error:
+                    kind = "unknown"
+                    size = None
+                    obs = None
+                    availability = _error(error).code
+                entries.append(
+                    {
+                        "path": rel_path,
+                        "size": size,
+                        "access_path": entry_abs,
+                        "kind": kind,
+                        "availability": availability,
+                        **({"observation": obs} if obs is not None else {}),
+                    }
+                )
+            with self._open(absolute) as (_, after):
+                if after != before:
+                    raise OwnerConflict("material_source_changed")
+        next_offset = offset + len(entries) if entries and offset + len(entries) < total else None
+        return {
+            "server": self.server,
+            "path": path,
+            "entries": entries,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "next_offset": next_offset,
+            "access_path": absolute,
+        }
+
+    def _read_verified_file_range(self, selection, *, path: str, observation_ref: str | None, offset: int, count: int, check_eof_offset: bool = False):
+        if type(offset) is not int or not 0 <= offset <= 2**63 - 1 or type(count) is not int or not 1 <= count <= 65536:
             raise OwnerConflict("material_range_invalid")
         absolute = self._referenced_path(selection, path)
         with self._open_reference(selection, path) as (descriptor, before):
             if before["kind"] != "file":
                 raise OwnerConflict("material_file_required")
-            if observation_ref is not None and before["observation_ref"] != observation_ref:
-                raise OwnerConflict("material_source_changed")
-            content = os.pread(descriptor, max_bytes, offset)
-            if observation(os.fstat(descriptor)) != before:
-                raise OwnerConflict("material_source_changed")
+            total_bytes = int(before["size"])
+            if check_eof_offset and offset > total_bytes:
+                raise OwnerConflict("material_range_invalid")
+            content = os.pread(descriptor, count, offset)
+            peek = content
+            if check_eof_offset and len(content) < 4 and offset + len(content) < total_bytes:
+                peek = os.pread(descriptor, 4, offset)
             with self._open(absolute) as (_, after):
-                if after != before:
+                if (observation_ref is not None and before["observation_ref"] != observation_ref) or observation(os.fstat(descriptor)) != before or after != before:
                     raise OwnerConflict("material_source_changed")
+        return absolute, before, total_bytes, content, peek
+
+    def read(self, selection, *, path: str, observation_ref: str | None = None, offset=0, max_bytes=65536):
+        absolute, before, _total, content, _peek = self._read_verified_file_range(
+            selection, path=path, observation_ref=observation_ref, offset=offset, count=max_bytes)
         result = {"server": self.server, "path": path, "observation": before, "offset": offset,
                   "bytes": len(content), "next_offset": offset + len(content),
-                  "eof": offset + len(content) >= int(before["size"]), "availability": "available"}
+                  "eof": offset + len(content) >= int(before["size"]), "availability": "available",
+                  "access_path": absolute}
         try:
             return {**result, "encoding": "utf-8", "text": content.decode("utf-8")}
         except UnicodeDecodeError:
             return {**result, "encoding": "base64", "base64": base64.b64encode(content).decode("ascii")}
+
+    def read_byte_page(
+        self,
+        selection,
+        *,
+        path: str = "",
+        observation_ref: str | None = None,
+        offset: int = 0,
+        limit: int = 16384,
+    ) -> dict[str, object]:
+        """Read a UTF-8 boundary-safe text page or binary descriptor for a material file."""
+        from meta_research.research_pagination import (
+            binary_byte_page,
+            decode_utf8_window,
+            text_byte_page,
+        )
+
+        absolute, before, total_bytes, chunk, peek = self._read_verified_file_range(
+            selection, path=path, observation_ref=observation_ref, offset=offset, count=limit, check_eof_offset=True)
+        decoded_text, consumed, is_binary = decode_utf8_window(
+            chunk,
+            offset=offset,
+            limit=limit,
+            total_bytes=total_bytes,
+            peek=peek,
+            entry_path=path or absolute,
+            offset_error_code="material_range_invalid",
+            limit_error_code="material_range_invalid",
+        )
+        if is_binary:
+            return binary_byte_page(
+                source_ref=absolute,
+                entry_path=path or None,
+                media_type="application/octet-stream",
+                total_bytes=total_bytes,
+                access_path=absolute,
+                observation=before,
+            )
+        complete = total_bytes == 0 or (offset + consumed >= total_bytes)
+        return text_byte_page(
+            source_ref=absolute,
+            entry_path=path or None,
+            text=decoded_text or "",
+            offset=offset,
+            next_offset=None if complete else offset + consumed,
+            total_bytes=total_bytes,
+            complete=complete,
+            access_path=absolute,
+            observation=before,
+        )
 
     def close(self):
         with self._lock:

@@ -71,20 +71,19 @@ def test_stage_history_reader_continues_and_rejects_changed_owner_revision(tmp_p
             assert status == 200
             return response["result"]
 
-        first = call()
+        first = call(limit=12)
         assert first["isError"] is False, first
         page1 = first["structuredContent"]
         assert len(page1["items"]) == 12
         assert page1["next_offset"] == 12
-        second_args = {"offset": page1["next_offset"], "query_revision": page1["query_revision"]}
+        second_args = {"offset": page1["next_offset"], "limit": 12, "query_revision": page1["query_revision"]}
         second = call(**second_args)
         assert second["isError"] is False, second
         page2 = second["structuredContent"]
         assert len(page2["items"]) == 1
         assert page2["next_offset"] is None
-        missing_rev = call(offset=12)
-        assert missing_rev["isError"] is True
-        assert missing_rev["structuredContent"]["code"] == "research_query_revision_required"
+        continued_no_rev = call(offset=12, limit=12)
+        assert continued_no_rev["isError"] is False
 
         with runtime._database.write() as connection:
             connection.execute(

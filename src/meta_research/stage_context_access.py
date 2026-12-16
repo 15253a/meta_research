@@ -2,6 +2,7 @@
 from meta_research.context_presentation import ContextReadError, ExactContextPages, context_read_page, literature_reference, reasoning_handoff_reference
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.bundle_source_projection import target_projection, target_commit_projection
+from meta_research.research_pagination import DEFAULT_BYTE_PAGE_LIMIT, MAX_BYTE_PAGE_LIMIT
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 from meta_research.target_research_note_access import read_target_research_notes
 
@@ -100,18 +101,8 @@ def _read_stage_research_notes(advancement_engine, agent_runtime, research_memor
     source = arguments.get('source')
     if source not in {'research_notes', 'research_note_body'}:
         raise SemanticMcpError('stage_context_source_invalid')
-    if not arguments.get('context_pack_ref'):
-        raise SemanticMcpError(
-            'semantic_input_schema_mismatch',
-            {
-                'recovery_owner': 'agent',
-                'path': ['context_pack_ref'],
-                'message': f"source={source!r} requires context_pack_ref.",
-                'correction': 'Pass context_pack_ref from provider_context_view alongside source.',
-            },
-        )
     request = _request(advancement_engine, agent_runtime, context)
-    if arguments.get('context_pack_ref') != request.context_pack_ref:
+    if arguments.get('context_pack_ref') is not None and arguments.get('context_pack_ref') != request.context_pack_ref:
         raise SemanticMcpError('stage_context_ref_unbound')
     pack = request.context_pack
     question = request.accepted_question
@@ -158,9 +149,10 @@ def _read_stage_research_notes(advancement_engine, agent_runtime, research_memor
             value,
             path=arguments.get('path', []),
             offset=arguments.get('offset', 0),
-            limit=min(int(arguments.get('limit', 8192)), 16384),
+            limit=int(arguments.get('limit', DEFAULT_BYTE_PAGE_LIMIT)),
             cache=page_cache,
             identity=identity,
+            source_ref=str(source_ref),
         )
     except ContextReadError as error:
         raise SemanticMcpError(error.code, error.details) from error
@@ -180,18 +172,8 @@ def _read_stage_research_notes(advancement_engine, agent_runtime, research_memor
 
 def read_stage_context(advancement_engine, agent_runtime, research_graph, research_memory, context, arguments, *, page_cache=None, human_collaboration=None):
     source = arguments.get('source')
-    if not arguments.get('context_pack_ref'):
-        raise SemanticMcpError(
-            'semantic_input_schema_mismatch',
-            {
-                'recovery_owner': 'agent',
-                'path': ['context_pack_ref'],
-                'message': f"source={source!r} requires context_pack_ref.",
-                'correction': 'Pass context_pack_ref from provider_context_view alongside source.',
-            },
-        )
     request=_request(advancement_engine,agent_runtime,context)
-    if arguments.get('context_pack_ref')!=request.context_pack_ref:
+    if arguments.get('context_pack_ref') is not None and arguments.get('context_pack_ref')!=request.context_pack_ref:
         raise SemanticMcpError('stage_context_ref_unbound')
     pack=request.context_pack
     question=request.accepted_question
@@ -232,8 +214,8 @@ def read_stage_context(advancement_engine, agent_runtime, research_graph, resear
             raise SemanticMcpError('stage_context_source_invalid')
         identity = (
             request.context_pack_ref, request.context_pack_hash, source, source_ref, arguments.get('version_ref'))
-        page=context_read_page(value,path=arguments.get('path',[]),offset=arguments.get('offset',0),limit=min(int(arguments.get('limit',8192)),16384),
-            cache=page_cache, identity=identity)
+        page=context_read_page(value,path=arguments.get('path',[]),offset=arguments.get('offset',0),limit=int(arguments.get('limit',DEFAULT_BYTE_PAGE_LIMIT)),
+            cache=page_cache, identity=identity, source_ref=str(source_ref))
     except ContextReadError as error:
         raise SemanticMcpError(error.code, error.details) from error
     except ValueError as error:
@@ -248,8 +230,8 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
     page_cache = ExactContextPages()
     return (SemanticOperation(semantic_operation_id=STAGE_CONTEXT_OPERATION_ID,
         owning_module='research_memory',
-        description='Unified UTF-8 byte reader for the 8 frozen stage handoff aspects: 5 shared (context_pack, question, literature_records, scientific_outcome, predecessor_closure) and 3 Bundle-only (bundle_initial_target_plan, bundle_target, bundle_target_commit). All sources use UTF-8 byte offsets (offset_unit="utf8_bytes").',
-        return_description='Returns exact frozen stage data paged in UTF-8 bytes (offset_unit="utf8_bytes", <=16384 bytes per page) with exact content_hash; next_offset=null ends the stream.',
+        description='Unified UTF-8 byte reader for the 8 frozen stage handoff aspects: 5 shared (context_pack, question, literature_records, scientific_outcome, predecessor_closure) and 3 Bundle-only (bundle_initial_target_plan, bundle_target, bundle_target_commit). context_pack_ref is optional on authenticated stage channels. All sources use UTF-8 byte offsets (offset_unit="utf8_bytes", default 16384, max 65536).',
+        return_description='Returns exact frozen stage data in canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}) with content_hash; complete=true and next_offset=null on EOF/empty.',
         error_descriptions={
             'semantic_call_scope_stale': 'The current stage root, attempt or fence no longer matches the Owner; recover through the current authorized root.',
             'stage_context_ref_unbound': 'context_pack_ref must match this stage request\'s frozen context.',
@@ -265,18 +247,18 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
                 'bundle_initial_target_plan','bundle_target','bundle_target_commit',
             ]},
             'source_ref':{'type':'string','maxLength':256},
-            'version_ref':{'type':'string','pattern':'^[0-9a-f]{64}$'},
+            'version_ref':{'type':'string','minLength':1,'maxLength':256},
             'path':{'type':'array','maxItems':16,'default':[],'items':{'type':'string','maxLength':256}},
             'offset':{'type':'integer','minimum':0,'default':0,'description':'Offset in UTF-8 bytes (offset_unit="utf8_bytes").'},
-            'limit':{'type':'integer','minimum':1,'maximum':16384,'default':8192,'description':'Chunk size in UTF-8 bytes (1..16384).'},
+            'limit':{'type':'integer','minimum':1,'maximum':MAX_BYTE_PAGE_LIMIT,'default':DEFAULT_BYTE_PAGE_LIMIT,'description':f'Chunk size in UTF-8 bytes (1..{MAX_BYTE_PAGE_LIMIT}, default {DEFAULT_BYTE_PAGE_LIMIT}).'},
         },
-            'required':['context_pack_ref','source'],'additionalProperties':False},
+            'required':['source'],'additionalProperties':False},
         output_schema={'type':'object'},
         handler=lambda context,arguments:read_stage_context(advancement_engine,agent_runtime,research_graph,research_memory,context,arguments,page_cache=page_cache,human_collaboration=human_collaboration)),
         SemanticOperation(semantic_operation_id='research_memory.research_notes.read',
             owning_module='research_memory',
-            description='Read bounded research-note summaries or an exact immutable note version. For Stage/Target scope and byte/index pagination, read this operation\'s tools.contracts.read contract. Explanations do not replace formal metrics or input bindings.',
-            return_description='Stage calls require context_pack_ref; optional predecessor_ref selects an accepted frozen predecessor within the same Quest. Target calls omit both and read only this Target, its frozen upstream Targets and selected note versions. next_offset=null ends the UTF-8 JSON byte stream even if complete=false; index_page.next_offset continues the version index via index_offset with byte offset reset to 0. index_offset pages 12 versions for Targets; source_ref selects an exact version for research_note_body. summary_only is display metadata, not an argument.',
+            description='Read bounded research-note summaries or an exact immutable note version. context_pack_ref is optional when bound to the current stage channel. Explanations do not replace formal metrics or input bindings.',
+            return_description='Returns canonical 8-key UTF-8 BytePageEnvelope (default 16384, max 65536; complete=true and next_offset=null at EOF/empty). Target calls omit context_pack_ref and predecessor_ref and read only this Target, its frozen upstream Targets and selected note versions. index_page.next_offset continues the version index via index_offset.',
             error_descriptions={
                 'semantic_call_scope_stale': 'The current root, attempt or fence no longer matches the Owner.',
                 'stage_context_ref_unbound': 'Stage context_pack_ref must match the frozen request.',
@@ -288,7 +270,7 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
                 'source_ref':{'type':'string','maxLength':256},
                 'predecessor_ref':{'type':'string','minLength':1,'maxLength':256},
                 'path':{'type':'array','maxItems':16,'default':[],'items':{'type':'string','maxLength':256}},
-                'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1,'maximum':16384,'default':8192},
+                'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1,'maximum':MAX_BYTE_PAGE_LIMIT,'default':DEFAULT_BYTE_PAGE_LIMIT},
                 'index_offset':{'type':'integer','minimum':0,'default':0}},
                 'required':['source'],'additionalProperties':False},
             output_schema={'type':'object'},

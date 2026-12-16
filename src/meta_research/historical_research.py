@@ -21,12 +21,17 @@ _STAGE_SOURCES = {
 }
 
 
-def discover_question_cycles(graph, *, quest_ref, question_ref, offset=0, limit=12,
+def discover_question_cycles(graph, *, quest_ref, question_ref, offset=0, limit=20,
                              query_revision=None):
     """Page a Question's Cycles without materializing the Quest's stage history."""
-    from meta_research.research_pagination import bind_page, page_state
+    from meta_research.research_pagination import (
+        bind_page,
+        canonical_reader,
+        page_envelope,
+        summary_head,
+    )
 
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 12:
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
         raise OwnerConflict("research_history_page_invalid")
     with graph._database.read_snapshot() as connection:
         question = graph.query_question_history_by_ref(question_ref)
@@ -82,24 +87,45 @@ def discover_question_cycles(graph, *, quest_ref, question_ref, offset=0, limit=
                     "target_ref": row.target_ref,
                     "target_run_ref": row.target_run_ref,
                     "result_disposition": row.result_disposition,
-                    "reader": {
-                        "operation": "research_graph.target_formal_results.read",
-                        "args": {"target_ref": row.target_ref},
-                    },
+                    "reader": canonical_reader(
+                        "research_graph.target_formal_results.read",
+                        {"target_ref": row.target_ref},
+                    ),
                 }
                 for row in tc_rows
             ]
-            items.append({"cycle_ref": cycle.cycle_ref, "question_ref": question_ref,
-                          "status": cycle.status, "stages": stages,
-                          "target_commits": target_commits})
-    next_offset = offset + len(items) if offset + len(items) < len(cycles) else None
-    return {"items": items, "offset": offset, "next_offset": next_offset,
-            "query_revision": token, "summary_only": True,
-            **page_state(items, next_offset, offset=offset)}
+            first_reader = (
+                stages[0]["reader"]
+                if stages and isinstance(stages[0].get("reader"), dict)
+                else (target_commits[0]["reader"] if target_commits else {})
+            )
+            items.append({
+                **summary_head(
+                    ref=cycle.cycle_ref,
+                    label=cycle.cycle_ref,
+                    kind="Cycle",
+                    summary=f"[{cycle.status}] {len(stages)} stages, {len(target_commits)} target_commits",
+                    reader=first_reader,
+                ),
+                "cycle_ref": cycle.cycle_ref, "question_ref": question_ref,
+                "status": cycle.status, "stages": stages,
+                "target_commits": target_commits,
+            })
+    next_offset = offset + len(items) if items and offset + len(items) < len(cycles) else None
+    return page_envelope(
+        items=items,
+        total=len(cycles),
+        offset=offset,
+        limit=limit,
+        next_offset=next_offset,
+        query_revision=token,
+        summary_only=True,
+    )
 
 
 def _stage_summary(connection, row):
     from meta_research.owners.advancement_engine import _stage_commit_receipt_hash
+    from meta_research.research_pagination import canonical_reader
 
     if row.receipt_hash != _stage_commit_receipt_hash(row):
         raise OwnerConflict("content_drifted")
@@ -113,7 +139,10 @@ def _stage_summary(connection, row):
             raise OwnerConflict("content_drifted")
     item = {key: getattr(row, key) for key in (
         "commit_ref", "request_ref", "stage", "epoch", "disposition", "outcome_ref", "outcome_kind")}
-    item["reader"] = {"source_ref": row.commit_ref, "version_ref": row.receipt_hash}
+    item["reader"] = canonical_reader(
+        "research_memory.content.read",
+        {"source_ref": row.commit_ref, "version_ref": row.receipt_hash},
+    )
     item["content_state"] = "available"
     if row.disposition == "completed" and row.stage in _STAGE_SOURCES:
         table, key, content_key = _STAGE_SOURCES[row.stage]
@@ -126,10 +155,15 @@ def _stage_summary(connection, row):
             item["content_state"] = "content_unavailable"
         elif row.stage == "reasoning":
             item["scientific_outcome_ref"] = source.scientific_outcome_ref
-            item["reader"] = {"source_ref": source.scientific_outcome_ref,
-                              "version_ref": source.scientific_outcome_ref}
+            item["reader"] = canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": source.scientific_outcome_ref, "version_ref": source.scientific_outcome_ref},
+            )
         else:
-            item["reader"] = {"source_ref": source.content_ref, "version_ref": source.payload_hash}
+            item["reader"] = canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": source.content_ref, "version_ref": source.payload_hash},
+            )
     if row.basis_ref is not None:
         item["basis_kind"] = row.basis_kind
         item["basis_ref"] = row.basis_ref
@@ -137,7 +171,10 @@ def _stage_summary(connection, row):
             "SELECT receipt_hash FROM ae_stage_commits WHERE commit_ref=:ref"
         ), {"ref": row.basis_ref}).first()
         if source is not None:
-            item["basis_reader"] = {"source_ref": row.basis_ref, "version_ref": source.receipt_hash}
+            item["basis_reader"] = canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": row.basis_ref, "version_ref": source.receipt_hash},
+            )
     return item
 
 
@@ -187,7 +224,8 @@ def read_historical_stage_content(memory, *, quest_ref, source_ref, version_ref)
         if row.disposition == "completed" and row.stage in _STAGE_SOURCES:
             summary = _stage_summary(connection, row)
             result["content_state"] = summary["content_state"]
-            if summary["reader"]["source_ref"] != row.commit_ref:
+            reader_args = summary["reader"].get("arguments") or {}
+            if reader_args.get("source_ref") != row.commit_ref:
                 result["content_reader"] = summary["reader"]
         if commit.basis_ref is not None:
             result.update(basis_ref=commit.basis_ref, basis_kind=commit.basis_kind)

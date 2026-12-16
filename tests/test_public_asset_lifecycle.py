@@ -571,7 +571,13 @@ def test_legacy_migration_preserves_receipts_and_requires_explicit_current_selec
                 "state": "unselected",
                 "predecessor_version_ref": None,
                 "successor_version_refs": [],
-                "changes": [],
+                "reader": {
+                    "operation_id": "research_memory.content.read",
+                    "arguments": {
+                        "source_ref": asset.version_ref,
+                        "version_ref": asset.version_ref,
+                    },
+                },
             }
         ]
         assert (

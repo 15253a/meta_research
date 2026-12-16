@@ -31,7 +31,7 @@ def test_asset_content_loads_only_selected_lifecycle(tmp_path, monkeypatch):
         assert summary['version_ref'] == first.version_ref and summary['state'] == 'superseded'
         assert summary['current_version_ref'] == previous.version_ref
         assert 'versions' not in summary and 'changes' not in summary
-        assert summary['history_reader']['args']['version_ref'] == first.version_ref
+        assert summary['history_reader']['arguments']['version_ref'] == first.version_ref
         assert len(calls) <= 4, calls
         assert len(full['versions']) == 8
         print('LIFECYCLE_FACTS', {'versions': 8, 'before_per_page': 8, 'after_per_page': len(calls)})
@@ -65,7 +65,7 @@ def test_public_discovery_and_current_offer_an_accurate_history_reader(tmp_path,
         assert 'changes' not in selected['lifecycle']
         monkeypatch.setattr(memory, 'query_asset_lifecycle', full_history)
         reader = selected['lifecycle']['history_reader']
-        result = read(reader['operation'], **reader['args'])
+        result = read(reader['operation_id'], **reader['arguments'])
         assert not result['isError'], result
         assert len(result['structuredContent']['versions']) == 2
         assert result['structuredContent']['changes'][1]['explanation'] == 'New observation extends the earlier material.'
