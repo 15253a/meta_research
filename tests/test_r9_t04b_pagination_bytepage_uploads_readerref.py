@@ -318,7 +318,7 @@ def test_04b_exact_reads_catalog_and_http_library_readers(tmp_path):
 
 
 def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
-    # Findings #1, #2, #3, #8, #9, #10 regression coverage
+    # Findings #1, #2, #8, #9, #10 regression coverage (#3 intentionally keeps linked_local dir access_path)
     # 1) Hidden uploads (#1, #10): visible_to_agents=False blocks Agents, keeps Web download & single decode
     runtime = _make(tmp_path / "hidden-up")
     _, _context, opened = _open(runtime)
@@ -372,7 +372,7 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
     finally:
         runtime.close()
 
-    # 2) Selection-scoped downloads (#2), linked_local dir access_path=None (#3), multi-selection list defaults (#9)
+    # 2) Selection-scoped downloads (#2), linked_local dir access_path kept (reverted #3), multi-selection list defaults (#9)
     runtime = _build_runtime(tmp_path / "sel-dl")
     try:
         quest_ref, question_ref = _accept_root_question(runtime, "qsel")
@@ -451,7 +451,7 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
         assert sel_page["kind"] == "selections" and sel_page["limit"] == 20 and len(sel_page["items"]) == 20 and sel_page["total"] == 30 and sel_page["next_offset"] == 20
         assert {"ref", "label", "kind", "summary", "reader"} <= set(sel_page["items"][0])
 
-        # Linked_local directory listing keeps access_path=None (#3); drift caught by child reader
+        # Linked_local directory listing keeps local access_path (reverted #3); single-file content.read still catches drift
         linked_dir = tmp_path / "linked-dir"
         linked_dir.mkdir()
         (linked_dir / "obs.bin").write_bytes(b"\x00ORIGINAL")
@@ -461,7 +461,23 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
         ).asset.as_binding()
         graph.accept_asset_role(binding=linked_binding, role="evidence", quest_ref=quest_ref, idempotency_key="role-l")
         dir_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=linked_binding.version_ref))
-        assert dir_page["entries"][0]["access_path"] is None
+        assert dir_page["entries"][0]["access_path"] is not None
+        assert Path(dir_page["entries"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
+
+        dv_linked = graph.register_dataset_version(
+            dataset_ref=ds["dataset_ref"],
+            version_label="v-linked-dir",
+            meaning="Linked dir selection",
+            selections=[{"asset_binding": linked_binding.as_dict(), "path": None}],
+            notes="",
+            quest_ref=quest_ref,
+            idempotency_key="dv-linked-dir",
+        )
+        graph.reference_dataset(dataset_version_ref=dv_linked["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-linked-dir")
+        sel_dir_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=dv_linked["dataset_version_ref"], version_ref=linked_binding.version_ref))
+        assert sel_dir_page["entries"][0]["access_path"] is not None
+        assert Path(sel_dir_page["entries"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
+
         (linked_dir / "obs.bin").write_bytes(b"\x00MUTATED!")
         drifted = _call(runtime, ch, dir_page["entries"][0]["reader"]["operation_id"], **dir_page["entries"][0]["reader"]["arguments"])
         assert drifted["isError"] is True and drifted["structuredContent"]["code"] == "content_drifted"

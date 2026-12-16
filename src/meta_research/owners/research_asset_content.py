@@ -92,7 +92,7 @@ class AssetContentPageReader:
     def _read_verified_page(self, memory_ref: str, verified_source, *, entry_path=None, offset=0, limit=None):
         """Use the same verified RM source when a selection has already resolved it."""
         from meta_research.owners.research_memory import (
-            _accepted_asset, _managed_entry_access_path,
+            _accepted_asset, _asset_entry_sources,
         )
 
         self._validate_offset_limit(offset, limit, min_limit=1)
@@ -106,7 +106,16 @@ class AssetContentPageReader:
             dir_entries = []
             for item in slice_entries:
                 item_dict = asdict(item)
-                acc = _managed_entry_access_path(self._object_store, custodies, item_dict)
+                acc = next(
+                    (
+                        str(candidate)
+                        for candidate in _asset_entry_sources(
+                            self._object_store, row, custodies, manifest, item_dict
+                        )
+                        if candidate.exists()
+                    ),
+                    None,
+                )
                 dir_entries.append(
                     {
                         "kind": "file",

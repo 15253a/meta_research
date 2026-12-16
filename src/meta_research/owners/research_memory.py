@@ -12513,21 +12513,6 @@ def _materialized_entry_content(
     raise OwnerConflict("asset_custody_unavailable")
 
 
-def _managed_entry_access_path(
-    object_store: Path, custodies, entry: dict[str, object],
-) -> str | None:
-    if not any(custody.custody_mode == "managed" for custody in custodies):
-        return None
-    object_path = entry.get("object_path")
-    if not isinstance(object_path, str):
-        object_path = _managed_asset_object_path(str(entry["sha256"]))
-    try:
-        candidate = _managed_object_candidate(object_store, object_path)
-        return str(candidate) if candidate.exists() else None
-    except (OSError, OwnerConflict):
-        return None
-
-
 def _asset_entry_sources(
     object_store: Path, row, custodies,
     manifest: dict[str, object], entry: dict[str, object],

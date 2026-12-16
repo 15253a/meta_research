@@ -200,7 +200,7 @@ class ContentSelectionReader:
 
     def read_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
         from meta_research.owners.research_asset_content import AssetContentPageReader
-        from meta_research.owners.research_memory import _managed_entry_access_path
+        from meta_research.owners.research_memory import _asset_entry_sources
         from meta_research.research_pagination import (
             DEFAULT_LIST_PAGE_LIMIT,
             MAX_LIST_PAGE_LIMIT,
@@ -241,7 +241,16 @@ class ContentSelectionReader:
                 if member["kind"] == "file":
                     manifest_entry = manifest_by_path.get(member["parent_path"])
                     if manifest_entry is not None:
-                        acc = _managed_entry_access_path(self._verifier._object_store, custodies, manifest_entry)
+                        acc = next(
+                            (
+                                str(candidate)
+                                for candidate in _asset_entry_sources(
+                                    self._verifier._object_store, row, custodies, manifest, manifest_entry
+                                )
+                                if candidate.exists()
+                            ),
+                            None,
+                        )
                 dir_entries.append({
                     "kind": member["kind"],
                     "path": member["path"],
