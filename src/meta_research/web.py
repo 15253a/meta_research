@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from typing import AsyncIterator, Awaitable, Callable, Iterable, Literal, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, TypeVar
 from urllib.parse import parse_qs, urlsplit, quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -30,6 +30,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from meta_research.auth import AuthSession
@@ -39,6 +40,15 @@ from meta_research.codex_runtime import CODEX_MODEL_REF, SUPPORTED_CODEX_MODEL_R
 from meta_research.codex_account import CodexAccountService
 from meta_research.time_budget import time_budget_seconds
 from meta_research.composition import ProductionRuntime
+from meta_research.execution_ledgers import (
+    DEFAULT_RESOURCE_CIRCUIT_BASE_SECONDS,
+    DEFAULT_RESOURCE_CIRCUIT_MAX_SECONDS,
+    clamp_all_retry_deadlines_on_startup,
+    read_technical_retry_ledger,
+    record_technical_retry_attempt,
+    resource_circuit_threshold,
+    upsert_authoritative_block,
+)
 from meta_research.human_reply import ProvidedReply
 from meta_research.harness import (
     FullConformanceRequest,
@@ -187,15 +197,19 @@ class ReconciliationHealth:
     _wake_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
     _wake_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False, compare=False)
 
-    def wake(self) -> bool:
+    def wake(self, *, clear_parked: bool = False, clear_backoff: bool = False) -> bool:
         was_parked = self.parked
-        self.parked = False
-        self.warning = None
-        self.next_retry_at = None
-        self.retry_count = 0
-        if self.last_error and self.last_error.startswith("worker_parked:"):
-            self.last_error = None
-            self.status = "ready"
+        cleared = False
+        if clear_parked:
+            self.parked = False
+            self.warning = None
+            self.retry_count = 0
+            if self.last_error and self.last_error.startswith("worker_parked:"):
+                self.last_error = None
+                self.status = "ready"
+            cleared = was_parked
+        if clear_backoff:
+            self.next_retry_at = None
         event = self._wake_event
         loop = self._wake_loop
         if event is not None:
@@ -210,7 +224,7 @@ class ReconciliationHealth:
                     loop.call_soon_threadsafe(event.set)
             else:
                 event.set()
-        return was_parked
+        return cleared
 
 
 async def _wait_while_parked(health: ReconciliationHealth, poll_seconds: float) -> None:
@@ -240,6 +254,102 @@ async def _wait_while_parked(health: ReconciliationHealth, poll_seconds: float) 
         for task in (sleep_task, wake_task):
             if not task.done():
                 task.cancel()
+
+
+async def _wait_with_wake(health: ReconciliationHealth, delay: float) -> None:
+    if delay <= 0:
+        await asyncio.sleep(0)
+        return
+    loop = asyncio.get_running_loop()
+    event = health._wake_event
+    if event is None or health._wake_loop is not loop:
+        event = asyncio.Event()
+        health._wake_event = event
+        health._wake_loop = loop
+    event.clear()
+    sleep_task = asyncio.create_task(asyncio.sleep(delay))
+    wake_task = asyncio.create_task(event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {sleep_task, wake_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if sleep_task in done:
+            sleep_task.result()
+    finally:
+        for task in (sleep_task, wake_task):
+            if not task.done():
+                task.cancel()
+
+
+def _runtime_provider_resource_key(runtime: Any, family: str = "codex") -> str:
+    data_root = getattr(runtime, "data_root", None)
+    codex_home = getattr(data_root, "codex_home", None) if data_root is not None else None
+    if codex_home is not None:
+        suffix = canonical_hash({"family": family, "codex_home": os.path.abspath(str(codex_home))})[:12]
+        return f"provider:{family}:{suffix}"
+    return f"provider:{family}:default"
+
+
+def _resource_circuit_gate(
+    database: Any,
+    resource_key: str,
+    *,
+    now: float | None = None,
+) -> tuple[bool, str | None, float | None]:
+    if database is None:
+        return False, None, None
+    current_now = time.time() if now is None else float(now)
+    with database.read() as conn:
+        block_row = conn.execute(
+            text(
+                "SELECT block_reason FROM ar_authoritative_blocks "
+                "WHERE scope_kind = 'resource' AND resource_key = :rk AND status = 'active' "
+                "ORDER BY created_at DESC LIMIT 1"
+            ),
+            {"rk": resource_key},
+        ).first()
+        if block_row is not None:
+            return True, str(block_row.block_reason or "resource_circuit_open"), None
+        ledger = read_technical_retry_ledger(
+            conn,
+            f"resource_circuit:{resource_key}",
+            now=current_now,
+            max_delay_seconds=DEFAULT_RESOURCE_CIRCUIT_MAX_SECONDS,
+        )
+        if ledger is not None:
+            if ledger.exhausted:
+                return True, str(ledger.last_error_code or "resource_circuit_open"), None
+            if ledger.next_retry_at is not None and float(ledger.next_retry_at) > current_now:
+                return False, str(ledger.last_error_code or "resource_cooldown"), float(ledger.next_retry_at)
+    return False, None, None
+
+
+def _persist_resource_park_block(
+    database: Any,
+    resource_key: str,
+    error_code: str,
+    warning_message: str,
+) -> None:
+    if database is None:
+        return
+    with database.fenced_write() as conn:
+        upsert_authoritative_block(
+            conn,
+            block_id=f"resource:{resource_key}:{error_code}",
+            scope_kind="resource",
+            scope_ref=resource_key,
+            resource_key=resource_key,
+            block_reason=error_code,
+            allowed_actions=("reset_retry_budget",),
+            summary=warning_message,
+            summary_zh=f"共享资源 {resource_key} 连续上游失败已暂停（{error_code}）。",
+            action_hint_zh="确认上游配额或资源恢复后，点击重置熔断配额恢复。",
+        )
 
 
 @dataclass(frozen=True)
@@ -666,6 +776,21 @@ class ComputeProbeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     selected_device_uuids: list[str] = Field(default_factory=list, max_length=32)
+
+
+class AuthoritativeBlockActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    block_id: str | None = None
+    scope_kind: str | None = None
+    scope_ref: str | None = None
+    run_ref: str | None = None
+    target_ref: str | None = None
+    resource_key: str | None = None
+    action: str
+    expected_generation: int | None = None
+    generation: int | None = None
+    operator_note: str | None = None
 
 
 class IntentMessageRequest(BaseModel):
@@ -1175,6 +1300,7 @@ def create_app(
     runtime.bundle_stage.configure_resident_mcp_endpoint(base_url)
     runtime.reasoning_stage.configure_resident_mcp_endpoint(base_url)
     runtime.target_run_runtime.configure_resident_mcp_endpoint(base_url)
+    target_clear_due: set[str] = set()
     worker_operations = {
         "quest_reconciliation_worker": _reconcile_quest_initializations,
         "quest_drafting_worker": _process_quest_drafting,
@@ -1186,7 +1312,9 @@ def create_app(
         "autonomous_creation_worker": _process_autonomous_creation,
         "quest_completion_worker": _process_quest_completion,
         "goal_work_reconciler": _process_goal_work,
-        "target_run_worker": _process_target_runs,
+        "target_run_worker": lambda rt, h, cb=None: _process_target_runs(
+            rt, h, cb, clear_target_due=target_clear_due
+        ),
         "research_asset_intake_worker": _process_research_assets,
         "research_asset_verification_worker": _verify_research_assets,
     }
@@ -1220,6 +1348,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        def _clamp_startup_retries() -> None:
+            with runtime._database.fenced_write() as conn:
+                clamp_all_retry_deadlines_on_startup(conn)
+
+        await asyncio.to_thread(_clamp_startup_retries)
         await asyncio.to_thread(runtime.owners.advancement_engine.start_research_time_service)
         worker_tasks["quest_research_time_clock"] = _start_background_worker(
             lambda: _process_background_operation(
@@ -1281,12 +1414,19 @@ def create_app(
         lifespan=lifespan,
     )
 
-    def unpark_workers(names: Iterable[str] | None = None) -> list[str]:
+    def unpark_workers(
+        names: Iterable[str] | None = None,
+        *,
+        clear_parked: bool = True,
+        clear_backoff: bool = True,
+    ) -> list[str]:
         target_names = tuple(worker_health) if names is None else tuple(names)
         unparked: list[str] = []
         for worker_name in target_names:
             health_state = worker_health.get(worker_name)
-            if health_state is not None and health_state.wake():
+            if health_state is not None and health_state.wake(
+                clear_parked=clear_parked, clear_backoff=clear_backoff
+            ):
                 unparked.append(worker_name)
         if unparked:
             LOGGER.info("Unparked background workers via operator action: %s", ", ".join(unparked))
@@ -1432,9 +1572,9 @@ def create_app(
             if isinstance(snapshot.get("research_control"), dict)
             else None
         )
-        alerts, hard_block = summarize_health_alerts(checks, foreground=fg)
+        alerts, _ = summarize_health_alerts(checks, foreground=fg)
         snapshot["health_alerts"] = alerts
-        snapshot["hard_block"] = hard_block
+        snapshot["authoritative_blocks"] = runtime.owners.agent_runtime.list_authoritative_blocks()
         return snapshot
 
     def require_current_collaboration_scope(
@@ -4071,6 +4211,62 @@ def create_app(
         project_worker_health(result, worker_health_status())
         return result
 
+    @app.post("/api/v1/authoritative-blocks/actions")
+    def perform_authoritative_block_action(
+        request: Request,
+        command: AuthoritativeBlockActionRequest,
+    ) -> dict[str, object]:
+        idempotency_key = request.headers.get("Idempotency-Key") or ""
+        expected_gen = (
+            command.expected_generation
+            if command.expected_generation is not None
+            else (command.generation if command.generation is not None else 0)
+        )
+        result = runtime.owners.agent_runtime.apply_authoritative_block_action(
+            idempotency_key=idempotency_key,
+            action=command.action,
+            expected_generation=expected_gen,
+            block_id=command.block_id,
+            scope_kind=command.scope_kind,
+            scope_ref=command.scope_ref,
+            run_ref=command.run_ref,
+            target_ref=command.target_ref,
+            resource_key=command.resource_key,
+            operator_note=command.operator_note,
+        )
+        resolved_scope = result.get("scope_kind")
+        if resolved_scope == "target":
+            resolved_target = result.get("target_ref")
+            if isinstance(resolved_target, str) and resolved_target:
+                target_clear_due.add(resolved_target)
+            unpark_workers(names=("target_run_worker",), clear_parked=False, clear_backoff=False)
+        elif resolved_scope == "stage":
+            unpark_workers(
+                names=(
+                    "first_question_deepfetch_worker",
+                    "idea_stage_worker",
+                    "plan_stage_worker",
+                    "bundle_stage_worker",
+                    "reasoning_stage_worker",
+                ),
+                clear_parked=False,
+                clear_backoff=True,
+            )
+        elif resolved_scope == "resource":
+            unpark_workers(
+                names=(
+                    "target_run_worker",
+                    "first_question_deepfetch_worker",
+                    "idea_stage_worker",
+                    "plan_stage_worker",
+                    "bundle_stage_worker",
+                    "reasoning_stage_worker",
+                ),
+                clear_parked=True,
+                clear_backoff=False,
+            )
+        return result
+
     @app.get("/api/v1/snapshot")
     async def query_snapshot(
         request: Request, include_assets: bool = True, include_history: bool = True,
@@ -4781,6 +4977,8 @@ async def _process_first_question_deepfetch(
         timeout_code='first_question_deepfetch_operation_timeout',
         timeout_seconds=None,
         on_health_change=on_health_change,
+        database=getattr(runtime, "_database", None),
+        resource_key=_runtime_provider_resource_key(runtime, "codex"),
     )
 
 
@@ -5100,6 +5298,16 @@ async def _process_harness_conformance(
 
     health = ReconciliationHealth()
     while True:
+        if clear_target_due:
+            cleared_refs = tuple(clear_target_due)
+            clear_target_due.clear()
+            for cleared_ref in cleared_refs:
+                next_due.pop(cleared_ref, None)
+                no_progress_count.pop(cleared_ref, None)
+                target_upstream_streaks.pop(cleared_ref, None)
+                upstream_errors.pop(cleared_ref, None)
+                operation_errors.pop(cleared_ref, None)
+        db = getattr(runtime, "_database", None)
         try:
             advanced = await _await_monitored_worker_call(
                 lambda: runtime.harnesses.advance_full_conformance(
@@ -5136,6 +5344,8 @@ async def _process_idea_stage(
         transient_error_classification=lambda: getattr(
             runtime.idea_stage, "transient_error_classification", None
         ),
+        database=getattr(runtime, "_database", None),
+        resource_key=_runtime_provider_resource_key(runtime, "codex"),
     )
 
 
@@ -5155,6 +5365,8 @@ async def _process_plan_stage(
         transient_error_classification=lambda: getattr(
             runtime.plan_stage, "transient_error_classification", None
         ),
+        database=getattr(runtime, "_database", None),
+        resource_key=_runtime_provider_resource_key(runtime, "codex"),
     )
 
 
@@ -5162,6 +5374,8 @@ async def _process_target_runs(
     runtime: ProductionRuntime,
     health: ReconciliationHealth,
     on_health_change: Callable[[], None] | None = None,
+    *,
+    clear_target_due: set[str] | None = None,
 ) -> None:
     """Fairly wake each admitted or running Target root, independent of Bundle."""
 
@@ -5169,10 +5383,46 @@ async def _process_target_runs(
     cancel_flights: dict[str, _TargetRunFlight] = {}
     operation_errors: dict[str, str] = {}
     upstream_errors: dict[str, tuple[str, str]] = {}
+    target_upstream_streaks: dict[str, int] = {}
     next_due: dict[str, float] = {}
     no_progress_count: dict[str, int] = {}
     discovery_error_streak = 0
-    upstream_failure_streak = 0
+    discovery_upstream_streak = 0
+    default_resource_key = _runtime_provider_resource_key(runtime, "codex")
+
+    def _target_resource_key(target_ref: str) -> str | None:
+        resolver = getattr(runtime.target_run_runtime, "resource_key_for_target", None)
+        if callable(resolver):
+            return resolver(target_ref)
+        return default_resource_key
+
+    def _record_resource_circuit_failure(
+        resource_key: str, error_code: str, classification: str | None
+    ) -> tuple[bool, float | None]:
+        db = getattr(runtime, "_database", None)
+        if db is None:
+            return False, None
+        with db.fenced_write() as conn:
+            allowed, exhausted, state = record_technical_retry_attempt(
+                conn,
+                ledger_key=f"resource_circuit:{resource_key}",
+                ledger_kind="resource_circuit",
+                scope_kind="resource",
+                scope_ref=resource_key,
+                resource_key=resource_key,
+                max_retries=resource_circuit_threshold(),
+                error_code=error_code,
+                detail_kind=classification,
+                base_delay_seconds=DEFAULT_RESOURCE_CIRCUIT_BASE_SECONDS,
+                max_delay_seconds=DEFAULT_RESOURCE_CIRCUIT_MAX_SECONDS,
+                block_scope_kind="resource",
+                block_reason=error_code,
+                block_allowed_actions=("reset_retry_budget",),
+                block_summary=f"Shared resource {resource_key} tripped circuit breaker ({error_code}).",
+                block_summary_zh=f"共享资源 {resource_key} 连续失败已触发熔断（{error_code}）。",
+                block_action_hint_zh="确认上游配额或资源可用后，点击重置熔断配额恢复。",
+            )
+        return (exhausted or not allowed), state.next_retry_at
 
     def set_health(status: Literal["ready", "unavailable"], code: str | None) -> None:
         changed = health.status != status or health.last_error != code or health.parked
@@ -5188,8 +5438,8 @@ async def _process_target_runs(
         if changed and on_health_change is not None:
             on_health_change()
 
-    async def park_target_worker(error_code: str, classification: str | None) -> None:
-        nonlocal upstream_failure_streak, discovery_error_streak
+    async def park_target_worker(error_code: str, classification: str | None, trigger_count: int = 1) -> None:
+        nonlocal discovery_upstream_streak, discovery_error_streak
         parked_code = (
             error_code
             if error_code.startswith("worker_parked:")
@@ -5201,7 +5451,7 @@ async def _process_target_runs(
             else error_code
         )
         warning_message = (
-            f"target run worker parked after {upstream_failure_streak} "
+            f"target run worker parked after {trigger_count} "
             f"consecutive upstream/transient failures ({detail})"
         )
         changed = (
@@ -5220,8 +5470,9 @@ async def _process_target_runs(
             on_health_change()
         while health.parked:
             await _wait_while_parked(health, WORKER_PARK_POLL_SECONDS)
-        upstream_failure_streak = 0
+        discovery_upstream_streak = 0
         discovery_error_streak = 0
+        target_upstream_streaks.clear()
         upstream_errors.clear()
         next_due.clear()
         no_progress_count.clear()
@@ -5229,6 +5480,16 @@ async def _process_target_runs(
         health.next_retry_at = None
 
     while True:
+        if clear_target_due:
+            cleared_refs = tuple(clear_target_due)
+            clear_target_due.clear()
+            for cleared_ref in cleared_refs:
+                next_due.pop(cleared_ref, None)
+                no_progress_count.pop(cleared_ref, None)
+                target_upstream_streaks.pop(cleared_ref, None)
+                upstream_errors.pop(cleared_ref, None)
+                operation_errors.pop(cleared_ref, None)
+        db = getattr(runtime, "_database", None)
         try:
             target_refs = await asyncio.to_thread(
                 runtime.owners.agent_runtime.list_target_root_work_refs
@@ -5238,6 +5499,7 @@ async def _process_target_runs(
             )
             target_refs = tuple(dict.fromkeys((*target_refs, *reconciliation_refs)))
             discovery_error_streak = 0
+            discovery_upstream_streak = 0
         except Exception as error:
             if not isinstance(error, (OSError, OwnerConflict, SQLAlchemyError)):
                 LOGGER.exception("TargetRun frontier discovery failed unexpectedly")
@@ -5246,13 +5508,13 @@ async def _process_target_runs(
             )
             discovery_error_streak += 1
             if _is_upstream_capacity_or_transient_error(error) or _is_upstream_capacity_or_transient_error(error_code):
-                upstream_failure_streak += 1
+                discovery_upstream_streak += 1
                 classification = getattr(error, "upstream_classification", None)
-                if upstream_failure_streak > UPSTREAM_FAILURE_PARK_THRESHOLD:
-                    await park_target_worker(error_code, classification)
+                if discovery_upstream_streak > UPSTREAM_FAILURE_PARK_THRESHOLD:
+                    await park_target_worker(error_code, classification, discovery_upstream_streak)
                     continue
                 schedule = UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS
-                discovery_delay = schedule[min(upstream_failure_streak - 1, len(schedule) - 1)]
+                discovery_delay = schedule[min(discovery_upstream_streak - 1, len(schedule) - 1)]
                 health.next_retry_at = time.time() + discovery_delay
             else:
                 discovery_delay = min(
@@ -5271,25 +5533,26 @@ async def _process_target_runs(
             del operation_errors[target_ref]
         for target_ref in upstream_errors.keys() - set(target_refs):
             del upstream_errors[target_ref]
+        for target_ref in target_upstream_streaks.keys() - set(target_refs):
+            del target_upstream_streaks[target_ref]
         for target_ref in next_due.keys() - set(target_refs):
             next_due.pop(target_ref, None)
             no_progress_count.pop(target_ref, None)
 
         discovery_error: str | None = None
+        resource_gates: dict[str, tuple[bool, str | None, float | None]] = {}
+        blocked_resources: dict[str, str] = {}
+        resource_cooldowns: dict[str, float] = {}
+        has_pending_cancel_fn = getattr(runtime.target_run_runtime, "has_pending_cancel", None)
         for target_ref in target_refs:
             if target_ref in flights:
                 if target_ref in cancel_flights:
                     continue
-                has_pending_cancel = getattr(
-                    runtime.target_run_runtime,
-                    "has_pending_cancel",
-                    None,
-                )
-                if not callable(has_pending_cancel):
+                if not callable(has_pending_cancel_fn):
                     continue
                 try:
                     pending_cancel = await asyncio.to_thread(
-                        has_pending_cancel,
+                        has_pending_cancel_fn,
                         target_ref,
                     )
                 except Exception as error:
@@ -5318,14 +5581,34 @@ async def _process_target_runs(
                 continue
             if target_ref in cancel_flights:
                 continue
-            if asyncio.get_running_loop().time() < next_due.get(target_ref, 0):
+            pending_cancel = False
+            if callable(has_pending_cancel_fn):
                 try:
-                    pending_cancel = await asyncio.to_thread(runtime.target_run_runtime.has_pending_cancel, target_ref)
+                    pending_cancel = await asyncio.to_thread(has_pending_cancel_fn, target_ref)
                 except Exception as error:
                     discovery_error = error.code if isinstance(error, OwnerConflict) else type(error).__name__
                     continue
-                if not pending_cancel:
+            if not pending_cancel:
+                if asyncio.get_running_loop().time() < next_due.get(target_ref, 0):
                     continue
+                if db is not None:
+                    r_key = _target_resource_key(target_ref)
+                    if r_key is not None:
+                        if r_key not in resource_gates:
+                            resource_gates[r_key] = await asyncio.to_thread(
+                                _resource_circuit_gate,
+                                db,
+                                r_key,
+                            )
+                        gate_blocked, gate_reason, gate_next_at = resource_gates[r_key]
+                        if gate_blocked:
+                            blocked_resources[r_key] = gate_reason or "resource_circuit_open"
+                            continue
+                        if gate_next_at is not None and time.time() < gate_next_at:
+                            resource_cooldowns[r_key] = max(
+                                resource_cooldowns.get(r_key, 0.0), gate_next_at
+                            )
+                            continue
             operation = _daemon_thread_call(
                 lambda target_ref=target_ref: runtime.target_run_runtime.process_once(
                     target_ref
@@ -5368,7 +5651,7 @@ async def _process_target_runs(
                     operation_errors.pop(target_ref, None)
                     if result:
                         upstream_errors.pop(target_ref, None)
-                        upstream_failure_streak = 0
+                        target_upstream_streaks.pop(target_ref, None)
                         no_progress_count[target_ref] = 0
                         next_due[target_ref] = asyncio.get_running_loop().time()
                     else:
@@ -5376,18 +5659,35 @@ async def _process_target_runs(
                         u_class = getattr(status_obj, "upstream_classification", None)
                         u_code = getattr(status_obj, "pending_code", None)
                         if _is_upstream_capacity_or_transient_error(u_class) or _is_upstream_capacity_or_transient_error(u_code):
-                            upstream_failure_streak += 1
+                            t_streak = target_upstream_streaks.get(target_ref, 0) + 1
+                            target_upstream_streaks[target_ref] = t_streak
                             eff_code = u_code or u_class or "upstream_transient"
                             upstream_errors[target_ref] = (eff_code, u_class or eff_code)
-                            if upstream_failure_streak > UPSTREAM_FAILURE_PARK_THRESHOLD:
+                            if db is not None:
+                                r_key = _target_resource_key(target_ref) or default_resource_key
+                                circuit_tripped, persisted_next_at = await asyncio.to_thread(
+                                    _record_resource_circuit_failure,
+                                    r_key,
+                                    eff_code,
+                                    u_class,
+                                )
+                                if circuit_tripped:
+                                    next_due.pop(target_ref, None)
+                                    blocked_resources[r_key] = eff_code
+                                else:
+                                    schedule = UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS
+                                    fallback_delay = schedule[min(t_streak - 1, len(schedule) - 1)]
+                                    health.next_retry_at = persisted_next_at or (time.time() + fallback_delay)
+                            elif t_streak > UPSTREAM_FAILURE_PARK_THRESHOLD:
                                 park_trigger = (eff_code, u_class)
                             else:
                                 schedule = UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS
-                                delay = schedule[min(upstream_failure_streak - 1, len(schedule) - 1)]
+                                delay = schedule[min(t_streak - 1, len(schedule) - 1)]
                                 next_due[target_ref] = asyncio.get_running_loop().time() + delay
                                 health.next_retry_at = time.time() + delay
                         else:
                             upstream_errors.pop(target_ref, None)
+                            target_upstream_streaks.pop(target_ref, None)
                             count = min(no_progress_count.get(target_ref, 0) + 1, 9)
                             no_progress_count[target_ref] = count
                             next_due[target_ref] = asyncio.get_running_loop().time() + min(
@@ -5405,13 +5705,29 @@ async def _process_target_runs(
                     )
                     u_class = getattr(error, "upstream_classification", None)
                     if _is_upstream_capacity_or_transient_error(error) or _is_upstream_capacity_or_transient_error(op_code):
-                        upstream_failure_streak += 1
+                        t_streak = target_upstream_streaks.get(target_ref, 0) + 1
+                        target_upstream_streaks[target_ref] = t_streak
                         upstream_errors[target_ref] = (op_code, u_class or op_code)
-                        if upstream_failure_streak > UPSTREAM_FAILURE_PARK_THRESHOLD:
+                        if db is not None:
+                            r_key = _target_resource_key(target_ref) or default_resource_key
+                            circuit_tripped, persisted_next_at = await asyncio.to_thread(
+                                _record_resource_circuit_failure,
+                                r_key,
+                                op_code,
+                                u_class,
+                            )
+                            if circuit_tripped:
+                                next_due.pop(target_ref, None)
+                                blocked_resources[r_key] = op_code
+                            else:
+                                schedule = UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS
+                                fallback_delay = schedule[min(t_streak - 1, len(schedule) - 1)]
+                                health.next_retry_at = persisted_next_at or (time.time() + fallback_delay)
+                        elif t_streak > UPSTREAM_FAILURE_PARK_THRESHOLD:
                             park_trigger = (op_code, u_class)
                         else:
                             schedule = UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS
-                            delay = schedule[min(upstream_failure_streak - 1, len(schedule) - 1)]
+                            delay = schedule[min(t_streak - 1, len(schedule) - 1)]
                             next_due[target_ref] = asyncio.get_running_loop().time() + delay
                             health.next_retry_at = time.time() + delay
                     else:
@@ -5423,13 +5739,29 @@ async def _process_target_runs(
                         )
 
         if park_trigger is not None:
-            await park_target_worker(park_trigger[0], park_trigger[1])
+            await park_target_worker(park_trigger[0], park_trigger[1], UPSTREAM_FAILURE_PARK_THRESHOLD + 1)
             continue
 
         operation_error = next(iter(operation_errors.values()), None)
         upstream_error = next((code for code, _ in upstream_errors.values()), None)
-        if discovery_error is not None or operation_error is not None or upstream_error is not None:
-            set_health("unavailable", discovery_error or operation_error or upstream_error)
+        resource_block_reason = next(iter(blocked_resources.values()), None)
+        if discovery_error is not None or operation_error is not None or upstream_error is not None or resource_block_reason is not None or resource_cooldowns:
+            if resource_cooldowns and not blocked_resources:
+                health.next_retry_at = min(resource_cooldowns.values())
+            elif blocked_resources:
+                health.next_retry_at = None
+            set_health(
+                "unavailable",
+                discovery_error
+                or operation_error
+                or resource_block_reason
+                or upstream_error
+                or "resource_cooldown",
+            )
+            if resource_block_reason is not None and upstream_error is None:
+                health.warning = f"Shared resource circuit open ({resource_block_reason})"
+                if on_health_change is not None:
+                    on_health_change()
         else:
             set_health("ready", None)
 
@@ -5438,10 +5770,12 @@ async def _process_target_runs(
         elif flights or cancel_flights:
             # A boundary is still executing; keep collecting promptly.
             await asyncio.sleep(0.05)
+        elif blocked_resources:
+            await _wait_with_wake(health, WORKER_PARK_POLL_SECONDS)
         else:
             # Keep inventory/cancellation responsive while expensive wakes
             # follow each Target's own completion-based backoff.
-            await asyncio.sleep(0.2)
+            await _wait_with_wake(health, 0.2)
 
 
 async def _process_bundle_stage(
@@ -5466,6 +5800,8 @@ async def _process_bundle_stage(
             if runtime.bundle_stage.observation.kind == "failure"
             else None
         ),
+        database=getattr(runtime, "_database", None),
+        resource_key=_runtime_provider_resource_key(runtime, "codex"),
     )
 
 
@@ -5485,6 +5821,8 @@ async def _process_reasoning_stage(
         transient_error_classification=lambda: getattr(
             runtime.reasoning_stage, "transient_error_classification", None
         ),
+        database=getattr(runtime, "_database", None),
+        resource_key=_runtime_provider_resource_key(runtime, "codex"),
     )
 
 
@@ -5548,6 +5886,8 @@ async def _process_background_operation(
     active_delay: float = 0,
     transient_error: Callable[[], str | None] | None = None,
     transient_error_classification: Callable[[], str | None] | None = None,
+    database: Any = None,
+    resource_key: str | None = None,
 ) -> None:
     """Share retry and health reporting while each worker owns its operation.
 
@@ -5558,6 +5898,45 @@ async def _process_background_operation(
     consecutive_idle_passes = 0
     upstream_failure_streak = 0
     while True:
+        if database is not None and resource_key is not None:
+            gate_blocked, gate_reason, gate_next_at = await asyncio.to_thread(
+                _resource_circuit_gate, database, resource_key
+            )
+            if gate_blocked:
+                parked_code = (
+                    gate_reason
+                    if gate_reason and gate_reason.startswith("worker_parked:")
+                    else f"worker_parked:{gate_reason or 'resource_circuit_open'}"
+                )
+                warning_message = (
+                    f"{worker_label} paused while shared resource {resource_key} is blocked "
+                    f"({gate_reason or 'resource_circuit_open'})"
+                )
+                changed = (
+                    health.status != "unavailable"
+                    or health.last_error != parked_code
+                    or not health.parked
+                    or health.warning != warning_message
+                )
+                health.status = "unavailable"
+                health.last_error = parked_code
+                health.parked = True
+                health.warning = warning_message
+                health.next_retry_at = None
+                if changed and on_health_change is not None:
+                    on_health_change()
+                while health.parked:
+                    await _wait_while_parked(health, WORKER_PARK_POLL_SECONDS)
+                health.warning = None
+                continue
+            if gate_next_at is not None and gate_next_at > time.time():
+                wait_delay = min(30.0, max(0.0, gate_next_at - time.time()))
+                health.status = "unavailable"
+                health.last_error = gate_reason or "resource_cooldown"
+                health.parked = False
+                health.next_retry_at = gate_next_at
+                await _wait_with_wake(health, wait_delay)
+                continue
         advanced = False
         caught_error: BaseException | None = None
         try:
@@ -5610,6 +5989,14 @@ async def _process_background_operation(
                         f"{worker_label} parked after {upstream_failure_streak} "
                         f"consecutive upstream/transient failures ({detail})"
                     )
+                    if database is not None and resource_key is not None:
+                        await asyncio.to_thread(
+                            _persist_resource_park_block,
+                            database,
+                            resource_key,
+                            error_code,
+                            warning_message,
+                        )
                     changed = (
                         health.status != "unavailable"
                         or health.last_error != parked_code

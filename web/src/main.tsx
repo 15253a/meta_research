@@ -12,6 +12,7 @@ import {
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { useProjectionRecovery } from "./projectionRecovery";
+import { PanelErrorBoundary } from "./PanelErrorBoundary";
 import { StatusHome } from "./StatusHome";
 import { HostResources } from "./HostResources";
 import { OutputLanguageProvider, OutputLanguageControl } from "./OutputLanguage";
@@ -943,8 +944,8 @@ function currentBlockerSummary(snapshot: PublicSnapshot): string {
   if (currentRequest) {
     return currentRequest.obligation;
   }
-  if (snapshot.hard_block) {
-    return `${snapshot.hard_block.component_label}受阻：${snapshot.hard_block.reason_zh}`;
+  if (snapshot.authoritative_blocks && snapshot.authoritative_blocks.length > 0) {
+    return snapshot.authoritative_blocks[0].summary_zh;
   }
   const unavailable = snapshot.readiness.checks.find((check) => check.status !== "ready");
   if (unavailable) {
@@ -4243,7 +4244,9 @@ function WorkspaceMain({
 
       {snapshot && foreground && !showingLiveOverview ? <>
         {historyOpen ? <>
-          <ResearchOverview snapshot={snapshot} overview={overview.data} error={overview.error} onRetry={overview.retry} onOpenWriting={onBrowseWriting} connected={connected} rootConversations={rootConversations} />
+          <PanelErrorBoundary name="研究概览">
+            <ResearchOverview snapshot={snapshot} overview={overview.data} error={overview.error} onRetry={overview.retry} onOpenWriting={onBrowseWriting} connected={connected} rootConversations={rootConversations} />
+          </PanelErrorBoundary>
         </> : null}
       </> : null}
       {outputHidden && hasOutput ? <div className="research-panel-restores" aria-label="展开观察区域">
@@ -4258,8 +4261,10 @@ function WorkspaceMain({
         </div> : null}
         {hasTimeline && !showingLiveOverview && hasOutput && !outputHidden && !hidden ? <ObservationResize split={observationSplit} /> : null}
         {hasOutput && !hidden ? <div id="research-output-panel" className="research-output-panel" hidden={outputHidden}>
-          <RootConversations model={historicalOutput ? historicalConversations : rootConversations} connected={connected} polling={Boolean(runtimeStatus.status && !runtimeStatus.error)} targetRetry={historicalOutput ? null : targetRetry} overviewTargets={historicalOutput ? historicalOverviewTargets : allOverviewTargets}
-            onReturnCurrent={returnCurrentOutput} onHide={() => { setOutputHidden(true); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[aria-controls="research-output-panel"][aria-expanded="false"]')?.focus()); }} />
+          <PanelErrorBoundary name="研究过程">
+            <RootConversations model={historicalOutput ? historicalConversations : rootConversations} connected={connected} polling={Boolean(runtimeStatus.status && !runtimeStatus.error)} targetRetry={historicalOutput ? null : targetRetry} overviewTargets={historicalOutput ? historicalOverviewTargets : allOverviewTargets}
+              onReturnCurrent={returnCurrentOutput} onHide={() => { setOutputHidden(true); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[aria-controls="research-output-panel"][aria-expanded="false"]')?.focus()); }} />
+          </PanelErrorBoundary>
         </div> : null}
       </div>
       {snapshot && foreground && !showingLiveOverview ? <section className="research-experiment-row" aria-label="实验日志区域">
@@ -4455,7 +4460,9 @@ function App() {
   const parameters = new URLSearchParams(window.location.search);
   const detailsRequested = parameters.has("workspace") || parameters.has("panel")
     || parameters.has("view") || parameters.has("inspector") || parameters.has("companion");
-  return detailsRequested ? <DetailedApp /> : <StatusHome />;
+  return detailsRequested
+    ? <PanelErrorBoundary name="研究工作台"><DetailedApp /></PanelErrorBoundary>
+    : <PanelErrorBoundary name="状态工作台"><StatusHome /></PanelErrorBoundary>;
 }
 
 function DetailedApp() {

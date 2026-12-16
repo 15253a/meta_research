@@ -13,8 +13,14 @@ import {
   type TargetRetryObservation,
 } from "./targetResearchFacts";
 import {
+  resolveAuthoritativeBlockWithRefresh,
+} from "./api";
+import {
+  findAuthoritativeBlocksForStage,
   findHardBlockAlerts,
+  formatBlockActionLabelZh,
   formatSubmissionRevisionBanner,
+  type AuthoritativeBlock,
   type HealthAlert,
   type HealthCheckItem,
   type SubmissionRevisionInfo,
@@ -51,7 +57,7 @@ export type RootConversationContext = {
   foreground: { quest_ref: string; cycle_ref: string; question_ref: string; stage: string; status?: string; grant_status?: string } | null;
   checks: readonly HealthCheckItem[];
   healthAlerts?: readonly HealthAlert[];
-  hardBlock?: HealthAlert | null;
+  authoritativeBlocks?: readonly AuthoritativeBlock[];
   submissionRevision?: SubmissionRevisionInfo | null;
   stale: boolean;
 };
@@ -272,8 +278,23 @@ export function RootConversations({ model, connected, polling = false, targetRet
   model: Model; connected: boolean; polling?: boolean; targetRetry?: TargetRetryObservation | null; overviewTargets?: readonly OverviewCycleTarget[]; onHide?: () => void; onReturnCurrent?: () => void;
 }) {
   const foreground = model.context.foreground;
+  const authBlocks = findAuthoritativeBlocksForStage(model.context.authoritativeBlocks, model.selectedStage ?? foreground?.stage);
   const hardBlockAlerts = findHardBlockAlerts(model.context.checks, foreground, model.context.healthAlerts);
-  const hardBlock = (model.context.hardBlock?.status === "unavailable" ? model.context.hardBlock : null) ?? hardBlockAlerts[0] ?? null;
+  const hardBlock = hardBlockAlerts[0] ?? null;
+  const [unlockBusyKey, setUnlockBusyKey] = useState<string | null>(null);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const handleBlockAction = async (block: AuthoritativeBlock, action: string) => {
+    const busyKey = `${block.block_id}:${action}`;
+    setUnlockBusyKey(busyKey);
+    setUnlockError(null);
+    try {
+      await resolveAuthoritativeBlockWithRefresh(block, action, model.refresh);
+    } catch (error) {
+      setUnlockError(error instanceof Error ? error.message : "解锁操作失败，请重试。");
+    } finally {
+      setUnlockBusyKey(null);
+    }
+  };
   const failure = hardBlock
     ? { name: hardBlock.check_name, status: hardBlock.status, reason: { code: hardBlock.reason_code } }
     : undefined;
@@ -354,14 +375,35 @@ export function RootConversations({ model, connected, polling = false, targetRet
         {stateTag ? <span className={stateTag.cls}>{stateTag.text}</span> : null}
       </button>;
     })}</nav> : null}
-    {hardBlock ? <div className="root-worker-notice root-worker-hard-block" data-testid="research-current-worker-blocker">
+    {authBlocks.length > 0 ? <div className="root-worker-notice root-worker-hard-block" data-testid="research-authoritative-blocks">
+      {authBlocks.map(block => (
+        <div key={`${block.block_id}:${block.generation}`} role="status">
+          <b>{block.summary_zh}</b>
+          <span>{block.action_hint_zh}</span>
+          <div>
+            {block.allowed_actions.map(action => (
+              <button
+                key={action}
+                type="button"
+                disabled={unlockBusyKey === `${block.block_id}:${action}`}
+                onClick={() => void handleBlockAction(block, action)}
+              >
+                {unlockBusyKey === `${block.block_id}:${action}` ? "处理中…" : formatBlockActionLabelZh(action)}
+              </button>
+            ))}
+          </div>
+          <details><summary>技术详情</summary><code>{block.block_id} · {block.block_reason} (gen={block.generation})</code></details>
+        </div>
+      ))}
+      {unlockError ? <p className="error">{unlockError}</p> : null}
+    </div> : hardBlock ? <div className="root-worker-notice root-worker-hard-block" data-testid="research-current-worker-blocker">
       <div role="status">
         <b>{retrySummary ?? (usageLimit ? "模型额度已用尽" : `${hardBlock.component_label}受阻`)}</b>
         <span>{retrySummary ? "原会话正在继续；上次错误与研究记录仍保留。" : `${hardBlock.reason_zh}。${hardBlock.action_zh}`}</span>
       </div>
       <details><summary>技术详情</summary><code>{hardBlock.check_name} · {hardBlock.reason_code}</code></details>
     </div> : null}
-    {!hardBlock && revisionBanner ? <div className="root-worker-notice root-submission-revision" data-severity={revisionBanner.severity} data-testid="research-submission-revision" role="status">
+    {authBlocks.length === 0 && !hardBlock && revisionBanner ? <div className="root-worker-notice root-submission-revision" data-severity={revisionBanner.severity} data-testid="research-submission-revision" role="status">
       <div>
         <b>{revisionBanner.text}</b>
         {revisionBanner.detail ? <span>{revisionBanner.detail}</span> : null}

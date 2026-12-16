@@ -1187,8 +1187,12 @@ class QuestGoalOwnerMixin:
                 "SELECT t.target_ref,t.spec_hash,g.cycle_ref,l.target_run_ref,"
                 "f.state_revision,f.state AS frontier_state,lc.status AS lifecycle_status,"
                 "lc.target_attempt_ref,lc.cancel_ref,"
+                "COALESCE("
+                "(SELECT MAX(h.ordinal) FROM ar_target_root_handle_history h WHERE "
+                "h.target_ref=t.target_ref AND h.target_run_ref=l.target_run_ref),"
                 "(SELECT MAX(h.ordinal) FROM ar_target_run_handles h WHERE "
-                "h.target_ref=t.target_ref) AS generation,"
+                "h.target_ref=t.target_ref)"
+                ") AS generation,"
                 "(SELECT w.workspace_ref FROM ar_target_run_workspaces w WHERE "
                 "w.target_ref=t.target_ref AND w.status='active' ORDER BY w.ordinal "
                 "DESC LIMIT 1) AS workspace_ref,"
@@ -1709,15 +1713,50 @@ class QuestGoalOwnerMixin:
             ).first()
             generation = connection.execute(
                 text(
-                    "SELECT MAX(ordinal) FROM ar_target_run_handles WHERE "
-                    "target_ref=:target_ref"
+                    "SELECT COALESCE("
+                    "(SELECT MAX(ordinal) FROM ar_target_root_handle_history WHERE "
+                    "target_ref=:target_ref AND target_run_ref=:target_run_ref),"
+                    "(SELECT MAX(ordinal) FROM ar_target_run_handles WHERE "
+                    "target_ref=:target_ref)"
+                    ")"
                 ),
-                {"target_ref": decision["work"]["target_ref"]},
+                {
+                    "target_ref": decision["work"]["target_ref"],
+                    "target_run_ref": decision["work"]["run_ref"],
+                },
             ).scalar_one()
+            attempt_matched = False
+            if lifecycle is not None:
+                if lifecycle.target_attempt_ref == decision["work"]["attempt_ref"]:
+                    attempt_matched = True
+                else:
+                    attempt_matched = (
+                        connection.execute(
+                            text(
+                                "SELECT 1 FROM ar_target_root_handle_history WHERE "
+                                "target_ref=:target_ref AND target_run_ref=:target_run_ref "
+                                "AND execution_attempt_ref=:attempt_ref"
+                            ),
+                            {
+                                "target_ref": decision["work"]["target_ref"],
+                                "target_run_ref": decision["work"]["run_ref"],
+                                "attempt_ref": decision["work"]["attempt_ref"],
+                            },
+                        ).first()
+                        is not None
+                    )
+            work_gen = decision["work"].get("lifecycle_generation")
             exact = lifecycle is not None and (
                 lifecycle.target_run_ref == decision["work"]["run_ref"]
-                and lifecycle.target_attempt_ref == decision["work"]["attempt_ref"]
-                and generation == decision["work"]["lifecycle_generation"]
+                and (
+                    lifecycle.cancel_goal_intent_ref == row.intent_ref
+                    or (
+                        attempt_matched
+                        and generation is not None
+                        and work_gen is not None
+                        and int(generation) >= int(work_gen)
+                    )
+                )
             )
             if not exact:
                 actual = "obsolete"

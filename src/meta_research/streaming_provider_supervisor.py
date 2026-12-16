@@ -114,6 +114,44 @@ def reconcile_rebooted_supervisor(request_path: Path) -> dict[str, object] | Non
         lock.release()
 
 
+def check_same_boot_closure_unproven(request_path: Path) -> dict[str, object] | None:
+    """Return platform-agnostic same-boot closure-unproven evidence when applicable."""
+    if sys.platform != "linux":
+        return None
+    operation = request_path.parent
+    ready_path = operation / "supervisor-ready.json"
+    exit_path = operation / "supervisor-exit.json"
+    recovery_path = operation / "supervisor-recovery.json"
+    if not ready_path.is_file() or exit_path.is_file() or recovery_path.is_file():
+        return None
+    lock = SupervisorFileLock(operation / "supervisor.lock")
+    if not lock.acquire(blocking=False):
+        return None
+    try:
+        try:
+            _, key = read_transport_key_for_operation(operation)
+            ready = read_transport_envelope(ready_path, key)
+        except (OSError, ProviderSupervisorError):
+            return {
+                "host": supervisor_host_identity()["host_identity_hash"],
+                "closure_state": "unproven_same_boot",
+                "reason_code": "same_boot_process_tree_closure_unproven",
+            }
+        current = supervisor_host_identity()
+        if (
+            ready.get("host_identity_hash") == current["host_identity_hash"]
+            and ready.get("boot_identity_hash") == current["boot_identity_hash"]
+        ):
+            return {
+                "host": current["host_identity_hash"],
+                "closure_state": "unproven_same_boot",
+                "reason_code": "same_boot_process_tree_closure_unproven",
+            }
+        return None
+    finally:
+        lock.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if len(arguments) != 1:

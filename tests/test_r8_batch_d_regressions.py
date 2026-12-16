@@ -710,11 +710,12 @@ def test_f7_six_consecutive_rejections_and_bundle_stage_hard_block_chinese_alert
             }
             project_worker_health(s, health)
             assert s["state"] == "failed", f"{check_name} must mark status failed"
-            assert isinstance(s.get("hard_block"), dict)
-            assert s["hard_block"]["reason_code"] == "codex_contract_failure_detail_code_invalid"
-            assert s["hard_block"]["reason_zh"] and "codex_contract_failure" not in s["hard_block"]["reason_zh"]
-            assert s["hard_block"]["action_zh"]
+            assert "hard_block" not in s
             assert isinstance(s.get("health_alerts"), list) and len(s["health_alerts"]) == 1
+            alert = s["health_alerts"][0]
+            assert alert["reason_code"] == "codex_contract_failure_detail_code_invalid"
+            assert alert["reason_zh"] and "codex_contract_failure" not in alert["reason_zh"]
+            assert alert["action_zh"]
     finally:
         runtime.close()
 
@@ -769,7 +770,10 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
             "0.12345678901234567890",
         ]
         assert "0.4998" in (tfacts.get("research_note_excerpt") or "")
-        assert tfacts.get("active_blocker", {}).get("hard_block", {}).get("check_name") == "bundle_stage"
+        blocker = tfacts.get("active_blocker", {})
+        assert "hard_block" not in blocker
+        assert blocker.get("state") == "failed"
+        assert blocker.get("health_alerts") and blocker["health_alerts"][0]["check_name"] == "bundle_stage"
 
         # Verify Question-scoped findings never leak Q2 foreground findings onto an unrelated Q1 node
         synthetic_q1_node = {

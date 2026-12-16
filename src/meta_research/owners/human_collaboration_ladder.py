@@ -10,6 +10,11 @@ from sqlalchemy import text
 from meta_research.human_guidance import GUIDANCE_DOCUMENT_MAX_BYTES
 from meta_research.control_contract import validate_control_payload
 from meta_research.database import Database
+from meta_research.execution_ledgers import (
+    clamp_all_retry_deadlines_on_startup,
+    clamp_retry_deadline,
+    companion_retry_config,
+)
 from meta_research.feed import DurableFeed
 from meta_research.owners.common import (
     AcceptanceReceipt,
@@ -163,6 +168,7 @@ def _companion_provider_outcome_unknown(reason_code: str) -> bool:
         "codex_cli_stopped",
         "codex_job_outcome_unknown",
         "codex_operation_reconciliation_pending",
+        "companion_provider_outcome_unknown",
         "provider_outcome_unknown",
     }
 
@@ -308,6 +314,12 @@ class SQLiteHumanCollaborationLadder:
                     "human_collaboration.companion_turns_recovered",
                     {"recovered_turn_count": int(recovered.rowcount)},
                 )
+            comp_cols = {
+                str(r[1])
+                for r in connection.execute(text("PRAGMA table_info(hc_companion_turns)")).all()
+            }
+            self._has_turn_retry_columns = "next_retry_at" in comp_cols
+            clamp_all_retry_deadlines_on_startup(connection)
 
 
     def ensure_companion_session(
@@ -617,22 +629,47 @@ class SQLiteHumanCollaborationLadder:
     def process_drafting_once(self) -> bool:
         if self._recover_completed_companion_root_scope():
             return True
+        now = time.time()
+        has_retry_cols = getattr(self, "_has_turn_retry_columns", True)
+        drafting_sql = (
+            "SELECT turns.*, sessions.scope_ref, native.native_session_ref AS generation_native_session_ref "
+            "FROM hc_companion_turns AS turns JOIN hc_companion_sessions AS "
+            "sessions ON sessions.session_ref = turns.session_ref JOIN hc_companion_native_sessions AS native "
+            "ON native.session_ref=turns.session_ref AND native.generation=turns.native_session_generation WHERE "
+            "(turns.next_retry_at IS NULL OR turns.next_retry_at <= :now) AND ("
+            "(turns.assistant_status = 'queued' AND NOT EXISTS (SELECT 1 FROM hc_companion_turns earlier "
+            "WHERE earlier.session_ref=turns.session_ref AND earlier.ordinal<turns.ordinal "
+            "AND earlier.assistant_status IN ('queued','processing'))) OR "
+            "(turns.assistant_status = 'processing' AND ("
+            "EXISTS (SELECT 1 FROM ar_run_controls AS controls WHERE "
+            "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
+            "AND controls.status IN ('running', 'completed') "
+            "AND controls.attempt_generation = turns.attempt_count) "
+            "OR (turns.next_retry_at IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM ar_run_controls AS controls WHERE "
+            "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
+            "AND controls.status NOT IN ('running', 'completed')"
+            "))))) ORDER BY turns.created_at LIMIT 1"
+            if has_retry_cols
+            else
+            "SELECT turns.*, sessions.scope_ref, native.native_session_ref AS generation_native_session_ref "
+            "FROM hc_companion_turns AS turns JOIN hc_companion_sessions AS "
+            "sessions ON sessions.session_ref = turns.session_ref JOIN hc_companion_native_sessions AS native "
+            "ON native.session_ref=turns.session_ref AND native.generation=turns.native_session_generation WHERE "
+            "((turns.assistant_status = 'queued' AND NOT EXISTS (SELECT 1 FROM hc_companion_turns earlier "
+            "WHERE earlier.session_ref=turns.session_ref AND earlier.ordinal<turns.ordinal "
+            "AND earlier.assistant_status IN ('queued','processing'))) OR "
+            "(turns.assistant_status = 'processing' AND "
+            "EXISTS (SELECT 1 FROM ar_run_controls AS controls WHERE "
+            "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
+            "AND controls.status IN ('running', 'completed') "
+            "AND controls.attempt_generation = turns.attempt_count))) "
+            "ORDER BY turns.created_at LIMIT 1"
+        )
         with self._database.fenced_write() as connection:
             row = connection.execute(
-                text(
-                    "SELECT turns.*, sessions.scope_ref, native.native_session_ref AS generation_native_session_ref "
-                    "FROM hc_companion_turns AS turns JOIN hc_companion_sessions AS "
-                    "sessions ON sessions.session_ref = turns.session_ref JOIN hc_companion_native_sessions AS native "
-                    "ON native.session_ref=turns.session_ref AND native.generation=turns.native_session_generation WHERE "
-                    "(turns.assistant_status = 'queued' AND NOT EXISTS (SELECT 1 FROM hc_companion_turns earlier "
-                    "WHERE earlier.session_ref=turns.session_ref AND earlier.ordinal<turns.ordinal "
-                    "AND earlier.assistant_status IN ('queued','processing'))) OR (turns.assistant_status "
-                    "= 'processing' AND EXISTS (SELECT 1 FROM ar_run_controls AS "
-                    "controls WHERE controls.run_ref = turns.interaction_ref AND "
-                    "controls.run_kind = 'companion' AND controls.status IN "
-                    "('running', 'completed') AND controls.attempt_generation = "
-                    "turns.attempt_count)) ORDER BY turns.created_at LIMIT 1"
-                )
+                text(drafting_sql),
+                {"now": now} if has_retry_cols else {},
             ).first()
             if row is None:
                 return False
@@ -898,11 +935,28 @@ class SQLiteHumanCollaborationLadder:
                     ):
                         return False
                     raise
+            now_ts = time.time()
+            next_retry_count = int(getattr(row, "retry_count", 0) or 0) + (1 if outcome_unknown else 0)
+            if outcome_unknown:
+                base_delay, max_delay = companion_retry_config()
+                delay = min(
+                    base_delay * (2 ** min(max(0, next_retry_count - 1), 30)),
+                    max_delay,
+                )
+                next_retry_at: float | None = clamp_retry_deadline(
+                    now_ts + delay,
+                    now=now_ts,
+                    max_delay_seconds=max_delay,
+                )
+            else:
+                next_retry_at = None
+            first_unknown_transition = outcome_unknown and int(getattr(row, "retry_count", 0) or 0) == 0
             with self._database.write() as connection:
                 transitioned = connection.execute(
                     text(
                         "UPDATE hc_companion_turns SET assistant_status = :status, "
-                        "reason_code = :stored_reason_code, updated_at = :now WHERE "
+                        "reason_code = :stored_reason_code, retry_count = :retry_count, "
+                        "next_retry_at = :next_retry_at, updated_at = :now WHERE "
                         "interaction_ref = :interaction_ref AND assistant_status = "
                         "'processing'"
                     ),
@@ -910,26 +964,29 @@ class SQLiteHumanCollaborationLadder:
                         "interaction_ref": row.interaction_ref,
                         "status": "processing" if outcome_unknown else "failed",
                         "stored_reason_code": reason_code,
-                        "now": time.time(),
+                        "retry_count": next_retry_count,
+                        "next_retry_at": next_retry_at,
+                        "now": now_ts,
                     },
                 )
                 if not transitioned.rowcount:
                     return False
                 if outcome_unknown:
-                    connection.execute(
-                        text(
-                            "UPDATE human_collaboration_state SET revision = "
-                            "revision + 1 WHERE singleton = 'owner'"
+                    if first_unknown_transition:
+                        connection.execute(
+                            text(
+                                "UPDATE human_collaboration_state SET revision = "
+                                "revision + 1 WHERE singleton = 'owner'"
+                            )
                         )
-                    )
-                    self._feed.record(
-                        connection,
-                        "human_collaboration.companion_reply_reconciliation_required",
-                        {
-                            "interaction_ref": row.interaction_ref,
-                            "reason_code": reason_code,
-                        },
-                    )
+                        self._feed.record(
+                            connection,
+                            "human_collaboration.companion_reply_reconciliation_required",
+                            {
+                                "interaction_ref": row.interaction_ref,
+                                "reason_code": reason_code,
+                            },
+                        )
                     boundary = None
                 else:
                     self._finish_companion_turn(
@@ -948,7 +1005,7 @@ class SQLiteHumanCollaborationLadder:
             finish_job = getattr(self._drafting_provider, "finish_job", None)
             if callable(finish_job) and not outcome_unknown:
                 finish_job(provider_job_ref)
-            return True
+            return not outcome_unknown
         with self._database.fenced_write() as connection:
             current = connection.execute(text(
                 "SELECT turns.assistant_status,sessions.native_session_generation FROM hc_companion_turns turns "
@@ -963,6 +1020,7 @@ class SQLiteHumanCollaborationLadder:
                     "UPDATE hc_companion_turns SET assistant_status = 'completed', "
                     "assistant_content = :reply, assistant_content_hash = "
                     ":reply_hash, adapter_kind = :adapter_kind, reason_code = NULL, "
+                    "next_retry_at = NULL, "
                     "updated_at = :now WHERE interaction_ref = :interaction_ref AND "
                     "assistant_status = 'processing'"
                 ),

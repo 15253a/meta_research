@@ -6,9 +6,12 @@ import time
 from sqlalchemy import text
 
 from meta_research.database import Database
-from meta_research.error_audit import ERROR_AUDIT_EVENT_TYPE
+from meta_research.execution_ledgers import (
+    list_active_authoritative_blocks,
+    query_stage_formal_rejection_state,
+    query_target_formal_rejection_state,
+)
 from meta_research.query_timing import measure_query, query_section, record_attempt
-from meta_research.rejection_backoff import evaluate_rejection_backoff
 
 TARGET_REJECTION_LIMIT_ACK_EVENT = "target_root_lifecycle.rejection_limit_acknowledged"
 STAGE_REJECTION_LIMIT_ACK_EVENT = "agent_runtime.stage_rejection_limit_acknowledged"
@@ -267,7 +270,7 @@ def query_active_rejection_summary(
         ),
     )
 
-    # 1. Active Target completion rejections (highest priority when a Target is currently running)
+    # 1. Active Target completion rejections (single source in execution_ledgers)
     if (
         isinstance(root, dict)
         and root.get('target_ref')
@@ -276,104 +279,38 @@ def query_active_rejection_summary(
     ):
         target_ref = str(root['target_ref'])
         target_run_ref = str(root['run_ref'])
-        ack_gen = 0
-        ack_rev = 0
-        ack_row = connection.execute(
-            text(
-                "SELECT revision, json_extract(payload_json, '$.acknowledged_up_to_generation') AS ack_gen "
-                "FROM durable_feed WHERE event_type = :event_type "
-                "AND json_extract(payload_json, '$.target_ref') = :target_ref "
-                "AND json_extract(payload_json, '$.target_run_ref') = :target_run_ref "
-                "ORDER BY revision DESC LIMIT 1"
-            ),
-            {
-                'event_type': TARGET_REJECTION_LIMIT_ACK_EVENT,
-                'target_ref': target_ref,
-                'target_run_ref': target_run_ref,
-            },
-        ).first()
-        if ack_row is not None:
-            try:
-                ack_rev = int(ack_row.revision or 0)
-            except (TypeError, ValueError):
-                ack_rev = 0
-            if ack_row.ack_gen is not None:
-                try:
-                    ack_gen = int(ack_row.ack_gen)
-                except (TypeError, ValueError):
-                    ack_gen = 0
-
-        comp_rows = connection.execute(
-            text(
-                "SELECT c.generation, c.accepted_at, c.candidate_rejection_code, c.candidate_rejection_feedback, "
-                "       r.code AS rej_code, r.feedback AS rej_feedback, r.rejected_at AS rej_at "
-                "FROM ar_target_root_completions c "
-                "LEFT JOIN ar_target_root_completion_rejections r ON r.completion_ref = c.completion_ref "
-                "WHERE c.target_ref = :target_ref AND c.target_run_ref = :target_run_ref "
-                "ORDER BY c.generation DESC"
-            ),
-            {'target_ref': target_ref, 'target_run_ref': target_run_ref},
-        ).mappings().all()
-        count = 0
-        latest = None
-        for row in comp_rows:
-            gen = int(row['generation'])
-            is_rejected = row['rej_code'] is not None or row['candidate_rejection_code'] is not None
-            if not is_rejected or gen <= ack_gen:
-                break
-            count += 1
-            if latest is None:
-                latest = row
-        if count > 0 and latest is not None:
-            now = time.time()
-            anchor_raw = latest['rej_at'] or latest['accepted_at']
-            anchor_at = float(anchor_raw) if isinstance(anchor_raw, (int, float)) else now
-            decision, next_retry_at = evaluate_rejection_backoff(
-                consecutive_rejections=count,
-                anchor_at=anchor_at,
-                now=now,
-            )
-            limit_audited = connection.execute(
-                text(
-                    "SELECT 1 FROM durable_feed WHERE event_type = :event_type "
-                    "AND revision > :ack_rev "
-                    "AND json_extract(payload_json, '$.correlation_ref') = :corr "
-                    "AND json_extract(payload_json, '$.legacy_code') = 'target_rejection_limit_reached' "
-                    "LIMIT 1"
-                ),
-                {
-                    'event_type': ERROR_AUDIT_EVENT_TYPE,
-                    'ack_rev': ack_rev,
-                    'corr': f"target_run:{target_ref}:{target_run_ref}",
-                },
-            ).first() is not None
-            operator_required = decision == 'limit_reached' or limit_audited
+        state = query_target_formal_rejection_state(
+            connection,
+            target_ref=target_ref,
+            target_run_ref=target_run_ref,
+        )
+        if state.consecutive_rejections > 0:
+            operator_required = state.decision == 'limit_reached'
             disposition = (
                 'operator_required'
                 if operator_required
-                else ('backoff_pending' if decision == 'backoff_pending' else 'revising')
+                else ('backoff_pending' if state.decision == 'backoff_pending' else 'revising')
             )
-            last_code = str(latest['rej_code'] or latest['candidate_rejection_code'] or 'target_completion_rejected')
-            last_feedback = latest['rej_feedback'] or latest['candidate_rejection_feedback']
-            reason_zh, detail_zh = describe_rejection_zh(last_code, None, last_feedback)
+            last_code = str(state.last_code or 'target_completion_rejected')
+            reason_zh, detail_zh = describe_rejection_zh(last_code, None, state.last_feedback)
             return {
                 'scope': 'target',
                 'target_ref': target_ref,
                 'run_ref': target_run_ref,
                 'stage': _normalize_stage(foreground.get('stage')) or 'bundle',
                 'title': str(root.get('title') or target_ref),
-                'rejection_count': count,
-                'warning_level': 'warn' if (operator_required or count >= 3) else 'info',
+                'rejection_count': state.consecutive_rejections,
+                'warning_level': 'warn' if (operator_required or state.consecutive_rejections >= 3) else 'info',
                 'disposition': disposition,
                 'operator_required': operator_required,
-                'next_retry_at': timestamp(next_retry_at) if (disposition == 'backoff_pending' and next_retry_at is not None) else None,
+                'next_retry_at': timestamp(state.next_retry_at) if (disposition == 'backoff_pending' and state.next_retry_at is not None) else None,
                 'last_code': last_code,
                 'last_reason_zh': reason_zh,
                 'last_detail_zh': detail_zh,
-                'rejected_at': timestamp(latest['rej_at'] or latest['accepted_at']),
+                'rejected_at': timestamp(state.latest_at),
             }
 
-    # 2. Active Stage rejections (reuses owner post-acknowledgement generation rules)
+    # 2. Active Stage rejections (single source in execution_ledgers)
     if not isinstance(run, dict) or not run.get('run_ref'):
         return None
     if not (
@@ -391,251 +328,38 @@ def query_active_rejection_summary(
     current_attempt_ref = str(run.get('current_attempt_ref') or '') or None
     stage_key = _normalize_stage(foreground.get('stage'))
 
-    feed_cols = {
-        str(row[1])
-        for row in connection.execute(text("PRAGMA table_info(durable_feed)")).all()
-    }
-    has_full_feed = {'event_type', 'payload_json'} <= feed_cols
-
-    ack_gen = 0
-    ack_at = 0.0
-    ack_rev = 0
-    stage_ack_row = (
-        connection.execute(
-            text(
-                "SELECT revision, "
-                "       json_extract(payload_json, '$.acknowledged_up_to_generation') AS ack_gen, "
-                "       json_extract(payload_json, '$.acknowledged_at') AS ack_at "
-                "FROM durable_feed WHERE event_type = :event_type "
-                "AND json_extract(payload_json, '$.run_ref') = :run_ref "
-                "ORDER BY revision DESC LIMIT 1"
-            ),
-            {'event_type': STAGE_REJECTION_LIMIT_ACK_EVENT, 'run_ref': run_ref},
-        ).first()
-        if has_full_feed
-        else None
+    state = query_stage_formal_rejection_state(
+        connection,
+        run_ref=run_ref,
+        current_attempt_ref=current_attempt_ref,
+        request_ref=request_ref,
+        stage_key=stage_key,
     )
-    if stage_ack_row is not None:
-        try:
-            ack_rev = int(stage_ack_row.revision or 0)
-        except (TypeError, ValueError):
-            ack_rev = 0
-        if stage_ack_row.ack_gen is not None:
-            try:
-                ack_gen = int(stage_ack_row.ack_gen)
-            except (TypeError, ValueError):
-                ack_gen = 0
-        if stage_ack_row.ack_at is not None:
-            try:
-                ack_at = float(stage_ack_row.ack_at)
-            except (TypeError, ValueError):
-                ack_at = 0.0
-
-    consecutive = 0
-    anchor_at: float | None = None
-    attempt_gen_by_ref: dict[str, int] = {}
-    if 'ar_stage_attempts' in tables:
-        attempt_rows = connection.execute(
-            text(
-                "SELECT attempt_ref, generation, status, closed_at FROM ar_stage_attempts "
-                "WHERE run_ref = :run_ref ORDER BY generation DESC"
-            ),
-            {'run_ref': run_ref},
-        ).all()
-        for row in attempt_rows:
-            attempt_gen_by_ref[str(row.attempt_ref)] = int(row.generation)
-        for row in attempt_rows:
-            if (current_attempt_ref is not None and str(row.attempt_ref) == current_attempt_ref) or (
-                row.status in {'running', 'active', 'pending'}
-            ):
-                continue
-            if row.status != 'rejected' or int(row.generation) <= ack_gen:
-                break
-            consecutive += 1
-            if anchor_at is None and row.closed_at is not None:
-                anchor_at = float(row.closed_at)
-
-    def _is_post_ack(attempt_ref: str | None, event_ts: float) -> bool:
-        if ack_gen > 0 and attempt_ref and attempt_ref in attempt_gen_by_ref:
-            return attempt_gen_by_ref[attempt_ref] > ack_gen
-        if ack_at > 0.0 and event_ts > 0.0:
-            return event_ts > ack_at
-        if ack_gen > 0 and not attempt_gen_by_ref:
-            return False
-        return True
-
-    latest_event: tuple[float, str, str | None, object] | None = None
-    rejection_rows_count = 0
-
-    if 'ar_stage_completion_rejections' in tables:
-        sc_rows = connection.execute(
-            text(
-                "SELECT attempt_ref, reason_code, detail_code, feedback_json, rejected_at "
-                "FROM ar_stage_completion_rejections WHERE run_ref = :run_ref "
-                "ORDER BY rejected_at DESC, rejection_ref DESC"
-            ),
-            {'run_ref': run_ref},
-        ).mappings().all()
-        post_ack_sc = [
-            row
-            for row in sc_rows
-            if _is_post_ack(
-                str(row['attempt_ref']) if row['attempt_ref'] else None,
-                float(row['rejected_at'] or 0.0),
-            )
-        ]
-        rejection_rows_count = max(rejection_rows_count, len(post_ack_sc))
-        if post_ack_sc:
-            top = post_ack_sc[0]
-            fb = None
-            if top['feedback_json']:
-                try:
-                    fb = json.loads(str(top['feedback_json']))
-                except (TypeError, ValueError):
-                    fb = top['feedback_json']
-            ts = float(top['rejected_at'] or 0.0)
-            latest_event = (ts, str(top['reason_code'] or ''), top['detail_code'], fb)
-
-    if {'ar_stage_attempt_replacements', 'ar_safe_points'} <= tables:
-        rep_rows = connection.execute(
-            text(
-                "SELECT replacement_attempt_ref, retired_attempt_ref, created_at "
-                "FROM ar_stage_attempt_replacements "
-                "WHERE run_ref = :run_ref AND reason_code = 'provider_result_correction' "
-                "ORDER BY created_at DESC, replacement_attempt_ref DESC"
-            ),
-            {'run_ref': run_ref},
-        ).mappings().all()
-        post_ack_reps = [
-            row
-            for row in rep_rows
-            if _is_post_ack(
-                str(row['retired_attempt_ref']) if row['retired_attempt_ref'] else None,
-                float(row['created_at'] or 0.0),
-            )
-        ]
-        rejection_rows_count = max(rejection_rows_count, len(post_ack_reps))
-        if post_ack_reps:
-            top = post_ack_reps[0]
-            ts = float(top['created_at'] or 0.0)
-            sp_rows = connection.execute(
-                text(
-                    "SELECT checkpoint_json FROM ar_safe_points "
-                    "WHERE run_ref = :run_ref AND attempt_ref = :attempt_ref "
-                    "ORDER BY created_at DESC, safe_point_ref DESC LIMIT 8"
-                ),
-                {'run_ref': run_ref, 'attempt_ref': str(top['retired_attempt_ref'])},
-            ).mappings().all()
-            cp: dict = {}
-            for sp_row in sp_rows:
-                raw_cp = sp_row['checkpoint_json']
-                if not raw_cp:
-                    continue
-                try:
-                    loaded = json.loads(str(raw_cp))
-                except (TypeError, ValueError):
-                    continue
-                if isinstance(loaded, dict):
-                    if not cp:
-                        cp = loaded
-                    if isinstance(loaded.get('provider_exit'), dict) or loaded.get('failure_code'):
-                        cp = loaded
-                        break
-            pe = cp.get('provider_exit') if isinstance(cp.get('provider_exit'), dict) else {}
-            code = str(pe.get('failure_code') or cp.get('failure_code') or 'provider_result_correction')
-            detail = (
-                pe.get('contract_failure_detail_code')
-                if isinstance(pe.get('contract_failure_detail_code'), str)
-                else (cp.get('detail_code') if isinstance(cp.get('detail_code'), str) else None)
-            )
-            diag_path = pe.get('contract_failure_detail_path') if isinstance(pe.get('contract_failure_detail_path'), str) else None
-            diag_text = pe.get('contract_failure_diagnostic') if isinstance(pe.get('contract_failure_diagnostic'), str) else None
-            diag = f"{diag_path}: {diag_text}" if diag_path and diag_text else (diag_text or diag_path or cp.get('diagnostic') or cp.get('repair_hint'))
-            if latest_event is None or ts >= latest_event[0]:
-                latest_event = (ts, code, detail, diag)
-
-    if stage_key == 'bundle' and request_ref and 'rg_target_graph_rejections' in tables:
-        tg_rows = connection.execute(
-            text(
-                "SELECT attempt_ref, reason_code, feedback_json, rejected_at "
-                "FROM rg_target_graph_rejections WHERE request_ref = :req OR run_ref = :run_ref "
-                "ORDER BY rejected_at DESC"
-            ),
-            {'req': request_ref, 'run_ref': run_ref},
-        ).mappings().all()
-        post_ack_tg = [
-            row
-            for row in tg_rows
-            if _is_post_ack(
-                str(row['attempt_ref']) if row['attempt_ref'] else None,
-                float(row['rejected_at'] or 0.0),
-            )
-        ]
-        rejection_rows_count = max(rejection_rows_count, len(post_ack_tg))
-        if post_ack_tg:
-            top = post_ack_tg[0]
-            ts = float(top['rejected_at'] or 0.0)
-            fb = None
-            if top['feedback_json']:
-                try:
-                    fb = json.loads(str(top['feedback_json']))
-                except (TypeError, ValueError):
-                    fb = top['feedback_json']
-            if latest_event is None or ts >= latest_event[0]:
-                latest_event = (ts, str(top['reason_code'] or 'target_graph_rejected'), None, fb)
-
-    total_count = max(consecutive, rejection_rows_count)
-    if total_count <= 0:
+    if state.consecutive_rejections <= 0:
         return None
-    ts, code, detail_code, feedback = latest_event or (0.0, 'stage_completion_rejected', None, None)
-    now = time.time()
-    effective_anchor = anchor_at if anchor_at is not None else (ts if ts > 0 else now)
-    decision, next_retry_at = evaluate_rejection_backoff(
-        consecutive_rejections=total_count,
-        anchor_at=effective_anchor,
-        now=now,
-    )
-    stage_limit_audited = (
-        connection.execute(
-            text(
-                "SELECT 1 FROM durable_feed WHERE event_type = :event_type "
-                "AND revision > :ack_rev "
-                "AND json_extract(payload_json, '$.legacy_code') = 'stage_rejection_limit_reached' "
-                "AND json_extract(payload_json, '$.details.run_ref') = :run_ref "
-                "LIMIT 1"
-            ),
-            {
-                'event_type': ERROR_AUDIT_EVENT_TYPE,
-                'ack_rev': ack_rev,
-                'run_ref': run_ref,
-            },
-        ).first()
-        is not None
-        if has_full_feed
-        else False
-    )
-    operator_required = decision == 'limit_reached' or stage_limit_audited
+    operator_required = state.decision == 'limit_reached'
     disposition = (
         'operator_required'
         if operator_required
-        else ('backoff_pending' if decision == 'backoff_pending' else 'revising')
+        else ('backoff_pending' if state.decision == 'backoff_pending' else 'revising')
     )
-    reason_zh, detail_zh = describe_rejection_zh(code, detail_code, feedback)
+    code = str(state.last_code or 'stage_completion_rejected')
+    reason_zh, detail_zh = describe_rejection_zh(code, state.last_detail_code, state.last_feedback)
     return {
         'scope': 'stage',
         'target_ref': None,
         'run_ref': run_ref,
         'stage': stage_key,
         'title': STAGES.get(stage_key, stage_key),
-        'rejection_count': total_count,
-        'warning_level': 'warn' if (operator_required or total_count >= 3) else 'info',
+        'rejection_count': state.consecutive_rejections,
+        'warning_level': 'warn' if (operator_required or state.consecutive_rejections >= 3) else 'info',
         'disposition': disposition,
         'operator_required': operator_required,
-        'next_retry_at': timestamp(next_retry_at) if (disposition == 'backoff_pending' and next_retry_at is not None) else None,
-        'last_code': detail_code or code,
+        'next_retry_at': timestamp(state.next_retry_at) if (disposition == 'backoff_pending' and state.next_retry_at is not None) else None,
+        'last_code': state.last_detail_code or code,
         'last_reason_zh': reason_zh,
         'last_detail_zh': detail_zh,
-        'rejected_at': timestamp(ts) if ts > 0 else None,
+        'rejected_at': timestamp(state.latest_at),
     }
 
 
@@ -864,6 +588,7 @@ class RuntimeStatusReader:
                     run=None if run is None else dict(run),
                     root=None if root is None else dict(root),
                 )
+            authoritative_blocks = list_active_authoritative_blocks(c)
             observed_at = datetime.now(timezone.utc).isoformat()
             result = {
                 'schema_ref': 'meta-research/runtime-status/v1',
@@ -877,6 +602,7 @@ class RuntimeStatusReader:
                 'autonomous_deepfetch': autonomous_deepfetch,
                 'pending_quest_completion': pending_quest_completion,
                 'submission_revision': submission_revision,
+                'authoritative_blocks': authoritative_blocks,
             }
             result['query_diagnostics'] = timing.public()
             return result
@@ -888,9 +614,8 @@ def project_worker_health(status: dict, health: dict) -> None:
     foreground = status.get('foreground')
     task = status.get('current_task')
     checks = health.get('checks', []) if isinstance(health, dict) else []
-    alerts, primary = summarize_health_alerts(checks, foreground=foreground, current_task=task)
+    alerts, _ = summarize_health_alerts(checks, foreground=foreground, current_task=task)
     status['health_alerts'] = alerts
-    status['hard_block'] = primary
     if (not foreground or not task or status.get('state') in {'paused', 'idle'}
             or foreground.get('status') in {'completed', 'closed'}):
         return
@@ -901,7 +626,6 @@ def project_worker_health(status: dict, health: dict) -> None:
     if failure:
         alert = describe_health_check_zh(failure)
         code = alert['reason_code']
-        status['hard_block'] = alert
         if not any(item.get('check_name') == alert['check_name'] for item in alerts):
             status['health_alerts'] = [alert, *alerts]
         status['state'] = 'failed'

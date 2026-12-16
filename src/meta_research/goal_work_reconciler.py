@@ -82,8 +82,8 @@ class GoalWorkReconciler:
                     "SELECT i.*, r.quest_ref AS quest_ref FROM rg_goal_work_intents i "
                     "JOIN rg_quest_goal_revisions r ON r.revision_ref=i.revision_ref "
                     "JOIN rg_quest_goal_heads h ON h.quest_ref=r.quest_ref AND "
-                    "h.current_revision_ref=i.revision_ref WHERE i.decision_kind "
-                    "IN ('stop','do_not_start') ORDER BY i.created_at,i.intent_ref"
+                    "r.sequence <= h.current_sequence WHERE i.decision_kind "
+                    "IN ('stop','do_not_start') ORDER BY r.sequence, i.created_at, i.intent_ref"
                 )
             ).all()
             candidates_raw = _rotate_by_key(list(rows), self._intent_cursor, lambda row: row.intent_ref)

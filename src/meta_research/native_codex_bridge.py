@@ -46,7 +46,7 @@ DEFAULT_TURN_IDLE_TIMEOUT_SECONDS = 900.0
 DEFAULT_TURN_ACTIVE_TOOL_IDLE_TIMEOUT_SECONDS = 3600.0
 DEFAULT_TURN_INTERRUPT_GRACE_SECONDS = 2.0
 DEFAULT_RECONNECT_RETRY_SECONDS = 30.0
-MAX_RECONNECT_RETRY_ATTEMPTS = 24
+MAX_RECONNECT_RETRY_ATTEMPTS = 0
 _READ_CHUNK_BYTES = 65536
 _ACTIVE_TOOL_ITEM_TYPES = frozenset({"commandExecution", "collabAgentToolCall", "mcpToolCall", "webSearch"})
 _EXEC_ACTIVE_TOOL_ITEM_TYPES = frozenset({"command_execution", "mcp_tool_call", "collab_tool_call", "web_search"})
@@ -495,10 +495,11 @@ class NativeCodexBridge:
             if reconnect_retry_seconds is None
             else float(reconnect_retry_seconds)
         )
-        self.max_reconnect_retries = (
+        self.max_reconnect_retries = max(
+            0,
             MAX_RECONNECT_RETRY_ATTEMPTS
             if max_reconnect_retries is None
-            else int(max_reconnect_retries)
+            else int(max_reconnect_retries),
         )
         self._reconnect_since: float | None = None
         self._reconnect_retries = 0
@@ -1393,10 +1394,11 @@ def _strict_exec(
         if reconnect_retry_seconds is None
         else float(reconnect_retry_seconds)
     )
-    effective_max_retries = (
+    effective_max_retries = max(
+        0,
         MAX_RECONNECT_RETRY_ATTEMPTS
         if max_reconnect_retries is None
-        else int(max_reconnect_retries)
+        else int(max_reconnect_retries),
     )
     effective_idle_timeout = (
         _env_positive_float(

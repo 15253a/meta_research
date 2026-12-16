@@ -64,7 +64,7 @@ export function conversationContext(snapshot: PublicSnapshot | null, status: Run
       foreground: status.foreground,
       checks: status.health.checks,
       healthAlerts: status.health_alerts,
-      hardBlock: status.hard_block ?? null,
+      authoritativeBlocks: status.authoritative_blocks ?? [],
       submissionRevision: status.submission_revision ?? null,
       stale: error,
     }
@@ -73,7 +73,7 @@ export function conversationContext(snapshot: PublicSnapshot | null, status: Run
       foreground: snapshot?.research_control.foreground ?? null,
       checks: snapshot?.readiness.checks ?? [],
       healthAlerts: snapshot?.health_alerts,
-      hardBlock: snapshot?.hard_block ?? null,
+      authoritativeBlocks: snapshot?.authoritative_blocks ?? [],
       submissionRevision: snapshot?.submission_revision ?? null,
       stale: !snapshot,
     };

@@ -5,6 +5,7 @@ import pytest
 
 from sqlalchemy import text
 
+from meta_research.errors import DomainRejected
 from meta_research.harness import _harness_runtime_effect
 from meta_research.harness_adapters import CodexHarnessAdapter, HarnessSupervisorTransport
 from meta_research.provider_supervisor import read_transport_envelope, write_transport_envelope
@@ -61,17 +62,29 @@ def _failed_workspace(tmp_path):
     owner.record_operation_failure(operation_ref, "provider_terminal_proof_missing",
         durable_outcome="unknown", expected_running_run_ref=handle.target_run_ref)
     runtime.target_root_lifecycle.request_cancel(handle.target_ref, reason="End unresolved local turn")
-    runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+    with pytest.raises(DomainRejected) as exc_info:
+        runtime.target_root_lifecycle.mark_failed_unknown(target_ref=handle.target_ref)
+    assert exc_info.value.code == "precondition.failed"
+    assert runtime.target_run_runtime.process_once(handle.target_ref) is False
     notice = runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref)
+    assert notice is None
     with runtime._database.read() as connection:
-        stage = connection.execute(text("SELECT s.* FROM ar_stage_runs s JOIN ar_bundle_inbox_entries e "
-            "ON e.run_ref=s.run_ref WHERE e.notice_ref=:notice"), {"notice": notice.notice_ref}).one()
+        stage = connection.execute(
+            text(
+                "SELECT s.* FROM ar_stage_runs s "
+                "JOIN ar_target_launches l ON l.stage_request_ref = s.request_ref "
+                "WHERE l.target_ref = :target"
+            ),
+            {"target": handle.target_ref},
+        ).one()
     scope = {"run_ref": stage.run_ref, "attempt_ref": stage.current_attempt_ref,
         "fence_ref": stage.current_fence_ref}
     return runtime, handle, workspace, notice, scope, transport, binding_path, binding, quest
 
 
 def _acknowledge(runtime, notice, scope):
+    if notice is None:
+        return None
     owner = runtime.owners.agent_runtime
     batch = owner.read_bundle_inbox(**scope)
     assert notice in batch.notices
@@ -167,7 +180,7 @@ def test_expired_failed_workspace_does_not_wait_for_old_dependency_records(tmp_p
             runtime.harnesses._runtime_protection.acquire(external)
         if dependency == "lost_receipt":
             binding_path.unlink()
-        if dependency == "damaged_ack":
+        if dependency == "damaged_ack" and checkpoint is not None:
             with runtime._database.fenced_write() as connection:
                 connection.execute(text("UPDATE ar_bundle_inbox_checkpoints SET receipt_hash=:hash "
                     "WHERE checkpoint_ref=:ref"), {"hash": "0" * 64, "ref": checkpoint.checkpoint_ref})
@@ -194,7 +207,6 @@ def test_failed_workspace_window_and_linked_original_survive_repeated_cleanup(tm
             source_kind="local_path", custody_mode="linked_local", display_name="raw.csv",
             source_locator=str(original)), idempotency_key="issue296-failed-gc-original").asset
         assert asset is not None
-        handoff = runtime.owners.agent_runtime.read_target_run_handoff(notice.handoff_manifest_ref)
         _closed_cycle_fixture(runtime, quest, scope)
         _next_foreground(runtime, resume=True)
         for _ in range(3):
@@ -207,7 +219,6 @@ def test_failed_workspace_window_and_linked_original_survive_repeated_cleanup(tm
             assert not (workspace / "scratch.txt").exists()
             assert original.stat().st_ino == inode
             assert runtime.owners.research_memory.materialize_asset(asset.version_ref).content == b"sample,value\na,23\n"
-            assert runtime.owners.agent_runtime.read_target_run_handoff(notice.handoff_manifest_ref) == handoff
     finally:
         runtime.close()
 
@@ -215,18 +226,21 @@ def test_failed_workspace_window_and_linked_original_survive_repeated_cleanup(tm
 def test_reconciled_failed_target_remains_a_technical_bundle_blocker(tmp_path):
     runtime, handle, workspace, notice, scope, transport, binding_path, binding, quest = _failed_workspace(tmp_path)
     try:
+        with runtime._database.read() as connection:
+            block = connection.execute(
+                text(
+                    "SELECT block_reason, status FROM ar_authoritative_blocks "
+                    "WHERE target_ref = :target AND status = 'active'"
+                ),
+                {"target": handle.target_ref},
+            ).first()
+        assert block is not None and block.block_reason == "provider_terminal_proof_missing"
+        assert runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref) is None
         _acknowledge(runtime, notice, scope)
         _reconcile(runtime, handle, transport, binding_path, binding)
-        for _ in range(8):
-            if not runtime.bundle_stage.process_once():
-                break
-        report = runtime.owners.agent_runtime.query_bundle_run_report(scope["run_ref"])
-        assert report is not None and report.report.disposition == "blocked"
-        disposition = runtime.owners.advancement_engine.query_bundle_report_disposition(report.report_ref)
-        assert disposition is not None and disposition.disposition == "blocked"
-        request = runtime.owners.advancement_engine.query_bundle_stage_request(quest["cycle_ref"])
-        assert runtime.owners.advancement_engine.query_bundle_stage_commit(request.request_ref) is None
-        assert runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref) == notice
+        lifecycle = runtime.target_root_lifecycle.query(handle.target_ref)
+        assert lifecycle is not None and lifecycle.status == "cancelled"
+        assert runtime.owners.agent_runtime.query_target_work_notice(handle.target_ref) is None
         assert workspace.is_dir()
     finally:
         runtime.close()
