@@ -40,7 +40,7 @@ from meta_research.owners.common import (
     canonical_hash,
     canonical_json,
 )
-from test_plan_stage_migration import _upgrade_to_revision
+from migration_support import _upgrade_to_revision
 from test_target_run_worker import (
     _candidate,
     _closure,

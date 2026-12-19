@@ -248,7 +248,7 @@ def _admit_idea_run(runtime, cycle_ref: str):
 def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
     tmp_path: Path,
 ) -> None:
-    from test_migration_recovery import _upgrade_to_revision
+    from migration_support import _upgrade_to_revision
     from test_public_plan_stage import (
         _DeterministicIdeaSkill,
         _DeterministicPlanSkill,

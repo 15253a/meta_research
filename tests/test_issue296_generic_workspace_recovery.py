@@ -16,9 +16,36 @@ from meta_research.migration import upgrade_database
 from meta_research.owners.agent_runtime_harness import AgentRuntimeTargetSuccessorReservation
 from meta_research.owners.common import AcceptanceReceipt, canonical_hash, canonical_json
 from meta_research.owners.target_run_runtime import SQLiteTargetRunAgentAuthority
-from test_issue296_workspace_migration import _reservation
 from test_target_run_owner import _HarnessAuthority, _records, _runtime, _seed_admitted_launch
 from test_target_run_worker import _handle, _receipt, _recovered_blocker
+
+
+def _reservation(ordinal=1, status="active"):
+    """Storage-only fixture, deliberately not a fabricated Harness authority."""
+    ref = f"issue296-migration-workspace-{ordinal}"
+    payload = {
+        "target_ref": "issue296-migration-target", "target_run_ref": "issue296-migration-run",
+        "root_session_ref": f"issue296-origin-root-{ordinal}",
+        "target_attempt_ref": f"issue296-origin-attempt-{ordinal}",
+        "target_fence_ref": f"issue296-origin-fence-{ordinal}",
+        "implementation_relative_path": "implementation", "inputs_relative_path": "inputs",
+    }
+    root_name = canonical_hash({"workspace_ref": ref})
+    receipt_ref = f"issue296-reservation-receipt-{ordinal}"
+    return {
+        "workspace_ref": ref, **{key: payload[key] for key in (
+            "target_ref", "target_run_ref", "root_session_ref", "target_attempt_ref", "target_fence_ref")},
+        "ordinal": ordinal, "root_name": root_name, "status": status,
+        "payload_json": canonical_json(payload), "payload_hash": canonical_hash(payload),
+        "idempotency_key": f"issue296-reserve-{ordinal}",
+        "request_hash": canonical_hash({"command": "reserve_target_run_workspace", **payload}),
+        "receipt_ref": receipt_ref,
+        "receipt_hash": canonical_hash({"issuer": "agent_runtime", "kind": "target_run_workspace_reserved",
+            "receipt_ref": receipt_ref, "subject_ref": ref,
+            "bindings": {**payload, "workspace_ref": ref, "ordinal": ordinal,
+                "root_name": root_name, "payload_hash": canonical_hash(payload)}}),
+        "created_at": 296.0,
+    }
 
 
 class _RecoveryIssuer(_HarnessAuthority):

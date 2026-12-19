@@ -23,7 +23,7 @@ from test_public_bundle_stage import (
     _grant_request_capability,
     _open_root_target_authorization_request,
 )
-from test_plan_stage_migration import _upgrade_to_revision
+from migration_support import _upgrade_to_revision
 
 
 def _ready_launch(runtime):

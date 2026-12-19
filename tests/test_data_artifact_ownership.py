@@ -10,7 +10,7 @@ from meta_research.migration import upgrade_database
 from meta_research.owners.common import canonical_json
 from meta_research.target_run_runtime_contract import TargetCompletionArtifact
 from meta_research.target_run_finalizer import TargetRootOwnerRejection
-from test_migration_recovery import _upgrade_to_revision
+from migration_support import _upgrade_to_revision
 from test_root_formal_entities import _accept
 from test_target_root_finalizer import _root_finalizer_fixture
 
