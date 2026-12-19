@@ -14,7 +14,7 @@ from meta_research.bundle_skill import BundleSkillRequest
 from meta_research.bundle_target_contract import FORMAL_STRATEGY_UPDATE_SCHEMA_REF
 from meta_research.migration import upgrade_database
 from meta_research.owners.common import OwnerConflict
-from test_plan_stage_migration import _upgrade_to_revision
+from migration_support import _upgrade_to_revision
 from test_public_bundle_stage import (
     _DeterministicBundleSkill,
     _TwoGapPlanSkill,

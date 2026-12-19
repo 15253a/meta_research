@@ -4,12 +4,52 @@ import json
 from pathlib import Path
 import sqlite3
 
+from alembic import command
+from alembic.config import Config
 from alembic.script import ScriptDirectory
+from sqlalchemy import URL, create_engine, event
+
+from meta_research.migration import (
+    _begin_migration_transaction,
+    _configure_migration_sqlite,
+)
 
 
 def schema_head() -> str:
     head, = ScriptDirectory(str(files("meta_research.migrations"))).get_heads()
     return head
+
+
+def _upgrade_to_revision(database: Path, revision: str) -> None:
+    engine = create_engine(
+        URL.create("sqlite+pysqlite", database=str(database)), future=True
+    )
+    event.listen(engine, "connect", _configure_migration_sqlite)
+    event.listen(engine, "begin", _begin_migration_transaction)
+    config = Config()
+    config.set_main_option("script_location", str(files("meta_research.migrations")))
+    try:
+        with engine.connect() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, revision)
+    finally:
+        engine.dispose()
+
+
+def _downgrade_to_revision(database: Path, revision: str) -> None:
+    engine = create_engine(
+        URL.create("sqlite+pysqlite", database=str(database)), future=True
+    )
+    event.listen(engine, "connect", _configure_migration_sqlite)
+    event.listen(engine, "begin", _begin_migration_transaction)
+    config = Config()
+    config.set_main_option("script_location", str(files("meta_research.migrations")))
+    try:
+        with engine.connect() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, revision)
+    finally:
+        engine.dispose()
 
 
 def copy_shared_tables_to_revision(

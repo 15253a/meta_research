@@ -547,7 +547,7 @@ def test_legacy_migration_preserves_receipts_and_requires_explicit_current_selec
 ):
     import shutil
     from migration_support import copy_shared_tables_to_revision
-    from test_plan_stage_migration import _upgrade_to_revision
+    from migration_support import _upgrade_to_revision
 
     seed_root = prepare_data_root(tmp_path / "seed")
     runtime = build_production_runtime(seed_root)

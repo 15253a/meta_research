@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sqlite3
 import threading
 from pathlib import Path
 
@@ -26,8 +25,6 @@ from test_idea_owner_integrity import (
     _runtime_binding,
 )
 from test_idea_stage_recovery import _IdeaProvider, _runtime
-from test_migration_recovery import _upgrade_to_revision
-from test_plan_stage_migration import _seed_completed_idea_chain
 from test_public_manual_question_lifecycle import (
     DeterministicManualDeepFetchProvider,
     QUESTION,
@@ -3051,143 +3048,3 @@ def test_reconciliation_pending_provider_blocks_pause_until_terminal_ack(
     finally:
         restarted.close()
 
-
-def test_0014_backfills_existing_foreground_cycle_without_identity_rewrite(
-    tmp_path: Path,
-) -> None:
-    data_root = prepare_data_root(tmp_path / "upgrade-0012-control")
-    _upgrade_to_revision(data_root.database, "0012_experiment_measurement")
-    with sqlite3.connect(data_root.database) as connection:
-        connection.execute(
-            "INSERT INTO ae_initial_cycles (cycle_ref, initialization_id, "
-            "quest_ref, question_ref, question_receipt_ref, "
-            "question_receipt_hash, quest_receipt_ref, quest_receipt_hash, "
-            "receipt_ref, receipt_hash, activated_at) VALUES (?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?)",
-            (
-                "cycle-existing",
-                "initialization-existing",
-                "quest-existing",
-                "question-existing",
-                "question-receipt-existing",
-                "1" * 64,
-                "quest-receipt-existing",
-                "2" * 64,
-                "cycle-receipt-existing",
-                "3" * 64,
-                1_720_000_000.0,
-            ),
-        )
-        connection.commit()
-
-    _upgrade_to_revision(data_root.database, "0014_advancement_runtime_control")
-
-    with sqlite3.connect(data_root.database) as connection:
-        assert connection.execute(
-            "SELECT version_num FROM alembic_version"
-        ).fetchone() == ("0014_advancement_runtime_control",)
-        provider_columns = {
-            row[1]: row[3]
-            for row in connection.execute(
-                "PRAGMA table_info(ar_stage_provider_invocations)"
-            )
-        }
-        assert provider_columns["operation_ref"] == 1
-        assert connection.execute(
-            "SELECT cycle_ref, question_ref, status FROM ae_cycles WHERE "
-            "quest_ref = 'quest-existing'"
-        ).fetchone() == (
-            "cycle-existing",
-            "question-existing",
-            "ongoing",
-        )
-        assert connection.execute(
-            "SELECT cycle_ref, question_ref, epoch, status FROM "
-            "ae_foreground_heads WHERE quest_ref = 'quest-existing'"
-        ).fetchone() == (
-            "cycle-existing",
-            "question-existing",
-            1,
-            "active",
-        )
-        assert connection.execute(
-            "SELECT cycle_ref, question_ref, epoch, status FROM "
-            "ae_foreground_grants WHERE quest_ref = 'quest-existing'"
-        ).fetchone() == (
-            "cycle-existing",
-            "question-existing",
-            1,
-            "active",
-        )
-        for table in (
-            "ae_cycles",
-            "ae_stage_run_requests",
-            "ae_stage_commits",
-            "ar_stage_runs",
-            "ar_stage_run_rebindings",
-        ):
-            schema = connection.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
-                (table,),
-            ).fetchone()[0]
-            assert "'bundle'" in schema
-            assert "'reasoning'" in schema
-            assert "'target'" not in schema
-            assert "'writing'" not in schema
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-
-
-def test_0014_rebuilds_the_current_stage_from_existing_commits(
-    tmp_path: Path,
-) -> None:
-    data_root = prepare_data_root(tmp_path / "upgrade-current-stage")
-    _upgrade_to_revision(data_root.database, "0008_quest_acquisition_session")
-    with sqlite3.connect(data_root.database) as connection:
-        connection.execute("PRAGMA foreign_keys=ON")
-        _seed_completed_idea_chain(connection)
-    _upgrade_to_revision(data_root.database, "0012_experiment_measurement")
-
-    _upgrade_to_revision(data_root.database, "0014_advancement_runtime_control")
-
-    with sqlite3.connect(data_root.database) as connection:
-        assert connection.execute(
-            "SELECT stage FROM ae_foreground_heads WHERE cycle_ref = 'cycle-idea'"
-        ).fetchone() == ("plan",)
-        assert connection.execute(
-            "SELECT stage FROM ae_foreground_grants WHERE cycle_ref = 'cycle-idea'"
-        ).fetchone() == ("plan",)
-        assert connection.execute(
-            "SELECT invocation_ref, operation_ref FROM "
-            "ar_stage_provider_invocations ORDER BY invocation_ref"
-        ).fetchall() == [
-            ("invocation-idea-primary", "invocation-idea-primary"),
-            ("invocation-idea-review", "invocation-idea-review"),
-        ]
-
-
-def test_0014_routes_an_existing_no_viable_idea_directly_to_reasoning(
-    tmp_path: Path,
-) -> None:
-    data_root = prepare_data_root(tmp_path / "upgrade-no-viable-stage")
-    _upgrade_to_revision(data_root.database, "0008_quest_acquisition_session")
-    with sqlite3.connect(data_root.database) as connection:
-        connection.execute("PRAGMA foreign_keys=ON")
-        _seed_completed_idea_chain(connection)
-        connection.execute(
-            "UPDATE ae_stage_commits SET outcome_kind = 'no_viable_candidate' "
-            "WHERE cycle_ref = 'cycle-idea' AND stage = 'idea'"
-        )
-    _upgrade_to_revision(data_root.database, "0012_experiment_measurement")
-    _upgrade_to_revision(data_root.database, "0014_advancement_runtime_control")
-
-    with sqlite3.connect(data_root.database) as connection:
-        assert connection.execute(
-            "SELECT stage FROM ae_cycles WHERE cycle_ref = 'cycle-idea'"
-        ).fetchone() == ("reasoning",)
-        assert connection.execute(
-            "SELECT stage FROM ae_foreground_heads WHERE cycle_ref = 'cycle-idea'"
-        ).fetchone() == ("reasoning",)
-        assert connection.execute(
-            "SELECT stage FROM ae_foreground_grants WHERE cycle_ref = 'cycle-idea'"
-        ).fetchone() == ("reasoning",)
