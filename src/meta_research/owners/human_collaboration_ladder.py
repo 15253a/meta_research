@@ -1766,8 +1766,15 @@ class SQLiteHumanCollaborationLadder:
                 _confirmed_guidance(connection, expected_scope_ref, guidance, strength)
                 if guidance.get("work_materials") is not None and material_committer is None:
                     raise OwnerConflict("guidance_material_confirmation_required")
+                # Never freeze raw work_materials/work_material_refs into formal guidance_json;
+                # materials are projected live from hc_work_material_references with visible_to_agents=1.
+                formal_guidance = {
+                    k: v
+                    for k, v in guidance.items()
+                    if k not in {"work_materials", "work_material_refs"}
+                }
                 constraint_ref = _create_formal_guidance(
-                    connection, scope_ref=expected_scope_ref, guidance=guidance,
+                    connection, scope_ref=expected_scope_ref, guidance=formal_guidance,
                     strength=strength, source_proposal_ref=proposal_ref,
                     idempotency_key=idempotency_key,
                 )

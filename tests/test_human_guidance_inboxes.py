@@ -33,7 +33,10 @@ def test_explicit_http_submission_preserves_original_text_and_hashed_strength(tm
         response = client.post("/api/v1/human-collaboration/guidance", json=body, headers=headers)
         assert response.status_code == 201, response.text
         accepted = response.json()
-        assert accepted["guidance"] == proposal["proposal"]
+        assert "work_materials" not in accepted["guidance"]
+        assert accepted["guidance"] == {
+            k: v for k, v in proposal["proposal"].items() if k != "work_materials"
+        }
         binding, = runtime.owners.human_collaboration.query_active_guidance_bindings("quest:" + quest)
         assert binding["guidance_hash"] == canonical_hash(accepted["guidance"])
         assert client.post("/api/v1/human-collaboration/guidance", json=body, headers=headers).json() == accepted

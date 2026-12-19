@@ -76,51 +76,17 @@ class GuidanceRuntimeMixin:
                 delivery = response.get("delivery")
                 projected_delivery = None
                 if isinstance(delivery, dict):
-                    projected_delivery = {}
-                    for name in ("reply_file", "uploaded_files", "linked_locators", "work_materials"):
-                        if name not in delivery:
-                            continue
-                        if name == "work_materials":
-                            raw_wm = delivery.get(name)
-                            if isinstance(raw_wm, list):
-                                visible_wm = []
-                                for item in raw_wm:
-                                    if not isinstance(item, dict):
-                                        continue
-                                    ref = str(item.get("reference_ref") or "")
-                                    alias = visible_alias_by_ref.get(ref)
-                                    if alias is None:
-                                        continue
-                                    visible_wm.append({"reference_ref": alias, "material_key": alias})
-                                if visible_wm:
-                                    projected_delivery[name] = visible_wm
-                        elif name == "linked_locators":
-                            raw_links = delivery.get(name)
-                            if isinstance(raw_links, list):
-                                kept_links = [
-                                    item for item in raw_links
-                                    if not (isinstance(item, dict) and item.get("locator") in hidden_paths)
-                                ]
-                                if kept_links:
-                                    projected_delivery[name] = kept_links
-                        elif name == "uploaded_files":
-                            raw_uploads = delivery.get(name)
-                            if isinstance(raw_uploads, list):
-                                kept_uploads = [
-                                    item for item in raw_uploads
-                                    if not (
-                                        isinstance(item, dict)
-                                        and isinstance(item.get("path"), str)
-                                        and any(
-                                            hp.endswith("/" + item["path"]) or hp == item["path"]
-                                            for hp in hidden_paths
-                                        )
-                                    )
-                                ]
-                                if kept_uploads:
-                                    projected_delivery[name] = kept_uploads
-                        else:
-                            projected_delivery[name] = delivery[name]
+                    from meta_research.human_upload_content import filter_visible_response_delivery
+
+                    with self._database.read() as connection:
+                        projected_delivery = filter_visible_response_delivery(
+                            connection,
+                            quest_ref=quest_ref,
+                            response_ref=response["response_ref"],
+                            delivery=delivery,
+                            visible_alias_by_ref=visible_alias_by_ref,
+                            hidden_paths=hidden_paths,
+                        )
                 events.append({
                     "kind": "human_request_response", "request_ref": effect.request_ref,
                     "response_ref": response["response_ref"], "effect_id": effect.effect_id,

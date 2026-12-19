@@ -301,9 +301,13 @@ def project_agent_guidance_materials(
                     continue
                 visible_refs.append(
                     {
-                        **item,
                         "reference_ref": alias,
                         "material_key": alias,
+                        "kind": item.get("kind"),
+                        "description": item.get("description"),
+                        "path": item.get("path"),
+                        "absolute_path": item.get("absolute_path"),
+                        "read_state": item.get("read_state"),
                         "reader": {
                             "operation_id": "human_interaction.read",
                             "arguments": {"entry_kind": "materials", "reference_ref": alias},
@@ -311,7 +315,13 @@ def project_agent_guidance_materials(
                     }
                 )
             if visible_refs or not raw_refs:
-                projected_submissions.append({**sub, "references": visible_refs})
+                projected_submissions.append(
+                    {
+                        "description": sub.get("description"),
+                        "state": sub.get("state"),
+                        "references": visible_refs,
+                    }
+                )
         projected["work_materials"] = projected_submissions
     raw_guidance = projected.get("guidance")
     if isinstance(raw_guidance, dict) and (
@@ -392,7 +402,8 @@ def material_reference(database, reference_ref):
             binding = guidance_binding_from_row(guide_row)
             guidance = binding["guidance"]
             source_guidance = {
-                "constraint_ref": binding["constraint_ref"], "guidance_hash": binding["guidance_hash"],
+                "constraint_ref": binding["constraint_ref"],
+                "revision": binding.get("revision"),
                 **{key: guidance.get(key) for key in ("text", "assistant_understanding", "applies_to", "semantic_scope", "strength")},
                 "preserve_conditions": guidance.get("preserve_conditions", []),
                 "scope_confirmation": "confirmed" if guidance.get("semantic_scope") is not None else "legacy_unconfirmed",

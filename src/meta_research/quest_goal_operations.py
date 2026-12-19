@@ -19,7 +19,7 @@ from meta_research.research_pagination import (
 )
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"^(?:[A-Za-z0-9_-]+_)?[0-9a-f]{64}$")
 _HASH_KEY_SUFFIXES = ("_hash", "_receipt", "_receipt_ref")
 _HASH_KEYS = frozenset({
     "draft_hash",
@@ -152,6 +152,7 @@ def _project_intent_item(item: dict[str, object]) -> dict[str, object]:
     work = decision.get("work") if isinstance(decision.get("work"), dict) else {}
     out: dict[str, object] = {
         "intent_ref": item.get("intent_ref"),
+        "goal_revision_ref": item.get("revision_ref"),
         "work_ref": work.get("work_ref"),
         "decision_kind": decision.get("kind"),
         "reason": decision.get("reason"),

@@ -213,7 +213,7 @@ def _guidance_event(guide, status, delivery_refs, *, scope_confirmation=None):
     }
     if status == "active":
         event.update({field: guidance[field] for field in (
-            "text", "strength", "applies_to", "preserve_conditions", "work_materials",
+            "text", "strength", "applies_to", "preserve_conditions",
         ) if field in guidance})
         event["delivery_refs"] = delivery_refs
     return event

@@ -67,6 +67,46 @@ ASSET_BINDING_SCHEMA: dict[str, object] = {
 }
 
 
+def _compact_target_note_result(raw: dict[str, object]) -> dict[str, object]:
+    """Return a zero-hash public MCP projection for target_workspace_note intake/replay/reconcile."""
+    asset = raw.get("asset")
+    compact_asset: dict[str, object] | None = None
+    reader: dict[str, object] | None = None
+    if isinstance(asset, dict):
+        vref = asset.get("version_ref")
+        compact_asset = {
+            k: asset[k]
+            for k in (
+                "asset_ref",
+                "version_ref",
+                "memory_ref",
+                "version_number",
+                "source_kind",
+                "display_name",
+                "media_type",
+                "byte_count",
+                "custody_modes",
+                "accepted_at",
+            )
+            if k in asset
+        }
+        if isinstance(vref, str) and vref:
+            reader = {
+                "operation_id": "research_memory.content.read",
+                "arguments": {"source_ref": vref},
+            }
+    return {
+        "job_ref": raw.get("job_ref"),
+        "status": raw.get("status"),
+        "source_kind": raw.get("source_kind"),
+        "custody_mode": raw.get("custody_mode"),
+        "attempt_count": raw.get("attempt_count"),
+        "asset": compact_asset,
+        "reader": reader,
+        "failure_code": raw.get("failure_code"),
+    }
+
+
 def reconcile_asset_intake(memory, agent_runtime, *, context, effect_id: str) -> dict[str, object]:
     try:
         verified = agent_runtime.verify_root_agent_human_request_reconcile_scope(
@@ -91,7 +131,7 @@ def reconcile_asset_intake(memory, agent_runtime, *, context, effect_id: str) ->
         )
         target_replay = memory.query_target_note_intake_effect_record(effect_key)
         if target_replay is not None:
-            result = target_replay["result"]
+            result = _compact_target_note_result(target_replay["result"])
             return {"status": result["status"], "result": result}
         result = memory.reconcile_asset_intake_by_idempotency_key(effect_key)
         return {
@@ -330,7 +370,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                             target_ref=resolved_target_ref,
                             relative_path=relative_path,
                         )
-                        result = replay["result"]
+                        result = _compact_target_note_result(replay["result"])
                         return {
                             "status": result["status"],
                             "result": result,
@@ -437,6 +477,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                         idempotency_key=effect_key,
                         effect_scope=effect_scope,
                     )
+                    return _compact_target_note_result(result.as_public_dict())
                 elif is_material_source:
                     result = memory.submit_asset_intake(
                         request,

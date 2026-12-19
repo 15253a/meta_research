@@ -230,3 +230,45 @@ test("RequestForm clears sealed state and triggers onChanged on HTTP 409 quest_t
   assert.equal(onChangedCalls, 1, "409 quest_time_budget_revision_stale must call onChanged()");
   assert.match(html, /任务已更新，这次回应未提交/);
 });
+
+test("ReadableOriginal renders View treatments button without guidance_hash (#9)", () => {
+  const ctx = loadDeclarations(
+    "../src/ResearchLibrary.tsx",
+    ["text", "humanLabel", "ReadableOriginal"],
+    { React },
+  );
+  const clicked = [];
+  const body = JSON.stringify({
+    meaning: "formally_submitted_guidance",
+    constraint_ref: "constraint_abc123",
+    status: "active",
+    treatment_count: 2,
+    guidance: {
+      text: "Focus on calibration control.",
+      strength: 3,
+      semantic_scope: { kind: "quest", quest_ref: "quest_1" },
+    },
+  });
+  const tree = ctx.ReadableOriginal({
+    body,
+    language: "zh",
+    onTreatments: (constraintRef) => clicked.push(constraintRef),
+  });
+  const html = renderToStaticMarkup(tree);
+  assert.match(html, /查看处理记录 \(2\)/);
+
+  const buttons = [];
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node.type === "button") buttons.push(node);
+    if (node.props?.children) walk(node.props.children);
+  };
+  walk(tree);
+  assert.equal(buttons.length, 1);
+  buttons[0].props.onClick();
+  assert.deepEqual(clicked, ["constraint_abc123"]);
+});

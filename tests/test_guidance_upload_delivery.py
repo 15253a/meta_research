@@ -54,7 +54,7 @@ def test_guidance_binary_upload_keeps_receiving_work_and_exact_replay(tmp_path, 
                 uploaded_path = Path(ref['source']['absolute_path'])
                 assert f'/quests/{self.quest}/uploaded-materials/' in uploaded_path.as_posix()
                 assert uploaded_path.read_bytes() == literal
-                assert response.json()['guidance']['work_materials'].get('uploads') is None
+                assert 'work_materials' not in response.json()['guidance']
                 again = client.post('/api/v1/human-collaboration/guidance', json=body,
                     headers={**headers, 'Idempotency-Key': 'confirm-binary-guidance'})
                 assert again.json() == response.json()

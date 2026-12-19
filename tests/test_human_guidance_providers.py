@@ -987,7 +987,9 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 )
             )
         )
-        assert durable_effect["result"]["asset"] == terminal_asset["asset"]
+        assert terminal_asset["asset"]["version_ref"] == durable_effect["result"]["asset"]["version_ref"]
+        assert "content_hash" not in terminal_asset["asset"]
+        assert "manifest_hash" not in terminal_asset["asset"]
         historical = runtime.owners.research_graph.query_quest_goal_revision(
             observed["initial_rev_ref"]
         )

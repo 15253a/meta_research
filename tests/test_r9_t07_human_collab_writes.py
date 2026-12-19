@@ -1,7 +1,9 @@
 """Ticket #07 end-to-end tests: human collaboration writes, 3-dim goal evolution, and zero 64-hex."""
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import re
 import threading
 import time
@@ -265,6 +267,53 @@ def test_time_extension_revision_carries_open_effect(tmp_path: Path) -> None:
             )
             assert reconciled["status"] == "accepted"
             assert reconciled["request_ref"] == revised["request_ref"]
+            # Original open_effect command row was updated to point to the transferred successor revision
+            with runtime._database.read() as conn:
+                cmd_result_ref = conn.execute(
+                    text(
+                        "SELECT result_ref FROM owner_human_request_commands "
+                        "WHERE issuer = 'agent_runtime' AND command_kind = 'open_effect' "
+                        "AND result_ref = :r"
+                    ),
+                    {"r": revised["request_ref"]},
+                ).scalar_one()
+            assert cmd_result_ref == revised["request_ref"]
+            # Regression #5: HTTP approval on revised :r2 + reconcile_root_human_request succeeds
+            # without root_human_request_scope_stale
+            budget = runtime.owners.advancement_engine.query_research_time(
+                ar.query_managed_run(run.run_ref)["quest_ref"]
+            )
+            auth = client.post(
+                "/auth/bootstrap",
+                headers={"Origin": "http://testserver"},
+                json={"token": runtime.authentication.issue_bootstrap_token()},
+            )
+            assert auth.status_code == 200, auth.text
+            approve_resp = client.post(
+                f"/api/v1/human-requests/{revised['request_ref']}/responses",
+                headers={
+                    "Origin": "http://testserver",
+                    "X-CSRF-Token": auth.json()["csrf_token"],
+                    "Idempotency-Key": "approve-revised-r2",
+                },
+                json={
+                    "decision": "provided",
+                    "facts": {
+                        "time_budget_decision": {
+                            "decision": "approve",
+                            "expected_revision": budget["budget_revision"],
+                            "additional_seconds": 7200,
+                        }
+                    },
+                    "note": "Approved revised allowance.",
+                },
+            )
+            assert approve_resp.status_code == 201, approve_resp.text
+            settled = ar.reconcile_root_human_request(revised["request_ref"])
+            assert settled is not None
+            assert settled["request_ref"] == revised["request_ref"]
+            assert settled["status"] == "satisfied"
+            assert settled["direct_waiters"][0]["status"] == "consumed"
     finally:
         runtime.close()
 
@@ -323,6 +372,26 @@ def test_time_extension_hc_approve_vs_reject_mutual_exclusion(tmp_path: Path) ->
             assert after["approved_seconds"] == before["approved_seconds"] + 3600
         else:
             assert after["approved_seconds"] == before["approved_seconds"]
+        # Regression #3: once a decisive response exists, a subsequent non-decisive note is rejected
+        with pytest.raises(DomainRejected) as note_exc:
+            hc.respond_to_human_request(
+                req["request_ref"],
+                decision="provided",
+                facts={},
+                note="Late note after decision.",
+                idempotency_key="mutex-late-note",
+            )
+        assert note_exc.value.code == "resource.conflict"
+        # Regression #4: no pending reply delivery left behind to starve recovery
+        with runtime._database.read() as conn:
+            pending_deliveries = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM hc_reply_deliveries "
+                    "WHERE request_ref = :r AND state != 'ready'"
+                ),
+                {"r": req["request_ref"]},
+            ).scalar_one()
+        assert pending_deliveries == 0
     finally:
         runtime.close()
 
@@ -958,16 +1027,230 @@ def test_target_workspace_note_upstream_required_running_guard_and_frozen_replay
         }
         first = call("research_memory.assets.intake", **args)
         assert first["isError"] is False, first
-        assert first["structuredContent"]["asset"]["content_hash"] == original_hash
+        _assert_no_hex64(first["structuredContent"], "target_note_first")
+        vref = first["structuredContent"]["asset"]["version_ref"]
+        assert runtime.owners.research_memory.query_asset_version(vref).content_hash == original_hash
 
         # Overwrite and then delete file on disk: same-key replay MUST return original frozen asset
         note_file.write_bytes(b"# Mutated note\n")
         replay_mut = call("research_memory.assets.intake", **args)
         assert replay_mut["isError"] is False
-        assert replay_mut["structuredContent"]["asset"]["content_hash"] == original_hash
+        _assert_no_hex64(replay_mut["structuredContent"], "target_note_replay_mut")
+        assert replay_mut["structuredContent"]["asset"]["version_ref"] == vref
         note_file.unlink()
         replay_del = call("research_memory.assets.intake", **args)
         assert replay_del["isError"] is False
-        assert replay_del["structuredContent"]["asset"]["content_hash"] == original_hash
+        _assert_no_hex64(replay_del["structuredContent"], "target_note_replay_del")
+        assert replay_del["structuredContent"]["asset"]["version_ref"] == vref
+        assert runtime.owners.research_memory.query_asset_version(vref).content_hash == original_hash
     finally:
         runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# Review Fix Regressions (#1, #2, #8)
+# ---------------------------------------------------------------------------
+
+
+def test_proposal_conversion_with_materials_does_not_freeze_work_materials(tmp_path: Path) -> None:
+    """Regression #1: proposal->constraint conversion strips work_materials from guidance_json and prompt events."""
+    from meta_research.human_guidance import _guidance_event
+    from test_public_human_collaboration_ladder import (
+        _DeterministicDraftingProvider,
+        _confirm_direct_quest as _confirm_hc,
+        _runtime as _hc_runtime,
+    )
+    from test_public_work_materials import _source
+
+    runtime = _hc_runtime(tmp_path / "prop-mat-no-freeze", _DeterministicDraftingProvider())
+    try:
+        human = runtime.owners.human_collaboration
+        init_id = _confirm_hc(runtime)["initialization_id"]
+        for _ in range(8):
+            if not human.reconcile_once():
+                break
+        quest_ref = human.query_quest_creation(init_id)["quest_ref"]
+        scope_ref = f"quest:{quest_ref}"
+        mat_file = tmp_path / "prop-secret.txt"
+        mat_file.write_text("PROPOSAL_MAT_SECRET", encoding="utf-8")
+        base_url = "http://testserver"
+        with TestClient(create_app(runtime, base_url=base_url, control_key="ctrl"), base_url=base_url) as client:
+            auth = client.post(
+                "/auth/bootstrap",
+                headers={"Origin": base_url},
+                json={"token": runtime.authentication.issue_bootstrap_token()},
+            )
+            assert auth.status_code == 200, auth.text
+            headers = {"Origin": base_url, "X-CSRF-Token": auth.json()["csrf_token"]}
+            wm_command = {
+                "receiver": human.material_receiver("quest", quest_ref),
+                "selections": [_source(client, mat_file, "Proposal Material")],
+                "description": "Material attached to proposal",
+            }
+            proposal_value = {
+                "proposal_kind": "soft_constraint",
+                "text": "Follow proposal with material.",
+                "assistant_understanding": "Apply material guidance.",
+                "applies_to": ["Quest scope"],
+                "semantic_scope": {"kind": "quest", "quest_ref": quest_ref},
+                "strength": 4,
+                "preserve_conditions": ["Goal unchanged"],
+                "work_materials": wm_command,
+            }
+            proposal = human.record_agent_proposal(scope_ref, proposal_value, "prop-mat-record")
+            converted = client.post(
+                "/api/v1/human-collaboration/guidance",
+                headers={**headers, "Idempotency-Key": "prop-mat-convert"},
+                json={
+                    "scope_ref": scope_ref,
+                    "text": proposal_value["text"],
+                    "strength": 4,
+                    "semantic_scope": proposal_value["semantic_scope"],
+                    "proposal_ref": proposal["proposal_ref"],
+                    "expected_proposal_hash": proposal["proposal_hash"],
+                    "work_materials": wm_command,
+                },
+            )
+            assert converted.status_code == 201, converted.text
+            constraint_ref = converted.json()["constraint_ref"]
+            with runtime._database.read() as conn:
+                gjson = conn.execute(
+                    text("SELECT guidance_json FROM hc_soft_constraints WHERE constraint_ref = :c"),
+                    {"c": constraint_ref},
+                ).scalar_one()
+            assert "work_materials" not in gjson
+            assert "work_material_refs" not in gjson
+            # Prompt event formatter also omits work_materials even if given a legacy dict
+            event = _guidance_event(
+                {
+                    "constraint_ref": constraint_ref,
+                    "revision": 1,
+                    "guidance": {
+                        "text": "Follow proposal.",
+                        "strength": 4,
+                        "semantic_scope": {"kind": "quest", "quest_ref": quest_ref},
+                        "work_materials": wm_command,
+                    },
+                },
+                "active",
+                ["gdel_test"],
+            )
+            assert "work_materials" not in event
+    finally:
+        runtime.close()
+
+
+def test_hidden_response_upload_filtered_from_live_push_and_readers(tmp_path: Path) -> None:
+    """Regression #2: hiding an uploaded response attachment filters it from guidance_runtime,
+    human_interaction.read, and research_memory.content.read, and omits reply_file."""
+    from test_public_human_reply_delivery import _login, _open
+    from test_root_workspace import _make
+
+    runtime = _make(tmp_path / "hidden-resp-upload")
+    try:
+        scope, _context, opened = _open(runtime)
+        quest_ref = scope["quest_ref"]
+        secret_bytes = b"TOP_SECRET_RESPONSE_UPLOAD"
+        body = {
+            "decision": "provided",
+            "facts": {"note_kind": "attachment"},
+            "note": "Response with secret upload.",
+            "materials": [
+                {
+                    "kind": "upload",
+                    "relative_path": "secret/report.txt",
+                    "media_type": "text/plain",
+                    "content_base64": base64.b64encode(secret_bytes).decode(),
+                }
+            ],
+        }
+        with TestClient(create_app(runtime, base_url="http://testserver", control_key="control-key")) as client:
+            headers = _login(client, runtime)
+            resp = client.post(
+                f"/api/v1/human-requests/{opened['request_ref']}/responses",
+                headers=headers,
+                json=body,
+            )
+            assert resp.status_code == 201, resp.text
+            response_ref = resp.json()["response_ref"]
+            # Find the committed work material reference for the uploaded file and hide it
+            with runtime._database.read() as conn:
+                mat_ref = conn.execute(
+                    text(
+                        "SELECT r.reference_ref FROM hc_work_material_references r "
+                        "JOIN hc_work_material_submissions s USING(submission_ref) "
+                        "WHERE s.anchor_ref = :r"
+                    ),
+                    {"r": opened["request_ref"]},
+                ).scalar_one()
+            vis = client.patch(
+                f"/api/v1/work-materials/{mat_ref}/visibility",
+                headers={**headers, "Idempotency-Key": "hide-resp-upload"},
+                json={"visible_to_agents": False},
+            )
+            assert vis.status_code == 200, vis.text
+
+        # 1) guidance_runtime live push events
+        from meta_research.human_guidance import GuidanceRuntimeScope
+
+        events = runtime.owners.agent_runtime.root_human_response_events(
+            GuidanceRuntimeScope(
+                root_kind="acquisition",
+                run_ref=scope["run_ref"],
+                attempt_ref=scope["attempt_ref"],
+                root_session_ref=scope["root_session_ref"],
+                fence_ref=scope["fence_ref"],
+                runtime_binding_hash=scope["runtime_binding_hash"],
+            )
+        )
+        matching = [e for e in events if e.get("response_ref") == response_ref]
+        assert len(matching) == 1
+        assert "secret/report.txt" not in json.dumps(matching[0])
+        assert (matching[0].get("delivery") or {}).get("reply_file") is None
+
+        # 2) human_interaction.read exact response reader
+        from meta_research.human_interaction_operations import _sanitize_public_response
+
+        hc = runtime.owners.human_collaboration
+        raw_resp = hc.query_research_help_response(opened["request_ref"], response_ref, quest_ref=quest_ref)["response"]
+        sanitized = _sanitize_public_response(hc, quest_ref=quest_ref, response=raw_resp)
+        assert "secret/report.txt" not in json.dumps(sanitized)
+        assert (sanitized.get("delivery") or {}).get("reply_file") is None
+
+        # 3) research_memory.content.read response reader
+        from meta_research.research_content import read_content
+
+        content_page = read_content(
+            runtime.owners.research_graph,
+            runtime.owners.research_memory,
+            quest_ref=quest_ref,
+            source_ref=response_ref,
+            human_collaboration=hc,
+            respect_visibility=True,
+        )
+        assert "secret/report.txt" not in json.dumps(content_page)
+        assert "reply_file" not in json.dumps(content_page)
+    finally:
+        runtime.close()
+
+
+def test_project_intent_item_preserves_goal_revision_ref() -> None:
+    """Regression #8: paginated work.intents items include goal_revision_ref."""
+    from meta_research.quest_goal_operations import _project_intent_item
+
+    projected = _project_intent_item(
+        {
+            "intent_ref": "intent_1",
+            "revision_ref": "goal_rev_abc123def456",
+            "decision": {
+                "kind": "continue",
+                "reason": "Keep running.",
+                "work": {"work_ref": "work_1", "target_ref": "target_1", "cycle_ref": "cycle_1"},
+            },
+            "actual_status": "requested",
+        }
+    )
+    assert projected["goal_revision_ref"] == "goal_rev_abc123def456"
+    assert projected["intent_ref"] == "intent_1"
+    assert projected["work_ref"] == "work_1"
+    assert projected["decision_kind"] == "continue"

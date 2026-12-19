@@ -32,6 +32,44 @@ HUMAN_INTERACTION_READ_OPERATION = "human_interaction.read"
 _ENTRY_KINDS = ("requests", "responses", "guidance", "treatments", "materials")
 
 
+def _strip_public_hex64(value: object) -> object:
+    import re
+
+    hex64_re = re.compile(r"^(?:[A-Za-z0-9_-]+_)?[0-9a-f]{64}$")
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for key, item in value.items():
+            if key in {"receipt", "receipt_hash", "payload_hash", "manifest_hash", "content_hash", "guidance_hash", "budget_revision", "snapshot_hash"} or str(key).endswith("_hash"):
+                continue
+            if isinstance(item, str) and hex64_re.fullmatch(item):
+                continue
+            cleaned[key] = _strip_public_hex64(item)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_public_hex64(item) for item in value]
+    return value
+
+
+def _sanitize_public_response(human_collaboration, *, quest_ref: str | None, response: dict[str, object]) -> dict[str, object]:
+    out = dict(response)
+    delivery = out.get("delivery")
+    if isinstance(delivery, dict):
+        from meta_research.human_upload_content import filter_visible_response_delivery
+
+        with human_collaboration._database.read() as connection:
+            filtered = filter_visible_response_delivery(
+                connection,
+                quest_ref=quest_ref,
+                response_ref=str(out.get("response_ref") or ""),
+                delivery=delivery,
+            )
+        if filtered is not None:
+            out["delivery"] = filtered
+        else:
+            out.pop("delivery", None)
+    return _strip_public_hex64(out)
+
+
 def _human_reader(arguments: dict[str, object], source_quest_ref: str | None) -> dict[str, object]:
     payload = dict(arguments)
     if source_quest_ref is not None:
@@ -346,6 +384,7 @@ def read_human_interaction(
                     "successor_request_ref",
                 )
             }
+            value["target_assertion"] = _strip_public_hex64(value.get("target_assertion"))
             if response_ref is None:
                 if quest_ref:
                     value["response_count"] = request["response_count"]
@@ -382,7 +421,11 @@ def read_human_interaction(
                 )
                 if response is None:
                     raise OwnerConflict("research_help_response_unbound")
-                value["response"] = response
+                value["response"] = _sanitize_public_response(
+                    human_collaboration,
+                    quest_ref=quest_ref,
+                    response=response,
+                )
                 evaluation = response_context.get("evaluation") or {}
                 value["used_by_owner_evaluation"] = response_ref in evaluation.get("response_refs", [])
                 value["owner_disposition"] = (response_context.get("disposition") or {}).get("decision")

@@ -279,12 +279,29 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             resolved_version = computed_hash if version_ref is None else version_ref
             if computed_hash != resolved_version:
                 raise OwnerConflict("content_version_unbound")
-            from meta_research.human_upload_content import human_upload_readers, read_human_upload
+            from meta_research.human_upload_content import (
+                filter_visible_response_delivery,
+                human_upload_readers,
+                read_human_upload,
+            )
             if entry_path is not None:
                 return read_human_upload(human_collaboration, quest_ref=quest_ref,
                     source_ref=source_ref, version_ref=resolved_version, entry_path=entry_path,
                     offset=offset, limit=byte_limit, respect_visibility=respect_visibility)
-            return {**exact_page(value, version_token=resolved_version),"source_ref":source_ref,
+            public_value = dict(value)
+            if respect_visibility and isinstance(public_value.get("delivery"), dict):
+                with human_collaboration._database.read() as connection:
+                    filtered_delivery = filter_visible_response_delivery(
+                        connection,
+                        quest_ref=quest_ref,
+                        response_ref=source_ref,
+                        delivery=public_value["delivery"],
+                    )
+                if filtered_delivery is not None:
+                    public_value["delivery"] = filtered_delivery
+                else:
+                    public_value.pop("delivery", None)
+            return {**exact_page(public_value, version_token=resolved_version),"source_ref":source_ref,
                     "upload_readers": human_upload_readers(human_collaboration, quest_ref=quest_ref,
                         source_ref=source_ref, version_ref=resolved_version,
                         source_quest_ref=reader_source_quest_ref,
@@ -297,6 +314,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             if reader_source_quest_ref is not None and isinstance(value.get("responses_reader"), dict):
                 value["responses_reader"] = with_reader_quest(value["responses_reader"], reader_source_quest_ref)
             page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
+            page.pop("content_hash", None)
             return {**page, "source_ref": source_ref}
     if (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
         resolved_version = version_ref or source_ref

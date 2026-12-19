@@ -136,7 +136,8 @@ def test_material_arrival_changes_full_representation_and_scope_stays_live(sourc
             {"hash": canonical_hash(command), "command": canonical_json(command),
              "receiver": canonical_json(receiver), "ref": record["constraint_ref"]})
     changed = read(source, cache)
-    assert changed["content_hash"] != original["content_hash"]
+    assert changed["total_bytes"] > original["total_bytes"]
+    assert "content_hash" not in changed
     assert changed == read(source, None)
     assert "version_ref" not in changed
     call = channel(runtime, quest)

@@ -508,14 +508,15 @@ class SQLiteHumanRequestOwner:
                 request_hash,
             )
             if replay is not None:
-                request_ref = replay
                 effect = _open_effect_row(
                     connection,
                     issuer=self._issuer,
                     effect_key=effect_key,
                 )
-                if effect is None or effect.request_ref != request_ref:
+                if effect is None:
                     raise OwnerConflict("human_request_open_effect_invalid")
+                # Same-request revisions transfer open_effect to the successor revision.
+                request_ref = cast(str, effect.request_ref)
             else:
                 now = time.time()
                 if request_kind == "research_time_extension" and contract.get("quest_ref"):
@@ -1001,6 +1002,19 @@ class SQLiteHumanRequestOwner:
                             "yield_json": canonical_json(yield_fact),
                             "yield_hash": yield_hash,
                             "receipt_hash": new_receipt_hash,
+                            "issuer": self._issuer,
+                            "effect_key": prior_effect.effect_key,
+                        },
+                    )
+                    connection.execute(
+                        text(
+                            "UPDATE owner_human_request_commands SET "
+                            "result_ref = :successor_ref "
+                            "WHERE issuer = :issuer AND idempotency_key = :effect_key "
+                            "AND command_kind = 'open_effect'"
+                        ),
+                        {
+                            "successor_ref": successor_ref,
                             "issuer": self._issuer,
                             "effect_key": prior_effect.effect_key,
                         },

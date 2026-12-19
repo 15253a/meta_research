@@ -4546,11 +4546,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                         ),
                         {"request_ref": request_ref},
                     ).all()
-                    incoming_decisive = (
-                        decision in {"declined", "deferred"}
-                        or (decision == "provided" and facts.get("time_budget_decision") is not None)
-                    )
-                    if incoming_decisive and any(
+                    if any(
                         prior.decision in {"declined", "deferred"}
                         or (
                             prior.decision == "provided"
@@ -4750,6 +4746,10 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             return None
         if materials and current.get("kind") not in {"library_reconnect", "external_material_api_access", "offline_action"}:
             raise OwnerConflict("human_request_material_response_invalid")
+        if current.get("kind") == "research_time_extension":
+            # Attachment-free time-extension responses run atomically in DB only
+            # so losing concurrent decisions never publish contradictory reply.json files.
+            return None
         linked = [{**item, **_probe_linked_reply(item["locator"])}
                   for item in normalized if item["kind"] == "linked_local"]
         for item in linked:

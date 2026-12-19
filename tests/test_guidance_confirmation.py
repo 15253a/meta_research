@@ -42,7 +42,10 @@ def test_confirmation_binds_the_strength_shown_in_the_full_proposal(tmp_path: Pa
             expected_proposal_hash=proposal["proposal_hash"],
             strength=4, idempotency_key="confirmed-guidance-convert",
         )
-        assert converted["soft_constraint"]["guidance"] == proposal_value
+        assert "work_materials" not in converted["soft_constraint"]["guidance"]
+        assert converted["soft_constraint"]["guidance"] == {
+            k: v for k, v in proposal_value.items() if k != "work_materials"
+        }
         replay = human.convert_agent_proposal_to_soft_constraint(
             proposal["proposal_ref"], expected_scope_ref=scope_ref,
             expected_proposal_hash=proposal["proposal_hash"],
@@ -99,7 +102,10 @@ def test_editing_a_proposal_invalidates_old_confirmation_and_late_edits(tmp_path
             expected_proposal_hash=revision["proposal_hash"], strength=5,
             idempotency_key="edit-guidance-new-confirmation",
         )
-        assert converted["soft_constraint"]["guidance"] == edited
+        assert "work_materials" not in converted["soft_constraint"]["guidance"]
+        assert converted["soft_constraint"]["guidance"] == {
+            k: v for k, v in edited.items() if k != "work_materials"
+        }
     finally:
         runtime.close()
 

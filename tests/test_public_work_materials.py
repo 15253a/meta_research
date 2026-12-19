@@ -49,7 +49,7 @@ def test_current_guidance_and_input_save_exact_receivers_atomically_and_replay_a
                 accepted = client.post("/api/v1/human-collaboration/guidance", json=guide, headers={**headers, "Idempotency-Key": "current-guide"})
                 assert accepted.status_code == 201, accepted.text
                 assert accepted.json()["guidance"]["text"] == guide["text"]
-                assert accepted.json()["guidance"]["work_materials"] == command
+                assert "work_materials" not in accepted.json()["guidance"]
                 assert accepted.json()["work_materials"][0]["receiver"] == receiver
                 quest_guide_body = {
                     "scope_ref": f"quest:{self.quest}",
