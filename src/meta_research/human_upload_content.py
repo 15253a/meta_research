@@ -208,7 +208,8 @@ def _select_upload(
     if len(selected) != 1:
         raise OwnerConflict("content_entry_invalid")
     if respect_visibility and not visibility_by_path.get(entry_path, True):
-        raise OwnerConflict("material_not_visible")
+        from meta_research.errors import DomainRejected
+        raise DomainRejected("resource.not_found", message="Material was not found.")
     if not decode:
         return resolved_version, selected[0], b"", str(selected[0].get("sha256") or ""), code
     content, digest = _bytes(selected[0], code)
@@ -320,13 +321,11 @@ def human_upload_readers(
             {
                 "path": upload["relative_path"],
                 "media_type": upload["media_type"],
-                "content_hash": digest,
                 "bytes": len(content),
                 "reader": canonical_reader(
                     "research_memory.content.read",
                     {
                         "source_ref": source_ref,
-                        "version_ref": version_ref,
                         "entry_path": upload["relative_path"],
                     },
                     source_quest_ref=source_quest_ref,

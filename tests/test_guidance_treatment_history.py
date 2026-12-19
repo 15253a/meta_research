@@ -50,8 +50,7 @@ def test_history_reads_original_feedback_without_consuming_delivery(tmp_path):
         with pytest.raises(OwnerConflict, match='content_version_unbound'):
             human.read_research_guidance_treatment(item['treatment_ref'], quest_ref=quest, version_ref='wrong')
         with pytest.raises(OwnerConflict, match='content_source_unbound'):
-            human.read_research_guidance_treatment(item['treatment_ref'], quest_ref='foreign',
-                version_ref=item['reader']['arguments']['version_ref'])
+            human.read_research_guidance_treatment(item['treatment_ref'], quest_ref='foreign')
     finally:
         runtime.close()
 
@@ -96,12 +95,12 @@ def _multi_root_history(tmp_path):
                 effect_id='assessment', goal_impact='undetermined' if first else 'none')
             observed.append(receipt)
             if first:
-                _tool(runtime, invocation.mcp_token, 'human_guidance.read',
+                read_back = _tool(runtime, invocation.mcp_token, 'human_guidance.read',
                     delivery_ref=delivery['delivery_ref'], effect_id='read-assessment')
                 observed.append(_tool(runtime, invocation.mcp_token, 'human_guidance.feedback',
                     **{**command, 'reasons': 'The completed comparison preserves the whole-Quest goal.'},
                     effect_id='resolved', goal_impact='none',
-                    resolves_receipts=[receipt['receipt']['receipt_ref']]))
+                    resolves_receipts=[read_back['goal_assessments'][0]['receipt_ref']]))
         return original_invoke(invocation)
 
     adapter.invoke = invoke
@@ -130,16 +129,19 @@ def test_history_retains_superseded_assessments_and_actual_multiple_roots(tmp_pa
                 offset=page['next_offset'], query_revision=page['query_revision'])
         assert len(seen) == 3
         assert len({item['run_ref'] for item in seen}) == 2
-        exact = [human.read_research_guidance_treatment(item['treatment_ref'], quest_ref=quest,
-            version_ref=item['reader']['arguments']['version_ref']) for item in seen]
-        assert {item['receipt']['receipt_ref'] for item in exact} == {item['receipt']['receipt_ref'] for item in observed}
+        assert all('version_ref' not in item['reader']['arguments'] for item in seen)
+        exact = [human.read_research_guidance_treatment(item['treatment_ref'], quest_ref=quest) for item in seen]
+        observed_keys = {(item['delivery_ref'], item['disposition'], item['goal_impact']) for item in observed}
+        assert {(item['delivery_ref'], item['disposition'], item['goal_impact']) for item in exact} == observed_keys
         resolved = next(item for item in exact if item.get('resolves_receipts'))
-        assert resolved['resolves_receipts'] == [observed[0]['receipt']['receipt_ref']]
-        assert observed[0] in exact
+        undetermined = next(item for item in exact if item.get('goal_impact') == 'undetermined')
+        assert resolved['resolves_receipts'] == [undetermined['receipt']['receipt_ref']]
         for item in seen:
             content = read_content(runtime.owners.research_graph, runtime.owners.research_memory,
                 human_collaboration=human, quest_ref=quest, **item['content_reader']['arguments'])
-            assert json.loads(content['text']) in observed
+            parsed_content = json.loads(content['text'])
+            assert (parsed_content['delivery_ref'], parsed_content['disposition'], parsed_content['goal_impact']) in observed_keys
+            assert 'receipt' not in parsed_content
         _assert_progressive_readers_and_revocation(runtime, quest, observed)
         assert human.query_research_guidance_treatments(guide['constraint_ref'], **args, offset=1)['items']
         human.submit_human_guidance(quest_ref=quest, original_text='Unrelated later guidance.', idempotency_key='later')
@@ -186,10 +188,13 @@ def _assert_progressive_readers_and_revocation(runtime, quest, observed):
     treatments = follow(treatments_reader)
     treatment_reader = treatments['items'][0]['reader']
     assert treatment_reader['arguments']['source_quest_ref'] == quest
-    assert json.loads(follow(treatment_reader)['text']) in observed
+    observed_keys = {(item['delivery_ref'], item['disposition'], item['goal_impact']) for item in observed}
+    t_body = json.loads(follow(treatment_reader)['text'])
+    assert (t_body['delivery_ref'], t_body['disposition'], t_body['goal_impact']) in observed_keys
     content_reader = treatments['items'][0]['content_reader']
     content = _accepted(_call(runtime, channel, content_reader['operation_id'], **content_reader['arguments']))
-    assert json.loads(content['text']) in observed
+    c_body = json.loads(content['text'])
+    assert (c_body['delivery_ref'], c_body['disposition'], c_body['goal_impact']) in observed_keys
     revoke_quest_authority(runtime.owners.human_collaboration, quest)
     for reader in (guide_reader, treatments_reader, treatment_reader, content_reader):
         denied = _call(runtime, channel, reader['operation_id'], **reader['arguments'])

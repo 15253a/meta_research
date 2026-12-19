@@ -641,10 +641,7 @@ def test_target_workspace_note_frozen_crash_recovers_in_background_without_old_f
 
         selector = {
             "target_ref": "target_frozen_1",
-            "target_run_ref": "target_run_frozen_1",
-            "workspace_ref": "ws_frozen_1",
             "relative_path": "outputs/analysis/research-note.md",
-            "expected_content_hash": note_hash,
         }
         ws_stub = SimpleNamespace(
             target_ref="target_frozen_1",
@@ -660,8 +657,8 @@ def test_target_workspace_note_frozen_crash_recovers_in_background_without_old_f
 
         monkeypatch.setattr(
             SQLiteTargetRunAgentAuthority,
-            "read_target_workspace_location",
-            lambda _self, _trun: (ws_stub, str(note_dir)),
+            "resolve_target_note_workspace",
+            lambda _self, _tref: (ws_stub, note_dir),
         )
 
         rm = runtime.owners.research_memory

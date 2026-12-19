@@ -347,10 +347,12 @@ def apply_quest_time_budget(connection, *, quest_ref, expected_revision, approva
     elif correction_reason is not None:
         raise OwnerConflict("quest_time_budget_correction_invalid")
     revision = canonical_hash({**command, "approved_seconds": total})
-    connection.execute(text(
+    updated = connection.execute(text(
         "UPDATE ae_quest_time_budgets SET approved_seconds=:seconds,budget_revision=:revision "
         "WHERE quest_ref=:quest AND budget_revision=:prior"
     ), {"quest": quest_ref, "seconds": total, "revision": revision, "prior": expected_revision})
+    if int(updated.rowcount or 0) != 1:
+        raise OwnerConflict("quest_time_budget_revision_stale")
     connection.execute(text(
         "INSERT INTO ae_quest_time_budget_revisions (budget_revision,quest_ref,prior_revision,"
         "approved_seconds,source_ref,created_at) VALUES (:revision,:quest,:prior,:seconds,:source,:now)"

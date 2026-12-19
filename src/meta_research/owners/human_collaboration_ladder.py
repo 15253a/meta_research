@@ -1681,17 +1681,6 @@ class SQLiteHumanCollaborationLadder:
         if semantic_scope is not None:
             from meta_research.human_guidance import normalize_guidance_scope
             raw_guidance["semantic_scope"] = normalize_guidance_scope(semantic_scope, quest_ref=quest_ref)
-        if work_materials is not None and semantic_scope is not None:
-            submission_ref = "material_submission:" + canonical_hash({"key": idempotency_key})
-            raw_guidance["work_material_refs"] = [
-                {
-                    "reference_ref": "material:" + canonical_hash({"submission": submission_ref, "ordinal": ordinal}),
-                    "kind": selection.get("kind"),
-                    "path": selection.get("absolute_path"),
-                    "description": selection.get("description") or work_materials.get("description", ""),
-                }
-                for ordinal, selection in enumerate(work_materials.get("selections", []))
-            ]
         guidance = _formal_guidance(raw_guidance, strength)
         scope_ref = "quest:" + _scope_ref(quest_ref, "guidance_quest_required")
         command_hash = canonical_hash({"scope_ref": scope_ref, "guidance": guidance,

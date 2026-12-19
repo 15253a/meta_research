@@ -132,8 +132,9 @@ def test_guidance_pages_keep_withdrawn_meaning_without_delivery_side_effects(tmp
             hc.query_research_guidance(quest_ref=quest, limit=1, offset=first["next_offset"],
                 query_revision=first["query_revision"])
         withdrawn = hc.query_research_guidance(quest_ref=quest, query="control")["items"][0]
+        assert "version_ref" not in withdrawn["reader"]["arguments"]
         exact = hc.read_research_guidance(withdrawn["constraint_ref"], quest_ref=quest,
-            version_ref=withdrawn["reader"]["arguments"]["version_ref"])
+            revision=withdrawn["reader"]["arguments"]["revision"])
         assert exact["status"] == "withdrawn"
         assert exact["guidance"]["text"] == "Keep the control."
         assert hc.query_guidance_deliveries(accepted["constraint_ref"]) == []

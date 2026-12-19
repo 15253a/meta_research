@@ -12,6 +12,7 @@ import secrets
 import time
 from sqlalchemy import text
 
+from meta_research.errors import DomainRejected
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json, new_ref
 from meta_research.research_pagination import bind_page
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
@@ -313,17 +314,60 @@ def project_agent_guidance_materials(
                 projected_submissions.append({**sub, "references": visible_refs})
         projected["work_materials"] = projected_submissions
     raw_guidance = projected.get("guidance")
-    if isinstance(raw_guidance, dict) and "work_material_refs" in raw_guidance:
-        raw_wm_refs = raw_guidance.get("work_material_refs")
-        if isinstance(raw_wm_refs, list):
-            projected_guidance = dict(raw_guidance)
-            projected_guidance["work_material_refs"] = [
-                visible_alias_by_ref[ref]
-                for ref in raw_wm_refs
-                if isinstance(ref, str) and ref in visible_alias_by_ref
-            ]
-            projected["guidance"] = projected_guidance
+    if isinstance(raw_guidance, dict) and (
+        "work_material_refs" in raw_guidance or "work_materials" in raw_guidance
+    ):
+        projected["guidance"] = {
+            k: v
+            for k, v in raw_guidance.items()
+            if k not in {"work_material_refs", "work_materials"}
+        }
     return projected
+
+
+def materials_page_revision(
+    connection,
+    *,
+    quest_ref: str,
+    query: str = "",
+    rows=None,
+    offset: int = 0,
+    query_revision: str | None = None,
+) -> str:
+    """Shared deterministic qrev_ token for Quest-scoped visible ready work materials."""
+    if rows is None:
+        rows = connection.execute(
+            text(
+                "SELECT r.reference_ref, r.submission_ref "
+                "FROM hc_work_material_references r "
+                "JOIN hc_work_material_submissions s USING(submission_ref) "
+                "WHERE s.state='ready' AND r.visible_to_agents=1 AND ("
+                "(s.anchor_kind='quest' AND s.anchor_ref=:quest) OR "
+                "(s.anchor_kind='guidance' AND EXISTS ("
+                "SELECT 1 FROM hc_soft_constraints c WHERE c.constraint_ref=s.anchor_ref "
+                "AND c.scope_ref=:scope)) OR "
+                "(s.anchor_kind='creation' AND EXISTS ("
+                "SELECT 1 FROM rg_quests q WHERE q.quest_ref=:quest "
+                "AND q.initialization_id=s.anchor_ref)) OR "
+                "(s.anchor_kind IN ('request','acquired') AND ("
+                "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root "
+                "JOIN rg_quests q ON q.initialization_id=json_extract(root.value,'$.initialization_id') "
+                "WHERE q.quest_ref=:quest) OR "
+                "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root "
+                "JOIN ar_deepfetch_runs dr ON dr.run_ref=json_extract(root.value,'$.work_ref') "
+                "JOIN hc_deepfetch_requests d ON d.request_ref=dr.request_ref "
+                "JOIN rg_quests q ON q.initialization_id=d.initialization_id "
+                "WHERE q.quest_ref=:quest)))) "
+                "ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC"
+            ),
+            {"quest": quest_ref, "scope": "quest:" + quest_ref},
+        ).all()
+    return bind_page(
+        {"entry": "work_materials", "quest_ref": quest_ref, "query": query},
+        [[str(row.reference_ref), str(row.submission_ref)] for row in rows],
+        offset=offset,
+        query_revision=query_revision,
+    )
 
 
 def material_reference(database, reference_ref):
@@ -765,7 +809,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         if context is None:
             return
         if not reference.get("visible_to_agents", True):
-            raise OwnerConflict("material_not_visible")
+            raise DomainRejected("resource.not_found", message="Material was not found.")
         if context.phase == "creation_materials":
             self._creation_material_operation(context).authorize(context, reference["reference_ref"])
             return
@@ -773,7 +817,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         receiver = reference["receiver"]
         if (not visible.intersection(root["workspace_ref"] for root in receiver.get("roots", []))
                 and reference["reference_ref"] not in self._quest_directory_references(context)):
-            raise OwnerConflict("material_not_visible")
+            raise DomainRejected("resource.not_found", message="Material was not found.")
 
     def _quest_directory_references(self, context):
         # The current runtime binding is checked on every call. Persistent
@@ -826,7 +870,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                 key = item.get("material_key") or f"M{idx}"
                 if key == reference_ref:
                     return str(item["reference_ref"])
-            raise OwnerConflict("material_not_visible")
+            raise DomainRejected("resource.not_found", message="Material was not found.")
         quest_ref = None
         init_id = None
         try:
@@ -848,7 +892,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                 for internal_ref, key in alias_map.items():
                     if key == reference_ref:
                         return internal_ref
-        raise OwnerConflict("material_not_visible")
+        raise DomainRejected("resource.not_found", message="Material was not found.")
 
     def _alias_map_for_context(self, context) -> dict[str, str]:
         if context is None:
@@ -887,6 +931,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         context=None,
         actor="browser",
         offset=0,
+        quest_ref=None,
     ):
         if reference_ref is None:
             if (
@@ -971,13 +1016,24 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                     params,
                 ).all()
             alias_map = self._alias_map_for_context(context)
-            quest_scope = self._material_scope(context).get("quest_ref") if context is not None else None
-            revision = bind_page(
-                {"entry": "work_materials", "quest_ref": quest_scope, "query": query},
-                [[str(row.reference_ref), str(row.submission_ref)] for row in all_rows],
-                offset=offset,
-                query_revision=query_revision,
-            )
+            quest_scope = quest_ref or (self._material_scope(context).get("quest_ref") if context is not None else None)
+            if quest_scope:
+                with self._database.read() as connection:
+                    revision = materials_page_revision(
+                        connection,
+                        quest_ref=quest_scope,
+                        query=query,
+                        rows=all_rows,
+                        offset=offset,
+                        query_revision=query_revision,
+                    )
+            else:
+                revision = bind_page(
+                    {"entry": "work_materials", "quest_ref": quest_scope, "query": query},
+                    [[str(row.reference_ref), str(row.submission_ref)] for row in all_rows],
+                    offset=offset,
+                    query_revision=query_revision,
+                )
             all_items = []
             for row in all_rows:
                 item = self.query_work_material(row.reference_ref)
@@ -1173,7 +1229,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         if reference is None:
             return {"references": [self.query_work_material(ref) for ref in sorted(allowed)], "next_offset": None}
         if reference not in allowed:
-            raise OwnerConflict("material_not_visible")
+            raise DomainRejected("resource.not_found", message="Material was not found.")
         return self.discover_work_materials(**arguments)
 
     def read_creation_material(self, *, initialization_id=None, context_ref=None, **arguments):
@@ -1181,7 +1237,7 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
         self.material_receiver(kind, anchor)
         allowed = {ref["reference_ref"] for item in self.query_work_materials(kind, anchor) for ref in item["references"]}
         if arguments["reference_ref"] not in allowed:
-            raise OwnerConflict("material_not_visible")
+            raise DomainRejected("resource.not_found", message="Material was not found.")
         return self.read_work_material(**arguments)
 
     def copy_creation_material(self, *, context, effect_id, reference_ref, path, observation_ref, max_bytes=1048576):

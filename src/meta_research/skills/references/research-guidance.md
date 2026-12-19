@@ -18,9 +18,9 @@
 
 投入取决于研究价值、成本与真实资源状态。Quest 建议总时长、1200 秒环境准备窗口与阶段时限均为规划参考：达到或超出建议预算时如实记录并按研究价值调整安排，不能仅据此强制停跑、拒绝接纳或停止后继推进（用户明确停止指令、权限边界与独立进程超时仍按本身含义执行）。
 
-通过 `advancement_engine.research_time.read` 读取整个 Quest 共用的规划总额、已用、余量/超出、计量精度与 `budget_revision`。时长跨 Cycle 累计，并行工作只计一次；人工暂停与服务停机不计，等待 HumanRequest 仍计。`budget_kind=unlimited` 表示未设总额；`accuracy=unknown` 时保留已确认用量与缺证区间。
+通过 `advancement_engine.research_time.read` 读取整个 Quest 共用的规划总额、已用、余量/超出与计量精度。时长跨 Cycle 累计，并行工作只计一次；人工暂停与服务停机不计，等待 HumanRequest 仍计。`budget_kind=unlimited` 表示未设总额；`accuracy=unknown` 时保留已确认用量与缺证区间。
 
-**研究预算调整（`research_time_extension`）为正式阻塞式人类审批**：确需人的判断来调整规划总额时，先完成当前可独立推进的工作，再调用 `human_request.open` 提交 `request_kind="research_time_extension"`（传当前 `budget_revision` 与正数 `requested_additional_seconds`，说明已做工作、用时偏差、后续价值及不确定性），发起后立即结束本回合交回系统等待，直到人类批准、拒绝或暂缓；恢复后读取 `resolution` 与最新计时，预算变更只改规划参考，不替代独立审阅与接纳。
+**研究预算调整（`research_time_extension`）为正式阻塞式人类审批**：确需人的判断来调整规划总额时，先完成当前可独立推进的工作，再调用 `human_request.open` 提交 `request_kind="research_time_extension"`（仅在 `condition.time_extension` 中传正数 `requested_additional_seconds`，系统门后自动冻结当前预算版本，无需手抄 `budget_revision`；说明已做工作、用时偏差、后续价值及不确定性），发起后立即结束本回合交回系统等待，直到人类批准、拒绝或暂缓；恢复后读取 `resolution` 与最新计时，预算变更只改规划参考，不替代独立审阅与接纳。
 
 同一根 Session 像正常多轮对话一样持续工作，恢复或续轮仅传入增量与最新变化；`system_prompt` 与共享正文由会话继承。尽量避免同一根触发两次以上上下文压缩，并保留明确的未决事项与可接续依据。
 

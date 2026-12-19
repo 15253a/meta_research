@@ -232,34 +232,43 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         return {**exact_page(value, version_token=resolved_basis_hash), "source_ref": source_ref, "version_ref": resolved_basis_hash}
     if human_collaboration is not None:
         if source_ref.startswith("soft_constraint_"):
-            if version_ref is None:
-                raise OwnerConflict("content_version_unbound")
-            value = human_collaboration.read_research_guidance(source_ref,
-                quest_ref=quest_ref, version_ref=version_ref)
+            value = dict(
+                human_collaboration.read_research_guidance(
+                    source_ref, quest_ref=quest_ref, version_ref=version_ref
+                )
+            )
             from meta_research.work_materials import project_agent_guidance_materials
 
             with human_collaboration._database.read() as connection:
                 value = project_agent_guidance_materials(connection, quest_ref, value)
+            value.pop("guidance_hash", None)
+            value.pop("receipt_hash", None)
+            value.pop("receipt", None)
             if reader_source_quest_ref is not None and isinstance(value.get("treatments_reader"), dict):
                 value["treatments_reader"] = with_reader_quest(value["treatments_reader"], reader_source_quest_ref)
             # Current status and treatment count can change without changing the
             # immutable guidance version. Do not cache that live projection by it.
             page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
-            return {**page, "source_ref": source_ref, "version_ref": version_ref}
+            page.pop("content_hash", None)
+            return {**page, "source_ref": source_ref}
         if source_ref.startswith("guidance_effect_"):
-            resolved_version = version_ref
-            if resolved_version is None:
-                with human_collaboration._database.read_snapshot() as connection:
-                    row = connection.execute(
-                        text("SELECT receipt_hash FROM hc_guidance_effects WHERE effect_key=:ref AND kind='feedback'"),
-                        {"ref": source_ref},
-                    ).first()
-                    if row is None:
-                        raise OwnerConflict("content_source_unbound")
-                    resolved_version = str(row.receipt_hash)
-            value = human_collaboration.read_research_guidance_treatment(source_ref,
-                quest_ref=quest_ref, version_ref=resolved_version)
-            return {**exact_page(value, version_token=resolved_version), "source_ref": source_ref, "version_ref": resolved_version}
+            value = dict(
+                human_collaboration.read_research_guidance_treatment(
+                    source_ref, quest_ref=quest_ref, version_ref=version_ref
+                )
+            )
+            value.pop("receipt", None)
+            if isinstance(value.get("binding"), dict):
+                clean_binding = dict(value["binding"])
+                clean_binding.pop("snapshot_hash", None)
+                value["binding"] = clean_binding
+            if isinstance(value.get("guide_ref"), dict):
+                value["guide_ref"] = {
+                    k: v for k, v in value["guide_ref"].items() if k in {"constraint_ref", "revision"}
+                }
+            page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
+            page.pop("content_hash", None)
+            return {**page, "source_ref": source_ref}
         with memory._database.read_snapshot() as c:
             response=c.execute(text("SELECT request_ref FROM hc_human_request_responses WHERE response_ref=:ref"),{"ref":source_ref}).first()
         if response is not None:
@@ -275,22 +284,20 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 return read_human_upload(human_collaboration, quest_ref=quest_ref,
                     source_ref=source_ref, version_ref=resolved_version, entry_path=entry_path,
                     offset=offset, limit=byte_limit, respect_visibility=respect_visibility)
-            return {**exact_page(value, version_token=resolved_version),"source_ref":source_ref,"version_ref":resolved_version,
+            return {**exact_page(value, version_token=resolved_version),"source_ref":source_ref,
                     "upload_readers": human_upload_readers(human_collaboration, quest_ref=quest_ref,
                         source_ref=source_ref, version_ref=resolved_version,
                         source_quest_ref=reader_source_quest_ref,
                         respect_visibility=respect_visibility)}
         if source_ref.startswith("human_request_"):
-            from meta_research.human_research_context import _request_content_hash
-            value = human_collaboration.query_research_help_request(source_ref, quest_ref=quest_ref)
-            if value is None:
+            value = dict(human_collaboration.query_research_help_request(source_ref, quest_ref=quest_ref) or {})
+            if not value:
                 raise OwnerConflict("content_source_unbound")
-            if version_ref is None or _request_content_hash(value) != version_ref:
-                raise OwnerConflict("content_version_unbound")
+            value.pop("request_content_hash", None)
             if reader_source_quest_ref is not None and isinstance(value.get("responses_reader"), dict):
                 value["responses_reader"] = with_reader_quest(value["responses_reader"], reader_source_quest_ref)
             page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
-            return {**page, "source_ref": source_ref, "version_ref": version_ref}
+            return {**page, "source_ref": source_ref}
     if (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
         resolved_version = version_ref or source_ref
         graph.verify_asset_quest_scope(resolved_version, quest_ref=quest_ref)

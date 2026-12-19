@@ -134,14 +134,10 @@ def read_human_research_context(agent_runtime, human_collaboration, context, arg
                 binding = (request.get("open_effect") or {}).get("operation_binding") or {}
                 if binding.get("task_ref") != context.run_ref or binding.get("root_session_ref") != context.root_session_ref:
                     raise OwnerConflict("research_help_request_unbound")
-            if response_ref is None and arguments.get("version_ref") is not None:
-                if arguments["version_ref"] != _request_content_hash(request):
-                    raise OwnerConflict("content_version_unbound")
             value = {key: request.get(key) for key in (
                 "request_ref", "quest_ref", "kind", "obligation", "business_purpose",
                 "target_assertion", "acceptance_conditions", "required_authorization",
                 "status", "current", "predecessor_request_ref", "successor_request_ref")}
-            value["request_content_hash"] = _request_content_hash(request)
             if response_ref is None:
                 if quest_ref:
                     value["response_count"] = request["response_count"]
@@ -218,15 +214,10 @@ def _response_summary(response, request_ref):
     note_text = str(response.get("note") or "").strip()
     facts_brief = summarize_structured_dict(response.get("facts") or {}, max_chars=100) if not note_text else ""
     one_line = compact_one_line(f"[{decision}]" if decision else None, note_text or facts_brief, max_chars=160)
-    resp_hash = (
-        str(response["response_content_hash"])
-        if isinstance(response.get("response_content_hash"), str)
-        else canonical_hash(response)
-    )
     reader = canonical_reader(
         HUMAN_RESEARCH_READ_OPERATION,
         {"entry_kind": "responses", "request_ref": request_ref,
-         "response_ref": response["response_ref"], "version_ref": resp_hash},
+         "response_ref": response["response_ref"]},
     )
     return {
         **summary_head(
@@ -240,7 +231,6 @@ def _response_summary(response, request_ref):
         "one_line": one_line,
         "note": bounded_text(response.get("note", ""), 1024),
         "facts": bounded_text(response.get("facts", {}), 512),
-        "response_content_hash": resp_hash,
         "reader": reader,
     }
 
@@ -260,8 +250,7 @@ def _request_summary(request):
     one_line = compact_one_line(f"[{request['status']}] 请求: {asked}", answered, max_chars=200)
     reader = canonical_reader(
         HUMAN_RESEARCH_READ_OPERATION,
-        {"entry_kind": "requests", "request_ref": request["request_ref"],
-         "version_ref": _request_content_hash(request)},
+        {"entry_kind": "requests", "request_ref": request["request_ref"]},
     )
     return {
         **summary_head(
@@ -274,7 +263,6 @@ def _request_summary(request):
         "request_ref": request["request_ref"], "kind": request["kind"],
         "status": request["status"], "current": request.get("current"),
         "one_line": one_line,
-        "request_content_hash": _request_content_hash(request),
         "obligation": bounded_text(request["obligation"], 512),
         "business_purpose": bounded_text(request["business_purpose"], 1024),
         "response_count": request.get("response_count", len(responses)),

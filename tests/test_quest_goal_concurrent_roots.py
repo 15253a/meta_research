@@ -92,11 +92,12 @@ def _decision(runtime, invocation, *, goal):
         delivery_ref=delivery["delivery_ref"],
         effect_id="read-concurrent-direction",
     )
-    cut = _tool(
+    view = _tool(
         runtime, invocation.mcp_token, "research_graph.quest_goal.read"
-    )["operation_basis"]
+    )
+    assert "operation_basis" not in view
     decision = {
-        "expected_revision": cut["goal"]["goal_revision_ref"],
+        "expected_revision": view["current"]["goal_revision_ref"],
         "cause": {
             "kind": "human_guidance",
             "delivery_ref": delivery["delivery_ref"],
@@ -114,7 +115,7 @@ def _decision(runtime, invocation, *, goal):
                     "disposition": "preserved",
                     "explanation": "The sourced condition remains applicable.",
                 }
-                for item in cut["conditions"]["enduring"]
+                for item in view["conditions"]["enduring"]
             ],
             "newly_identified": [],
         },
@@ -125,12 +126,12 @@ def _decision(runtime, invocation, *, goal):
                     "work_ref": item["work_ref"],
                     "reason": "The admitted comparison remains useful for the device audit.",
                 }
-                for item in cut["work"]["items"]
+                for item in view["work"]["active"]
             ]
         },
         "following_direction": "Continue both useful comparisons while auditing devices.",
     }
-    return cut, decision
+    return view, decision
 
 
 def _evolve_result(runtime, token, *, decision, reconcile=False):
@@ -257,9 +258,9 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
         assert len({item["token"] for item in observed.values()}) == 2
         assert len({item["operation_ref"] for item in observed.values()}) == 2
         first_cut, second_cut = (item["cut"] for item in observed.values())
-        assert first_cut == second_cut
-        assert first_cut["goal"] == original_goal
-        assert {item["target_ref"] for item in first_cut["work"]["items"]} == target_refs
+        assert first_cut["current"]["goal_revision_ref"] == second_cut["current"]["goal_revision_ref"]
+        assert first_cut["current"]["goal_revision_ref"] == original_goal["goal_revision_ref"]
+        assert {item["target_ref"] for item in first_cut["work"]["active"]} == target_refs
         winners = [
             run_ref
             for run_ref, item in observed.items()
@@ -273,23 +274,28 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
         assert conflict["structuredContent"]["code"] == "goal_evolution_basis_stale"
         accepted = observed[winner]["result"]["structuredContent"]
         assert accepted["status"] == "accepted"
-        assert accepted["replayed"] is False
-        assert accepted["goal"]["sequence"] == 1
-        assert accepted["goal"]["parent_ref"] == original_goal["goal_revision_ref"]
-        assert accepted["goal"]["author"]["run_ref"] == winner
-        assert accepted["goal"]["author"]["operation_ref"] == observed[winner][
+        assert accepted["sequence"] == 1
+        assert accepted["intents_summary"]["total"] == 2
+        accepted_rev = runtime.owners.research_graph.query_quest_goal_revision(
+            accepted["goal_revision_ref"]
+        )
+        assert accepted_rev["sequence"] == 1
+        assert accepted_rev["parent_ref"] == original_goal["goal_revision_ref"]
+        assert accepted_rev["author"]["run_ref"] == winner
+        assert accepted_rev["author"]["operation_ref"] == observed[winner][
             "operation_ref"
         ]
         history = runtime.owners.research_graph.query_quest_goal_history(quest_ref)
         assert [item["goal_revision_ref"] for item in history["items"]] == [
             original_goal["goal_revision_ref"],
-            accepted["goal"]["goal_revision_ref"],
+            accepted["goal_revision_ref"],
         ]
         readable = _tool(
             runtime, observed[loser]["token"], "research_graph.quest_goal.read"
         )
-        assert readable["current"] == accepted["goal"]
-        assert readable["operation_basis"] == first_cut
+        assert readable["current"]["goal_revision_ref"] == accepted["goal_revision_ref"]
+        assert readable["operation_basis"]["goal"]["goal_revision_ref"] == original_goal["goal_revision_ref"]
+        assert "goal" in readable["operation_basis"]["goal"]["changed_fields"]
         releases[loser].set()
         threads[loser].join(30)
         assert not threads[loser].is_alive()
@@ -304,11 +310,12 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
         assert successor_turn.status == "executed"
         successor = observed[loser]["successor"]
         assert successor["operation_ref"] != observed[loser]["operation_ref"]
-        assert successor["cut"]["goal"] == accepted["goal"]
-        assert successor["result"]["goal"]["sequence"] == 2
-        assert successor["result"]["goal"]["parent_ref"] == accepted["goal"][
-            "goal_revision_ref"
-        ]
+        assert successor["cut"]["current"]["goal_revision_ref"] == accepted["goal_revision_ref"]
+        assert successor["result"]["sequence"] == 2
+        successor_rev = runtime.owners.research_graph.query_quest_goal_revision(
+            successor["result"]["goal_revision_ref"]
+        )
+        assert successor_rev["parent_ref"] == accepted["goal_revision_ref"]
         for reconcile in (False, True):
             replay = _evolve_result(
                 runtime,
@@ -317,7 +324,7 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
                 reconcile=reconcile,
             )
             assert not replay.get("isError"), replay
-            assert replay["structuredContent"] == {**accepted, "replayed": True}
+            assert replay["structuredContent"] == accepted
         changed = deepcopy(observed[winner]["decision"])
         changed["replacement"]["completion_criteria"] = "Accept an unreviewed replacement."
         rejected = _evolve_result(
@@ -333,13 +340,13 @@ def test_two_authenticated_roots_conflict_then_replay_exact_effect_after_head_mo
         latest = _tool(
             runtime, observed[winner]["token"], "research_graph.quest_goal.read"
         )
-        assert latest["current"] == successor["result"]["goal"]
-        assert latest["operation_basis"] == first_cut
+        assert latest["current"]["goal_revision_ref"] == successor["result"]["goal_revision_ref"]
+        assert latest["operation_basis"]["goal"]["goal_revision_ref"] == original_goal["goal_revision_ref"]
         history = runtime.owners.research_graph.query_quest_goal_history(quest_ref)
         assert [item["goal_revision_ref"] for item in history["items"]] == [
             original_goal["goal_revision_ref"],
-            accepted["goal"]["goal_revision_ref"],
-            successor["result"]["goal"]["goal_revision_ref"],
+            accepted["goal_revision_ref"],
+            successor["result"]["goal_revision_ref"],
         ]
         releases[winner].set()
         threads[winner].join(30)

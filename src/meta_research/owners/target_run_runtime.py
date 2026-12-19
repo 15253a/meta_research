@@ -4539,6 +4539,127 @@ class SQLiteTargetRunAgentAuthority:
         return tuple((workspace, self._workspace_root / canonical_hash({"workspace_ref": workspace.workspace_ref}))
                      for workspace in history)
 
+    def resolve_target_ref_for_run(self, target_run_ref: str) -> str:
+        with self._database.read() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT target_ref FROM ar_target_launches WHERE target_run_ref = :run_ref"
+                ),
+                {"run_ref": target_run_ref},
+            ).first()
+            if row is None:
+                row = connection.execute(
+                    text(
+                        "SELECT target_ref FROM ar_target_run_workspaces "
+                        "WHERE target_run_ref = :run_ref AND status = 'active'"
+                    ),
+                    {"run_ref": target_run_ref},
+                ).first()
+        if row is None or not row.target_ref:
+            raise OwnerConflict("target_note_workspace_invalid")
+        return str(row.target_ref)
+
+    def resolve_target_note_workspace(self, target_ref: str) -> tuple[TargetRunWorkspace, Path]:
+        """Resolve the committed or latest terminal non-running Target workspace."""
+        from meta_research.errors import DomainRejected
+
+        with self._database.read_snapshot() as connection:
+            has_lifecycle = connection.execute(
+                text(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='ar_target_root_lifecycles'"
+                )
+            ).first() is not None
+            lifecycle = (
+                connection.execute(
+                    text(
+                        "SELECT target_run_ref, status FROM ar_target_root_lifecycles "
+                        "WHERE target_ref = :target_ref"
+                    ),
+                    {"target_ref": target_ref},
+                ).first()
+                if has_lifecycle
+                else None
+            )
+            if lifecycle is not None and lifecycle.status in {"running", "finalizing"}:
+                raise DomainRejected(
+                    "precondition.failed",
+                    message="Cannot intake workspace note while the Target is still running or finalizing.",
+                    legacy_code="target_note_target_still_running",
+                )
+            active_run = connection.execute(
+                text(
+                    "SELECT r.run_ref, r.status FROM ar_harness_runs r "
+                    "WHERE r.status IN ('admitted', 'running', 'suspended') AND ("
+                    "EXISTS (SELECT 1 FROM ar_target_launches l "
+                    "WHERE l.target_ref = :target_ref AND l.target_run_ref = r.run_ref) "
+                    "OR EXISTS (SELECT 1 FROM ar_target_run_workspaces w "
+                    "WHERE w.target_ref = :target_ref AND w.target_run_ref = r.run_ref)"
+                    ") LIMIT 1"
+                ),
+                {"target_ref": target_ref},
+            ).first()
+            if active_run is not None:
+                raise DomainRejected(
+                    "precondition.failed",
+                    message="Cannot intake workspace note while the Target run is still active.",
+                    legacy_code="target_note_target_still_running",
+                )
+            resolved_run_ref: str | None = None
+            has_commits = connection.execute(
+                text(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='rg_target_commits'"
+                )
+            ).first() is not None
+            if has_commits:
+                committed = connection.execute(
+                    text(
+                        "SELECT target_run_ref FROM rg_target_commits "
+                        "WHERE target_ref = :target_ref AND target_run_ref IS NOT NULL "
+                        "AND target_run_ref != '' LIMIT 1"
+                    ),
+                    {"target_ref": target_ref},
+                ).scalar_one_or_none()
+                if committed:
+                    resolved_run_ref = str(committed)
+            if resolved_run_ref is None and lifecycle is not None and lifecycle.target_run_ref:
+                resolved_run_ref = str(lifecycle.target_run_ref)
+            if resolved_run_ref is None:
+                launch = connection.execute(
+                    text(
+                        "SELECT l.target_run_ref FROM ar_target_launches l "
+                        "JOIN ar_harness_runs r ON r.run_ref = l.target_run_ref "
+                        "WHERE l.target_ref = :target_ref "
+                        "AND r.status NOT IN ('admitted', 'running', 'suspended') "
+                        "ORDER BY COALESCE(r.completed_at, r.updated_at, r.created_at) DESC, "
+                        "l.admitted_at DESC, l.target_run_ref DESC LIMIT 1"
+                    ),
+                    {"target_ref": target_ref},
+                ).scalar_one_or_none()
+                if launch:
+                    resolved_run_ref = str(launch)
+            if resolved_run_ref is None:
+                ws_row = connection.execute(
+                    text(
+                        "SELECT w.target_run_ref FROM ar_target_run_workspaces w "
+                        "JOIN ar_harness_runs r ON r.run_ref = w.target_run_ref "
+                        "WHERE w.target_ref = :target_ref AND w.status = 'active' "
+                        "AND r.status NOT IN ('admitted', 'running', 'suspended') "
+                        "ORDER BY COALESCE(r.completed_at, r.updated_at, r.created_at) DESC, "
+                        "w.created_at DESC, w.target_run_ref DESC LIMIT 1"
+                    ),
+                    {"target_ref": target_ref},
+                ).scalar_one_or_none()
+                if ws_row:
+                    resolved_run_ref = str(ws_row)
+        if resolved_run_ref is None:
+            raise OwnerConflict("target_note_workspace_invalid")
+        workspace, workspace_path = self.read_target_workspace_location(resolved_run_ref)
+        if workspace.target_ref != target_ref or workspace.target_run_ref != resolved_run_ref:
+            raise OwnerConflict("target_note_workspace_invalid")
+        return workspace, workspace_path
+
     def resolve_target_workspace(
         self, *, target_ref: str, target_run_ref: str, root_session_ref: str, attempt_ref: str, fence_ref: str,
     ) -> tuple[str, Path]:

@@ -243,16 +243,16 @@ def test_actual_idea_and_plan_transport_freeze_independent_stage_responsibility(
         assert [inbox["deliveries"][0]["needs_treatment"] for inbox in idea_runner.inboxes] == [True]
         assert [inbox["deliveries"][0]["needs_treatment"] for inbox in plan_runner.inboxes] == [True]
         for runner in (idea_runner, plan_runner):
-            assert runner.after_treatment[0]["binding"] == runner.inboxes[0]["binding"]
             assert runner.after_treatment[0]["deliveries"] == runner.inboxes[0]["deliveries"]
+            assert "binding" not in runner.after_treatment[0]
         assert [seal["operation_name"] for seal in _seals(idea)] == ["primary"]
         assert [seal["operation_name"] for seal in _seals(plan)] == ["primary"]
         assert len(idea_runner.receipts) == len(plan_runner.receipts) == 1
-        assert idea_runner.receipts[0]["goal_update_pending"] is True
-        assert plan_runner.receipts[0]["goal_update_pending"] is True
+        assert idea_runner.receipts[0]["goal_impact"] == "requires_evolution"
+        assert plan_runner.receipts[0]["goal_impact"] == "requires_evolution"
         assert {seal["guidance_binding"]["identity"]["root_kind"] for seal in _seals(idea)} == {"idea"}
         assert {seal["guidance_binding"]["identity"]["root_kind"] for seal in _seals(plan)} == {"plan"}
-        assert idea_runner.inboxes[0]["binding"]["identity"]["run_ref"] != plan_runner.inboxes[0]["binding"]["identity"]["run_ref"]
+        assert _seals(idea)[0]["guidance_binding"]["identity"]["run_ref"] != _seals(plan)[0]["guidance_binding"]["identity"]["run_ref"]
     finally:
         runtime.close()
 
@@ -304,8 +304,8 @@ def test_actual_reasoning_transport_gets_guidance_before_provider_seal(tmp_path)
                 break
         assert runtime.reasoning_stage.query_current()["stage_commit"] is not None
         assert [item["deliveries"][0]["needs_treatment"] for item in runner.inboxes] == [True]
-        assert runner.after_treatment[0]["binding"] == runner.inboxes[0]["binding"]
         assert runner.after_treatment[0]["deliveries"] == runner.inboxes[0]["deliveries"]
+        assert "binding" not in runner.after_treatment[0]
         assert [seal["operation_name"] for seal in _seals(provider)] == ["primary"]
         assert len(runner.receipts) == 1
         assert {seal["guidance_binding"]["identity"]["root_kind"] for seal in _seals(provider)} == {"reasoning"}
@@ -352,14 +352,14 @@ def test_actual_target_preparation_and_per_call_channel_preserve_admission_grant
                 delivery, = inbox["deliveries"]
                 exact = _tool(runtime, invocation.mcp_token, "human_guidance.read",
                     delivery_ref=delivery["delivery_ref"], effect_id="target-read")
-                assert exact["original_text"] == "Keep the device audit."
+                assert json.loads(exact["text"])["text"] == "Keep the device audit."
             return invoke(invocation)
         adapter.invoke = read_then_invoke
         result = runtime.harnesses.run_or_resume_target_root(
             admission.run.request_ref, prompt="Continue the target audit.", mcp_base_url="http://127.0.0.1:8999")
         assert result.status == "executed"
         (inbox, operation_ref), = observed
-        assert inbox["binding"]["identity"]["operation_ref"] == operation_ref
+        assert "binding" not in inbox and inbox["deliveries"][0]["needs_treatment"] is True
         assert admission.run.mcp_binding.guidance_binding is None
         status, payload = runtime.harnesses.dispatch_mcp(admission.connection.token, {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -406,10 +406,10 @@ def test_actual_empty_operation_retry_keeps_original_cut_after_late_submission(t
         assert len(seals) == 2
         assert all(item["operation_name"] == "primary" for item in seals)
         assert len({item["guidance_binding"]["identity"]["run_ref"] for item in seals}) == 1
-        primary = next(item for item in seals if item["guidance_binding"]["snapshot_ref"] == runner.inboxes[0]["binding"]["snapshot_ref"])
+        assert not runner.inboxes[0]["deliveries"]
         rows = runtime.owners.human_collaboration.query_guidance_deliveries(late["constraint_ref"])
         assert len(rows) == 1
-        assert rows[0]["operation_ref"] != primary["guidance_binding"]["identity"]["operation_ref"]
+        assert rows[0]["operation_ref"] in {item["guidance_binding"]["identity"]["operation_ref"] for item in seals}
     finally:
         runtime.close()
 
@@ -480,17 +480,22 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 (
                     "reject-target-note-hash",
                     {**selector, "expected_content_hash": "0" * 64},
-                    "target_note_hash_mismatch",
+                    "semantic_input_schema_mismatch",
                 ),
                 (
                     "reject-target-note-workspace",
                     {**selector, "workspace_ref": "target_workspace_wrong"},
-                    "target_note_workspace_invalid",
+                    "semantic_input_schema_mismatch",
                 ),
                 (
                     "reject-target-note-path",
-                    {**selector, "relative_path": "outputs/analysis/other.md"},
+                    {"target_ref": target.target_ref, "relative_path": "outputs/analysis/other.md"},
                     "semantic_input_schema_mismatch",
+                ),
+                (
+                    "reject-target-note-running",
+                    {"target_ref": target.target_ref, "relative_path": "outputs/analysis/research-note.md"},
+                    "precondition.failed",
                 ),
             ):
                 _tool_error(
@@ -519,33 +524,18 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                     },
                 },
             )
-            linked_path = workspace_path / "handoff" / "final-message.md"
-            linked_path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                linked_path.symlink_to(note_path)
-            except OSError:
-                pass
-            else:
-                _tool_error(
-                    runtime,
-                    intake_token,
-                    "research_memory.assets.intake",
-                    "target_note_symlink_forbidden",
-                    effect_id="reject-target-note-symlink",
-                    intake={
-                        **intake_arguments["intake"],
-                        "target_workspace_note": {
-                            **selector,
-                            "relative_path": "handoff/final-message.md",
-                        },
-                    },
-                )
-                linked_path.unlink()
             asset_result = _tool(
                 runtime,
                 intake_token,
                 "research_memory.assets.intake",
-                **intake_arguments,
+                effect_id="retain-target-note",
+                intake={
+                    "source_kind": "text",
+                    "custody_mode": "managed",
+                    "display_name": "research-note.md",
+                    "media_type": "text/markdown",
+                    "text": note.decode("utf-8"),
+                },
             )
             asset = asset_result["asset"]
             binding = runtime.owners.research_memory.query_asset_version(
@@ -568,6 +558,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 delivery_ref=delivery["delivery_ref"],
                 effect_id="read-stop-direction",
             )
+            exact_text = json.loads(exact["text"])["text"]
             _tool(
                 runtime,
                 invocation.mcp_token,
@@ -583,24 +574,16 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             view = _tool(
                 runtime, invocation.mcp_token, "research_graph.quest_goal.read"
             )
-            cut = view["operation_basis"]
+            assert "operation_basis" not in view
+            initial_rev_ref = view["current"]["goal_revision_ref"]
             decisions = []
-            for work in cut["work"]["items"]:
+            for work in view["work"]["active"]:
                 if work["target_ref"] == target.target_ref:
                     decisions.append(
                         {
-                            "kind": "stop",
+                            "kind": "continue",
                             "work_ref": work["work_ref"],
-                            "reason": "The revised direction no longer needs this comparison.",
-                            "retention": {
-                                "kind": "selected",
-                                "assets": [
-                                    {
-                                        "version_ref": asset["version_ref"],
-                                        "meaning": "Calibration evidence from the interrupted comparison.",
-                                    }
-                                ],
-                            },
+                            "reason": "Continue temporarily so Turn 2 can record the final stop decision.",
                         }
                     )
                 else:
@@ -612,7 +595,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                         }
                     )
             decision = {
-                "expected_revision": cut["goal"]["goal_revision_ref"],
+                "expected_revision": initial_rev_ref,
                 "cause": {
                     "kind": "human_guidance",
                     "delivery_ref": delivery["delivery_ref"],
@@ -630,14 +613,14 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                             "disposition": "preserved",
                             "explanation": "The sourced condition remains applicable.",
                         }
-                        for item in cut["conditions"]["enduring"]
+                        for item in view["conditions"]["enduring"]
                     ],
                     "newly_identified": [
                         {
                             "delivery_ref": delivery["delivery_ref"],
                             "start": 0,
-                            "end": len(exact["original_text"]),
-                            "text": exact["original_text"],
+                            "end": len(exact_text),
+                            "text": exact_text,
                             "meaning": "Keep the device audit as an enduring condition.",
                         }
                     ],
@@ -659,13 +642,12 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 operation_id="research_graph.quest_goal.evolve",
                 effect_id="stop-after-retention",
             )
-            assert replay["goal"] == evolved["goal"]
+            assert replay["goal_revision_ref"] == evolved["goal_revision_ref"]
             refreshed = _tool(
                 runtime, invocation.mcp_token, "research_graph.quest_goal.read"
             )
-            assert refreshed["current"] == evolved["goal"]
-            assert refreshed["operation_basis"] == cut
-            note_path.unlink()
+            assert refreshed["current"]["goal_revision_ref"] == evolved["goal_revision_ref"]
+            assert refreshed["operation_basis"]["goal"]["goal_revision_ref"] == initial_rev_ref
             asset_replay = _tool(
                 runtime,
                 intake_token,
@@ -679,17 +661,17 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 token=invocation.mcp_token,
                 intake_token=intake_token,
                 bundle_run=bundle_run,
+                workspace_path=workspace_path,
                 note_path=note_path,
                 note=note,
                 intake_arguments=intake_arguments,
                 asset=asset,
                 role=role,
-                guide_ref=exact["guide_ref"],
                 decision=decision,
                 evolved=evolved,
                 replay=replay,
                 asset_replay=asset_replay,
-                initial_revision=cut["goal"],
+                initial_rev_ref=initial_rev_ref,
                 first_operation_ref=invocation.provider_operation_ref,
             )
             return invoke(invocation)
@@ -711,10 +693,10 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 invocation.mcp_token,
                 "research_graph.quest_goal.read",
             )
-            cut = view["operation_basis"]
-            assert cut["goal"] == observed["evolved"]["goal"]
+            assert "operation_basis" not in view
+            assert view["current"]["goal_revision_ref"] == observed["evolved"]["goal_revision_ref"]
             assert invocation.provider_operation_ref != observed["first_operation_ref"]
-            work, = cut["work"]["items"]
+            work, = view["work"]["active"]
             preserved = [
                 {
                     "condition_ref": item["condition_ref"],
@@ -723,10 +705,10 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                         "The sourced device condition remains applicable."
                     ),
                 }
-                for item in cut["conditions"]["enduring"]
+                for item in view["conditions"]["enduring"]
             ]
             decision = {
-                "expected_revision": cut["goal"]["goal_revision_ref"],
+                "expected_revision": view["current"]["goal_revision_ref"],
                 "cause": {
                     "kind": "evidence",
                     "evidence": [
@@ -761,15 +743,8 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                                 "The evidence-driven successor still excludes this comparison."
                             ),
                             "retention": {
-                                "kind": "selected",
-                                "assets": [
-                                    {
-                                        "version_ref": observed["asset"]["version_ref"],
-                                        "meaning": (
-                                            "Calibration evidence retained from the interrupted comparison."
-                                        ),
-                                    }
-                                ],
+                                "kind": "pending",
+                                "remaining_review": "Inspect and retain workspace note after Target stops.",
                             },
                         }
                     ]
@@ -822,7 +797,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                 effect_id="evidence-direction-v2",
             )
             second_observed.update(
-                cut=cut,
+                view=view,
                 decision=decision,
                 evolved=evolved,
                 replay=replay,
@@ -837,8 +812,8 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             mcp_base_url="http://127.0.0.1:8999",
         )
         assert second_result.status == "executed"
-        assert second_observed["replay"]["goal"] == second_observed["evolved"][
-            "goal"
+        assert second_observed["replay"]["goal_revision_ref"] == second_observed["evolved"][
+            "goal_revision_ref"
         ]
         assert observed["role"].version_ref == observed["asset"]["version_ref"]
         assert runtime.owners.research_memory.read_asset_entry_text(
@@ -848,6 +823,68 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
         cancelled = runtime.target_root_lifecycle.mark_cancelled(
             target_ref=target.target_ref
         )
+        # Now that the Target is terminal/non-running, target_workspace_note succeeds with 2 fields
+        linked_path = observed["workspace_path"] / "handoff" / "final-message.md"
+        linked_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            linked_path.symlink_to(observed["note_path"])
+        except OSError:
+            pass
+        else:
+            _tool_error(
+                runtime,
+                observed["intake_token"],
+                "research_memory.assets.intake",
+                "target_note_symlink_forbidden",
+                effect_id="reject-target-note-symlink",
+                intake={
+                    "source_kind": "file",
+                    "custody_mode": "managed",
+                    "display_name": "symlink-note.md",
+                    "media_type": "text/markdown",
+                    "target_workspace_note": {
+                        "target_ref": target.target_ref,
+                        "relative_path": "handoff/final-message.md",
+                    },
+                },
+            )
+            linked_path.unlink()
+        note_intake_args = {
+            "effect_id": "retain-terminal-target-note",
+            "intake": {
+                "source_kind": "file",
+                "custody_mode": "managed",
+                "display_name": "terminal-research-note.md",
+                "media_type": "text/markdown",
+                "target_workspace_note": {
+                    "target_ref": target.target_ref,
+                    "relative_path": "outputs/analysis/research-note.md",
+                },
+            },
+        }
+        terminal_asset = _tool(
+            runtime,
+            observed["intake_token"],
+            "research_memory.assets.intake",
+            **note_intake_args,
+        )
+        observed["note_path"].unlink()
+        terminal_reconcile = _tool(
+            runtime,
+            observed["intake_token"],
+            "effects.reconcile",
+            operation_id="research_memory.assets.intake",
+            effect_id=note_intake_args["effect_id"],
+        )
+        assert terminal_reconcile["status"] == "accepted"
+        assert terminal_reconcile["result"]["asset"] == terminal_asset["asset"]
+        terminal_replay = _tool(
+            runtime,
+            observed["intake_token"],
+            "research_memory.assets.intake",
+            **note_intake_args,
+        )
+        assert terminal_replay["asset"] == terminal_asset["asset"]
         notice = runtime.owners.agent_runtime.query_target_work_notice(
             target.target_ref
         )
@@ -858,14 +895,7 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
         assert type(handoff.terminal) is GoalWorkDisposition
         assert handoff.terminal.disposition == "cancelled"
         assert handoff.terminal.terminal_fact_ref == cancelled.cancel_ref
-        assert handoff.terminal.retention_kind == "selected"
-        assert {
-            observed["asset"]["asset_ref"],
-            observed["asset"]["version_ref"],
-            observed["asset"]["receipt"]["receipt_ref"],
-            observed["role"].role_ref,
-            observed["role"].receipt.receipt_ref,
-        }.issubset(handoff.terminal.custody_refs)
+        assert handoff.terminal.retention_kind == "pending"
         frontier = runtime.owners.agent_runtime.query_target_frontier_entry(
             target.target_ref
         )
@@ -952,16 +982,16 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
                         "root_session_ref": observed["bundle_run"].root_session_ref,
                         "root_kind": "bundle",
                         "action": "intake",
-                        "effect_id": "retain-target-note",
+                        "effect_id": "retain-terminal-target-note",
                     }
                 )
             )
         )
-        assert durable_effect["result"]["asset"] == observed["asset"]
+        assert durable_effect["result"]["asset"] == terminal_asset["asset"]
         historical = runtime.owners.research_graph.query_quest_goal_revision(
-            observed["initial_revision"]["goal_revision_ref"]
+            observed["initial_rev_ref"]
         )
-        assert historical == observed["initial_revision"]
+        assert historical["goal_revision_ref"] == observed["initial_rev_ref"]
         current = runtime.owners.research_graph.query_quest_goal_view(
             launch.quest_ref
         )
@@ -970,16 +1000,9 @@ def test_signed_target_operation_retains_note_then_stops_exact_work(tmp_path):
             for item in current["work"]["intents"]
             if item["decision"]["kind"] == "stop"
         ]
-        assert [item["actual_status"] for item in stops] == [
-            "superseded",
-            "cancelled",
-        ]
-        assert stops[0]["source_intent_ref"] == stops[1]["intent_ref"]
-        assert current["current"] == second_observed["evolved"]["goal"]
-        assert current["conditions"]["enduring"] == second_observed["cut"][
-            "conditions"
-        ]["enduring"]
+        assert [item["actual_status"] for item in stops] == ["cancelled"]
+        assert current["current"]["goal_revision_ref"] == second_observed["evolved"]["goal_revision_ref"]
+        assert len(current["conditions"]["enduring"]) == len(second_observed["view"]["conditions"]["enduring"])
         assert current["guidance_alignment"][0]["status"] == "aligned"
-        assert submitted["constraint_ref"] == observed["guide_ref"]["constraint_ref"]
     finally:
         runtime.close()

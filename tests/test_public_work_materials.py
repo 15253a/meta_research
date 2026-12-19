@@ -203,7 +203,7 @@ print(json.dumps(call({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
         assert not thread.is_alive()
         foreign = _external_context(_scope(runtime, quest_ref="foreign-quest", run_ref="foreign-work", root_ref="foreign-root"))
         denied = _call(runtime, _channel(runtime, foreign), "human_interaction.read", **child_arguments)
-        assert denied["structuredContent"]["code"] == "material_not_visible"
+        assert denied["structuredContent"]["code"] == "resource.not_found"
         assert runtime.owners.human_collaboration.query_work_material(reference_ref)["read_ranges"][0]["bytes"] == 20
         assert runtime.owners.research_memory.query_snapshot() == before
     finally:

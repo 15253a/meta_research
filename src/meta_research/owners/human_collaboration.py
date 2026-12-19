@@ -4538,6 +4538,33 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     request_id=cast(str, request["request_id"]),
                     revision=cast(int, request["revision"]),
                 )
+                if request.get("kind") == "research_time_extension":
+                    prior_responses = connection.execute(
+                        text(
+                            "SELECT decision, facts_json FROM hc_human_request_responses "
+                            "WHERE request_ref = :request_ref"
+                        ),
+                        {"request_ref": request_ref},
+                    ).all()
+                    incoming_decisive = (
+                        decision in {"declined", "deferred"}
+                        or (decision == "provided" and facts.get("time_budget_decision") is not None)
+                    )
+                    if incoming_decisive and any(
+                        prior.decision in {"declined", "deferred"}
+                        or (
+                            prior.decision == "provided"
+                            and decoded_object(prior.facts_json).get("time_budget_decision") is not None
+                        )
+                        for prior in prior_responses
+                    ):
+                        from meta_research.errors import DomainRejected
+
+                        raise DomainRejected(
+                            "resource.conflict",
+                            message="A conflicting decision was already recorded for this time extension request.",
+                            legacy_code="human_request_response_conflict",
+                        )
                 response_ref = (new_ref("human_response") if _delivery_row is None
                                 else _delivery_row.response_ref)
                 receipt_ref = new_ref("hc_receipt")

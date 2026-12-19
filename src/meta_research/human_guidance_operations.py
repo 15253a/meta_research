@@ -35,7 +35,18 @@ def reconcile_human_guidance(
         raise SemanticMcpError(error.code, error.details) from error
     if receipt is None:
         return {"status": "not_found", "effect_id": effect_id, "result": None}
+    if kind == "feedback":
+        return _minimal_feedback_result(receipt)
     return receipt
+
+
+def _minimal_feedback_result(receipt: dict[str, object]) -> dict[str, object]:
+    return {
+        "status": "accepted",
+        "delivery_ref": receipt["delivery_ref"],
+        "disposition": receipt["disposition"],
+        "goal_impact": receipt["goal_impact"],
+    }
 
 
 def human_guidance_operations(human_collaboration) -> tuple[SemanticOperation, ...]:
@@ -65,16 +76,18 @@ def human_guidance_operations(human_collaboration) -> tuple[SemanticOperation, .
         return _call(human_collaboration.read_operation_guidance, context, arguments, reconcile)
 
     def feedback(context, arguments, reconcile=False):
-        return _call(human_collaboration.feedback_operation_guidance, context, arguments, reconcile)
+        receipt = _call(human_collaboration.feedback_operation_guidance, context, arguments, reconcile)
+        return _minimal_feedback_result(receipt)
 
     return (
         SemanticOperation("human_guidance.read", "human_collaboration",
-            "List this operation's frozen guidance and applicability, or read an exact complete document. "
+            "List this operation's frozen guidance and applicability (summary_only, zero hashes), or read a byte page of the frozen guidance document. "
             "Background-only guidance remains readable and imposes no requirement on this work. "
             "List reads do not prove receipt or reading. For an exact read supply delivery_ref; "
             "reads are idempotent per delivery_ref and byte range when effect_id is omitted. "
-            "Follow pages to obtain the complete original when needed. "
-            "The full read also observes current goal_assessments; supply a fresh explicit effect_id "
+            "complete=true means this page reached the end of the document; full_read=true means cumulative read ranges cover the entire frozen document (skipping to the last page sets complete=true, full_read=false). "
+            "Visible M1/M2 materials are projected live on each read. "
+            "A full read also observes current goal_assessments; supply a fresh explicit effect_id "
             "when you need a new observation before explicitly resolving an undetermined assessment. "
             "Use effects.reconcile with operation_id='human_guidance.read' and effect_id if an acknowledgement is uncertain.",
             read, read_schema, {"type": "object"}, "effect", "effects.reconcile"),
@@ -90,6 +103,7 @@ def human_guidance_operations(human_collaboration) -> tuple[SemanticOperation, .
             "After a fresh full read, use resolves_receipts to name current undetermined assessment "
             "receipts and explicitly conclude none or requires_evolution. Real evolution obligations cannot be erased. "
             "goal_alignment_pending never means the goal was changed. "
+            "Returns compact {status, delivery_ref, disposition, goal_impact}. "
             "Use effects.reconcile with operation_id='human_guidance.feedback' and effect_id if an acknowledgement is uncertain.",
             feedback, feedback_schema, {"type": "object"}, "effect", "effects.reconcile"),
     )

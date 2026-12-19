@@ -138,9 +138,9 @@ def test_material_arrival_changes_full_representation_and_scope_stays_live(sourc
     changed = read(source, cache)
     assert changed["content_hash"] != original["content_hash"]
     assert changed == read(source, None)
-    assert changed["version_ref"] == version_ref
+    assert "version_ref" not in changed
     call = channel(runtime, quest)
-    args = {"source_ref": record["constraint_ref"], "version_ref": version_ref}
+    args = {"source_ref": record["constraint_ref"]}
     assert not call(**args).get("isError")
     assert call(**{**args, "version_ref": "wrong"}).get("isError")
     _scope(runtime, quest_ref=quest.quest_ref, run_ref=quest.quest_ref,

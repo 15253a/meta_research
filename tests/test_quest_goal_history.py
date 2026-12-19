@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -57,9 +58,11 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                 delivery_ref=delivery["delivery_ref"],
                 effect_id=f"history-read-{len(observed)}",
             )
-            cut = _tool(
+            view = _tool(
                 runtime, invocation.mcp_token, "research_graph.quest_goal.read"
-            )["operation_basis"]
+            )
+            assert "operation_basis" not in view
+            original_text = json.loads(exact["text"])["text"]
             assessments = [
                 {
                     "condition_ref": item["condition_ref"],
@@ -67,15 +70,15 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                     "superseding_delivery_ref": delivery["delivery_ref"],
                     "explanation": "The newer human direction removes the audit condition.",
                 }
-                for item in cut["conditions"]["enduring"]
+                for item in view["conditions"]["enduring"]
             ]
             clauses = (
                 [
                     {
                         "delivery_ref": delivery["delivery_ref"],
                         "start": 0,
-                        "end": len(exact["original_text"]),
-                        "text": exact["original_text"],
+                        "end": len(original_text),
+                        "text": original_text,
                         "meaning": "Keep an independent device audit throughout the Quest.",
                     }
                 ]
@@ -83,7 +86,7 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                 else []
             )
             decision = {
-                "expected_revision": cut["goal"]["goal_revision_ref"],
+                "expected_revision": view["current"]["goal_revision_ref"],
                 "cause": {
                     "kind": "human_guidance",
                     "delivery_ref": delivery["delivery_ref"],
@@ -95,7 +98,7 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                     ),
                 },
                 "criteria_review": "Review the criteria together with the changed condition.",
-                "judgment": exact["original_text"],
+                "judgment": original_text,
                 "conditions": {
                     "assessments": assessments,
                     "newly_identified": clauses,
@@ -107,7 +110,7 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                             "work_ref": item["work_ref"],
                             "reason": "The accepted work remains useful under its frozen contract.",
                         }
-                        for item in cut["work"]["items"]
+                        for item in view["work"]["active"]
                     ]
                 },
                 "following_direction": "Continue the useful comparison under the new direction.",
@@ -119,8 +122,9 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
                 effect_id=f"history-evolution-{len(observed)}",
                 decision=decision,
             )
+            runtime_cond = read_runtime_conditions(runtime.data_root.root, quest_ref)
             observed.append(
-                {"cut": cut, "decision": decision, "result": result, "delivery": exact}
+                {"view": view, "decision": decision, "result": result, "delivery": exact, "runtime_revision": runtime_cond["revision"]}
             )
             evidence = invoke(invocation)
             _signed_fixture_receipt(
@@ -137,7 +141,10 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
             mcp_base_url="http://127.0.0.1:8999",
         )
         assert first.status == "executed"
-        initial_runtime = observed[0]["cut"]["conditions"]["runtime_conditions"]
+        with runtime._database.read() as connection:
+            initial_runtime = read_runtime_conditions_in_transaction(
+                connection, quest_ref, revision=observed[0]["runtime_revision"]
+            )
         updated_runtime = save_runtime_conditions(
             runtime.data_root.root,
             quest_ref,
@@ -209,18 +216,15 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
         assert current["conditions"]["runtime_conditions"] == stored_runtime
         superseded, = current["conditions"]["enduring"]
         superseding_source = superseded["superseding_source"]
-        assert superseded == {
-            **condition,
-            "status": "human_superseded",
-            "superseding_source": {
-                "kind": "human_guidance",
-                "delivery_ref": observed[1]["decision"]["cause"]["delivery_ref"],
-                "guide_ref": observed[1]["delivery"]["guide_ref"],
-                "guidance_binding": observed[1]["delivery"]["binding"],
-                "original_text": "The independent device audit is no longer required.",
-                "created_at": superseding_source["created_at"],
-            },
-        }
+        superseding_row = runtime.owners.human_collaboration.query_active_guidance_bindings(
+            "quest:" + quest_ref
+        )[-1]
+        assert superseded["status"] == "human_superseded"
+        assert superseding_source["kind"] == "human_guidance"
+        assert superseding_source["delivery_ref"] == observed[1]["decision"]["cause"]["delivery_ref"]
+        assert superseding_source["original_text"] == "The independent device audit is no longer required."
+        assert superseding_source["guide_ref"]["constraint_ref"] == superseding_row["constraint_ref"]
+        assert superseding_source["guide_ref"]["revision"] == superseding_row["revision"]
         assert superseding_source["created_at"] > condition["source"]["created_at"]
         assert graph.query_quest_goal_view(quest_ref)["conditions"]["enduring"] == []
         assert current["conditions_review"] == {
@@ -238,7 +242,8 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
         for detail, operation in zip((earlier, current), observed, strict=True):
             revision_ref = detail["goal_revision_ref"]
             raw = graph.query_quest_goal_revision(revision_ref)
-            assert raw == operation["result"]["goal"]
+            assert raw["goal_revision_ref"] == operation["result"]["goal_revision_ref"]
+            assert raw["sequence"] == operation["result"]["sequence"]
             assert {key: detail[key] for key in raw} == raw
             exact = client.get(
                 f"/api/v1/quests/{quest_ref}/goal/revisions/{revision_ref}"
@@ -246,7 +251,7 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
             assert exact.status_code == 200, exact.text
             assert exact.json() == detail
         page = client.get(history_url, params={"offset": 1, "limit": 1}).json()
-        assert page == {"items": [earlier], "offset": 1, "next_offset": 2}
+        assert page == {"items": [earlier], "total": 3, "offset": 1, "limit": 1, "next_offset": 2}
         assert graph.query_quest_goal_revision_detail("quest_goal_revision_absent") is None
     finally:
         runtime.close()

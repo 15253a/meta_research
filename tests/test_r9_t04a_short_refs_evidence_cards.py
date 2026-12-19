@@ -1015,7 +1015,7 @@ def test_b1_resolve_quest_evidence_ref_all_categories_and_anti_oracle(tmp_path: 
             quest_a, goal_a_ref, research_graph=graph, research_memory=memory, human_collaboration=human
         )
         assert res_goal.entity_kind == "goal_revision"
-        assert res_goal.reader == {"operation_id": "research_graph.quest_goal.read", "arguments": {}}
+        assert res_goal.reader == {"operation_id": "research_graph.quest_goal.read", "arguments": {"goal_revision_ref": goal_a_ref}}
 
         # Also test hidden M1 + raw internal material:<64hex> -> byte-identical Anti-Oracle!
         internal_m1_ref = m_resp.json()["work_materials"][0]["references"][0]["reference_ref"]

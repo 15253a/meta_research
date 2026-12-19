@@ -48,7 +48,6 @@ _NOT_FOUND_OR_SCOPE_CODES = frozenset({
     "environment_quest_scope_invalid",
     "literature_not_found",
     "literature_quest_scope_invalid",
-    "material_not_visible",
     "material_reference_not_found",
     "quest_goal_revision_invalid",
     "quest_goal_revision_not_found",
@@ -768,7 +767,7 @@ def _resolve_human_response(
 def _resolve_guidance_delivery(connection, *, quest_ref: str, ref: str) -> ResolvedEvidenceRef | None:
     row = connection.execute(
         text(
-            "SELECT d.delivery_ref, d.constraint_ref, d.guidance_hash, s.quest_ref "
+            "SELECT d.delivery_ref, d.constraint_ref, d.revision, s.quest_ref "
             "FROM hc_guidance_deliveries d "
             "JOIN hc_guidance_snapshots s ON s.snapshot_ref = d.snapshot_ref "
             "WHERE d.delivery_ref = :ref AND s.quest_ref = :quest"
@@ -778,7 +777,7 @@ def _resolve_guidance_delivery(connection, *, quest_ref: str, ref: str) -> Resol
     if row is None:
         return None
     constraint_ref = str(row.constraint_ref)
-    guidance_hash = str(row.guidance_hash)
+    revision = int(row.revision)
     return ResolvedEvidenceRef(
         entity_kind="guidance_delivery",
         category="human_and_material",
@@ -790,10 +789,10 @@ def _resolve_guidance_delivery(connection, *, quest_ref: str, ref: str) -> Resol
             {
                 "entry_kind": "guidance",
                 "constraint_ref": constraint_ref,
-                "version_ref": guidance_hash,
+                "revision": revision,
             },
         ),
-        metadata={"constraint_ref": constraint_ref, "version_ref": guidance_hash},
+        metadata={"constraint_ref": constraint_ref, "revision": revision},
     )
 
 
@@ -816,8 +815,6 @@ def _resolve_human_request(
             req_doc = query_req(ref, quest_ref=quest_ref)
             if req_doc is None:
                 return None
-            from meta_research.human_research_context import _request_content_hash
-            args["version_ref"] = _request_content_hash(req_doc)
     return ResolvedEvidenceRef(
         entity_kind="human_request",
         category="human_and_material",
@@ -831,7 +828,7 @@ def _resolve_human_request(
 def _resolve_guidance_effect(connection, *, quest_ref: str, ref: str) -> ResolvedEvidenceRef | None:
     row = connection.execute(
         text(
-            "SELECT e.effect_key, d.constraint_ref, e.receipt_hash "
+            "SELECT e.effect_key, d.constraint_ref "
             "FROM hc_guidance_effects e "
             "JOIN hc_guidance_deliveries d ON d.delivery_ref = e.delivery_ref "
             "JOIN hc_guidance_snapshots s ON s.snapshot_ref = d.snapshot_ref "
@@ -853,10 +850,9 @@ def _resolve_guidance_effect(connection, *, quest_ref: str, ref: str) -> Resolve
                 "entry_kind": "treatments",
                 "constraint_ref": str(row.constraint_ref),
                 "treatment_ref": ref,
-                "version_ref": str(row.receipt_hash),
             },
         ),
-        metadata={"constraint_ref": str(row.constraint_ref), "version_ref": str(row.receipt_hash)},
+        metadata={"constraint_ref": str(row.constraint_ref)},
     )
 
 
@@ -871,7 +867,7 @@ def _resolve_goal_revision(connection, *, quest_ref: str, ref: str) -> ResolvedE
         canonical_ref=ref,
         internal_ref=ref,
         quest_ref=quest_ref,
-        reader=_canonical_reader("research_graph.quest_goal.read", {}),
+        reader=_canonical_reader("research_graph.quest_goal.read", {"goal_revision_ref": ref}),
         metadata={"sequence": binding.get("sequence", 0), "goal_revision_ref": ref},
     )
 

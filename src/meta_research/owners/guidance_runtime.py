@@ -14,14 +14,51 @@ from meta_research.provider_supervisor import provider_operation_ref
 
 class GuidanceRuntimeMixin:
     def root_human_response_events(self, scope: GuidanceRuntimeScope):
+        from meta_research.work_materials import quest_material_aliases
+
         verified = self._verify_root_agent_runtime_scope(**scope.as_dict(),
             allowed_statuses=frozenset({"admitted", "executed", "running", "suspended"}))
+        quest_ref = verified["quest_ref"]
         with self._database.read() as connection:
             effects = connection.execute(text(
                 "SELECT request_ref, effect_id, operation_binding_json, operation_binding_hash "
                 "FROM owner_human_request_open_effects WHERE issuer='agent_runtime' "
                 "AND waiter_ref=:waiter ORDER BY created_at, request_ref"
             ), {"waiter": "root_run:" + scope.run_ref}).all()
+            material_entries = (
+                quest_material_aliases(connection, quest_ref, visible_only=False)
+                if quest_ref
+                else []
+            )
+            hidden_refs = {
+                entry.reference_ref
+                for entry in material_entries
+                if not (entry.ready and entry.visible_to_agents)
+            }
+            visible_alias_by_ref = {
+                entry.reference_ref: entry.material_key
+                for entry in material_entries
+                if entry.ready and entry.visible_to_agents
+            }
+            hidden_paths: set[str] = set()
+            if hidden_refs:
+                hidden_rows = connection.execute(
+                    text(
+                        "SELECT r.reference_ref, r.selection_json "
+                        "FROM hc_work_material_references r "
+                        "WHERE r.visible_to_agents = 0"
+                    )
+                ).all()
+                for hrow in hidden_rows:
+                    if hrow.reference_ref not in hidden_refs:
+                        continue
+                    try:
+                        sel = decoded_object(hrow.selection_json)
+                    except (TypeError, ValueError):
+                        continue
+                    abs_path = sel.get("absolute_path")
+                    if isinstance(abs_path, str) and abs_path:
+                        hidden_paths.add(abs_path)
         events = []
         for effect in effects:
             binding = decoded_object(effect.operation_binding_json)
@@ -30,22 +67,67 @@ class GuidanceRuntimeMixin:
             if (binding.get("root_kind") != scope.root_kind
                     or binding.get("task_ref") != scope.run_ref
                     or binding.get("root_session_ref") != scope.root_session_ref
-                    or binding.get("quest_ref") != verified["quest_ref"]):
+                    or binding.get("quest_ref") != quest_ref):
                 continue
             request = self.query_human_request(effect.request_ref)
             if request is None or request.get("current") is not True:
                 continue
             for response in request["responses"]:
                 delivery = response.get("delivery")
+                projected_delivery = None
+                if isinstance(delivery, dict):
+                    projected_delivery = {}
+                    for name in ("reply_file", "uploaded_files", "linked_locators", "work_materials"):
+                        if name not in delivery:
+                            continue
+                        if name == "work_materials":
+                            raw_wm = delivery.get(name)
+                            if isinstance(raw_wm, list):
+                                visible_wm = []
+                                for item in raw_wm:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    ref = str(item.get("reference_ref") or "")
+                                    alias = visible_alias_by_ref.get(ref)
+                                    if alias is None:
+                                        continue
+                                    visible_wm.append({"reference_ref": alias, "material_key": alias})
+                                if visible_wm:
+                                    projected_delivery[name] = visible_wm
+                        elif name == "linked_locators":
+                            raw_links = delivery.get(name)
+                            if isinstance(raw_links, list):
+                                kept_links = [
+                                    item for item in raw_links
+                                    if not (isinstance(item, dict) and item.get("locator") in hidden_paths)
+                                ]
+                                if kept_links:
+                                    projected_delivery[name] = kept_links
+                        elif name == "uploaded_files":
+                            raw_uploads = delivery.get(name)
+                            if isinstance(raw_uploads, list):
+                                kept_uploads = [
+                                    item for item in raw_uploads
+                                    if not (
+                                        isinstance(item, dict)
+                                        and isinstance(item.get("path"), str)
+                                        and any(
+                                            hp.endswith("/" + item["path"]) or hp == item["path"]
+                                            for hp in hidden_paths
+                                        )
+                                    )
+                                ]
+                                if kept_uploads:
+                                    projected_delivery[name] = kept_uploads
+                        else:
+                            projected_delivery[name] = delivery[name]
                 events.append({
                     "kind": "human_request_response", "request_ref": effect.request_ref,
                     "response_ref": response["response_ref"], "effect_id": effect.effect_id,
                     "prepared_at": response["created_at"],
                     "decision": response["decision"], "note": response["note"],
                     "facts": response["facts"],
-                    **({"delivery": {name: delivery[name] for name in
-                        ("reply_file", "uploaded_files", "linked_locators", "work_materials") if name in delivery}}
-                       if isinstance(delivery, dict) else {}),
+                    **({"delivery": projected_delivery} if projected_delivery else {}),
                 })
         return events
 
