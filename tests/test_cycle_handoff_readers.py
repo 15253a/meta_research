@@ -14,7 +14,7 @@ from meta_research.semantic_mcp import SemanticMcpError
 from meta_research.semantic_owner_gateway import _dataset_read, _formal_results_read, _formal_result_by_ref_read
 from meta_research.stage_context_access import read_stage_context
 from meta_research.target_run_finalizer import TargetRunFinalizer
-from test_research_datasets import _dataset, _version, _asset
+from test_research_datasets import _dataset, _asset
 from test_target_root_finalizer import _root_finalizer_fixture, _EvidenceReader, _current_bundle_runtime
 from test_target_launch_admission import _ready_launch
 
@@ -43,22 +43,25 @@ def test_dataset_discovery_returns_callable_pinned_readers(tmp_path):
         asset = _asset(runtime, content="原行 λ=0.1; missing value retained".encode())
         graph.accept_asset_role(binding=asset, role="evidence", quest_ref=question.quest_ref,
             idempotency_key="origin")
-        dataset = _dataset(graph)
-        version = _version(graph, dataset, asset)
-        graph.reference_dataset(dataset_version_ref=version["dataset_version_ref"],
+        dataset = _dataset(graph, binding=asset, quest_ref=question.quest_ref)
+        graph.reference_dataset(dataset_ref=dataset["dataset_ref"],
             question_ref=question.question_ref, purpose="Retain original missingness", idempotency_key="use")
         agent, context, state, content = _authorized_reader(runtime, question.quest_ref)
         result = _dataset_read(graph, agent, context,
-            {"dataset_version_ref": version["dataset_version_ref"]}, page=False)["result"]
+            {"dataset_ref": dataset["dataset_ref"]}, page=False)["result"]
         selection_reader, = result["selection_readers"]
         reader_args = {"source_ref": selection_reader["reader"]["arguments"]["source_ref"], "version_ref": selection_reader["reader"]["arguments"]["version_ref"]}
         assert content.handler(context, reader_args)["text"] == "原行 λ=0.1; missing value retained"
         newer = _asset(runtime, content=b"Changed later observation", key="new-version", asset_ref=asset.asset_ref)
         assert newer.version_ref != reader_args["version_ref"]
         assert content.handler(context, reader_args)["text"] == "原行 λ=0.1; missing value retained"
-        assert graph.query_dataset_version(version["dataset_version_ref"]) == version
-        page = _dataset_read(graph, agent, context, {"dataset_ref": dataset["dataset_ref"]}, page=True)
+        assert graph.query_dataset(dataset["dataset_ref"])["dataset_ref"] == dataset["dataset_ref"]
+        page = _dataset_read(graph, agent, context, {"query": "Qualitative"}, page=True)
         assert page["items"][0]["selection_readers"] == [selection_reader]
+        assert page["items"][0]["reader"] == {
+            "operation_id": "research_graph.datasets.read",
+            "arguments": {"dataset_ref": dataset["dataset_ref"]},
+        }
         with pytest.raises(SemanticMcpError, match="content_version_unbound"):
             content.handler(context, {**reader_args, "version_ref": "asset_version_wrong"})
         context.fence_ref = "old-fence"

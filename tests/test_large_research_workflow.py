@@ -97,17 +97,15 @@ def test_bundle_completed_large_dataset_and_report_feed_dependent_target(tmp_pat
         assert data.binding.version_ref not in {item["version_ref"] for item in fact["evaluation_artifacts"]}
         assert runtime.owners.research_memory.materialize_asset(report.binding.version_ref).content.startswith(b"# Material inspection")
         dataset = graph_owner.register_dataset(semantic_key="workflow:collected-observations",
-            name="Collected observations", meaning="The retained collection produced by this execution.",
-            idempotency_key="workflow-dataset")
-        dataset_version = graph_owner.register_dataset_version(dataset_ref=dataset["dataset_ref"],
-            version_label="collection-v1", meaning="Exact retained collection including its empty partition.",
-            selections=[{"asset_binding": data.binding.as_dict(), "path": None}], idempotency_key="workflow-dataset-version")
+            name="Collected observations", meaning="Exact retained collection including its empty partition.",
+            selections=[{"version_ref": data.binding.version_ref, "path": None}],
+            quest_ref=graph.quest_ref, idempotency_key="workflow-dataset")
         question, = graph_owner.query_question_tree(quest_ref=graph.quest_ref)
-        reference = graph_owner.reference_dataset(dataset_version_ref=dataset_version["dataset_version_ref"],
+        reference = graph_owner.reference_dataset(dataset_ref=dataset["dataset_ref"],
             question_ref=question.question_ref, purpose="Data produced by the collection execution",
             research_ref=fact["variant_run_ref"], idempotency_key="workflow-dataset-production")
         assert reference["research_ref"] == fact["variant_run_ref"]
-        assert graph_owner.query_dataset_version(dataset_version["dataset_version_ref"])["asset_bindings"] == [data.binding.as_dict()]
+        assert graph_owner.query_dataset(dataset["dataset_ref"])["asset_bindings"] == [data.binding.as_dict()]
         assert finalizer.finalize(handle=handle, evidence=evidence) == completed
 
         commit, = graph_owner.query_target_commits(graph.graph_ref)

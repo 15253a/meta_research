@@ -44,6 +44,10 @@ def _selection(binding, path):
     return {"asset_binding": binding.as_dict(), "path": path}
 
 
+def _sel_input(binding, path):
+    return {"version_ref": binding.version_ref, "path": path}
+
+
 @pytest.mark.parametrize("path,kind", [("one", "directory"), ("one/source.py", "file"), ("empty", "directory")])
 def test_environment_registers_reads_and_retains_one_selected_parent_after_workspace_deleted(runtime, tmp_path, path, kind):
     graph, memory = runtime.owners.research_graph, runtime.owners.research_memory
@@ -51,10 +55,13 @@ def test_environment_registers_reads_and_retains_one_selected_parent_after_works
     directory, binding = _parent(runtime, tmp_path)
     graph.accept_asset_role(binding=binding, role="evidence", quest_ref=quest.quest_ref, idempotency_key="origin")
     selection = _selection(binding, path)
-    environment = _environment(graph, quest_ref=quest.quest_ref, selections=[selection, selection])
+    sel_input = _sel_input(binding, path)
+    environment = _environment(graph, quest_ref=quest.quest_ref, selections=[sel_input, sel_input])
     assert environment["selections"] == [selection]
     assert environment["asset_bindings"] == [binding.as_dict()]
-    assert graph.query_environment(environment["environment_ref"]) == environment
+    read_back = graph.query_environment(environment["environment_ref"])
+    assert read_back["derived"] == [] and read_back["derived_count"] == 0 and read_back["reference_count"] == 0
+    assert {k: v for k, v in read_back.items() if k not in {"derived", "derived_count", "reference_count"}} == environment
     assert graph.resolve_resource_selection(content_selection_ref(selection), quest_ref=quest.quest_ref).as_dict() == selection
     shutil.rmtree(directory)
     page = read_content(graph, memory, quest_ref=quest.quest_ref,
@@ -86,7 +93,7 @@ def test_two_child_selections_have_distinct_exact_readers_and_no_implicit_parent
     _, binding = _parent(runtime, tmp_path)
     graph.accept_asset_role(binding=binding, role="evidence", quest_ref=quest.quest_ref, idempotency_key="origin")
     environment = _environment(graph, quest_ref=quest.quest_ref,
-        selections=[_selection(binding, "one"), _selection(binding, "two")])
+        selections=[_sel_input(binding, "one"), _sel_input(binding, "two")])
     page = read_content(graph, memory, quest_ref=quest.quest_ref,
         source_ref=environment["environment_ref"], version_ref=binding.version_ref)
     assert page["kind"] == "selections"
@@ -107,7 +114,7 @@ def test_invalid_selection_creates_no_resource_or_dependency(runtime, tmp_path):
     _, binding = _parent(runtime, tmp_path)
     for path in ("missing", "one/../two", "/one"):
         with pytest.raises(OwnerConflict):
-            _environment(graph, key=path, selections=[_selection(binding, path)])
+            _environment(graph, key=path, selections=[_sel_input(binding, path)])
     with runtime._database.read() as connection:
         assert connection.execute(text("SELECT count(*) FROM rg_environments")).scalar_one() == 0
         assert connection.execute(text("SELECT count(*) FROM rg_environment_assets")).scalar_one() == 0
@@ -119,16 +126,15 @@ def test_dataset_and_environment_use_the_same_selected_content(runtime, tmp_path
     quest = _quest(runtime, "shared-resource")
     _, binding = _parent(runtime, tmp_path)
     graph.accept_asset_role(binding=binding, role="evidence", quest_ref=quest.quest_ref, idempotency_key="origin")
-    selections = [_selection(binding, "one")]
-    version = graph.register_dataset_version(dataset_ref=_dataset(graph)["dataset_ref"],
-        version_label="selected", meaning="The selected observations", selections=selections,
-        idempotency_key="dataset-selection")
-    graph.reference_dataset(dataset_version_ref=version["dataset_version_ref"],
+    selections = [_sel_input(binding, "one")]
+    dataset = _dataset(graph, "dataset-selection", binding=binding, quest_ref=quest.quest_ref,
+        selections=selections, meaning="The selected observations")
+    graph.reference_dataset(dataset_ref=dataset["dataset_ref"],
         question_ref=quest.question_ref, idempotency_key="adopt")
     environment = _environment(graph, quest_ref=quest.quest_ref, selections=selections)
-    assert version["asset_bindings"] == environment["asset_bindings"] == [binding.as_dict()]
-    assert version["selection_readers"][0]["selection_ref"] == environment["selection_readers"][0]["selection_ref"]
-    for source in (version["dataset_version_ref"], environment["environment_ref"]):
+    assert dataset["asset_bindings"] == environment["asset_bindings"] == [binding.as_dict()]
+    assert dataset["selection_readers"][0]["selection_ref"] == environment["selection_readers"][0]["selection_ref"]
+    for source in (dataset["dataset_ref"], environment["environment_ref"]):
         result = read_content(graph, memory, quest_ref=quest.quest_ref, source_ref=source,
             version_ref=binding.version_ref, entry_path="source.py")
         assert result["text"] == "first selected content"
@@ -138,10 +144,12 @@ def test_whole_asset_registration_uses_the_same_selection_contract(runtime):
     from test_research_datasets import _asset
     graph = runtime.owners.research_graph
     binding = _asset(runtime)
-    environment = _environment(graph, selections=[_selection(binding, None)])
+    environment = _environment(graph, selections=[_sel_input(binding, None)])
     assert environment["selections"] == [_selection(binding, None)]
     assert environment["selection_readers"][0]["reader"]["arguments"]["selection_path"] is None
-    assert graph.query_environment(environment["environment_ref"]) == environment
+    read_back = graph.query_environment(environment["environment_ref"])
+    assert read_back["derived"] == [] and read_back["derived_count"] == 0 and read_back["reference_count"] == 0
+    assert {k: v for k, v in read_back.items() if k not in {"derived", "derived_count", "reference_count"}} == environment
 
 
 def test_selection_lookup_does_not_read_unrelated_corrupt_resources(runtime, tmp_path):
@@ -150,19 +158,18 @@ def test_selection_lookup_does_not_read_unrelated_corrupt_resources(runtime, tmp
     _, binding = _parent(runtime, tmp_path)
     graph.accept_asset_role(binding=binding, role="evidence", quest_ref=quest.quest_ref, idempotency_key="origin")
     selected = _selection(binding, "one")
-    environment = _environment(graph, key="selected", quest_ref=quest.quest_ref, selections=[selected])
+    environment = _environment(graph, key="selected", quest_ref=quest.quest_ref, selections=[_sel_input(binding, "one")])
     unrelated = _environment(graph, key="unrelated", quest_ref=quest.quest_ref,
-        selections=[_selection(binding, "two")])
-    version = graph.register_dataset_version(dataset_ref=_dataset(graph)["dataset_ref"],
-        version_label="unrelated", meaning="Other selected data", selections=[_selection(binding, "empty")],
-        idempotency_key="unrelated-dataset")
-    graph.reference_dataset(dataset_version_ref=version["dataset_version_ref"],
+        selections=[_sel_input(binding, "two")])
+    dataset = _dataset(graph, "unrelated-dataset", binding=binding, quest_ref=quest.quest_ref,
+        meaning="Other selected data", selections=[_sel_input(binding, "empty")])
+    graph.reference_dataset(dataset_ref=dataset["dataset_ref"],
         question_ref=quest.question_ref, idempotency_key="adopt-unrelated")
     with runtime._database.write() as connection:
         connection.execute(text("UPDATE rg_environments SET payload_json='{}' WHERE environment_ref=:ref"),
             {"ref": unrelated["environment_ref"]})
-        connection.execute(text("UPDATE rg_dataset_versions SET payload_json='{}' WHERE dataset_version_ref=:ref"),
-            {"ref": version["dataset_version_ref"]})
+        connection.execute(text("UPDATE rg_datasets SET payload_json='{}' WHERE dataset_ref=:ref"),
+            {"ref": dataset["dataset_ref"]})
     assert graph.resolve_resource_selection(content_selection_ref(selected),
         quest_ref=quest.quest_ref).as_dict() == selected
     assert graph.resolve_resource_selection(content_selection_ref(_selection(binding, None)),
@@ -182,7 +189,7 @@ def test_sibling_selections_authenticate_parent_once_per_resource_operation(runt
     import meta_research.owners.research_memory as rm
     graph = runtime.owners.research_graph
     _, binding = _parent(runtime, tmp_path)
-    selections = [_selection(binding, "one"), _selection(binding, "two/source.py")]
+    selections = [_sel_input(binding, "one"), _sel_input(binding, "two/source.py")]
     verify_metadata = rm._verify_asset_metadata
     checks = []
 
@@ -196,34 +203,34 @@ def test_sibling_selections_authenticate_parent_once_per_resource_operation(runt
         record = _environment(graph, selections=selections)
         reader, ref = graph.query_environment, record["environment_ref"]
     else:
-        record = graph.register_dataset_version(dataset_ref=_dataset(graph)["dataset_ref"],
-            version_label="siblings", meaning="Two scopes in one parent", selections=selections,
-            idempotency_key="siblings")
-        reader, ref = graph.query_dataset_version, record["dataset_version_ref"]
+        record = _dataset(graph, "siblings", binding=binding,
+            meaning="Two scopes in one parent", selections=selections)
+        reader, ref = graph.query_dataset, record["dataset_ref"]
     assert checks == [binding.version_ref]
     checks.clear()
-    assert reader(ref) == record
+    read_back = reader(ref)
+    assert read_back["derived"] == [] and read_back["derived_count"] == 0 and read_back["reference_count"] == 0
+    assert {k: v for k, v in read_back.items() if k not in {"derived", "derived_count", "reference_count"}} == record
     assert checks == [binding.version_ref]
 
     # The second scope is still checked when its parent was already verified.
     with pytest.raises(OwnerConflict, match="content_selection_not_found"):
         _environment(graph, key="invalid-second-scope",
-            selections=[_selection(binding, "one"), _selection(binding, "zz-missing")])
+            selections=[_sel_input(binding, "one"), _sel_input(binding, "zz-missing")])
 
 
 def test_new_resource_registration_still_checks_current_parent_bytes(runtime, tmp_path):
     from meta_research.owners.research_memory import _managed_object_candidate
     graph, memory = runtime.owners.research_graph, runtime.owners.research_memory
     _, binding = _parent(runtime, tmp_path)
-    selections = [_selection(binding, "one")]
+    selections = [_sel_input(binding, "one")]
     _, _, _, manifest = memory._receipt_verifier._asset_export_source(binding.version_ref)
     sibling = next(entry for entry in manifest["entries"] if entry["path"] == "two/source.py")
     _managed_object_candidate(memory._object_store, sibling["object_path"]).write_bytes(b"corrupt sibling")
     with pytest.raises(OwnerConflict, match="asset_custody_unavailable"):
         _environment(graph, selections=selections)
     with pytest.raises(OwnerConflict, match="asset_custody_unavailable"):
-        graph.register_dataset_version(dataset_ref=_dataset(graph)["dataset_ref"],
-            version_label="corrupt-parent", meaning="Must retain a complete usable parent",
-            selections=selections, idempotency_key="corrupt-dataset")
+        _dataset(graph, "corrupt-dataset", binding=binding,
+            meaning="Must retain a complete usable parent", selections=selections)
     with runtime._database.read() as connection:
         assert connection.execute(text("SELECT count(*) FROM rg_resource_selections")).scalar_one() == 0

@@ -169,9 +169,7 @@ _RESEARCH_GRAPH_READ_OPERATION_IDS: tuple[str, ...] = (
 _RESEARCH_GRAPH_WRITE_OPERATION_IDS: tuple[str, ...] = (
     "research_memory.assets.intake",
     "research_graph.datasets.register",
-    "research_graph.datasets.register_version",
     "research_graph.datasets.reference",
-    "research_graph.datasets.derive",
     "research_graph.environments.register",
     "research_graph.environments.reference",
     "research_graph.literature.register",

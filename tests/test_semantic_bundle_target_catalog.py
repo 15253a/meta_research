@@ -664,7 +664,7 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
         "assistant.content.generate",
         "deepfetch_source_action",
         *("research_memory.assets." + action for action in ("page", "lifecycle", "intake")),
-        *("research_graph.datasets." + action for action in ("register", "register_version", "reference", "derive")),
+        *("research_graph.datasets." + action for action in ("register", "reference")),
         *("research_graph.literature." + action for action in ("read", "register", "reference")),
         *("research_graph.environments." + action for action in ("page", "read", "register", "reference")),
     }
@@ -672,10 +672,6 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
         "research_graph.literature.register": (("metadata",), ("asset_bindings", "items")),
         "research_graph.literature.reference": (("reading_bindings", "items"),),
         "research_graph.datasets.register": (("metadata",),),
-        "research_graph.datasets.register_version": (
-            ("metadata",),
-            ("selections", "items", "asset_binding"),
-        ),
         "research_graph.environments.register": (
             ("metadata",),
             ("selections", "items", "asset_binding"),

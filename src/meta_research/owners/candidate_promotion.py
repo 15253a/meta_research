@@ -21,6 +21,7 @@ from sqlalchemy import text
 from meta_research.dataset_contract import dataset_asset_binding, dataset_metadata, dataset_text
 from meta_research.owners.asset_lifecycle import assert_asset_usable
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
+from meta_research.owners.resource_snapshots import normalize_source_refs, raise_invalid_source_ref
 from meta_research.resource_selections import resource_selections, verify_resource_selections
 from meta_research.target_result_summary import assign_candidate_short_ids
 
@@ -432,12 +433,39 @@ class ResearchCandidatePromotionMixin:
                         artifact_path = str(entry.get("artifact_path") or "")
                         name = dataset_text(entry.get("name"), "name")
                         purpose = dataset_text(entry.get("purpose"), "meaning")
+                        raw_sk = entry.get("semantic_key")
                         sk = dataset_text(
-                            _normalized_candidate_semantic_key(kind_name, name, artifact_path),
+                            raw_sk.strip()
+                            if isinstance(raw_sk, str) and raw_sk.strip()
+                            else _normalized_candidate_semantic_key(kind_name, name, artifact_path),
                             "semantic_key",
+                        )
+                        raw_processing = entry.get("processing")
+                        processing = dataset_text(
+                            raw_processing if isinstance(raw_processing, str) else "",
+                            "processing",
+                            optional=True,
+                        )
+                        source_field = (
+                            "source_dataset_refs"
+                            if kind_name == "dataset"
+                            else "source_environment_refs"
+                        )
+                        source_prefix = "dataset_" if kind_name == "dataset" else "environment_"
+                        source_refs = normalize_source_refs(
+                            entry.get(source_field),
+                            field=source_field,
+                            prefix=source_prefix,
                         )
                         norm_sels, norm_bindings = resource_selections([entry["selection"]])
                         norm_sel_dicts = [item.as_dict() for item in norm_sels]
+                        selection_inputs = [
+                            {
+                                "version_ref": item.asset_binding.version_ref,
+                                "path": item.path,
+                            }
+                            for item in norm_sels
+                        ]
                         norm_binding_dicts = [
                             item.as_dict() for item in sorted(norm_bindings, key=lambda b: b.version_ref)
                         ]
@@ -449,6 +477,23 @@ class ResearchCandidatePromotionMixin:
                         )
                         for b in norm_binding_dicts:
                             self.verify_asset_quest_scope(b["version_ref"], quest_ref=quest_ref)
+                        for src_ref in source_refs:
+                            try:
+                                parent = (
+                                    self.query_dataset(src_ref, quest_ref=quest_ref, include_lineage_views=False)
+                                    if kind_name == "dataset"
+                                    else self.query_environment(src_ref, quest_ref=quest_ref, include_lineage_views=False)
+                                )
+                            except OwnerConflict as error:
+                                if error.code in {
+                                    "dataset_quest_scope_invalid",
+                                    "environment_quest_scope_invalid",
+                                    "asset_quest_scope_invalid",
+                                }:
+                                    raise_invalid_source_ref(source_field)
+                                raise
+                            if parent is None:
+                                raise_invalid_source_ref(source_field)
                         if kind_name == "dataset":
                             with self._database.read() as connection:
                                 for b in norm_binding_dicts:
@@ -474,7 +519,10 @@ class ResearchCandidatePromotionMixin:
                                     "name": name,
                                     "purpose": purpose,
                                     "semantic_key": sk,
+                                    "processing": processing,
+                                    "source_refs": source_refs,
                                     "normalized_sel_dicts": norm_sel_dicts,
+                                    "selection_inputs": selection_inputs,
                                     "env_source": env_source,
                                 },
                             )
@@ -613,7 +661,6 @@ class ResearchCandidatePromotionMixin:
 
             promoted: list[dict[str, object]] = []
             dataset_refs: list[str] = []
-            dataset_version_refs: list[str] = []
             environment_refs: list[str] = []
             literature_refs: list[str] = []
 
@@ -623,11 +670,13 @@ class ResearchCandidatePromotionMixin:
                     name = str(pre["name"])
                     purpose = str(pre["purpose"])
                     sk = str(pre["semantic_key"])
+                    processing = str(pre["processing"])
+                    source_refs = list(pre["source_refs"])
                     normalized_sel_dicts = pre["normalized_sel_dicts"]
-                    selection = cand["selection"]
+                    selection_inputs = list(pre["selection_inputs"])
 
-                    # Recover own dataset creation vs pre-existing parent reuse deterministically.
                     ds_reg_key = sub_key(cid, "ds-reg")
+                    matched_ds_ref: str | None = None
                     with self._database.read() as connection:
                         own_ds_cmd = connection.execute(
                             text(
@@ -636,103 +685,61 @@ class ResearchCandidatePromotionMixin:
                             ),
                             {"key": ds_reg_key},
                         ).first()
-                        parent_row = (
-                            None
+                        ds_rows = (
+                            ()
                             if own_ds_cmd is not None
                             else connection.execute(
                                 text(
-                                    "SELECT dataset_ref FROM rg_datasets "
+                                    "SELECT dataset_ref, payload_json FROM rg_datasets "
                                     "WHERE semantic_key = :sk AND origin_quest_ref = :quest "
-                                    "ORDER BY accepted_at ASC, dataset_ref ASC LIMIT 1"
+                                    "ORDER BY accepted_at ASC, dataset_ref ASC"
                                 ),
                                 {"sk": sk, "quest": quest_ref},
-                            ).first()
+                            ).all()
                         )
                     if own_ds_cmd is not None:
                         dataset_ref = str(own_ds_cmd.result_ref)
-                        reused_parent = False
-                    elif parent_row is not None:
-                        dataset_ref = str(parent_row.dataset_ref)
-                        reused_parent = True
+                        reused_ds = False
                     else:
-                        reg_ds = self.register_dataset(
-                            semantic_key=sk,
-                            name=name,
-                            meaning=purpose,
-                            metadata={
-                                "origin": "target_candidate_promote",
-                                "commit_ref": commit_ref,
-                                "target_ref": target_ref,
-                                "artifact_path": artifact_path,
-                            },
-                            notes=normalized_notes,
-                            quest_ref=quest_ref,
-                            idempotency_key=ds_reg_key,
-                            effect_scope=effect_scope,
-                        )
-                        dataset_ref = str(reg_ds["dataset_ref"])
-                        reused_parent = False
-
-                    ds_ver_key = sub_key(cid, "ds-ver")
-                    matched_version_ref: str | None = None
-                    with self._database.read() as connection:
-                        own_ver_cmd = connection.execute(
-                            text(
-                                "SELECT result_ref FROM rg_dataset_commands "
-                                "WHERE idempotency_key = :key AND operation = 'register_version'"
-                            ),
-                            {"key": ds_ver_key},
-                        ).first()
-                        ver_rows = (
-                            ()
-                            if own_ver_cmd is not None
-                            else connection.execute(
-                                text(
-                                    "SELECT dataset_version_ref, payload_json FROM rg_dataset_versions "
-                                    "WHERE dataset_ref = :ds AND origin_quest_ref = :quest "
-                                    "ORDER BY accepted_at ASC, dataset_version_ref ASC"
-                                ),
-                                {"ds": dataset_ref, "quest": quest_ref},
-                            ).all()
-                        )
-                    if own_ver_cmd is not None:
-                        matched_version_ref = str(own_ver_cmd.result_ref)
-                    else:
-                        for vrow in ver_rows:
+                        for drow in ds_rows:
                             try:
-                                vpayload = json.loads(str(vrow.payload_json))
+                                dpayload = json.loads(str(drow.payload_json))
                             except (TypeError, ValueError):
                                 continue
-                            if vpayload.get("selections") == normalized_sel_dicts:
-                                matched_version_ref = str(vrow.dataset_version_ref)
+                            if (
+                                dpayload.get("selections") == normalized_sel_dicts
+                                and sorted(dpayload.get("source_dataset_refs") or ()) == source_refs
+                            ):
+                                matched_ds_ref = str(drow.dataset_ref)
                                 break
 
-                    if matched_version_ref is not None:
-                        dataset_version_ref = matched_version_ref
-                    else:
-                        version_label = "v-" + canonical_hash(
-                            {"commit_ref": commit_ref, "selections": normalized_sel_dicts}
-                        )[:16]
-                        reg_ver = self.register_dataset_version(
-                            dataset_ref=dataset_ref,
-                            version_label=version_label,
-                            meaning=purpose,
-                            selections=[selection],
-                            metadata={
-                                "origin": "target_candidate_promote",
-                                "commit_ref": commit_ref,
-                                "target_ref": target_ref,
-                                "artifact_path": artifact_path,
-                            },
-                            notes=normalized_notes,
-                            quest_ref=quest_ref,
-                            idempotency_key=ds_ver_key,
-                            effect_scope=effect_scope,
-                        )
-                        dataset_version_ref = str(reg_ver["dataset_version_ref"])
+                        if matched_ds_ref is not None:
+                            dataset_ref = matched_ds_ref
+                            reused_ds = True
+                        else:
+                            reg_ds = self.register_dataset(
+                                semantic_key=sk,
+                                name=name,
+                                meaning=purpose,
+                                selections=selection_inputs,
+                                source_dataset_refs=source_refs,
+                                processing=processing,
+                                metadata={
+                                    "origin": "target_candidate_promote",
+                                    "commit_ref": commit_ref,
+                                    "target_ref": target_ref,
+                                    "artifact_path": artifact_path,
+                                },
+                                notes=normalized_notes,
+                                quest_ref=quest_ref,
+                                idempotency_key=ds_reg_key,
+                                effect_scope=effect_scope,
+                            )
+                            dataset_ref = str(reg_ds["dataset_ref"])
+                            reused_ds = False
 
                     ref_ds = self.reference_dataset(
-                        dataset_version_ref=dataset_version_ref,
+                        dataset_ref=dataset_ref,
                         question_ref=question_ref,
                         purpose=purpose,
                         research_ref=commit_ref,
@@ -743,17 +750,14 @@ class ResearchCandidatePromotionMixin:
                     dataset_reference_ref = str(ref_ds["dataset_reference_ref"])
                     if dataset_ref not in dataset_refs:
                         dataset_refs.append(dataset_ref)
-                    if dataset_version_ref not in dataset_version_refs:
-                        dataset_version_refs.append(dataset_version_ref)
                     promoted.append(
                         {
                             "candidate_id": cid,
                             "kind": "dataset",
                             "semantic_key": sk,
                             "dataset_ref": dataset_ref,
-                            "dataset_version_ref": dataset_version_ref,
                             "dataset_reference_ref": dataset_reference_ref,
-                            "reused_parent_dataset": reused_parent,
+                            "reused_dataset": reused_ds,
                         }
                     )
 
@@ -762,13 +766,14 @@ class ResearchCandidatePromotionMixin:
                     name = str(pre["name"])
                     purpose = str(pre["purpose"])
                     sk = str(pre["semantic_key"])
+                    processing = str(pre["processing"])
+                    source_refs = list(pre["source_refs"])
                     normalized_sel_dicts = pre["normalized_sel_dicts"]
+                    selection_inputs = list(pre["selection_inputs"])
                     env_source = str(pre["env_source"])
-                    selection = cand["selection"]
 
                     env_reg_key = sub_key(cid, "env-reg")
                     matched_env_ref: str | None = None
-                    prior_env_ref: str | None = None
                     with self._database.read() as connection:
                         own_env_cmd = connection.execute(
                             text(
@@ -794,12 +799,14 @@ class ResearchCandidatePromotionMixin:
                         reused_env = False
                     else:
                         for erow in env_rows:
-                            prior_env_ref = str(erow.environment_ref)
                             try:
                                 epayload = json.loads(str(erow.payload_json))
                             except (TypeError, ValueError):
                                 continue
-                            if epayload.get("selections") == normalized_sel_dicts:
+                            if (
+                                epayload.get("selections") == normalized_sel_dicts
+                                and sorted(epayload.get("source_environment_refs") or ()) == source_refs
+                            ):
                                 matched_env_ref = str(erow.environment_ref)
                                 break
 
@@ -812,7 +819,9 @@ class ResearchCandidatePromotionMixin:
                                 name=name,
                                 meaning=purpose,
                                 source=env_source,
-                                selections=[selection],
+                                selections=selection_inputs,
+                                source_environment_refs=source_refs,
+                                processing=processing,
                                 metadata={
                                     "origin": "target_candidate_promote",
                                     "commit_ref": commit_ref,
@@ -820,7 +829,6 @@ class ResearchCandidatePromotionMixin:
                                     "artifact_path": artifact_path,
                                 },
                                 notes=normalized_notes,
-                                source_environment_ref=prior_env_ref,
                                 quest_ref=quest_ref,
                                 idempotency_key=env_reg_key,
                                 effect_scope=effect_scope,
@@ -908,7 +916,6 @@ class ResearchCandidatePromotionMixin:
                 "target_ref": target_ref,
                 "promoted": promoted,
                 "dataset_refs": dataset_refs,
-                "dataset_version_refs": dataset_version_refs,
                 "environment_refs": environment_refs,
                 "literature_refs": literature_refs,
             }

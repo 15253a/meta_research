@@ -62,9 +62,7 @@ ROOT_AGENT_DATASET_OPERATION_IDS = (
     "research_graph.datasets.page",
     "research_graph.datasets.read",
     "research_graph.datasets.register",
-    "research_graph.datasets.register_version",
     "research_graph.datasets.reference",
-    "research_graph.datasets.derive",
 )
 ROOT_AGENT_ENVIRONMENT_OPERATION_IDS = (
     "research_graph.environments.page",

@@ -105,8 +105,19 @@ def test_04b_page_envelope_qrev_unbound_to_limit_and_no_result_state(tmp_path):
     try:
         quest_ref, _ = _accept_root_question(runtime, "q1")
         for i in range(4):
+            a_bind = runtime.owners.research_memory.submit_asset_intake(
+                AssetIntakeRequest(
+                    source_kind="text", custody_mode="managed", display_name=f"ds-{i}.txt",
+                    content=f"ds content {i}".encode(), media_type="text/plain",
+                ),
+                idempotency_key=f"ds-asset-{i}",
+            ).asset.as_binding()
+            runtime.owners.research_graph.accept_asset_role(
+                binding=a_bind, role="evidence", quest_ref=quest_ref, idempotency_key=f"ds-role-{i}",
+            )
             runtime.owners.research_graph.register_dataset(
                 semantic_key=f"ds-{i}", name=f"Dataset {i}", meaning=f"Dataset meaning {i}",
+                selections=[{"version_ref": a_bind.version_ref, "path": None}],
                 quest_ref=quest_ref, idempotency_key=f"ds-{i}",
             )
         from meta_research.research_content import discover_questions
@@ -389,65 +400,64 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
             idempotency_key="corpus-managed",
         ).asset.as_binding()
         graph.accept_asset_role(binding=managed_parent, role="evidence", quest_ref=quest_ref, idempotency_key="role-m")
-        ds = graph.register_dataset(semantic_key="study:dl", name="Sel DL", meaning="Selection download", metadata={}, notes="", quest_ref=quest_ref, idempotency_key="ds-dl")
-        dv_sel = graph.register_dataset_version(
-            dataset_ref=ds["dataset_ref"],
-            version_label="v-train",
+        dv_sel = graph.register_dataset(
+            semantic_key="study:dl-train",
+            name="v-train",
             meaning="Only train subdir",
             selections=[
-                {"asset_binding": managed_parent.as_dict(), "path": "train"},
-                {"asset_binding": managed_parent.as_dict(), "path": "train/model.bin"},
+                {"version_ref": managed_parent.version_ref, "path": "train"},
+                {"version_ref": managed_parent.version_ref, "path": "train/model.bin"},
             ],
             notes="",
             quest_ref=quest_ref,
             idempotency_key="dv-train",
         )
-        graph.reference_dataset(dataset_version_ref=dv_sel["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-train")
+        graph.reference_dataset(dataset_ref=dv_sel["dataset_ref"], question_ref=question_ref, idempotency_key="ref-train")
         client = _client(runtime)
         dl_sel = client.get(
             "/api/v1/research-content/download",
             params={
                 "quest_ref": quest_ref,
-                "source_ref": dv_sel["dataset_version_ref"],
+                "source_ref": dv_sel["dataset_ref"],
                 "version_ref": managed_parent.version_ref,
                 "selection_path": "train",
                 "entry_path": "model.bin",
             },
         )
         assert dl_sel.status_code == 200 and dl_sel.content == b"\x00TRAIN-MODEL"
-        dv_single = graph.register_dataset_version(
-            dataset_ref=ds["dataset_ref"],
-            version_label="v-single-file",
+        dv_single = graph.register_dataset(
+            semantic_key="study:dl-single",
+            name="v-single-file",
             meaning="Single selected file",
-            selections=[{"asset_binding": managed_parent.as_dict(), "path": "train/model.bin"}],
+            selections=[{"version_ref": managed_parent.version_ref, "path": "train/model.bin"}],
             notes="",
             quest_ref=quest_ref,
             idempotency_key="dv-single-file",
         )
-        graph.reference_dataset(dataset_version_ref=dv_single["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-single")
+        graph.reference_dataset(dataset_ref=dv_single["dataset_ref"], question_ref=question_ref, idempotency_key="ref-single")
         dl_single = client.get(
             "/api/v1/research-content/download",
             params={
                 "quest_ref": quest_ref,
-                "source_ref": dv_single["dataset_version_ref"],
+                "source_ref": dv_single["dataset_ref"],
                 "version_ref": managed_parent.version_ref,
             },
         )
         assert dl_single.status_code == 200 and dl_single.content == b"\x00TRAIN-MODEL"
 
         # 30 selections (#9): default limit=20 (not 16384), next_offset=20, items have summary_head
-        dv_many = graph.register_dataset_version(
-            dataset_ref=ds["dataset_ref"],
-            version_label="v-many",
+        dv_many = graph.register_dataset(
+            semantic_key="study:dl-many",
+            name="v-many",
             meaning="30 selections",
-            selections=[{"asset_binding": managed_parent.as_dict(), "path": f"sub_{idx:02d}"} for idx in range(30)],
+            selections=[{"version_ref": managed_parent.version_ref, "path": f"sub_{idx:02d}"} for idx in range(30)],
             notes="",
             quest_ref=quest_ref,
             idempotency_key="dv-many",
         )
-        graph.reference_dataset(dataset_version_ref=dv_many["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-many")
+        graph.reference_dataset(dataset_ref=dv_many["dataset_ref"], question_ref=question_ref, idempotency_key="ref-many")
         ch = _channel(runtime, _external_context(_scope(runtime, quest_ref=quest_ref)))
-        sel_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=dv_many["dataset_version_ref"], version_ref=managed_parent.version_ref))
+        sel_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=dv_many["dataset_ref"], version_ref=managed_parent.version_ref))
         assert sel_page["kind"] == "selections" and sel_page["limit"] == 20 and len(sel_page["items"]) == 20 and sel_page["total"] == 30 and sel_page["next_offset"] == 20
         assert {"ref", "label", "kind", "summary", "reader"} <= set(sel_page["items"][0])
 
@@ -464,17 +474,17 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
         assert dir_page["entries"][0]["access_path"] is not None
         assert Path(dir_page["entries"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
 
-        dv_linked = graph.register_dataset_version(
-            dataset_ref=ds["dataset_ref"],
-            version_label="v-linked-dir",
+        dv_linked = graph.register_dataset(
+            semantic_key="study:dl-linked",
+            name="v-linked-dir",
             meaning="Linked dir selection",
-            selections=[{"asset_binding": linked_binding.as_dict(), "path": None}],
+            selections=[{"version_ref": linked_binding.version_ref, "path": None}],
             notes="",
             quest_ref=quest_ref,
             idempotency_key="dv-linked-dir",
         )
-        graph.reference_dataset(dataset_version_ref=dv_linked["dataset_version_ref"], question_ref=question_ref, idempotency_key="ref-linked-dir")
-        sel_dir_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=dv_linked["dataset_version_ref"], version_ref=linked_binding.version_ref))
+        graph.reference_dataset(dataset_ref=dv_linked["dataset_ref"], question_ref=question_ref, idempotency_key="ref-linked-dir")
+        sel_dir_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=dv_linked["dataset_ref"], version_ref=linked_binding.version_ref))
         assert sel_dir_page["entries"][0]["access_path"] is not None
         assert Path(sel_dir_page["entries"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
 
@@ -559,12 +569,11 @@ def test_04b_review_creation_cross_quest_and_idle_progress(tmp_path):
             idempotency_key="b-dir-in",
         ).asset.as_binding()
         graph.accept_asset_role(binding=b_dir_bind, role="evidence", quest_ref=quest_b, idempotency_key="b-dir-role")
-        ds_b = graph.register_dataset(semantic_key="study:b", name="B Dataset", meaning="B", metadata={}, notes="", quest_ref=quest_b, idempotency_key="ds-b")
-        dvb1 = graph.register_dataset_version(
-            dataset_ref=ds_b["dataset_ref"], version_label="vb1", meaning="vb1",
-            selections=[{"asset_binding": b_dir_bind.as_dict(), "path": None}], notes="", quest_ref=quest_b, idempotency_key="dvb1",
+        dvb1 = graph.register_dataset(
+            semantic_key="study:b", name="B Dataset", meaning="vb1",
+            selections=[{"version_ref": b_dir_bind.version_ref, "path": None}], notes="", quest_ref=quest_b, idempotency_key="dvb1",
         )
-        graph.reference_dataset(dataset_version_ref=dvb1["dataset_version_ref"], question_ref=q_b_ref, idempotency_key="ref-dvb1")
+        graph.reference_dataset(dataset_ref=dvb1["dataset_ref"], question_ref=q_b_ref, idempotency_key="ref-dvb1")
         comp = _channel(runtime, _external_context(_scope(runtime, quest_ref=quest_a, root_kind="companion")))
         ds_page = _accepted(_call(runtime, comp, "research_graph.datasets.page", source_quest_ref=quest_b))
         if isinstance(ds_page["items"][0].get("reader"), dict):

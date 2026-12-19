@@ -1310,7 +1310,7 @@ def test_all_registered_production_mcp_schemas_pass_contract_validation(
     )
     try:
         operations = runtime.harnesses._gateway._operations
-        assert len(operations) >= 54
+        assert len(operations) >= 53
         for op_id, operation in operations.items():
             assert _valid_schema_contract(operation.input_schema), op_id
             assert _valid_schema_contract(operation.output_schema), op_id

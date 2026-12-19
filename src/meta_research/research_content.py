@@ -158,7 +158,7 @@ def adopted_source_binding(graph, *, quest_ref, source_ref, leaf=None):
 
 def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True):
     byte_limit = DEFAULT_BYTE_PAGE_LIMIT if limit is None else limit
-    if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_version_", "asset_version_")):
+    if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_", "asset_version_")):
         raise OwnerConflict("content_selection_unbound")
     def exact_page(value, *, version_token: str | None = version_ref):
         return context_read_page(
@@ -299,7 +299,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             return memory.read_selection_page(binding, selection_path,
                 entry_path=entry_path, offset=offset, limit=limit)
         return memory.read_asset_content_page(resolved_version, entry_path=entry_path, offset=offset, limit=limit)
-    dataset = graph.query_dataset_version(source_ref, quest_ref=quest_ref)
+    dataset = graph.query_dataset(source_ref, quest_ref=quest_ref)
     if dataset is not None:
         if version_ref is None or version_ref not in {b["version_ref"] for b in dataset["asset_bindings"]}:
             raise OwnerConflict("content_version_unbound")
