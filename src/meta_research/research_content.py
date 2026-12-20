@@ -731,10 +731,8 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DE
 
 
 def _normalize_literature_record_ref(record_ref: str) -> str:
-    value = str(record_ref).strip()
-    if value.lower().startswith("doi:"):
-        return "doi:" + value[4:].strip().lower()
-    return value
+    from meta_research.owners.research_literature import _canonical_paper_id
+    return _canonical_paper_id(str(record_ref))
 
 
 def _deepfetch_paper_for_record(snapshot: dict, record_ref: str) -> dict:

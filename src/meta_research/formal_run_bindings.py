@@ -77,7 +77,9 @@ def implementation_binding(entries, paths=None, asserted_revision=None, *, decla
             )
     from meta_research.owners.common import short_ref_from_hash
     if not selected:
-        if fallback_revision_ref and fallback_tree_hash:
+        # Explicit paths == [] ALWAYS derives an independent no-implementation fingerprint
+        # (never inherit another Run's manifest-level implementation_revision_ref).
+        if paths != [] and fallback_revision_ref and fallback_tree_hash:
             return fallback_revision_ref, fallback_tree_hash
         tree_hash = canonical_hash({'schema_ref': 'meta-research/target-root-no-implementation/v1', 'run_key': run_key or 'primary'})
         revision = short_ref_from_hash('target_impl', tree_hash)
@@ -92,7 +94,7 @@ def implementation_binding(entries, paths=None, asserted_revision=None, *, decla
             if (isinstance(run, dict)
                     and run.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
                     and run.get('run_key') == run_key):
-                field = f'$.formal_runs[{index}].implementation_revision_ref'
+                field = f'$.runs[{index}].implementation_revision_ref'
                 supplied = json.dumps(asserted_revision, ensure_ascii=False)
                 if len(supplied) > 256:
                     supplied = f'a value of {len(asserted_revision)} characters'

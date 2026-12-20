@@ -673,6 +673,17 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
         all_artifacts: list[dict[str, object]] = []
         seen_artifacts: set[tuple[str, str | None, str | None]] = set()
 
+        _INTERNAL_NOISE_KEYS = frozenset({"asset_binding", "content_hash", "manifest_hash", "receipt"})
+
+        def _strip_binding_noise(item: dict[str, object]) -> dict[str, object]:
+            cleaned = {k: v for k, v in item.items() if k not in _INTERNAL_NOISE_KEYS}
+            if isinstance(cleaned.get("selection"), dict):
+                sel = {k: v for k, v in cleaned["selection"].items() if k not in _INTERNAL_NOISE_KEYS}
+                if "path" in sel and cleaned.get("selection_path") is None:
+                    cleaned["selection_path"] = sel["path"]
+                cleaned["selection"] = sel
+            return cleaned
+
         def _append_artifact(entry: dict[str, object], *, group: str, variant_run_ref: str | None = None) -> None:
             role_short = _short_role(entry.get("role"))
             vref = entry.get("version_ref")
@@ -684,7 +695,7 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
                 return
             seen_artifacts.add(dedup_key)
             projected_entry = {
-                **entry,
+                **_strip_binding_noise(entry),
                 "role": role_short,
                 "selection_path": sel_path,
                 "artifact_group": group,
@@ -692,12 +703,19 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
             }
             all_artifacts.append(projected_entry)
 
+        clean_items: list[dict[str, object]] = []
         for card in projected.get("items", []):
             run_ref = card.get("variant_run_ref")
+            clean_card = dict(card)
             for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts"):
-                for entry in card.get(key, []):
+                entries_list = card.get(key, [])
+                for entry in entries_list:
                     _append_artifact(entry, group=key, variant_run_ref=run_ref)
-        for entry in projected.get("target_commit_artifacts", []) or ():
+                if key in clean_card:
+                    clean_card[key] = [_strip_binding_noise(e) for e in entries_list]
+            clean_items.append(clean_card)
+        projected["items"] = clean_items
+        for entry in projected.pop("target_commit_artifacts", ()) or ():
             _append_artifact(
                 {**entry, "reader": _asset_reader(entry, source_quest_ref=source_quest_ref)},
                 group="target_commit_artifacts",
@@ -709,7 +727,7 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
             if paged_artifacts and artifacts_offset + len(paged_artifacts) < artifacts_total
             else None
         )
-        # Strip internal receipt/binding noise from candidate cards.
+        # Strip internal receipt/binding noise from candidate cards (including nested selection.asset_binding).
         raw_rc = projected.get("resource_candidates")
         if isinstance(raw_rc, dict):
             clean_rc = {
@@ -719,7 +737,7 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
             for ckey in ("dataset_candidates", "environment_candidates", "literature_candidates"):
                 if isinstance(clean_rc.get(ckey), list):
                     clean_rc[ckey] = [
-                        {k: v for k, v in item.items() if k != "asset_binding"}
+                        _strip_binding_noise(item)
                         for item in clean_rc[ckey]
                         if isinstance(item, dict)
                     ]
@@ -774,10 +792,15 @@ def _asset_reader(binding, *, source_ref=None, source_quest_ref=None):
 
 
 def _target_fact_readers(fact, source_quest_ref):
-    return {**fact, **{key: [{**entry, "reader": _asset_reader(entry,
-                source_quest_ref=source_quest_ref)}
-            for entry in fact[key]]
-        for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts") if key in fact}}
+    _strip = frozenset({"asset_binding", "content_hash", "manifest_hash", "receipt"})
+    def _clean(entry):
+        out = {k: v for k, v in entry.items() if k not in _strip}
+        if isinstance(out.get("selection"), dict):
+            out["selection"] = {k: v for k, v in out["selection"].items() if k not in _strip}
+        out["reader"] = _asset_reader(entry, source_quest_ref=source_quest_ref)
+        return out
+    return {**fact, **{key: [_clean(entry) for entry in fact[key]]
+        for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts", "target_commit_artifacts") if key in fact}}
 
 
 def _target_content_readers(result, source_quest_ref):

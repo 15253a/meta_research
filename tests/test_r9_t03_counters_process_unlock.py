@@ -2227,7 +2227,7 @@ def test_razor_8_11_deepfetch_unavailable_timeout_requeue_and_semantic_barrier_g
             "semantic_barrier": {
                 "reason": "Frozen baseline assumption falsified.",
                 "attempted_work": "Diagnostic check run.",
-                "evidence_refs": ["analysis:diag"],
+                "evidence_refs": [],
                 "required_changes": ["Update plan."],
             },
             "retained_artifacts": [

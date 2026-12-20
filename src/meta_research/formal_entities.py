@@ -266,7 +266,7 @@ def _declaration_value_summary(value):
     return type(value).__name__ + ' ' + (rendered[:120] + '...' if len(rendered) > 120 else rendered)
 
 
-def _declared_work(result_document, *, verify_only=False):
+def _declared_work(result_document, *, verify_only=False, partial_work_out=None):
     declared = result_document.get('runs') if isinstance(result_document, dict) else None
     problems = []
     problem_code = 'target_formal_work_inventory_invalid'
@@ -385,6 +385,8 @@ def _declared_work(result_document, *, verify_only=False):
             (measured if status == 'executed' else failed).append((run, normalized_attempt))
         if active_eval_count == 0:
             unassessed.append((run, None))
+    if partial_work_out is not None:
+        partial_work_out.extend(measured + failed + unassessed)
     reject_problems()
     if not measured and not failed and not unassessed:
         raise target_content_issue(
@@ -2289,21 +2291,29 @@ def _register_run_checkpoints(connection, *, ensure, item, entries, accepted_at,
     records = []
     for ordinal, entry in enumerate(selected):
         binding = entry['binding']
+        sel_path = entry.get('path')
         role_ref = _ref('formal_checkpoint_selection_role', run_ref, binding['version_ref'],
                         entry['declared_relative_path'])
+        receipt_bindings = {
+            'subject_kind': 'variant_run', 'subject_ref': run_ref, 'role': 'checkpoint_artifact',
+            'ordinal': ordinal, 'asset': binding,
+        }
+        if sel_path is not None:
+            receipt_bindings['selection_path'] = sel_path
         ensure('rg_experiment_asset_roles', 'role_ref', {
             'role_ref': role_ref, 'subject_kind': 'variant_run', 'subject_ref': run_ref,
             'role': 'checkpoint_artifact', 'ordinal': ordinal,
+            'selection_path': sel_path,
             'asset_ref': binding['asset_ref'], 'version_ref': binding['version_ref'],
             'content_hash': binding['content_hash'], 'manifest_hash': binding['manifest_hash'],
             'asset_receipt_ref': binding['receipt']['receipt_ref'],
             'asset_receipt_hash': binding['receipt']['payload_hash'],
             'receipt_ref': _ref('formal_checkpoint_receipt', role_ref),
-            'receipt_hash': _receipt('experiment_asset_role_acceptance', role_ref, {
-                'subject_kind': 'variant_run', 'subject_ref': run_ref, 'role': 'checkpoint_artifact',
-                'ordinal': ordinal, 'asset': binding}), 'accepted_at': accepted_at})
+            'receipt_hash': _receipt('experiment_asset_role_acceptance', role_ref, receipt_bindings),
+            'accepted_at': accepted_at})
         records.append({'role_ref': role_ref, 'version_ref': binding['version_ref'],
-                        'declared_relative_path': entry['declared_relative_path']})
+                        'declared_relative_path': entry['declared_relative_path'],
+                        'selection_path': sel_path})
     return records
 
 

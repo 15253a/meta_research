@@ -567,7 +567,8 @@ class ResearchCandidatePromotionMixin:
                                 details=_precondition_details(candidate_id=cid, commit_ref=commit_ref),
                             )
                         raw_record_ref = entry.get("paper_id") or entry.get("record_ref")
-                        record_ref = dataset_text(
+                        from meta_research.owners.research_literature import _canonical_paper_id
+                        record_ref = _canonical_paper_id(dataset_text(
                             raw_record_ref.strip()
                             if isinstance(raw_record_ref, str) and raw_record_ref.strip()
                             else "target-lit:" + canonical_hash({
@@ -576,7 +577,7 @@ class ResearchCandidatePromotionMixin:
                                 "path": sel_path or lit_artifact_path,
                             })[:24],
                             "record_ref",
-                        )
+                        ))
                         lit_purpose = dataset_text(
                             normalized_notes or f"Promoted from target commit {commit_ref}",
                             "purpose",

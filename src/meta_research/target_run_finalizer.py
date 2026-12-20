@@ -1263,6 +1263,53 @@ class TargetRunFinalizer:
                     pinned_workspace = None
                     return self._revision_result(rejection)
                 capture_plan = candidate.capture_plan
+                if (
+                    (capture_plan.result.is_semantic_barrier or capture_plan.result.is_technical_blocker)
+                    and capture_plan.result.barrier_kind
+                    and self._graph_authority is not None
+                ):
+                    barrier_obj = capture_plan.result.domain_fields.get(capture_plan.result.barrier_kind)
+                    ev_refs = barrier_obj.get("evidence_refs") if isinstance(barrier_obj, dict) else None
+                    if isinstance(ev_refs, list) and ev_refs:
+                        from meta_research.errors import ContractViolation, ValidationIssueCollector
+                        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+                        q_ref = self._workspace_resolver.query_target_workspace_quest_ref(handle)
+                        ev_collector = ValidationIssueCollector()
+                        for ev_idx, ev_ref in enumerate(ev_refs):
+                            try:
+                                resolve_quest_evidence_ref(
+                                    q_ref,
+                                    ev_ref,
+                                    research_graph=self._graph_authority,
+                                    path=f"{capture_plan.result.barrier_kind}.evidence_refs[{ev_idx}]",
+                                )
+                            except ContractViolation:
+                                ev_collector.add(
+                                    "reference.invalid",
+                                    path=f"{capture_plan.result.barrier_kind}.evidence_refs[{ev_idx}]",
+                                    expected="existing evidence ref visible to this Quest",
+                                    message="Referenced evidence does not exist or is not visible in this Quest.",
+                                )
+                        if ev_collector.issues:
+                            ev_rej = ev_collector.as_stage_rejection(max_items=8)
+                            primary_ev_issue = ev_collector.issues[0]
+                            completion = self._lifecycle.accept_completion(
+                                handle=handle, handoff=handoff, harness_operation_ref=evidence.operation_ref,
+                                evidence_ref=evidence.evidence_ref, evidence_content_hash=evidence_content_hash,
+                                workspace_ref=pinned_workspace.workspace_ref,
+                                implementation_revision_ref=None, implementation_tree_hash=None,
+                                result_document_hash=None, artifact_snapshot_hash=None,
+                                candidate_rejection_code=primary_ev_issue.code,
+                                candidate_rejection_feedback=canonical_json(ev_rej)[:4096],
+                                is_semantic_barrier=True,
+                                idempotency_key='target-root-completion:' + canonical_hash({
+                                    'target_ref': handle.target_ref, 'target_run_ref': handle.target_run_ref,
+                                    'evidence_content_hash': evidence_content_hash}))
+                            rejection = self._record_rejection(completion=completion, manifest_ref=None,
+                                rejection=self._memory.issue_candidate_rejection(completion))
+                            os.close(pinned_workspace.descriptor)
+                            pinned_workspace = None
+                            return self._revision_result(rejection)
                 validate_target_completion_handoff(
                     handoff,
                     expected_target_ref=handle.target_ref,
@@ -1997,6 +2044,7 @@ def _system_target_completion_handoff(
                 existing_paths.add(rel)
     if not is_barrier:
         selected_paths = []
+        has_omitted_impl = False
         has_explicit_empty_impl = False
         runs = document.get('runs', [])
         for run in runs if isinstance(runs, list) else ():
@@ -2004,6 +2052,7 @@ def _system_target_completion_handoff(
                 continue
             paths = run.get('implementation_paths')
             if paths is None:
+                has_omitted_impl = True
                 continue
             if not isinstance(paths, list) or any(
                 not isinstance(path, str)
@@ -2019,9 +2068,16 @@ def _system_target_completion_handoff(
             selected_paths.extend(paths)
         if selected_paths:
             selected_paths = sorted(set(selected_paths))
-            artifacts = [artifact for artifact in artifacts if artifact.role != 'implementation']
-            artifacts[0:0] = [TargetCompletionArtifact(role='implementation', relative_path=path) for path in selected_paths]
-        elif has_explicit_empty_impl:
+            if not has_omitted_impl:
+                artifacts = [artifact for artifact in artifacts if artifact.role != 'implementation']
+            existing_impl = {artifact.relative_path for artifact in artifacts if artifact.role == 'implementation'}
+            extra_impl = [
+                TargetCompletionArtifact(role='implementation', relative_path=path)
+                for path in selected_paths
+                if path not in existing_impl
+            ]
+            artifacts[0:0] = extra_impl
+        elif has_explicit_empty_impl and not has_omitted_impl:
             artifacts = [artifact for artifact in artifacts if artifact.role != 'implementation']
         for role, relative_path in _SYSTEM_TARGET_COMPLETION_OPTIONAL_ARTIFACTS:
             if _workspace_artifact_exists(root_descriptor, relative_path):
@@ -2251,30 +2307,48 @@ def _workspace_artifact_has_non_ignored_impl(
     try:
         if not stat.S_ISDIR(info.st_mode):
             return True
-        stack = [os.dup(descriptor)]
-        while stack:
-            cur_fd = stack.pop()
-            try:
-                for name in os.listdir(cur_fd):
+        # Hold only one directory FD per DFS ancestor (never accumulate sibling FDs).
+        open_fds: list[int] = []
+        try:
+            def _has_non_ignored_in_dir(dir_fd: int) -> bool:
+                try:
+                    names = os.listdir(dir_fd)
+                except OSError:
+                    return True
+                subdirs: list[str] = []
+                for name in names:
                     if name in IMPLEMENTATION_IGNORE_COMPONENTS:
                         continue
                     try:
-                        st = os.lstat(name, dir_fd=cur_fd)
+                        st = os.lstat(name, dir_fd=dir_fd)
                     except OSError:
                         continue
                     if stat.S_ISDIR(st.st_mode):
-                        try:
-                            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=cur_fd)
-                        except OSError:
-                            return True
-                        stack.append(sub_fd)
+                        subdirs.append(name)
                     else:
-                        for rem in stack:
-                            os.close(rem)
                         return True
-            finally:
-                os.close(cur_fd)
-        return False
+                for sub in subdirs:
+                    try:
+                        sub_fd = os.open(
+                            sub,
+                            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                            dir_fd=dir_fd,
+                        )
+                    except OSError:
+                        return True
+                    open_fds.append(sub_fd)
+                    try:
+                        if _has_non_ignored_in_dir(sub_fd):
+                            return True
+                    finally:
+                        open_fds.pop()
+                        os.close(sub_fd)
+                return False
+
+            return _has_non_ignored_in_dir(descriptor)
+        finally:
+            while open_fds:
+                os.close(open_fds.pop())
     finally:
         os.close(descriptor)
 

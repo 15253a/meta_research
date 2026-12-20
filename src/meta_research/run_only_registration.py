@@ -147,7 +147,7 @@ def _verify_original_binding_source(owner, proof, run_ref):
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
     from meta_research.formal_run_bindings import manifest_selection_entries, implementation_binding
     document = manifest.result_document.as_dict()
-    raw_runs = document.get('formal_runs')
+    raw_runs = document.get('runs')
     declared_runs = raw_runs if isinstance(raw_runs, list) else [{'run_key': 'primary'}]
     selected_run = [
         run for run in declared_runs
@@ -157,9 +157,16 @@ def _verify_original_binding_source(owner, proof, run_ref):
     ]
     if len(selected_run) != 1:
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")
-    revision, tree_hash = implementation_binding(manifest_selection_entries(manifest),
-        selected_run[0].get('implementation_paths'), selected_run[0].get('implementation_revision_ref'),
-        verify_only=True)
+    revision, tree_hash = implementation_binding(
+        manifest_selection_entries(manifest),
+        selected_run[0].get('implementation_paths'),
+        selected_run[0].get('implementation_revision_ref'),
+        declared_runs=declared_runs,
+        run_key=proof.inputs.get('run_key'),
+        fallback_revision_ref=manifest.implementation_revision_ref,
+        fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None),
+        verify_only=True,
+    )
     if (proof.inputs.get('implementation_revision_ref') != revision
             or proof.inputs.get('implementation_tree_hash') != tree_hash):
         raise OwnerConflict("target_unassessed_execution_integrity_invalid")

@@ -3332,7 +3332,7 @@ def create_app(
             return payload
 
     @app.get("/api/v1/research-formal")
-    def read_research_formal(quest_ref: str,ref: str) -> dict[str,object]:
+    def read_research_formal(quest_ref: str, ref: str, offset: int = Query(default=0, ge=0), limit: int = Query(default=20, ge=1, le=100)) -> dict[str,object]:
         from meta_research.research_pagination import canonical_reader
         _short = {
             "implementation_asset": "implementation",
@@ -3345,7 +3345,7 @@ def create_app(
             "result_content": "result",
         }
         graph=runtime.owners.research_graph
-        result=graph.query_formal_result_by_ref(ref,quest_ref=quest_ref)
+        result=graph.query_formal_result_by_ref(ref,quest_ref=quest_ref,offset=offset,limit=limit)
         if result is None:raise OwnerConflict("formal_result_quest_scope_invalid")
         items=[]
         sources = result.get("items") or [result]
@@ -3380,7 +3380,7 @@ def create_app(
                     "reader":canonical_reader("research_memory.content.read",read_args),
                     "details":{**artifact,"role":role_short,"selection_path":sel_path},
                 })
-        return {"result":result,"items":items,"next_offset":None}
+        return {"result":result,"items":items,"next_offset":result.get("next_offset")}
 
     @app.get("/api/v1/research-content")
     def read_research_content(request: Request,quest_ref: str,source_ref: str,version_ref: str | None = None,

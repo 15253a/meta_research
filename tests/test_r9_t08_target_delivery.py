@@ -685,3 +685,173 @@ def test_linked_local_exact_version_drift_detection(tmp_path: Path) -> None:
     assert _linked_source_matches(manifest, linked_file, verify_bytes=True) is True
     linked_file.write_bytes(b"drifted-linked!")
     assert _linked_source_matches(manifest, linked_file, verify_bytes=True) is False
+
+
+def test_razor_p0_p1_regression_guards(tmp_path: Path) -> None:
+    # #1: explicit paths=[] ALWAYS derives independent no-implementation fingerprint
+    # even when fallback_revision_ref/fallback_tree_hash are passed from another Run.
+    from meta_research.formal_run_bindings import implementation_binding
+
+    rev, tree = implementation_binding(
+        [],
+        paths=[],
+        run_key="empty-run",
+        fallback_revision_ref="target_impl_other",
+        fallback_tree_hash="f" * 64,
+    )
+    assert rev != "target_impl_other" and tree != "f" * 64
+
+    # #2: DFS over many sibling dirs with only ignored entries closes all FDs safely.
+    if os.name == "posix":
+        root = tmp_path / "many_dirs"
+        root.mkdir()
+        for i in range(40):
+            d = root / f"sub_{i:02d}"
+            d.mkdir()
+            (d / "__pycache__").mkdir()
+            (d / "__pycache__" / "x.pyc").write_bytes(b"x")
+        parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            assert target_run_finalizer._workspace_artifact_has_non_ignored_impl(parent_fd, "many_dirs") is False
+        finally:
+            os.close(parent_fd)
+
+    # #8: explicit null on optional arrays rejected by contract validator.
+    null_ret = target_execution_contract.validate_target_result_draft_core({
+        "runs": [{"run_key": "r1", "status": "executed", "summary": "ok", "implementation_paths": [], "evaluations": []}],
+        "retained_artifacts": None,
+        "notes": "n",
+    })
+    assert any(i.path == "retained_artifacts" for i in null_ret.issues)
+    null_bar = target_execution_contract.validate_target_result_draft_core({
+        "technical_blocker": {"reason": "r", "attempted_work": "a", "evidence_refs": None, "required_changes": None},
+    })
+    bar_paths = {i.path for i in null_bar.issues}
+    assert "technical_blocker.evidence_refs" in bar_paths
+    assert "technical_blocker.required_changes" in bar_paths
+
+    # #9: --check-result does NOT short-circuit protocol check on valid Run 0 when Run 1 lacks run_key.
+    bad_multi = {
+        "runs": [
+            {"run_key": "r0", "status": "executed", "summary": "ok", "implementation_paths": [], "evaluations": [{"status": "executed", "metrics": {}}]},
+            {"status": "executed", "summary": "missing run_key", "implementation_paths": [], "evaluations": []},
+        ],
+        "notes": "multi",
+    }
+    res_multi = target_execution_contract.validate_target_result_draft_core(
+        bad_multi,
+        required_metric_keys=("score",),
+        optional_metric_keys=(),
+        check_metrics_against_protocol=True,
+    )
+    multi_paths = {i.path or "" for i in res_multi.issues}
+    assert any("score" in f.get("missing_metric_keys", ()) for f in res_multi.metric_failures)
+    assert any("runs" in p for p in multi_paths)
+
+    # #12: literature record_ref normalization matches mixed-case arXiv IDs identically.
+    from meta_research.research_content import _normalize_literature_record_ref
+    from meta_research.owners.research_literature import _canonical_paper_id
+
+    assert _normalize_literature_record_ref("arXiv:2501.10001") == _canonical_paper_id("arXiv:2501.10001") == "arxiv:2501.10001"
+
+
+def test_razor_barrier_invalid_evidence_ref_and_gateway_output_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_target_root_finalizer import (
+        _CurrentBindingBundleSkill,
+        _EvidenceReader,
+        _root_finalizer_fixture,
+    )
+
+    orig_target_plan = _CurrentBindingBundleSkill._target_plan
+
+    def _qual_plan(self, request):
+        doc = orig_target_plan(self, request)
+        for cand in doc["initial_strategy_update"]["candidates"]:
+            cand["measurement_contract"]["result_schema"] = {"type": "object"}
+            cand["measurement_contract"]["protocol_version"]["required_metrics"] = []
+            cand["measurement_contract"]["protocol_version"]["optional_metrics"] = []
+        return doc
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_CurrentBindingBundleSkill, "_target_plan", _qual_plan)
+
+        # #7: Barrier with nonexistent evidence_ref -> single formal rejection preserving workspace files.
+        rt, lc, mem, _auth, handle, ws, ev = _root_finalizer_fixture(tmp_path / "bad-ev")
+        try:
+            (ws / "outputs/analysis").mkdir(parents=True, exist_ok=True)
+            diag = ws / "outputs/analysis/diag.md"
+            diag.write_text("diag\n", encoding="utf-8")
+            (ws / "outputs/result.json").write_text(json.dumps({
+                "technical_blocker": {
+                    "reason": "broken",
+                    "attempted_work": "probed",
+                    "evidence_refs": ["dataset_doesnotexist999"],
+                    "artifact_paths": ["outputs/analysis/diag.md"],
+                },
+            }), encoding="utf-8")
+            fin = target_run_finalizer.TargetRunFinalizer(
+                lifecycle=lc,
+                memory=mem,
+                workspace_resolver=rt.target_run_authorities.agent_runtime,
+                evidence_reader=_EvidenceReader(ev),
+                measurement_authority=rt.owners.research_graph,
+                graph_authority=rt.owners.research_graph,
+            ).finalize(handle=handle, evidence=ev)
+            assert fin.status == "revision_required"
+            assert fin.pending_code == "reference.invalid"
+            assert diag.is_file()
+        finally:
+            rt.close()
+
+        # #3 & #4: Gateway _formal_results_read pops target_commit_artifacts & strips binding/hash noise.
+        from meta_research.semantic_owner_gateway import _formal_results_read
+
+        class _FakeGraph:
+            def query_target_result_handoff(self, target_ref, *, quest_ref):
+                return {
+                    "items": [{
+                        "variant_run_ref": "vr_1",
+                        "run_artifacts": [{
+                            "role": "data_asset",
+                            "version_ref": "asset_version_1",
+                            "selection_path": "a.csv",
+                            "content_hash": "a" * 64,
+                            "manifest_hash": "b" * 64,
+                            "asset_binding": {"version_ref": "asset_version_1"},
+                            "selection": {"path": "a.csv", "asset_binding": {"content_hash": "a" * 64}},
+                        }],
+                    }],
+                    "target_commit_artifacts": [{
+                        "role": "analysis_asset",
+                        "version_ref": "asset_version_2",
+                        "content_hash": "c" * 64,
+                    }],
+                    "resource_candidates": {
+                        "manifest_receipt": {"payload_hash": "d" * 64},
+                        "dataset_candidates": [{
+                            "candidate_id": "D1",
+                            "path": "a.csv",
+                            "asset_binding": {"version_ref": "asset_version_1", "content_hash": "a" * 64},
+                            "selection": {"path": "a.csv", "asset_binding": {"content_hash": "a" * 64}},
+                        }],
+                        "environment_candidates": [],
+                        "literature_candidates": [],
+                    },
+                }
+
+        import meta_research.semantic_owner_gateway as gw
+        orig_rq = gw._reading_quest
+        mp.setattr(gw, "_reading_quest", lambda *_a, **_kw: "quest_1")
+        try:
+            out = _formal_results_read(_FakeGraph(), None, SimpleNamespace(), {"target_ref": "t_1"})
+        finally:
+            mp.setattr(gw, "_reading_quest", orig_rq)
+        assert "target_commit_artifacts" not in out
+        assert "manifest_receipt" not in out["resource_candidates"]
+        serialized = json.dumps(out)
+        assert "asset_binding" not in serialized
+        assert "content_hash" not in serialized
+        assert "manifest_hash" not in serialized
+        assert len(out["artifacts"]) == 2

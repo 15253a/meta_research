@@ -7923,6 +7923,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         revision, tree_hash = implementation_binding(
             entries, paths,
             selected[0].get('implementation_revision_ref'),
+            declared_runs=declarations,
+            run_key=source.get('run_key'),
             fallback_revision_ref=manifest.implementation_revision_ref,
             fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None))
         if (source.get('implementation_revision_ref') != revision
@@ -8085,6 +8087,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                     continue
                                 revision, tree_hash = implementation_binding(
                                     entries, paths,
+                                    declared_runs=document.get("runs") or (),
+                                    run_key=fact["run_key"],
                                     fallback_revision_ref=manifest.implementation_revision_ref,
                                     fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None))
                                 if (source.get("implementation_revision_ref") != revision
@@ -8195,6 +8199,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             )
             matching_items: list[dict[str, object]] = []
             commit_refs: list[str] = []
+            commit_artifacts_cache: dict[str, list[dict[str, object]]] = {}
             for target_ref in seen_targets:
                 for value in self.query_target_formal_results(target_ref):
                     if ref in (
@@ -8203,8 +8208,13 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                         value.get("metric_result_ref"),
                     ):
                         commit_ref = value.get("target_commit_ref")
-                        if isinstance(commit_ref, str) and commit_ref and commit_ref not in commit_refs:
-                            commit_refs.append(commit_ref)
+                        tc_artifacts: list[dict[str, object]] = []
+                        if isinstance(commit_ref, str) and commit_ref:
+                            if commit_ref not in commit_refs:
+                                commit_refs.append(commit_ref)
+                            if commit_ref not in commit_artifacts_cache:
+                                commit_artifacts_cache[commit_ref] = self._database_read_target_commit_artifacts(commit_ref)
+                            tc_artifacts = commit_artifacts_cache[commit_ref]
                         matching_items.append(
                             {
                                 "target_ref": target_ref,
@@ -8215,6 +8225,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                 "implementation_artifacts": value.get("implementation_artifacts", []),
                                 "run_artifacts": value.get("run_artifacts", []),
                                 "evaluation_artifacts": value.get("evaluation_artifacts", []),
+                                "target_commit_artifacts": tc_artifacts,
                             }
                         )
             if matching_items:

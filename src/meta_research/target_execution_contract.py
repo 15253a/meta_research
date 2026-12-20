@@ -437,7 +437,7 @@ def _scan_freeze_scope_symlinks(
             for rel, field in retained_paths:
                 scan_fn(rel, require_exists=False, missing_field=field, report_non_dir_ancestor=True)
             for rel, field in barrier_artifact_paths:
-                scan_fn(rel, require_exists=False, missing_field=field, report_non_dir_ancestor=True, is_impl=is_impl_scope(rel))
+                scan_fn(rel, require_exists=True, missing_field=field, report_non_dir_ancestor=True, is_impl=is_impl_scope(rel))
             return
 
         if selected_impl_paths:
@@ -1293,15 +1293,15 @@ def _check_workspace_retained_product_attribution(
 
 def validate_retained_artifacts_declaration(document: dict[str, object]) -> list[ValidationIssue]:
     """Validate retained_artifacts[{path, role}] declarations."""
-    if "retained_artifacts" not in document or document["retained_artifacts"] is None:
+    if "retained_artifacts" not in document:
         return []
     selected = document["retained_artifacts"]
-    if not isinstance(selected, list):
+    if selected is None or not isinstance(selected, list):
         return [ValidationIssue(
             code="input.invalid",
             path="retained_artifacts",
-            expected="list of {path, role} objects",
-            message="retained_artifacts must be a list of exact retained artifact paths and roles.",
+            expected="list of {path, role} objects (or omit key)",
+            message="retained_artifacts must be a list of exact retained artifact paths and roles (omit if unused, do not pass null).",
         )]
     issues: list[ValidationIssue] = []
     paths: set[str] = set()
@@ -1642,11 +1642,12 @@ def _validate_barrier_section(value: dict[str, object], barrier_kind: str) -> li
                 message=f"{barrier_kind}.{req_key} must be a nonempty string of 1..4000 characters without NUL bytes.",
             ))
     for list_key in ("evidence_refs", "required_changes"):
-        if list_key not in inner or inner[list_key] is None:
+        if list_key not in inner:
             continue
         items = inner[list_key]
         if (
-            type(items) is not list
+            items is None
+            or type(items) is not list
             or len(items) > BUNDLE_PROJECTION_MAX_TUPLE_ITEMS
             or any(
                 type(item) is not str
@@ -1661,17 +1662,17 @@ def _validate_barrier_section(value: dict[str, object], barrier_kind: str) -> li
             issues.append(ValidationIssue(
                 code="input.invalid" if list_key == "required_changes" else "reference.invalid",
                 path=f"{barrier_kind}.{list_key}",
-                expected=f"list of at most {BUNDLE_PROJECTION_MAX_TUPLE_ITEMS} unique nonempty strings",
-                message=f"{barrier_kind}.{list_key} must contain at most {BUNDLE_PROJECTION_MAX_TUPLE_ITEMS} unique nonempty strings.",
+                expected=f"list of at most {BUNDLE_PROJECTION_MAX_TUPLE_ITEMS} unique nonempty strings (or omit key)",
+                message=f"{barrier_kind}.{list_key} must contain at most {BUNDLE_PROJECTION_MAX_TUPLE_ITEMS} unique nonempty strings (omit if unused, do not pass null).",
             ))
-    if "artifact_paths" in inner and inner["artifact_paths"] is not None:
+    if "artifact_paths" in inner:
         ap = inner["artifact_paths"]
-        if type(ap) is not list or len(ap) > BUNDLE_PROJECTION_MAX_TUPLE_ITEMS:
+        if ap is None or type(ap) is not list or len(ap) > BUNDLE_PROJECTION_MAX_TUPLE_ITEMS:
             issues.append(ValidationIssue(
                 code="input.invalid",
                 path=f"{barrier_kind}.artifact_paths",
-                expected=f"list of at most {BUNDLE_PROJECTION_MAX_TUPLE_ITEMS} canonical relative paths",
-                message=f"{barrier_kind}.artifact_paths must be a list of canonical relative paths.",
+                expected=f"list of at most {BUNDLE_PROJECTION_MAX_TUPLE_ITEMS} canonical relative paths (or omit key)",
+                message=f"{barrier_kind}.artifact_paths must be a list of canonical relative paths (omit if unused, do not pass null).",
             ))
         else:
             seen_ap: set[str] = set()
@@ -1837,10 +1838,12 @@ def validate_target_result_draft_core(
         from meta_research.formal_entities import _declared_work, check_primary_metric_keys
         formal_runs_had_error = False
         if isinstance(raw_runs, list) and raw_runs:
+            partial_work: list[tuple[dict[str, object], dict[str, object] | None]] = []
             try:
-                work = _declared_work(value)
+                work = _declared_work(value, partial_work_out=partial_work)
             except OwnerConflict as error:
                 formal_runs_had_error = True
+                work = partial_work
                 issues.append(ValidationIssue(
                     code="input.invalid",
                     path="runs",
