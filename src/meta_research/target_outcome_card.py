@@ -675,6 +675,7 @@ def project_target_outcome_card(
                         db_inferred_barrier_origin = "agent"
                         db_inferred_barrier_reason = term.get("reason")
                         db_inferred_attempted_work = term.get("attempted_work")
+                        db_handoff_ref = str(handoff_row.manifest_ref)
                         if isinstance(term.get("evidence_refs"), list):
                             db_inferred_evidence_refs = [str(x) for x in term["evidence_refs"]]
                         if isinstance(term.get("required_changes"), list):
@@ -695,6 +696,7 @@ def project_target_outcome_card(
                         db_inferred_barrier_kind = "technical_blocker"
                         db_inferred_barrier_origin = str(term.get("origin") or "system")
                         db_inferred_barrier_reason = term.get("reason")
+                        db_handoff_ref = str(handoff_row.manifest_ref)
             if db_inferred_status is None:
                 lc = conn.execute(
                     text(
@@ -713,7 +715,7 @@ def project_target_outcome_card(
             if db_inferred_status is None:
                 declined_auth = conn.execute(
                     text(
-                        "SELECT r.request_ref, r.status, d.decision, r.obligation, r.business_purpose "
+                        "SELECT r.request_ref, r.status, d.decision, d.reason_code, r.obligation, r.business_purpose "
                         "FROM owner_human_requests r "
                         "LEFT JOIN owner_human_request_dispositions d ON d.request_ref = r.request_ref "
                         "WHERE r.kind = 'capability_authorization' "
@@ -728,6 +730,11 @@ def project_target_outcome_card(
                 if declined_auth is not None and (
                     str(declined_auth.status) == "declined"
                     or str(declined_auth.decision or "") == "declined"
+                    or (
+                        str(declined_auth.status) == "unsatisfied"
+                        and str(declined_auth.reason_code or "")
+                        in {"human_declined_exact_obligation", "target_authorization_declined"}
+                    )
                 ):
                     db_inferred_status = "cancelled"
                     db_inferred_barrier_kind = "authorization_declined"

@@ -4901,16 +4901,28 @@ class SQLiteTargetRunAgentAuthority:
                 description = self._memory.describe_selection(asset, proof.selection_path)
                 file_name = description.file_name
             linked_local_path = getattr(description, "linked_local_path", None)
-            if selection_ref is None and isinstance(linked_local_path, str) and linked_local_path.strip():
-                # r9 Ticket #09 zero-copy passthrough for RM linked_local assets (no cache copy).
-                access_path = linked_local_path.strip()
+            if linked_local_path is None and selection_ref is not None:
+                parent_desc = getattr(description, "parent_description", None)
+                linked_local_path = getattr(parent_desc, "linked_local_path", None)
+            if isinstance(linked_local_path, str) and linked_local_path.strip():
+                # r9 Ticket #09 zero-copy passthrough for RM linked_local assets and selections.
+                base_path = Path(linked_local_path.strip()).resolve()
+                if selection_ref is not None and proof.selection_path is not None:
+                    resolved_path = (base_path / proof.selection_path).resolve()
+                    if not resolved_path.is_relative_to(base_path):
+                        raise OwnerConflict("target_input_asset_unavailable")
+                    access_path = str(resolved_path)
+                else:
+                    access_path = str(base_path)
                 if not Path(access_path).exists():
                     raise OwnerConflict("target_input_asset_unavailable")
                 entries.append(
                     {
                         "kind": "direct_asset_passthrough",
-                        **({"source_refs": list(sources[asset.asset_ref])}
-                           if asset.asset_ref in sources else {}),
+                        **({"source_refs": list(sources[selection_ref or asset.asset_ref])}
+                           if (selection_ref or asset.asset_ref) in sources else {}),
+                        **({"selection_ref": selection_ref, "selection_path": proof.selection_path,
+                            "visibility": "selected_content_only"} if selection_ref is not None else {}),
                         "access_path": access_path,
                         "read_only": True,
                         "asset_ref": asset.asset_ref,

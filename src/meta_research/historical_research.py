@@ -220,29 +220,40 @@ def read_historical_stage_content(memory, *, quest_ref, source_ref, version_ref)
                 raise OwnerConflict("content_drifted")
         if row.stage == "bundle" and row.disposition == "completed" and commit.closure is None:
             raise OwnerConflict("content_unavailable")
+        if row.stage == "bundle":
+            if not row.outcome_ref:
+                raise OwnerConflict("content_unavailable")
+            report_row = connection.execute(
+                text("SELECT report_ref, formal_plan_ref, report_json FROM ar_bundle_reports WHERE report_ref = :ref"),
+                {"ref": row.outcome_ref},
+            ).first()
+            if report_row is None:
+                raise OwnerConflict("content_unavailable")
+            import json as _json
+            from meta_research.bundle_protocol import BundleProtocolError, build_bundle_report_6
+            try:
+                raw_report = _json.loads(str(report_row.report_json))
+            except (TypeError, ValueError) as error:
+                raise OwnerConflict("content_unavailable") from error
+            if not isinstance(raw_report, dict):
+                raise OwnerConflict("content_unavailable")
+            for required_key in ("formal_plan_ref", "target_outcomes", "brief_reports", "notes", "escalation"):
+                if required_key not in raw_report:
+                    raise OwnerConflict("content_unavailable")
+            try:
+                return build_bundle_report_6(
+                    bundle_report_ref=str(report_row.report_ref),
+                    formal_plan_ref=str(raw_report["formal_plan_ref"]),
+                    target_outcomes=raw_report["target_outcomes"],
+                    brief_reports=raw_report["brief_reports"],
+                    notes=raw_report["notes"],
+                    escalation=raw_report["escalation"],
+                )
+            except (BundleProtocolError, TypeError, ValueError) as error:
+                raise OwnerConflict("content_unavailable") from error
         result = {"commit_ref": row.commit_ref, "cycle_ref": row.cycle_ref, "stage": row.stage,
                   "disposition": row.disposition, "outcome_ref": row.outcome_ref,
                   "receipt": commit.receipt.as_public_dict()}
-        if row.stage == "bundle" and row.outcome_ref:
-            report_row = connection.execute(
-                text("SELECT report_ref, report_json FROM ar_bundle_reports WHERE report_ref = :ref"),
-                {"ref": row.outcome_ref},
-            ).first()
-            if report_row is not None:
-                import json as _json
-                try:
-                    raw_report = _json.loads(str(report_row.report_json))
-                except (TypeError, ValueError):
-                    raw_report = {}
-                if isinstance(raw_report, dict):
-                    result["bundle_report"] = {
-                        "bundle_report_ref": str(report_row.report_ref),
-                        "formal_plan_ref": raw_report.get("formal_plan_ref"),
-                        "target_outcomes": list(raw_report.get("target_outcomes") or ()),
-                        "brief_reports": list(raw_report.get("brief_reports") or ()),
-                        "notes": raw_report.get("notes", ""),
-                        "escalation": raw_report.get("escalation", None),
-                    }
         if commit.closure is not None:
             result["closure"] = commit.closure
         if row.disposition == "completed" and row.stage in _STAGE_SOURCES:

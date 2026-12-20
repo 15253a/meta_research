@@ -86,15 +86,15 @@ class VerifiedBundleReportReceipt:
     formal_plan_ref: str
     plan_document_hash: str
     formal_plan_content_receipt: AcceptanceReceipt
-    formal_plan_projection_digest: str
-    formal_plan_projection_receipt: AcceptanceReceipt
-    completion_contract_hash: str
-    formal_plan_briefs_hash: str
-    target_graph_ref: str
-    target_graph_generation: int
-    target_set_hash: str
-    coverage_hash: str
-    target_graph_receipt: AcceptanceReceipt
+    formal_plan_projection_digest: str | None
+    formal_plan_projection_receipt: AcceptanceReceipt | None
+    completion_contract_hash: str | None
+    formal_plan_briefs_hash: str | None
+    target_graph_ref: str | None
+    target_graph_generation: int | None
+    target_set_hash: str | None
+    coverage_hash: str | None
+    target_graph_receipt: AcceptanceReceipt | None
     target_refs: tuple[str, ...]
     notice_refs: tuple[str, ...]
     handoff_manifest_refs: tuple[str, ...]

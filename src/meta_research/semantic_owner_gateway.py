@@ -18,9 +18,12 @@ from meta_research.candidate_promote_operations import (
 )
 
 from collections.abc import Callable
+import json
 import math
 from dataclasses import dataclass, replace
 from typing import cast
+
+from sqlalchemy import text
 
 from meta_research.acquisition import (
     ACQUISITION_ROUTE_POLICY,
@@ -33,7 +36,10 @@ from meta_research.acquisition import (
     aggregate_batch_status,
     freeze_acquisition_item_artifacts,
 )
-from meta_research.bundle_contract import target_execution_authorization_requirement
+from meta_research.bundle_contract import (
+    target_execution_assertion,
+    target_execution_authorization_requirement,
+)
 from meta_research.bundle_protocol import (
     BundleProtocolError,
     TargetFrontierEntry,
@@ -45,6 +51,8 @@ from meta_research.bundle_protocol import (
 )
 from meta_research.owners.advancement_engine import AdvancementEngineInterface
 from meta_research.owners.agent_runtime import (
+    _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
+    _TARGET_AUTHORIZATION_OBLIGATION,
     _TARGET_AUTHORIZATION_PURPOSE,
     AgentRuntimeInterface,
     BundleStageRun,
@@ -1669,6 +1677,14 @@ def _open_q3_slim_capability_authorization(
     operation_binding = _root_human_request_operation_binding(
         scope, context, generation=generation
     )
+    target_condition = target_execution_assertion(
+        quest_ref=quest_ref,
+        stage_request_ref=stage_request_ref,
+        graph_ref=graph_ref,
+        target_ref=target_ref,
+        target_spec_hash=target_spec_hash,
+        risk_class="high",
+    )
     target_assertion: dict[str, object] = {
         "schema_ref": "meta-research/root-agent-human-request-target/v1",
         "root": {
@@ -1679,16 +1695,7 @@ def _open_q3_slim_capability_authorization(
             "fence_ref": context.fence_ref,
             "waiter_generation": generation,
         },
-        "condition": {
-            "schema_ref": "meta-research/target-execution-assertion/v1",
-            "operation": "execute_target",
-            "quest_ref": quest_ref,
-            "stage_request_ref": stage_request_ref,
-            "graph_ref": graph_ref,
-            "target_ref": target_ref,
-            "target_spec_hash": target_spec_hash,
-            "risk_class": "high",
-        },
+        "condition": target_condition,
     }
     if reason_text:
         target_assertion["help_context"] = {
@@ -1711,10 +1718,10 @@ def _open_q3_slim_capability_authorization(
             operation_binding=operation_binding,
             predecessor_request_ref=None,
             request_kind="capability_authorization",
-            obligation=f"Authorize high-risk Target {target_ref}",
+            obligation=_TARGET_AUTHORIZATION_OBLIGATION,
             business_purpose=_TARGET_AUTHORIZATION_PURPOSE,
             target_assertion=target_assertion,
-            acceptance_conditions=("Authorize or decline execution of this exact Target specification.",),
+            acceptance_conditions=_TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
             direct_waiter={
                 "waiter_ref": scope["waiter_ref"],
                 "generation": generation,

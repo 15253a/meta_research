@@ -1253,6 +1253,8 @@ class QuestGoalOwnerMixin:
                     block = connection.execute(
                         text(
                             "SELECT 1 FROM ar_target_goal_admission_blocks WHERE "
+                            "target_ref=:target_ref "
+                            "UNION SELECT 1 FROM ar_target_work_notices WHERE "
                             "target_ref=:target_ref"
                         ),
                         {"target_ref": target_ref},
@@ -1932,6 +1934,13 @@ class QuestGoalOwnerMixin:
             if block is not None:
                 actual = "blocked" if block.intent_ref == row.intent_ref else "superseded"
             else:
+                notice = connection.execute(
+                    text(
+                        "SELECT kind FROM ar_target_work_notices WHERE "
+                        "target_ref=:target_ref LIMIT 1"
+                    ),
+                    {"target_ref": target_ref},
+                ).first()
                 started = connection.execute(
                     text(
                         "SELECT 1 WHERE "
@@ -1944,7 +1953,9 @@ class QuestGoalOwnerMixin:
                     ),
                     {"target_ref": target_ref},
                 ).first()
-                if started is not None:
+                if notice is not None and str(notice.kind) == "goal_cancelled":
+                    actual = "blocked"
+                elif started is not None or notice is not None:
                     actual = "obsolete"
                 elif current_revision_ref is not None and row.revision_ref != current_revision_ref:
                     actual = "superseded"

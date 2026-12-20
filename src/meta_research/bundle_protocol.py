@@ -692,6 +692,20 @@ class BundleReportTargetOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class BundleBriefReport:
+    brief_key: str
+    execution: str
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BundleEscalation:
+    kind: str
+    reason: str
+    details: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class BundleReport:
     disposition: str
     stage_request_ref: str
@@ -721,6 +735,9 @@ class BundleReport:
     provenance: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     target_outcomes: Tuple[BundleReportTargetOutcome, ...] = ()
     replan_synthesis: Optional[BundleReplanBasis] = None
+    brief_reports: Tuple[BundleBriefReport, ...] = ()
+    notes: str = ""
+    escalation: Optional[BundleEscalation] = None
 
 
 _CANONICAL_TYPES = frozenset(
@@ -765,6 +782,8 @@ _CANONICAL_TYPES = frozenset(
         BundlePause,
         BundleReplanBasis,
         BundleReportTargetOutcome,
+        BundleBriefReport,
+        BundleEscalation,
         BundleReport,
     }
 )
@@ -1136,7 +1155,7 @@ def validate_target_run_handoff(handoff: TargetRunHandoff) -> str:
     if type(terminal) is UnlaunchedTargetCancellation:
         if (
             terminal.barrier_kind
-            not in {"authorization_declined", "dependency_cancelled", "goal_cancelled"}
+            not in {"authorization_declined", "dependency_cancelled", "goal_cancelled", "technical_blocker"}
             or terminal.origin != "system"
             or not terminal.target_ref.strip()
             or not terminal.reason.strip()
@@ -1190,6 +1209,15 @@ def validate_target_run_handoff(handoff: TargetRunHandoff) -> str:
         and terminal.origin == "agent"
         and terminal.asset_manifest_ref is not None
     )
+    is_system_stop_technical_blocker = (
+        type(terminal) is TechnicalBlocker
+        and terminal.origin == "system"
+        and terminal.blocker_ref.startswith("system_blocker_")
+    )
+    if is_system_stop_technical_blocker:
+        if handoff.code_review_preflights or handoff.stop_decisions:
+            raise BundleProtocolError("System stop TechnicalBlocker handoff is invalid")
+        return digest
     if is_root_semantic_barrier or is_root_agent_technical_blocker:
         handle = handoff.handle_history[-1] if handoff.handle_history else None
         if (

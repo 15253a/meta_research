@@ -280,7 +280,9 @@ def _bundle_stage_report_closure(
             accepted.formal_plan_projection_digest
         ),
         "formal_plan_projection_receipt": (
-            accepted.formal_plan_projection_receipt.as_public_dict()
+            None
+            if accepted.formal_plan_projection_receipt is None
+            else accepted.formal_plan_projection_receipt.as_public_dict()
         ),
         "completion_contract_hash": accepted.completion_contract_hash,
         "formal_plan_briefs_hash": accepted.formal_plan_briefs_hash,
@@ -292,7 +294,11 @@ def _bundle_stage_report_closure(
         "target_graph_generation": accepted.target_graph_generation,
         "target_set_hash": accepted.target_set_hash,
         "coverage_hash": accepted.coverage_hash,
-        "target_graph_receipt": accepted.target_graph_receipt.as_public_dict(),
+        "target_graph_receipt": (
+            None
+            if accepted.target_graph_receipt is None
+            else accepted.target_graph_receipt.as_public_dict()
+        ),
         "target_refs": list(accepted.target_refs),
         "notice_refs": list(accepted.notice_refs),
         "handoff_manifest_refs": list(accepted.handoff_manifest_refs),
@@ -7806,8 +7812,11 @@ class SQLiteAdvancementEngine(
                 or accepted.report.formal_plan_ref != formal_plan.formal_plan_ref
                 or accepted.formal_plan_ref != formal_plan.formal_plan_ref
                 or accepted.plan_document_hash != formal_plan.plan_document_hash
-                or accepted.formal_plan_projection_receipt.subject_ref
-                != accepted.formal_plan_projection_digest
+                or (
+                    accepted.formal_plan_projection_receipt is not None
+                    and accepted.formal_plan_projection_receipt.subject_ref
+                    != accepted.formal_plan_projection_digest
+                )
                 or validate_bundle_report(accepted.report) != accepted.report_hash
             ):
                 raise OwnerConflict("bundle_report_advancement_binding_invalid")

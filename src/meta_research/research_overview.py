@@ -559,17 +559,27 @@ class ResearchOverviewReader(AcceptedResearchReader):
                             term_summary = _trim_text(term.get("summary") or term.get("reason"), 200)
                     except (TypeError, ValueError):
                         pass
-                    if handoff_info.get("semantic_barrier_fact_ref") or term_kind in {"semantic_barrier", "SemanticBarrier"}:
+                    if (
+                        handoff_info.get("semantic_barrier_fact_ref")
+                        or term_kind in {"semantic_barrier", "SemanticBarrier"}
+                        or (isinstance(term, dict) and "route_dispositions" in term)
+                    ):
                         blocker = {
                             "code": "semantic_barrier",
                             "summary_zh": term_summary or "遇到科学或数据障碍，需调整方案",
                         }
-                    elif term_kind in {"technical_blocker", "TechnicalBlocker"}:
+                    elif (
+                        term_kind in {"technical_blocker", "TechnicalBlocker"}
+                        or (isinstance(term, dict) and "blocker_ref" in term)
+                    ):
                         blocker = {
                             "code": "technical_blocker",
                             "summary_zh": term_summary or "执行遇到局部故障已终止",
                         }
-                    elif term_kind in {"goal_work_disposition", "GoalWorkDisposition", "UnlaunchedTargetCancellation"}:
+                    elif (
+                        term_kind in {"goal_work_disposition", "GoalWorkDisposition", "UnlaunchedTargetCancellation"}
+                        or (isinstance(term, dict) and ("goal_work_intent_ref" in term or "barrier_kind" in term))
+                    ):
                         blocker = {
                             "code": str(term.get("barrier_kind") or "goal_work_disposition") if isinstance(term, dict) else "goal_work_disposition",
                             "summary_zh": term_summary or "已按研究目标或授权决定取消",

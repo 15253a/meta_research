@@ -170,6 +170,19 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             identity=(quest_ref, source_ref, version_token, 'canonical-json', reader_source_quest_ref),
             source_ref=source_ref,
         )
+    if isinstance(source_ref, str) and source_ref.startswith("target_handoff_manifest_"):
+        projected = _load_target_handoff_manifest_projection(
+            memory,
+            quest_ref=quest_ref,
+            manifest_ref=source_ref,
+        )
+        page = exact_page(projected, version_token=source_ref)
+        page.pop("content_hash", None)
+        return {
+            **page,
+            "source_ref": source_ref,
+            **({"version_ref": version_ref} if version_ref is not None else {}),
+        }
     if source_ref.startswith("target_commit_"):
         # Multi-asset TargetCommit must be pinned via version_ref (never guess).
         if version_ref is None:
@@ -450,13 +463,6 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 "evidence_basis": record["evidence_basis"],
                 "citation_source": citation_source,
             }
-    if isinstance(source_ref, str) and source_ref.startswith("target_handoff_manifest_"):
-        return _read_target_handoff_manifest_page(
-            memory,
-            quest_ref=quest_ref,
-            manifest_ref=source_ref,
-            version_ref=version_ref,
-        )
     if version_ref is None:
         with memory._database.read_snapshot() as connection:
             commit_row = connection.execute(
@@ -1519,12 +1525,11 @@ def _project_target_handoff_manifest_business_view(
     return {k: v for k, v in result.items() if k in _HANDOFF_BUSINESS_WHITELIST}
 
 
-def _read_target_handoff_manifest_page(
+def _load_target_handoff_manifest_projection(
     memory,
     *,
     quest_ref: str,
     manifest_ref: str,
-    version_ref: str | None = None,
 ) -> dict[str, object]:
     with memory._database.read_snapshot() as connection:
         row = connection.execute(
@@ -1545,14 +1550,7 @@ def _read_target_handoff_manifest_page(
         raise OwnerConflict("content_unavailable") from error
     if not isinstance(handoff, dict):
         raise OwnerConflict("content_unavailable")
-    projected = _project_target_handoff_manifest_business_view(
+    return _project_target_handoff_manifest_business_view(
         target_ref=str(row.target_ref),
         handoff=handoff,
     )
-    page = exact_page(projected, version_token=manifest_ref)
-    page.pop("content_hash", None)
-    return {
-        **page,
-        "source_ref": manifest_ref,
-        **({"version_ref": version_ref} if version_ref is not None else {}),
-    }

@@ -409,6 +409,81 @@ class BundleStageWorker:
                 raise OwnerConflict("bundle_native_replacement_context_missing")
         if graph is None:
             execution = run.execution
+            if (
+                isinstance(execution.outcome, dict)
+                and execution.outcome.get("action") == "close_bundle"
+                and execution.outcome.get("targets") in (None, [])
+            ):
+                formal_plan_content = (
+                    self._research_graph.query_formal_plan_content_acceptance(
+                        accepted_formal_plan.formal_plan_ref
+                    )
+                )
+                if formal_plan_content is None:
+                    self._research_graph.accept_formal_plan_content(
+                        formal_plan_ref=accepted_formal_plan.formal_plan_ref,
+                        idempotency_key=_operation_key(
+                            "bundle-formal-plan-content",
+                            request.request_ref,
+                            accepted_formal_plan.formal_plan_ref,
+                        ),
+                    )
+                    return True
+                accepted_report = self._agent_runtime.query_bundle_run_report(run.run_ref)
+                if accepted_report is None:
+                    from meta_research.bundle_protocol import BundleBriefReport, BundleEscalation
+
+                    raw_briefs = execution.outcome.get("brief_reports") or ()
+                    brief_objs = tuple(
+                        BundleBriefReport(
+                            brief_key=str(item["brief_key"]),
+                            execution=str(item["execution"]),
+                            note=str(item.get("note") or ""),
+                        )
+                        for item in raw_briefs
+                        if isinstance(item, dict)
+                    )
+                    raw_esc = execution.outcome.get("escalation")
+                    esc_obj = (
+                        BundleEscalation(
+                            kind=str(raw_esc["kind"]),
+                            reason=str(raw_esc["reason"]),
+                            details=str(raw_esc.get("details") or ""),
+                        )
+                        if isinstance(raw_esc, dict)
+                        else None
+                    )
+                    closing_notes = str(execution.outcome.get("notes") or "")
+                    candidate = self._agent_runtime.build_bundle_report_candidate(
+                        run_ref=run.run_ref,
+                        attempt_ref=run.attempt_ref,
+                        fence_ref=run.fence_ref,
+                        disposition="closed",
+                        formal_plan_content_receipt=formal_plan_content.receipt,
+                        formal_plan_projection_receipt=None,
+                        target_graph_ref=None,
+                        target_graph_receipt=None,
+                        brief_reports=brief_objs,
+                        notes=closing_notes,
+                        escalation=esc_obj,
+                    )
+                    report_hash = canonical_hash(projection_plain_value(candidate))
+                    accepted_report = self._agent_runtime.accept_bundle_report(
+                        run_ref=run.run_ref,
+                        attempt_ref=run.attempt_ref,
+                        fence_ref=run.fence_ref,
+                        report=candidate,
+                        formal_plan_content_receipt=formal_plan_content.receipt,
+                        formal_plan_projection_receipt=None,
+                        target_graph_ref=None,
+                        target_graph_receipt=None,
+                        idempotency_key=_operation_key(
+                            "bundle-report-accept", run.run_ref, report_hash
+                        ),
+                    )
+                    self._observation = BundleObservation("ready")
+                    return True
+                return self._consume_bundle_report(request, run, accepted_report)
             rejection = self._research_graph.query_target_graph_rejection(
                 execution.submission_ref
             )
@@ -870,6 +945,22 @@ class BundleStageWorker:
         # AR has accepted a launch (or owns a recoverable runtime frontier),
         # Target's own lifecycle carries the existing execution authority;
         # a new Bundle Attempt must not request that authorization again.
+        # Restart-safe cascade: ensure any unlaunched Target whose ancestor
+        # already has a non-commit terminal notice receives dependency_cancelled.
+        for candidate_target in graph.targets:
+            if candidate_target.target_ref in committed_refs:
+                continue
+            existing_notice = self._agent_runtime.query_target_work_notice(
+                candidate_target.target_ref
+            )
+            if existing_notice is not None and existing_notice.kind in {
+                "authorization_declined",
+                "dependency_cancelled",
+                "goal_cancelled",
+                "technical_blocker",
+                "semantic_barrier",
+            }:
+                self._cancel_unlaunched_dependents(graph, candidate_target.target_ref)
         frontier = tuple(
             target
             for target in self._research_graph.query_target_frontier(graph.graph_ref)
@@ -1012,14 +1103,69 @@ class BundleStageWorker:
                 return False
             # The root can read the launch envelope while choosing. Materialize
             # its prerequisites here; only a recorded dispatch permits admission.
+            # r9 Ticket #09: permanently unavailable/unselected pre-launch inputs
+            # cancel immediately into unlaunched terminal state (OV-DV-09) rather
+            # than spinning in waiting.
+            _permanent_input_errors = {
+                "target_input_asset_unavailable",
+                "target_input_asset_not_selected",
+                "target_input_asset_version_not_selected",
+                "target_input_evidence_not_selected",
+                "target_input_selection_not_selected",
+            }
             input_errors: dict[str, str] = {}
+            cancelled_any_input = False
             for target in launchable:
                 try:
                     if self._prepare_launch_inputs(target):
                         return True
                 except OwnerConflict as error:
-                    input_errors[target.target_ref] = error.code
+                    if error.code in _permanent_input_errors:
+                        self._agent_runtime.publish_unlaunched_target_cancellation(
+                            target.target_ref,
+                            barrier_kind="technical_blocker",
+                            reason=f"Pre-launch input failure: {error.code}",
+                            idempotency_key=_operation_key(
+                                "target-prelaunch-input-cancel", target.target_ref, error.code
+                            ),
+                        )
+                        self._cancel_unlaunched_dependents(graph, target.target_ref)
+                        cancelled_any_input = True
+                    else:
+                        input_errors[target.target_ref] = error.code
+            if cancelled_any_input:
+                self._observation = BundleObservation("ready", "target_prelaunch_input_cancelled")
+                return True
             self._input_error_recheck_at.pop(run.run_ref, None)
+            if (
+                launchable
+                and not input_errors
+                and not root_human_request_needed
+                and not coordination_after_no_action
+                and run.native_session_ref is not None
+            ):
+                # r9 Ticket #09: deterministically auto-launch ready normal
+                # (and already-authorized high-risk) frontier without invoking
+                # provider.schedule_targets.
+                self._agent_runtime.record_bundle_dispatch_decision(
+                    run_ref=run.run_ref,
+                    attempt_ref=run.attempt_ref,
+                    fence_ref=run.fence_ref,
+                    native_session_ref=run.native_session_ref,
+                    graph_ref=graph.graph_ref,
+                    generation=dispatch_generation,
+                    frontier=dispatch_frontier,
+                    state=dispatch_state,
+                    action="dispatch",
+                    selected_target_refs=tuple(target.target_ref for target in launchable),
+                    rationale="Auto-launch ready frontier targets.",
+                    inbox_checkpoint=inbox_checkpoint,
+                    idempotency_key=_operation_key(
+                        "bundle-auto-dispatch", run.run_ref, str(dispatch_generation)
+                    ),
+                )
+                self._observation = BundleObservation("ready")
+                return True
             if input_errors:
                 dispatch_state["launch_input_errors"] = input_errors
                 if (
@@ -1196,16 +1342,31 @@ class BundleStageWorker:
                     pending_dispatch.decision_ref, authorizations=authorizations,
                 )
             except OwnerConflict as error:
-                if error.code not in {
-                    "capability_authorization_receipt_invalid",
-                    "target_launch_authorization_invalid",
-                    "target_launch_frontier_invalid",
-                    "target_candidate_projection_required",
+                _permanent_input_codes = {
                     "target_input_asset_unavailable",
                     "target_input_asset_not_selected",
                     "target_input_asset_version_not_selected",
                     "target_input_evidence_not_selected",
                     "target_input_selection_not_selected",
+                }
+                if error.code in _permanent_input_codes:
+                    for failed_ref in pending_dispatch.selected_target_refs:
+                        self._agent_runtime.publish_unlaunched_target_cancellation(
+                            failed_ref,
+                            barrier_kind="technical_blocker",
+                            reason=f"Pre-launch input failure: {error.code}",
+                            idempotency_key=_operation_key(
+                                "target-prelaunch-input-cancel", failed_ref, error.code
+                            ),
+                        )
+                        self._cancel_unlaunched_dependents(graph, failed_ref)
+                    self._observation = BundleObservation("ready", "target_prelaunch_input_cancelled")
+                    return True
+                if error.code not in {
+                    "capability_authorization_receipt_invalid",
+                    "target_launch_authorization_invalid",
+                    "target_launch_frontier_invalid",
+                    "target_candidate_projection_required",
                 }:
                     raise
                 self._observation = BundleObservation("waiting", error.code)
@@ -1582,11 +1743,16 @@ class BundleStageWorker:
             return "replan_required"
         if any(type(terminal) is GoalWorkDisposition for terminal in terminals):
             return "replan_required"
+        if any(
+            type(terminal) in {TechnicalBlocker, UnlaunchedTargetCancellation}
+            for terminal in terminals
+        ):
+            return "closed"
         if terminals and not unlaunched_refs and all(
             type(terminal) is AcceptedMeasurementClosure for terminal in terminals
         ):
             return "realized"
-        return None
+        return "closed"
 
     def _consume_bundle_report(
         self,
@@ -1719,24 +1885,48 @@ class BundleStageWorker:
             self._observation = BundleObservation("waiting", "target_high_risk_authorization_required")
             return None, False
         responses = cast(list[dict[str, object]], request.get("responses", []))
-        if request.get("status") == "open":
-            declined = tuple(
-                cast(str, response["response_ref"])
-                for response in responses
-                if response.get("decision") == "declined"
-                and isinstance(response.get("response_ref"), str)
+        declined = tuple(
+            cast(str, response["response_ref"])
+            for response in responses
+            if response.get("decision") == "declined"
+            and isinstance(response.get("response_ref"), str)
+        )
+        deferred = tuple(
+            cast(str, response["response_ref"])
+            for response in responses
+            if response.get("decision") == "deferred"
+            and isinstance(response.get("response_ref"), str)
+        )
+        disposition_obj = request.get("disposition")
+        disposition_reason = (
+            disposition_obj.get("reason_code")
+            if isinstance(disposition_obj, dict)
+            else request.get("reason_code")
+        )
+        is_declined = bool(
+            declined
+            or request.get("status") == "declined"
+            or disposition_reason in {"human_declined_exact_obligation", "target_authorization_declined"}
+        )
+        is_deferred = bool(
+            not is_declined
+            and (
+                deferred
+                or disposition_reason == "human_deferred_exact_obligation"
             )
-            if declined:
-                decline_note = next(
-                    (
-                        str(response.get("note") or "").strip()
-                        for response in responses
-                        if response.get("response_ref") in declined
-                        and isinstance(response.get("note"), str)
-                        and str(response.get("note")).strip()
-                    ),
-                    "High-risk authorization declined by human.",
-                )
+        )
+        if is_declined:
+            decline_note = next(
+                (
+                    str(response.get("note") or "").strip()
+                    for response in responses
+                    if (not declined or response.get("response_ref") in declined)
+                    and isinstance(response.get("note"), str)
+                    and str(response.get("note")).strip()
+                ),
+                "High-risk authorization declined by human.",
+            )
+            if request.get("status") == "open" and declined:
                 self._agent_runtime.evaluate_human_request(
                     cast(str, request["request_ref"]),
                     response_refs=declined,
@@ -1747,19 +1937,23 @@ class BundleStageWorker:
                         "target-human-decline", target.target_ref
                     ),
                 )
-                # Q3-slim 1A: cancel ONLY this declined target_ref into Bundle Inbox
-                # (no ar_target_launches row fabricated), and settle dependent unlaunched targets.
-                self._agent_runtime.publish_unlaunched_target_cancellation(
-                    target.target_ref,
-                    barrier_kind="authorization_declined",
-                    reason=decline_note,
-                    idempotency_key=_operation_key(
-                        "target-auth-declined-cancel", target.target_ref
-                    ),
-                )
-                self._cancel_unlaunched_dependents(graph, target.target_ref)
-                self._observation = BundleObservation("ready", "target_high_risk_authorization_declined")
-                return None, True
+            # Q3-slim 1A: idempotently cancel ONLY this declined target_ref into Bundle Inbox
+            # (no ar_target_launches row fabricated), and settle dependent unlaunched targets.
+            self._agent_runtime.publish_unlaunched_target_cancellation(
+                target.target_ref,
+                barrier_kind="authorization_declined",
+                reason=decline_note,
+                idempotency_key=_operation_key(
+                    "target-auth-declined-cancel", target.target_ref
+                ),
+            )
+            self._cancel_unlaunched_dependents(graph, target.target_ref)
+            self._observation = BundleObservation("ready", "target_high_risk_authorization_declined")
+            return None, True
+        if is_deferred:
+            self._observation = BundleObservation("waiting", "target_high_risk_authorization_deferred")
+            return None, False
+        if request.get("status") == "open":
             authorization_ref = self._target_authorization_receipt(
                 request, requirement
             )
@@ -3178,7 +3372,7 @@ class BundleStageWorker:
             adapter_kind=run.primary_draft.adapter_kind,
             output_kind=cast(str, _bundle_primary_output_kind(run)),
         )
-        if draft.output_kind not in {"target_plan", "replan_required"}:
+        if draft.output_kind not in {"target_plan", "replan_required", "close_bundle"}:
             self._observation = BundleObservation("failure", "bundle_skill_output_kind_invalid")
             return False
         result = None
@@ -3838,6 +4032,8 @@ def _bundle_primary_output_kind(run: BundleStageRun) -> str | None:
     checkpoint = run.primary_draft
     if checkpoint is None:
         return None
+    if checkpoint.draft.get("action") == "close_bundle":
+        return "close_bundle"
     if set(checkpoint.draft) == {"rationale", "replan_basis"} and isinstance(
         checkpoint.draft.get("replan_basis"), dict
     ):
@@ -3994,33 +4190,13 @@ def _target_authorization_command(
     requirement: dict[str, object],
     human_request: dict[str, object] | None,
 ) -> dict[str, object]:
-    condition = _root_target_authorization_assertion(run, assertion)
-    recorded = None if human_request is None else human_request.get("target_assertion")
-    if isinstance(recorded, dict) and target_execution_technical_binding(recorded) == condition:
-        # Replay the original request's frozen facts, including legacy absence.
-        condition = recorded
-    else:
-        condition["help_context"] = target_execution_help_context(target.spec)
+    del run, assertion, requirement, human_request
     return {
         "semantic_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
         "reconciliation_operation_id": "effects.reconcile",
         "arguments": {
-            "effect_id": "target-authorization-"
-            + canonical_hash(
-                {
-                    "run_ref": run.run_ref,
-                    "attempt_ref": run.attempt_ref,
-                    "target_ref": target.target_ref,
-                    "condition": assertion,
-                }
-            )[:64],
             "request_kind": "capability_authorization",
-            "obligation": _TARGET_AUTHORIZATION_OBLIGATION,
-            "condition": condition,
-            "acceptance_conditions": list(
-                _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS
-            ),
-            "required_authorization": requirement,
+            "target_ref": target.target_ref,
         },
     }
 

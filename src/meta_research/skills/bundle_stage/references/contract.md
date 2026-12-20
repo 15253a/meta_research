@@ -50,53 +50,22 @@ Bundle 工作台临时文件不是 Target 冻结输入：需跨轮或供 Target 
 ```json
 {
   "provider_output": {
-    "target_plan": {
-      "initial_strategy_update": {
-        "notes": "Dispatch one initial target covering __experiment__.",
-        "candidates": [
-          {
-            "candidate": {
-              "local_label": "target-1",
-              "experiment_keys": ["__experiment__"],
-              "implementation_revision_ref": null,
-              "code_changed": false,
-              "routes": [
-                {
-                  "route_ref": "route-main",
-                  "known_external_operation_refs": []
-                }
-              ],
-              "depends_on_labels": [],
-              "direct_accepted_input_asset_refs": []
-            },
-            "measurement_contract": {
-              "evaluation_protocol_lineage": "{\"origin\":\"initial\"}",
-              "protocol_version": {
-                "evaluation_data": "{\"dataset\":\"demo\"}",
-                "split": "{\"name\":\"val\"}",
-                "preprocessing": "{\"norm\":\"standard\"}",
-                "required_metrics": [
-                  {
-                    "metric_key": "accuracy",
-                    "definition": "{\"higher_is_better\":true}"
-                  }
-                ],
-                "optional_metrics": [],
-                "internal_part_keys": [],
-                "aggregation": null,
-                "preregistered_stop_rules": []
-              },
-              "result_schema": "{\"type\":\"object\"}"
-            },
-            "risk_class": "normal",
-            "reference_baseline_refs": [],
-            "organization_guidance": null
-          }
-        ],
-        "requires_accepted_labels": [],
-        "strategy_complete": false
+    "action": "propose_targets",
+    "targets": [
+      {
+        "label": "target-1",
+        "brief_keys": ["__experiment__"],
+        "depends_on": [],
+        "input_refs": [],
+        "reference_baseline_refs": [],
+        "risk_class": "normal",
+        "evaluation_protocol": "Report exact validation metrics and qualitative observations.",
+        "guidance": "Execute initial target covering __experiment__."
       }
-    }
+    ],
+    "brief_reports": null,
+    "notes": "Dispatch one initial target covering __experiment__.",
+    "escalation": null
   }
 }
 ```

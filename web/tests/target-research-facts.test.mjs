@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { observedTargetRetry, selectTarget, targetIsExecuting, targetResearchFacts } from "../src/targetResearchFacts.ts";
+import { mergeOverviewTimelineTargets, observedTargetRetry, selectTarget, targetIsExecuting, targetResearchFacts } from "../src/targetResearchFacts.ts";
 
 const target = { target_ref: "target:1", target_key: "trial", target_run_ref: "work:1", spec_hash: "hash:1", dependency_refs: [], status: "committed" };
 const commit = (measurement) => ({ target_ref: "target:1", target_run_ref: "work:1", target_spec_hash: "hash:1", commit_ref: "commit:1",
@@ -208,3 +208,28 @@ test("default execution requires the exact current root and foreground scope, in
   }
   for (const status of ["completed", "stopped", "pending", "failed", "unavailable"]) assert.equal(targetIsExecuting({ ...liveTarget, current_execution: { ...execution, status } }, exactRoots, retryStatus.foreground), false);
 });
+
+test("r9 #09: cancelled overview target carrying blocker details stays cancelled instead of blocked", () => {
+  const entries = mergeOverviewTimelineTargets({
+    cycleRef: "cycle:1",
+    questionRef: "question:1",
+    paused: false,
+    overviewTargets: [
+      {
+        target_ref: "target:cancel1",
+        target_key: "cancelled-high-risk",
+        status: "cancelled",
+        blocker: { code: "authorization_declined", summary_zh: "人类拒绝高风险执行" },
+      },
+    ],
+    liveGraphTargets: [],
+    liveCommits: [],
+    sessions: [],
+    recordedNodes: [],
+  });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].status, "已取消");
+  assert.equal(entries[0].blocked, false);
+  assert.equal(entries[0].executing, false);
+});
+

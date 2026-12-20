@@ -150,3 +150,139 @@ def test_rolling_operation_identity_uses_only_stable_4_keys() -> None:
     id_b = _rolling_operation_identity(req_b)
     assert id_a == id_b
     assert set(id_a) == {"stage_request_ref", "run_ref", "root_session_ref", "graph_ref"}
+
+
+def test_live_bundle_schemas_use_unified_two_action_eight_key_contract() -> None:
+    from meta_research.bundle_skill import _bundle_action_schema, _target_batch_schema, _target_plan_envelope_schema
+
+    primary_schema = _target_plan_envelope_schema(None)  # type: ignore[arg-type]
+    rolling_schema = _target_batch_schema(None)  # type: ignore[arg-type]
+    canonical = _bundle_action_schema()
+    assert primary_schema == canonical
+    assert rolling_schema == canonical
+    assert canonical["properties"]["action"]["enum"] == ["propose_targets", "close_bundle"]
+    target_items = canonical["properties"]["targets"]["anyOf"][0]["items"]
+    assert set(target_items["required"]) == {
+        "label",
+        "brief_keys",
+        "depends_on",
+        "input_refs",
+        "reference_baseline_refs",
+        "risk_class",
+        "evaluation_protocol",
+        "guidance",
+    }
+    assert "routes" not in target_items["properties"]
+
+
+def test_assemble_bundle_primary_handles_8_key_propose_and_zero_dispatch_close() -> None:
+    from meta_research.bundle_contract import validate_target_plan
+    from meta_research.bundle_output_assembly import assemble_bundle_primary
+    from meta_research.bundle_target_contract import PLAN_DOCUMENT_SCHEMA_REF
+
+    plan_doc = {
+        "schema_ref": PLAN_DOCUMENT_SCHEMA_REF,
+        "kind": "PlanDocument",
+        "bundle_disposition": "work_required",
+        "gap_set": ["gap_1"],
+        "work_briefs": [
+            {
+                "key": "B1",
+                "obligation_keys": ["gap_1"],
+                "goal": "Verify baseline",
+                "design_and_constraints": "Keep fixed.",
+                "idea_refs": [],
+            }
+        ],
+    }
+    proposed = assemble_bundle_primary(
+        {
+            "action": "propose_targets",
+            "targets": [
+                {
+                    "label": "t1",
+                    "brief_keys": ["B1"],
+                    "depends_on": [],
+                    "input_refs": ["dataset_1", "M1"],
+                    "reference_baseline_refs": [],
+                    "risk_class": "normal",
+                    "evaluation_protocol": "Report holdout accuracy.",
+                    "guidance": "Run once.",
+                }
+            ],
+            "brief_reports": None,
+            "notes": "Start t1.",
+            "escalation": None,
+        },
+        plan_doc,
+        formal_plan_ref="formal_plan_1",
+        context_pack_ref="ctx_1",
+        context_pack_hash="a" * 64,
+    )
+    assert "target_plan" in proposed
+    cand = proposed["target_plan"]["initial_strategy_update"]["candidates"][0]
+    assert cand["candidate"]["local_label"] == "t1"
+    assert cand["candidate"]["direct_accepted_input_asset_refs"] == ["dataset_1", "M1"]
+    digest = validate_target_plan(
+        proposed["target_plan"],
+        formal_plan_ref="formal_plan_1",
+        context_pack_ref="ctx_1",
+        context_pack_hash="a" * 64,
+        plan_document=plan_doc,
+    )
+    assert isinstance(digest, str) and len(digest) == 64
+
+    closed = assemble_bundle_primary(
+        {
+            "action": "close_bundle",
+            "targets": None,
+            "brief_reports": [{"brief_key": "B1", "execution": "none", "note": "Blocked before start."}],
+            "notes": "Closing without dispatch.",
+            "escalation": None,
+        },
+        plan_doc,
+    )
+    assert closed["action"] == "close_bundle"
+    assert closed["targets"] == []
+    assert closed["brief_reports"][0]["execution"] == "none"
+
+
+def test_system_stop_technical_blocker_handoff_validates_and_short_ref_imported() -> None:
+    import meta_research.owners.agent_runtime as ar_mod
+    from meta_research.bundle_protocol import (
+        ReceiptProof,
+        TargetRunHandoff,
+        TechnicalBlocker,
+        validate_target_run_handoff,
+    )
+
+    assert callable(getattr(ar_mod, "short_ref_from_hash", None))
+    blocker = TechnicalBlocker(
+        target_ref="target_1",
+        target_run_ref="system_blocker_abc",
+        execution_attempt_ref="system_blocker_abc",
+        execution_fence_ref="system_blocker_abc",
+        blocker_ref="system_blocker_abc",
+        blocker_receipt=ReceiptProof(
+            receipt_ref="system_blocker_receipt_abc",
+            subject_ref="system_blocker_abc",
+            verified=True,
+            currentness_known=True,
+            current=True,
+        ),
+        reason="Local disk quota exhausted.",
+        recovery_ready=False,
+        bundle_decision_required=True,
+        origin="system",
+    )
+    handoff = TargetRunHandoff(
+        handle_history=(),
+        code_review_preflights=(),
+        stop_decisions=(),
+        recovered_blockers=(),
+        recovery_evidence_refs=(),
+        terminal=blocker,
+    )
+    digest = validate_target_run_handoff(handoff)
+    assert isinstance(digest, str) and len(digest) == 64
+
