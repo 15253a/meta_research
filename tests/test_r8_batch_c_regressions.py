@@ -517,20 +517,18 @@ def test_f6a_candidates_promote_zero_hash_idempotent_parent_reuse_and_reconcile(
         )
         assert first["commit_ref"] == commit.commit_ref
         assert len(first["dataset_refs"]) == 1
-        assert len(first["dataset_version_refs"]) == 1
+        assert "dataset_version_refs" not in first
         assert len(first["environment_refs"]) == 1
         assert len(first["literature_refs"]) == 1
 
         # Verify RG tables populated ONLY for promoted items; D2/E2/L2 stay silently in RM!
         with runtime._database.read() as conn:
             ds_rows = conn.execute(text("SELECT dataset_ref, payload_json, semantic_key FROM rg_datasets")).all()
-            ds_ver_rows = conn.execute(text("SELECT dataset_version_ref, dataset_ref FROM rg_dataset_versions")).all()
             env_rows = conn.execute(text("SELECT environment_ref, payload_json, semantic_key FROM rg_environments")).all()
             lit_rows = conn.execute(
                 text("SELECT ref, payload_json FROM rg_literature_facts WHERE kind = 'register'")
             ).all()
         assert len(ds_rows) == 1 and json.loads(ds_rows[0].payload_json)["name"] == "HMM Fold0 Baseline Metrics Table"
-        assert len(ds_ver_rows) == 1
         assert len(env_rows) == 1 and json.loads(env_rows[0].payload_json)["name"] == "HMM Temporal Attribution Runtime"
         assert len(lit_rows) == 1
 
@@ -560,7 +558,7 @@ def test_f6a_candidates_promote_zero_hash_idempotent_parent_reuse_and_reconcile(
             )
         )
         assert second["dataset_refs"] == first["dataset_refs"]
-        assert second["dataset_version_refs"] == first["dataset_version_refs"]
+        assert "dataset_version_refs" not in second
         assert second["environment_refs"] == first["environment_refs"]
         with runtime._database.read() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM rg_datasets")).scalar_one() == 1

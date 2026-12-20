@@ -75,11 +75,11 @@ def test_role_catalogs_strictly_match_single_source_of_truth_deltas():
 def test_upstream_four_stages_are_strictly_symmetric(root_kind):
     catalog = set(ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind])
     if root_kind in {"idea", "plan"}:
-        assert len(catalog) == 40
+        assert len(catalog) == 38
         assert catalog == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"])
         assert "research_graph.candidates.promote" not in catalog
     else:
-        assert len(catalog) == 41
+        assert len(catalog) == 39
         assert catalog == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"]) | {
             "research_graph.candidates.promote"
         }
@@ -101,7 +101,6 @@ def test_target_role_revokes_upstream_writes_and_keeps_runtime_tools():
             (
                 "research_graph.datasets.register",
                 "research_graph.datasets.reference",
-                "research_graph.datasets.derive",
                 "research_graph.environments.register",
                 "research_graph.environments.reference",
                 "research_graph.literature.register",

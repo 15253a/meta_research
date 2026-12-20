@@ -13,7 +13,7 @@ from meta_research.semantic_owner_gateway import (
     create_semantic_owner_gateway,
     effects_reconcile_operation,
 )
-from test_research_datasets import _runtime, _asset, _dataset, _version, _quest
+from test_research_datasets import _runtime, _asset, _dataset, _quest
 
 
 @pytest.fixture
@@ -282,25 +282,20 @@ def _call(gateway, channel, operation, **arguments):
     return response["result"]
 
 
-@pytest.mark.parametrize("action", ["register", "register_version", "reference", "derive"])
+@pytest.mark.parametrize("action", ["register", "reference"])
 def test_retired_root_cannot_commit_any_dataset_effect(runtime, monkeypatch, action):
     graph, agent = runtime.owners.research_graph, runtime.owners.agent_runtime
     question = _quest(runtime, "scope")
     scope = _scope(runtime, quest_ref=question.quest_ref, root_kind="idea")
-    dataset, asset = _dataset(graph), _asset(runtime)
-    version = _version(graph, dataset, asset)
-    derived = _version(graph, dataset, asset, label="derived", key="derived") if action == "derive" else None
+    asset = _asset(runtime)
+    graph.accept_asset_role(binding=asset, role="evidence", quest_ref=question.quest_ref, idempotency_key="scope-origin")
+    dataset = _dataset(graph, binding=asset, quest_ref=question.quest_ref)
     arguments = {
-        "register": dict(semantic_key="scope:late", name="late", meaning="Must reject retired writer"),
-        "register_version": dict(dataset_ref=dataset["dataset_ref"], version_label="new",
-            meaning="Must reject retired writer", selections=[{"asset_binding": asset.as_dict(), "path": None}]),
-        "reference": dict(dataset_version_ref=version["dataset_version_ref"], question_ref=question.question_ref),
-        "derive": dict(source_dataset_version_ref=version["dataset_version_ref"],
-            derived_dataset_version_ref=None if derived is None else derived["dataset_version_ref"],
-            question_ref=question.question_ref, processing="Must reject retired writer"),
+        "register": dict(semantic_key="scope:late", name="late", meaning="Must reject retired writer",
+            selections=[{"version_ref": asset.version_ref, "path": None}]),
+        "reference": dict(dataset_ref=dataset["dataset_ref"], question_ref=question.question_ref),
     }[action]
-    method = {"register": "register_dataset", "register_version": "register_dataset_version",
-              "reference": "reference_dataset", "derive": "derive_dataset"}[action]
+    method = {"register": "register_dataset", "reference": "reference_dataset"}[action]
     original = getattr(graph, method)
     def retire_before_owner_write(**kwargs):
         _retire_scope(agent, scope, root_kind="idea")
@@ -332,7 +327,10 @@ def test_recovery_attempt_can_reconcile_and_replay_the_original_dataset_effect(r
         human_collaboration_snapshot=lambda: {},
     )
     old = _channel(gateway, scope)
-    arguments = dict(effect_id="lost-response", semantic_key="scope:ack", name="ack", meaning="An immutable accepted Dataset")
+    asset = _asset(runtime)
+    graph.accept_asset_role(binding=asset, role="evidence", quest_ref=question.quest_ref, idempotency_key="recovery-origin")
+    arguments = dict(effect_id="lost-response", semantic_key="scope:ack", name="ack",
+        meaning="An immutable accepted Dataset", selections=[{"version_ref": asset.version_ref, "path": None}])
     created = _call(gateway, old, "register", **arguments)
     assert not created.get("isError"), created
     next_scope = _scope(runtime, quest_ref=question.quest_ref, generation=2, root_kind="idea")
@@ -364,26 +362,27 @@ def test_dataset_effect_ids_remain_separate_between_operation_families(runtime):
     asset = _asset(runtime)
     graph.accept_asset_role(binding=asset, role="evidence", quest_ref=question.quest_ref, idempotency_key="family-origin")
     dataset = _call(gateway, channel, "register", effect_id="same-id", semantic_key="family:dataset",
-        name="dataset", meaning="Shared id string is local to an operation family")["structuredContent"]["result"]
-    version = _call(gateway, channel, "register_version", effect_id="same-id", dataset_ref=dataset["dataset_ref"],
-        version_label="first", meaning="Exact collection", selections=[{"asset_binding": asset.as_dict(), "path": None}])
-    assert not version.get("isError"), version
+        name="dataset", meaning="Shared id string is local to an operation family",
+        selections=[{"version_ref": asset.version_ref, "path": None}])["structuredContent"]["result"]
+    reference = _call(gateway, channel, "reference", effect_id="same-id", dataset_ref=dataset["dataset_ref"],
+        question_ref=question.question_ref, purpose="Reference with same effect_id")
+    assert not reference.get("isError"), reference
     assert _call(gateway, channel, "effects.reconcile", operation_id="research_graph.datasets.register", effect_id="same-id")["structuredContent"]["result"] == dataset
-    assert _call(gateway, channel, "effects.reconcile", operation_id="research_graph.datasets.register_version", effect_id="same-id")["structuredContent"] == version["structuredContent"]
+    assert _call(gateway, channel, "effects.reconcile", operation_id="research_graph.datasets.reference", effect_id="same-id")["structuredContent"] == reference["structuredContent"]
 
 
 def test_concurrent_registration_still_deduplicates_and_rm_release_is_protected(runtime):
     graph = runtime.owners.research_graph
+    asset = _asset(runtime)
     def register(index):
         return graph.register_dataset(semantic_key="concurrent:shared", name="shared", meaning="Concurrent identity",
+                                      selections=[{"version_ref": asset.version_ref, "path": None}],
                                       idempotency_key=f"parallel-{index}")
     with ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(register, range(8)))
     assert len({result["dataset_ref"] for result in results}) == 1
-    asset = _asset(runtime)
-    version = _version(graph, results[0], asset)
     release = runtime.owners.research_memory.assess_release_eligibility(asset.version_ref,
         expected_reference_revision=graph.query_asset_reference_revision(), idempotency_key="release")
     assert not release.eligible
     assert "semantic_reference_active" in release.reason_codes
-    assert "dataset-version:" + version["dataset_version_ref"] in release.active_reference_refs
+    assert "dataset:" + results[0]["dataset_ref"] in release.active_reference_refs

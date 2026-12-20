@@ -491,16 +491,14 @@ def _build_datasets(
     next_reader = {"operation_id": "research_graph.datasets.page", "arguments": {"limit": 25}}
     if "rg_datasets" not in tables:
         return {"count": 0, "pointers": [], "next_reader": next_reader}
-    if {"rg_dataset_versions", "rg_dataset_references"} <= tables:
+    if "rg_dataset_references" in tables:
         rows = conn.execute(
             text(
                 "SELECT d.dataset_ref, d.semantic_key, d.payload_json FROM rg_datasets d "
                 "WHERE d.origin_quest_ref = :quest OR EXISTS ("
-                "SELECT 1 FROM rg_dataset_versions v JOIN rg_dataset_references r "
-                "ON r.dataset_version_ref = v.dataset_version_ref "
-                "JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
-                "WHERE v.dataset_ref = d.dataset_ref AND q.quest_ref = :quest) "
-                "ORDER BY d.dataset_ref"
+                "SELECT 1 FROM rg_dataset_references r JOIN rg_question_lifecycle q "
+                "ON q.question_ref = r.question_ref WHERE r.dataset_ref = d.dataset_ref "
+                "AND q.quest_ref = :quest) ORDER BY d.dataset_ref"
             ),
             {"quest": quest_ref},
         ).all()
@@ -515,51 +513,31 @@ def _build_datasets(
     if not rows:
         return {"count": 0, "pointers": [], "next_reader": next_reader}
 
-    ver_counts: dict[str, int] = {}
     ref_counts: dict[str, int] = {}
-    deriv_counts: dict[str, int] = {}
+    lineage_counts: dict[str, int] = {}
     linked_questions: dict[str, set[str]] = {}
-    if "rg_dataset_versions" in tables:
-        if "rg_dataset_references" in tables:
-            ver_sql = (
-                "SELECT v.dataset_ref, count(*) AS cnt FROM rg_dataset_versions v "
-                "WHERE v.origin_quest_ref = :quest OR EXISTS ("
-                "SELECT 1 FROM rg_dataset_references r JOIN rg_question_lifecycle q "
-                "ON q.question_ref = r.question_ref "
-                "WHERE r.dataset_version_ref = v.dataset_version_ref AND q.quest_ref = :quest) "
-                "GROUP BY v.dataset_ref"
-            )
-        else:
-            ver_sql = (
-                "SELECT v.dataset_ref, count(*) AS cnt FROM rg_dataset_versions v "
-                "WHERE v.origin_quest_ref = :quest GROUP BY v.dataset_ref"
-            )
-        for row in conn.execute(text(ver_sql), {"quest": quest_ref}).all():
-            ver_counts[str(row.dataset_ref)] = int(row.cnt)
-        if "rg_dataset_references" in tables:
-            for row in conn.execute(
-                text(
-                    "SELECT v.dataset_ref, r.question_ref FROM rg_dataset_references r "
-                    "JOIN rg_dataset_versions v ON v.dataset_version_ref = r.dataset_version_ref "
-                    "JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
-                    "WHERE q.quest_ref = :quest"
-                ),
-                {"quest": quest_ref},
-            ).all():
-                d_ref = str(row.dataset_ref)
-                ref_counts[d_ref] = ref_counts.get(d_ref, 0) + 1
-                linked_questions.setdefault(d_ref, set()).add(str(row.question_ref))
-        if "rg_dataset_derivations" in tables:
-            for row in conn.execute(
-                text(
-                    "SELECT v.dataset_ref, count(*) AS cnt FROM rg_dataset_derivations dd "
-                    "JOIN rg_dataset_versions v ON v.dataset_version_ref IN (dd.source_dataset_version_ref, dd.derived_dataset_version_ref) "
-                    "JOIN rg_question_lifecycle q ON q.question_ref = dd.question_ref "
-                    "WHERE q.quest_ref = :quest GROUP BY v.dataset_ref"
-                ),
-                {"quest": quest_ref},
-            ).all():
-                deriv_counts[str(row.dataset_ref)] = int(row.cnt)
+    if "rg_dataset_references" in tables:
+        for row in conn.execute(
+            text(
+                "SELECT r.dataset_ref, r.question_ref FROM rg_dataset_references r "
+                "JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
+                "WHERE q.quest_ref = :quest"
+            ),
+            {"quest": quest_ref},
+        ).all():
+            d_ref = str(row.dataset_ref)
+            ref_counts[d_ref] = ref_counts.get(d_ref, 0) + 1
+            linked_questions.setdefault(d_ref, set()).add(str(row.question_ref))
+    if "rg_dataset_lineage" in tables:
+        visible_refs = {str(row.dataset_ref) for row in rows}
+        for row in conn.execute(
+            text("SELECT source_dataset_ref, derived_dataset_ref FROM rg_dataset_lineage")
+        ).all():
+            src_ref = str(row.source_dataset_ref)
+            drv_ref = str(row.derived_dataset_ref)
+            if src_ref in visible_refs and drv_ref in visible_refs:
+                lineage_counts[src_ref] = lineage_counts.get(src_ref, 0) + 1
+                lineage_counts[drv_ref] = lineage_counts.get(drv_ref, 0) + 1
 
     scored = []
     for row in rows:
@@ -572,7 +550,7 @@ def _build_datasets(
             current_question_ref=current_question_ref,
             ancestors=ancestors,
         )
-        reuse = ref_counts.get(d_ref, 0) * 3 + deriv_counts.get(d_ref, 0) * 2 + ver_counts.get(d_ref, 0)
+        reuse = ref_counts.get(d_ref, 0) * 3 + lineage_counts.get(d_ref, 0) * 2
         pointer = {
             "ref": d_ref,
             "label": label,

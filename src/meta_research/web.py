@@ -3363,7 +3363,7 @@ def create_app(
 
     @app.get("/api/v1/research-content")
     def read_research_content(request: Request,quest_ref: str,source_ref: str,version_ref: str | None = None,
-            offset: int=Query(default=0,ge=0),limit: int=Query(default=16384,ge=1,le=65536),
+            offset: int=Query(default=0,ge=0),limit: int | None=Query(default=None,ge=1,le=65536),
             entry_path: str|None=None,selection_path: str|None=None) -> dict[str, object]:
         from meta_research.research_content import _UNSELECTED, read_content
         selected=((None if selection_path in {None,""} else selection_path)
@@ -3446,7 +3446,7 @@ def create_app(
             graph.verify_asset_quest_scope(resolved, quest_ref=quest_ref)
             resolved_asset_ref = resolved
         else:
-            dataset = graph.query_dataset_version(source_ref, quest_ref=quest_ref)
+            dataset = graph.query_dataset(source_ref, quest_ref=quest_ref)
             if dataset is not None:
                 if version_ref is None or version_ref not in {b["version_ref"] for b in dataset["asset_bindings"]}:
                     raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
@@ -3688,18 +3688,23 @@ def create_app(
             if dataset_ref:args={**args,"dataset_ref":dataset_ref,"query":""}
             page=graph.query_datasets(**args)
             for item in page["items"]:
+                if "dataset_reference_ref" in item:
+                    item["summary"]=item["purpose"]
+                    item["ref"]=item["dataset_reference_ref"]
+                    item.pop("reader",None)
+                    continue
                 item["summary"]=item.get("meaning","")
-                item["name"]=item.get("name",item.get("version_label",""))
-                item["ref"]=item.get("dataset_version_ref",item.get("dataset_ref"))
+                item["name"]=item.get("name","")
+                item["ref"]=item["dataset_ref"]
                 selection_readers=item.get("selection_readers") or []
-                if selection_readers:
-                    item["readers"]=[_keep_canonical_reader(sel["reader"]) for sel in selection_readers]
+                item["readers"]=([_keep_canonical_reader(sel["reader"]) for sel in selection_readers]
+                                 if selection_readers
+                                 else [canonical_reader("research_memory.content.read",{"source_ref":item["dataset_ref"],"version_ref":binding["version_ref"]})
+                                       for binding in item.get("asset_bindings",[])])
+                if item["readers"]:
                     item["reader"]=dict(item["readers"][0])
                 else:
-                    bindings=item.get("asset_bindings",[])
-                    if bindings:
-                        item["readers"]=[canonical_reader("research_memory.content.read",{"source_ref":item["dataset_version_ref"],"version_ref":b["version_ref"]}) for b in bindings]
-                        item["reader"]=dict(item["readers"][0])
+                    item.pop("reader",None)
             return page
         if entry=="environments":
             if environment_ref:args={**args,"environment_ref":environment_ref,"query":""}

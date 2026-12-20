@@ -10,8 +10,8 @@ RG 通过 **Question、Baseline、Literature、Environment、Dataset、Human Int
 | :--- | :--- | :--- | :--- |
 | **Question**（问题树与历程） | **系统自动维护** | 仅 1 口：`question_relations.record` | 建题/变更由 **系统**落账；跨分支横向语义连边由 **上游 Agent** 按需记录。 |
 | **Baseline**（方法与实验事实） | **系统自动维护** | **0 个**（纯只读） | Target 交卷由 **Finalizer + RG（系统）** 自动建 `TargetCommit/Run/Evaluation/Baseline`。 |
-| **Datasets**（数据集柜） | **上游 Agent 策展** | 4 写口（`register/register_version/reference/derive`） | 查重、版本演进与用途归 **上游 4 阶段**；Target 仅交 `dataset_candidates`。 |
-| **Environments**（环境柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | 复现价值与绑定归 **上游 4 阶段**；Target 仅交 `environment_candidates`。 |
+| **Datasets**（数据集柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **被作用物**：被剥离并固化的静态观测集合。查重、多父同型血缘（`source_dataset_refs`）与用途归 **上游 4 阶段**；Target 仅交 `dataset_candidates`。 |
+| **Environments**（环境柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **作用场**：执行前提、物理/虚拟规律、外部接入渠道或有状态交互载体。复现价值、多父同型血缘（`source_environment_refs`）与绑定归 **上游 4 阶段**；Target 仅交 `environment_candidates`。 |
 | **Literature**（文献柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | 查重、来源与阅读结论归 **上游 4 阶段**；Target 仅交 `literature_candidates`。 |
 | **Human Interact**（协作与材料） | **系统自动维护** | 仅 3 协作口（`human_request.open`、`human_guidance.read/feedback`） | 上传/挂载、指导、答复与交付卡由 **系统**自动落账并全 Quest 只读（除非用户设不可见）。 |
 
@@ -45,13 +45,13 @@ Target 承担有目的、有实际执行与反馈的科研工作，全部形态�
 
 通过 `research_graph.literature.page` / `.read` 发现 DeepFetch `LiteratureSnapshot` 与普通登记文献，核对原文入口、阅读判断、主张、反证与适用范围；关键主张回到原文核实。登记与用途关联见[资源整理与正式登记](materials-and-custody.md#资源整理与正式登记)。
 
-## Environment：理解可用研究资源
+## Environment：作用场（执行条件与交互介质）
 
-通过 `research_graph.environments.page` / `.read` 发现环境、设备设施、持久目录与服务；上游 4 阶段通过 `research_graph.environments.register` 登记，或已知另一 Quest 的精确 `environment_ref` 时显式调用 `research_graph.environments.reference` 引用到当前 Question（由 Owner 核验数字绑定在目标 Quest 的接纳后才可读，不据此遍历其他 Quest）。现成持久目录、安装或现有设备可直接按真实来源登记；有数字材料时传 `selections: [{asset_binding, path}]`（`path=null` 表整个资产；勿直接顶层传 `asset_binding`），无数字材料可为空。登记不代表当前机器或权限可用，使用前须实际核实。
+通过 `research_graph.environments.page` / `.read` 发现单层不可变 Environment 快照（设备设施、持久目录、仿真器与服务；卡片主 `reader` 永指 `.read`）。上游 4 阶段通过 `research_graph.environments.register` 登记（`source` 必填；`selections` 可选 `0..256`，仅传 `{version_ref, path?}`，`path=null` 或省略表整个资产，系统门后自动恢复 RM 权威绑定，零 64 位哈希；纯同类型多父血缘传 `source_environment_refs: [environment_*]` 与可选 `processing`），或已知另一 Quest 的精确 `environment_ref` 时显式调用 `research_graph.environments.reference` 引用到当前 Question（由 Owner 核验数字绑定在目标 Quest 的接纳后才可读，不据此遍历其他 Quest）。登记不代表当前机器或权限可用，使用前须实际核实。
 
-## Dataset：理解数据身份、版本与派生
+## Dataset：被作用物（静态观测快照）
 
-通过 `research_graph.datasets.page` / `.read` 检索语义身份、精确 `DatasetVersion` 与派生血缘。上游 4 阶段用 `datasets.register`、`register_version`（统一传 `selections: [{asset_binding, path}]`，`path=null` 表整个资产，勿直传 `asset_binding`）、`reference`、`derive` 维护；登记不复制原文件，正式消费仍须通过执行输入绑定。
+通过 `research_graph.datasets.page` / `.read` 检索单层不可变 Dataset 快照与血缘（卡片主 `reader` 永指 `.read`）。上游 4 阶段用对称 2 写口 `datasets.register`（`selections` 必填 `1..256`，仅传 `{version_ref, path?}`，`path=null` 或省略表整个资产，系统门后自动恢复 RM 权威绑定，零 64 位哈希；`source` 可选；纯同类型多父血缘传 `source_dataset_refs: [dataset_*]` 与可选 `processing`）与 `datasets.reference` 维护；登记不复制原文件，正式消费仍须通过执行输入绑定。跨类型生产关系由 Target `input_refs`、`TargetCommit`、`*.reference` 与 `source`/`processing` 表达。
 
 ## Human Interact：理解人类协作及其研究影响
 

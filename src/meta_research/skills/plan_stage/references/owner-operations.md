@@ -20,7 +20,7 @@
 - **`ScientificOutcome`**：`scientific_outcome_ref`（经 `research_graph.questions.page` / `question_history.read` 获取）。
 - **`LiteratureSnapshot`**：`literature_snapshot_...`（经 `rg_overview.literature.snapshots` 或 `research_graph.literature.page` 返回的 `snapshots` 短卡发现，再沿其 `reader` 调 `research_memory.content.read` 读取综述正文并获 `selected_evidence_binding`；**切勿把 `evidence_catalog: []` 当成仓库为空**，查文献、基线与历史实验均直接按需走 RG 六入口）。
 
-需要保管本阶段自产材料时走 `research_memory.assets.intake`；正式登记数据集/环境/文献走 RG 8 个资源写口；调整整体目标调用 `research_graph.quest_goal.read` 与 `.evolve`（见[Cycle 工作](../../references/cycle-work.md#正式-quest-目标演化)）。
+需要保管本阶段自产材料时走 `research_memory.assets.intake`；正式登记数据集/环境/文献走 RG 6 个对称资源写口；调整整体目标调用 `research_graph.quest_goal.read` 与 `.evolve`（见[Cycle 工作](../../references/cycle-work.md#正式-quest-目标演化)）。
 
 ## 正式交接、反馈和原工作续接
 

@@ -42,7 +42,7 @@ def _stable_forward(index: int, update: dict[str, object] | None = None) -> dict
         "method_contract": deepcopy(_STABLE_METHOD_CONTRACT),
         "run_bindings": {
             "upstream_commit_ref": f"commit:{index}",
-            "dataset_version_ref": f"dataset-version:{index}",
+            "dataset_ref": f"dataset:{index}",
             "workspace_path": f"/tmp/audit-{index}",
         },
         "notes": f"Research interpretation {index}",

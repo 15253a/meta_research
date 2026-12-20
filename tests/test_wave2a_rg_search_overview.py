@@ -266,59 +266,45 @@ def test_datasets_and_environments_allow_query_plus_question_ref_and_have_one_li
                 break
         q2 = next(q for q in graph.query_question_tree(q1.quest_ref) if q.question_ref != q1.question_ref)
 
-        # Register 2 datasets with versions & references across q1 and q2
+        # Register 2 datasets with single-layer snapshots & references across q1 and q2
+        b1 = _asset(runtime, content=b"ecg,rsp,eda\n1,2,3\n", key="ecg-csv")
+        b2 = _asset(runtime, content=b"mic\n0.1\n", key="mic-csv")
+        for b in (b1, b2):
+            graph.accept_asset_role(binding=b, role="evidence", quest_ref=q1.quest_ref, idempotency_key="role-" + b.version_ref)
         d_ecg = graph.register_dataset(
             semantic_key="biosig:ecg",
             name="ECG 100Hz Cohort",
-            meaning="Four-event cardiac recordings for stress study.",
+            meaning="Four-event cardiac recordings for stress study. Filtered 100Hz ECG epochs.",
             metadata={"rate_hz": 100},
             notes="Cleaned baseline cohort",
+            selections=[{"version_ref": b1.version_ref, "path": None}],
             quest_ref=q1.quest_ref,
             idempotency_key="ds-ecg",
         )
         d_noise = graph.register_dataset(
             semantic_key="biosig:noise",
             name="Unrelated Audio Logs",
-            meaning="Room microphone noise floor.",
+            meaning="Room microphone noise floor. Raw microphone recordings.",
             metadata={"rate_hz": 44100},
             notes="Not used for HRV",
+            selections=[{"version_ref": b2.version_ref, "path": None}],
             quest_ref=q1.quest_ref,
             idempotency_key="ds-noise",
         )
-        b1 = _asset(runtime, content=b"ecg,rsp,eda\n1,2,3\n", key="ecg-csv")
-        b2 = _asset(runtime, content=b"mic\n0.1\n", key="mic-csv")
-        for b in (b1, b2):
-            graph.accept_asset_role(binding=b, role="evidence", quest_ref=q1.quest_ref, idempotency_key="role-" + b.version_ref)
-        v_ecg = graph.register_dataset_version(
-            dataset_ref=d_ecg["dataset_ref"],
-            version_label="v1-clean",
-            meaning="Filtered 100Hz ECG epochs",
-            selections=[{"asset_binding": b1.as_dict(), "path": None}],
-            quest_ref=q1.quest_ref,
-            idempotency_key="v-ecg",
-        )
-        v_noise = graph.register_dataset_version(
-            dataset_ref=d_noise["dataset_ref"],
-            version_label="v1-raw",
-            meaning="Raw microphone recordings",
-            selections=[{"asset_binding": b2.as_dict(), "path": None}],
-            quest_ref=q1.quest_ref,
-            idempotency_key="v-noise",
-        )
         ref_q1_ecg = graph.reference_dataset(
-            dataset_version_ref=v_ecg["dataset_version_ref"],
+            dataset_ref=d_ecg["dataset_ref"],
             question_ref=q1.question_ref,
             purpose="Primary HRV analysis",
             idempotency_key="ref-q1-ecg",
         )
         graph.reference_dataset(
-            dataset_version_ref=v_noise["dataset_version_ref"],
+            dataset_ref=d_noise["dataset_ref"],
             question_ref=q1.question_ref,
             purpose="Background acoustic check",
             idempotency_key="ref-q1-noise",
         )
         graph.reference_dataset(
-            dataset_version_ref=v_ecg["dataset_version_ref"],
+            dataset_ref=d_ecg["dataset_ref"],
             question_ref=q2.question_ref,
             purpose="Follow-up HRV replication",
             idempotency_key="ref-q2-ecg",
@@ -592,31 +578,24 @@ def test_rg_overview_is_bounded_o1_and_preserves_cycle1_foundations_amidst_25_ne
         for idx in range(4):
             _variant(runtime, c1_baseline, f"c1-var-{idx}", description=f"Foundational variant {idx}")
 
+        c1_asset = _asset(runtime, content=b"master,data\n1,2\n", key="c1-asset")
+        graph.accept_asset_role(binding=c1_asset, role="evidence", quest_ref=root_q.quest_ref, idempotency_key="c1-role")
         c1_dataset = graph.register_dataset(
             semantic_key="cycle1:foundational-dataset",
             name="Cycle 1 Master Biosignal Dataset",
             meaning="Primary cohort shared across all cycles",
+            selections=[{"version_ref": c1_asset.version_ref, "path": None}],
             quest_ref=root_q.quest_ref,
             idempotency_key="c1-ds",
         )
-        c1_asset = _asset(runtime, content=b"master,data\n1,2\n", key="c1-asset")
-        graph.accept_asset_role(binding=c1_asset, role="evidence", quest_ref=root_q.quest_ref, idempotency_key="c1-role")
-        c1_ver = graph.register_dataset_version(
-            dataset_ref=c1_dataset["dataset_ref"],
-            version_label="v1",
-            meaning="Master v1",
-            selections=[{"asset_binding": c1_asset.as_dict(), "path": None}],
-            quest_ref=root_q.quest_ref,
-            idempotency_key="c1-ds-v1",
-        )
         graph.reference_dataset(
-            dataset_version_ref=c1_ver["dataset_version_ref"],
+            dataset_ref=c1_dataset["dataset_ref"],
             question_ref=root_q.question_ref,
             purpose="Root analysis",
             idempotency_key="c1-ref-root",
         )
         graph.reference_dataset(
-            dataset_version_ref=c1_ver["dataset_version_ref"],
+            dataset_ref=c1_dataset["dataset_ref"],
             question_ref=child_q.question_ref,
             purpose="Child analysis",
             idempotency_key="c1-ref-child",
@@ -680,6 +659,7 @@ def test_rg_overview_is_bounded_o1_and_preserves_cycle1_foundations_amidst_25_ne
                 semantic_key=f"noisy:ds-{i:02d}",
                 name=f"Noisy Dataset {i}",
                 meaning=f"One-off scratch dataset {i}",
+                selections=[{"version_ref": c1_asset.version_ref, "path": None}],
                 quest_ref=root_q.quest_ref,
                 idempotency_key=f"noisy-ds-{i}",
             )
@@ -937,10 +917,16 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
         assert "rg_overview" not in json.loads(research_ctx_path.read_text(encoding="utf-8"))
 
         quest_ref = str(t_ov["quest_ref"])
+        from test_research_datasets import _asset
+        mid_asset = _asset(t_runtime, content=b"mid-run-data", key="mid-run-ds-asset")
+        t_runtime.owners.research_graph.accept_asset_role(
+            binding=mid_asset, role="evidence", quest_ref=quest_ref, idempotency_key="mid-run-ds-role"
+        )
         t_runtime.owners.research_graph.register_dataset(
             semantic_key="mid-run:mutation-ds",
             name="Mid-run mutated dataset",
             meaning="Registered while Target is active",
+            selections=[{"version_ref": mid_asset.version_ref, "path": None}],
             quest_ref=quest_ref,
             idempotency_key="mid-run-ds",
         )
@@ -1190,7 +1176,7 @@ def test_review_medium3_literature_stage_scan_bounded_to_three_queries(tmp_path)
         runtime.close()
 
 
-def test_review_medium5_rg_overview_scopes_dataset_versions_to_quest_and_lit_obtained_precedence(tmp_path):
+def test_review_medium5_rg_overview_scopes_dataset_lineage_to_quest_and_lit_obtained_precedence(tmp_path):
     from meta_research.rg_overview import build_rg_overview
     from test_research_datasets import _asset, _quest, _runtime
 
@@ -1201,57 +1187,52 @@ def test_review_medium5_rg_overview_scopes_dataset_versions_to_quest_and_lit_obt
         q_a = _quest(runtime, "quest-a")
         q_b = _quest(runtime, "quest-b")
 
-        # Two datasets visible in Quest A: d_a (1 version in Quest A) vs d_b (0 versions in Quest A, 6 private versions in Quest B)
-        d_a = graph.register_dataset(
-            semantic_key="scope:ds-a", name="Quest A Dataset", meaning="Owned by Quest A",
-            quest_ref=q_a.quest_ref, idempotency_key="ds-a",
-        )
-        d_b = graph.register_dataset(
-            semantic_key="scope:ds-b", name="Shared Dataset B", meaning="Shared identity",
-            idempotency_key="ds-b",
-        )
+        # Two datasets visible in Quest A with equal ref count = 1:
+        # d_a has 1 Quest-A derived child; d_b has 6 Quest-B private derived children.
         a_asset = _asset(runtime, content=b"quest-a-data", key="qa-asset")
         graph.accept_asset_role(binding=a_asset, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="qa-role")
-        v_a = graph.register_dataset_version(
-            dataset_ref=d_a["dataset_ref"], version_label="qa-v1", meaning="Quest A v1",
-            selections=[{"asset_binding": a_asset.as_dict(), "path": None}],
-            quest_ref=q_a.quest_ref, idempotency_key="qa-v1",
+        d_a = graph.register_dataset(
+            semantic_key="scope:ds-a", name="Quest A Dataset", meaning="Owned by Quest A",
+            selections=[{"version_ref": a_asset.version_ref, "path": None}],
+            quest_ref=q_a.quest_ref, idempotency_key="ds-a",
         )
-        # Also make d_b visible in Quest A via 1 shared version with 0 references vs d_a with 1 version in Quest A,
-        # OR make both referenced once in Quest A so ver_counts is the tie-breaker!
         b_shared_asset = _asset(runtime, content=b"shared-v0", key="shared-v0")
         graph.accept_asset_role(binding=b_shared_asset, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="qa-shared-role")
-        v_b_shared = graph.register_dataset_version(
-            dataset_ref=d_b["dataset_ref"], version_label="shared-v0", meaning="Shared v0",
-            selections=[{"asset_binding": b_shared_asset.as_dict(), "path": None}],
-            quest_ref=q_a.quest_ref, idempotency_key="vb-shared",
+        d_b = graph.register_dataset(
+            semantic_key="scope:ds-b", name="Shared Dataset B", meaning="Shared identity",
+            selections=[{"version_ref": b_shared_asset.version_ref, "path": None}],
+            quest_ref=q_a.quest_ref, idempotency_key="ds-b",
         )
-        # Quest A adds a 2nd version to d_a (so Quest A sees 2 versions of d_a vs 1 version of d_b)
+        # Quest A adds 1 derived child to d_a (visible lineage count = 1 in Quest A).
         a_asset2 = _asset(runtime, content=b"quest-a-data-v2", key="qa-asset-2")
         graph.accept_asset_role(binding=a_asset2, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="qa-role-2")
-        graph.register_dataset_version(
-            dataset_ref=d_a["dataset_ref"], version_label="qa-v2", meaning="Quest A v2",
-            selections=[{"asset_binding": a_asset2.as_dict(), "path": None}],
+        graph.register_dataset(
+            semantic_key="scope:ds-a-child", name="Quest A Derived Child", meaning="Quest A child",
+            selections=[{"version_ref": a_asset2.version_ref, "path": None}],
+            source_dataset_refs=[d_a["dataset_ref"]],
             quest_ref=q_a.quest_ref, idempotency_key="qa-v2",
         )
-        # Quest B registers 6 PRIVATE versions of d_b (never referenced in Quest A!)
+        # Quest B adopts d_b via a separate reference after accepting b_shared_asset, then registers 6 PRIVATE children.
+        graph.accept_asset_role(binding=b_shared_asset, role="evidence", quest_ref=q_b.quest_ref, idempotency_key="qb-shared-role")
+        graph.reference_dataset(dataset_ref=d_b["dataset_ref"], question_ref=q_b.question_ref, idempotency_key="qb-adopt-db")
         for idx in range(6):
             priv = _asset(runtime, content=f"quest-b-private-{idx}".encode(), key=f"qb-priv-{idx}")
             graph.accept_asset_role(binding=priv, role="evidence", quest_ref=q_b.quest_ref, idempotency_key=f"qb-role-{idx}")
-            graph.register_dataset_version(
-                dataset_ref=d_b["dataset_ref"], version_label=f"qb-priv-v{idx}", meaning="Private to Quest B",
-                selections=[{"asset_binding": priv.as_dict(), "path": None}],
+            graph.register_dataset(
+                semantic_key=f"scope:ds-b-priv-{idx}", name=f"Private B {idx}", meaning="Private to Quest B",
+                selections=[{"version_ref": priv.version_ref, "path": None}],
+                source_dataset_refs=[d_b["dataset_ref"]],
                 quest_ref=q_b.quest_ref, idempotency_key=f"qb-v-{idx}",
             )
 
-        # Make sure d_b is visible in Quest A (same ref count = 1 for both d_a and d_b)
-        graph.reference_dataset(dataset_version_ref=v_a["dataset_version_ref"], question_ref=q_a.question_ref, idempotency_key="ref-da")
-        graph.reference_dataset(dataset_version_ref=v_b_shared["dataset_version_ref"], question_ref=q_a.question_ref, idempotency_key="ref-db")
+        # Make ref count = 1 for both d_a and d_b in Quest A.
+        graph.reference_dataset(dataset_ref=d_a["dataset_ref"], question_ref=q_a.question_ref, idempotency_key="ref-da")
+        graph.reference_dataset(dataset_ref=d_b["dataset_ref"], question_ref=q_a.question_ref, idempotency_key="ref-db")
 
         overview_a = build_rg_overview(graph, memory, quest_ref=q_a.quest_ref, current_question_ref=q_a.question_ref)
         assert overview_a is not None
         ds_refs = [p["ref"] for p in overview_a["datasets"]["pointers"]]
-        # d_a has 2 Quest-A versions vs d_b's 1 Quest-A version -> d_a MUST rank first (Quest B's 6 private versions MUST NOT leak!)
+        # d_a has 1 visible Quest-A child vs d_b's 0 visible Quest-A children -> Quest B's 6 private children MUST NOT leak!
         assert ds_refs[0] == d_a["dataset_ref"], ds_refs
 
         # Minor 3 check: duplicate manual literature rows preserve "obtained" precedence over "missing"
@@ -1344,8 +1325,11 @@ def test_patch_canonical_operation_id_arguments_readers_and_human_interaction_li
         b_ref = _baseline(runtime, SimpleNamespace(quest_ref=quest), "patch-method", meaning="Canonical reader method")
         _variant(runtime, b_ref, "patch-var", description="Variant with matched_hits reader")
 
+        ds_asset = _asset(runtime, content=b"Patch dataset body", key="patch-ds-asset")
+        graph.accept_asset_role(binding=ds_asset, role="evidence", quest_ref=quest, idempotency_key="patch-ds-role")
         ds = graph.register_dataset(
             semantic_key="patch:ds", name="Patch Dataset", meaning="Dataset meaning",
+            selections=[{"version_ref": ds_asset.version_ref, "path": None}],
             quest_ref=quest, idempotency_key="patch-ds",
         )
         env = graph.register_environment(
@@ -1843,10 +1827,14 @@ def test_patch_rg_overview_pass3_preserves_all_six_sections_with_32hex_ids_and_d
             meaning="Detailed method contract description exceeding Pass 3a prose budget for realistic 32-hex IDs",
         )
         _variant(runtime, b_ref, "pass3-variant", description="Detailed variant description for Pass 3 budget stress test")
+        from test_research_datasets import _asset
+        pass3_asset = _asset(runtime, content=b"Pass3 dataset body", key="pass3-ds-asset")
+        graph.accept_asset_role(binding=pass3_asset, role="evidence", quest_ref=quest, idempotency_key="pass3-ds-role")
         graph.register_dataset(
             semantic_key="pass3:long-dataset",
             name="Realistic Production Multimodal Physiological Dataset v2026",
             meaning="Large multimodal dataset meaning string intentionally long enough to test Pass 3b budget",
+            selections=[{"version_ref": pass3_asset.version_ref, "path": None}],
             quest_ref=quest,
             idempotency_key="pass3-ds",
         )
@@ -1937,10 +1925,13 @@ def test_patch_rg_overview_all_six_readers_dispatch_live_through_production_gate
 
         b_ref = _baseline(runtime, SimpleNamespace(quest_ref=quest), "gw-live-method", meaning="Live gateway method")
         _variant(runtime, b_ref, "gw-live-var", description="Live gateway variant")
+        gw_asset = _asset(runtime, content=b"Live gateway dataset body", key="gw-live-ds-asset")
+        graph.accept_asset_role(binding=gw_asset, role="evidence", quest_ref=quest, idempotency_key="gw-live-ds-role")
         graph.register_dataset(
             semantic_key="gw:live-ds",
             name="Live Gateway Dataset",
             meaning="Dataset dispatched via SemanticMcpGateway",
+            selections=[{"version_ref": gw_asset.version_ref, "path": None}],
             quest_ref=quest,
             idempotency_key="gw-live-ds",
         )
@@ -2043,10 +2034,13 @@ def test_patch_punctuation_only_query_does_not_match_all_records(tmp_path):
 
         b_ref = _baseline(runtime, SimpleNamespace(quest_ref=quest), "punct-method", meaning="Clean method without marks")
         _variant(runtime, b_ref, "punct-var", description="Variant without punctuation")
+        punct_asset = _asset(runtime, content=b"Clean dataset body", key="punct-ds-asset")
+        graph.accept_asset_role(binding=punct_asset, role="evidence", quest_ref=quest, idempotency_key="punct-ds-role")
         graph.register_dataset(
             semantic_key="punct:ds",
             name="Punct Dataset",
             meaning="Clean dataset description",
+            selections=[{"version_ref": punct_asset.version_ref, "path": None}],
             quest_ref=quest,
             idempotency_key="punct-ds",
         )

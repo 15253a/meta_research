@@ -319,6 +319,7 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             semantic_key="cifar10",
             name="CIFAR-10 Quest A",
             meaning="Quest A train split",
+            selections=[{"version_ref": asset_a.version_ref, "path": None}],
             notes="notes-a",
         )
         assert not reg_a.get("isError"), reg_a
@@ -335,6 +336,7 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             semantic_key="cifar10",
             name="CIFAR-10 Quest B Completely Different",
             meaning="Quest B custom benchmark",
+            selections=[{"version_ref": asset_b.version_ref, "path": None}],
             notes="notes-b",
         )
         assert not reg_b.get("isError"), reg_b
@@ -351,6 +353,7 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             semantic_key="cifar10",
             name="CIFAR-10 Quest A",
             meaning="Quest A train split",
+            selections=[{"version_ref": asset_a.version_ref, "path": None}],
             notes="notes-a",
         )
         assert not dup_a.get("isError"), dup_a
@@ -365,27 +368,12 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             semantic_key="cifar10",
             name="CIFAR-10 Quest A",
             meaning="Quest A train split",
+            selections=[{"version_ref": asset_a.version_ref, "path": None}],
             notes="notes-a-updated",
         )
         assert not snap_a2.get("isError"), snap_a2
         ds_a2 = snap_a2["structuredContent"]["result"]
         assert ds_a2["dataset_ref"] != ds_a["dataset_ref"]
-
-        # Same-Quest register_version without calling datasets.reference is immediately visible
-        # in the origin Quest's page/read and hidden from the foreign Quest.
-        ver_a_res = _gateway_call(
-            gateway,
-            chan_a,
-            "research_graph.datasets.register_version",
-            effect_id="ver-a-1",
-            dataset_ref=ds_a["dataset_ref"],
-            version_label="v1",
-            meaning="Unreferenced initial version",
-            selections=[{"asset_binding": asset_a.as_dict(), "path": None}],
-        )
-        assert not ver_a_res.get("isError"), ver_a_res
-        ver_a = ver_a_res["structuredContent"]["result"]
-        assert ver_a["origin_quest_ref"] == quest_a_ref
 
         by_key = _gateway_call(
             gateway, chan_a, "research_graph.datasets.page", semantic_key="cifar10"
@@ -395,25 +383,15 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             ds_a2["dataset_ref"],
         }
 
-        versions = _gateway_call(
-            gateway,
-            chan_a,
-            "research_graph.datasets.page",
-            dataset_ref=ds_a["dataset_ref"],
-        )["structuredContent"]
-        assert [item["dataset_version_ref"] for item in versions["items"]] == [
-            ver_a["dataset_version_ref"]
-        ]
-
-        read_ver = _gateway_call(
+        read_ds = _gateway_call(
             gateway,
             chan_a,
             "research_graph.datasets.read",
-            dataset_version_ref=ver_a["dataset_version_ref"],
+            dataset_ref=ds_a["dataset_ref"],
         )["structuredContent"]
-        assert read_ver["status"] == "accepted"
+        assert read_ds["status"] == "accepted"
 
-        # Foreign Quest cannot see ds_a / ver_a and cannot register a version under ds_a.
+        # Foreign Quest cannot see ds_a and cannot build lineage on top of ds_a.
         foreign_key = _gateway_call(
             gateway, chan_b, "research_graph.datasets.page", semantic_key="cifar10"
         )["structuredContent"]
@@ -425,105 +403,24 @@ def test_dataset_origin_quest_scoping_immediate_visibility_and_migration_0092(
             gateway,
             chan_b,
             "research_graph.datasets.read",
-            dataset_version_ref=ver_a["dataset_version_ref"],
+            dataset_ref=ds_a["dataset_ref"],
         )["structuredContent"]
         assert foreign_read["status"] == "not_found"
 
-        bad_ver = _gateway_call(
+        bad_lineage = _gateway_call(
             gateway,
             chan_b,
-            "research_graph.datasets.register_version",
-            effect_id="ver-b-on-a",
-            dataset_ref=ds_a["dataset_ref"],
-            version_label="hijack",
-            meaning="Foreign quest version on Quest A dataset",
-            selections=[{"asset_binding": asset_b.as_dict(), "path": None}],
+            "research_graph.datasets.register",
+            effect_id="lineage-b-on-a",
+            semantic_key="cifar10-derived",
+            name="Hijack lineage",
+            meaning="Foreign quest lineage on Quest A dataset",
+            selections=[{"version_ref": asset_b.version_ref, "path": None}],
+            source_dataset_refs=[ds_a["dataset_ref"]],
         )
-        assert bad_ver.get("isError") and "dataset_quest_scope_invalid" in str(bad_ver)
+        assert bad_lineage.get("isError") and "reference.invalid" in str(bad_lineage)
     finally:
         runtime.close()
-
-    # Migration 0091 -> 0092 preserves pre-existing rows and enforces new schema/FK integrity.
-    mig_root = prepare_data_root(tmp_path / "mig-0092")
-    _upgrade_to_revision(mig_root.database, "0091_part4_goal_refs_and_hot_indexes")
-    payload_pre = {
-        "semantic_key": "legacy:cifar",
-        "name": "Legacy",
-        "meaning": "Pre-0092 dataset",
-        "metadata": {},
-        "notes": "",
-    }
-    dv_payload = {
-        "dataset_ref": "dataset_legacy_1",
-        "version_label": "v1",
-        "meaning": "Pre-0092 version",
-        "asset_bindings": [],
-        "metadata": {},
-        "notes": "",
-    }
-    with sqlite3.connect(mig_root.database) as connection:
-        connection.execute("PRAGMA foreign_keys=OFF")
-        connection.execute(
-            "INSERT INTO rg_datasets (dataset_ref, semantic_key, payload_json, payload_hash, receipt_ref, receipt_hash, accepted_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1.0)",
-            (
-                "dataset_legacy_1",
-                "legacy:cifar",
-                canonical_json(payload_pre),
-                canonical_hash(payload_pre),
-                "rg_ds_receipt_legacy_1",
-                canonical_hash({"receipt": "ds"}),
-            ),
-        )
-        connection.execute(
-            "INSERT INTO rg_dataset_versions (dataset_version_ref, dataset_ref, version_label, payload_json, payload_hash, receipt_ref, receipt_hash, accepted_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 1.0)",
-            (
-                "dataset_version_legacy_1",
-                "dataset_legacy_1",
-                "v1",
-                canonical_json(dv_payload),
-                canonical_hash(dv_payload),
-                "rg_dv_receipt_legacy_1",
-                canonical_hash({"receipt": "dv"}),
-            ),
-        )
-        connection.commit()
-
-    upgrade_database(mig_root.database)
-    with sqlite3.connect(mig_root.database) as connection:
-        connection.execute("PRAGMA foreign_keys=ON")
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        ds_row = connection.execute(
-            "SELECT dataset_ref, semantic_key, origin_quest_ref FROM rg_datasets WHERE dataset_ref='dataset_legacy_1'"
-        ).fetchone()
-        assert ds_row == ("dataset_legacy_1", "legacy:cifar", None)
-        dv_row = connection.execute(
-            "SELECT dataset_version_ref, origin_quest_ref FROM rg_dataset_versions WHERE dataset_version_ref='dataset_version_legacy_1'"
-        ).fetchone()
-        assert dv_row == ("dataset_version_legacy_1", None)
-        qrel_cols = {
-            row[1]: row
-            for row in connection.execute("PRAGMA table_info(rg_question_relations)")
-        }
-        assert "relation_kind" in qrel_cols
-        assert "related" in str(qrel_cols["relation_kind"][4])
-        # Second row with same semantic_key and distinct payload_hash is now allowed.
-        payload_second = {**payload_pre, "notes": "second snapshot"}
-        connection.execute(
-            "INSERT INTO rg_datasets (dataset_ref, semantic_key, origin_quest_ref, payload_json, payload_hash, receipt_ref, receipt_hash, accepted_at) "
-            "VALUES (?, ?, NULL, ?, ?, ?, ?, 2.0)",
-            (
-                "dataset_legacy_2",
-                "legacy:cifar",
-                canonical_json(payload_second),
-                canonical_hash(payload_second),
-                "rg_ds_receipt_legacy_2",
-                canonical_hash({"receipt": "ds2"}),
-            ),
-        )
-        connection.commit()
 
 
 def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) -> None:
@@ -640,24 +537,17 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         )
         shutil.rmtree(parent_dir)
 
-        ds = graph.register_dataset(
+        dv = graph.register_dataset(
             semantic_key="multi-sel-ds",
             name="Multi Selection Dataset",
-            meaning="Subpath selections",
-            quest_ref=quest_ref,
-            idempotency_key="multi-ds",
-        )
-        dv = graph.register_dataset_version(
-            dataset_ref=ds["dataset_ref"],
-            version_label="v-multi",
             meaning="Multiple subpaths + root",
             selections=[
-                {"asset_binding": parent_binding.as_dict(), "path": "one"},
-                {"asset_binding": parent_binding.as_dict(), "path": "two"},
-                {"asset_binding": parent_binding.as_dict(), "path": None},
+                {"version_ref": parent_binding.version_ref, "path": "one"},
+                {"version_ref": parent_binding.version_ref, "path": "two"},
+                {"version_ref": parent_binding.version_ref, "path": None},
             ],
             quest_ref=quest_ref,
-            idempotency_key="multi-dv",
+            idempotency_key="multi-ds",
         )
         env = graph.register_environment(
             semantic_key="multi-sel-env",
@@ -665,8 +555,8 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
             meaning="Two config scopes",
             source="local package",
             selections=[
-                {"asset_binding": parent_binding.as_dict(), "path": "one"},
-                {"asset_binding": parent_binding.as_dict(), "path": "two"},
+                {"version_ref": parent_binding.version_ref, "path": "one"},
+                {"version_ref": parent_binding.version_ref, "path": "two"},
             ],
             quest_ref=quest_ref,
             idempotency_key="multi-env",
@@ -751,13 +641,13 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
             == 409
         )
 
-        # 2. Multi-selection DatasetVersion & Environment Web readers + selection_path handling.
+        # 2. Multi-selection Dataset & Environment Web readers + selection_path handling.
         ds_vers = client.get(
             "/api/v1/research-library/datasets",
-            params={"quest_ref": quest_ref, "dataset_ref": ds["dataset_ref"]},
+            params={"quest_ref": quest_ref},
         )
         assert ds_vers.status_code == 200, ds_vers.text
-        dv_card = ds_vers.json()["items"][0]
+        dv_card = next(item for item in ds_vers.json()["items"] if item["dataset_ref"] == dv["dataset_ref"])
         assert {r["arguments"].get("selection_path") for r in dv_card["readers"]} == {"one", "two", None}
         assert len(dv_card["readers"]) == 3
         assert dv_card["reader"] == dv_card["readers"][0]
@@ -767,7 +657,7 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
             "/api/v1/research-content",
             params={
                 "quest_ref": quest_ref,
-                "source_ref": dv["dataset_version_ref"],
+                "source_ref": dv["dataset_ref"],
                 "version_ref": parent_binding.version_ref,
                 "selection_path": "",
             },
@@ -783,7 +673,7 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
             "/api/v1/research-content",
             params={
                 "quest_ref": quest_ref,
-                "source_ref": dv["dataset_version_ref"],
+                "source_ref": dv["dataset_ref"],
                 "version_ref": parent_binding.version_ref,
             },
         )

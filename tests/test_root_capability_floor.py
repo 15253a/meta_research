@@ -216,7 +216,8 @@ def test_each_root_actual_adapter_uses_its_effective_catalog_without_tool_ritual
         }.issubset(operation_ids)
     if root_kind in {"idea", "plan", "bundle", "reasoning"}:
         assert {
-            "research_graph.datasets.derive",
+            "research_graph.datasets.register",
+            "research_graph.datasets.reference",
             "research_memory.stage_context.read",
             "effects.reconcile",
             "research_memory.research_notes.read",

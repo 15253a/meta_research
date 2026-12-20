@@ -46,7 +46,7 @@ from test_public_manual_question_lifecycle import (
     _accept_root_question,
 )
 from test_public_work_materials import _source
-from test_research_datasets import _dataset, _version
+from test_research_datasets import _dataset
 from test_research_environments import _environment
 
 SHORT_BASE36_12_RE = re.compile(r"^[0-9a-z]{12}$")
@@ -723,8 +723,8 @@ def test_a4_selection_short_ref_collision_never_cross_binds(tmp_path: Path, monk
         graph = runtime.owners.research_graph
         b1 = _create_asset(runtime, tmp_path, "env1.txt", "env-one", quest_ref=quest_ref, key="env1")
         b2 = _create_asset(runtime, tmp_path, "env2.txt", "env-two", quest_ref=quest_ref, key="env2")
-        sel1 = {"asset_binding": b1.as_dict(), "path": None}
-        sel2 = {"asset_binding": b2.as_dict(), "path": None}
+        sel1 = {"version_ref": b1.version_ref, "path": None}
+        sel2 = {"version_ref": b2.version_ref, "path": None}
 
         # Force deterministic short ref collision between two distinct ContentSelections
         monkeypatch.setattr(rs_mod, "content_selection_ref", lambda _s: "content_selection_zzzzzzzzzzzz")
@@ -897,12 +897,11 @@ def test_b1_resolve_quest_evidence_ref_all_categories_and_anti_oracle(tmp_path: 
             "arguments": {"source_ref": tc_a.result_asset_ref, "version_ref": tc_a.result_asset_ref},
         }
 
-        # dataset_*, dataset_version_*, environment_*
+        # dataset_*, environment_* (dataset_version_* retired in #04c)
         ds_asset = _create_asset(runtime, tmp_path, "ds.csv", "a,b\n1,2\n", quest_ref=quest_a, key="ds-a")
-        ds_rec = _dataset(graph, key="ds-ev-a")
-        dv_rec = _version(graph, ds_rec, ds_asset, key="dv-ev-a")
+        ds_rec = _dataset(graph, key="ds-ev-a", binding=ds_asset, quest_ref=quest_a)
         graph.reference_dataset(
-            dataset_version_ref=dv_rec["dataset_version_ref"],
+            dataset_ref=ds_rec["dataset_ref"],
             question_ref=question_a,
             purpose="Evidence resolution check",
             idempotency_key="ref-ds-a",
@@ -914,11 +913,11 @@ def test_b1_resolve_quest_evidence_ref_all_categories_and_anti_oracle(tmp_path: 
         assert res_ds.entity_kind == "dataset"
         assert res_ds.reader == {"operation_id": "research_graph.datasets.read", "arguments": {"dataset_ref": ds_rec["dataset_ref"]}}
 
-        res_dv = resolve_quest_evidence_ref(
-            quest_a, dv_rec["dataset_version_ref"], research_graph=graph, research_memory=memory, human_collaboration=human
-        )
-        assert res_dv.entity_kind == "dataset_version"
-        assert res_dv.reader == {"operation_id": "research_graph.datasets.read", "arguments": {"dataset_version_ref": dv_rec["dataset_version_ref"]}}
+        with pytest.raises(ContractViolation) as exc_dv:
+            resolve_quest_evidence_ref(
+                quest_a, "dataset_version_retired000", research_graph=graph, research_memory=memory, human_collaboration=human
+            )
+        assert exc_dv.value.code == "reference.invalid"
 
         res_env = resolve_quest_evidence_ref(
             quest_a, env_rec["environment_ref"], research_graph=graph, research_memory=memory, human_collaboration=human

@@ -57,7 +57,7 @@ const server=createServer(async(req,res)=>{
         const items=u.searchParams.has("variant_ref")?[{baseline_ref:"b1",variant_ref:"v1",name:"Selected method",runs:[{variant_run_ref:"run1",name:"A real method run",reader:{operation_id:"research_graph.formal_results.read",arguments:{ref:"run1"}}}]}]:u.searchParams.has("baseline_ref")?[{baseline_ref:"b1",variant_ref:"v1",name:"Selected method"}]:[{baseline_ref:"b1",name:"Reference method"}];
         return send({items,next_offset:null});
       }
-      if(entry==="datasets") return send({items:u.searchParams.has("dataset_ref")?[{dataset_ref:"dataset_test",dataset_version_ref:"dv1",name:"Data version one",readers:[{operation_id:"research_datasets.content.read",arguments:{source_ref:"dv1",version_ref:"asset_v1"}}],reader:{operation_id:"research_datasets.content.read",arguments:{source_ref:"dv1",version_ref:"asset_v1"}}}]:[{dataset_ref:"dataset_test",name:"Comparison measurements",summary:"Two measured values."}],next_offset:null});
+      if(entry==="datasets") return send({items:u.searchParams.has("dataset_ref")?[{dataset_reference_ref:"ds-use-0",dataset_ref:u.searchParams.get("dataset_ref"),question_ref:"question-library",research_ref:"run-calibration",summary:"Calibration dataset use"}]:[{dataset_ref:"dataset_test",name:"Comparison measurements",summary:"Two measured values.",readers:[{operation_id:"research_memory.content.read",arguments:{source_ref:"dataset_test",version_ref:"asset_v1"}}],reader:{operation_id:"research_memory.content.read",arguments:{source_ref:"dataset_test",version_ref:"asset_v1"}}}],next_offset:null});
       if(entry==="environments") return send({items:u.searchParams.has("environment_ref")
         ?[{environment_reference_ref:"use-"+offset,environment_ref:u.searchParams.get("environment_ref"),question_ref:"question-library",research_ref:"run-calibration",summary:"Calibration use "+offset}]
         :[{environment_ref:"environment-room",name:"Existing imaging room",summary:"An available physical imaging facility.",source:"Building A, room 12",notes:"Book a supervised session.",metadata:{access:"Weekday booking"},asset_bindings:[],readers:[]},
@@ -140,8 +140,7 @@ try{
   await expect(dialog.getByText("Exact original paragraph.",{exact:false})).toBeVisible();
   await dialog.getByRole("tab",{name:"数据集",exact:true}).click();
   await expect(dialog.locator(".asset-header-chip")).toHaveText("已保存内容版本：1089");
-  await dialog.getByRole("button",{name:"查看数据版本",exact:true}).click();
-  await expect(dialog.getByText("Data version one",{exact:true})).toBeVisible();
+  await expect(dialog.getByText("Comparison measurements",{exact:true})).toBeVisible();
   await dialog.getByRole("button",{name:"阅读原文",exact:true}).click();
   await dialog.getByRole("button",{name:"measurements.txt",exact:true}).click();
   await expect(dialog.getByText("Dataset original contents.",{exact:true})).toBeVisible();

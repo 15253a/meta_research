@@ -5,8 +5,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0097_r9_t07_human_collab_writes"
-down_revision = "0096_r9_t03_counters_companion_blocks"
+revision = "0098_r9_t07_human_collab_writes"
+down_revision = "0097_r9_t04c_dataset_environment_unification"
 branch_labels = None
 depends_on = None
 

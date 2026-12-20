@@ -97,8 +97,6 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
         (directory / "nested" / "binary.bin").write_bytes(b"\x00\xff\x01\x80\x02")
         expected = {}
         asset = None
-        dataset = (_read(call, prefix + ".register", effect_id="identity", semantic_key="navigation:directory",
-            name="Nested observations", meaning="Two exact collections") ["result"] if resource == "datasets" else None)
         for ordinal in (1, 2):
             note = f"retained collection {ordinal}\n".encode()
             (directory / "notes.txt").write_bytes(note)
@@ -113,42 +111,33 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
             binding = asset.as_binding()
             graph.accept_asset_role(binding=binding, role="evidence", quest_ref=quest, idempotency_key=f"scope-{ordinal}")
             if resource == "datasets":
-                indexed = _read(call, prefix + ".register_version", effect_id=f"version-{ordinal}",
-                    dataset_ref=dataset["dataset_ref"], version_label=str(ordinal), meaning=f"Collection {ordinal}",
-                    selections=[{"asset_binding": binding.as_dict(), "path": None}])["result"]
+                indexed = _read(call, prefix + ".register", effect_id=f"snapshot-{ordinal}",
+                    semantic_key="navigation:directory", name="Nested dataset resources", meaning=f"Collection {ordinal}",
+                    selections=[{"version_ref": asset.version_ref, "path": None}])["result"]
                 _read(call, prefix + ".reference", effect_id=f"use-{ordinal}", question_ref=question,
-                    dataset_version_ref=indexed["dataset_version_ref"])
-                ref = indexed["dataset_version_ref"]
+                    dataset_ref=indexed["dataset_ref"])
+                ref = indexed["dataset_ref"]
             else:
                 indexed = _read(call, prefix + ".register", effect_id=f"snapshot-{ordinal}",
                     semantic_key="navigation:directory", name="Nested simulator resources", meaning=f"Snapshot {ordinal}",
-                    source="Managed original directory", selections=[{"asset_binding": binding.as_dict(), "path": None}])["result"]
+                    source="Managed original directory", selections=[{"version_ref": asset.version_ref, "path": None}])["result"]
                 ref = indexed["environment_ref"]
             expected[ref] = (asset.version_ref, note)
 
         assert directory.resolve().is_relative_to(tmp_path.resolve())
         shutil.rmtree(directory)
         identity = _read(call, prefix + ".page", query="navigation:directory")
-        if resource == "datasets":
-            assert [item["dataset_ref"] for item in identity["items"]] == [dataset["dataset_ref"]]
-            versions = _read(call, prefix + ".page", dataset_ref=identity["items"][0]["dataset_ref"])["items"]
-            ref_field = "dataset_version_ref"
-        else:
-            versions = identity["items"]
-            ref_field = "environment_ref"
+        versions = identity["items"]
+        ref_field = "dataset_ref" if resource == "datasets" else "environment_ref"
         assert {item[ref_field] for item in versions} == set(expected)
         for version in versions:
             ref = version[ref_field]
+            assert version["reader"] == {"operation_id": f"{prefix}.read", "arguments": {ref_field: ref}}
             exact = _read(call, prefix + ".read", **{ref_field: ref})["result"]
-            if resource == "datasets":
-                item, = exact["selection_readers"]
-                args = item["reader"]["arguments"]
-                assert {k: v for k, v in args.items() if k != "selection_path"} == {"source_ref": ref, "version_ref": expected[ref][0]}
-                assert args.get("selection_path") is None
-            else:
-                # The Environment page contract documents this exact binding route.
-                args = {"source_ref": exact["environment_ref"], "version_ref": exact["asset_bindings"][0]["version_ref"]}
-                assert args == {"source_ref": ref, "version_ref": expected[ref][0]}
+            item, = exact["selection_readers"]
+            args = item["reader"]["arguments"]
+            assert {k: v for k, v in args.items() if k != "selection_path"} == {"source_ref": ref, "version_ref": expected[ref][0]}
+            assert args.get("selection_path") is None
             paths = []
             pending_dirs = [None]
             while pending_dirs:

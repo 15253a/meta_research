@@ -1610,7 +1610,7 @@ def test_candidate_promote_mid_crash_recovers_in_background_without_old_fence(
             assert len(payload["dataset_refs"]) == 1
             assert len(payload["environment_refs"]) == 1
             by_cid = {item["candidate_id"]: item for item in payload["promoted"]}
-            assert by_cid["D1"]["reused_parent_dataset"] is False
+            assert by_cid["D1"]["reused_dataset"] is False
             assert by_cid["E1"]["reused_environment"] is False
     finally:
         restarted.close()

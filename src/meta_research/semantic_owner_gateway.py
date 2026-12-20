@@ -714,55 +714,77 @@ def _target_content_readers(result, source_quest_ref):
 
 
 def _dataset_content_readers(result, source_quest_ref):
-    from meta_research.research_pagination import with_reader_quest
-    from meta_research.resource_selections import selection_readers
+    from meta_research.owners.resource_snapshots import (
+        public_reference_record,
+        public_snapshot_record,
+    )
 
-    updated = dict(result)
-    if source_quest_ref is not None and isinstance(updated.get("reader"), dict):
-        updated["reader"] = with_reader_quest(updated["reader"], source_quest_ref)
-    if "asset_bindings" not in updated:
-        return updated
-    readers = selection_readers(updated, updated["dataset_version_ref"])
-    if source_quest_ref is not None:
-        updated_readers = [
-            {**item, "reader": with_reader_quest(item["reader"], source_quest_ref)}
-            for item in readers["selection_readers"]
-        ]
-        readers = {**readers, "selection_readers": updated_readers}
-    return {**updated, **readers}
+    if "dataset_reference_ref" in result and "dataset_ref" in result and "selections" not in result:
+        return public_reference_record(result, kind="dataset", source_quest_ref=source_quest_ref)
+    return public_snapshot_record(result, kind="dataset", source_quest_ref=source_quest_ref)
 
 
 def _dataset_operations(research_graph, agent_runtime, human_collaboration=None):
     """Global discovery and scope-bound semantic effects; RM owns every byte."""
-    from meta_research.asset_lifecycle_operations import ASSET_BINDING_SCHEMA
+    selection_item = {
+        "type": "object",
+        "properties": {
+            "version_ref": _string(max_length=1024),
+            "path": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096},
+        },
+        "required": ["version_ref"],
+        "additionalProperties": False,
+    }
     common = {"effect_id": _string(max_length=128), "notes": {"type": "string"}}
     payloads = {
-        "register": ({"semantic_key": _string(max_length=1024), "name": _string(max_length=1024),
-                      "meaning": _string(max_length=65536), "metadata": {"type": "object"}},
-                     ["semantic_key", "name", "meaning"]),
-        "register_version": ({"dataset_ref": _string(max_length=1024), "version_label": _string(max_length=1024),
-                              "meaning": _string(max_length=65536),
-                              "selections": {"type": "array", "minItems": 1, "maxItems": 256,
-                                  "items": {"type": "object", "properties": {
-                                      "asset_binding": ASSET_BINDING_SCHEMA,
-                                      "path": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096}},
-                                      "required": ["asset_binding", "path"], "additionalProperties": False}},
-                              "metadata": {"type": "object"}},
-                              ["dataset_ref", "version_label", "meaning", "selections"]),
-        "reference": ({"dataset_version_ref": _string(max_length=1024), "question_ref": _string(max_length=1024),
-                       "research_ref": _string(max_length=1024), "purpose": {"type": "string"}},
-                      ["dataset_version_ref", "question_ref"]),
-        "derive": ({"source_dataset_version_ref": _string(max_length=1024),
-                    "derived_dataset_version_ref": _string(max_length=1024),
-                    "question_ref": _string(max_length=1024), "research_ref": _string(max_length=1024),
-                    "processing": _string(max_length=65536)},
-                   ["source_dataset_version_ref", "derived_dataset_version_ref", "question_ref", "processing"]),
+        "register": (
+            {
+                "semantic_key": _string(max_length=1024),
+                "name": _string(max_length=1024),
+                "meaning": _string(max_length=65536),
+                "source": {"type": "string", "maxLength": 1024},
+                "processing": {"type": "string", "maxLength": 65536},
+                "source_dataset_refs": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {"type": "string"},
+                },
+                "selections": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 256,
+                    "items": selection_item,
+                },
+                "metadata": {"type": "object"},
+            },
+            ["semantic_key", "name", "meaning", "selections"],
+        ),
+        "reference": (
+            {
+                "dataset_ref": _string(max_length=1024),
+                "question_ref": _string(max_length=1024),
+                "research_ref": _string(max_length=1024),
+                "purpose": {"type": "string"},
+            },
+            ["dataset_ref", "question_ref"],
+        ),
     }
     descriptions = {
-        "register": "登记当前 Quest 可复用的 Dataset 语义身份；相同内容自动复用，同一 semantic_key 允许不同 Quest 或不同快照分别登记而不互相冲突。name、meaning、metadata 和 notes 描述研究含义，实际内容沿 RM 资产绑定保存，登记后本 Quest 立即可发现并读取。",
-        "register_version": "登记不可变 DatasetVersion，绑定当前 Quest 已正式接纳的精确 RM AssetVersion。统一使用 selections，每项含原 asset_binding（asset_ref、version_ref、content_hash、manifest_hash、receipt 五字段）和规范相对 path；null 表示整个父资产。返回的 asset_bindings 自动推导，不作为登记参数。可选择同父的多个文件或目录，父 receipt/hash 不变。返回的 selection_readers 给出准确 content.read 参数和 selection_ref；Target 的 direct_accepted_input_asset_refs 可使用 selection_ref。使用 1–256 个选择；meaning 描述采集、解释和版本含义，登记后本 Quest 立即可发现，随后可用 datasets.reference 关联当前 Question。",
-        "reference": "记录本 Quest 的 Question 对精确 DatasetVersion 的使用；该版本的资产须在当前 Quest 的已接纳范围内，可复用身份本身不授予跨 Quest 访问或采用权限。可用 research_ref 关联当前 Quest 已有的 Baseline／Variant／VariantRun／Evaluation／EvaluationAttempt／Target／TargetCommit，以 purpose 和 notes 说明用途。关联表示研究关系，归属、生产、结果与执行授权各按对应 Owner 事实核验。",
-        "derive": "Record one exact source DatasetVersion -> retained derived DatasetVersion, for example collection -> cleaned, annotated, combined or split data. Both versions must already bind accepted RM assets; this copies no data. Use multiple edges for multiple sources. Describe processing and provenance under the current Quest's Question. Optional research_ref identifies existing related research, within the current Quest; it is not proof of production or independent verification. Choose useful lineage granularity yourself; registering every file, transient intermediate or processing step is not required. Self-links and provenance cycles are invalid.",
+        "register": (
+            "登记当前 Quest 可复用的单层不可变 Dataset 快照（被作用物：被剥离并固化的静态观测集合；"
+            "运行/仿真/接入/物理环境请改用 environments.register）。"
+            "统一传 selections: [{version_ref, path?}]（必填 1..256 项，path=null 或省略表示整个资产），"
+            "系统门后自动恢复 RM 权威绑定，无需手抄 asset_binding 或 64 位哈希。"
+            "source 可选；纯同类型多父血缘传 source_dataset_refs（0..64 个唯一 dataset_* 短号，"
+            "按集合内容寻址去重使顺序无关）与可选 processing 说明加工过程；跨类型关系通过 Target/Reference/source 表达。"
+            "相同内容自动复用，不同内容形成新 dataset_ref，旧引用不漂移。"
+        ),
+        "reference": (
+            "记录本 Quest 的 Question 对精确 Dataset 快照（dataset_ref）的使用；"
+            "该快照绑定的资产须已在当前 Quest 正式接纳范围内。"
+            "可用 research_ref 关联当前 Quest 已有的 Baseline／Variant／VariantRun／Evaluation／EvaluationAttempt／Target／TargetCommit，"
+            "以 purpose 和 notes 说明用途。关联表示研究关系，归属、生产、结果与执行授权各按对应 Owner 事实核验。"
+        ),
     }
     result = []
     for action, (properties, required) in payloads.items():
@@ -780,17 +802,21 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
     result.extend((
         SemanticOperation(
             semantic_operation_id="research_graph.datasets.page", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 分页发现当前 Quest 登记或使用的 Dataset（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。支持 query 语义搜索（可与 question_ref 组合筛选）、semantic_key、dataset_ref、question_ref 或 dataset_version_ref（互斥）。返回 reader 统一 {\"operation_id\", \"arguments\"}。",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "分页发现当前 Quest 登记或使用的单层 Dataset 快照（被作用物；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。"
+                "支持 query 语义搜索（可与 question_ref 组合筛选）、semantic_key、dataset_ref（查看用途引用）或 question_ref（互斥）。"
+                "卡片主 reader 始终指向 research_graph.datasets.read；读取具体文件请沿详情中的 selection_readers 调用 content.read。"
+            ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
                 "query": {"type": "string", "maxLength": 1024}, "semantic_key": _string(max_length=1024),
                 "dataset_ref": _string(max_length=1024),
-                "question_ref": _string(max_length=1024), "dataset_version_ref": _string(max_length=1024),
-                "direction": {"type": "string", "enum": ["sources", "derived", "both"]},
+                "question_ref": _string(max_length=1024),
                 "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20}},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
-                    "kind": {"type": "string", "enum": ["register", "register_version", "reference", "derive"]},
+                    "kind": {"type": "string", "enum": ["register", "reference"]},
                     "items": {"type": "array", "items": {"type": "object"}},
                     "total": {"type": "integer", "minimum": 0},
                     "offset": {"type": "integer", "minimum": 0},
@@ -803,10 +829,15 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             handler=lambda context, arguments: _dataset_read(research_graph, agent_runtime, context, arguments, page=True, human_collaboration=human_collaboration)),
         SemanticOperation(
             semantic_operation_id="research_graph.datasets.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact Dataset identity, DatasetVersion, usage reference or derivation edge, including meaning, notes, exact RM bindings or processing provenance. Supply exactly one of dataset_ref, dataset_version_ref, dataset_reference_ref and dataset_derivation_ref.",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "Read one exact single-layer Dataset snapshot or usage reference, including selections, meaning, notes, processing provenance, "
+                "source_count, Quest-visible sources[], 1-hop derived[], derived_count, and reference_count. "
+                "Supply exactly one of dataset_ref and dataset_reference_ref."
+            ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
-                "dataset_ref": _string(max_length=1024), "dataset_version_ref": _string(max_length=1024),
-                "dataset_reference_ref": _string(max_length=1024), "dataset_derivation_ref": _string(max_length=1024)},
+                "dataset_ref": _string(max_length=1024),
+                "dataset_reference_ref": _string(max_length=1024)},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
                     "status": {"type": "string", "enum": ["accepted", "not_found"]},
                     "result": {"type": ["object", "null"]},
@@ -837,40 +868,34 @@ def _dataset_effect(research_graph, agent_runtime, context, arguments, action, *
             result = research_graph.reconcile_dataset_operation(operation=action, idempotency_key=effect_key)
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
-        return {"status": "not_found" if result is None else "accepted", "result": result}
+        return {
+            "status": "not_found" if result is None else "accepted",
+            "result": None if result is None else _dataset_content_readers(result, None),
+        }
     scope = _dataset_scope(agent_runtime, context)
     payload = {key: value for key, value in arguments.items() if key != "effect_id"}
-    if action in {"register", "register_version"}:
+    if action == "register":
         payload["quest_ref"] = scope["quest_ref"]
     def effect_scope():
         # RG calls this trusted closure inside its fenced writer transaction.
         current = _dataset_scope(agent_runtime, context)
         if current.get("quest_ref") != scope.get("quest_ref"):
             raise SemanticMcpError("dataset_quest_scope_invalid")
-        if action == "register_version":
-            from meta_research.resource_selections import resource_selections
-            _, parents = resource_selections(payload["selections"])
-            for binding in parents:
-                research_graph.verify_asset_quest_scope(binding.version_ref, quest_ref=current["quest_ref"])
-        if action in {"reference", "derive"}:
+        if action == "reference":
             question = research_graph.query_question_history_by_ref(payload["question_ref"])
             if question is None or question.quest_ref != current.get("quest_ref"):
                 raise SemanticMcpError("dataset_question_scope_invalid")
             if payload.get("research_ref") is not None:
                 research_graph.verify_dataset_research_ref_scope(
                     payload["research_ref"], quest_ref=current["quest_ref"])
-            fields = ("dataset_version_ref",) if action == "reference" else ("source_dataset_version_ref", "derived_dataset_version_ref")
-            for field in fields:
-                research_graph.verify_dataset_version_quest_scope(payload[field], quest_ref=current["quest_ref"])
+            research_graph.verify_dataset_quest_scope(payload["dataset_ref"], quest_ref=current["quest_ref"])
     handler = {"register": research_graph.register_dataset,
-               "register_version": research_graph.register_dataset_version,
-               "reference": research_graph.reference_dataset,
-               "derive": research_graph.derive_dataset}[action]
+               "reference": research_graph.reference_dataset}[action]
     try:
         result = handler(**payload, idempotency_key=effect_key, effect_scope=effect_scope)
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
-    return {"status": "accepted", "result": result}
+    return {"status": "accepted", "result": _dataset_content_readers(result, None)}
 
 
 def _dataset_read(research_graph, agent_runtime, context, arguments, *, page, human_collaboration=None):
@@ -884,12 +909,10 @@ def _dataset_read(research_graph, agent_runtime, context, arguments, *, page, hu
             return {**result, "items": [_dataset_content_readers(item, source_quest_ref) for item in result["items"]]}
         if len(arguments) != 1:
             raise SemanticMcpError("dataset_read_ref_invalid", {
-                "message": "Provide exactly one of dataset_ref, dataset_version_ref, dataset_reference_ref, dataset_derivation_ref.",
+                "message": "Provide exactly one of dataset_ref or dataset_reference_ref.",
                 "correction": "Use the single reference returned by the dataset directory."})
         readers = {"dataset_ref": research_graph.query_dataset,
-                   "dataset_version_ref": research_graph.query_dataset_version,
-                   "dataset_reference_ref": research_graph.query_dataset_reference,
-                   "dataset_derivation_ref": research_graph.query_dataset_derivation}
+                   "dataset_reference_ref": research_graph.query_dataset_reference}
         field, ref = next(iter(arguments.items()))
         result = readers[field](ref, quest_ref=quest_ref)
     except OwnerConflict as error:
@@ -3267,7 +3290,7 @@ def _dispatch_effects_reconcile_raw(
         return _reconcile_root_agent_acquisition(agent_runtime, target_ctx, {"effect_id": effect_id})
     if target_op.startswith("research_graph.datasets."):
         action = target_op.removeprefix("research_graph.datasets.")
-        if action in {"register", "register_version", "reference", "derive"}:
+        if action in {"register", "reference"}:
             return _dataset_effect(
                 research_graph, agent_runtime, target_ctx, {"effect_id": effect_id}, action, reconcile=True
             )
