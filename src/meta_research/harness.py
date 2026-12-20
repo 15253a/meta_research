@@ -2455,6 +2455,7 @@ class HarnessRuntime:
             frozen_prompt=prompt,
             recovery_model_binding=recovery_model_binding,
             invocation_material=invocation_material if recovery_model_binding else None,
+            delivered_scope=delivered_scope,
         )
         if consume_recovery_channel:
             self._recovered_target_requests.pop(request_ref, None)
@@ -3953,19 +3954,24 @@ class HarnessRuntime:
         frozen_prompt: str,
         recovery_model_binding: dict[str, object] | None = None,
         invocation_material: dict[str, object] | None = None,
+        delivered_scope: dict[str, object] | None = None,
     ) -> None:
         try:
-            self._owner.start_operation(
-                run_ref=run.run_ref,
-                operation_ref=operation_ref,
-                generation=generation,
-                invocation_hash=invocation_hash,
-                resume=resume,
-                model_ref=model_ref,
-                frozen_prompt=frozen_prompt,
-                **({"recovery_model_binding": recovery_model_binding, "invocation_material": invocation_material}
-                   if recovery_model_binding else {}),
-            )
+            kwargs: dict[str, object] = {
+                "run_ref": run.run_ref,
+                "operation_ref": operation_ref,
+                "generation": generation,
+                "invocation_hash": invocation_hash,
+                "resume": resume,
+                "model_ref": model_ref,
+                "frozen_prompt": frozen_prompt,
+            }
+            if recovery_model_binding:
+                kwargs["recovery_model_binding"] = recovery_model_binding
+                kwargs["invocation_material"] = invocation_material
+            if delivered_scope is not None:
+                kwargs["delivered_scope_json"] = canonical_json(delivered_scope)
+            self._owner.start_operation(**kwargs)
         except AgentRuntimeHarnessError as error:
             raise HarnessAdmissionError(error.code) from error
 

@@ -562,7 +562,9 @@ class _Owner:
         resume: bool,
         model_ref: str | None = None,
         frozen_prompt: str | None = None,
+        delivered_scope_json: str | None = None,
     ) -> None:
+        del delivered_scope_json
         assert run_ref == self.run.run_ref
         assert resume is (self.run.native_session_ref is not None)
         self.operations.append(

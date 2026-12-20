@@ -647,9 +647,23 @@ def test_continuation_delta_6_turns_added_total_and_exact_page_offset() -> None:
     assert [m["reference_ref"] for m in mm4["added"]] == ["M15"]
     assert mm4["added_total"] == 1
     assert mm4["removed"] == ["M12"]
+    assert mm4["mounted_materials_page"]["shown_count"] == 1
     assert mm4["mounted_materials_page"]["offset"] == 8
     assert mm4["mounted_materials_page"]["total_count"] == 13
     assert mm4["mounted_materials_page"]["query_revision"] == "qrev_000000000004"
+    # Removal-only delta while > 8 materials remain reports shown_count == 0.
+    s4_rem = {
+        "work_directories": [_dir("D2", "read_write")],
+        "mounted_materials": [m for m in s4["mounted_materials"] if m["reference_ref"] != "M15"],
+        "mounted_materials_query_revision": "qrev_000000000004b",
+    }
+    rem_delta = render_continuation_scope_prompt(s4_rem, baseline_scope=build_delivered_scope_snapshot(s4), dirty=False)
+    rem_mm = json.loads(rem_delta.split("=", 1)[1])
+    assert rem_mm["added"] == []
+    assert rem_mm["added_total"] == 0
+    assert rem_mm["removed"] == ["M15"]
+    assert rem_mm["mounted_materials_page"]["shown_count"] == 0
+    assert rem_mm["mounted_materials_page"]["offset"] == 8
     b4 = build_delivered_scope_snapshot(s4)
 
     # Turn 5: permission change on D2 (read_write -> read) enters added
@@ -798,8 +812,132 @@ def test_target_dirty_session_replace_all_and_unknown_outcome_replay(
         monkeypatch.setattr(adapter, "invoke_terminal", orig_invoke, raising=False)
         runtime.run_or_resume_target_root(target_request.request_ref, prompt="T5", mcp_base_url="http://127.0.0.1:8999")
         assert adapter.invocations[-1].prompt == t5_frozen_prompt
+        # Turn 5 reconciliation preserved the frozen delivered_scope_json (no D_LATE / M12).
+        t5_baseline, t5_dirty = owner.latest_target_delivered_scope(target_request.target_run_ref)
+        assert not t5_dirty and t5_baseline is not None
+        assert [d["workspace_ref"] for d in t5_baseline["work_directories"]] == ["D1"]
+        assert "M11" in [m["reference_ref"] for m in t5_baseline["mounted_materials"]]
+        assert "M12" not in [m["reference_ref"] for m in t5_baseline["mounted_materials"]]
+
+        # Turn 6 emits clean mode=delta for D_LATE and M12 (NOT replace_all).
+        runtime.run_or_resume_target_root(target_request.request_ref, prompt="T6", mcp_base_url="http://127.0.0.1:8999")
+        t6_prompt = adapter.invocations[-1].prompt
+        t6_wd = json.loads(next(l for l in t6_prompt.splitlines() if l.startswith(WORK_DIRECTORIES_UPDATE_PREFIX)).split("=", 1)[1])
+        t6_mm = json.loads(next(l for l in t6_prompt.splitlines() if l.startswith(MOUNTED_MATERIALS_UPDATE_PREFIX)).split("=", 1)[1])
+        assert t6_wd["mode"] == "delta"
+        assert [d["workspace_ref"] for d in t6_wd["added"]] == ["D_LATE"]
+        assert t6_mm["mode"] == "delta"
+        assert [m["reference_ref"] for m in t6_mm["added"]] == ["M12"]
+        assert t6_mm["added_total"] == 1
     finally:
         database.close()
+
+
+def test_mounted_materials_snapshot_pins_read_snapshot_against_concurrent_insert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import meta_research.work_materials as work_materials_mod
+    from meta_research.composition import build_production_runtime
+    from meta_research.paths import prepare_data_root
+    from meta_research.root_workspace import WorkspaceLocation
+    from test_ad2_batch2_3 import (
+        _DraftingProvider,
+        _HostProbe,
+        _authenticated_client,
+        _confirm_direct_quest_without_preview,
+    )
+    from test_public_work_materials import _source
+
+    provider = _DraftingProvider()
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "t09b-snap-race"),
+        proposal_drafter=provider,
+        intent_drafting_provider=provider,
+        host_compute_probe=_HostProbe(),
+    )
+    client, auth_headers = _authenticated_client(runtime)
+    try:
+        completed = _confirm_direct_quest_without_preview(
+            client, auth_headers, runtime, prefix="t09b-snap"
+        )
+        quest_ref = str(completed["quest_ref"])
+        f1 = tmp_path / "snap_1.txt"
+        f2 = tmp_path / "snap_2.txt"
+        f1.write_text("one", encoding="utf-8")
+        f2.write_text("two", encoding="utf-8")
+        r1 = client.post(
+            "/api/v1/human-collaboration/guidance",
+            headers={**auth_headers, "Idempotency-Key": "t09b-snap-1"},
+            json={
+                "scope_ref": f"quest:{quest_ref}",
+                "text": "First material.",
+                "strength": 3,
+                "semantic_scope": {"kind": "quest", "quest_ref": quest_ref},
+                "work_materials": {
+                    "receiver": {"kind": "quest", "quest_ref": quest_ref},
+                    "selections": [_source(client, f1)],
+                    "description": "Snap 1",
+                },
+            },
+        )
+        assert r1.status_code == 201, r1.text
+
+        orig_alias_map = work_materials_mod.scope_material_alias_map
+        inserted = {"done": False}
+
+        def alias_map_then_concurrent_insert(conn, **kwargs):
+            result = orig_alias_map(conn, **kwargs)
+            if not inserted["done"]:
+                inserted["done"] = True
+                # Commit a second material on a separate SQLite write connection while
+                # mounted_materials_snapshot holds its read_snapshot() transaction.
+                import sqlite3
+
+                db_path = str(runtime._database._engine.url.database)
+                with sqlite3.connect(db_path, timeout=5.0) as wconn:
+                    wconn.execute(
+                        "INSERT INTO hc_work_material_submissions ("
+                        "submission_ref, idempotency_key, command_hash, command_json, receiver_json, "
+                        "anchor_kind, anchor_ref, state, created_at"
+                        ") VALUES ('sub_race', 'ik_race', ?, ?, ?, 'quest', ?, 'ready', 999999.0)",
+                        (
+                            "e" * 64,
+                            json.dumps({"description": "Late concurrent material"}),
+                            json.dumps({"quest_ref": quest_ref}),
+                            quest_ref,
+                        ),
+                    )
+                    wconn.execute(
+                        "INSERT INTO hc_work_material_references ("
+                        "reference_ref, submission_ref, ordinal, selection_json, selection_hash, visible_to_agents"
+                        ") VALUES (?, 'sub_race', 0, ?, ?, 1)",
+                        (
+                            "material:" + "f" * 64,
+                            json.dumps({"absolute_path": str(f2), "kind": "file"}),
+                            "f" * 64,
+                        ),
+                    )
+                    wconn.commit()
+            return result
+
+        monkeypatch.setattr(work_materials_mod, "scope_material_alias_map", alias_map_then_concurrent_insert)
+        ws_dir = tmp_path / "snap_ws"
+        ws_dir.mkdir()
+        location = WorkspaceLocation(
+            "idea_run_snap00000001",
+            "idea",
+            "root_snap",
+            "idea_run_snap00000001",
+            ws_dir,
+            quest_ref=quest_ref,
+            cycle_ref=str(completed.get("cycle_ref") or "cycle_snap"),
+        )
+        snap = runtime.root_workspaces.mounted_materials_snapshot(location)
+        refs = [item["reference_ref"] for item in snap["items"]]
+        assert refs == ["M1"]
+        assert all(not str(ref).startswith("material:") for ref in refs)
+    finally:
+        runtime.close()
 
 
 def test_stage_fsync_order_and_dirty_scan_across_unclosed_invocations(

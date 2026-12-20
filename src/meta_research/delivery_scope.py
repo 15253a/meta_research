@@ -235,7 +235,7 @@ def render_continuation_scope_prompt(
             )
         elif len(curr_mounted) > MOUNTED_MATERIALS_INLINE_LIMIT:
             mat_delta["mounted_materials_page"] = build_mounted_materials_page(
-                shown_count=MOUNTED_MATERIALS_INLINE_LIMIT,
+                shown_count=len(shown_added),
                 total_count=len(curr_mounted),
                 page_offset=MOUNTED_MATERIALS_INLINE_LIMIT,
                 query_revision=qrev,

@@ -458,6 +458,7 @@ class AgentRuntimeHarnessInterface(Protocol):
         frozen_prompt: str | None = None,
         recovery_model_binding: dict[str, object] | None = None,
         invocation_material: dict[str, object] | None = None,
+        delivered_scope_json: str | None = None,
     ) -> None: ...
 
     def resolve_target_retry_model(self, run_ref: str, generation: int) -> dict | None: ...
@@ -2694,7 +2695,7 @@ class SQLiteAgentRuntimeHarness:
                 text(
                     "UPDATE ar_harness_provider_operations SET status = "
                     "'executed', outcome_code = :outcome_code, completed_at = "
-                    ":now, delivered_scope_json = :delivered_scope_json "
+                    ":now, delivered_scope_json = COALESCE(:delivered_scope_json, delivered_scope_json) "
                     "WHERE operation_ref = :operation_ref AND run_ref = "
                     ":run_ref AND generation = :generation AND status = 'running'"
                 ),
@@ -2817,6 +2818,7 @@ class SQLiteAgentRuntimeHarness:
         frozen_prompt: str | None = None,
         recovery_model_binding: dict[str, object] | None = None,
         invocation_material: dict[str, object] | None = None,
+        delivered_scope_json: str | None = None,
     ) -> None:
         now = time.time()
         with self._database.fenced_write() as connection:
@@ -2945,9 +2947,9 @@ class SQLiteAgentRuntimeHarness:
                 text(
                     "INSERT INTO ar_harness_provider_operations "
                     "(operation_ref, run_ref, generation, invocation_hash, model_ref, frozen_prompt, "
-                    "status, outcome_code, created_at, completed_at) VALUES "
+                    "delivered_scope_json, status, outcome_code, created_at, completed_at) VALUES "
                     "(:operation_ref, :run_ref, :generation, "
-                    ":invocation_hash, :model_ref, :frozen_prompt, 'running', NULL, :now, NULL)"
+                    ":invocation_hash, :model_ref, :frozen_prompt, :delivered_scope_json, 'running', NULL, :now, NULL)"
                 ),
                 {
                     "operation_ref": operation_ref,
@@ -2956,6 +2958,7 @@ class SQLiteAgentRuntimeHarness:
                     "invocation_hash": invocation_hash,
                     "model_ref": model_ref,
                     "frozen_prompt": frozen_prompt,
+                    "delivered_scope_json": delivered_scope_json,
                     "now": now,
                 },
             )
@@ -4449,7 +4452,7 @@ class SQLiteAgentRuntimeHarness:
                 text(
                     "UPDATE ar_harness_provider_operations SET status = "
                     "'executed', outcome_code = NULL, completed_at = :now, "
-                    "delivered_scope_json = :delivered_scope_json WHERE "
+                    "delivered_scope_json = COALESCE(:delivered_scope_json, delivered_scope_json) WHERE "
                     "operation_ref = :operation_ref AND status = 'running'"
                 ),
                 {

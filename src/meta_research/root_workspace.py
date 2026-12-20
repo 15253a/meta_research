@@ -582,7 +582,7 @@ class RootWorkspaces:
             "))))"
             ")"
         )
-        with self._hc._database.read() as connection:
+        with self._hc._database.read_snapshot() as connection:
             if init_id is None and quest_ref is not None:
                 init_id = connection.execute(
                     text("SELECT initialization_id FROM rg_quests WHERE quest_ref=:q"),
