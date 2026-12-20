@@ -212,12 +212,21 @@ const dispositionNames: Record<string, string> = {
   proceed: "可继续",
   complete: "已完成",
   completed: "已完成",
+  closed: "已收口",
+  close_bundle: "已收口",
   realized: "已按计划实现",
   blocked: "受阻",
   replan_required: "需要调整方案",
   semantic_barrier: "遇到科学障碍",
   SemanticBarrier: "遇到科学障碍",
+  technical_blocker: "执行遇阻",
+  TechnicalBlocker: "执行遇阻",
+  authorization_declined: "授权已拒绝",
+  dependency_cancelled: "上游未启动，已取消",
+  goal_cancelled: "目标调整，已取消",
   goal_work_disposition: "按目标调整停机",
+  full: "已完成",
+  none: "未执行",
   superseded: "已被新方案替代",
   cancel_pending: "正在中止",
   cancelled: "已取消",
@@ -527,7 +536,8 @@ const fieldLabels: Record<string, string> = {
   bundle_disposition: "执行安排", blocker_refs: "阻碍依据", evidence: "判断依据",
   missing_evidence: "缺少的证据", uncertainty_basis: "不确定性", limitations: "适用限制",
   research_synthesis: "研究总结", source_bindings: "已选依据绑定", selected_evidence_bindings: "已选证据",
-  target_outcomes: "各实验子任务结果", replan_synthesis: "调整建议综合", semantic_barrier: "科学障碍",
+  target_outcomes: "各实验子任务结果", brief_reports: "计划工作完成情况", notes: "收口说明",
+  escalation: "升级说明", replan_synthesis: "调整建议综合", semantic_barrier: "科学障碍",
   verdict: "定性判定", deliverables: "拟交付成果", research_time_basis: "研究时长依据",
   causal_interpretation: "因果归因", parent_questions: "父问题关联", decision: "审批决定",
   decided_at: "审批时间", work_summary: "工作摘要", unfinished_work: "未完成事项", next_focus: "下一步重点",
@@ -591,10 +601,29 @@ export function mapStageCoreResult(artifact: OverviewStageArtifact, cycle: Overv
     const formalPlanRef = text(content.formal_plan_ref);
     const matchingPlan = formalPlanRef ? cycle?.stages.plan?.find(item => item.source.outcome_ref === formalPlanRef || item.source.formal_plan_ref === formalPlanRef) : undefined;
     const labels = new Map(rows(matchingPlan?.content?.work_briefs).flatMap(item => text(item.key) && text(item.goal) ? [[String(item.key), String(item.goal)]] : []));
-    const realized = content.realized_experiment_keys;
-    if (Array.isArray(realized) && realized.length) {
-      sections.push({ label: "已执行的工作", items: realized.flatMap(key => typeof key === "string" ? [{ text: labels.get(key) ?? `工作编号：${key}`, details: labels.has(key) ? { key } : undefined }] : []) });
+    const briefReports = rows(content.brief_reports);
+    if (briefReports.length) {
+      sections.push({
+        label: "计划工作完成情况",
+        items: briefReports.map(item => {
+          const bk = text(item.brief_key) ?? "";
+          const exec = text(item.execution) ?? "";
+          const execLabel = dispositionNames[exec] ?? exec;
+          const baseTitle = bk ? (labels.get(bk) ?? `工作编号：${bk}`) : "工作项";
+          return {
+            title: execLabel ? `${baseTitle} · ${execLabel}` : baseTitle,
+            text: text(item.note) ?? execLabel,
+            details: item,
+          };
+        }),
+      });
+    } else {
+      const realized = content.realized_experiment_keys;
+      if (Array.isArray(realized) && realized.length) {
+        sections.push({ label: "已执行的工作", items: realized.flatMap(key => typeof key === "string" ? [{ text: labels.get(key) ?? `工作编号：${key}`, details: labels.has(key) ? { key } : undefined }] : []) });
+      }
     }
+    add("收口说明", content.notes);
     const targetOutcomes = rows(content.target_outcomes).map(item => {
       const outcomeLabel = text(item.label) ?? text(item.target_ref) ?? "实验任务";
       const outcomeStatus = text(item.disposition) ?? text(item.status);
@@ -603,7 +632,7 @@ export function mapStageCoreResult(artifact: OverviewStageArtifact, cycle: Overv
       return { title: statusText ? `${outcomeLabel} · ${statusText}` : outcomeLabel, text: summaryText, details: item };
     });
     if (targetOutcomes.length) sections.push({ label: "各实验子任务结果", items: targetOutcomes });
-    supplementary = pick(content, ["replan_synthesis", "blocker_refs"]);
+    supplementary = pick(content, ["escalation", "replan_synthesis", "blocker_refs"]);
   } else {
     add("研究判断", content.claim);
     const disposition = text(content.disposition);

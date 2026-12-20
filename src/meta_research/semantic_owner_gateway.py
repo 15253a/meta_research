@@ -18,9 +18,12 @@ from meta_research.candidate_promote_operations import (
 )
 
 from collections.abc import Callable
+import json
 import math
 from dataclasses import dataclass, replace
 from typing import cast
+
+from sqlalchemy import text
 
 from meta_research.acquisition import (
     ACQUISITION_ROUTE_POLICY,
@@ -33,7 +36,10 @@ from meta_research.acquisition import (
     aggregate_batch_status,
     freeze_acquisition_item_artifacts,
 )
-from meta_research.bundle_contract import target_execution_authorization_requirement
+from meta_research.bundle_contract import (
+    target_execution_assertion,
+    target_execution_authorization_requirement,
+)
 from meta_research.bundle_protocol import (
     BundleProtocolError,
     TargetFrontierEntry,
@@ -45,6 +51,8 @@ from meta_research.bundle_protocol import (
 )
 from meta_research.owners.advancement_engine import AdvancementEngineInterface
 from meta_research.owners.agent_runtime import (
+    _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
+    _TARGET_AUTHORIZATION_OBLIGATION,
     _TARGET_AUTHORIZATION_PURPOSE,
     AgentRuntimeInterface,
     BundleStageRun,
@@ -329,6 +337,7 @@ def create_semantic_owner_gateway(
         *_root_agent_human_request_operations(
             agent_runtime=agent_runtime,
             research_memory=research_memory,
+            research_graph=research_graph,
         ),
         *_root_agent_acquisition_operations(
             agent_runtime=agent_runtime,
@@ -1253,6 +1262,7 @@ def _root_agent_human_request_operations(
     *,
     agent_runtime: AgentRuntimeInterface,
     research_memory: ResearchMemoryInterface | None,
+    research_graph: ResearchGraphInterface | None = None,
 ) -> tuple[SemanticOperation, ...]:
     (open_id,) = ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS
     return (
@@ -1262,6 +1272,8 @@ def _root_agent_human_request_operations(
             description=(
                 "自主完成 Agent 或系统可完成的工作；为确需人类判断、资源或行动的条件打开当前已认证根操作的 HumanRequest，"
                 "由 Agent 明确选择 request_kind，服务确定归属和 local waiter；持有该 operation bearer 的参与 Session 可调用。"
+                "【高风险单工位授权（Q3-slim）】Bundle 根请求高风险 Target 授权时，仅需传 {request_kind: 'capability_authorization', target_ref, reason?, effect_id?}："
+                "系统自动从活跃 Bundle frontier 定位目标、冻结 target_spec_hash、缺省派生 effect_id='cap-auth:{target_ref}'，并按逻辑键 (quest_ref, target_ref, target_spec_hash) 跨换代承接已有授权。"
                 "通用请求中，capability_authorization 必须提供 required_authorization（capability/destination/duration/exclusions），"
                 "其他分类省略该字段；condition.guidance_asset_ref 仅用于 external_material_api_access 或 offline_action，引用已接纳资产版本。"
                 "condition.background 记录背景，attempted_work 逐项记录真实 action/result（未尝试用 []），"
@@ -1270,7 +1282,7 @@ def _root_agent_human_request_operations(
                 "acceptance_conditions 提供 1–32 条非空、去除首尾空格后互不重复的条件。"
                 "research_time_extension 为正式阻塞式人类审批（用于向人类正式申请调整规划时间预算）："
                 "在 condition.time_extension 提供正数 requested_additional_seconds（系统自动冻结当前预算版本）；"
-                "说明已做工作、缺口、后续价值与估计不确定性，等待人类确认批复或拒绝。确认前若发生超时或丢包，沿 effects.reconcile(operation_id='human_request.open', effect_id=...) 对账。"
+                "说明已做工作、缺口、后续价值与估计不确定性，等待人类确认批复或拒绝。确认前若发生超时或丢包，沿 effects.reconcile(operation_id='human_request.open', effect_id=... 或 target_ref=...) 对账。"
             ),
             input_schema=_root_human_request_open_input_schema(),
             output_schema=_root_human_request_output_schema(),
@@ -1281,11 +1293,14 @@ def _root_agent_human_request_operations(
                 research_memory,
                 context,
                 arguments,
+                research_graph=research_graph,
             ),
             error_descriptions={
                 "research_time_extension_invalid": "Supply condition.time_extension with a positive finite requested_additional_seconds. The system freezes the current budget revision behind the gate.",
                 "research_time_budget_stale": "The approved budget revision changed. Reconcile via effects.reconcile(operation_id='human_request.open', effect_id=...) first before submitting a new request.",
                 "quest_research_time_root_unauthorized": "Only an authenticated Idea, Plan, Bundle, Target or Reasoning root can request time. Supporting roles return the need to their research root.",
+                "target_authorization_target_not_found": "Pass a valid high-risk target_ref belonging to the active Bundle frontier.",
+                "target_authorization_risk_class_invalid": "Only risk_class='high' Targets require capability_authorization.",
             },
         ),
     )
@@ -1570,12 +1585,186 @@ def _root_agent_acquisition_item_result(
     return result
 
 
+def _open_q3_slim_capability_authorization(
+    owner: AgentRuntimeInterface,
+    research_graph: ResearchGraphInterface | None,
+    context: SemanticCallContext,
+    arguments: dict[str, object],
+) -> dict[str, object]:
+    """Q3-slim single-target high-risk authorization: {request_kind, target_ref, reason?, effect_id?}."""
+    if context.root_kind != "bundle":
+        raise SemanticMcpError("root_agent_human_request_effect_unauthorized")
+    raw_target_ref = arguments.get("target_ref")
+    if not isinstance(raw_target_ref, str) or not raw_target_ref.strip():
+        raise SemanticMcpError("root_agent_human_request_condition_invalid")
+    target_ref = raw_target_ref.strip()
+    reason = arguments.get("reason")
+    reason_text = reason.strip() if isinstance(reason, str) and reason.strip() else ""
+    raw_effect_id = arguments.get("effect_id")
+    effect_id = (
+        raw_effect_id.strip()
+        if isinstance(raw_effect_id, str) and raw_effect_id.strip()
+        else f"cap-auth:{target_ref}"
+    )
+    resolved_args = {**arguments, "effect_id": effect_id}
+    effect_id, effect_key = _semantic_effect_key(context, resolved_args)
+    scope = _root_agent_human_request_scope(owner, context)
+    if research_graph is None:
+        raise SemanticMcpError("capability_unavailable", {"reason": "research_graph_unavailable"})
+    with research_graph._database.read_snapshot() as connection:
+        row = connection.execute(
+            text(
+                "SELECT t.target_ref, t.graph_ref, t.spec_json, t.spec_hash, "
+                "g.quest_ref, g.request_ref AS stage_request_ref, g.run_ref "
+                "FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                "WHERE t.target_ref = :target_ref AND g.quest_ref = :quest_ref"
+            ),
+            {"target_ref": target_ref, "quest_ref": scope.get("quest_ref")},
+        ).first()
+    if row is None or str(row.run_ref) != context.run_ref:
+        raise SemanticMcpError("target_authorization_target_not_found")
+    try:
+        spec = json.loads(str(row.spec_json))
+    except (TypeError, ValueError) as error:
+        raise SemanticMcpError("target_authorization_target_not_found") from error
+    if not isinstance(spec, dict) or spec.get("risk_class") != "high":
+        raise SemanticMcpError("target_authorization_risk_class_invalid")
+
+    projection = research_graph.query_target_candidate_projection(target_ref=target_ref)
+    target_spec_hash = (
+        projection.projection_digest
+        if projection is not None
+        else str(row.spec_hash)
+    )
+    quest_ref = str(row.quest_ref)
+    stage_request_ref = str(row.stage_request_ref)
+    graph_ref = str(row.graph_ref)
+
+    # Deduplicate by logical business key (quest_ref, target_ref, target_spec_hash).
+    for existing in owner.query_human_requests(quest_ref=quest_ref, include_history=True):
+        if existing.get("kind") != "capability_authorization" or existing.get("current") is not True:
+            continue
+        req_auth = existing.get("required_authorization")
+        req_scope = req_auth.get("scope") if isinstance(req_auth, dict) else None
+        if (
+            isinstance(req_scope, dict)
+            and req_scope.get("quest_ref") == quest_ref
+            and req_scope.get("target_ref") == target_ref
+            and req_scope.get("target_spec_hash") == target_spec_hash
+        ):
+            waiters = existing.get("direct_waiters") or []
+            waiter_ref = (
+                waiters[0].get("waiter_ref")
+                if waiters and isinstance(waiters[0], dict)
+                else f"root_run:{context.run_ref}"
+            )
+            return {
+                "status": str(existing.get("status") or "open"),
+                "effect_id": effect_id,
+                "request_ref": existing.get("request_ref"),
+                "waiter_ref": waiter_ref,
+                "request_kind": "capability_authorization",
+            }
+
+    generation = _root_human_request_generation(
+        owner,
+        scope=scope,
+        context=context,
+        predecessor_request_ref=None,
+        request_kind="capability_authorization",
+        effect_id=effect_id,
+    )
+    operation_binding = _root_human_request_operation_binding(
+        scope, context, generation=generation
+    )
+    target_condition = target_execution_assertion(
+        quest_ref=quest_ref,
+        stage_request_ref=stage_request_ref,
+        graph_ref=graph_ref,
+        target_ref=target_ref,
+        target_spec_hash=target_spec_hash,
+        risk_class="high",
+    )
+    target_assertion: dict[str, object] = {
+        "schema_ref": "meta-research/root-agent-human-request-target/v1",
+        "root": {
+            "run_kind": scope["run_kind"],
+            "run_ref": context.run_ref,
+            "attempt_ref": context.attempt_ref,
+            "root_session_ref": context.root_session_ref,
+            "fence_ref": context.fence_ref,
+            "waiter_generation": generation,
+        },
+        "condition": target_condition,
+    }
+    if reason_text:
+        target_assertion["help_context"] = {
+            "background": str(spec.get("guidance") or spec.get("label") or target_ref)[:4000],
+            "problem": reason_text[:4000],
+            "requested_delivery": f"Approve or decline execution of high-risk Target {target_ref}.",
+            "impact": reason_text[:4000],
+        }
+    required_authorization = target_execution_authorization_requirement(
+        quest_ref=quest_ref,
+        stage_request_ref=stage_request_ref,
+        graph_ref=graph_ref,
+        target_ref=target_ref,
+        target_spec_hash=target_spec_hash,
+    )
+    try:
+        request = owner.open_human_request_effect(
+            effect_key=effect_key,
+            effect_id=effect_id,
+            operation_binding=operation_binding,
+            predecessor_request_ref=None,
+            request_kind="capability_authorization",
+            obligation=_TARGET_AUTHORIZATION_OBLIGATION,
+            business_purpose=_TARGET_AUTHORIZATION_PURPOSE,
+            target_assertion=target_assertion,
+            acceptance_conditions=_TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
+            direct_waiter={
+                "waiter_ref": scope["waiter_ref"],
+                "generation": generation,
+                "target_assertion": target_assertion,
+                "wait_scope": "local",
+                "other_blockers": [],
+            },
+            quest_ref=quest_ref,
+            required_authorization=required_authorization,
+        )
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+    waiters = request.get("direct_waiters") or []
+    waiter_ref = (
+        waiters[0].get("waiter_ref")
+        if waiters and isinstance(waiters[0], dict)
+        else scope["waiter_ref"]
+    )
+    return {
+        "status": str(request.get("status") or "open"),
+        "effect_id": effect_id,
+        "request_ref": request.get("request_ref"),
+        "waiter_ref": waiter_ref,
+        "request_kind": "capability_authorization",
+    }
+
+
 def _open_root_agent_human_request(
     owner: AgentRuntimeInterface,
     research_memory: ResearchMemoryInterface | None,
     context: SemanticCallContext,
     arguments: dict[str, object],
+    *,
+    research_graph: ResearchGraphInterface | None = None,
 ) -> dict[str, object]:
+    if (
+        arguments.get("request_kind") == "capability_authorization"
+        and "target_ref" in arguments
+        and "obligation" not in arguments
+    ):
+        return _open_q3_slim_capability_authorization(
+            owner, research_graph, context, arguments
+        )
     effect_id, effect_key = _semantic_effect_key(context, arguments)
     scope = _root_agent_human_request_scope(owner, context)
     command = _root_human_request_command(arguments)
@@ -2266,6 +2455,7 @@ def _root_human_request_result(
         or binding.get("operation_id")
         != ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0]
         or not reconcile
+        and request.get("kind") != "capability_authorization"
         and (
             binding.get("attempt_ref") != context.attempt_ref
             or binding.get("fence_ref") != context.fence_ref
@@ -2338,7 +2528,7 @@ def _root_human_request_resolution(
     disposition = request.get("disposition")
     responses = request.get("responses")
     if (
-        request.get("status") not in {"satisfied", "unsatisfied"}
+        request.get("status") not in {"satisfied", "unsatisfied", "declined"}
         or not isinstance(evaluation, dict)
         or not isinstance(disposition, dict)
         or not isinstance(responses, list)
@@ -3517,7 +3707,25 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
         },
         required=("schema_ref", "root", "condition"),
     )
-    return _closed_object(
+    q3_slim_capability_auth_schema = _closed_object(
+        {
+            "request_kind": _string(enum=("capability_authorization",)),
+            "target_ref": {
+                **_string(max_length=128),
+                "description": "High-risk Target identifier from the active Bundle frontier. System freezes target_spec_hash behind the gate.",
+            },
+            "reason": {
+                **_string(max_length=4000),
+                "description": "Optional human-readable explanation of why this high-risk Target needs approval.",
+            },
+            "effect_id": {
+                **_string(max_length=128),
+                "description": "Optional idempotency key; defaults deterministically to cap-auth:{target_ref}.",
+            },
+        },
+        required=("request_kind", "target_ref"),
+    )
+    general_schema = _closed_object(
         {
             "effect_id": _string(max_length=128),
             "request_kind": {
@@ -3592,6 +3800,7 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
             "acceptance_conditions",
         ),
     )
+    return {"type": "object", "oneOf": [q3_slim_capability_auth_schema, general_schema]}
 
 
 def _workspace_reply_schema() -> dict[str, object]:
@@ -3692,7 +3901,7 @@ def _root_human_request_output_schema() -> dict[str, object]:
             "waiter_ref",
         ),
     )
-    return _closed_object(
+    general_output = _closed_object(
         {
             "status": _string(enum=("condition_reported",)),
             "effect_id": _string(max_length=128),
@@ -3716,7 +3925,7 @@ def _root_human_request_output_schema() -> dict[str, object]:
                     ),
                     "facts": {"type": "object"},
                     "note": _string(max_length=4000, min_length=0),
-                    "disposition": _string(enum=("satisfied", "unsatisfied")),
+                    "disposition": _string(enum=("satisfied", "unsatisfied", "declined")),
                     "reason_code": _string(max_length=128),
                     "accepted_evidence_refs": {
                         "type": "array",
@@ -3795,6 +4004,17 @@ def _root_human_request_output_schema() -> dict[str, object]:
             "condition",
         ),
     )
+    q3_slim_output = _closed_object(
+        {
+            "status": _string(),
+            "effect_id": _string(max_length=128),
+            "request_ref": _string(max_length=96),
+            "waiter_ref": _string(max_length=128),
+            "request_kind": _string(enum=("capability_authorization",)),
+        },
+        required=("status", "effect_id", "request_ref", "waiter_ref", "request_kind"),
+    )
+    return {"type": "object", "oneOf": [q3_slim_output, general_output]}
 
 
 def _semantic_effect_key(

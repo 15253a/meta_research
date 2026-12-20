@@ -26,6 +26,7 @@ from sqlalchemy import text
 
 from meta_research.bundle_protocol import (
     GoalWorkDisposition,
+    UnlaunchedTargetCancellation,
     SemanticBarrier,
     TechnicalBlocker,
 )
@@ -137,19 +138,12 @@ def _detail_reader(target_ref: str) -> dict[str, object]:
 
 
 def _handoff_reader(handoff_manifest_ref: str | None) -> dict[str, object] | None:
-    # Only emit research_memory.content.read when backed by a real RM content source
-    # (never an AR target_handoff_manifest_* row, which content.read does not serve).
-    if (
-        not isinstance(handoff_manifest_ref, str)
-        or not handoff_manifest_ref
-        or handoff_manifest_ref.startswith("target_handoff_manifest_")
-    ):
+    if not isinstance(handoff_manifest_ref, str) or not handoff_manifest_ref:
         return None
     return {
         "operation_id": "research_memory.content.read",
         "arguments": {
             "source_ref": handoff_manifest_ref,
-            "version_ref": handoff_manifest_ref,
         },
     }
 
@@ -374,6 +368,20 @@ def _infer_terminal_card_state(
                 evidence_refs=evidence_refs if evidence_refs is not None else getattr(terminal, "evidence_refs", ()),
                 required_changes=required_changes if required_changes is not None else getattr(terminal, "required_changes", ()),
                 handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if isinstance(terminal, UnlaunchedTargetCancellation):
+        return (
+            "cancelled",
+            _normalize_barrier(
+                kind=terminal.barrier_kind,
+                origin="system",
+                reason=barrier_reason or terminal.reason,
+                attempted_work=None,
+                evidence_refs=None,
+                required_changes=None,
+                # Pre-launch cancellation has no execution or artifacts: omit handoff_reader.
+                handoff_manifest_ref=None,
             ),
         )
     if isinstance(terminal, GoalWorkDisposition):
@@ -667,10 +675,17 @@ def project_target_outcome_card(
                         db_inferred_barrier_origin = "agent"
                         db_inferred_barrier_reason = term.get("reason")
                         db_inferred_attempted_work = term.get("attempted_work")
+                        db_handoff_ref = str(handoff_row.manifest_ref)
                         if isinstance(term.get("evidence_refs"), list):
                             db_inferred_evidence_refs = [str(x) for x in term["evidence_refs"]]
                         if isinstance(term.get("required_changes"), list):
                             db_inferred_required_changes = [str(x) for x in term["required_changes"]]
+                    elif tkind == "UnlaunchedTargetCancellation":
+                        db_inferred_status = "cancelled"
+                        db_inferred_barrier_kind = str(term.get("barrier_kind") or "dependency_cancelled")
+                        db_inferred_barrier_origin = "system"
+                        db_inferred_barrier_reason = term.get("reason")
+                        db_handoff_ref = None
                     elif tkind == "GoalWorkDisposition" or "goal_work_intent_ref" in term:
                         db_inferred_status = "cancelled"
                         db_inferred_barrier_kind = "goal_cancelled"
@@ -681,6 +696,7 @@ def project_target_outcome_card(
                         db_inferred_barrier_kind = "technical_blocker"
                         db_inferred_barrier_origin = str(term.get("origin") or "system")
                         db_inferred_barrier_reason = term.get("reason")
+                        db_handoff_ref = str(handoff_row.manifest_ref)
             if db_inferred_status is None:
                 lc = conn.execute(
                     text(
@@ -699,7 +715,7 @@ def project_target_outcome_card(
             if db_inferred_status is None:
                 declined_auth = conn.execute(
                     text(
-                        "SELECT r.request_ref, r.status, d.decision, r.obligation, r.business_purpose "
+                        "SELECT r.request_ref, r.status, d.decision, d.reason_code, r.obligation, r.business_purpose "
                         "FROM owner_human_requests r "
                         "LEFT JOIN owner_human_request_dispositions d ON d.request_ref = r.request_ref "
                         "WHERE r.kind = 'capability_authorization' "
@@ -714,6 +730,11 @@ def project_target_outcome_card(
                 if declined_auth is not None and (
                     str(declined_auth.status) == "declined"
                     or str(declined_auth.decision or "") == "declined"
+                    or (
+                        str(declined_auth.status) == "unsatisfied"
+                        and str(declined_auth.reason_code or "")
+                        in {"human_declined_exact_obligation", "target_authorization_declined"}
+                    )
                 ):
                     db_inferred_status = "cancelled"
                     db_inferred_barrier_kind = "authorization_declined"

@@ -235,7 +235,10 @@ export function mergeOverviewTimelineTargets(params: {
     const liveCommit = liveTarget && commitList.find(item => item.target_ref === targetRef && item.target_spec_hash === liveTarget.spec_hash
       && (!liveTarget.target_run_ref || item.target_run_ref === liveTarget.target_run_ref));
     const isCommitted = Boolean(liveCommit || ov?.status === "committed" || ov?.commit_ref);
-    const isBlocked = !isCommitted && Boolean(
+    const isSemanticBarrier = !isCommitted && ov?.status === "semantic_barrier";
+    const isTechnicalBlocker = !isCommitted && ov?.status === "technical_blocker";
+    const isCancelled = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && ov?.status === "cancelled";
+    const isBlocked = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && !isCancelled && Boolean(
       liveTarget?.blocker
       || ov?.blocker
       || ov?.status === "blocked"
@@ -245,12 +248,14 @@ export function mergeOverviewTimelineTargets(params: {
     );
     const hasSettledSummary = nodesList.some(node => node.kind === "target" && node.target_ref === targetRef && node.cycle_ref === cycleRef && Boolean(node.summary?.trim()));
     const status = isCommitted ? "结果已接纳"
+      : isSemanticBarrier ? "遇到科学障碍"
+      : isTechnicalBlocker ? "执行遇阻"
+      : isCancelled ? "已取消"
       : isBlocked ? "受阻"
       : unavailable && !ov ? "状态待确认"
       : paused && currentSession?.is_executing ? "已暂停"
       : currentSession && !unavailable ? (resolveSessionStatus ? resolveSessionStatus(currentSession) : (currentSession.activity_label || "执行中"))
       : ov?.status === "running" ? "执行中"
-      : ov?.status === "cancelled" ? "已取消"
       : ov?.status === "completed" ? "已结束"
       : !liveTarget && !ov ? (hasSettledSummary ? "已形成记录" : "状态待确认")
       : liveTarget?.status === "running" ? "等待执行记录"
@@ -261,7 +266,7 @@ export function mergeOverviewTimelineTargets(params: {
       label,
       status,
       blocked: isBlocked,
-      executing: !unavailable && !paused && !isCommitted && !isBlocked && Boolean(currentSession?.is_executing),
+      executing: !unavailable && !paused && !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && !isCancelled && !isBlocked && Boolean(currentSession?.is_executing),
       session: currentSession,
       sessionRef: currentSession?.session_ref ?? ov?.drilldown?.session_ref ?? ov?.root_session_ref ?? null,
       runRef: liveTarget?.target_run_ref ?? ov?.drilldown?.run_ref ?? ov?.target_run_ref ?? session?.run_ref ?? null,

@@ -427,6 +427,54 @@ class TargetRunRuntime:
                     old_handle=handle,
                 )
             except HarnessAdmissionError as error:
+                if error.code == "target_rotation_limit_exhausted":
+                    from meta_research.local_fault_predicate import LocalFaultEvidence
+
+                    failure_kind = str(getattr(harness, "failure_code", None) or "provider_timeout")
+                    closure_unproven = False
+                    if self._database is not None:
+                        workspace = self._target_agent.query_active_target_workspace(target_ref)
+                        target_ws_fn = getattr(self._target_agent, "target_workspace_path", None)
+                        ws_dir = (
+                            target_ws_fn(workspace.workspace_ref)
+                            if workspace is not None and callable(target_ws_fn)
+                            else None
+                        )
+                        if ws_dir is not None:
+                            for req_file in _iter_target_supervisor_request_paths(
+                                Path(ws_dir),
+                                self._harnesses,
+                                target_ref,
+                                database=self._database,
+                                target_run_ref=getattr(handle, "target_run_ref", None),
+                            ):
+                                if check_same_boot_closure_unproven(req_file) is not None:
+                                    closure_unproven = True
+                                    break
+                    evidence = LocalFaultEvidence(
+                        failure_kind=failure_kind,
+                        core_db_healthy=True,
+                        process_tree_closed=not closure_unproven,
+                        has_unresolved_remote_effect=False,
+                        local_recovery_exhausted=True,
+                        resource_key=target_ref,
+                    )
+                    stop_result = self._agent_runtime.terminate_target_on_local_fault(
+                        target_ref=target_ref,
+                        evidence=evidence,
+                        reason=f"Target {target_ref} exhausted local recovery on {failure_kind}.",
+                        idempotency_key=f"target-local-stop:{canonical_hash([target_ref, failure_kind])}",
+                    )
+                    if stop_result.get("disposition") == "SYSTEM_TERMINATE_TARGET":
+                        self._set_status(target_ref, "system_terminated_local_fault", str(stop_result.get("reason_code") or failure_kind))
+                        return True
+                    self._set_status(
+                        target_ref,
+                        "human_intervene_required",
+                        str(stop_result.get("reason_code") or error.code),
+                        operator_required=True,
+                    )
+                    return False
                 self._set_status(
                     target_ref,
                     "harness_ceiling_recovery_pending",

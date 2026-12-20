@@ -67,11 +67,23 @@ def _admit_independent_target_root(runtime, *, ready=None, key_prefix=""):
     launch_request = runtime.owners.research_graph.query_target_launch_request(
         target.target_ref
     )
-    runtime.owners.agent_runtime.admit_target_launch(
-        launch_request,
-        dispatch_decision_ref=dispatch.decision_ref,
-        idempotency_key=key_prefix + "formal-target-launch",
-    )
+    if len(dispatch.selected_target_refs) > 1:
+        for batch_ref in dispatch.selected_target_refs:
+            if runtime.owners.research_graph.query_target_candidate_projection(target_ref=batch_ref) is None:
+                runtime.owners.research_graph.accept_target_candidate_projection(
+                    target_ref=batch_ref,
+                    idempotency_key=f"{key_prefix}batch-proj-{batch_ref}",
+                )
+        runtime.owners.agent_runtime.settle_bundle_dispatch_launches(
+            dispatch.decision_ref,
+            authorizations={},
+        )
+    else:
+        runtime.owners.agent_runtime.admit_target_launch(
+            launch_request,
+            dispatch_decision_ref=dispatch.decision_ref,
+            idempotency_key=key_prefix + "formal-target-launch",
+        )
     with runtime._database.read() as connection:
         target_run_ref = connection.execute(
             text(

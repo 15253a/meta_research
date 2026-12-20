@@ -6544,7 +6544,10 @@ class SQLiteResearchGraphReceiptVerifier:
                         "SELECT target_ref FROM ar_target_launches WHERE "
                         "graph_ref = :graph_ref UNION SELECT f.target_ref FROM "
                         "ar_target_frontier_entries f JOIN rg_targets t ON "
-                        "t.target_ref = f.target_ref WHERE t.graph_ref = :graph_ref"
+                        "t.target_ref = f.target_ref WHERE t.graph_ref = :graph_ref "
+                        "UNION SELECT n.target_ref FROM ar_target_work_notices n "
+                        "JOIN rg_targets t ON t.target_ref = n.target_ref "
+                        "WHERE t.graph_ref = :graph_ref"
                     ),
                     {"graph_ref": graph_ref},
                 ).all()
@@ -6558,7 +6561,10 @@ class SQLiteResearchGraphReceiptVerifier:
                         "WHERE t.graph_ref = :graph_ref AND f.state = 'terminal' "
                         "UNION SELECT b.target_ref FROM ar_target_goal_admission_blocks b "
                         "JOIN rg_targets t ON t.target_ref = b.target_ref "
-                        "WHERE t.graph_ref = :graph_ref AND b.state_revision = 0"
+                        "WHERE t.graph_ref = :graph_ref AND b.state_revision = 0 "
+                        "UNION SELECT n.target_ref FROM ar_target_work_notices n "
+                        "JOIN rg_targets t ON t.target_ref = n.target_ref "
+                        "WHERE t.graph_ref = :graph_ref"
                     ),
                     {"graph_ref": graph_ref},
                 ).all()
@@ -6635,6 +6641,7 @@ class SQLiteResearchGraphReceiptVerifier:
             target
             for target in (_accepted_target(row) for row in target_rows)
             if target.target_ref not in committed
+            and target.target_ref not in terminal_targets
             and set(target.dependency_refs) <= committed
         )
         passed_refs = tuple(item.get("target_ref") for item in frontier)
@@ -14122,13 +14129,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 "Research Graph rejected the exact TargetPlan because its candidate "
                 "Owner proofs were not accepted.",
             )
-        # rg_target_graph_rejections CHECK constraint ck_rg_target_graph_rejection_reason
-        # permits "target_candidate_owner_proof_unverified" plus baseline-method codes.
-        stored_reason_code = (
-            "target_candidate_owner_proof_unverified"
-            if reason_code == "target_candidate_implementation_revision_unverified"
-            else reason_code
-        )
+        # r9 Ticket #09 (0101): ck_rg_target_graph_rejection_reason is relaxed to length(trim(reason_code)) > 0.
+        stored_reason_code = reason_code
         feedback_hash = canonical_hash(list(feedback))
         rejection_ref = new_ref("target_graph_rejection")
         receipt_ref = new_ref("rg_target_graph_rejection_receipt")
@@ -21512,8 +21514,8 @@ def _target_graph_rejection(row) -> TargetGraphRejection:
         or canonical_hash(target_plan) != row.target_plan_hash
         or canonical_json(list(feedback)) != row.feedback_json
         or canonical_hash(list(feedback)) != row.feedback_hash
-        or (row.reason_code != "target_candidate_owner_proof_unverified"
-            and row.reason_code not in BASELINE_METHOD_REJECTION_FEEDBACK)
+        or not isinstance(row.reason_code, str)
+        or not row.reason_code.strip()
         or row.receipt_hash
         != _receipt_hash(
             TARGET_GRAPH_REJECTED_RECEIPT_KIND,

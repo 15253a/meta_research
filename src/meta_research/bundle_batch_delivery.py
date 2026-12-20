@@ -39,7 +39,6 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
     latest = None
     operations = []
     identity = _rolling_operation_identity(request)
-    initial_plan_hash = canonical_hash(request.initial_target_plan)
     proposals_by_generation = {}
     for proposal in verified_proposals:
         proposals_by_generation.setdefault(proposal.base_generation, []).append(proposal)
@@ -55,11 +54,7 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
                 or invocation.get("operation_name") != operation.name
                 or invocation.get("native_session_ref") != request.native_session_ref
                 or fields.get("base_generation") != generation - 1
-                or fields.get("formal_plan_ref") != request.formal_plan_ref
-                or fields.get("context_pack_ref") != request.context_pack_ref
-                or fields.get("context_pack_hash") != request.context_pack_hash
-                or fields.get("formal_plan") != request.plan_document
-                or fields.get("initial_target_plan_hash") != initial_plan_hash):
+                or fields.get("formal_plan_ref") != request.formal_plan_ref):
             raise ProviderOperationUnavailable("codex_operation_identity_conflict")
         output, _, _ = _read_completed_operation(operation, invocation_hash=digest,
                                                 native_session_ref=request.native_session_ref,

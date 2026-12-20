@@ -40,7 +40,7 @@ def test_0100_migration_clean_db_single_head_and_fk_check(tmp_path: Path) -> Non
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         version = conn.execute("SELECT version_num FROM alembic_version").fetchall()
         assert len(version) == 1
-        assert version[0][0] == "0100_r9_t08_target_universal_delivery"
+        assert version[0][0] == "0101_r9_t09_bundle_dispatch_and_closure"
 
         role_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(rg_experiment_asset_roles)").fetchall()

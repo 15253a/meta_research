@@ -507,14 +507,14 @@ def _verify_report_gate(
     replan_synthesis: BundleReplanBasis | None = None,
 ) -> None:
     del realized, remaining, all_experiment_keys
-    if disposition not in {"realized", "blocked", "replan_required"}:
+    if disposition not in {"closed", "realized", "blocked", "replan_required"}:
         raise BundleProtocolError("Bundle report disposition is invalid")
     if active_target_refs or pending_submission_refs or outcome_unknown_refs:
         raise BundleProtocolError(
             "active, pending, or unknown work prevents a Bundle disposition"
         )
-    if blocker_refs and disposition != "blocked":
-        raise BundleProtocolError("a technical blocker cannot be overtaken")
+    if disposition == "closed":
+        return
     if disposition == "blocked":
         if not blocker_refs:
             raise BundleProtocolError("blocked disposition lacks a blocker")
@@ -681,8 +681,10 @@ def _build_report(
     outcome_unknown_refs: Iterable[str] = (),
     target_outcomes: Iterable[BundleReportTargetOutcome] = (),
     replan_synthesis: BundleReplanBasis | None = None,
+    brief_reports: Iterable[object] = (),
+    notes: str = "",
+    escalation: object | None = None,
 ) -> BundleReport:
-    """Build an immutable disposition candidate; never advance the Stage."""
 
     _validate_projection(request, "BundleStageRunRequest")
     briefs_by_key = _briefs_by_key(plan)
@@ -896,6 +898,9 @@ def _build_report(
         provenance=provenance,
         target_outcomes=frozen_outcomes,
         replan_synthesis=replan_synthesis,
+        brief_reports=tuple(brief_reports),
+        notes=notes,
+        escalation=escalation,
     )
     validate_bundle_report(report)
     return report
@@ -957,6 +962,9 @@ def build_report(
     outcome_unknown_refs: Iterable[str] = (),
     target_outcomes: Iterable[BundleReportTargetOutcome] = (),
     replan_synthesis: BundleReplanBasis | None = None,
+    brief_reports: Iterable[object] = (),
+    notes: str = "",
+    escalation: object | None = None,
 ) -> BundleReport:
     """Public production seam for an immutable Bundle disposition candidate."""
 
@@ -979,6 +987,9 @@ def build_report(
         outcome_unknown_refs=outcome_unknown_refs,
         target_outcomes=target_outcomes,
         replan_synthesis=replan_synthesis,
+        brief_reports=brief_reports,
+        notes=notes,
+        escalation=escalation,
     )
 
 

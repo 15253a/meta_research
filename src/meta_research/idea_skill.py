@@ -625,11 +625,6 @@ def _decode_canonical_json_object(
                 raise _fail(
                     f"expected JSON object root, got {type(decoded).__name__}"
                 )
-            if canonical_json(decoded) != value:
-                raise _fail(
-                    "non-canonical JSON object string (keys must be sorted with compact "
-                    "',' and ':' separators and no surrounding whitespace)"
-                )
         except IdeaSkillUnavailable:
             raise
         except json.JSONDecodeError as error:

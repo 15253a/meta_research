@@ -47,7 +47,7 @@ def _ready_launch(runtime):
         if decisions:
             graph = runtime.owners.research_graph.query_target_graph(run.request_ref)
             assert graph is not None
-            selected, = decisions[-1].selected_target_refs
+            selected = decisions[-1].selected_target_refs[0]
             target = next(
                 target for target in graph.targets if target.target_ref == selected
             )

@@ -287,7 +287,8 @@ class ResearchOverviewReader(AcceptedResearchReader):
         fields = {
             "plan": ("bundle_disposition", "rationale", "obligations", "gap_set",
                      "work_briefs", "selected_evidence_bindings"),
-            "bundle": ("disposition", "target_outcomes", "realized_experiment_keys", "blocker_refs",
+            "bundle": ("disposition", "formal_plan_ref", "brief_reports", "notes", "escalation",
+                "target_outcomes", "realized_experiment_keys", "blocker_refs",
                 "replan_synthesis", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
             "reasoning": ("disposition", "claim", "support_scope", "limitations", "missing_evidence",
                 "uncertainty_basis", "causal_interpretation", "research_synthesis", "evidence"),
@@ -558,22 +559,44 @@ class ResearchOverviewReader(AcceptedResearchReader):
                             term_summary = _trim_text(term.get("summary") or term.get("reason"), 200)
                     except (TypeError, ValueError):
                         pass
-                    if handoff_info.get("semantic_barrier_fact_ref") or term_kind == "semantic_barrier":
+                    if (
+                        handoff_info.get("semantic_barrier_fact_ref")
+                        or term_kind in {"semantic_barrier", "SemanticBarrier"}
+                        or (isinstance(term, dict) and "route_dispositions" in term)
+                    ):
                         blocker = {
                             "code": "semantic_barrier",
                             "summary_zh": term_summary or "遇到科学或数据障碍，需调整方案",
                         }
-                    elif term_kind == "goal_work_disposition":
+                    elif (
+                        term_kind in {"technical_blocker", "TechnicalBlocker"}
+                        or (isinstance(term, dict) and "blocker_ref" in term)
+                    ):
                         blocker = {
-                            "code": "goal_work_disposition",
-                            "summary_zh": term_summary or "已按研究目标调整停机",
+                            "code": "technical_blocker",
+                            "summary_zh": term_summary or "执行遇到局部故障已终止",
+                        }
+                    elif (
+                        term_kind in {"goal_work_disposition", "GoalWorkDisposition", "UnlaunchedTargetCancellation"}
+                        or (isinstance(term, dict) and ("goal_work_intent_ref" in term or "barrier_kind" in term))
+                    ):
+                        blocker = {
+                            "code": str(term.get("barrier_kind") or "goal_work_disposition") if isinstance(term, dict) else "goal_work_disposition",
+                            "summary_zh": term_summary or "已按研究目标或授权决定取消",
                         }
 
                 lc_status = str(lifecycle_info.get("status") or "").lower() if lifecycle_info else ""
                 if commit_ref is not None:
                     status = "committed"
                 elif blocker is not None:
-                    status = "blocked"
+                    if blocker["code"] == "semantic_barrier":
+                        status = "semantic_barrier"
+                    elif blocker["code"] == "technical_blocker":
+                        status = "technical_blocker"
+                    elif blocker["code"] in {"authorization_declined", "dependency_cancelled", "goal_cancelled", "goal_work_disposition"}:
+                        status = "cancelled"
+                    else:
+                        status = "blocked"
                 elif lc_status in {"running", "finalizing"}:
                     status = "running"
                 elif lc_status in {"failed", "interrupted"}:

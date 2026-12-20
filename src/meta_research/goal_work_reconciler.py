@@ -113,6 +113,8 @@ class GoalWorkReconciler:
                         block = connection.execute(
                             text(
                                 "SELECT 1 FROM ar_target_goal_admission_blocks WHERE "
+                                "target_ref=:target_ref "
+                                "UNION SELECT 1 FROM ar_target_work_notices WHERE "
                                 "target_ref=:target_ref"
                             ),
                             {"target_ref": target_ref},
