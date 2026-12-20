@@ -10208,6 +10208,7 @@ def project_literature_snapshot_for_agent(
     snapshot_or_evidence: dict[str, object],
     *,
     max_authors: int = 8,
+    snapshot_metadata: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Project a LiteratureSnapshot to Agent-facing shape without 64-hex hashes."""
     from meta_research.research_pagination import canonical_reader
@@ -10219,11 +10220,30 @@ def project_literature_snapshot_for_agent(
         else str(snapshot_or_evidence.get("snapshot_ref") or "")
     )
     raw_ledger = snapshot_or_evidence.get("papers_ledger")
+    if not isinstance(raw_ledger, dict) and isinstance(snapshot_metadata, dict):
+        raw_ledger = snapshot_metadata.get("papers_ledger")
     ledger_papers = (
         raw_ledger.get("papers")
         if isinstance(raw_ledger, dict) and isinstance(raw_ledger.get("papers"), dict)
         else {}
     )
+    meta_ledger = (
+        snapshot_metadata.get("papers_ledger")
+        if isinstance(snapshot_metadata, dict) and isinstance(snapshot_metadata.get("papers_ledger"), dict)
+        else None
+    )
+    meta_ledger_papers = (
+        meta_ledger.get("papers")
+        if isinstance(meta_ledger, dict) and isinstance(meta_ledger.get("papers"), dict)
+        else {}
+    )
+    meta_papers_by_id: dict[str, dict[str, object]] = {}
+    if isinstance(snapshot_metadata, dict):
+        for meta_item in snapshot_metadata.get("papers") or []:
+            if isinstance(meta_item, dict):
+                mid = str(meta_item.get("paper_id") or meta_item.get("record_ref") or "").strip()
+                if mid:
+                    meta_papers_by_id[mid] = meta_item
     projected_papers: list[dict[str, object]] = []
     for item in snapshot_or_evidence.get("papers") or []:
         if not isinstance(item, dict):
@@ -10233,15 +10253,28 @@ def project_literature_snapshot_for_agent(
             continue
         ledger_entry = ledger_papers.get(paper_id) if isinstance(ledger_papers, dict) else None
         ledger_dict = ledger_entry if isinstance(ledger_entry, dict) else {}
-        ledger_meta = ledger_dict.get("metadata") if isinstance(ledger_dict.get("metadata"), dict) else {}
-        ledger_reading = ledger_dict.get("reading") if isinstance(ledger_dict.get("reading"), dict) else {}
+        meta_ledger_entry = meta_ledger_papers.get(paper_id) if isinstance(meta_ledger_papers, dict) else None
+        meta_ledger_dict = meta_ledger_entry if isinstance(meta_ledger_entry, dict) else {}
+        meta_paper = meta_papers_by_id.get(paper_id, {})
+        ledger_meta = (
+            meta_ledger_dict.get("metadata")
+            if isinstance(meta_ledger_dict.get("metadata"), dict)
+            else (ledger_dict.get("metadata") if isinstance(ledger_dict.get("metadata"), dict) else {})
+        )
+        ledger_reading = (
+            ledger_dict.get("reading")
+            if isinstance(ledger_dict.get("reading"), dict)
+            else (meta_ledger_dict.get("reading") if isinstance(meta_ledger_dict.get("reading"), dict) else {})
+        )
         raw_authors = item.get("authors")
-        if not isinstance(raw_authors, list):
+        if not isinstance(raw_authors, list) or not raw_authors:
             raw_authors = ledger_meta.get("authors")
+        if not isinstance(raw_authors, list) or not raw_authors:
+            raw_authors = meta_paper.get("authors")
         authors_list = [str(a) for a in (raw_authors if isinstance(raw_authors, list) else []) if isinstance(a, str) and a.strip()]
         authors_total = len(authors_list)
         truncated_authors = authors_list[:max_authors]
-        raw_ft = str(item.get("fulltext_status") or "").strip()
+        raw_ft = str(item.get("fulltext_status") or meta_paper.get("fulltext_status") or "").strip()
         fulltext_status = {
             "obtained": "obtained",
             "accepted": "obtained",
@@ -10249,17 +10282,28 @@ def project_literature_snapshot_for_agent(
             "missing": "missing",
             "unavailable": "missing",
         }.get(raw_ft, "missing")
-        reading_status = str(item.get("reading_status") or ledger_reading.get("status") or "not_read").strip()
+        reading_status = str(
+            item.get("reading_status")
+            or ledger_reading.get("status")
+            or meta_paper.get("reading_status")
+            or "not_read"
+        ).strip()
         if reading_status not in {"complete", "failed", "pending", "not_read"}:
             reading_status = "not_read"
+        year = item.get("year") if item.get("year") is not None else (
+            ledger_meta.get("year") if ledger_meta.get("year") is not None else meta_paper.get("year")
+        )
+        venue = item.get("venue") if item.get("venue") is not None else (
+            ledger_meta.get("venue") if ledger_meta.get("venue") is not None else meta_paper.get("venue")
+        )
         paper_view: dict[str, object] = {
             "paper_id": paper_id,
-            "title": item.get("title"),
+            "title": item.get("title") or meta_paper.get("title"),
             "authors": truncated_authors,
-            "year": item.get("year") if "year" in item else ledger_meta.get("year"),
-            "venue": item.get("venue") if "venue" in item else ledger_meta.get("venue"),
-            "doi": item.get("doi"),
-            "url": item.get("url"),
+            "year": year,
+            "venue": venue,
+            "doi": item.get("doi") if item.get("doi") is not None else meta_paper.get("doi"),
+            "url": item.get("url") if item.get("url") is not None else meta_paper.get("url"),
             "fulltext_status": fulltext_status,
             "reading_status": reading_status,
             "fulltext_reader": (

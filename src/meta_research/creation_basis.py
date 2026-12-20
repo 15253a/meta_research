@@ -811,7 +811,17 @@ class CreationBasisMemory:
     def public_literature_ref(value):
         if not isinstance(value, dict):
             return None
-        return {k: v for k, v in value.items() if not k.endswith("_hash") and k != "hash"}
+        def _strip_hashes(obj):
+            if isinstance(obj, dict):
+                return {
+                    k: _strip_hashes(v)
+                    for k, v in obj.items()
+                    if not k.endswith("_hash") and k not in {"hash", "receipt", "execution_receipt", "payload_hash"}
+                }
+            if isinstance(obj, list):
+                return [_strip_hashes(item) for item in obj]
+            return obj
+        return _strip_hashes(value)
 
     @classmethod
     def public_applicability(cls, value):
@@ -1343,9 +1353,14 @@ class CreationBasisMemory:
         if basis.get("applicability") is not None:
             documents["applicability.json"] = canonical_json(self.public_applicability(basis["applicability"])).encode()
         if basis.get("inherited_literature"):
+            from meta_research.owners.research_memory import project_literature_snapshot_for_agent
+
             documents["inherited-literature.json"] = canonical_json([{
                 **item,
-                "evidence": self._owner.read_literature_proposal_evidence(item["snapshot"]["snapshot_ref"]),
+                "evidence": project_literature_snapshot_for_agent(
+                    self._owner.read_literature_proposal_evidence(item["snapshot"]["snapshot_ref"]),
+                    snapshot_metadata=self._owner.read_literature_snapshot_metadata(item["snapshot"]["snapshot_ref"]),
+                ),
                 "reader": canonical_reader("research_memory.content.read", {
                     "source_ref": item["snapshot"]["snapshot_ref"],
                     "version_ref": item["snapshot"]["snapshot_ref"],
@@ -1354,10 +1369,19 @@ class CreationBasisMemory:
         if literature is not None:
             from meta_research.owners.research_memory import project_literature_snapshot_for_agent
 
-            projected_lit = project_literature_snapshot_for_agent(literature)
+            source_snap = literature.get("source_snapshot")
+            lit_snapshot_ref = (
+                source_snap.get("snapshot_ref")
+                if isinstance(source_snap, dict) and source_snap.get("snapshot_ref")
+                else literature["snapshot_ref"]
+            )
+            metadata = self._owner.read_literature_snapshot_metadata(lit_snapshot_ref)
+            projected_lit = project_literature_snapshot_for_agent(
+                literature,
+                snapshot_metadata=metadata,
+            )
             documents["literature.json"] = canonical_json(projected_lit).encode()
             snapshot_ref = projected_lit["snapshot_ref"]
-            metadata = self._owner.read_literature_snapshot_metadata(snapshot_ref)
             documents["papers.json"] = canonical_json(metadata.get("papers_ledger") or metadata["papers"]).encode()
             documents["literature-reader.json"] = canonical_json(canonical_reader("research_memory.content.read",
                 {"source_ref": snapshot_ref, "entry_path": "summary.md"})).encode()

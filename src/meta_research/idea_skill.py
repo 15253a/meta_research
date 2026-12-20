@@ -2825,6 +2825,7 @@ class CodexIdeaSkillAdapter:
         execution_access_mode: str | None = None,
         execution_write_root: Path | None = None,
         extra_runtime_conditions: str | None = None,
+        include_external_mcp: bool = True,
     ) -> tuple[dict[str, object], str | None, str]:
         entry_path: RootCapabilityEntryPath = (
             "resume" if native_session_ref is not None else "initial"
@@ -2881,7 +2882,11 @@ class CodexIdeaSkillAdapter:
         )
         with ExitStack() as external_channels:
             external_mcp_access = None
-            if self._external_mcp is not None and execution_access_mode != "provided_only":
+            if (
+                include_external_mcp
+                and self._external_mcp is not None
+                and execution_access_mode != "provided_only"
+            ):
                 directory = self._workspace / "provider-operations" / canonical_hash({"job_ref": job_ref}) / operation_name
                 binding = None
                 legacy = False

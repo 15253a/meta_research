@@ -2666,8 +2666,6 @@ class ManualQuestionCreation:
                 stored_assistant_content = canonical_json(
                     {"reply": reply, "proposal": normalized_proposal}
                 )
-                if len(stored_assistant_content) > INTENT_REPLY_MAX_LENGTH:
-                    stored_assistant_content = canonical_json(normalized_proposal)
             if (
                 not isinstance(result.native_session_ref, str)
                 or not result.native_session_ref
@@ -3501,7 +3499,7 @@ class ManualQuestionCreation:
             raise OwnerConflict("manual_drafting_turn_not_found")
         self._verify_drafting_artifacts(creation, session, turns)
         status = str(turn.assistant_status)
-        content = turn.assistant_content if status == "completed" else ""
+        content = _transcript_reply_text(turn.assistant_content) if status == "completed" and isinstance(turn.assistant_content, str) else ""
         observe = getattr(self._intent_drafting_provider, "observe_reply", None)
         if status == "running" and callable(observe):
             content = observe(self._drafting_job_ref(
@@ -3675,10 +3673,7 @@ class ManualQuestionCreation:
                 elif status == "completed":
                     valid_status = (
                         attempt_count >= 1
-                        and turn.assistant_content is not None
-                        and isinstance(turn.assistant_content, str)
-                        and bool(turn.assistant_content)
-                        and len(turn.assistant_content) <= INTENT_REPLY_MAX_LENGTH
+                        and _valid_assistant_content(turn.assistant_content)
                         and turn.assistant_content_hash
                         == canonical_hash(turn.assistant_content)
                         and turn.reason_code is None
@@ -4700,7 +4695,12 @@ class ManualQuestionCreation:
                             "basis_hash": turn.basis_hash,
                             "user_content": turn.user_content,
                             "assistant_status": turn.assistant_status,
-                            "assistant_content": turn.assistant_content,
+                            "assistant_content": (
+                                _transcript_reply_text(turn.assistant_content)
+                                if turn.assistant_status == "completed"
+                                and isinstance(turn.assistant_content, str)
+                                else turn.assistant_content
+                            ),
                             "reason": (
                                 None
                                 if turn.reason_code is None
@@ -4787,6 +4787,46 @@ def _extract_suggested_proposal(text_value: str) -> dict[str, str] | None:
         except OwnerConflict:
             continue
     return None
+
+
+def _valid_assistant_content(content: object) -> bool:
+    if not isinstance(content, str) or not content:
+        return False
+    if len(content) <= INTENT_REPLY_MAX_LENGTH:
+        return True
+    try:
+        decoded = json.loads(content)
+    except (TypeError, ValueError):
+        return False
+    if (
+        not isinstance(decoded, dict)
+        or set(decoded) != {"reply", "proposal"}
+        or not isinstance(decoded.get("reply"), str)
+        or not decoded["reply"]
+        or len(decoded["reply"]) > INTENT_REPLY_MAX_LENGTH
+        or not isinstance(decoded.get("proposal"), dict)
+    ):
+        return False
+    try:
+        _validate_question_content(decoded["proposal"], require_complete=True)
+    except (TypeError, ValueError, OwnerConflict):
+        return False
+    return True
+
+
+def _transcript_reply_text(content: str) -> str:
+    try:
+        decoded = json.loads(content)
+    except (TypeError, ValueError):
+        return content
+    if (
+        isinstance(decoded, dict)
+        and set(decoded) == {"reply", "proposal"}
+        and isinstance(decoded.get("reply"), str)
+        and isinstance(decoded.get("proposal"), dict)
+    ):
+        return decoded["reply"]
+    return content
 
 
 def _validate_idempotency_key(value: str) -> None:

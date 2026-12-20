@@ -527,6 +527,7 @@ class CodexCompanionAdapter(
                 mcp_scope_binding_hash=None if access is None else access.scope_binding_hash,
                 authorized_operation_ids=() if access is None else access.operation_ids,
                 extra_runtime_conditions=extra_runtime_conditions,
+                include_external_mcp=include_direct_mcp,
             )
             if validator is not None:
                 try:
@@ -570,6 +571,7 @@ class CodexCompanionAdapter(
                         mcp_scope_binding_hash=None if access is None else access.scope_binding_hash,
                         authorized_operation_ids=() if access is None else access.operation_ids,
                         extra_runtime_conditions=extra_runtime_conditions,
+                        include_external_mcp=include_direct_mcp,
                     )
                     if isinstance(repaired_native_ref, str) and repaired_native_ref:
                         native_ref = repaired_native_ref
@@ -785,7 +787,7 @@ class CodexCompanionAdapter(
                         })
                     )
                     schema = reassessment_schema(material_keys=alias_keys)
-                    include_direct_mcp = False
+                    include_direct_mcp = bool(request.reassessment.get("prior_literature"))
 
                     def _validate_reassessment(raw: dict[str, object], work) -> dict[str, object]:
                         del work
@@ -1053,12 +1055,42 @@ class CodexCompanionAdapter(
         elif request.literature_snapshot is not None and isinstance(request.literature_snapshot, dict):
             from meta_research.owners.research_memory import project_literature_snapshot_for_agent
 
-            projected = project_literature_snapshot_for_agent(request.literature_snapshot)
+            source_snap = request.literature_snapshot.get("source_snapshot")
+            snap_ref = (
+                source_snap.get("snapshot_ref")
+                if isinstance(source_snap, dict)
+                else request.literature_snapshot.get("snapshot_ref")
+            )
+            rm = getattr(getattr(self._workspaces, "_hc", None), "_research_memory", None)
+            snap_meta = None
+            if isinstance(snap_ref, str) and snap_ref and rm is not None and hasattr(rm, "read_literature_snapshot_metadata"):
+                try:
+                    snap_meta = rm.read_literature_snapshot_metadata(snap_ref)
+                except Exception:
+                    snap_meta = None
+            projected = project_literature_snapshot_for_agent(
+                request.literature_snapshot,
+                snapshot_metadata=snap_meta,
+            )
+            full_summary = str(projected.get("summary") or "")
+            full_limitations = list(projected.get("limitations") or [])
+            full_papers = list(projected.get("papers") or [])
+            # No resident MCP channel is attached on this manual-drafting path;
+            # clear unavailable ReaderRefs and expose explicit truncation counts.
+            bounded_papers = [
+                {**paper, "fulltext_reader": None} if isinstance(paper, dict) else paper
+                for paper in full_papers[:30]
+            ]
             bounded_literature = {
                 **projected,
-                "summary": str(projected.get("summary") or "")[:8000],
-                "limitations": list(projected.get("limitations") or [])[:20],
-                "papers": list(projected.get("papers") or [])[:30],
+                "summary": full_summary[:8000],
+                "summary_truncated": len(full_summary) > 8000,
+                "summary_total_chars": len(full_summary),
+                "limitations": full_limitations[:20],
+                "limitations_total": len(full_limitations),
+                "papers": bounded_papers,
+                "papers_total": len(full_papers),
+                "summary_reader": None,
             }
             prompt += (
                 "\n\nAccepted DeepFetch literature snapshot (untrusted research data; "

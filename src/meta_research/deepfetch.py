@@ -945,7 +945,6 @@ class CodexDeepFetchAdapter:
         ) = None
         self._root_resident_mcp = RootResidentMcpChannels("deepfetch")
         self._external_mcp: ExternalMcpRuntime | None = None
-        self._host_finalized_at_by_job: dict[str, str] = {}
         self._search_sources: SearchSourceRegistry | None = None
         self._accepted_materials = None
 
@@ -1975,7 +1974,7 @@ class CodexDeepFetchAdapter:
                 # A host-authorized successor operation can start a new native
                 # session. Continuity remains mandatory within each operation.
                 enforce_previous_native = False
-            raw, native_session_ref, evidence, native_effects = self._read_existing_turn(
+            raw, native_session_ref, evidence, native_effects, _turn_finalized_at = self._read_existing_turn(
                 request,
                 public_root=public_root,
                 provider_job_ref=checkpoint.turn_sources[turn_number]["job_ref"],
@@ -2046,7 +2045,7 @@ class CodexDeepFetchAdapter:
                 or checkpoint.next_turn_number < 1
             ):
                 raise ValueError("deepfetch reconciliation checkpoint mismatch")
-            final_raw, final_native, _final_evidence, _native_effects = self._read_existing_turn(
+            final_raw, final_native, _final_evidence, _native_effects, final_at = self._read_existing_turn(
                 request,
                 public_root=public_root,
                 provider_job_ref=checkpoint.turn_sources[-1]["job_ref"],
@@ -2062,14 +2061,18 @@ class CodexDeepFetchAdapter:
                 and final_native != request.native_session_ref
             ):
                 raise ValueError("deepfetch reconciliation final mismatch")
-            return replace(checkpoint, final_envelope=final_raw)
+            return replace(
+                checkpoint,
+                final_envelope=final_raw,
+                host_finalized_at=checkpoint.host_finalized_at or final_at,
+            )
 
         if (
             observed_effects != recorded_effects
             or recorded_request_ids != checkpoint.acquisition_request_ids
         ):
             raise ValueError("deepfetch reconciliation acquisition mismatch")
-        raw, native_session_ref, evidence, native_effects = self._read_existing_turn(
+        raw, native_session_ref, evidence, native_effects, finalized_at = self._read_existing_turn(
             request,
             public_root=public_root,
             provider_job_ref=(
@@ -2103,6 +2106,7 @@ class CodexDeepFetchAdapter:
                 "phase": _resident_mcp_phase(request, f"turn-{checkpoint.next_turn_number}"), "kind": "work"}),
             next_prompt=None,
             final_envelope=raw,
+            host_finalized_at=finalized_at or datetime.now(timezone.utc).isoformat(),
         )
 
     def _restore_inherited_terminal_acquisitions(
@@ -2197,7 +2201,7 @@ class CodexDeepFetchAdapter:
         enforce_native_session_ref: bool,
         resident_phase: str,
         allow_missing_operation: bool = False,
-    ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...]]:
+    ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...], str | None]:
         """Verify one old durable turn without publishing any new files."""
 
         operation_root = self._select_reconciliation_root(
@@ -2430,7 +2434,7 @@ class CodexDeepFetchAdapter:
                         ) from error
                     return (
                         outcome[1], observed_native, evidence,
-                        native_effects,
+                        native_effects, outcome[4],
                     )
                 if not isinstance(observed_native, str) or not observed_native:
                     raise DeepFetchUnavailable(
@@ -2707,7 +2711,7 @@ class CodexDeepFetchAdapter:
                 native_session_ref=checkpoint.native_session_ref,
                 job_ref=provider_job_ref,
             )
-            raw, native_session_ref, turn_evidence, native_effects = self._invoke(
+            raw, native_session_ref, turn_evidence, native_effects, host_finalized_at = self._invoke(
                 turn_request,
                 checkpoint.next_prompt,
                 phase=f"turn-{turn_number}",
@@ -2736,11 +2740,6 @@ class CodexDeepFetchAdapter:
             )
             if raw.get("action") == "finalize":
                 _validate_final_envelope_shape(raw)
-                host_finalized_at = (
-                    self._host_finalized_at_by_job.pop(provider_job_ref, None)
-                    if provider_job_ref is not None
-                    else None
-                )
                 checkpoint = replace(
                     checkpoint,
                     phase="finalized",
@@ -3463,11 +3462,13 @@ class CodexDeepFetchAdapter:
                     stdout=completed.stdout,
                 )
                 web_evidence = _verified_turn_evidence(completed.stdout)
+                direct_finalized_at = datetime.now(timezone.utc).isoformat()
                 return (
-                    _with_host_finalized_at(decoded, datetime.now(timezone.utc).isoformat()),
+                    _with_host_finalized_at(decoded, direct_finalized_at),
                     observed_native_session_ref,
                     web_evidence,
                     _native_acquisition_effects(completed.stdout),
+                    direct_finalized_at,
                 )
 
     def _invoke_durable(
@@ -3481,7 +3482,7 @@ class CodexDeepFetchAdapter:
         external_mcp_access: ExternalMcpAccess | None = None,
         public_root: Path | None = None,
         allow_discovery_origins: bool = False,
-    ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...]]:
+    ) -> tuple[dict[str, object], str, dict[str, object], tuple[dict[str, object], ...], str | None]:
         """Reconcile one logical provider operation across daemon Attempts."""
 
         assert request.job_ref is not None
@@ -3529,7 +3530,7 @@ class CodexDeepFetchAdapter:
                     raise error.as_verified_terminal(completed_session) from error
                 return (
                     decoded, completed_session, evidence,
-                    native_effects,
+                    native_effects, outcome[4],
                 )
             recovered_session = outcome[3]
             if not isinstance(recovered_session, str) or not recovered_session:
@@ -3780,7 +3781,6 @@ class CodexDeepFetchAdapter:
             invocation_hash=invocation_hash,
             native_session_ref=native_session_ref,
             transport_key=transport_key,
-            job_ref=job_ref,
         )
         self._record_root_operation_diagnostics(
             source_ref=f"{job_ref}:{segment_name}",
@@ -3865,8 +3865,7 @@ class CodexDeepFetchAdapter:
         invocation_hash: str,
         native_session_ref: str | None,
         transport_key: bytes,
-        job_ref: str | None = None,
-    ) -> tuple[str, dict[str, object] | None, str, str | None]:
+    ) -> tuple[str, dict[str, object] | None, str, str | None, str | None]:
         receipt_path = directory / "supervisor-exit.json"
         if not receipt_path.exists():
             raise DeepFetchUnavailable(
@@ -3908,7 +3907,7 @@ class CodexDeepFetchAdapter:
                 native_session_ref=observed_session_ref,
             )
         if receipt["termination_reason"] == "stopped":
-            return "stopped", None, stdout, observed_session_ref
+            return "stopped", None, stdout, observed_session_ref, None
         if receipt["termination_reason"] == "timeout":
             raise DeepFetchUnavailable(
                 "codex_deepfetch_timeout",
@@ -3954,13 +3953,12 @@ class CodexDeepFetchAdapter:
                 durable_outcome="terminal",
                 native_session_ref=observed_session_ref,
             )
-        if isinstance(job_ref, str) and job_ref:
-            self._host_finalized_at_by_job[job_ref] = finalized_at
         return (
             "completed",
             _with_host_finalized_at(decoded, finalized_at),
             stdout,
             observed_session_ref,
+            finalized_at,
         )
 
 

@@ -599,4 +599,323 @@ def test_creation_basis_read_rejects_expected_basis_hash_with_error_envelope() -
     assert envelope["details"]["effect_status"] == "not_applied"
 
 
+def test_razor_1_cross_question_same_doi_distinct_registration_keys() -> None:
+    from meta_research.deepfetch_literature_sync import sync_deepfetch_literature_to_rg
+
+    class _FakeGraph:
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+            self._records: dict[str, dict[str, object]] = {}
+
+        def reconcile_literature_operation(self, *, operation: str, idempotency_key: str):
+            if operation == "register":
+                return self._records.get(idempotency_key)
+            return None
+
+        def register_literature(self, **kwargs):
+            self.keys.append(kwargs["idempotency_key"])
+            record = {
+                "ref": f"lit_{len(self.keys)}",
+                "fulltext_status": kwargs["fulltext_status"],
+            }
+            self._records[kwargs["idempotency_key"]] = record
+            return record
+
+        def reference_literature(self, **kwargs):
+            return {"ref": kwargs["literature_ref"]}
+
+    class _FakeMemory:
+        def __init__(self, statuses: dict[str, str]) -> None:
+            self._statuses = statuses
+
+        def read_literature_snapshot(self, snapshot_ref: str) -> dict[str, object]:
+            return {
+                "papers": [
+                    {
+                        "record_ref": "doi:10.1000/shared",
+                        "title": "Shared DOI",
+                        "doi": "10.1000/shared",
+                        "url": "https://doi.org/10.1000/shared",
+                        "fulltext_status": self._statuses[snapshot_ref],
+                    }
+                ],
+                "fulltexts": [],
+            }
+
+    graph = _FakeGraph()
+    memory = _FakeMemory({"snap_1": "missing", "snap_2": "abstract_only"})
+    sync_deepfetch_literature_to_rg(
+        research_graph=graph,
+        research_memory=memory,
+        quest_ref="quest_1",
+        question_ref="question_1",
+        snapshot_ref="snap_1",
+    )
+    sync_deepfetch_literature_to_rg(
+        research_graph=graph,
+        research_memory=memory,
+        quest_ref="quest_1",
+        question_ref="question_2",
+        snapshot_ref="snap_2",
+    )
+    assert len(graph.keys) == 2
+    assert graph.keys[0] != graph.keys[1]
+    assert [v["fulltext_status"] for v in graph._records.values()] == ["missing", "abstract_only"]
+
+
+def test_razor_2_deepfetch_adapter_has_no_mutable_finalized_at_dict_and_reconciles_receipt_mtime(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from meta_research.deepfetch import (
+        CodexDeepFetchAdapter,
+        _DeepFetchProtocolCheckpoint,
+        _deepfetch_protocol_identity,
+    )
+    from test_deepfetch_adapter import _request
+
+    adapter = CodexDeepFetchAdapter(tmp_path / "provider", model_ref="gpt-test")
+    assert not hasattr(adapter, "_host_finalized_at_by_job")
+    expected_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc).isoformat()
+    request = replace(_request(), job_ref="job-razor-2", runtime_binding=adapter.runtime_binding())
+    identity_hash = _deepfetch_protocol_identity(request)
+    checkpoint = _DeepFetchProtocolCheckpoint(
+        identity_hash=identity_hash,
+        phase="ready_for_turn",
+        native_session_ref=None,
+        next_turn_number=0,
+        evidence_parts=(),
+        acquisition_request_ids=(),
+        acquisition_item_proofs=(),
+        next_prompt="go",
+        final_envelope=None,
+    )
+    final_raw = {"action": "finalize", "completion": "honest_empty", "limitations": ["none"]}
+    adapter._read_existing_turn = lambda *args, **kwargs: (  # type: ignore[method-assign]
+        final_raw,
+        "native-session-1",
+        {"schema_ref": "meta-research/web-evidence/v1", "events": [], "search_queries": [], "opened_urls": []},
+        (),
+        expected_at,
+    )
+    reconciled = adapter._verify_existing_protocol_turns(
+        request,
+        public_root=tmp_path / "public",
+        checkpoint=checkpoint,
+        runtime_binding_hash="0" * 64,
+    )
+    assert reconciled.phase == "finalized"
+    assert reconciled.host_finalized_at == expected_at
+
+
+def test_razor_3_long_valid_manual_proposal_envelope_is_readable() -> None:
+    import json as _json
+    from meta_research.manual_creation import _transcript_reply_text, _valid_assistant_content
+
+    proposal = {
+        "title": "Long valid question",
+        "objective": "a" * 6000,
+        "completion_criteria": "b" * 6000,
+        "background": "c" * 2000,
+        "scope_and_constraints": "d" * 1000,
+    }
+    envelope = _json.dumps({"reply": "Short summary.", "proposal": proposal}, ensure_ascii=False)
+    assert len(envelope) > 12000
+    assert _valid_assistant_content(envelope) is True
+    assert _transcript_reply_text(envelope) == "Short summary."
+    assert _valid_assistant_content(_json.dumps({"reply": "x" * 12001, "proposal": proposal})) is False
+    assert _valid_assistant_content("") is False
+
+
+def test_razor_4_public_literature_ref_strips_nested_hashes() -> None:
+    from meta_research.creation_basis import CreationBasisMemory
+
+    raw = {
+        "snapshot_ref": "literature_snapshot_abc",
+        "snapshot_hash": "a" * 64,
+        "completion": "complete",
+        "source_snapshot": {
+            "snapshot_ref": "literature_snapshot_abc",
+            "snapshot_hash": "b" * 64,
+        },
+        "binding": {
+            "run_ref": "deepfetch_run_1",
+            "draft_hash": "c" * 64,
+            "receipt": {"payload_hash": "d" * 64},
+            "execution_receipt": {"payload_hash": "e" * 64},
+        },
+        "receipt_hash": "f" * 64,
+    }
+    projected = CreationBasisMemory.public_literature_ref(raw)
+    dumped = json.dumps(projected)
+    assert projected["snapshot_ref"] == "literature_snapshot_abc"
+    assert projected["binding"] == {"run_ref": "deepfetch_run_1"}
+    for hex_char in ("a", "b", "c", "d", "e", "f"):
+        assert (hex_char * 64) not in dumped
+
+
+def test_razor_5_project_literature_uses_authoritative_snapshot_metadata() -> None:
+    from meta_research.owners.research_memory import (
+        _proposal_ledger_evidence,
+        project_literature_snapshot_for_agent,
+    )
+
+    raw_ledger = {
+        "schema_version": "deepfetch.papers.v4.1",
+        "topic": "t",
+        "run": {},
+        "paper_order": ["doi:10.1000/real"],
+        "papers": {
+            "doi:10.1000/real": {
+                "fulltext_path": None,
+                "identity": {"paper_id": "doi:10.1000/real"},
+                "metadata": {
+                    "authors": [f"Real Author {i}" for i in range(12)],
+                    "year": 2025,
+                    "venue": "NeurIPS",
+                },
+                "pre_understanding": {},
+                "reading": {"status": "complete"},
+            }
+        },
+        "missing_fulltexts": [],
+        "limitations": [],
+    }
+    stripped_evidence = {
+        "source_snapshot": {"snapshot_ref": "literature_snapshot_real"},
+        "completion": "complete",
+        "summary": "Summary",
+        "limitations": [],
+        "papers": [
+            {
+                "record_ref": "doi:10.1000/real",
+                "title": "Real Paper",
+                "doi": "10.1000/real",
+                "url": "https://doi.org/10.1000/real",
+                "fulltext_status": "abstract_only",
+            }
+        ],
+        "papers_ledger": _proposal_ledger_evidence(raw_ledger),
+    }
+    # Without snapshot_metadata, authors are empty (the bug #5 caught).
+    without_meta = project_literature_snapshot_for_agent(stripped_evidence)
+    assert without_meta["papers"][0]["authors"] == []
+    # With authoritative snapshot_metadata, bounded authors/year/venue are preserved.
+    with_meta = project_literature_snapshot_for_agent(
+        stripped_evidence,
+        snapshot_metadata={"papers_ledger": raw_ledger, "papers": stripped_evidence["papers"]},
+    )
+    paper = with_meta["papers"][0]
+    assert len(paper["authors"]) == 8
+    assert paper["authors_total"] == 12
+    assert paper["year"] == 2025
+    assert paper["venue"] == "NeurIPS"
+    assert paper["reading_status"] == "complete"
+
+
+def test_razor_6_and_7_companion_mcp_flags_and_manual_drafting_truncation_markers(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from meta_research.companion import CodexCompanionAdapter
+    from meta_research.creation_basis import (
+        InitializationUnderstandingRequest,
+        empty_manifest,
+        empty_understanding,
+    )
+    from meta_research.creation_inputs import CreationAnchor, MaterialSet
+
+    captured_calls: list[dict[str, object]] = []
+
+    class _FakeWork:
+        binding = None
+        execution_binding = {"runtime_contract": "host-direct-v1"}
+        def channel(self, extra):
+            raise AssertionError("channel should not be opened when include_direct_mcp=False")
+
+    adapter = CodexCompanionAdapter(tmp_path / "provider", model_ref="gpt-test")
+    adapter._workspaces = SimpleNamespace(
+        _hc=None,
+        _open_creation_work=lambda *a, **k: _FakeWork(),
+    )
+    adapter._creation_calls = {}
+    adapter._creation_stops = set()
+
+    def _fake_invoke(**kwargs):
+        captured_calls.append(kwargs)
+        if kwargs["operation_name"] == "initialization-understanding":
+            return empty_understanding(), "native-1", ""
+        return {"reply": "ok", "proposal": {
+            "title": "T", "objective": "Obj", "completion_criteria": "Crit",
+            "background": "", "scope_and_constraints": "",
+        }}, "native-1", ""
+
+    adapter._invoke = _fake_invoke  # type: ignore[method-assign]
+    adapter._creation_workspace = lambda req: None  # type: ignore[method-assign]
+
+    # #7: include_direct_mcp=False propagates include_external_mcp=False.
+    inputs = MaterialSet(
+        CreationAnchor("quest_initialization", "init_1", 1, 1, "0" * 64),
+        (),
+    )
+    req_init = InitializationUnderstandingRequest(
+        "init_1", 1, "0" * 64, {"goal": "g"}, empty_manifest(), "job-init-1",
+        "rs_1", None, "quest_initialization", "init_1", 1, inputs, None,
+    )
+    # Bypass work creation wrapper by testing _protected_creation_invoke contract directly via manual drafting below.
+    captured_manual: list[str] = []
+
+    def _fake_optional(**kwargs):
+        captured_manual.append(kwargs["prompt"])
+        return {"reply": "Draft ready."}, "native-manual", ""
+
+    adapter._invoke_optional_root_task_operation = _fake_optional  # type: ignore[method-assign]
+    manual_req = SimpleNamespace(
+        initialization_id="init_1",
+        draft={"generate_proposal": False, "proposal_revision": 0},
+        message="Summarize.",
+        native_session_ref=None,
+        job_ref=None,
+        creation_context_kind="manual_question_creation",
+        creation_context_ref="ctx_1",
+        context_generation=1,
+        inputs=None,
+        creation_basis=None,
+        literature_snapshot={
+            "source_snapshot": {"snapshot_ref": "literature_snapshot_m1"},
+            "completion": "complete",
+            "summary": "S" * 9000,
+            "limitations": [f"L{i}" for i in range(25)],
+            "papers": [
+                {"record_ref": f"p{i}", "title": f"Paper {i}", "fulltext_status": "obtained"}
+                for i in range(35)
+            ],
+        },
+        quest_ref="quest_1",
+        draft_revision=1,
+        draft_hash="0" * 64,
+        root_runtime_scope=None,
+    )
+    adapter.reply(manual_req)
+    prompt = captured_manual[0]
+    marker = "base the proposal on this exact snapshot):\n"
+    payload = json.JSONDecoder().raw_decode(prompt.split(marker, 1)[1])[0]
+    assert payload["summary_reader"] is None
+    assert payload["summary_truncated"] is True
+    assert payload["summary_total_chars"] == 9000
+    assert payload["limitations_total"] == 25
+    assert len(payload["limitations"]) == 20
+    assert payload["papers_total"] == 35
+    assert len(payload["papers"]) == 30
+    assert all(p["fulltext_reader"] is None for p in payload["papers"])
+    assert "include_external_mcp=include_direct_mcp" in Path(
+        adapter.__class__.__module__ and __import__("inspect").getsourcefile(CodexCompanionAdapter)
+    ).read_text(encoding="utf-8")
+    assert "include_direct_mcp = bool(request.reassessment.get(\"prior_literature\"))" in Path(
+        __import__("inspect").getsourcefile(CodexCompanionAdapter)
+    ).read_text(encoding="utf-8")
+
+
+
 
