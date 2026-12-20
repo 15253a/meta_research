@@ -505,11 +505,11 @@ class TimelineSummarySourceReader:
                     ],
                     "plan_experiments": [
                         {
-                            "experiment_key": b.get("experiment_key"),
+                            "key": b.get("key"),
                             "title": b.get("title"),
                             "metric_keys": b.get("metric_keys", []),
                         }
-                        for b in (cycle.get("plan") or {}).get("experiment_briefs", [])[:6]
+                        for b in (cycle.get("plan") or {}).get("work_briefs", [])[:6]
                     ],
                     "targets": [_compact_target(t) for t in cycle.get("targets", [])[:6]],
                     "reasoning": cycle.get("reasoning"),
@@ -533,7 +533,7 @@ class TimelineSummarySourceReader:
                     if len(all_targets) > 8:
                         entry["targets_total"] = len(all_targets)
                         entry["targets_truncated"] = True
-                    entry["plan_experiments"] = (cycle.get("plan") or {}).get("experiment_briefs", [])[:6]
+                    entry["plan_experiments"] = (cycle.get("plan") or {}).get("work_briefs", [])[:6]
                 elif stage == "reasoning":
                     entry["reasoning"] = cycle.get("reasoning")
                     entry["targets"] = [_compact_target(t) for t in cycle.get("targets", [])[:6]]
@@ -820,7 +820,7 @@ class TimelineSummarySourceReader:
                     "question",
                     "formal_plan_ref",
                     "obligations",
-                    "experiment_briefs",
+                    "work_briefs",
                     "plan_notes",
                     "bundle_notes",
                     "selection_boundary",

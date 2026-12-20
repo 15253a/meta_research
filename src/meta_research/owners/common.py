@@ -324,12 +324,12 @@ class AcceptedFormalPlanBinding:
     formal_plan_ref: str
     content_ref: str
     plan_document_hash: str
-    answer_contract_hash: str
-    content_receipt: AcceptanceReceipt
-    formal_plan_receipt: AcceptanceReceipt
-    stage_commit_ref: str
-    stage_commit_receipt: AcceptanceReceipt
-    plan_document: dict[str, object]
+    answer_contract_hash: str | None = None
+    content_receipt: AcceptanceReceipt = None  # type: ignore[assignment]
+    formal_plan_receipt: AcceptanceReceipt = None  # type: ignore[assignment]
+    stage_commit_ref: str = ""
+    stage_commit_receipt: AcceptanceReceipt = None  # type: ignore[assignment]
+    plan_document: dict[str, object] = None  # type: ignore[assignment]
 
     def as_dict(self) -> dict[str, object]:
         return {

@@ -148,8 +148,8 @@ def literature_reference(binding: dict | None) -> dict | None:
             "records_hash": hashlib.sha256(_json(records).encode()).hexdigest(),
             "record_count": len(records),
             "records_preview": bounded_list(records, limit=LITERATURE_LIMIT,
-                max_bytes=4096, reader={"operation": "research_memory.stage_context.read",
-                                       "source": "literature_records"})}
+                max_bytes=4096, reader={"operation_id": "research_memory.stage_context.read",
+                                        "arguments": {"source": "literature_records"}})}
 
 
 def _frozen_goal_text(context_pack: dict) -> str | None:
@@ -177,6 +177,7 @@ _SCIENTIFIC_PAYLOAD_KEYS = frozenset({
     "metrics", "metric_values", "formal_runs", "result_summary",
 })
 _INTERNAL_PROOF_EXACT_KEYS = frozenset({
+    "schema_ref",
     "payload_hash",
     "content_hash",
     "records_hash",
@@ -251,13 +252,20 @@ def _denoise_presentation_value(
         return value
     if _is_reader_descriptor(value):
         copied = deepcopy(value)
-        if (
-            context_pack_ref is not None
-            and copied.get("operation") == "research_memory.stage_context.read"
-            and copied.get("source") == "literature_records"
-            and "context_pack_ref" not in copied
-        ):
-            copied["context_pack_ref"] = context_pack_ref
+        if context_pack_ref is not None:
+            if (
+                copied.get("operation_id") == "research_memory.stage_context.read"
+                and isinstance(copied.get("arguments"), dict)
+                and copied["arguments"].get("source") == "literature_records"
+                and "context_pack_ref" not in copied["arguments"]
+            ):
+                copied["arguments"]["context_pack_ref"] = context_pack_ref
+            elif (
+                copied.get("operation") == "research_memory.stage_context.read"
+                and copied.get("source") == "literature_records"
+                and "context_pack_ref" not in copied
+            ):
+                copied["context_pack_ref"] = context_pack_ref
         return copied
     result: dict[str, object] = {}
     in_records_preview = any(seg in {"records_preview", "records"} for seg in path)
@@ -276,14 +284,20 @@ def _denoise_presentation_value(
     for key, item in value.items():
         if key in _READER_KEYS or key.endswith(("_reader", "_readers")):
             copied = deepcopy(item)
-            if (
-                context_pack_ref is not None
-                and isinstance(copied, dict)
-                and copied.get("operation") == "research_memory.stage_context.read"
-                and copied.get("source") == "literature_records"
-                and "context_pack_ref" not in copied
-            ):
-                copied["context_pack_ref"] = context_pack_ref
+            if context_pack_ref is not None and isinstance(copied, dict):
+                if (
+                    copied.get("operation_id") == "research_memory.stage_context.read"
+                    and isinstance(copied.get("arguments"), dict)
+                    and copied["arguments"].get("source") == "literature_records"
+                    and "context_pack_ref" not in copied["arguments"]
+                ):
+                    copied["arguments"]["context_pack_ref"] = context_pack_ref
+                elif (
+                    copied.get("operation") == "research_memory.stage_context.read"
+                    and copied.get("source") == "literature_records"
+                    and "context_pack_ref" not in copied
+                ):
+                    copied["context_pack_ref"] = context_pack_ref
             result[key] = copied
             continue
         if _is_internal_proof_key(key, path=path):
@@ -310,9 +324,16 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
             previewed_sections.add(str(path[0]))
 
     def reader(path: list[str | int]) -> dict:
-        return {"operation": "research_memory.stage_context.read",
-                "context_pack_ref": context_pack_ref, "source": "context_pack",
-                "path": [str(key) for key in path], "offset": 0, "limit": 8192}
+        return {
+            "operation_id": "research_memory.stage_context.read",
+            "arguments": {
+                "context_pack_ref": context_pack_ref,
+                "source": "context_pack",
+                "path": [str(key) for key in path],
+                "offset": 0,
+                "limit": 8192,
+            },
+        }
 
     def preview(value: object, path: list[str | int], depth: int = 0) -> object:
         if path == ["quest_goal_revision"] or (
@@ -347,6 +368,13 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
             if _is_reader_descriptor(value):
                 copied = deepcopy(value)
                 if (
+                    copied.get("operation_id") == "research_memory.stage_context.read"
+                    and isinstance(copied.get("arguments"), dict)
+                    and copied["arguments"].get("source") == "literature_records"
+                    and "context_pack_ref" not in copied["arguments"]
+                ):
+                    copied["arguments"]["context_pack_ref"] = context_pack_ref
+                elif (
                     copied.get("operation") == "research_memory.stage_context.read"
                     and copied.get("source") == "literature_records"
                     and "context_pack_ref" not in copied
@@ -382,13 +410,20 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                     result[key] = {"provided_as": "accepted_idea_set", "reader": reader(path + [key])}
                 elif key in _READER_KEYS or key.endswith(("_reader", "_readers")):
                     copied = deepcopy(item)
-                    if (
-                        isinstance(copied, dict)
-                        and copied.get("operation") == "research_memory.stage_context.read"
-                        and copied.get("source") == "literature_records"
-                        and "context_pack_ref" not in copied
-                    ):
-                        copied["context_pack_ref"] = context_pack_ref
+                    if isinstance(copied, dict):
+                        if (
+                            copied.get("operation_id") == "research_memory.stage_context.read"
+                            and isinstance(copied.get("arguments"), dict)
+                            and copied["arguments"].get("source") == "literature_records"
+                            and "context_pack_ref" not in copied["arguments"]
+                        ):
+                            copied["arguments"]["context_pack_ref"] = context_pack_ref
+                        elif (
+                            copied.get("operation") == "research_memory.stage_context.read"
+                            and copied.get("source") == "literature_records"
+                            and "context_pack_ref" not in copied
+                        ):
+                            copied["context_pack_ref"] = context_pack_ref
                     result[key] = copied
                 elif _is_internal_proof_key(key, path=path):
                     continue
@@ -414,6 +449,8 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     frozen_goal = _frozen_goal_text(context_pack)
     scientific_inputs = _STAGE_SCIENTIFIC_INPUTS.get(stage, frozenset()) | {"cycle_position"}
     for name, value in context_pack.items():
+        if name == "schema_ref":
+            continue
         if name in _REQUIRED_CURRENT_MATERIAL:
             required_material[name] = value
             continue
@@ -429,25 +466,29 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                     context_pack_ref=context_pack_ref,
                 )
                 continue
-        if name in scientific_inputs or name in {"schema_ref", "cycle_ref", "foreground_epoch"}:
+        if name in scientific_inputs or name in {"cycle_ref", "foreground_epoch"}:
             sections[name] = _denoise_presentation_value(
                 value, path=(name,), context_pack_ref=context_pack_ref
             )
         else:
             sections[name] = preview(value, [name])
-    view = {"schema_ref": "meta-research/stage-context-presentation/v1",
-            "stage": stage,
+    view = {"stage": stage,
             "source_context_pack_ref": context_pack_ref,
-            "source_context_pack_hash": context_pack_hash,
             "reader": reader([]), "sections": sections,
             "section_delivery": {name: "preview" if name in previewed_sections else "complete"
                                  for name in sections}}
-    view["research_notes_reader"] = {**reader([]), "operation": "research_memory.research_notes.read", "source": "research_notes",
-                                     "index_offset": 0}
+    view["research_notes_reader"] = {
+        "operation_id": "research_memory.research_notes.read",
+        "arguments": {
+            "context_pack_ref": context_pack_ref,
+            "source": "research_notes",
+            "index_offset": 0,
+        },
+    }
     from meta_research.human_research_context import human_research_reader
     view["human_guidance_reader"] = human_research_reader()
     if stage in {"idea", "plan", "bundle", "reasoning"}:
-        view["formal_human_guidance_reader"] = {"operation": "human_guidance.read"}
+        view["formal_human_guidance_reader"] = {"operation_id": "human_guidance.read", "arguments": {}}
     if rg_overview is not None:
         view["rg_overview"] = rg_overview
     if summaries_by_commit:
@@ -457,7 +498,15 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     predecessors = context_pack.get("prior_accepted_bindings", [])
     if isinstance(predecessors, list):
         view["predecessor_research_notes_readers"] = [
-            {**view["research_notes_reader"], "predecessor_ref": item["commit_ref"]}
+            {
+                "operation_id": "research_memory.research_notes.read",
+                "arguments": {
+                    "context_pack_ref": context_pack_ref,
+                    "source": "research_notes",
+                    "index_offset": 0,
+                    "predecessor_ref": item["commit_ref"],
+                },
+            }
             for item in predecessors[:HISTORY_LIMIT]
             if isinstance(item, dict) and isinstance(item.get("commit_ref"), str)
         ]
@@ -492,8 +541,14 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 "notes": note,
                 "scientific_summary": bounded_text(binding["scientific_summary"], 4096)
                                       if binding.get("scientific_summary") is not None else None,
-                "reader": {**reader([]), "source": "predecessor_closure",
-                           "source_ref": binding["commit_ref"]},
+                "reader": {
+                    "operation_id": "research_memory.stage_context.read",
+                    "arguments": {
+                        "context_pack_ref": context_pack_ref,
+                        "source": "predecessor_closure",
+                        "source_ref": binding["commit_ref"],
+                    },
+                },
             })
     upstream = context_pack.get("upstream_stage_closure", [])
     if "upstream_stage_closure" not in scientific_inputs and isinstance(upstream, list):

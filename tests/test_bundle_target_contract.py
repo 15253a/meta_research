@@ -51,28 +51,44 @@ def _execution() -> dict[str, object]:
 
 
 def _plan(*, second_experiment: bool = False) -> dict[str, object]:
+    obligations: list[dict[str, object]] = [
+        {
+            "key": "gap-a",
+            "statement": "回答 gap-a。",
+            "minimum_support": "两个独立比较 cell。",
+            "status": "gap",
+            "evidence_uses": [],
+            "gap_reason": "缺少独立比较结果。",
+        }
+    ]
     briefs: list[dict[str, object]] = [
         {
-            "experiment_key": "experiment-a",
-            "gap_obligation_keys": ["gap-a"],
+            "key": "experiment-a",
+            "obligation_keys": ["gap-a"],
             "goal": "回答 gap-a。",
-            "characteristics": "两个独立比较 cell。",
-            "boundary_constraints": "shared-model 必须 held fixed。",
-            "semantic_delta": "只改变规则路线。",
-            "contributing_idea_refs": ["idea-a"],
+            "design_and_constraints": "两个独立比较 cell。shared-model 必须 held fixed。只改变规则路线。",
+            "idea_refs": ["idea-a"],
         }
     ]
     gaps = ["gap-a"]
     if second_experiment:
+        obligations.append(
+            {
+                "key": "gap-b",
+                "statement": "回答 gap-b。",
+                "minimum_support": "独立确认。",
+                "status": "gap",
+                "evidence_uses": [],
+                "gap_reason": "缺少独立确认结果。",
+            }
+        )
         briefs.append(
             {
-                "experiment_key": "experiment-b",
-                "gap_obligation_keys": ["gap-b"],
+                "key": "experiment-b",
+                "obligation_keys": ["gap-b"],
                 "goal": "回答 gap-b。",
-                "characteristics": "独立确认。",
-                "boundary_constraints": "shared-model 必须 held fixed。",
-                "semantic_delta": "只改变确认路线。",
-                "contributing_idea_refs": ["idea-b"],
+                "design_and_constraints": "独立确认。shared-model 必须 held fixed。只改变确认路线。",
+                "idea_refs": ["idea-b"],
             }
         )
         gaps.append("gap-b")
@@ -82,14 +98,12 @@ def _plan(*, second_experiment: bool = False) -> dict[str, object]:
         "question_ref": "question-1",
         "idea_set_ref": "idea-set-1",
         "context_pack_ref": "plan-context-1",
-        "answer_contract": {"answer_contract_hash": _hash("answer")},
-        "evidence_reuse_set": [],
-        "coverage": [],
+        "rationale": "Focus on answering open gaps.",
+        "obligations": obligations,
+        "work_briefs": briefs,
         "gap_set": gaps,
-        "experiment_briefs": briefs,
-        "idea_trace": [],
-        "bundle_disposition": "experiments_required",
-        "source_bindings": {"accepted": True},
+        "bundle_disposition": "work_required",
+        "selected_evidence_bindings": [],
     }
 
 
@@ -404,9 +418,9 @@ def test_normalization_freezes_all_plan_semantics_and_cells() -> None:
     assert restored == contract
     first = restored.experiments[0]
     assert first.semantic_inputs.goal == "回答 gap-a。"
-    assert first.semantic_inputs.characteristics == "两个独立比较 cell。"
-    assert first.semantic_inputs.boundary_constraints.startswith("shared-model")
-    assert first.semantic_inputs.semantic_delta == "只改变规则路线。"
+    assert "两个独立比较 cell。" in first.semantic_inputs.characteristics
+    assert "shared-model" in first.semantic_inputs.boundary_constraints
+    assert first.semantic_inputs.semantic_delta == first.semantic_inputs.characteristics
     assert first.brief.required_measurement_unit_keys == ("cell-a", "cell-b")
 
     partial = _normalizations(second_experiment=True)[:1]

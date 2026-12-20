@@ -104,6 +104,7 @@ class PlanStageWorker:
         research_memory: ResearchMemoryInterface,
         research_graph: ResearchGraphInterface,
         provider: PlanSkillProvider,
+        human_collaboration: Any | None = None,
     ) -> None:
         self._feed = feed
         self._advancement_engine = advancement_engine
@@ -111,6 +112,7 @@ class PlanStageWorker:
         self._research_memory = research_memory
         self._research_graph = research_graph
         self._provider = provider
+        self._human_collaboration = human_collaboration
         self._transient_error: str | None = None
         self._transient_error_classification: str | None = None
         self._provider_cursor_cycle_ref: str | None = None
@@ -514,6 +516,7 @@ class PlanStageWorker:
             self._research_memory,
             quest_ref=request.accepted_question.quest_ref,
             current_question_ref=request.accepted_question.question_ref,
+            human_collaboration=self._human_collaboration,
         )
         query_provider_feedback = getattr(
             self._agent_runtime, "query_stage_provider_correction_feedback", None
@@ -829,6 +832,8 @@ class PlanStageWorker:
                 frozen_catalog=frozen_catalog if isinstance(frozen_catalog, list) else (),
                 research_graph=self._research_graph,
                 quest_ref=request.accepted_question.quest_ref,
+                research_memory=self._research_memory,
+                human_collaboration=self._human_collaboration,
             )
         except PlanSkillContractError as error:
             raise RecoverablePlanSkillCandidateError(
@@ -1025,6 +1030,12 @@ class PlanStageWorker:
             "evidence_catalog": [],
             "evidence_reference_revision": 0,
         }
+        lit_query = getattr(self._research_memory, "query_current_question_literature_revision", None)
+        if callable(lit_query):
+            latest_lit = lit_query(current.question.question_ref)
+            if latest_lit is not None:
+                from meta_research.context_presentation import literature_reference
+                pack["literature_binding"] = literature_reference(latest_lit)
         if basis is not None:
             pack["creation_basis"] = creation_bases.reference(basis)
         return pack
@@ -1108,6 +1119,8 @@ class PlanStageWorker:
             accepted_idea_set=request.accepted_idea_set,
             content=content,
             execution_receipt=execution_receipt,
+            research_memory=self._research_memory,
+            human_collaboration=self._human_collaboration,
         )
 
     def _discover_current_cycle(self) -> _CurrentCycle | None:
@@ -1217,12 +1230,11 @@ def _public_acceptance(
 ) -> dict[str, object]:
     if execution is None:
         return _not_attempted_acceptance()
-    answer_contract = execution.outcome.get("answer_contract")
+    obligations = execution.outcome.get("obligations")
     gaps = execution.outcome.get("gap_set")
-    briefs = execution.outcome.get("experiment_briefs")
+    briefs = execution.outcome.get("work_briefs")
     if (
-        not isinstance(answer_contract, dict)
-        or not isinstance(answer_contract.get("answer_contract_hash"), str)
+        not isinstance(obligations, list)
         or not isinstance(gaps, list)
         or not isinstance(briefs, list)
     ):
@@ -1230,9 +1242,9 @@ def _public_acceptance(
     result: dict[str, object] = {
         "status": "awaiting_content",
         "bundle_disposition": execution.outcome.get("bundle_disposition"),
-        "answer_contract_hash": answer_contract["answer_contract_hash"],
+        "answer_contract_hash": None,
         "gap_count": len(gaps),
-        "experiment_brief_count": len(briefs),
+        "work_brief_count": len(briefs),
         "plan_document_ref": None,
         "content_ref": None,
         "formal_plan_ref": None,
@@ -1310,5 +1322,9 @@ def _public_commit(
         "run_completion_receipt": commit.run_completion_receipt.as_public_dict(),
         "formal_plan_receipt": commit.outcome_receipt.as_public_dict(),
         "receipt": commit.receipt.as_public_dict(),
-        "next_stage": "Bundle",
+        "next_stage": (
+            "Reasoning"
+            if decision.bundle_disposition == "no_new_work_required"
+            else "Bundle"
+        ),
     }

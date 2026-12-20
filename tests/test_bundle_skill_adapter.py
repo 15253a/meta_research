@@ -119,24 +119,29 @@ def _plan_document() -> dict[str, object]:
         "question_ref": "question:bundle-1",
         "idea_set_ref": "idea-set:bundle-1",
         "context_pack_ref": "plan-context:bundle-1",
-        "answer_contract": {"answer_contract_hash": "a" * 64},
-        "evidence_reuse_set": [],
-        "coverage": [],
-        "gap_set": ["gap:structure"],
-        "experiment_briefs": [
+        "rationale": "Compare frozen structure strategy.",
+        "obligations": [
             {
-                "experiment_key": "experiment:structure",
-                "gap_obligation_keys": ["gap:structure"],
-                "goal": "比较冻结结构对结果复现的影响。",
-                "characteristics": "在冻结输入上比较结构策略。",
-                "boundary_constraints": "固定数据、协议和预算。",
-                "semantic_delta": "只改变结构冻结策略。",
-                "contributing_idea_refs": ["idea:structure"],
+                "key": "gap:structure",
+                "statement": "比较冻结结构对结果复现的影响。",
+                "minimum_support": "冻结输入上的对照结果。",
+                "status": "gap",
+                "evidence_uses": [],
+                "gap_reason": "尚无冻结结构对照结果。",
             }
         ],
-        "idea_trace": [],
-        "bundle_disposition": "experiments_required",
-        "source_bindings": {"accepted": True},
+        "work_briefs": [
+            {
+                "key": "experiment:structure",
+                "obligation_keys": ["gap:structure"],
+                "goal": "比较冻结结构对结果复现的影响。",
+                "design_and_constraints": "在冻结输入上比较结构策略。固定数据、协议和预算。只改变结构冻结策略。",
+                "idea_refs": ["idea:structure"],
+            }
+        ],
+        "gap_set": ["gap:structure"],
+        "bundle_disposition": "work_required",
+        "selected_evidence_bindings": [],
     }
 
 
@@ -147,7 +152,7 @@ def test_bundle_successor_request_carries_owner_rejection_feedback() -> None:
         "formal_plan_ref": "formal-plan:bundle-1",
         "plan_document": plan,
         "plan_document_hash": canonical_hash(plan),
-        "answer_contract_hash": "a" * 64,
+        "answer_contract_hash": None,
     }
     context = {
         "schema_ref": "meta-research/bundle-context-pack/v1",
@@ -784,7 +789,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
         "formal_plan_ref": "formal-plan:bundle-1",
         "plan_document": plan,
         "plan_document_hash": canonical_hash(plan),
-        "answer_contract_hash": "a" * 64,
+        "answer_contract_hash": None,
     }
     context = {
         "schema_ref": "meta-research/bundle-context-pack/v1",
@@ -1496,7 +1501,7 @@ def test_bundle_adapter_transports_a_legal_target_plan_larger_than_one_mib(
         "formal_plan_ref": "formal-plan:bundle-1",
         "plan_document": plan,
         "plan_document_hash": canonical_hash(plan),
-        "answer_contract_hash": "a" * 64,
+        "answer_contract_hash": None,
     }
     context = {
         "schema_ref": "meta-research/bundle-context-pack/v1",

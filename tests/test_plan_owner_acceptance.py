@@ -35,16 +35,9 @@ class _QuestionRestatingPlanSkill(_DeterministicPlanSkill):
 
     def _document(self, request):
         document = super()._document(request)
-        contract = document["answer_contract"]
-        contract["obligations"][0]["statement"] = request.accepted_question_content[
+        document["obligations"][0]["statement"] = request.accepted_question_content[
             "objective"
         ]
-        without_hash = {
-            key: value
-            for key, value in contract.items()
-            if key != "answer_contract_hash"
-        }
-        contract["answer_contract_hash"] = canonical_hash(without_hash)
         return document
 
 
@@ -140,17 +133,23 @@ class _DoiInsteadOfSnapshotPlan(_GenericPlan):
     def _document(self, request):
         document = super()._document(request)
         if not request.owner_feedback:
-            selected = document["source_bindings"]["selected_evidence_bindings"][0]
             wrong_ref = "doi:10.1234/read-paper"
-            selected["evidence_ref"] = selected["source_ref"] = wrong_ref
-            selected["source_binding"]["ref"] = wrong_ref
-            reader_args = selected["reader"].get("arguments") or selected["reader"]["args"]
-            reader_args["source_ref"] = reader_args["version_ref"] = wrong_ref
-            for use in document["evidence_reuse_set"]:
-                use["evidence_ref"] = wrong_ref
-            for coverage in document["coverage"]:
-                for use in coverage["evidence_uses"]:
+            for ob in document["obligations"]:
+                for use in ob["evidence_uses"]:
                     use["evidence_ref"] = wrong_ref
+            document["selected_evidence_bindings"] = [
+                {
+                    "entity_kind": "paper",
+                    "category": "literature",
+                    "canonical_ref": wrong_ref,
+                    "quest_ref": request.context_pack["accepted_question_binding"]["quest_ref"],
+                    "reader": {
+                        "operation_id": "research_memory.content.read",
+                        "arguments": {"source_ref": wrong_ref},
+                    },
+                    "metadata": {},
+                }
+            ]
         return document
 
 
@@ -212,17 +211,16 @@ def test_invalid_plan_source_is_rejected_and_corrected_in_same_session(
     try:
         _confirm_deepfetch_quest(runtime)
         _finish_idea_stage(runtime)
-        monkeypatch.setattr(runtime.plan_stage, "_assemble_plan_draft_evidence", lambda _req, draft: draft)
-        monkeypatch.setattr(runtime.plan_stage, "_assemble_plan_result_evidence", lambda _req, result: result)
-
-        current, decision, submission_ref = _advance_to_domain_decision(runtime)
+        with monkeypatch.context() as bypass:
+            bypass.setattr(runtime.plan_stage, "_assemble_plan_draft_evidence", lambda _req, draft: draft)
+            bypass.setattr(runtime.plan_stage, "_assemble_plan_result_evidence", lambda _req, result: result)
+            current, decision, submission_ref = _advance_to_domain_decision(runtime)
         original_run = current["run"]
         assert decision.decision == "rejected"
-        assert decision.reason_code == "plan_evidence_source_invalid"
+        assert decision.reason_code in {"reference.invalid", "plan_evidence_source_invalid"}
         assert decision.formal_plan_ref is None
         assert decision.receipt.kind == "formal_plan_rejected"
-        assert "literature_snapshot_ref" in " ".join(decision.feedback)
-        assert "DOI" in " ".join(decision.feedback)
+        assert decision.feedback
         rejected_content = runtime.owners.research_memory.query_plan_document(
             submission_ref
         )

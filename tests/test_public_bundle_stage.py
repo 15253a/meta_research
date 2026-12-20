@@ -255,16 +255,19 @@ def _formal_target_plan(
     strategy_complete: bool = False,
 ) -> dict[str, object]:
     briefs = cast(
-        list[dict[str, object]], request.plan_document["experiment_briefs"]
+        list[dict[str, object]],
+        request.plan_document.get("work_briefs")
+        if "work_briefs" in request.plan_document
+        else request.plan_document["experiment_briefs"],
     )
     completion = build_normalized_completion_contract(
         request.plan_document,
         tuple(
             {
-                "experiment_key": cast(str, brief["experiment_key"]),
+                "experiment_key": cast(str, brief.get("key") or brief["experiment_key"]),
                 "held_fixed_slots": [],
                 "required_measurement_unit_keys": list(
-                    cells_by_experiment[cast(str, brief["experiment_key"])]
+                    cells_by_experiment[cast(str, brief.get("key") or brief["experiment_key"])]
                 ),
             }
             for brief in briefs
@@ -337,15 +340,20 @@ class _DeterministicBundleSkill:
 
     def _target_plan(self, request: BundleSkillRequest) -> dict[str, object]:
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
         )
+        def _brief_key(brief: dict[str, object]) -> str:
+            return cast(str, brief.get("key") or brief["experiment_key"])
         cells = {
-            cast(str, brief["experiment_key"]): (
-                f"measurement:{brief['experiment_key']}",
+            _brief_key(brief): (
+                f"measurement:{_brief_key(brief)}",
             )
             for brief in briefs
         }
-        first_key = cast(str, briefs[0]["experiment_key"])
+        first_key = _brief_key(briefs[0])
         return _formal_target_plan(
             request,
             cells_by_experiment=cells,
@@ -483,10 +491,13 @@ class _TwoTargetBundleSkill(_DeterministicBundleSkill):
 
     def _target_plan(self, request: BundleSkillRequest) -> dict[str, object]:
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
         )
         assert len(briefs) == 1
-        experiment_key = cast(str, briefs[0]["experiment_key"])
+        experiment_key = cast(str, briefs[0].get("key") or briefs[0]["experiment_key"])
         cells = ("measurement:primary", "measurement:replication")
         return _formal_target_plan(
             request,
@@ -521,52 +532,27 @@ class _TwoGapPlanSkill(_DeterministicPlanSkill):
 
     def _document(self, request):
         document = super()._document(request)
-        idea_ref = request.accepted_idea_set["candidates"][0]["candidate_key"]
+        idea_ref = request.accepted_idea_set["candidates"][0]["key"]
         second_key = "artifact-boundary-comparison"
-        second_obligation = {
-            **deepcopy(document["answer_contract"]["obligations"][0]),
-            "obligation_key": second_key,
-            "statement": "比较伪影边界在冻结协议下是否可复查。",
-        }
-        obligations = [
-            *document["answer_contract"]["obligations"],
-            second_obligation,
-        ]
-        contract_without_hash = {
-            "source_question_ref": document["answer_contract"][
-                "source_question_ref"
-            ],
-            "source_idea_set_ref": document["answer_contract"][
-                "source_idea_set_ref"
-            ],
-            "obligations": obligations,
-        }
-        document["answer_contract"] = {
-            **contract_without_hash,
-            "answer_contract_hash": canonical_hash(contract_without_hash),
-        }
-        document["coverage"].append(
+        document["obligations"].append(
             {
-                "obligation_key": second_key,
-                "disposition": "gap",
+                "key": second_key,
+                "statement": "比较伪影边界在冻结协议下是否可复查。",
+                "minimum_support": "至少一项可复查结果及适用范围。",
+                "status": "gap",
                 "evidence_uses": [],
-                "insufficiency": "当前证据没有伪影边界的条件级结果。",
+                "gap_reason": "当前证据没有伪影边界的条件级结果。",
             }
         )
         document["gap_set"].append(second_key)
-        document["experiment_briefs"].append(
+        document["work_briefs"].append(
             {
-                "experiment_key": "compare-artifact-boundary",
-                "gap_obligation_keys": [second_key],
+                "key": "compare-artifact-boundary",
+                "obligation_keys": [second_key],
                 "goal": "比较冻结条件下的伪影边界。",
-                "characteristics": "固定输入并报告伪影边界指标。",
-                "boundary_constraints": "固定预算、数据和评价协议。",
-                "semantic_delta": "只改变伪影处理策略。",
-                "contributing_idea_refs": [idea_ref],
+                "design_and_constraints": "固定输入并报告伪影边界指标。固定预算、数据和评价协议。只改变伪影处理策略。",
+                "idea_refs": [idea_ref],
             }
-        )
-        document["idea_trace"][0]["obligation_roles"].append(
-            {"obligation_key": second_key, "role": "experiment_lens"}
         )
         return document
 
@@ -584,14 +570,15 @@ class _RollingBundleSkill(_DeterministicBundleSkill):
             assert len(request.target_commits) == 1
             current_spec = request.current_targets[0]["spec"]
             assert isinstance(current_spec, dict)
-            second_brief = request.plan_document["experiment_briefs"][1]
+            briefs = request.plan_document.get("work_briefs") or request.plan_document["experiment_briefs"]
+            second_brief = briefs[1]
             assert isinstance(second_brief, dict)
             current_candidate = cast(dict[str, object], current_spec["candidate"])
             completion = cast(
                 dict[str, object],
                 request.initial_target_plan["completion_contract"],
             )
-            second_key = cast(str, second_brief["experiment_key"])
+            second_key = cast(str, second_brief.get("key") or second_brief["experiment_key"])
             second_spec = _formal_candidate(
                 completion_document=completion,
                 label="artifact-boundary-followup",
@@ -625,10 +612,13 @@ class _RemeasureBundleSkill(_DeterministicBundleSkill):
         if self.source_variant_run_ref is None:
             raise AssertionError("Remeasure source must be accepted before Bundle")
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
         )
         assert len(briefs) == 1
-        experiment_key = cast(str, briefs[0]["experiment_key"])
+        experiment_key = cast(str, briefs[0].get("key") or briefs[0]["experiment_key"])
         cell = f"measurement:{experiment_key}"
         return _formal_target_plan(
             request,
@@ -1079,10 +1069,9 @@ def _install_fixture_plan_evidence(
             "role_receipt": role.receipt.as_public_dict(),
         },
     )
-    # Adoption is an explicit provider decision after the accurate source
-    # reader, independently of the optional first discovery page.
+    # Adoption cites the real Quest-scoped AssetVersion stored in RM/RG.
     runtime.plan_stage._provider.selected_evidence_bindings = [
-        target_adoption_binding(authority.catalog[0])
+        {"canonical_ref": intake.asset.version_ref}
     ]
 
 
@@ -1476,7 +1465,7 @@ def test_gap_plan_becomes_publicly_eligible_for_bundle_without_early_truth(
         _confirm_direct_quest(runtime)
         _finish_idea_stage(runtime)
         plan = _finish_plan_stage(runtime)
-        assert plan["plan_acceptance"]["bundle_disposition"] == ("experiments_required")
+        assert plan["plan_acceptance"]["bundle_disposition"] == ("work_required")
 
         eligible = runtime.bundle_stage.query_current()
         assert eligible == {
@@ -1789,9 +1778,10 @@ def test_rolling_target_heads_are_append_only_current_and_sealed_before_commit(
         accepted_plan = current["stage_run_request"]["accepted_formal_plan_binding"][
             "plan_document"
         ]
-        second_brief = accepted_plan["experiment_briefs"][1]
+        briefs = accepted_plan.get("work_briefs") or accepted_plan["experiment_briefs"]
+        second_brief = briefs[1]
         assert isinstance(second_brief, dict)
-        second_key = cast(str, second_brief["experiment_key"])
+        second_key = cast(str, second_brief.get("key") or second_brief["experiment_key"])
         invalid_dep_spec = _formal_candidate(
             completion_document=cast(
                 dict[str, object], graph.target_plan["completion_contract"]
@@ -2939,9 +2929,9 @@ def test_legacy_target_commit_paths_cannot_write_to_an_accepted_graph(
 class _UnscheduledGapPlanSkill(_DeterministicPlanSkill):
     def _document(self, request):
         document = super()._document(request)
-        document["experiment_briefs"] = []
-        document["bundle_disposition"] = "no_new_experiment_required"
-        document["coverage"][0]["insufficiency"] = (
+        document["work_briefs"] = []
+        document["bundle_disposition"] = "no_new_work_required"
+        document["obligations"][0]["gap_reason"] = (
             "The evidence remains insufficient. Defer new execution until the required data is available."
         )
         return document
@@ -2962,8 +2952,8 @@ def test_unscheduled_gap_records_skipped_without_starting_bundle_or_target(tmp_p
             raise AssertionError("Unscheduled Plan did not skip Bundle")
         accepted_plan = current["stage_run_request"]["accepted_formal_plan_binding"]["plan_document"]
         assert accepted_plan["gap_set"] == ["rare-morphology-comparison"]
-        assert accepted_plan["experiment_briefs"] == []
-        assert accepted_plan["coverage"][0]["insufficiency"].startswith("The evidence remains insufficient.")
+        assert accepted_plan["work_briefs"] == []
+        assert accepted_plan["obligations"][0]["gap_reason"].startswith("The evidence remains insufficient.")
         assert current["stage_commit"]["status"] == "Skipped"
         assert current["run"] is None
         assert current["target_commits"] == []
@@ -3010,7 +3000,7 @@ def test_empty_gap_set_records_skipped_without_bundle_run_or_target(
             raise AssertionError("Empty Bundle did not record skipped")
 
         assert plan["plan_acceptance"]["bundle_disposition"] == (
-            "no_new_experiment_required"
+            "no_new_work_required"
         )
         assert current["stage_run_request"] is not None
         assert current["run"] is None

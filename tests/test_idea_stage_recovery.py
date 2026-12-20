@@ -94,7 +94,7 @@ class _IdeaProvider:
             "context_pack_ref": request.context_pack_ref,
             "candidates": [
                 {
-                    "candidate_key": (
+                    "key": (
                         "rejected-unresolved-evidence"
                         if rejected_shape
                         else f"topology-consistency-r{request.submission_revision}"
@@ -103,21 +103,17 @@ class _IdeaProvider:
                     "rationale": (
                         "像素重建易压低低频形态，拓扑约束保留结构。"
                     ),
-                    "evidence_boundary": {
-                        "accepted_evidence_refs": (
-                            ["asset_version_unresolved_rejection_trigger"]
-                            if rejected_shape
-                            else []
-                        ),
-                        "supported": (
-                            "Question 固定了低照度形态保真的范围。"
-                        ),
-                        "inferred": "拓扑一致性可能提高稀有结构保真。",
-                        "unknown": "跨设备稳健性仍未知。",
-                    },
+                    "unknowns": "跨设备稳健性仍未知。",
+                    "evidence_refs": (
+                        ["asset_version_unresolved_rejection_trigger"]
+                        if rejected_shape
+                        else []
+                    ),
                 }
             ],
             "recommendation": None,
+            "no_viable": None,
+            "notes": "",
         }
         return IdeaSkillDraft(
             draft=outcome,
@@ -332,26 +328,19 @@ class _NonzeroHumanRequestIdeaRunner:
             output_path.write_text(
                 json.dumps(
                     {
-                        "outcome": {
-                            "kind": "IdeaSet",
-                            "payload": {
-                                "notes": "",
-                                "candidates": [
-                                    {
-                                        "candidate_key": "human-response-continuation",
-                                        "direction": "以跨增强拓扑一致性约束自监督去噪。",
-                                        "rationale": "拓扑约束可能比像素重建更保留稀有结构。",
-                                        "evidence_boundary": {
-                                            "accepted_evidence_refs": [],
-                                            "supported": "Question 限定了低照度形态保真。",
-                                            "inferred": "拓扑一致性可能提高稀有结构保真。",
-                                            "unknown": "跨设备稳健性仍未知。",
-                                        },
-                                    }
-                                ],
-                                "recommendation": None,
-                            },
-                        }
+                        "kind": "IdeaSet",
+                        "candidates": [
+                            {
+                                "key": "human-response-continuation",
+                                "direction": "以跨增强拓扑一致性约束自监督去噪。",
+                                "rationale": "拓扑约束可能比像素重建更保留稀有结构。",
+                                "unknowns": "跨设备稳健性仍未知。",
+                                "evidence_refs": [],
+                            }
+                        ],
+                        "recommendation": None,
+                        "no_viable": None,
+                        "notes": "",
                     },
                     ensure_ascii=False,
                 ),
@@ -456,11 +445,9 @@ class _PerRequestRejectingIdeaProvider(_IdeaProvider):
         outcome = dict(result.draft)
         candidates = list(outcome["candidates"])
         candidate = dict(candidates[0])
-        boundary = dict(candidate["evidence_boundary"])
-        boundary["accepted_evidence_refs"] = [
+        candidate["evidence_refs"] = [
             "asset_version_unresolved_rejection_trigger"
         ]
-        candidate["evidence_boundary"] = boundary
         candidate["rationale"] = (
             "引用尚未解析的证据版本；纠错代次 "
             f"{request.submission_revision} 尚未修正。"

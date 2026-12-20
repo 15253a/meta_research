@@ -54,11 +54,15 @@ export type OverviewStageArtifact = {
   reason: { code: string } | null;
 };
 export type OverviewIdeaSkeleton = {
-  candidates: { candidate_key?: string; title: string; summary?: string | null }[];
+  kind?: string | null;
+  candidates: { key?: string; title: string; summary?: string | null; unknowns?: string }[];
   recommendation?: string | null;
+  no_viable?: { summary?: string; considered?: { approach?: string; why_unviable?: string }[] } | null;
 };
 export type OverviewPlanSkeleton = {
-  experiment_briefs: { experiment_key: string; title: string; goal?: string | null; metric_keys?: string[] }[];
+  rationale?: string | null;
+  obligations?: { key: string; statement: string; status?: string }[];
+  work_briefs: { key: string; title: string; goal?: string | null; obligation_keys?: string[]; metric_keys?: string[] }[];
   bundle_disposition?: string | null;
 };
 export type OverviewReasoningSkeleton = {
@@ -217,8 +221,8 @@ const dispositionNames: Record<string, string> = {
   superseded: "已被新方案替代",
   cancel_pending: "正在中止",
   cancelled: "已取消",
-  no_new_experiment_required: "本轮无需新增实验",
-  experiments_required: "需要开展实验",
+  no_new_work_required: "本轮无需新增工作",
+  work_required: "需要开展工作",
   candidate_completion: "达到收口候选条件",
   next_cycle_proposal: "建议进入下一轮",
   autonomous_scope: "建议衍生子问题",
@@ -551,27 +555,45 @@ export function mapStageCoreResult(artifact: OverviewStageArtifact, cycle: Overv
   if (artifact.stage === "idea") {
     const candidates = rows(content.candidates).flatMap(candidate => {
       const title = text(candidate.direction), rationale = text(candidate.rationale);
-      return title || rationale ? [{ title, text: rationale, details: pick(candidate, ["assumptions", "risks", "evidence_boundary", "falsification_hint", "candidate_key"]) }] : [];
+      return title || rationale ? [{ title, text: rationale, details: pick(candidate, ["key", "unknowns", "evidence_refs"]) }] : [];
     });
     if (candidates.length) sections.push({ label: "候选思路", items: candidates });
-    add("研究建议", record(content.recommendation).note);
-    add("暂不能进入计划的原因", content.why_plan_cannot_proceed);
-    supplementary = pick(content, ["exploration_scope", "overturn_conditions"]);
+    add("研究建议", typeof content.recommendation === "string" ? content.recommendation : undefined);
+    const nv = record(content.no_viable);
+    if (text(nv.summary)) {
+      add("暂无可推进路线", nv.summary);
+    }
+    const considered = rows(nv.considered).flatMap(item =>
+      text(item.approach) || text(item.why_unviable)
+        ? [{ title: text(item.approach), text: text(item.why_unviable) }]
+        : []
+    );
+    if (considered.length) sections.push({ label: "已评估路线", items: considered });
+    supplementary = pick(nv, ["overturn_conditions", "evidence_refs"]);
   } else if (artifact.stage === "plan") {
-    const obligations = rows(record(content.answer_contract).obligations).flatMap(item => text(item.statement) ? [{ text: text(item.statement), details: pick(item, ["minimum_support", "obligation_key"]) }] : []);
+    add("本轮取舍说明", content.rationale);
+    const obligations = rows(content.obligations).flatMap(item =>
+      text(item.statement)
+        ? [{ text: text(item.statement), details: pick(item, ["key", "minimum_support", "status", "gap_reason", "evidence_uses"]) }]
+        : []
+    );
     if (obligations.length) sections.push({ label: "需要回答什么", items: obligations });
-    const experiments = rows(content.experiment_briefs).flatMap(item => text(item.goal) ? [{ text: text(item.goal), details: pick(item, ["characteristics", "boundary_constraints", "semantic_delta", "experiment_key"]) }] : []);
-    if (experiments.length) sections.push({ label: "验证安排", items: experiments });
-    supplementary = pick(content, ["coverage", "gap_set", "bundle_disposition", "source_bindings"]);
+    const briefs = rows(content.work_briefs).flatMap(item =>
+      text(item.goal)
+        ? [{ text: text(item.goal), details: pick(item, ["key", "obligation_keys", "design_and_constraints", "idea_refs"]) }]
+        : []
+    );
+    if (briefs.length) sections.push({ label: "验证安排", items: briefs });
+    supplementary = pick(content, ["gap_set", "bundle_disposition", "selected_evidence_bindings"]);
   } else if (artifact.stage === "bundle") {
     const disposition = text(content.disposition);
     if (disposition) add("实验状态", dispositionNames[disposition] ?? disposition);
     const formalPlanRef = text(content.formal_plan_ref);
     const matchingPlan = formalPlanRef ? cycle?.stages.plan?.find(item => item.source.outcome_ref === formalPlanRef || item.source.formal_plan_ref === formalPlanRef) : undefined;
-    const labels = new Map(rows(matchingPlan?.content?.experiment_briefs).flatMap(item => text(item.experiment_key) && text(item.goal) ? [[String(item.experiment_key), String(item.goal)]] : []));
+    const labels = new Map(rows(matchingPlan?.content?.work_briefs).flatMap(item => text(item.key) && text(item.goal) ? [[String(item.key), String(item.goal)]] : []));
     const realized = content.realized_experiment_keys;
     if (Array.isArray(realized) && realized.length) {
-      sections.push({ label: "已执行的实验", items: realized.flatMap(key => typeof key === "string" ? [{ text: labels.get(key) ?? `实验编号：${key}`, details: labels.has(key) ? { experiment_key: key } : undefined }] : []) });
+      sections.push({ label: "已执行的工作", items: realized.flatMap(key => typeof key === "string" ? [{ text: labels.get(key) ?? `工作编号：${key}`, details: labels.has(key) ? { key } : undefined }] : []) });
     }
     const targetOutcomes = rows(content.target_outcomes).map(item => {
       const outcomeLabel = text(item.label) ?? text(item.target_ref) ?? "实验任务";
@@ -618,19 +640,20 @@ function StageCoreResult({ artifact, cycle, cycles }: { artifact: OverviewStageA
     const plan = formalPlanRef ? (cycles ?? (cycle ? [cycle] : [])).flatMap(item => item.stages.plan ?? []).find(item => item.status === "accepted"
       && (item.source.outcome_ref === formalPlanRef || item.source.formal_plan_ref === formalPlanRef)) : null;
     const content = plan?.content;
-    const obligations = new Map(rows(record(content?.answer_contract).obligations).map(item => [item.obligation_key, item.statement]));
+    const obligationsList = rows(content?.obligations);
+    const obligations = new Map(obligationsList.map(item => [item.key, item.statement]));
     return <div className="overview-core-result">
-      <p className="overview-readable-text">本轮未安排新的实验；这不表示研究问题已完成。</p>
+      <p className="overview-readable-text">本轮未安排新的工作；这不表示研究问题已完成。</p>
       {content ? <>
-        <section><h3>已接纳计划中的支持与未满足责任</h3>{rows(content.coverage).map((item, index) => <article key={index}>
-          <h4>{text(obligations.get(item.obligation_key)) ?? text(item.obligation_key)}</h4>
-          <p>{item.disposition === "covered" ? "已有证据支持" : "仍有未满足责任"}</p>
+        <section><h3>已接纳计划中的支持与未满足责任</h3>{obligationsList.map((item, index) => <article key={index}>
+          <h4>{text(item.statement) ?? text(item.key)}</h4>
+          <p>{item.status === "covered" ? "已有证据支持" : "仍有未满足责任"}</p>
           <ReadableValue value={item.evidence_uses} />
-          {text(item.insufficiency) ? <p>{text(item.insufficiency)}</p> : null}
+          {text(item.gap_reason) ? <p>{text(item.gap_reason)}</p> : null}
         </article>)}</section>
         <section><h3>仍待解决的缺口</h3><ReadableValue value={Array.isArray(content.gap_set)
           ? content.gap_set.map(key => obligations.get(key) ?? key) : content.gap_set} /></section>
-        <section><h3>未安排新实验的说明</h3><p>{text(content.notes) ?? "已接纳计划未附说明；不能由跳过状态推断原因。"}</p></section>
+        <section><h3>未安排新工作的说明</h3><p>{text(content.rationale) ?? text(content.notes) ?? "已接纳计划未附说明；不能由跳过状态推断原因。"}</p></section>
         <SourceDetails source={{ ...plan.source, formal_plan_ref: formalPlanRef }} />
       </> : <p className="overview-empty">该跳过安排的准确计划内容暂不可用；保留来源记录，不推断责任已满足。</p>}
     </div>;
@@ -701,7 +724,7 @@ function IdeaSkeletonStrip({ idea }: { idea?: OverviewIdeaSkeleton }) {
   if (!candidates.length) return null;
   return <div className="timeline-skeleton timeline-skeleton-idea" data-testid="timeline-idea-skeleton">
     <ul className="timeline-skeleton-list">
-      {candidates.slice(0, 4).map((item, idx) => <li key={`${item.candidate_key ?? idx}`}>
+      {candidates.slice(0, 4).map((item, idx) => <li key={`${item.key ?? idx}`}>
         <b>{item.title}</b>
         {item.summary ? <span>：{item.summary}</span> : null}
       </li>)}
@@ -710,11 +733,11 @@ function IdeaSkeletonStrip({ idea }: { idea?: OverviewIdeaSkeleton }) {
 }
 
 function PlanSkeletonStrip({ plan }: { plan?: OverviewPlanSkeleton }) {
-  const briefs = plan?.experiment_briefs ?? [];
+  const briefs = plan?.work_briefs ?? [];
   if (!briefs.length) return null;
   return <div className="timeline-skeleton timeline-skeleton-plan" data-testid="timeline-plan-skeleton">
     <ul className="timeline-skeleton-list">
-      {briefs.slice(0, 5).map((item, idx) => <li key={`${item.experiment_key}-${idx}`}>
+      {briefs.slice(0, 5).map((item, idx) => <li key={`${item.key}-${idx}`}>
         <b>{item.title}</b>
         {item.metric_keys?.length ? <span className="timeline-metric-keys">指标：{item.metric_keys.join(" / ")}</span> : null}
       </li>)}
@@ -970,7 +993,7 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
               const hasDeterministicStageFacts = stage === "idea"
                 ? Boolean(cycle.idea?.candidates?.length)
                 : stage === "plan"
-                  ? Boolean(cycle.plan?.experiment_briefs?.length)
+                  ? Boolean(cycle.plan?.work_briefs?.length)
                   : stage === "reasoning"
                     ? Boolean(cycle.reasoning?.disposition_label || cycle.reasoning?.claim || cycle.reasoning?.cycle_impact)
                     : targets.length > 0;

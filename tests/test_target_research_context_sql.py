@@ -15,8 +15,8 @@ def context_owner():
     engine = create_engine("sqlite://")
     plan = {
         "question_ref": "question-1",
-        "experiment_briefs": [{"experiment_key": "audit", "gap_obligation_keys": ["split"]}],
-        "answer_contract": {"obligations": [{"obligation_key": "split"}]},
+        "work_briefs": [{"key": "audit", "obligation_keys": ["split"]}],
+        "obligations": [{"key": "split"}],
         "notes": "Plan reasoning",
     }
     context = {
@@ -84,8 +84,8 @@ def test_appended_context_reads_exact_accepted_proposal_content(context_owner):
     assert result["bundle_notes_source_ref"] == "proposal-1"
     assert result["bundle_notes_source_hash"] == canonical_hash(proposal)
     assert result["bundle_notes_text_hash"] == hashlib.sha256(b"Accepted audit handoff").hexdigest()
-    assert result["experiment_briefs"][0]["experiment_key"] == "audit"
-    assert result["obligations"] == [{"obligation_key": "split"}]
+    assert result["experiment_briefs"][0]["key"] == "audit"
+    assert result["obligations"] == [{"key": "split"}]
 
 
 def test_initial_context_retains_initial_notes(context_owner):

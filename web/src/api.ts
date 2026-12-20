@@ -1231,10 +1231,10 @@ export type PlanStageProjection = {
     outcome_ref?: string | null;
     content: IdeaAcceptanceFact;
     domain: IdeaAcceptanceFact;
-    bundle_disposition?: "experiments_required" | "no_new_experiment_required" | string;
+    bundle_disposition?: "work_required" | "no_new_work_required" | string;
     answer_contract_hash?: string | null;
     gap_count?: number;
-    experiment_brief_count?: number;
+    work_brief_count?: number;
     rejection?: null | {
       code?: string;
       message?: string;

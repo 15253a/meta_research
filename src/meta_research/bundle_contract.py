@@ -275,16 +275,11 @@ def validate_bundle_context_pack(
         canonical_hash(plan) != accepted_formal_plan_binding.get("plan_document_hash")
         or plan.get("question_ref") != accepted_question_binding.get("question_ref")
         or plan.get("bundle_disposition")
-        not in {"experiments_required", "no_new_experiment_required"}
+        not in {"work_required", "no_new_work_required"}
         or not isinstance(plan.get("gap_set"), list)
-        or not isinstance(plan.get("experiment_briefs"), list)
-        or not isinstance(plan.get("evidence_reuse_set"), list)
+        or not isinstance(plan.get("work_briefs"), list)
+        or not isinstance(plan.get("obligations"), list)
     ):
-        raise BundleContractError("bundle_formal_plan_binding_invalid")
-    contract = plan.get("answer_contract")
-    if not isinstance(contract, dict) or contract.get(
-        "answer_contract_hash"
-    ) != accepted_formal_plan_binding.get("answer_contract_hash"):
         raise BundleContractError("bundle_formal_plan_binding_invalid")
     if schema_ref == BUNDLE_SUCCESSOR_CONTEXT_PACK_SCHEMA_REF:
         idea_binding = cast(
@@ -295,12 +290,12 @@ def validate_bundle_context_pack(
             not isinstance(idea_set, dict)
             or idea_set.get("question_ref")
             != accepted_question_binding.get("question_ref")
-            or contract.get("source_idea_set_ref")
+            or plan.get("idea_set_ref")
             != idea_binding.get("outcome_ref")
         ):
             raise BundleContractError("bundle_context_pack_invalid")
-    briefs = cast(list[object], plan["experiment_briefs"])
-    expected = "experiments_required" if briefs else "no_new_experiment_required"
+    briefs = cast(list[object], plan["work_briefs"])
+    expected = "work_required" if briefs else "no_new_work_required"
     if plan["bundle_disposition"] != expected:
         raise BundleContractError("bundle_formal_plan_binding_invalid")
     return plan

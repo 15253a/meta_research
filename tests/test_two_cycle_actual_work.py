@@ -67,8 +67,7 @@ class _Plan(_MultiRunPlanSkill):
         self.no_gap=True
         self.selected_evidence_bindings=[entry]
         document=super()._document(request)
-        document['coverage'][0]['evidence_uses'][0]['supported_claim']='The previous accepted synthesis reports actual bounded work and preserved outputs.'
-        document['coverage'][0]['evidence_uses'][0]['support_boundary']='Reuse of the accepted result; this cycle does not claim new execution.'
+        document['obligations'][0]['evidence_uses'][0]['claim']='The previous accepted synthesis reports actual bounded work and preserved outputs (reuse only; no new execution).'
         return _with_derived_answer_contract_hash(document,request)
 
 
@@ -79,7 +78,7 @@ class _Reasoning(_MultiRunReasoningSkill):
     def _result_parts(self,request):
         outcome,next_cycle=super()._result_parts(request)
         evidence=next((leaf for leaf in request.frozen_evidence_closure
-                       if leaf['kind'] in {'MetricResult','ScientificOutcome'}),None)
+                       if leaf['kind'] in {'MetricResult','ScientificOutcome','reasoning_outcome','metric_result'}),None)
         assert evidence is not None,request.frozen_evidence_closure
         outcome['evidence'].append({'kind':evidence['kind'],'ref':evidence['ref'],'finding':'supporting'})
         outcome['claim']='The literature and actual retained execution result jointly support a bounded observation.'
@@ -201,8 +200,9 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
         assert second_commit.outcome_receipt is not None
         source=plan.discoveries[0]['source_ref']
         leaves=graph.resolve_plan_evidence_reuse_leaves(quest_ref=quest['quest_ref'],accepted_formal_plan=accepted)
-        assert len(leaves)==1 and leaves[0].role=='ScientificOutcome' and leaves[0].evidence_ref==source
-        assert leaves[0].source_binding['owner_acceptance_receipt_ref']==first_commit.outcome_receipt.receipt_ref
+        assert len(leaves)==1 and leaves[0].role=='reasoning_outcome' and leaves[0].evidence_ref==source
+        assert leaves[0].source_binding['kind']=='reasoning_outcome'
+        assert leaves[0].source_binding['reader']['operation_id']=='research_memory.content.read'
         from fastapi.testclient import TestClient
         from meta_research.web import create_app
         client=TestClient(create_app(runtime,base_url='http://testserver',control_key='isolated-history-test'))

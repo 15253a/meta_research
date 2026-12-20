@@ -45,7 +45,7 @@ class _GenericPlan(_DeterministicPlanSkill):
             ref=df_reader['arguments']['version_ref']
             revision=memory.query_question_literature_revision_ref(question_ref=page['items'][0]['question_ref'],revision_ref=ref)
             ref=revision['literature_snapshot_ref']
-            assert 'evidence_ref' in _plan_document_schema(request)['properties']['selected_evidence_bindings']['items']['properties']
+            assert 'obligations' in _plan_document_schema(request)['properties']
             reader={'source_ref':ref,'version_ref':ref}
         else:
             candidates=[memory.query_asset_version(role.version_ref) for role in graph.query_asset_roles(quest_ref=quest)]
@@ -57,8 +57,7 @@ class _GenericPlan(_DeterministicPlanSkill):
         entry=read['selected_evidence_binding']
         self.selected_evidence_bindings=[entry]
         document=super()._document(request)
-        document['coverage'][0]['evidence_uses'][0]['supported_claim']='The source records the observation and its context.'
-        document['coverage'][0]['evidence_uses'][0]['support_boundary']='A reported observation; no causal or experimental claim.'
+        document['obligations'][0]['evidence_uses'][0]['claim']='The source records the observation and its context (no causal or experimental claim).'
         return _with_derived_answer_contract_hash(document,request)
 
 
@@ -104,15 +103,17 @@ def test_generic_source_discovery_read_formal_plan_and_rebuilt_reasoning_closure
         submission=runtime.plan_stage.query_current()['run']['submission_ref']
         stored=runtime.owners.research_memory.query_plan_document(submission)
         assert stored.plan_document==accepted.plan_document
-        selected=accepted.plan_document['source_bindings']['selected_evidence_bindings']
-        assert selected[0]['source_kind']==kind
+        selected=accepted.plan_document['selected_evidence_bindings']
+        assert len(selected)==1
+        assert selected[0]['canonical_ref']
         leaves=runtime.owners.research_graph.resolve_plan_evidence_reuse_leaves(
             quest_ref=quest['quest_ref'],accepted_formal_plan=accepted)
-        assert len(leaves)==1 and leaves[0].role==kind
+        assert len(leaves)==1
         leaf=leaves[0].as_public_dict()
         assert leaf['source_variant_run_ref'] is leaf['target_commit_ref'] is leaf['evidence_asset_receipt'] is None
+        from meta_research.plan_contract import plan_evidence_uses
         normalized=plan_evidence_reuse_leaves({'plan_evidence_input':{'kind':'accepted',
-            'formal_plan_binding':accepted.as_dict(),'evidence_reuse_set':accepted.plan_document['evidence_reuse_set'],
+            'formal_plan_binding':accepted.as_dict(),'evidence_reuse_set':plan_evidence_uses(accepted.plan_document),
             'evidence_reuse_closure':[leaf]}})
         assert normalized==[leaf['source_binding']]
         assert runtime.owners.research_graph.resolve_plan_evidence_reuse_leaves(

@@ -30,12 +30,13 @@ class _SupervisedPlan(CodexPlanSkillAdapter):
     def generate_draft(self, request):
         self.primary_calls += 1
         draft = _DeterministicPlanSkill(no_gap=False).generate_draft(request)
-        provider_plan = dict(draft.draft)
-        provider_plan['selected_evidence_bindings'] = getattr(
-            self, 'selected_evidence_bindings', []
-        )
+        wire_plan = {
+            'rationale': draft.draft['rationale'],
+            'obligations': draft.draft['obligations'],
+            'work_briefs': draft.draft['work_briefs'],
+        }
         (self.root / 'next-output.json').write_text(
-            json.dumps({'plan': provider_plan})
+            json.dumps(wire_plan, ensure_ascii=False)
         )
         return super().generate_draft(request)
 

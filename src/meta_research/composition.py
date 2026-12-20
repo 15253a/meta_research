@@ -1124,6 +1124,7 @@ def build_production_runtime(
         owners.research_memory,
         owners.research_graph,
         plan_skill_provider,
+        owners.human_collaboration,
     )
     reasoning_stage = ReasoningStageWorker(
         feed,

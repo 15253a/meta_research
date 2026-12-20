@@ -28,8 +28,8 @@ def test_skipped_bundle_retains_exact_plan_and_does_not_close_scientific_gaps(tm
                     if item['source']['outcome_ref'] == skipped['source']['formal_plan_ref'])
         assert plan['status'] == 'accepted'
         assert plan['content']['gap_set'] == ['rare-morphology-comparison']
-        assert plan['content']['experiment_briefs'] == []
-        assert plan['content']['coverage'][0]['insufficiency'].startswith('The evidence remains insufficient.')
+        assert plan['content']['work_briefs'] == []
+        assert plan['content']['obligations'][0]['gap_reason'].startswith('The evidence remains insufficient.')
         assert view['findings']['quest'] == []
         history = owners.advancement_engine.query_quest_stage_history_display(quest_ref)
         cycle = history[0]

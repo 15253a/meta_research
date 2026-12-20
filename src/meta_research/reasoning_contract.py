@@ -69,6 +69,8 @@ _LITERATURE_EVIDENCE_BASES = {
     "verified_fulltext",
 }
 _SCIENTIFIC_FINDINGS = {"supporting", "negative", "partial", "context"}
+from meta_research.plan_contract import UNIFIED_EVIDENCE_ENTITY_KINDS
+
 _SUBSTANTIVE_EVIDENCE_KINDS = {
     "LiteratureRecord",
     "MetricResult",
@@ -79,6 +81,7 @@ _SUBSTANTIVE_EVIDENCE_KINDS = {
     # A verified HumanRequest response (professional human opinion) is
     # adoptable the same way, cited as its exact response identity.
     "HumanInput",
+    *UNIFIED_EVIDENCE_ENTITY_KINDS,
 }
 _DIAGNOSTIC_EVIDENCE_KINDS = {"LogAsset", "AnalysisAsset", "CheckpointArtifact"}
 VALID_CITATION_KINDS: tuple[str, ...] = (
@@ -92,6 +95,7 @@ VALID_CITATION_KINDS: tuple[str, ...] = (
     "ScientificOutcome",
     "AssetVersion",
     "LiteratureSnapshot",
+    *sorted(UNIFIED_EVIDENCE_ENTITY_KINDS),
 )
 _EVIDENCE_REUSE_LEAF_FIELDS = {
     "schema_ref",
@@ -533,10 +537,12 @@ def plan_evidence_reuse_leaves(
         )
         if "source_binding" in value:
             from meta_research.plan_contract import (
-                GENERIC_EVIDENCE_KINDS, PlanContractError, selected_plan_evidence_catalog,
+                GENERIC_EVIDENCE_KINDS,
+                PlanContractError,
+                selected_plan_evidence_catalog,
             )
             source = value["source_binding"]
-            if not isinstance(source, dict) or role not in GENERIC_EVIDENCE_KINDS:
+            if not isinstance(source, dict) or role not in (GENERIC_EVIDENCE_KINDS | UNIFIED_EVIDENCE_ENTITY_KINDS):
                 raise ReasoningContractError("reasoning_plan_evidence_closure_invalid")
             _validated_closure_leaf(source)
             if adopted_by_ref is None:
@@ -545,14 +551,35 @@ def plan_evidence_reuse_leaves(
                 if not isinstance(plan_document, dict):
                     raise ReasoningContractError("reasoning_plan_evidence_closure_invalid")
                 try:
+                    selected_list = selected_plan_evidence_catalog(plan_document, [])
                     adopted_by_ref = {
-                        str(item["evidence_ref"]): item
-                        for item in selected_plan_evidence_catalog(plan_document, [])
+                        str(item.get("canonical_ref") or item.get("evidence_ref")): item
+                        for item in selected_list
                     }
                 except PlanContractError as error:
                     raise ReasoningContractError("reasoning_plan_evidence_closure_invalid") from error
             selected = adopted_by_ref.get(evidence_ref)
-            if (source.get("kind") != role or source.get("ref") != item_ref or evidence_ref != item_ref
+            if role in UNIFIED_EVIDENCE_ENTITY_KINDS:
+                if (
+                    source.get("kind") != role
+                    or source.get("ref") != item_ref
+                    or evidence_ref != item_ref
+                    or value.get("source_subject_kind") != role
+                    or value.get("source_subject_ref") != source.get("source_subject_ref", item_ref)
+                    or value.get("asset_version_ref") != (item_ref if role == "asset_version" else None)
+                    or selected is None
+                    or selected.get("entity_kind") != role
+                    or selected.get("canonical_ref") != item_ref
+                    or value.get("evidence_catalog_entry_hash") != canonical_hash(selected)
+                    or value.get("evidence_use_hashes") != [canonical_hash(use) for use in uses_by_ref.get(evidence_ref, [])]
+                    or not uses_by_ref.get(evidence_ref)
+                    or any(value.get(key) is not None for key in (
+                        "source_role_ref", "source_variant_run_ref", "source_evaluation_attempt_ref",
+                        "target_commit_ref", "evidence_asset_receipt", "evidence_role_receipt",
+                        "formal_measurement_acceptance_receipt", "target_commit_acceptance_receipt"))
+                ):
+                    raise ReasoningContractError("reasoning_plan_evidence_closure_invalid")
+            elif (source.get("kind") != role or source.get("ref") != item_ref or evidence_ref != item_ref
                     or value.get("source_subject_kind") != role
                     or value.get("source_subject_ref") != source.get("source_subject_ref", item_ref)
                     or value.get("asset_version_ref") != (item_ref if role == "AssetVersion" else None)
@@ -711,7 +738,19 @@ def plan_evidence_reuse_leaves(
         or len(item_refs) != len(set(item_refs))
         or set(evidence_refs) != set(uses_by_ref)
         or any(
-            sum(roles.count(kind) for kind in ("MetricResult", "WorkProduct", "HumanInput", "ScientificOutcome", "AssetVersion", "LiteratureSnapshot")) != 1
+            sum(
+                roles.count(kind)
+                for kind in (
+                    "MetricResult",
+                    "WorkProduct",
+                    "HumanInput",
+                    "ScientificOutcome",
+                    "AssetVersion",
+                    "LiteratureSnapshot",
+                    *UNIFIED_EVIDENCE_ENTITY_KINDS,
+                )
+            )
+            != 1
             for roles in roles_by_evidence_ref.values()
         )
     ):
@@ -1221,6 +1260,18 @@ def _validated_closure_leaf(value: dict[str, object]) -> str:
     """Validate one closure leaf shape and return its citation ref."""
 
     kind = value.get("kind")
+    from meta_research.plan_contract import UNIFIED_EVIDENCE_ENTITY_KINDS
+    if kind in UNIFIED_EVIDENCE_ENTITY_KINDS:
+        _exact_keys(
+            value,
+            {"kind", "ref", "source_subject_ref", "reader", "metadata"},
+            "reasoning_evidence_closure_invalid",
+        )
+        _require_text(value.get("ref"), "reasoning_evidence_closure_invalid")
+        _require_text(value.get("source_subject_ref"), "reasoning_evidence_closure_invalid")
+        if not isinstance(value.get("reader"), dict) or not isinstance(value.get("metadata"), dict):
+            raise ReasoningContractError("reasoning_evidence_closure_invalid")
+        return cast(str, value["ref"])
     if kind == "LiteratureRecord":
         _exact_keys(
             value,

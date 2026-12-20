@@ -741,7 +741,7 @@ function stagePositionState(
     skippedByCurrentStage
     || projection.typed_skip?.status === "skipped"
     || projection.eligibility.status === "skipped"
-    || reason === "no_new_experiment_required"
+    || reason === "no_new_work_required"
     || bundleDisposition?.status === "skipped"
     || commitDisposition === "skipped"
   ) return "skipped";
@@ -854,7 +854,7 @@ function researchProductCopy(stage: CurrentStageSurface | null): {
     if (acceptance.formal_plan_ref || acceptance.plan_document_ref) {
       return {
         title: "验证方案已经形成",
-        detail: `${acceptance.gap_count ?? 0} 个待验证缺口 · ${acceptance.experiment_brief_count ?? 0} 个实验任务`,
+        detail: `${acceptance.gap_count ?? 0} 个待验证缺口 · ${acceptance.work_brief_count ?? 0} 个工作任务`,
       };
     }
     return { title: "等待验证方案", detail: "根 Agent 仍在把候选解释转成可执行研究路线。" };
@@ -2354,7 +2354,7 @@ function PlanStageCard({
   const run = planStage.run;
   const acceptance = planStage.plan_acceptance;
   const commit = planStage.stage_commit;
-  const noGap = acceptance.bundle_disposition === "no_new_experiment_required";
+  const noGap = acceptance.bundle_disposition === "no_new_work_required";
 
   return (
     <section
@@ -2483,9 +2483,8 @@ function PlanStageCard({
             acceptance.domain.receipt ?? acceptance.domain,
           )} />
           <IdeaDetail label="Acceptance rejection" value={reasonCode(acceptance.rejection)} />
-          <IdeaDetail label="AnswerContract hash" value={acceptance.answer_contract_hash} />
           <IdeaDetail label="Gap count" value={acceptance.gap_count} />
-          <IdeaDetail label="ExperimentBrief count" value={acceptance.experiment_brief_count} />
+          <IdeaDetail label="WorkBrief count" value={acceptance.work_brief_count} />
           <IdeaDetail label="Bundle disposition" value={acceptance.bundle_disposition} />
           <IdeaDetail label="StageCommit" value={commit?.commit_ref ?? commit?.stage_commit_ref} />
           <IdeaDetail label="StageCommit receipt" value={receiptRef(commit?.receipt)} />

@@ -52,7 +52,7 @@ def _extract_idea_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
         None,
     )
     if latest is None:
-        return {"candidates": [], "recommendation": None}
+        return {"kind": None, "candidates": [], "recommendation": None, "no_viable": None}
     content = latest["content"]
     candidates: list[dict[str, Any]] = []
     raw_candidates = content.get("candidates")
@@ -60,25 +60,38 @@ def _extract_idea_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
         for idx, item in enumerate(raw_candidates[:12], start=1):
             if not isinstance(item, dict):
                 continue
-            title = (
-                _trim_text(item.get("title"), 140)
-                or _trim_text(item.get("direction"), 140)
-                or _trim_text(item.get("candidate_key"), 120)
-                or f"候选方向 {idx}"
-            )
-            summary = (
-                _trim_text(item.get("summary"), 240)
-                or _trim_text(item.get("rationale"), 240)
-                or None
-            )
+            key = str(item.get("key") or f"C{idx}")
+            title = _trim_text(item.get("direction"), 140) or key
+            summary = _trim_text(item.get("rationale"), 240) or None
             candidates.append({
-                "candidate_key": str(item.get("candidate_key") or f"C{idx}"),
+                "key": key,
                 "title": title,
                 "summary": summary,
+                "unknowns": _trim_text(item.get("unknowns"), 240) or "",
             })
     rec = content.get("recommendation")
-    recommendation = _trim_text(rec.get("note"), 260) if isinstance(rec, dict) else None
-    return {"candidates": candidates, "recommendation": recommendation}
+    recommendation = _trim_text(rec, 260) if isinstance(rec, str) else None
+    raw_nv = content.get("no_viable")
+    no_viable = None
+    if isinstance(raw_nv, dict):
+        considered = [
+            {
+                "approach": _trim_text(c.get("approach"), 140) or "",
+                "why_unviable": _trim_text(c.get("why_unviable"), 200) or "",
+            }
+            for c in (raw_nv.get("considered") if isinstance(raw_nv.get("considered"), list) else [])[:8]
+            if isinstance(c, dict)
+        ]
+        no_viable = {
+            "summary": _trim_text(raw_nv.get("summary"), 260) or "",
+            "considered": considered,
+        }
+    return {
+        "kind": content.get("kind"),
+        "candidates": candidates,
+        "recommendation": recommendation,
+        "no_viable": no_viable,
+    }
 
 
 def _extract_metric_keys_from_brief(brief: dict[str, Any]) -> list[str]:
@@ -119,26 +132,40 @@ def _extract_plan_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
         None,
     )
     if latest is None:
-        return {"experiment_briefs": [], "bundle_disposition": None}
+        return {"rationale": None, "obligations": [], "work_briefs": [], "bundle_disposition": None}
     content = latest["content"]
+    obligations: list[dict[str, Any]] = []
+    raw_obs = content.get("obligations")
+    if isinstance(raw_obs, list):
+        for item in raw_obs[:16]:
+            if not isinstance(item, dict):
+                continue
+            obligations.append({
+                "key": str(item.get("key") or ""),
+                "statement": _trim_text(item.get("statement"), 200) or "",
+                "status": item.get("status"),
+            })
     briefs: list[dict[str, Any]] = []
-    raw_briefs = content.get("experiment_briefs")
+    raw_briefs = content.get("work_briefs")
     if isinstance(raw_briefs, list):
         for idx, item in enumerate(raw_briefs[:16], start=1):
             if not isinstance(item, dict):
                 continue
-            exp_key = str(item.get("experiment_key") or f"E{idx}")
-            title = _trim_text(item.get("title"), 140) or _trim_text(item.get("goal"), 140) or exp_key
+            brief_key = str(item.get("key") or f"W{idx}")
+            title = _trim_text(item.get("goal"), 140) or brief_key
             goal = _trim_text(item.get("goal"), 240)
             briefs.append({
-                "experiment_key": exp_key,
+                "key": brief_key,
                 "title": title,
                 "goal": goal,
+                "obligation_keys": list(item.get("obligation_keys") or [])[:8],
                 "metric_keys": _extract_metric_keys_from_brief(item),
             })
     disp = content.get("bundle_disposition")
     return {
-        "experiment_briefs": briefs,
+        "rationale": _trim_text(content.get("rationale"), 260),
+        "obligations": obligations,
+        "work_briefs": briefs,
         "bundle_disposition": str(disp) if isinstance(disp, str) and disp else None,
     }
 
@@ -254,8 +281,8 @@ class ResearchOverviewReader(AcceptedResearchReader):
             "version_ref": commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"],
         })
         fields = {
-            "plan": ("bundle_disposition", "source_bindings", "selected_evidence_bindings",
-                     "evidence_reuse_set", "coverage", "gap_set", "experiment_briefs"),
+            "plan": ("bundle_disposition", "rationale", "obligations", "gap_set",
+                     "work_briefs", "selected_evidence_bindings"),
             "bundle": ("disposition", "target_outcomes", "realized_experiment_keys", "blocker_refs",
                 "replan_synthesis", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
             "reasoning": ("disposition", "claim", "support_scope", "limitations", "missing_evidence",
@@ -770,8 +797,8 @@ class ResearchOverviewReader(AcceptedResearchReader):
                         or accepted.formal_plan_receipt != commit.outcome_receipt
                         or not isinstance(commit.closure, dict)
                         or commit.closure.get("formal_plan_ref") != accepted.formal_plan_ref
-                        or accepted.plan_document.get("experiment_briefs") != []
-                        or accepted.plan_document.get("bundle_disposition") != "no_new_experiment_required"
+                        or accepted.plan_document.get("work_briefs") != []
+                        or accepted.plan_document.get("bundle_disposition") != "no_new_work_required"
                     ):
                         raise OwnerConflict("research_overview_bundle_skip_binding_invalid")
                     # Link to the exact accepted Plan artifact already exposed

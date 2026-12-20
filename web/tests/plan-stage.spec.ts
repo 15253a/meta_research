@@ -45,9 +45,9 @@ const ELIGIBLE: PlanStageFixture = {
     status: "not_attempted",
     content: { status: "not_attempted" },
     domain: { status: "not_attempted" },
-    bundle_disposition: "experiments_required",
+    bundle_disposition: "work_required",
     gap_count: 2,
-    experiment_brief_count: 2,
+    work_brief_count: 2,
   },
   stage_commit: null,
 };
@@ -152,10 +152,9 @@ const AWAITING_CONTENT: PlanStageFixture = {
     status: "awaiting_content",
     content: { status: "not_attempted" },
     domain: { status: "not_attempted" },
-    bundle_disposition: "experiments_required",
-    answer_contract_hash: "e".repeat(64),
+    bundle_disposition: "work_required",
     gap_count: 2,
-    experiment_brief_count: 2,
+    work_brief_count: 2,
   },
 };
 
@@ -217,10 +216,9 @@ const COMMITTED_NO_GAP: PlanStageFixture = {
         "formal-plan-001",
       ),
     },
-    bundle_disposition: "no_new_experiment_required",
-    answer_contract_hash: "f".repeat(64),
+    bundle_disposition: "no_new_work_required",
     gap_count: 0,
-    experiment_brief_count: 0,
+    work_brief_count: 0,
   },
   stage_commit: {
     status: "Completed",

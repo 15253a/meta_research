@@ -47,6 +47,7 @@ from meta_research.idea_contract import (
 )
 from meta_research.plan_contract import (
     PlanContractError,
+    plan_evidence_uses,
     validate_plan_context_pack,
 )
 from meta_research.owners._sqlite_snapshot import (
@@ -6254,11 +6255,7 @@ class SQLiteAdvancementEngine(
         if bundle_question != accepted_question:
             raise OwnerConflict("reasoning_question_binding_mismatch")
         formal_plan = _formal_plan_binding_from_context(bundle_context)
-        evidence_reuse_set = formal_plan.plan_document.get(
-            "evidence_reuse_set"
-        )
-        if not isinstance(evidence_reuse_set, list):
-            raise OwnerConflict("reasoning_plan_evidence_binding_invalid")
+        evidence_reuse_set = plan_evidence_uses(formal_plan.plan_document)
         if not evidence_reuse_set:
             return ()
         verifier = self._evidence_verifier
@@ -8147,9 +8144,9 @@ class SQLiteAdvancementEngine(
             or accepted is None
             or accepted.formal_plan_ref != formal_plan_ref
             or accepted.formal_plan_receipt != formal_plan_receipt
-            or accepted.plan_document.get("experiment_briefs") != []
+            or accepted.plan_document.get("work_briefs") != []
             or accepted.plan_document.get("bundle_disposition")
-            != "no_new_experiment_required"
+            != "no_new_work_required"
         ):
             raise OwnerConflict("bundle_skip_disposition_invalid")
         self._verify_bundle_formal_plan(request.cycle_ref, accepted)
@@ -10274,14 +10271,9 @@ def _successor_asset_bindings(
     except (KeyError, OwnerConflict) as error:
         raise OwnerConflict("autonomous_successor_asset_binding_invalid") from error
     if entry_stage == BUNDLE_STAGE:
-        answer_contract = (
-            None
-            if accepted_formal_plan is None
-            else accepted_formal_plan.plan_document.get("answer_contract")
-        )
         if (
-            not isinstance(answer_contract, dict)
-            or answer_contract.get("source_idea_set_ref")
+            accepted_formal_plan is None
+            or accepted_formal_plan.plan_document.get("idea_set_ref")
             != accepted_idea_set.outcome_ref
         ):
             raise OwnerConflict("autonomous_successor_asset_binding_invalid")
@@ -10743,9 +10735,7 @@ def _reasoning_context_pack_from_rows(
         if bundle_question != accepted_question:
             raise OwnerConflict("reasoning_question_binding_mismatch")
         formal_plan = _formal_plan_binding_from_context(bundle_context)
-        evidence_reuse_set = formal_plan.plan_document.get("evidence_reuse_set")
-        if not isinstance(evidence_reuse_set, list):
-            raise OwnerConflict("reasoning_plan_evidence_binding_invalid")
+        evidence_reuse_set = plan_evidence_uses(formal_plan.plan_document)
         selected_refs = {
             item.get("evidence_ref")
             for item in evidence_reuse_set
@@ -11448,7 +11438,11 @@ def _formal_plan_binding_from_context(
             formal_plan_ref=str(value["formal_plan_ref"]),
             content_ref=str(value["content_ref"]),
             plan_document_hash=str(value["plan_document_hash"]),
-            answer_contract_hash=str(value["answer_contract_hash"]),
+            answer_contract_hash=(
+                None
+                if value.get("answer_contract_hash") is None
+                else str(value["answer_contract_hash"])
+            ),
             content_receipt=_receipt_from_public(value["content_receipt"]),
             formal_plan_receipt=_receipt_from_public(value["formal_plan_receipt"]),
             stage_commit_ref=str(value["stage_commit_ref"]),

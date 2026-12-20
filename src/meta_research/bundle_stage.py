@@ -346,7 +346,7 @@ class BundleStageWorker:
         accepted_formal_plan = request.accepted_formal_plan
         if accepted_formal_plan is None:
             raise OwnerConflict("bundle_formal_plan_binding_invalid")
-        if accepted_formal_plan.plan_document.get("experiment_briefs") == []:
+        if accepted_formal_plan.plan_document.get("work_briefs") == []:
             if (
                 self._advancement_engine.query_bundle_stage_commit(request.request_ref)
                 is not None
@@ -3985,17 +3985,19 @@ def _accepted_formal_plan_binding_from_public(
                 "formal_plan_ref",
                 "content_ref",
                 "plan_document_hash",
-                "answer_contract_hash",
                 "stage_commit_ref",
             )
         }
-        if any(not isinstance(item, str) or not item for item in refs.values()):
+        ach = value.get("answer_contract_hash")
+        if any(not isinstance(item, str) or not item for item in refs.values()) or (
+            ach is not None and (not isinstance(ach, str) or not ach)
+        ):
             raise TypeError("accepted_formal_plan")
         binding = AcceptedFormalPlanBinding(
             formal_plan_ref=cast(str, refs["formal_plan_ref"]),
             content_ref=cast(str, refs["content_ref"]),
             plan_document_hash=cast(str, refs["plan_document_hash"]),
-            answer_contract_hash=cast(str, refs["answer_contract_hash"]),
+            answer_contract_hash=cast(str | None, ach),
             content_receipt=acceptance_receipt_from_public(
                 value["content_receipt"]
             ),
