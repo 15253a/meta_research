@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Literal
 
 
-# Non-goal in #03: kept False until #09 close_bundle cutover so legacy Bundle
-# does not wedge on system-originated TechnicalBlocker Inbox notices.
-SYSTEM_STOP_INBOX_DISPATCH_ENABLED = False
+# Enabled at #09 close_bundle cutover: strictly proven single-target local faults
+# publish system-originated TechnicalBlocker cards into Bundle Inbox.
+SYSTEM_STOP_INBOX_DISPATCH_ENABLED = True
 
 _UNCONDITIONAL_LOCAL_FAULTS = frozenset(
     {

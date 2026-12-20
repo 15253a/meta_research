@@ -34,7 +34,8 @@ function friendlyError(code: string) {
 }
 function targetStatus(target: BundleTargetProjection, executionStatus?: string) {
   if (!executionStatus && target.blocker) return "等待处理";
-  return ({ admitted: "等待执行", pending: "等待执行", running: "执行中", in_progress: "执行中", committed: "结果已接纳", failed: "执行失败",
+  return ({ admitted: "等待执行", pending: "等待执行", running: "执行中", in_progress: "执行中", committed: "结果已接纳",
+    semantic_barrier: "遇到科学障碍", technical_blocker: "执行遇阻", failed: "执行失败",
     cancelled: "已取消", blocked: "等待处理", queued: "等待执行", ready: "等待执行", succeeded: "已结束",
     completed: "已结束", executed: "已结束", awaiting_acceptance: "已结束，等待接纳", accepting: "等待接纳",
     fenced: "已停止" } as Record<string, string>)[executionStatus ?? target.status] ?? executionStatus ?? target.status;

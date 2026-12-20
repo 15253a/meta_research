@@ -2974,6 +2974,8 @@ function TargetTerminalDialog({
 
   const targetMayStillProduceOutput = ![
     "committed",
+    "semantic_barrier",
+    "technical_blocker",
     "failed",
     "blocked",
     "fenced",

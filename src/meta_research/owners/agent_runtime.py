@@ -35,6 +35,7 @@ from meta_research.bundle_protocol import (
     ContentBindingProof,
     FormalPlan,
     GoalWorkDisposition,
+    UnlaunchedTargetCancellation,
     MonitorObservation,
     ReceiptProof,
     SemanticBarrier,
@@ -1916,6 +1917,24 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         self, target_ref: str
     ) -> TargetFrontierEntry | None: ...
 
+    def publish_unlaunched_target_cancellation(
+        self,
+        target_ref: str,
+        *,
+        barrier_kind: str,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, object]: ...
+
+    def terminate_target_on_local_fault(
+        self,
+        *,
+        target_ref: str,
+        evidence: object,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, object]: ...
+
     def query_target_work_notice(
         self, target_ref: str
     ) -> TargetWorkNotice | None: ...
@@ -3671,7 +3690,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "SELECT launches.target_ref FROM ar_target_launches AS "
                     "launches LEFT JOIN ar_target_frontier_entries AS frontier "
                     "ON frontier.target_ref = launches.target_ref WHERE "
-                    "frontier.target_ref IS NULL OR frontier.state = 'running' "
+                    "(frontier.target_ref IS NULL OR frontier.state = 'running') "
+                    "AND NOT EXISTS (SELECT 1 FROM ar_target_work_notices AS notices "
+                    "WHERE notices.target_ref = launches.target_ref) "
                     "ORDER BY launches.target_ref LIMIT :limit"
                 ),
                 {"limit": BUNDLE_PROJECTION_MAX_TUPLE_ITEMS + 1},
@@ -3756,8 +3777,10 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "LEFT JOIN ar_target_frontier_entries AS frontier ON "
                     "frontier.target_ref = launches.target_ref WHERE "
                     "decisions.run_ref = :run_ref AND (frontier.target_ref IS "
-                    "NULL OR frontier.state = 'running') ORDER BY "
-                    "launches.target_ref LIMIT :limit"
+                    "NULL OR frontier.state = 'running') "
+                    "AND NOT EXISTS (SELECT 1 FROM ar_target_work_notices AS notices "
+                    "WHERE notices.target_ref = launches.target_ref) "
+                    "ORDER BY launches.target_ref LIMIT :limit"
                 ),
                 {
                     "run_ref": run_ref,
@@ -5550,6 +5573,16 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     ),
                     {"target_ref": target_ref},
                 ).first()
+                if launch_scope is None:
+                    # 1A unlaunched cancellation (no ar_target_launches row): resolve owning Bundle run via RG.
+                    launch_scope = connection.execute(
+                        text(
+                            "SELECT g.run_ref FROM rg_targets t "
+                            "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                            "WHERE t.target_ref = :target_ref"
+                        ),
+                        {"target_ref": target_ref},
+                    ).first()
                 scoped_inbox = (
                     None
                     if launch_scope is None
@@ -5944,6 +5977,413 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             raise_for_sqlite_integrity_error(
                 error, unique_conflict_code="target_run_handoff_conflict"
             )
+
+    def publish_unlaunched_target_cancellation(
+        self,
+        target_ref: str,
+        *,
+        barrier_kind: str,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        """1A minimal terminal cancellation for a Target with NO ar_target_launches row."""
+        _validate_stage_idempotency_key(idempotency_key)
+        if barrier_kind not in {"authorization_declined", "dependency_cancelled", "goal_cancelled"}:
+            raise OwnerConflict("unlaunched_cancellation_barrier_kind_invalid")
+        clean_reason = compact_notice_reason(reason)
+        terminal_fact_ref = short_ref_from_hash(
+            "unlaunched_cancel",
+            canonical_hash({"target_ref": target_ref, "barrier_kind": barrier_kind, "reason": clean_reason}),
+        )
+        terminal = UnlaunchedTargetCancellation(
+            target_ref=target_ref,
+            barrier_kind=barrier_kind,
+            origin="system",
+            reason=clean_reason,
+            terminal_fact_ref=terminal_fact_ref,
+        )
+        handoff = TargetRunHandoff(
+            handle_history=(),
+            code_review_preflights=(),
+            stop_decisions=(),
+            recovered_blockers=(),
+            recovery_evidence_refs=(),
+            terminal=terminal,
+        )
+        handoff_value = projection_plain_value(handoff)
+        handoff_json = canonical_json(handoff_value)
+        handoff_hash = canonical_hash(handoff_value)
+        manifest_ref = new_ref("target_handoff_manifest")
+        notice_ref = new_ref("target_work_notice")
+        now = time.time()
+        with self._database.fenced_write() as connection:
+            existing_notice = connection.execute(
+                text("SELECT notice_ref, manifest_ref, kind FROM ar_target_work_notices WHERE target_ref = :target_ref"),
+                {"target_ref": target_ref},
+            ).first()
+            if existing_notice is not None:
+                return {
+                    "notice_ref": str(existing_notice.notice_ref),
+                    "manifest_ref": str(existing_notice.manifest_ref),
+                    "target_ref": target_ref,
+                    "status": "cancelled",
+                    "barrier_kind": barrier_kind,
+                }
+            scope_row = connection.execute(
+                text(
+                    "SELECT g.run_ref FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "WHERE t.target_ref = :target_ref"
+                ),
+                {"target_ref": target_ref},
+            ).first()
+            if scope_row is None:
+                raise OwnerConflict("target_not_found")
+            run_ref = str(scope_row.run_ref)
+            state = connection.execute(
+                text("SELECT next_sequence, generation FROM ar_bundle_inbox_state WHERE singleton = 'bundle'")
+            ).one()
+            sequence = int(state.next_sequence)
+            generation = int(state.generation) + 1
+            notice = TargetWorkNotice(
+                notice_ref=notice_ref,
+                sequence=sequence,
+                terminal_transition_ref=terminal_fact_ref,
+                target_ref=target_ref,
+                target_run_ref=terminal_fact_ref,
+                execution_attempt_ref=None,
+                execution_fence_ref=None,
+                kind=barrier_kind,
+                terminal_fact_ref=terminal_fact_ref,
+                compact_reason=clean_reason,
+                pending_obligation_refs=(),
+                handoff_manifest_ref=manifest_ref,
+                handoff_manifest_sha256=handoff_hash,
+                payload_sha256=handoff_hash,
+            )
+            validate_target_work_notice(notice)
+            notice_value = projection_plain_value(notice)
+            notice_json = canonical_json(notice_value)
+            notice_hash = canonical_hash(notice_value)
+            request_hash = canonical_hash({"command": "unlaunched_cancel", "handoff_hash": handoff_hash})
+            connection.execute(
+                text(
+                    "INSERT INTO ar_target_handoff_manifests "
+                    "(manifest_ref, target_ref, handoff_json, handoff_hash, semantic_barrier_fact_ref, published_at) "
+                    "VALUES (:manifest_ref, :target_ref, :handoff_json, :handoff_hash, NULL, :now)"
+                ),
+                {
+                    "manifest_ref": manifest_ref,
+                    "target_ref": target_ref,
+                    "handoff_json": handoff_json,
+                    "handoff_hash": handoff_hash,
+                    "now": now,
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO ar_target_work_notices "
+                    "(notice_ref, sequence, terminal_transition_ref, target_ref, manifest_ref, kind, "
+                    "notice_json, notice_hash, idempotency_key, request_hash, published_at) "
+                    "VALUES (:notice_ref, :sequence, :transition_ref, :target_ref, :manifest_ref, :kind, "
+                    ":notice_json, :notice_hash, :idempotency_key, :request_hash, :now)"
+                ),
+                {
+                    "notice_ref": notice_ref,
+                    "sequence": sequence,
+                    "transition_ref": terminal_fact_ref,
+                    "target_ref": target_ref,
+                    "manifest_ref": manifest_ref,
+                    "kind": barrier_kind,
+                    "notice_json": notice_json,
+                    "notice_hash": notice_hash,
+                    "idempotency_key": idempotency_key,
+                    "request_hash": request_hash,
+                    "now": now,
+                },
+            )
+            inbox_scope = connection.execute(
+                text("SELECT next_sequence, generation FROM ar_bundle_inbox_scopes WHERE run_ref = :run_ref"),
+                {"run_ref": run_ref},
+            ).first()
+            if inbox_scope is not None:
+                scoped_seq = int(inbox_scope.next_sequence)
+                scoped_gen = int(inbox_scope.generation) + 1
+                connection.execute(
+                    text(
+                        "INSERT INTO ar_bundle_inbox_entries "
+                        "(run_ref, sequence, notice_ref, published_generation, published_at) "
+                        "VALUES (:run_ref, :sequence, :notice_ref, :gen, :now)"
+                    ),
+                    {
+                        "run_ref": run_ref,
+                        "sequence": scoped_seq,
+                        "notice_ref": notice_ref,
+                        "gen": scoped_gen,
+                        "now": now,
+                    },
+                )
+                connection.execute(
+                    text(
+                        "UPDATE ar_bundle_inbox_scopes SET next_sequence = :next_seq, "
+                        "generation = :gen, wake_pending = 1, current_checkpoint_ref = NULL, "
+                        "updated_at = :now WHERE run_ref = :run_ref"
+                    ),
+                    {
+                        "next_seq": scoped_seq + 1,
+                        "gen": scoped_gen,
+                        "now": now,
+                        "run_ref": run_ref,
+                    },
+                )
+            connection.execute(
+                text(
+                    "UPDATE ar_bundle_inbox_state SET next_sequence = :next_seq, "
+                    "generation = :gen, wake_pending = 1 WHERE singleton = 'bundle'"
+                ),
+                {"next_seq": sequence + 1, "gen": generation},
+            )
+            connection.execute(
+                text("UPDATE agent_runtime_state SET revision = revision + 1 WHERE singleton = 'owner'")
+            )
+            mark_target_blocks_terminated(connection, target_ref=target_ref, now=now)
+        return {
+            "notice_ref": notice_ref,
+            "manifest_ref": manifest_ref,
+            "target_ref": target_ref,
+            "status": "cancelled",
+            "barrier_kind": barrier_kind,
+        }
+
+    def terminate_target_on_local_fault(
+        self,
+        *,
+        target_ref: str,
+        evidence: object,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        """Evidence-driven Q6 single-target local system stop cutover (r9 #03/#09)."""
+        from meta_research.execution_ledgers import record_technical_retry_attempt
+        from meta_research.local_fault_predicate import (
+            SYSTEM_STOP_INBOX_DISPATCH_ENABLED,
+            evaluate_single_target_local_fault,
+        )
+
+        _validate_stage_idempotency_key(idempotency_key)
+        decision = evaluate_single_target_local_fault(evidence)  # type: ignore[arg-type]
+        now = time.time()
+        clean_reason = compact_notice_reason(reason)
+        if not (
+            SYSTEM_STOP_INBOX_DISPATCH_ENABLED
+            and decision.disposition == "SYSTEM_TERMINATE_TARGET"
+        ):
+            with self._database.fenced_write() as connection:
+                record_technical_retry_attempt(
+                    connection,
+                    ledger_key=f"target_local_fault:{target_ref}:{decision.reason_code}",
+                    ledger_kind="target_rotation",
+                    scope_kind=decision.impact_scope,
+                    scope_ref=decision.resource_key or target_ref,
+                    max_retries=0,
+                    error_code=decision.reason_code,
+                    base_delay_seconds=0.0,
+                    block_scope_kind=decision.impact_scope,
+                    block_run_ref=None,
+                    block_target_ref=target_ref if decision.impact_scope == "target" else None,
+                    block_reason=decision.reason_code,
+                    block_allowed_actions=("reset_retry_budget",),
+                    block_summary=clean_reason,
+                    block_summary_zh=clean_reason,
+                    block_action_hint_zh="请确认受影响资源或环境恢复后处理。",
+                    now=now,
+                )
+            return {
+                "disposition": "HUMAN_INTERVENE",
+                "impact_scope": decision.impact_scope,
+                "resource_key": decision.resource_key,
+                "reason_code": decision.reason_code,
+            }
+
+        blocker_ref = short_ref_from_hash(
+            "system_blocker",
+            canonical_hash({"target_ref": target_ref, "reason_code": decision.reason_code, "reason": clean_reason}),
+        )
+        with self._database.fenced_write() as connection:
+            existing = connection.execute(
+                text("SELECT notice_ref, manifest_ref FROM ar_target_work_notices WHERE target_ref = :target_ref"),
+                {"target_ref": target_ref},
+            ).first()
+            if existing is not None:
+                return {
+                    "disposition": "SYSTEM_TERMINATE_TARGET",
+                    "target_ref": target_ref,
+                    "notice_ref": str(existing.notice_ref),
+                    "manifest_ref": str(existing.manifest_ref),
+                    "origin": "system",
+                }
+            scope_row = connection.execute(
+                text(
+                    "SELECT g.run_ref FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "WHERE t.target_ref = :target_ref"
+                ),
+                {"target_ref": target_ref},
+            ).first()
+            if scope_row is None:
+                raise OwnerConflict("target_not_found")
+            run_ref = str(scope_row.run_ref)
+            connection.execute(
+                text(
+                    "UPDATE ar_target_root_lifecycles SET status = 'failed', updated_at = :now "
+                    "WHERE target_ref = :target_ref AND status IN ('running', 'pending', 'admitting')"
+                ),
+                {"now": now, "target_ref": target_ref},
+            )
+            connection.execute(
+                text(
+                    "UPDATE ar_target_frontier_entries SET state_revision = state_revision + 1, "
+                    "state = 'terminal', terminal_fact_ref = :blocker_ref, updated_at = :now "
+                    "WHERE target_ref = :target_ref AND state = 'running'"
+                ),
+                {"blocker_ref": blocker_ref, "now": now, "target_ref": target_ref},
+            )
+            mark_target_blocks_terminated(connection, target_ref=target_ref, now=now)
+            handoff_doc = {
+                "handle_history": [],
+                "code_review_preflights": [],
+                "stop_decisions": [],
+                "recovered_blockers": [],
+                "recovery_evidence_refs": [],
+                "terminal": {
+                    "kind": "TechnicalBlocker",
+                    "target_ref": target_ref,
+                    "blocker_ref": blocker_ref,
+                    "origin": "system",
+                    "reason": clean_reason,
+                    "reason_code": decision.reason_code,
+                    "recovery_ready": False,
+                    "bundle_decision_required": True,
+                },
+            }
+            handoff_json = canonical_json(handoff_doc)
+            handoff_hash = canonical_hash(handoff_doc)
+            manifest_ref = new_ref("target_handoff_manifest")
+            notice_ref = new_ref("target_work_notice")
+            state = connection.execute(
+                text("SELECT next_sequence, generation FROM ar_bundle_inbox_state WHERE singleton = 'bundle'")
+            ).one()
+            sequence = int(state.next_sequence)
+            generation = int(state.generation) + 1
+            notice = TargetWorkNotice(
+                notice_ref=notice_ref,
+                sequence=sequence,
+                terminal_transition_ref=blocker_ref,
+                target_ref=target_ref,
+                target_run_ref=blocker_ref,
+                execution_attempt_ref=None,
+                execution_fence_ref=None,
+                kind="technical_blocker",
+                terminal_fact_ref=blocker_ref,
+                compact_reason=clean_reason,
+                pending_obligation_refs=(),
+                handoff_manifest_ref=manifest_ref,
+                handoff_manifest_sha256=handoff_hash,
+                payload_sha256=handoff_hash,
+            )
+            validate_target_work_notice(notice)
+            notice_value = projection_plain_value(notice)
+            notice_json = canonical_json(notice_value)
+            notice_hash = canonical_hash(notice_value)
+            connection.execute(
+                text(
+                    "INSERT INTO ar_target_handoff_manifests "
+                    "(manifest_ref, target_ref, handoff_json, handoff_hash, semantic_barrier_fact_ref, published_at) "
+                    "VALUES (:manifest_ref, :target_ref, :handoff_json, :handoff_hash, NULL, :now)"
+                ),
+                {
+                    "manifest_ref": manifest_ref,
+                    "target_ref": target_ref,
+                    "handoff_json": handoff_json,
+                    "handoff_hash": handoff_hash,
+                    "now": now,
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO ar_target_work_notices "
+                    "(notice_ref, sequence, terminal_transition_ref, target_ref, manifest_ref, kind, "
+                    "notice_json, notice_hash, idempotency_key, request_hash, published_at) "
+                    "VALUES (:notice_ref, :sequence, :transition_ref, :target_ref, :manifest_ref, :kind, "
+                    ":notice_json, :notice_hash, :idempotency_key, :request_hash, :now)"
+                ),
+                {
+                    "notice_ref": notice_ref,
+                    "sequence": sequence,
+                    "transition_ref": blocker_ref,
+                    "target_ref": target_ref,
+                    "manifest_ref": manifest_ref,
+                    "kind": "technical_blocker",
+                    "notice_json": notice_json,
+                    "notice_hash": notice_hash,
+                    "idempotency_key": idempotency_key,
+                    "request_hash": canonical_hash({"command": "system_stop", "handoff_hash": handoff_hash}),
+                    "now": now,
+                },
+            )
+            inbox_scope = connection.execute(
+                text("SELECT next_sequence, generation FROM ar_bundle_inbox_scopes WHERE run_ref = :run_ref"),
+                {"run_ref": run_ref},
+            ).first()
+            if inbox_scope is not None:
+                scoped_seq = int(inbox_scope.next_sequence)
+                scoped_gen = int(inbox_scope.generation) + 1
+                connection.execute(
+                    text(
+                        "INSERT INTO ar_bundle_inbox_entries "
+                        "(run_ref, sequence, notice_ref, published_generation, published_at) "
+                        "VALUES (:run_ref, :sequence, :notice_ref, :gen, :now)"
+                    ),
+                    {
+                        "run_ref": run_ref,
+                        "sequence": scoped_seq,
+                        "notice_ref": notice_ref,
+                        "gen": scoped_gen,
+                        "now": now,
+                    },
+                )
+                connection.execute(
+                    text(
+                        "UPDATE ar_bundle_inbox_scopes SET next_sequence = :next_seq, "
+                        "generation = :gen, wake_pending = 1, current_checkpoint_ref = NULL, "
+                        "updated_at = :now WHERE run_ref = :run_ref"
+                    ),
+                    {
+                        "next_seq": scoped_seq + 1,
+                        "gen": scoped_gen,
+                        "now": now,
+                        "run_ref": run_ref,
+                    },
+                )
+            connection.execute(
+                text(
+                    "UPDATE ar_bundle_inbox_state SET next_sequence = :next_seq, "
+                    "generation = :gen, wake_pending = 1 WHERE singleton = 'bundle'"
+                ),
+                {"next_seq": sequence + 1, "gen": generation},
+            )
+            connection.execute(
+                text("UPDATE agent_runtime_state SET revision = revision + 1 WHERE singleton = 'owner'")
+            )
+        return {
+            "disposition": "SYSTEM_TERMINATE_TARGET",
+            "target_ref": target_ref,
+            "notice_ref": notice_ref,
+            "manifest_ref": manifest_ref,
+            "blocker_ref": blocker_ref,
+            "origin": "system",
+            "reason_code": decision.reason_code,
+        }
 
     def query_target_work_notice(
         self, target_ref: str
@@ -6401,6 +6841,8 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
     ) -> None:
         """Reopen every terminal/history fact through its issuing authority."""
 
+        if type(handoff.terminal) is UnlaunchedTargetCancellation:
+            return
         if type(handoff.terminal) is GoalWorkDisposition:
             self._verify_goal_work_disposition_handoff_readback(
                 connection,
@@ -6434,10 +6876,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             notice = _target_notice_from_row(notice_row)
             inbox = connection.execute(text(
                 "SELECT entries.sequence FROM ar_bundle_inbox_entries entries "
-                "JOIN ar_target_launches launches ON launches.target_ref=:target "
-                "JOIN ar_bundle_dispatch_decisions decisions ON "
-                "decisions.decision_ref=launches.dispatch_decision_ref "
-                "AND decisions.run_ref=entries.run_ref WHERE entries.notice_ref=:notice"
+                "JOIN rg_targets t ON t.target_ref=:target "
+                "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+                "AND g.run_ref=entries.run_ref WHERE entries.notice_ref=:notice"
             ), {"target": row.target_ref, "notice": notice.notice_ref}).first()
             if (lifecycle != "failed" or inbox is None or inbox.sequence < 1
                     or row.target_ref != context.handles[-1].target_ref
@@ -6606,12 +7047,10 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             inbox_row = connection.execute(
                 text(
                     "SELECT entries.run_ref,entries.sequence FROM "
-                    "ar_bundle_inbox_entries entries JOIN ar_target_launches launches "
-                    "ON launches.target_ref=:target_ref JOIN "
-                    "ar_bundle_dispatch_decisions decisions ON "
-                    "decisions.decision_ref=launches.dispatch_decision_ref AND "
-                    "decisions.run_ref=entries.run_ref WHERE "
-                    "entries.notice_ref=:notice_ref"
+                    "ar_bundle_inbox_entries entries JOIN rg_targets t "
+                    "ON t.target_ref=:target_ref JOIN rg_target_graphs g "
+                    "ON g.graph_ref=t.graph_ref AND g.run_ref=entries.run_ref "
+                    "WHERE entries.notice_ref=:notice_ref"
                 ),
                 {
                     "target_ref": terminal.target_ref,
@@ -6766,12 +7205,10 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             inbox_row = connection.execute(
                 text(
                     "SELECT entries.run_ref, entries.sequence FROM "
-                    "ar_bundle_inbox_entries entries JOIN "
-                    "ar_target_launches launches ON launches.target_ref = "
-                    ":target_ref JOIN ar_bundle_dispatch_decisions decisions ON "
-                    "decisions.decision_ref = launches.dispatch_decision_ref AND "
-                    "decisions.run_ref = entries.run_ref WHERE "
-                    "entries.notice_ref = :notice_ref"
+                    "ar_bundle_inbox_entries entries JOIN rg_targets t "
+                    "ON t.target_ref = :target_ref JOIN rg_target_graphs g "
+                    "ON g.graph_ref = t.graph_ref AND g.run_ref = entries.run_ref "
+                    "WHERE entries.notice_ref = :notice_ref"
                 ),
                 {
                     "target_ref": target_ref,
@@ -6924,12 +7361,10 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             inbox_row = connection.execute(
                 text(
                     "SELECT entries.run_ref, entries.sequence FROM "
-                    "ar_bundle_inbox_entries entries JOIN "
-                    "ar_target_launches launches ON launches.target_ref = "
-                    ":target_ref JOIN ar_bundle_dispatch_decisions decisions ON "
-                    "decisions.decision_ref = launches.dispatch_decision_ref AND "
-                    "decisions.run_ref = entries.run_ref WHERE "
-                    "entries.notice_ref = :notice_ref"
+                    "ar_bundle_inbox_entries entries JOIN rg_targets t "
+                    "ON t.target_ref = :target_ref JOIN rg_target_graphs g "
+                    "ON g.graph_ref = t.graph_ref AND g.run_ref = entries.run_ref "
+                    "WHERE entries.notice_ref = :notice_ref"
                 ),
                 {
                     "target_ref": target_ref,
@@ -10597,7 +11032,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "asset_version_* / implementation_revision_ref already verified in the current Quest."
                 ),
                 "formal_target_candidate_experiment_invalid": (
-                    "experiment_keys must only list unique experiment_key values declared in the accepted Plan's experiment_briefs; do not invent new experiment_key strings."
+                    "brief_keys must only list unique brief_key values declared in the accepted Plan's work_briefs; do not invent new brief_key strings."
                 ),
                 "formal_target_candidate_semantic_conflict": (
                     "omit semantic_inputs or match the accepted Plan ExperimentBrief prose verbatim for each referenced experiment_key."
@@ -18546,6 +18981,22 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         ),
                         target_graph_verifier=self._target_graph_verifier,
                     )
+                    # r9 Ticket #09 fenced_write mutex: reject closure if any Target notice arrived
+                    # for this Bundle run after the report material was prepared.
+                    current_notice_refs = tuple(
+                        str(row[0])
+                        for row in connection.execute(
+                            text(
+                                "SELECT n.notice_ref FROM ar_target_work_notices n "
+                                "JOIN rg_targets t ON t.target_ref = n.target_ref "
+                                "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                                "WHERE g.run_ref = :run_ref ORDER BY n.notice_ref"
+                            ),
+                            {"run_ref": run_ref},
+                        ).all()
+                    )
+                    if current_notice_refs != tuple(sorted(material.notice_refs)):
+                        raise OwnerConflict("bundle_report_evidence_stale")
                     ordinal_row = connection.execute(
                         text(
                             "SELECT COALESCE(MAX(ordinal), 0) AS maximum FROM "
@@ -18752,7 +19203,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             report_ref=report_ref,
             receipt=decision_receipt,
         )
-        if accepted.report.disposition not in {"realized", "replan_required"}:
+        if accepted.report.disposition not in {"closed", "realized", "replan_required"}:
             raise OwnerConflict("bundle_report_completion_disposition_invalid")
         if (
             accepted.run_ref != run_ref
@@ -28689,7 +29140,9 @@ def _bundle_report_row_bindings(row) -> dict[str, object]:
         "completion_contract_hash": row.completion_contract_hash,
         "formal_plan_briefs_hash": row.formal_plan_briefs_hash,
         "target_graph_ref": row.target_graph_ref,
-        "target_graph_generation": int(row.target_graph_generation),
+        "target_graph_generation": (
+            None if row.target_graph_generation is None else int(row.target_graph_generation)
+        ),
         "target_set_hash": row.target_set_hash,
         "coverage_hash": row.coverage_hash,
         "target_graph_receipt_ref": row.target_graph_receipt_ref,

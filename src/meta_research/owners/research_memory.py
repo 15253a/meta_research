@@ -429,6 +429,7 @@ class AssetExportDescription:
     byte_count: int
     directories: tuple[str, ...]
     entries: tuple[AssetExportEntry, ...]
+    linked_local_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1515,6 +1516,16 @@ class SQLiteResearchMemoryReceiptVerifier:
             )
         if manifest["kind"] == "file" and len(manifest["entries"]) != 1:
             raise OwnerConflict("asset_manifest_invalid")
+        linked_local_path = next(
+            (
+                str(custody.source_locator)
+                for custody in custodies
+                if custody.custody_mode == "linked_local"
+                and isinstance(custody.source_locator, str)
+                and custody.source_locator.strip()
+            ),
+            None,
+        )
         description = AssetExportDescription(
             memory_ref=memory_ref,
             file_name=(
@@ -1535,6 +1546,7 @@ class SQLiteResearchMemoryReceiptVerifier:
                 )
                 for entry in manifest["entries"]
             ),
+            linked_local_path=linked_local_path,
         )
         return description, row, custodies, manifest
 

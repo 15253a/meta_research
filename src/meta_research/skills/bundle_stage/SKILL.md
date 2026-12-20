@@ -10,9 +10,9 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 ## 1. 角色、输入与输出 Union
 
 首轮收 FormalPlan、`selected_evidence_bindings`、Question、Goal、inbox 与 `rg_overview`；后续收 `frontier`、在途状态与已结算结果。按回合输出：
-- **首轮 (`primary`)**：`{"provider_output": {"target_plan": {"initial_strategy_update": ...}}}` 或 `{"provider_output": {"replan_required": {"rationale": "...", "replan_basis": {...}}}}`。
-- **调度 (`dispatch`)**：`{"action": "dispatch" | "wait" | "replan_required" | "revise_strategy", "selected_target_refs": [...], "replan_basis": ... | null, "rationale": "..."}`。
-- **批次 (`target-batch`)**：`{"action": "propose_targets" | "complete_bundle" | "replan_required", "strategy_update": ... | null, "replan_basis": ... | null, "rationale": "..."}`。结算并看完完整指标/笔记后用 `complete_bundle`（`strategy_update=null`、`replan_basis=null`，`rationale` 写清结论，门后映射 `strategy_complete=true`）封口。
+- **首轮 (`primary`)**：输出 `propose_targets`（首批 8 键 `TargetSpec` 列表：`label / brief_keys[] / depends_on[] / input_refs[] / reference_baseline_refs[] / risk_class / evaluation_protocol / guidance`；`input_refs[]` 接纳单层 `dataset_*`、`environment_*`、`asset_version_*`、`target_commit_*`、`M1/M2`、`content_selection_<12b36>`，已移除 `routes[]` 与旧版双层快照字段）或 `close_bundle`（支持零派单收口：`brief_reports[]`、`rationale`、`escalation` 默认 `null`）。
+- **调度 (`dispatch`)**：`risk_class="normal"` 且输入就绪的前沿 Target 由系统确定性启动；仅未授权 `high` 风险或 `launch_input_errors` 唤起去噪 `dispatch`（`action`: `"dispatch" | "wait" | "replan_required" | "revise_strategy"`）。
+- **批次 (`target-batch`)**：统一为两动作 **`propose_targets`**（追加 8 键 Target）或 **`close_bundle`**（合并原 `complete_bundle` 与 `replan_required`，产出 6 字段 `BundleReport`：`bundle_report_ref`、`formal_plan_ref`、`target_outcomes` 无 12 条截断、`brief_reports[{brief_key, execution, note}]`、`notes`、`escalation` 必填默认 `null`），唯一去向为 Reasoning。
 
 领域 JSON 不得为 `{}`，且仅禁 5 个系统路由键（`adapter_kind`/`container_image`/`execution_payload`/`provider_registry`/`runtime_binding`；详表见[Bundle 契约](references/contract.md)）。
 
@@ -33,11 +33,11 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 
 ## 4. 关键路由与输出合同直链
 
-Union 速查：`target_plan | replan_required` / `dispatch | wait | replan_required | revise_strategy` / `propose_targets | complete_bundle | replan_required`。
-`risk_class`、`measurement_contract`、`SemanticBarrier` 与 `gate-c` 正例见[Bundle 契约](references/contract.md)；滚动操作与冻结不兼容求助见[Owner 操作](references/owner-operations.md)。
+Union 速查：`propose_targets | close_bundle`（6 字段 `BundleReport`，零派单可结案，唯一去向 Reasoning）。
+8 键 `TargetSpec`、`risk_class`、`brief_reports`、`SemanticBarrier` 与 `gate-c` 正例见[Bundle 契约](references/contract.md)；滚动操作与 Q3-slim 授权见[Owner 操作](references/owner-operations.md)。
 
 ## 5. 死锁红线与共享参考指针
 
-- **求助红线**：已启动 Target 受阻由原根求助，Bundle 继续 ready 工作；未启动的 `risk_class="high"` Target 若 `dispatch_allowed=false`，按 `human_request_command.arguments` **原样**调 `human_request.open`（同时正常派发其余 ready Target，否则 `wait`）。整体受阻调 `human_request.open` 后**立即交回等待**；未知结果调 `effects.reconcile`。
+- **求助与授权红线（Q3-slim）**：已启动 Target 受阻由原根求助，单工位局部故障耗尽由系统发 `barrier.origin="system"` 的 `technical_blocker` 卡入 Bundle Inbox（不锁死 `blocked`）；未启动的 `risk_class="high"` Target 仅传 `{request_kind: "capability_authorization", target_ref, reason?, effect_id?}` 调 `human_request.open`（缺省 `effect_id='cap-auth:{target_ref}'`，`effects.reconcile` 支持按 `target_ref` 定位），正授权按 `(quest_ref, target_ref, target_spec_hash)` 跨换代承接；人类拒绝仅永久阻止该 `target_ref` 并落 `cancelled/authorization_declined` 卡入 Inbox，由 Bundle 自主决定改派安全 `normal` 替代、求助或带缺口 `close_bundle`。查看障碍详情可直接调 `research_memory.content.read({"source_ref": handoff_manifest_ref})`（7 键业务白名单；起跑前无执行无产物取消无 reader）。
 - **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；Bundle 重点看 `Dataset`、`Environment`、`Baseline` 与 `Human Interact`。
 - **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

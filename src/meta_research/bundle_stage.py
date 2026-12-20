@@ -31,6 +31,7 @@ from meta_research.bundle_protocol import (
     SemanticBarrier,
     TechnicalBlocker,
     TargetFrontierEntry,
+    UnlaunchedTargetCancellation,
     projection_plain_value,
 )
 from meta_research.bundle_skill import (
@@ -877,6 +878,8 @@ class BundleStageWorker:
             is None
             and self._agent_runtime.query_admitted_target_launch(target.target_ref)
             is None
+            and self._agent_runtime.query_target_work_notice(target.target_ref)
+            is None
         )
         authorizations: dict[str, TargetLaunchAuthorization] = {}
         for target in frontier:
@@ -1255,8 +1258,11 @@ class BundleStageWorker:
                         notice.handoff_manifest_ref
                     )
                     if (
-                        type(handoff.terminal) is GoalWorkDisposition
-                        and handoff.terminal.disposition == "not_started"
+                        type(handoff.terminal) is UnlaunchedTargetCancellation
+                        or (
+                            type(handoff.terminal) is GoalWorkDisposition
+                            and handoff.terminal.disposition == "not_started"
+                        )
                     ):
                         barrier_roots.add(tref)
                         terminals.append(handoff.terminal)
@@ -1510,8 +1516,11 @@ class BundleStageWorker:
                         notice.handoff_manifest_ref
                     )
                     if (
-                        type(handoff.terminal) is GoalWorkDisposition
-                        and handoff.terminal.disposition == "not_started"
+                        type(handoff.terminal) is UnlaunchedTargetCancellation
+                        or (
+                            type(handoff.terminal) is GoalWorkDisposition
+                            and handoff.terminal.disposition == "not_started"
+                        )
                     ):
                         handoff_manifest_refs.append(
                             (target.target_ref, notice.handoff_manifest_ref)
@@ -1541,11 +1550,10 @@ class BundleStageWorker:
                 TechnicalBlocker,
                 SemanticBarrier,
                 GoalWorkDisposition,
+                UnlaunchedTargetCancellation,
             }:
                 barrier_roots.add(tref)
 
-        if any(type(terminal) is TechnicalBlocker for terminal in terminals):
-            return "blocked"
         by_ref = {target.target_ref: target for target in graph.targets}
 
         def _has_barrier_ancestor(
@@ -1589,7 +1597,7 @@ class BundleStageWorker:
         """Mechanically map one accepted report to its next Owner boundary."""
 
         disposition = accepted.report.disposition
-        if disposition in {"realized", "replan_required"}:
+        if disposition in {"closed", "realized", "replan_required"}:
             # A semantic barrier closes this Bundle with its unmet frozen
             # obligations intact.  Reasoning decides the successor Cycle.
             completion = run.completion
@@ -1719,6 +1727,16 @@ class BundleStageWorker:
                 and isinstance(response.get("response_ref"), str)
             )
             if declined:
+                decline_note = next(
+                    (
+                        str(response.get("note") or "").strip()
+                        for response in responses
+                        if response.get("response_ref") in declined
+                        and isinstance(response.get("note"), str)
+                        and str(response.get("note")).strip()
+                    ),
+                    "High-risk authorization declined by human.",
+                )
                 self._agent_runtime.evaluate_human_request(
                     cast(str, request["request_ref"]),
                     response_refs=declined,
@@ -1729,7 +1747,18 @@ class BundleStageWorker:
                         "target-human-decline", target.target_ref
                     ),
                 )
-                self._observation = BundleObservation("waiting", "target_high_risk_authorization_declined")
+                # Q3-slim 1A: cancel ONLY this declined target_ref into Bundle Inbox
+                # (no ar_target_launches row fabricated), and settle dependent unlaunched targets.
+                self._agent_runtime.publish_unlaunched_target_cancellation(
+                    target.target_ref,
+                    barrier_kind="authorization_declined",
+                    reason=decline_note,
+                    idempotency_key=_operation_key(
+                        "target-auth-declined-cancel", target.target_ref
+                    ),
+                )
+                self._cancel_unlaunched_dependents(graph, target.target_ref)
+                self._observation = BundleObservation("ready", "target_high_risk_authorization_declined")
                 return None, True
             authorization_ref = self._target_authorization_receipt(
                 request, requirement
@@ -1827,28 +1856,52 @@ class BundleStageWorker:
         requirement: dict[str, object],
         run: BundleStageRun | None,
     ) -> dict[str, object] | None:
-        assertions = [assertion]
-        if run is not None:
-            assertions.append(_root_target_authorization_assertion(run, assertion))
-        matches = [
-            request
-            for request in self._agent_runtime.query_human_requests(
-                quest_ref=quest_ref, include_history=True
-            )
-            if request.get("kind") == "capability_authorization"
-            and request.get("issuer") == "agent_runtime"
-            and (
-                target_execution_technical_binding(cast(dict[str, object], request["target_assertion"]))
-                if isinstance(request.get("target_assertion"), dict)
-                else request.get("target_assertion")
-            ) in assertions
-            and request.get("required_authorization") == requirement
-            and request.get("obligation") == _TARGET_AUTHORIZATION_OBLIGATION
-            and request.get("business_purpose") == _TARGET_AUTHORIZATION_PURPOSE
-            and request.get("acceptance_conditions")
-            == list(_TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS)
-            and request.get("current") is True
-        ]
+        target_condition = (
+            assertion.get("condition")
+            if isinstance(assertion.get("condition"), dict)
+            else assertion
+        )
+        expected_target_ref = target_condition.get("target_ref")
+        expected_spec_hash = target_condition.get("target_spec_hash")
+        matches = []
+        for request in self._agent_runtime.query_human_requests(
+            quest_ref=quest_ref, include_history=True
+        ):
+            if (
+                request.get("kind") != "capability_authorization"
+                or request.get("issuer") != "agent_runtime"
+                or request.get("current") is not True
+            ):
+                continue
+            req_auth = request.get("required_authorization")
+            req_scope = req_auth.get("scope") if isinstance(req_auth, dict) else None
+            if (
+                isinstance(req_scope, dict)
+                and req_scope.get("authorization_mode") == "single_target"
+                and req_scope.get("quest_ref") == quest_ref
+                and req_scope.get("target_ref") == expected_target_ref
+                and req_scope.get("target_spec_hash") == expected_spec_hash
+            ):
+                # Logical business key match (quest_ref, target_ref, target_spec_hash):
+                # intentionally decouples volatile attempt_ref/fence_ref/waiter_generation
+                # so technical rotations inherit valid approvals without re-prompting.
+                matches.append(request)
+                continue
+            if (
+                request.get("required_authorization") == requirement
+                and request.get("obligation") == _TARGET_AUTHORIZATION_OBLIGATION
+                and request.get("business_purpose") == _TARGET_AUTHORIZATION_PURPOSE
+                and request.get("acceptance_conditions")
+                == list(_TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS)
+            ):
+                raw_target = request.get("target_assertion")
+                bound = (
+                    target_execution_technical_binding(cast(dict[str, object], raw_target))
+                    if isinstance(raw_target, dict)
+                    else raw_target
+                )
+                if bound == assertion:
+                    matches.append(request)
         if len(matches) > 1:
             raise OwnerConflict("target_human_request_conflict")
         return matches[0] if matches else None
@@ -1861,35 +1914,72 @@ class BundleStageWorker:
         assertion: dict[str, object],
         run: BundleStageRun,
     ) -> dict[str, object] | None:
-        request_assertion = request.get("target_assertion")
-        if request_assertion == assertion:
-            waiter_ref = target.target_ref
-            generation = 1
-        elif isinstance(request_assertion, dict) and target_execution_technical_binding(
-            request_assertion
-        ) == _root_target_authorization_assertion(run, assertion):
-            waiter_ref = f"root_run:{run.run_ref}"
-            generation = run.attempt_generation
-        else:
-            return None
         waiters_value = request.get("direct_waiters")
         if not isinstance(waiters_value, list) or any(
             not isinstance(item, dict) for item in waiters_value
         ):
             return None
         waiters = cast(list[dict[str, object]], waiters_value)
-        matching = [
-            item
-            for item in waiters
-            if item.get("waiter_ref") == waiter_ref
-            and item.get("generation") == generation
-            and item.get("target_assertion") == request_assertion
-            and item.get("wait_scope") == "local"
-            and item.get("other_blockers") == []
-        ]
+        req_auth = request.get("required_authorization")
+        req_scope = req_auth.get("scope") if isinstance(req_auth, dict) else None
+        is_logical_target_auth = (
+            isinstance(req_scope, dict)
+            and req_scope.get("authorization_mode") == "single_target"
+            and req_scope.get("target_ref") == target.target_ref
+        )
+        matching = []
+        for item in waiters:
+            if item.get("wait_scope") != "local" or item.get("other_blockers") != []:
+                continue
+            if is_logical_target_auth and item.get("waiter_ref") in {
+                target.target_ref,
+                f"root_run:{run.run_ref}",
+            }:
+                matching.append(item)
+                continue
+            request_assertion = request.get("target_assertion")
+            if request_assertion == assertion and item.get("waiter_ref") == target.target_ref and item.get("generation") == 1:
+                matching.append(item)
+            elif (
+                isinstance(request_assertion, dict)
+                and target_execution_technical_binding(request_assertion)
+                == _root_target_authorization_assertion(run, assertion)
+                and item.get("waiter_ref") == f"root_run:{run.run_ref}"
+                and item.get("generation") == run.attempt_generation
+            ):
+                matching.append(item)
         if len(matching) > 1:
             raise OwnerConflict("target_human_waiter_conflict")
         return matching[0] if matching else None
+
+    def _cancel_unlaunched_dependents(
+        self, graph: AcceptedTargetGraph, root_target_ref: str
+    ) -> None:
+        """Cascade 1A dependency_cancelled to unlaunched descendants without ar_target_launches."""
+        queue = [root_target_ref]
+        visited: set[str] = {root_target_ref}
+        while queue:
+            current = queue.pop(0)
+            for candidate in graph.targets:
+                if candidate.target_ref in visited:
+                    continue
+                if current not in getattr(candidate, "dependency_refs", ()):
+                    continue
+                visited.add(candidate.target_ref)
+                if (
+                    self._agent_runtime.query_target_frontier_entry(candidate.target_ref) is None
+                    and self._agent_runtime.query_admitted_target_launch(candidate.target_ref) is None
+                    and self._agent_runtime.query_target_work_notice(candidate.target_ref) is None
+                ):
+                    self._agent_runtime.publish_unlaunched_target_cancellation(
+                        candidate.target_ref,
+                        barrier_kind="dependency_cancelled",
+                        reason=f"Cancelled because upstream Target {current} did not start.",
+                        idempotency_key=_operation_key(
+                            "target-dep-cancel", candidate.target_ref, current
+                        ),
+                    )
+                    queue.append(candidate.target_ref)
 
     def _target_authorization_receipt(
         self, request: dict[str, object], requirement: dict[str, object]

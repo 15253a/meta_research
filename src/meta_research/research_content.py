@@ -450,6 +450,13 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 "evidence_basis": record["evidence_basis"],
                 "citation_source": citation_source,
             }
+    if isinstance(source_ref, str) and source_ref.startswith("target_handoff_manifest_"):
+        return _read_target_handoff_manifest_page(
+            memory,
+            quest_ref=quest_ref,
+            manifest_ref=source_ref,
+            version_ref=version_ref,
+        )
     if version_ref is None:
         with memory._database.read_snapshot() as connection:
             commit_row = connection.execute(
@@ -1400,3 +1407,152 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
     return (*operations, *asset_lifecycle_operations(
         research_graph, research_memory, agent_runtime, target_run_agent, human_collaboration
     ))
+
+
+# ---------------------------------------------------------------------------
+# r9 Ticket #09: target_handoff_manifest_* 7-key business whitelist reader
+# ---------------------------------------------------------------------------
+
+_HANDOFF_BUSINESS_WHITELIST = frozenset(
+    {
+        "target_ref",
+        "status",
+        "barrier",
+        "attempted_work",
+        "required_changes",
+        "evidence_refs",
+        "artifact_readers",
+    }
+)
+
+
+def _strip_hex64_fields(value: object) -> object:
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and (
+                key.endswith("_hash")
+                or key.endswith("_sha256")
+                or key in {"handle_history", "workspace_ref", "fence_ref", "recovered_blockers", "target_run_ref", "attempt_ref"}
+            ):
+                continue
+            if isinstance(item, str) and len(item) == 64 and all(c in "0123456789abcdef" for c in item):
+                continue
+            cleaned[key] = _strip_hex64_fields(item)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_hex64_fields(item) for item in value]
+    return value
+
+
+def _project_target_handoff_manifest_business_view(
+    *,
+    target_ref: str,
+    handoff: dict[str, object],
+) -> dict[str, object]:
+    """Project an AR TargetRunHandoff dict into the strict 7-key r9 #09 business whitelist.
+
+    Strictly strips handle_history, workspace_ref, fence_ref, recovered_blockers,
+    and all 64-hex hashes.
+    """
+    terminal = handoff.get("terminal") if isinstance(handoff.get("terminal"), dict) else {}
+    tkind = str(terminal.get("kind") or "")
+    status = "cancelled"
+    barrier: dict[str, object] | None = None
+    if tkind == "SemanticBarrier" or "route_dispositions" in terminal:
+        status = "semantic_barrier"
+        barrier = {
+            "kind": "semantic_barrier",
+            "origin": "agent",
+            "reason": str(terminal.get("reason") or "semantic_barrier"),
+        }
+    elif tkind == "TechnicalBlocker" or "blocker_ref" in terminal:
+        status = "technical_blocker"
+        barrier = {
+            "kind": "technical_blocker",
+            "origin": str(terminal.get("origin") or "system"),
+            "reason": str(terminal.get("reason") or "technical_blocker"),
+        }
+    elif tkind == "GoalWorkDisposition" or "goal_work_intent_ref" in terminal:
+        status = "cancelled"
+        barrier = {
+            "kind": "goal_cancelled",
+            "origin": "system",
+            "reason": str(terminal.get("reason") or "goal_cancelled"),
+        }
+    elif terminal.get("barrier_kind") in {"authorization_declined", "dependency_cancelled", "goal_cancelled"}:
+        status = "cancelled"
+        barrier = {
+            "kind": str(terminal["barrier_kind"]),
+            "origin": str(terminal.get("origin") or "system"),
+            "reason": str(terminal.get("reason") or terminal["barrier_kind"]),
+        }
+    elif tkind == "AcceptedMeasurementClosure" or "target_commit_ref" in terminal:
+        status = "committed"
+        barrier = None
+    else:
+        status = "cancelled"
+        barrier = {
+            "kind": str(terminal.get("barrier_kind") or "goal_cancelled"),
+            "origin": str(terminal.get("origin") or "system"),
+            "reason": str(terminal.get("reason") or "cancelled"),
+        }
+
+    result: dict[str, object] = {
+        "target_ref": target_ref,
+        "status": status,
+        "barrier": barrier,
+    }
+    attempted_work = terminal.get("attempted_work")
+    if isinstance(attempted_work, str) and attempted_work.strip():
+        result["attempted_work"] = attempted_work.strip()
+    required_changes = terminal.get("required_changes")
+    if isinstance(required_changes, list) and required_changes:
+        result["required_changes"] = [str(x) for x in required_changes if isinstance(x, str) and x]
+    evidence_refs = terminal.get("evidence_refs")
+    if isinstance(evidence_refs, list) and evidence_refs:
+        result["evidence_refs"] = [str(x) for x in evidence_refs if isinstance(x, str) and x]
+    artifact_readers = terminal.get("artifact_readers")
+    if isinstance(artifact_readers, list) and artifact_readers:
+        result["artifact_readers"] = _strip_hex64_fields(artifact_readers)
+
+    return {k: v for k, v in result.items() if k in _HANDOFF_BUSINESS_WHITELIST}
+
+
+def _read_target_handoff_manifest_page(
+    memory,
+    *,
+    quest_ref: str,
+    manifest_ref: str,
+    version_ref: str | None = None,
+) -> dict[str, object]:
+    with memory._database.read_snapshot() as connection:
+        row = connection.execute(
+            text(
+                "SELECT m.manifest_ref, m.target_ref, m.handoff_json "
+                "FROM ar_target_handoff_manifests m "
+                "JOIN rg_targets t ON t.target_ref = m.target_ref "
+                "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                "WHERE m.manifest_ref = :manifest_ref AND g.quest_ref = :quest_ref"
+            ),
+            {"manifest_ref": manifest_ref, "quest_ref": quest_ref},
+        ).first()
+    if row is None:
+        raise OwnerConflict("content_source_unbound")
+    try:
+        handoff = json.loads(str(row.handoff_json))
+    except (TypeError, ValueError) as error:
+        raise OwnerConflict("content_unavailable") from error
+    if not isinstance(handoff, dict):
+        raise OwnerConflict("content_unavailable")
+    projected = _project_target_handoff_manifest_business_view(
+        target_ref=str(row.target_ref),
+        handoff=handoff,
+    )
+    page = exact_page(projected, version_token=manifest_ref)
+    page.pop("content_hash", None)
+    return {
+        **page,
+        "source_ref": manifest_ref,
+        **({"version_ref": version_ref} if version_ref is not None else {}),
+    }

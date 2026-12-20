@@ -2723,21 +2723,27 @@ class SQLiteTargetRunGraphAuthority:
             "goal_revision_ref": goal_revision_ref,
             "quest_goal_revision": quest_goal_revision,
             "question_content_ref": question_binding["content_ref"],
-            "question_content_hash": question_binding["content_hash"],
             "question": question, "formal_plan_ref": source.formal_plan_ref,
-            "plan_document_hash": source.plan_document_hash,
             "obligations": obligations, "work_briefs": selected_briefs,
             "plan_notes": plan.get("notes", ""), "bundle_notes": notes,
-            "bundle_notes_source_ref": notes_ref, "bundle_notes_source_hash": notes_hash,
-            "bundle_notes_text_hash": hashlib.sha256(notes.encode("utf-8")).hexdigest(),
+            "bundle_notes_source_ref": notes_ref,
             "selection_boundary": "Only the listed obligations and Briefs belong to this Target; the wider Question and Quest remain research context.",
         }
         from meta_research.human_research_context import human_research_reader
         result["human_guidance_reader"] = human_research_reader()
-        result["formal_human_guidance_reader"] = {"operation": "human_guidance.read"}
+        result["formal_human_guidance_reader"] = {
+            "operation_id": "human_guidance.read",
+            "arguments": {},
+        }
         result["research_notes_reader"] = {
-            "operation": "research_memory.research_notes.read", "source": "research_notes",
-            "path": [], "offset": 0, "limit": 8192, "index_offset": 0,
+            "operation_id": "research_memory.research_notes.read",
+            "arguments": {
+                "source": "research_notes",
+                "path": [],
+                "offset": 0,
+                "limit": 8192,
+                "index_offset": 0,
+            },
         }
         raw_ref_baselines = spec.get("reference_baseline_refs")
         if isinstance(raw_ref_baselines, list) and raw_ref_baselines:
@@ -4894,6 +4900,27 @@ class SQLiteTargetRunAgentAuthority:
                     raise OwnerConflict("target_run_input_asset_proof_invalid")
                 description = self._memory.describe_selection(asset, proof.selection_path)
                 file_name = description.file_name
+            linked_local_path = getattr(description, "linked_local_path", None)
+            if selection_ref is None and isinstance(linked_local_path, str) and linked_local_path.strip():
+                # r9 Ticket #09 zero-copy passthrough for RM linked_local assets (no cache copy).
+                access_path = linked_local_path.strip()
+                if not Path(access_path).exists():
+                    raise OwnerConflict("target_input_asset_unavailable")
+                entries.append(
+                    {
+                        "kind": "direct_asset_passthrough",
+                        **({"source_refs": list(sources[asset.asset_ref])}
+                           if asset.asset_ref in sources else {}),
+                        "access_path": access_path,
+                        "read_only": True,
+                        "asset_ref": asset.asset_ref,
+                        "version_ref": asset.version_ref,
+                        "byte_count": description.byte_count,
+                        "artifact_kind": description.kind,
+                        "media_type": description.media_type,
+                    }
+                )
+                continue
             suffix = ("" if description.kind == "directory"
                       else _safe_input_suffix(file_name))
             relative_path = (

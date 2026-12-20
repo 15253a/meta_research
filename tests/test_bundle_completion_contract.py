@@ -444,30 +444,18 @@ def test_active_pending_or_unknown_work_cannot_be_overtaken(
         )
 
 
-def test_blocker_cannot_be_overtaken_by_realized_or_replan() -> None:
+def test_blocker_does_not_force_blocked_deadlock_in_r9_t09() -> None:
     request, realized_plan = _plan({"experiment-a": ("cell-a",)})
     closure = _closure("target-a", ("experiment-a",), "cell-a")
-    with pytest.raises(BundleProtocolError, match="cannot be overtaken"):
-        _build_report(
-            "realized",
-            request,
-            realized_plan,
-            {closure.target_ref: closure},
-            blocker_refs=("blocker-a",),
-        )
-
-    replan_request, replan_plan = _plan(
-        {"experiment-a": ("cell-a",), "experiment-b": ("cell-b",)}
+    report = _build_report(
+        "closed",
+        request,
+        realized_plan,
+        {closure.target_ref: closure},
+        blocker_refs=("blocker-a",),
     )
-    with pytest.raises(BundleProtocolError, match="cannot be overtaken"):
-        _build_report(
-            "replan_required",
-            replan_request,
-            replan_plan,
-            {closure.target_ref: closure},
-            blocker_refs=("blocker-b",),
-            semantic_change_required=("formal-plan-change",),
-        )
+    assert report.disposition == "closed"
+    assert report.blocker_refs == ("blocker-a",)
 
 
 def test_replan_report_preserves_realized_partial_and_remaining_keys() -> None:

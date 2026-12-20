@@ -59,8 +59,12 @@ def test_unresolved_prior_result_requires_reconciliation(tmp_path):
 
 def test_different_native_or_plan_cannot_supply_basis(tmp_path):
     adapter, _, request, _ = _previous(tmp_path)
-    for changed in (replace(request, native_session_ref="foreign"),
-                    replace(request, plan_document={**request.plan_document, "notes": "changed"})):
+    # r9 Ticket #09 (P0-A1): foreign native_session_ref or different formal_plan_ref must fail;
+    # plan_document body drift (e.g. notes) no longer triggers deep-equality identity conflicts.
+    for changed in (
+        replace(request, native_session_ref="foreign"),
+        replace(request, formal_plan_ref="formal_plan_foreign"),
+    ):
         with pytest.raises(IdeaSkillUnavailable, match="codex_operation_identity_conflict"):
             verified_batch_delivery_baseline(adapter, replace(changed, base_generation=1))
 

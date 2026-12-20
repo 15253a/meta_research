@@ -2060,3 +2060,167 @@ def _positive_int(value: object, name: str) -> int:
     if result < 1:
         raise BundleTargetContractError(f"{name}_invalid")
     return result
+
+
+# ---------------------------------------------------------------------------
+# r9 Ticket #09: Simplified 8-key Bundle TargetSpec contract
+# ---------------------------------------------------------------------------
+
+BUNDLE_TARGET_SPEC_KEYS: frozenset[str] = frozenset(
+    {
+        "label",
+        "brief_keys",
+        "depends_on",
+        "input_refs",
+        "reference_baseline_refs",
+        "risk_class",
+        "evaluation_protocol",
+        "guidance",
+    }
+)
+
+_MOUNTED_MATERIAL_RE = re.compile(r"^M[1-9][0-9]*$")
+_CONTENT_SELECTION_RE = re.compile(r"^content_selection_[0-9a-z]{12}$")
+_ACCEPTED_INPUT_PREFIXES = (
+    "dataset_",
+    "environment_",
+    "asset_version_",
+    "target_commit_",
+)
+
+
+def _validate_target_input_ref_r9(value: object) -> str:
+    if not isinstance(value, str):
+        raise BundleTargetContractError(
+            "target_input_ref_invalid",
+            code="target_input_ref_invalid",
+            detail_path="input_refs",
+            diagnostic="Each entry in input_refs must be a non-empty string.",
+        )
+    ref = value.strip()
+    if not ref or "\x00" in ref or "\n" in ref or "\r" in ref:
+        raise BundleTargetContractError(
+            "target_input_ref_invalid",
+            code="target_input_ref_invalid",
+            detail_path="input_refs",
+            diagnostic="input_refs entry must be a non-empty single-line identifier.",
+        )
+    _legacy_prefix = "dataset_" + "version_"
+    if ref.startswith(_legacy_prefix):
+        raise BundleTargetContractError(
+            "deprecated_legacy_dataset_ref: use unified single-layer dataset_*",
+            code="deprecated_legacy_dataset_ref",
+            detail_path="input_refs",
+            diagnostic="Legacy versioned dataset identifiers are removed in r9; pass unified single-layer dataset_*.",
+        )
+    if (
+        _MOUNTED_MATERIAL_RE.fullmatch(ref)
+        or _CONTENT_SELECTION_RE.fullmatch(ref)
+        or any(ref.startswith(prefix) and len(ref) > len(prefix) for prefix in _ACCEPTED_INPUT_PREFIXES)
+    ):
+        return ref
+    raise BundleTargetContractError(
+        f"target_input_ref_unsupported: {ref!r}",
+        code="target_input_ref_unsupported",
+        detail_path="input_refs",
+        diagnostic=(
+            "input_refs accepts dataset_*, environment_*, asset_version_*, "
+            "target_commit_*, mounted materials (M1/M2), and content_selection_<12b36>."
+        ),
+    )
+
+
+def validate_bundle_target_spec_8(spec: object) -> dict[str, object]:
+    """Validate and normalize the r9 #09 8-key Bundle TargetSpec."""
+    if not isinstance(spec, Mapping):
+        raise BundleTargetContractError(
+            "target_spec_not_object",
+            code="target_spec_not_object",
+            diagnostic="TargetSpec must be a JSON object with the 8 r9 keys.",
+        )
+    keys = set(spec.keys())
+    if "routes" in keys:
+        raise BundleTargetContractError(
+            "target_spec_routes_removed: routes[] is removed in r9 #09",
+            code="target_spec_routes_removed",
+            detail_path="routes",
+            diagnostic="Remove routes[]; Bundle TargetSpec uses the 8-key contract.",
+        )
+    extra = sorted(keys - BUNDLE_TARGET_SPEC_KEYS)
+    missing = sorted(BUNDLE_TARGET_SPEC_KEYS - keys)
+    if extra or missing:
+        raise BundleTargetContractError(
+            f"target_spec_keys_invalid: missing={missing}, extra={extra}",
+            code="target_spec_keys_invalid",
+            diagnostic=f"TargetSpec requires exact 8 keys {sorted(BUNDLE_TARGET_SPEC_KEYS)}; missing={missing}, extra={extra}.",
+        )
+    label = _ref(spec["label"], "label")
+    brief_keys_raw = spec["brief_keys"]
+    if not isinstance(brief_keys_raw, (list, tuple)) or not brief_keys_raw:
+        raise BundleTargetContractError(
+            "target_spec_brief_keys_invalid",
+            code="target_spec_brief_keys_invalid",
+            detail_path="brief_keys",
+            diagnostic="brief_keys must be a non-empty list of unique brief_key strings.",
+        )
+    brief_keys = [_ref(item, "brief_key") for item in brief_keys_raw]
+    if len(brief_keys) != len(set(brief_keys)):
+        raise BundleTargetContractError(
+            "target_spec_brief_keys_duplicate",
+            code="target_spec_brief_keys_duplicate",
+            detail_path="brief_keys",
+        )
+
+    depends_raw = spec["depends_on"]
+    if not isinstance(depends_raw, (list, tuple)):
+        raise BundleTargetContractError(
+            "target_spec_depends_on_invalid",
+            code="target_spec_depends_on_invalid",
+            detail_path="depends_on",
+        )
+    depends_on = [_ref(item, "depends_on") for item in depends_raw]
+    if len(depends_on) != len(set(depends_on)):
+        raise BundleTargetContractError(
+            "target_spec_depends_on_duplicate",
+            code="target_spec_depends_on_duplicate",
+            detail_path="depends_on",
+        )
+
+    inputs_raw = spec["input_refs"]
+    if not isinstance(inputs_raw, (list, tuple)):
+        raise BundleTargetContractError(
+            "target_spec_input_refs_invalid",
+            code="target_spec_input_refs_invalid",
+            detail_path="input_refs",
+        )
+    input_refs = [_validate_target_input_ref_r9(item) for item in inputs_raw]
+    if len(input_refs) != len(set(input_refs)):
+        raise BundleTargetContractError(
+            "target_spec_input_refs_duplicate",
+            code="target_spec_input_refs_duplicate",
+            detail_path="input_refs",
+        )
+
+    baselines_raw = spec["reference_baseline_refs"]
+    if not isinstance(baselines_raw, (list, tuple)):
+        raise BundleTargetContractError(
+            "reference_baseline_refs_invalid",
+            code="reference_baseline_refs_invalid",
+            detail_path="reference_baseline_refs",
+        )
+    reference_baseline_refs = list(_validate_reference_baseline_refs_items(list(baselines_raw)))
+
+    risk_class = _risk_class(spec["risk_class"])
+    evaluation_protocol = _text(spec["evaluation_protocol"], "evaluation_protocol")
+    guidance = _text(spec["guidance"], "guidance")
+
+    return {
+        "label": label,
+        "brief_keys": brief_keys,
+        "depends_on": depends_on,
+        "input_refs": input_refs,
+        "reference_baseline_refs": reference_baseline_refs,
+        "risk_class": risk_class,
+        "evaluation_protocol": evaluation_protocol,
+        "guidance": guidance,
+    }

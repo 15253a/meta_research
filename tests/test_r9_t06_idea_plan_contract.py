@@ -297,13 +297,13 @@ def test_migration_0099_plan_tables_constraints_and_partial_unique_index(tmp_pat
     db_path = tmp_path / "t06_migration.sqlite3"
     upgrade_database(db_path)
 
-    assert schema_head() == "0100_r9_t08_target_universal_delivery"
+    assert schema_head() == "0101_r9_t09_bundle_dispatch_and_closure"
 
     with sqlite3.connect(db_path) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         version = conn.execute("SELECT version_num FROM alembic_version").fetchall()
-        assert version == [("0100_r9_t08_target_universal_delivery",)]
+        assert version == [("0101_r9_t09_bundle_dispatch_and_closure",)]
 
         for table in ("rm_plan_documents", "rg_formal_plan_decisions"):
             cols = {row[1]: row for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}

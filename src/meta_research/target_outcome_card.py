@@ -26,6 +26,7 @@ from sqlalchemy import text
 
 from meta_research.bundle_protocol import (
     GoalWorkDisposition,
+    UnlaunchedTargetCancellation,
     SemanticBarrier,
     TechnicalBlocker,
 )
@@ -137,19 +138,12 @@ def _detail_reader(target_ref: str) -> dict[str, object]:
 
 
 def _handoff_reader(handoff_manifest_ref: str | None) -> dict[str, object] | None:
-    # Only emit research_memory.content.read when backed by a real RM content source
-    # (never an AR target_handoff_manifest_* row, which content.read does not serve).
-    if (
-        not isinstance(handoff_manifest_ref, str)
-        or not handoff_manifest_ref
-        or handoff_manifest_ref.startswith("target_handoff_manifest_")
-    ):
+    if not isinstance(handoff_manifest_ref, str) or not handoff_manifest_ref:
         return None
     return {
         "operation_id": "research_memory.content.read",
         "arguments": {
             "source_ref": handoff_manifest_ref,
-            "version_ref": handoff_manifest_ref,
         },
     }
 
@@ -374,6 +368,20 @@ def _infer_terminal_card_state(
                 evidence_refs=evidence_refs if evidence_refs is not None else getattr(terminal, "evidence_refs", ()),
                 required_changes=required_changes if required_changes is not None else getattr(terminal, "required_changes", ()),
                 handoff_manifest_ref=handoff_manifest_ref,
+            ),
+        )
+    if isinstance(terminal, UnlaunchedTargetCancellation):
+        return (
+            "cancelled",
+            _normalize_barrier(
+                kind=terminal.barrier_kind,
+                origin="system",
+                reason=barrier_reason or terminal.reason,
+                attempted_work=None,
+                evidence_refs=None,
+                required_changes=None,
+                # Pre-launch cancellation has no execution or artifacts: omit handoff_reader.
+                handoff_manifest_ref=None,
             ),
         )
     if isinstance(terminal, GoalWorkDisposition):
@@ -671,6 +679,12 @@ def project_target_outcome_card(
                             db_inferred_evidence_refs = [str(x) for x in term["evidence_refs"]]
                         if isinstance(term.get("required_changes"), list):
                             db_inferred_required_changes = [str(x) for x in term["required_changes"]]
+                    elif tkind == "UnlaunchedTargetCancellation":
+                        db_inferred_status = "cancelled"
+                        db_inferred_barrier_kind = str(term.get("barrier_kind") or "dependency_cancelled")
+                        db_inferred_barrier_origin = "system"
+                        db_inferred_barrier_reason = term.get("reason")
+                        db_handoff_ref = None
                     elif tkind == "GoalWorkDisposition" or "goal_work_intent_ref" in term:
                         db_inferred_status = "cancelled"
                         db_inferred_barrier_kind = "goal_cancelled"

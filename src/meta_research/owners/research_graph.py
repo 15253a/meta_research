@@ -14122,13 +14122,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 "Research Graph rejected the exact TargetPlan because its candidate "
                 "Owner proofs were not accepted.",
             )
-        # rg_target_graph_rejections CHECK constraint ck_rg_target_graph_rejection_reason
-        # permits "target_candidate_owner_proof_unverified" plus baseline-method codes.
-        stored_reason_code = (
-            "target_candidate_owner_proof_unverified"
-            if reason_code == "target_candidate_implementation_revision_unverified"
-            else reason_code
-        )
+        # r9 Ticket #09 (0101): ck_rg_target_graph_rejection_reason is relaxed to length(trim(reason_code)) > 0.
+        stored_reason_code = reason_code
         feedback_hash = canonical_hash(list(feedback))
         rejection_ref = new_ref("target_graph_rejection")
         receipt_ref = new_ref("rg_target_graph_rejection_receipt")

@@ -1523,7 +1523,6 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"question_ref={request.question_ref}\n"
             f"formal_plan_ref={request.formal_plan_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"context_pack_hash={request.context_pack_hash}\n"
             + goal_guidance + "\n"
             f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
@@ -1759,6 +1758,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 detail_code=detail_code,
                 detail_path=detail_path,
                 diagnostic=diagnostic,
+                rejected_candidate=output,
             ) from error
         return result
 
@@ -1919,6 +1919,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 detail_code="codex_bundle_target_batch_invalid",
                 detail_path=None if decode_failure is None else decode_failure[1],
                 diagnostic=None if decode_failure is None else decode_failure[2],
+                rejected_candidate=output,
             )
         from meta_research.bundle_output_assembly import assemble_target_batch_strategy_update
         from meta_research.bundle_target_contract import BundleTargetContractError
@@ -1963,6 +1964,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 detail_code=detail_code,
                 detail_path=detail_path,
                 diagnostic=diagnostic,
+                rejected_candidate=output,
             ) from error
         return result
 
@@ -2046,13 +2048,11 @@ def _bundle_skill_instructions(
 
 
 def _rolling_operation_identity(request: BundleDispatchRequest | BundleTargetBatchRequest) -> dict[str, object]:
-    """Business identity recorded beside, independently of, the reading layout."""
-    return {**{name: getattr(request, name) for name in (
-        "stage_request_ref", "cycle_ref", "run_ref", "attempt_ref", "fence_ref",
-        "root_session_ref", "graph_ref")},
-        "runtime_binding_hash": canonical_hash(request.runtime_binding.as_dict()),
-        "cycle_position": request.cycle_position,
-        "native_replacement_context_hash": canonical_hash(request.native_replacement_context)}
+    """Stable 4-key business identity surviving attempt, fence, and context rotation (P0-A1)."""
+    return {
+        name: getattr(request, name)
+        for name in ("stage_request_ref", "run_ref", "root_session_ref", "graph_ref")
+    }
 
 
 def _validate_rolling_native_request(request) -> None:
@@ -2557,7 +2557,7 @@ def _receipt_schema() -> dict[str, object]:
 def _plan_briefs(
     request: BundleSkillRequest | BundleTargetBatchRequest,
 ) -> list[dict[str, object]]:
-    value = request.plan_document.get("experiment_briefs")
+    value = request.plan_document.get("work_briefs")
     if not isinstance(value, list):
         return []
     return [cast(dict[str, object], item) for item in value if isinstance(item, dict)]

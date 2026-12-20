@@ -7816,6 +7816,22 @@ class SQLiteAdvancementEngine(
                 plan_document_hash=accepted.plan_document_hash,
                 receipt=accepted.formal_plan_content_receipt,
             )
+            if accepted.target_graph_ref is None:
+                # r9 Ticket #09 zero-dispatch BundleReport closure (all 6 graph-binding columns NULL).
+                if (
+                    accepted.target_graph_generation is not None
+                    or accepted.target_refs
+                ):
+                    raise OwnerConflict("bundle_report_advancement_evidence_invalid")
+                resolved = ()
+                if closure_output is not None:
+                    closure_output.update({
+                        "bundle_report_ref": accepted.report_ref,
+                        "formal_plan_ref": accepted.formal_plan_ref,
+                        "zero_dispatch": True,
+                        "accepted_measurement_closures": [],
+                    })
+                return accepted
             contract = evidence_verifier.query_bundle_report_contract(
                 request_ref=request.request_ref,
                 run_ref=run_ref,
@@ -7894,7 +7910,7 @@ class SQLiteAdvancementEngine(
             bundle_report_receipt=bundle_report_receipt,
             closure_output=closure,
         )
-        if accepted.report.disposition not in {"realized", "replan_required"}:
+        if accepted.report.disposition not in {"closed", "realized", "replan_required"}:
             raise OwnerConflict("bundle_report_completion_disposition_invalid")
         self._run_completion_verifier.verify_run_completion_receipt(
             request_ref=request_ref,

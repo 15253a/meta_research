@@ -600,11 +600,24 @@ class GoalWorkDisposition:
     custody_refs: Tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class UnlaunchedTargetCancellation:
+    """1A minimal terminal for Targets cancelled before any ar_target_launches row."""
+
+    target_ref: str
+    barrier_kind: str
+    origin: str
+    reason: str
+    terminal_fact_ref: str
+    kind: str = "UnlaunchedTargetCancellation"
+
+
 TargetTerminal = Union[
     TechnicalBlocker,
     AcceptedMeasurementClosure,
     SemanticBarrier,
     GoalWorkDisposition,
+    UnlaunchedTargetCancellation,
 ]
 
 
@@ -745,6 +758,7 @@ _CANONICAL_TYPES = frozenset(
         RouteDisposition,
         SemanticBarrier,
         GoalWorkDisposition,
+        UnlaunchedTargetCancellation,
         TargetRunHandoff,
         TargetWorkNotice,
         BundleInboxBatch,
@@ -1032,6 +1046,10 @@ def validate_target_work_notice(notice: TargetWorkNotice) -> str:
             "target_completed",
             "coordination_required",
             "semantic_change_required",
+            "authorization_declined",
+            "dependency_cancelled",
+            "goal_cancelled",
+            "technical_blocker",
         }
         or not notice.compact_reason.strip()
         or "\n" in notice.compact_reason
@@ -1046,7 +1064,14 @@ def validate_target_work_notice(notice: TargetWorkNotice) -> str:
         or (
             any(value is None for value in execution_refs)
             and not (
-                notice.kind == "semantic_change_required"
+                notice.kind
+                in {
+                    "semantic_change_required",
+                    "authorization_declined",
+                    "dependency_cancelled",
+                    "goal_cancelled",
+                    "technical_blocker",
+                }
                 and execution_refs == (None, None)
             )
         )
@@ -1107,6 +1132,26 @@ def validate_target_run_handoff(handoff: TargetRunHandoff) -> str:
                 or len(handoff.recovered_blockers) != len(handoff.handle_history) - 1
                 or handoff.recovery_evidence_refs != tuple(sorted(set(handoff.recovery_evidence_refs)))):
             raise BundleProtocolError("Target root interruption history is incomplete")
+        return digest
+    if type(terminal) is UnlaunchedTargetCancellation:
+        if (
+            terminal.barrier_kind
+            not in {"authorization_declined", "dependency_cancelled", "goal_cancelled"}
+            or terminal.origin != "system"
+            or not terminal.target_ref.strip()
+            or not terminal.reason.strip()
+            or not terminal.terminal_fact_ref.strip()
+            or any(
+                (
+                    handoff.handle_history,
+                    handoff.code_review_preflights,
+                    handoff.stop_decisions,
+                    handoff.recovered_blockers,
+                    handoff.recovery_evidence_refs,
+                )
+            )
+        ):
+            raise BundleProtocolError("Unlaunched target cancellation handoff is invalid")
         return digest
     if type(terminal) is GoalWorkDisposition:
         _validate_goal_work_disposition(terminal)
@@ -1233,8 +1278,115 @@ def _validate_goal_work_disposition(value: GoalWorkDisposition) -> None:
 
 def validate_bundle_report(report: BundleReport) -> str:
     digest = validate_closed_bundle_projection(report, "BundleReport")
-    if report.disposition not in {"realized", "blocked", "replan_required"}:
+    if report.disposition not in {"closed", "realized", "blocked", "replan_required"}:
         raise BundleProtocolError("Bundle report disposition is invalid")
     if set(report.realized_experiment_keys) & set(report.remaining_experiment_keys):
         raise BundleProtocolError("Bundle report ExperimentKey sets overlap")
     return digest
+
+
+# ---------------------------------------------------------------------------
+# r9 Ticket #09: Canonical 6-field BundleReport & brief_reports validation
+# ---------------------------------------------------------------------------
+
+BUNDLE_REPORT_PUBLIC_KEYS: frozenset[str] = frozenset(
+    {
+        "bundle_report_ref",
+        "formal_plan_ref",
+        "target_outcomes",
+        "brief_reports",
+        "notes",
+        "escalation",
+    }
+)
+ALLOWED_BRIEF_EXECUTION_VALUES: frozenset[str] = frozenset({"full", "partial", "none"})
+
+
+def validate_brief_reports(
+    *,
+    brief_reports: object,
+    plan_brief_keys: object,
+    executed_brief_keys: set[str] | frozenset[str],
+) -> list[dict[str, str]]:
+    """Deterministic structural checks on Bundle Agent's brief_reports.
+
+    NEVER infers execution='full' or rejects 'partial'/'none' from committed target counts.
+    Checks only:
+      1) exact brief_key coverage of Plan.work_briefs (no missing, extra, or duplicate keys);
+      2) execution in {'full', 'partial', 'none'};
+      3) non-empty note required when execution in {'partial', 'none'};
+      4) proven zero-execution brief must be reported as 'none'.
+    """
+    if not isinstance(plan_brief_keys, (list, tuple)):
+        raise BundleProtocolError("plan_brief_keys must be a sequence")
+    expected_keys = [str(k).strip() for k in plan_brief_keys if isinstance(k, str) and str(k).strip()]
+    expected_set = set(expected_keys)
+
+    if not isinstance(brief_reports, (list, tuple)):
+        raise BundleProtocolError("brief_reports must be a list")
+
+    seen: set[str] = set()
+    normalized: list[dict[str, str]] = []
+    for entry in brief_reports:
+        if not isinstance(entry, dict):
+            raise BundleProtocolError("each brief_reports item must be an object")
+        brief_key = entry.get("brief_key")
+        execution = entry.get("execution")
+        note = entry.get("note", "")
+        if not isinstance(brief_key, str) or not brief_key.strip():
+            raise BundleProtocolError("brief_reports.brief_key must be a non-empty string")
+        brief_key = brief_key.strip()
+        if brief_key in seen:
+            raise BundleProtocolError(f"duplicate brief_key in brief_reports: {brief_key!r}")
+        if execution not in ALLOWED_BRIEF_EXECUTION_VALUES:
+            raise BundleProtocolError(
+                f"brief_reports.execution invalid for {brief_key!r}: {execution!r}"
+            )
+        if not isinstance(note, str):
+            raise BundleProtocolError(f"brief_reports.note must be a string for {brief_key!r}")
+        if execution in {"partial", "none"} and not note.strip():
+            raise BundleProtocolError(
+                f"brief_reports.note is required when execution={execution!r} for {brief_key!r}"
+            )
+        if brief_key not in executed_brief_keys and execution != "none":
+            raise BundleProtocolError(
+                f"brief_key {brief_key!r} has zero execution in this Bundle and must report execution='none'"
+            )
+        seen.add(brief_key)
+        normalized.append({"brief_key": brief_key, "execution": str(execution), "note": note})
+
+    if seen != expected_set:
+        missing = sorted(expected_set - seen)
+        extra = sorted(seen - expected_set)
+        raise BundleProtocolError(
+            f"brief_reports must cover exact Plan.work_briefs keys (missing={missing}, extra={extra})"
+        )
+    return normalized
+
+
+def build_bundle_report_6(
+    *,
+    bundle_report_ref: str,
+    formal_plan_ref: str,
+    target_outcomes: list[dict[str, object]] | tuple[dict[str, object], ...],
+    brief_reports: list[dict[str, str]] | tuple[dict[str, str], ...],
+    notes: str,
+    escalation: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build the canonical 6-field r9 #09 BundleReport (no target_outcomes truncation)."""
+    if not isinstance(bundle_report_ref, str) or not bundle_report_ref.strip():
+        raise BundleProtocolError("bundle_report_ref must be a non-empty string")
+    if not isinstance(formal_plan_ref, str) or not formal_plan_ref.strip():
+        raise BundleProtocolError("formal_plan_ref must be a non-empty string")
+    if not isinstance(notes, str):
+        raise BundleProtocolError("notes must be a string")
+    if escalation is not None and not isinstance(escalation, dict):
+        raise BundleProtocolError("escalation must be an object or null")
+    return {
+        "bundle_report_ref": bundle_report_ref.strip(),
+        "formal_plan_ref": formal_plan_ref.strip(),
+        "target_outcomes": list(target_outcomes),
+        "brief_reports": [dict(item) for item in brief_reports],
+        "notes": notes,
+        "escalation": escalation,
+    }

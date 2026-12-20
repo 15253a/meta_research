@@ -235,7 +235,9 @@ export function mergeOverviewTimelineTargets(params: {
     const liveCommit = liveTarget && commitList.find(item => item.target_ref === targetRef && item.target_spec_hash === liveTarget.spec_hash
       && (!liveTarget.target_run_ref || item.target_run_ref === liveTarget.target_run_ref));
     const isCommitted = Boolean(liveCommit || ov?.status === "committed" || ov?.commit_ref);
-    const isBlocked = !isCommitted && Boolean(
+    const isSemanticBarrier = !isCommitted && ov?.status === "semantic_barrier";
+    const isTechnicalBlocker = !isCommitted && ov?.status === "technical_blocker";
+    const isBlocked = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && Boolean(
       liveTarget?.blocker
       || ov?.blocker
       || ov?.status === "blocked"
@@ -245,6 +247,8 @@ export function mergeOverviewTimelineTargets(params: {
     );
     const hasSettledSummary = nodesList.some(node => node.kind === "target" && node.target_ref === targetRef && node.cycle_ref === cycleRef && Boolean(node.summary?.trim()));
     const status = isCommitted ? "结果已接纳"
+      : isSemanticBarrier ? "遇到科学障碍"
+      : isTechnicalBlocker ? "执行遇阻"
       : isBlocked ? "受阻"
       : unavailable && !ov ? "状态待确认"
       : paused && currentSession?.is_executing ? "已暂停"

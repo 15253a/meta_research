@@ -507,14 +507,14 @@ def _verify_report_gate(
     replan_synthesis: BundleReplanBasis | None = None,
 ) -> None:
     del realized, remaining, all_experiment_keys
-    if disposition not in {"realized", "blocked", "replan_required"}:
+    if disposition not in {"closed", "realized", "blocked", "replan_required"}:
         raise BundleProtocolError("Bundle report disposition is invalid")
     if active_target_refs or pending_submission_refs or outcome_unknown_refs:
         raise BundleProtocolError(
             "active, pending, or unknown work prevents a Bundle disposition"
         )
-    if blocker_refs and disposition != "blocked":
-        raise BundleProtocolError("a technical blocker cannot be overtaken")
+    if disposition == "closed":
+        return
     if disposition == "blocked":
         if not blocker_refs:
             raise BundleProtocolError("blocked disposition lacks a blocker")
