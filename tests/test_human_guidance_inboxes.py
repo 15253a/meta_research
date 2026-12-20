@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import json
 import pytest
 
 from meta_research.human_guidance import GuidanceRuntimeScope, StageGuidanceOperation
@@ -32,7 +33,10 @@ def test_explicit_http_submission_preserves_original_text_and_hashed_strength(tm
         response = client.post("/api/v1/human-collaboration/guidance", json=body, headers=headers)
         assert response.status_code == 201, response.text
         accepted = response.json()
-        assert accepted["guidance"] == proposal["proposal"]
+        assert "work_materials" not in accepted["guidance"]
+        assert accepted["guidance"] == {
+            k: v for k, v in proposal["proposal"].items() if k != "work_materials"
+        }
         binding, = runtime.owners.human_collaboration.query_active_guidance_bindings("quest:" + quest)
         assert binding["guidance_hash"] == canonical_hash(accepted["guidance"])
         assert client.post("/api/v1/human-collaboration/guidance", json=body, headers=headers).json() == accepted
@@ -147,7 +151,7 @@ def test_empty_first_cut_survives_late_submit_and_new_operation_receives_it(tmp_
         assert delivery.needs_treatment is True
         read = hc.read_operation_guidance(scope=operation.scope, binding=cut.binding,
             delivery_ref=delivery.delivery_ref, effect_id="read")
-        assert read["original_text"] == "Inspect device drift."
+        assert json.loads(read["text"])["text"] == "Inspect device drift."
         assert read["strength"] == 3
         observed["revision"] = cut.binding.snapshot_ref
     provider = _RevisingInboxIdea(primary, revision)
@@ -179,7 +183,7 @@ def test_feedback_without_mechanical_read_preserves_replay_and_continuing_constr
         assert hc.feedback_operation_guidance(**command) == receipt
         read = hc.read_operation_guidance(scope=operation.scope, binding=cut.binding,
             delivery_ref=delivery.delivery_ref, effect_id="full")
-        assert read["original_text"] == "Audit each device."
+        assert json.loads(read["text"])["text"] == "Audit each device."
         assert read["full_read"] is True
         assert hc.read_operation_guidance(scope=operation.scope, binding=cut.binding,
             delivery_ref=delivery.delivery_ref, effect_id="full", reconcile=True) == read
@@ -198,7 +202,11 @@ def test_feedback_without_mechanical_read_preserves_replay_and_continuing_constr
         delivery, = cut.deliveries
         assert delivery.needs_treatment is False
         page = hc.read_operation_guidance(scope=operation.scope, binding=cut.binding)
-        assert page["deliveries"][0]["prior_treatment"] == observed["receipt"]
+        assert page["deliveries"][0]["prior_treatment"]["disposition"] == observed["receipt"]["disposition"]
+        assert page["deliveries"][0]["prior_treatment"]["guide_ref"] == {
+            "constraint_ref": observed["receipt"]["guide_ref"]["constraint_ref"],
+            "revision": observed["receipt"]["guide_ref"]["revision"],
+        }
         assert page["deliveries"][0]["strength"] == 4
         observed["continuing"] = page
     provider = _RevisingInboxIdea(primary, revision)

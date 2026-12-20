@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -40,7 +41,7 @@ def test_late_confirmed_guidance_is_readable_and_treatable_in_the_original_opera
             assert receipt["guide_ref"]["receipt_hash"] == confirmed["receipt"]["payload_hash"]
             exact = human.read_operation_guidance(scope=operation.scope, binding=original.binding,
                 delivery_ref=delivery["delivery_ref"], effect_id="live-read-" + confirmed["constraint_ref"])
-            assert exact["original_text"] == confirmed["guidance"]["text"]
+            assert json.loads(exact["text"])["text"] == confirmed["guidance"]["text"]
         inbox = human.read_operation_guidance(scope=operation.scope, binding=original.binding)
         assert {item["constraint_ref"] for item in inbox["deliveries"]} == set(by_ref)
         assert human.recover_operation_guidance(original.binding.identity) == original

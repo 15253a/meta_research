@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import stat
 
+from meta_research.errors import ContractViolation
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.research_content import _quest, _reading_quest, _reader
@@ -66,6 +67,46 @@ ASSET_BINDING_SCHEMA: dict[str, object] = {
 }
 
 
+def _compact_target_note_result(raw: dict[str, object]) -> dict[str, object]:
+    """Return a zero-hash public MCP projection for target_workspace_note intake/replay/reconcile."""
+    asset = raw.get("asset")
+    compact_asset: dict[str, object] | None = None
+    reader: dict[str, object] | None = None
+    if isinstance(asset, dict):
+        vref = asset.get("version_ref")
+        compact_asset = {
+            k: asset[k]
+            for k in (
+                "asset_ref",
+                "version_ref",
+                "memory_ref",
+                "version_number",
+                "source_kind",
+                "display_name",
+                "media_type",
+                "byte_count",
+                "custody_modes",
+                "accepted_at",
+            )
+            if k in asset
+        }
+        if isinstance(vref, str) and vref:
+            reader = {
+                "operation_id": "research_memory.content.read",
+                "arguments": {"source_ref": vref},
+            }
+    return {
+        "job_ref": raw.get("job_ref"),
+        "status": raw.get("status"),
+        "source_kind": raw.get("source_kind"),
+        "custody_mode": raw.get("custody_mode"),
+        "attempt_count": raw.get("attempt_count"),
+        "asset": compact_asset,
+        "reader": reader,
+        "failure_code": raw.get("failure_code"),
+    }
+
+
 def reconcile_asset_intake(memory, agent_runtime, *, context, effect_id: str) -> dict[str, object]:
     try:
         verified = agent_runtime.verify_root_agent_human_request_reconcile_scope(
@@ -90,7 +131,7 @@ def reconcile_asset_intake(memory, agent_runtime, *, context, effect_id: str) ->
         )
         target_replay = memory.query_target_note_intake_effect_record(effect_key)
         if target_replay is not None:
-            result = target_replay["result"]
+            result = _compact_target_note_result(target_replay["result"])
             return {"status": result["status"], "result": result}
         result = memory.reconcile_asset_intake_by_idempotency_key(effect_key)
         return {
@@ -313,7 +354,11 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                         raise OwnerConflict("target_note_provenance_reserved")
                     if target_run_agent is None:
                         raise OwnerConflict("target_note_intake_unavailable")
-                    expected = _target_note_provenance(selector)
+                    resolved_target_ref, relative_path = _resolve_target_note_selector(
+                        selector=selector,
+                        context=context,
+                        target_run_agent=target_run_agent,
+                    )
                     replay = memory.query_target_note_intake_effect_record(
                         effect_key
                     )
@@ -322,20 +367,33 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                             replay["binding"],
                             values=values,
                             quest_ref=quest,
-                            provenance=expected,
+                            target_ref=resolved_target_ref,
+                            relative_path=relative_path,
                         )
-                        result = replay["result"]
+                        result = _compact_target_note_result(replay["result"])
                         return {
                             "status": result["status"],
                             "result": result,
                         } if reconcile else result
                     if reconcile:
                         return {"status": "not_found", "result": None}
-                    content = _read_target_note(
-                        graph=graph,
-                        target_run_agent=target_run_agent,
-                        quest_ref=quest,
-                        selector=selector,
+                    graph.verify_target_quest_scope(resolved_target_ref, quest_ref=quest)
+                    workspace, workspace_path = target_run_agent.resolve_target_note_workspace(
+                        resolved_target_ref
+                    )
+                    if workspace.target_ref != resolved_target_ref:
+                        raise OwnerConflict("target_note_workspace_invalid")
+                    content = _read_target_note_bytes(
+                        workspace_path=workspace_path,
+                        relative_path=relative_path,
+                    )
+                    content_hash = hashlib.sha256(content).hexdigest()
+                    expected = _build_target_note_provenance(
+                        target_ref=resolved_target_ref,
+                        target_run_ref=workspace.target_run_ref,
+                        workspace_ref=workspace.workspace_ref,
+                        relative_path=relative_path,
+                        content_hash=content_hash,
                     )
                     values["content"] = content
                     values["provenance"] = expected
@@ -387,12 +445,21 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     if scope(context) != quest:
                         raise OwnerConflict("asset_quest_scope_invalid")
                     if selector is not None:
-                        _verify_target_note_workspace(
-                            graph=graph,
-                            target_run_agent=target_run_agent,
-                            quest_ref=quest,
-                            provenance=expected,
+                        ws2, ws2_path = target_run_agent.resolve_target_note_workspace(
+                            resolved_target_ref
                         )
+                        if (
+                            ws2.target_ref != workspace.target_ref
+                            or ws2.target_run_ref != workspace.target_run_ref
+                            or ws2.workspace_ref != workspace.workspace_ref
+                        ):
+                            raise OwnerConflict("target_note_workspace_invalid")
+                        current_content = _read_target_note_bytes(
+                            workspace_path=ws2_path,
+                            relative_path=relative_path,
+                        )
+                        if hashlib.sha256(current_content).hexdigest() != content_hash:
+                            raise OwnerConflict("target_note_source_changed")
                     if selected_source is not None:
                         current = resolve_intake_source(human_collaboration, context, source_selector)
                         if (current.locator != selected_source.locator
@@ -410,6 +477,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                         idempotency_key=effect_key,
                         effect_scope=effect_scope,
                     )
+                    return _compact_target_note_result(result.as_public_dict())
                 elif is_material_source:
                     result = memory.submit_asset_intake(
                         request,
@@ -494,24 +562,12 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                 "type": "object",
                 "properties": {
                     "target_ref": string,
-                    "target_run_ref": string,
-                    "workspace_ref": string,
                     "relative_path": {
                         "type": "string",
                         "enum": sorted(_TARGET_NOTE_PATHS),
                     },
-                    "expected_content_hash": {
-                        "type": "string",
-                        "pattern": "^[0-9a-f]{64}$",
-                    },
                 },
-                "required": [
-                    "target_ref",
-                    "target_run_ref",
-                    "workspace_ref",
-                    "relative_path",
-                    "expected_content_hash",
-                ],
+                "required": ["relative_path"],
                 "additionalProperties": False,
             },
             "provenance": {"type": "object"},
@@ -609,7 +665,9 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
         ],
     }
     intake_description = (
-        "Intake text, verified Target notes, or authorized Workspace/material files and directories into Research Memory as an immutable AssetVersion. "
+        "Intake text, non-running Target workspace notes, or authorized Workspace/material files and directories into Research Memory as an immutable AssetVersion. "
+        "For target_workspace_note pass only relative_path (and target_ref — required for Idea/Plan/Bundle/Reasoning, optional only inside a Target session); "
+        "the system resolves the committed or latest terminal workspace, verifies non-running state, hashes behind the gate, and replays frozen bytes on retry. "
         "Select source_kind=local_path or directory plus source and managed/linked_local custody; supports atomic supplement, substantive_change, or correction against a predecessor. "
         "Caller provenance stays declarative; inspect queued or uncertain outcomes via effects.reconcile with operation_id='research_memory.assets.intake' and effect_id."
     )
@@ -637,43 +695,57 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
     return tuple(operations)
 
 
-def _target_note_provenance(selector: object) -> dict[str, object]:
-    required = {
-        "target_ref",
-        "target_run_ref",
-        "workspace_ref",
-        "relative_path",
-        "expected_content_hash",
-    }
-    if not isinstance(selector, dict) or set(selector) != required:
+def _resolve_target_note_selector(
+    *, selector: object, context, target_run_agent
+) -> tuple[str, str]:
+    allowed = {"target_ref", "relative_path"}
+    if not isinstance(selector, dict) or not set(selector) <= allowed:
         raise OwnerConflict("target_note_selector_invalid")
-    if any(
-        not isinstance(selector.get(name), str) or not selector[name]
-        for name in required
-    ):
+    relative_path = selector.get("relative_path")
+    if not isinstance(relative_path, str) or relative_path not in _TARGET_NOTE_PATHS:
         raise OwnerConflict("target_note_selector_invalid")
-    if (
-        selector["relative_path"] not in _TARGET_NOTE_PATHS
-        or len(selector["expected_content_hash"]) != 64
-        or any(
-            character not in "0123456789abcdef"
-            for character in selector["expected_content_hash"]
+    raw_target_ref = selector.get("target_ref")
+    if raw_target_ref is not None and (not isinstance(raw_target_ref, str) or not raw_target_ref):
+        raise ContractViolation(
+            "input.invalid",
+            message="target_ref must be a non-empty string when provided.",
+            legacy_code="target_note_selector_invalid",
         )
-    ):
-        raise OwnerConflict("target_note_selector_invalid")
+    if context.root_kind == "target":
+        own_target_ref = target_run_agent.resolve_target_ref_for_run(context.run_ref)
+        if raw_target_ref is not None and raw_target_ref != own_target_ref:
+            raise OwnerConflict("target_note_workspace_invalid")
+        return own_target_ref, relative_path
+    if not raw_target_ref:
+        raise ContractViolation(
+            "input.invalid",
+            message="target_ref is required when intaking target_workspace_note from this stage.",
+            legacy_code="target_note_target_ref_required",
+        )
+    return raw_target_ref, relative_path
+
+
+def _build_target_note_provenance(
+    *,
+    target_ref: str,
+    target_run_ref: str,
+    workspace_ref: str,
+    relative_path: str,
+    content_hash: str,
+) -> dict[str, object]:
     return {
         "schema_ref": _TARGET_NOTE_SCHEMA,
         "producer_kind": "target_workspace",
-        "target_ref": selector["target_ref"],
-        "target_run_ref": selector["target_run_ref"],
-        "workspace_ref": selector["workspace_ref"],
-        "relative_path": selector["relative_path"],
-        "source_content_hash": selector["expected_content_hash"],
+        "target_ref": target_ref,
+        "target_run_ref": target_run_ref,
+        "workspace_ref": workspace_ref,
+        "relative_path": relative_path,
+        "source_content_hash": content_hash,
         "source_locator": (
             "target-workspace://"
-            + selector["workspace_ref"]
+            + workspace_ref
             + "/"
-            + selector["relative_path"]
+            + relative_path
         ),
     }
 
@@ -695,76 +767,49 @@ def _verify_target_note_replay(
     *,
     values: dict[str, object],
     quest_ref: str,
-    provenance: dict[str, object],
+    target_ref: str,
+    relative_path: str,
 ) -> None:
-    expected_selector = {
-        "target_ref": provenance["target_ref"],
-        "target_run_ref": provenance["target_run_ref"],
-        "workspace_ref": provenance["workspace_ref"],
-        "relative_path": provenance["relative_path"],
-        "expected_content_hash": provenance["source_content_hash"],
-    }
-    expected_intake = {
+    if not isinstance(binding, dict):
+        raise OwnerConflict("asset_intake_idempotency_conflict")
+    stored_selector = binding.get("selector")
+    stored_intake = binding.get("intake")
+    expected_intake_logical = {
         "source_kind": values.get("source_kind"),
         "custody_mode": values.get("custody_mode"),
         "display_name": str(values.get("display_name", "")).strip(),
         "media_type": str(
             values.get("media_type", "application/octet-stream")
         ).strip(),
-        "provenance": provenance,
         "asset_ref": values.get("asset_ref"),
         "asynchronous": False,
         "origin_quest_ref": quest_ref,
         "effect_scope_required": True,
     }
-    if binding != {
-        "schema_ref": "meta-research/target-note-intake-effect/v1",
-        "quest_ref": quest_ref,
-        "selector": expected_selector,
-        "intake": expected_intake,
-    }:
+    if (
+        binding.get("schema_ref") != "meta-research/target-note-intake-effect/v1"
+        or binding.get("quest_ref") != quest_ref
+        or not isinstance(stored_selector, dict)
+        or stored_selector.get("target_ref") != target_ref
+        or stored_selector.get("relative_path") != relative_path
+        or not isinstance(stored_intake, dict)
+        or any(stored_intake.get(k) != v for k, v in expected_intake_logical.items())
+    ):
         raise OwnerConflict("asset_intake_idempotency_conflict")
 
 
-def _verify_target_note_workspace(
-    *, graph, target_run_agent, quest_ref: str, provenance: dict[str, object]
-) -> Path:
-    try:
-        graph.verify_target_quest_scope(
-            str(provenance["target_ref"]), quest_ref=quest_ref
-        )
-        workspace, workspace_path = target_run_agent.read_target_workspace_location(
-            provenance["target_run_ref"]
-        )
-    except OwnerConflict as error:
-        raise OwnerConflict("target_note_workspace_invalid") from error
-    if (
-        workspace.target_ref != provenance["target_ref"]
-        or workspace.target_run_ref != provenance["target_run_ref"]
-        or workspace.workspace_ref != provenance["workspace_ref"]
-    ):
-        raise OwnerConflict("target_note_workspace_invalid")
+def _read_target_note_bytes(*, workspace_path: Path, relative_path: str) -> bytes:
     try:
         path = Path(workspace_path)
         if stat.S_ISLNK(path.lstat().st_mode):
             raise OwnerConflict("target_note_symlink_forbidden")
-        return path.resolve(strict=True)
+        root = path.resolve(strict=True)
     except OwnerConflict:
         raise
     except OSError as error:
         raise OwnerConflict("target_note_workspace_invalid") from error
-
-
-def _read_target_note(*, graph, target_run_agent, quest_ref: str, selector: object) -> bytes:
-    provenance = _target_note_provenance(selector)
-    root = _verify_target_note_workspace(
-        graph=graph,
-        target_run_agent=target_run_agent,
-        quest_ref=quest_ref,
-        provenance=provenance,
-    )
-    relative = Path(str(provenance["relative_path"]))
-    path = root.joinpath(relative)
+    relative = Path(relative_path)
+    target_path = root.joinpath(relative)
     current = root
     for part in relative.parts:
         current = current / part
@@ -774,11 +819,11 @@ def _read_target_note(*, graph, target_run_agent, quest_ref: str, selector: obje
             raise OwnerConflict("target_note_source_unavailable") from error
         if stat.S_ISLNK(mode):
             raise OwnerConflict("target_note_symlink_forbidden")
-    resolved = path.resolve(strict=True)
+    resolved = target_path.resolve(strict=True)
     if not resolved.is_relative_to(root.resolve()):
         raise OwnerConflict("target_note_path_invalid")
     try:
-        with path.open("rb") as source:
+        with target_path.open("rb") as source:
             before = os.fstat(source.fileno())
             if not stat.S_ISREG(before.st_mode) or before.st_size > 16_000_000:
                 raise OwnerConflict("target_note_source_invalid")
@@ -798,6 +843,4 @@ def _read_target_note(*, graph, target_run_agent, quest_ref: str, selector: obje
         content.decode("utf-8")
     except UnicodeError as error:
         raise OwnerConflict("target_note_utf8_required") from error
-    if hashlib.sha256(content).hexdigest() != provenance["source_content_hash"]:
-        raise OwnerConflict("target_note_hash_mismatch")
     return content

@@ -127,6 +127,10 @@ def _goal_work_intent_ref(revision_ref: str, work_ref: str) -> str:
     )
 
 
+def _normalize_background(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
 def initial_goal_binding(row) -> dict[str, object]:
     try:
         goal = decoded_object(row.goal_json)
@@ -154,6 +158,7 @@ def initial_goal_binding(row) -> dict[str, object]:
         "goal_revision_ref": initial_goal_revision_ref(row),
         **identity,
         "goal": goal,
+        "background": _normalize_background(goal.get("background_and_initial_direction")),
         "rg_quest_acceptance_receipt_ref": row.receipt_ref,
     }
 
@@ -270,6 +275,7 @@ def _evolved_goal_binding(row, quest) -> dict[str, object]:
         "draft_revision": int(quest.draft_revision),
         "draft_hash": quest.draft_hash,
         "goal": replacement,
+        "background": _normalize_background(replacement.get("background")),
         "rg_quest_acceptance_receipt_ref": quest.receipt_ref,
         "origin": "evolution",
         "sequence": int(row.sequence),
@@ -441,8 +447,24 @@ class QuestGoalOwnerMixin:
         return binding
 
     def query_quest_goal_revision_detail(
-        self, revision_ref: str
+        self, revision_ref: str, *, quest_ref: str | None = None
     ) -> dict[str, object] | None:
+        if quest_ref is not None:
+            if (
+                not isinstance(quest_ref, str)
+                or not quest_ref
+                or not isinstance(revision_ref, str)
+                or not revision_ref
+            ):
+                return None
+            with self._database.read_snapshot() as connection:
+                binding = query_goal_revision_in_transaction(
+                    connection, quest_ref=quest_ref, revision_ref=revision_ref
+                )
+                if binding is None:
+                    return None
+                verify_goal_revision_ancestry_in_transaction(connection, binding)
+                return self._quest_goal_revision_detail_in_transaction(connection, binding)
         binding = self.query_quest_goal_revision(revision_ref)
         if binding is None:
             return None
@@ -714,13 +736,17 @@ class QuestGoalOwnerMixin:
                 decisions=expanded_arrangements,
                 preverified_assets=preverified_assets,
             )
+            # Copy-expand background from parent without mutating command/decision hash.
+            expanded_replacement = dict(decision.replacement)
+            if "background" not in expanded_replacement:
+                expanded_replacement["background"] = _normalize_background(current.get("background"))
             expanded_decision = (
                 EvolutionDecision(
                     expected_revision=str(head.current_revision_ref),
                     conditions_basis=str(current_conditions["basis_ref"]),
                     work_basis=str(current_work["basis_ref"]),
                     cause=cause,
-                    replacement=decision.replacement,
+                    replacement=expanded_replacement,
                     criteria_review=decision.criteria_review,
                     judgment=decision.judgment,
                     conditions=expanded_conditions_review,
@@ -728,7 +754,18 @@ class QuestGoalOwnerMixin:
                     following_direction=decision.following_direction,
                 )
                 if is_submission
-                else decision
+                else EvolutionDecision(
+                    expected_revision=decision.expected_revision,
+                    conditions_basis=decision.conditions_basis,
+                    work_basis=decision.work_basis,
+                    cause=decision.cause,
+                    replacement=expanded_replacement,
+                    criteria_review=decision.criteria_review,
+                    judgment=decision.judgment,
+                    conditions=decision.conditions,
+                    arrangements=decision.arrangements,
+                    following_direction=decision.following_direction,
+                )
             )
             sequence = int(head.current_sequence) + 1
             decision_document = expanded_decision.as_dict()
@@ -943,56 +980,74 @@ class QuestGoalOwnerMixin:
     def query_quest_goal_history(
         self, quest_ref: str, *, offset: int = 0, limit: int = 50
     ) -> dict[str, object]:
+        with self._database.read_snapshot() as connection:
+            return self._query_quest_goal_history_in_transaction(
+                connection, quest_ref, offset=offset, limit=limit
+            )
+
+    def _query_quest_goal_history_in_transaction(
+        self, connection, quest_ref: str, *, offset: int = 0, limit: int = 50
+    ) -> dict[str, object]:
         _required_ref(quest_ref, "quest_goal_history_invalid")
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise OwnerConflict("quest_goal_history_invalid")
-        with self._database.read() as connection:
-            quest = connection.execute(
-                text("SELECT * FROM rg_quests WHERE quest_ref=:quest_ref"),
-                {"quest_ref": quest_ref},
-            ).first()
-            if quest is None:
-                return {"items": [], "offset": offset, "next_offset": None}
-            items: list[dict[str, object]] = []
-            if offset == 0:
-                items.append(
-                    self._quest_goal_revision_detail_in_transaction(
-                        connection, initial_goal_binding(quest)
-                    )
-                )
-                remaining = limit - 1
-                evolved_offset = 0
-            else:
-                remaining = limit
-                evolved_offset = offset - 1
-            evolved = connection.execute(
+        quest = connection.execute(
+            text("SELECT * FROM rg_quests WHERE quest_ref=:quest_ref"),
+            {"quest_ref": quest_ref},
+        ).first()
+        if quest is None:
+            return {"items": [], "total": 0, "offset": offset, "limit": limit, "next_offset": None}
+        evolved_count = int(
+            connection.execute(
                 text(
-                    "SELECT revision_ref FROM rg_quest_goal_revisions WHERE "
-                    "quest_ref=:quest_ref ORDER BY sequence LIMIT :limit OFFSET :offset"
+                    "SELECT COUNT(*) FROM rg_quest_goal_revisions WHERE quest_ref=:quest_ref"
                 ),
-                {
-                    "quest_ref": quest_ref,
-                    "limit": remaining + 1,
-                    "offset": evolved_offset,
-                },
-            ).all()
-            for row in evolved[:remaining]:
-                value = query_goal_revision_in_transaction(
-                    connection, quest_ref=quest_ref, revision_ref=row.revision_ref
+                {"quest_ref": quest_ref},
+            ).scalar_one()
+        )
+        total = 1 + evolved_count
+        items: list[dict[str, object]] = []
+        if offset == 0:
+            items.append(
+                self._quest_goal_revision_detail_in_transaction(
+                    connection, initial_goal_binding(quest)
                 )
-                if value is None:
-                    raise OwnerConflict("quest_goal_revision_invalid")
-                verify_goal_revision_ancestry_in_transaction(connection, value)
-                items.append(
-                    self._quest_goal_revision_detail_in_transaction(
-                        connection, value
-                    )
+            )
+            remaining = limit - 1
+            evolved_offset = 0
+        else:
+            remaining = limit
+            evolved_offset = offset - 1
+        evolved = connection.execute(
+            text(
+                "SELECT revision_ref FROM rg_quest_goal_revisions WHERE "
+                "quest_ref=:quest_ref ORDER BY sequence LIMIT :limit OFFSET :offset"
+            ),
+            {
+                "quest_ref": quest_ref,
+                "limit": remaining + 1,
+                "offset": evolved_offset,
+            },
+        ).all() if offset < total else []
+        for row in evolved[:remaining]:
+            value = query_goal_revision_in_transaction(
+                connection, quest_ref=quest_ref, revision_ref=row.revision_ref
+            )
+            if value is None:
+                raise OwnerConflict("quest_goal_revision_invalid")
+            verify_goal_revision_ancestry_in_transaction(connection, value)
+            items.append(
+                self._quest_goal_revision_detail_in_transaction(
+                    connection, value
                 )
-            has_more = len(evolved) > remaining
+            )
+        next_offset = offset + len(items) if items and offset + len(items) < total else None
         return {
             "items": items,
+            "total": total,
             "offset": offset,
-            "next_offset": offset + len(items) if has_more else None,
+            "limit": limit,
+            "next_offset": next_offset,
         }
 
     def _quest_goal_revision_detail_in_transaction(
@@ -1036,17 +1091,26 @@ class QuestGoalOwnerMixin:
         quest_ref: str,
         *,
         direction_cut: dict[str, object] | None = None,
+        author: ResearchRoot | None = None,
         history_offset: int = 0,
         history_limit: int = 20,
+        intents_offset: int = 0,
+        intents_limit: int | None = None,
     ) -> dict[str, object]:
-        current = self.query_current_quest_goal_revision(quest_ref)
-        if current is None:
-            raise OwnerConflict("quest_goal_revision_not_found")
-        with self._database.read() as connection:
+        if type(intents_offset) is not int or intents_offset < 0:
+            raise OwnerConflict("quest_goal_history_invalid")
+        if intents_limit is not None and (type(intents_limit) is not int or not 1 <= intents_limit <= 25):
+            raise OwnerConflict("quest_goal_history_invalid")
+        with self._database.read_snapshot() as connection:
+            current = query_goal_revision_in_transaction(connection, quest_ref=quest_ref)
+            if current is None:
+                raise OwnerConflict("quest_goal_revision_not_found")
+            verify_goal_revision_ancestry_in_transaction(connection, current)
+            current_revision_ref = str(current["goal_revision_ref"])
             conditions = self._quest_goal_conditions_in_transaction(
                 connection,
                 quest_ref=quest_ref,
-                revision_ref=str(current["goal_revision_ref"]),
+                revision_ref=current_revision_ref,
             )
             intent_rows = connection.execute(
                 text(
@@ -1056,27 +1120,101 @@ class QuestGoalOwnerMixin:
                 ),
                 {"quest_ref": quest_ref},
             ).all()
-            current_revision_ref = str(current["goal_revision_ref"])
+            intents_total = len(intent_rows)
+            if intents_limit is None:
+                selected_intent_rows = intent_rows
+                intents_next_offset = None
+            else:
+                selected_intent_rows = intent_rows[intents_offset : intents_offset + intents_limit]
+                intents_next_offset = (
+                    intents_offset + len(selected_intent_rows)
+                    if selected_intent_rows and intents_offset + len(selected_intent_rows) < intents_total
+                    else None
+                )
             intents = [
                 self._quest_goal_work_intent_view(
                     connection, row, current_revision_ref=current_revision_ref
                 )
-                for row in intent_rows
+                for row in selected_intent_rows
             ]
             alignment = self._quest_goal_alignment_in_transaction(
-                connection, quest_ref=quest_ref, current_ref=str(current["goal_revision_ref"])
+                connection, quest_ref=quest_ref, current_ref=current_revision_ref
             )
-        return {
+            history = self._query_quest_goal_history_in_transaction(
+                connection, quest_ref, offset=history_offset, limit=history_limit
+            )
+            live_work_items = (
+                self._quest_goal_work_in_transaction(
+                    connection, quest_ref=quest_ref, author=author
+                )
+                if author is not None
+                else None
+            )
+            cut_diff: dict[str, object] | None = None
+            if isinstance(direction_cut, dict):
+                frozen_goal = direction_cut.get("goal")
+                frozen_conditions = direction_cut.get("conditions")
+                frozen_work = direction_cut.get("work")
+                changed_fields: list[str] = []
+                if isinstance(frozen_goal, dict):
+                    fg_doc = frozen_goal.get("goal") if isinstance(frozen_goal.get("goal"), dict) else {}
+                    cg_doc = current.get("goal") if isinstance(current.get("goal"), dict) else {}
+                    if fg_doc.get("goal") != cg_doc.get("goal"):
+                        changed_fields.append("goal")
+                    if fg_doc.get("completion_criteria") != cg_doc.get("completion_criteria"):
+                        changed_fields.append("completion_criteria")
+                    fg_bg = _normalize_background(
+                        frozen_goal.get("background")
+                        if "background" in frozen_goal
+                        else fg_doc.get("background_and_initial_direction", fg_doc.get("background"))
+                    )
+                    cg_bg = _normalize_background(current.get("background"))
+                    if fg_bg != cg_bg:
+                        changed_fields.append("background")
+                goal_changed = bool(changed_fields) or (
+                    isinstance(frozen_goal, dict)
+                    and frozen_goal.get("goal_revision_ref") != current_revision_ref
+                )
+                conditions_changed = (
+                    frozen_conditions != conditions
+                    if isinstance(frozen_conditions, dict)
+                    else False
+                )
+                work_changed = False
+                if live_work_items is not None and isinstance(frozen_work, dict):
+                    live_work = work_basis(live_work_items)
+                    work_changed = frozen_work != live_work
+                cut_diff = {
+                    "goal_changed": goal_changed,
+                    "conditions_changed": conditions_changed,
+                    "work_changed": work_changed,
+                    "changed_fields": changed_fields,
+                    "frozen_goal": frozen_goal if isinstance(frozen_goal, dict) else None,
+                }
+        work_block: dict[str, object] = {"intents": intents}
+        if intents_limit is not None:
+            work_block.update(
+                {
+                    "intents_total": intents_total,
+                    "intents_offset": intents_offset,
+                    "intents_limit": intents_limit,
+                    "intents_next_offset": intents_next_offset,
+                }
+            )
+        view: dict[str, object] = {
             "status": "ready",
             "current": current,
             "operation_basis": direction_cut,
             "conditions": conditions,
-            "work": {"intents": intents},
+            "work": work_block,
             "guidance_alignment": alignment,
-            "history": self.query_quest_goal_history(
-                quest_ref, offset=history_offset, limit=history_limit
-            ),
+            "history": history,
         }
+        if live_work_items is not None:
+            view["_live_work"] = [item.as_dict() for item in live_work_items]
+        if cut_diff is not None:
+            view["_direction_cut_diff"] = cut_diff
+        return view
 
     def next_unfulfilled_goal_work_intent(self) -> dict[str, object] | None:
         with self._database.read() as connection:
@@ -1774,6 +1912,10 @@ class QuestGoalOwnerMixin:
                 actual = "superseded"
             elif lifecycle.status == "running":
                 actual = "pending"
+            elif lifecycle.status == "finalizing":
+                actual = "finalizing"
+            elif lifecycle.status == "completed":
+                actual = "completed"
             else:
                 actual = lifecycle.status
         elif row.decision_kind == "do_not_start":

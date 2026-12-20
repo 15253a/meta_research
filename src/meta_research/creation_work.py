@@ -252,7 +252,8 @@ class ProtectedCreation:
                 reference = next((item for item in self.operation.inputs.references
                                   if item["reference_ref"] == source["reference_ref"]), None)
                 if reference is None:
-                    raise OwnerConflict("material_not_visible")
+                    from meta_research.errors import DomainRejected
+                    raise DomainRejected("resource.not_found", message="Material was not found.")
                 with self.owner.server_files._open_reference(reference["source"], source["path"]) as (descriptor, details):
                     if details["kind"] != "file" or details["observation_ref"] != source["observation_ref"]:
                         raise OwnerConflict("material_source_changed")

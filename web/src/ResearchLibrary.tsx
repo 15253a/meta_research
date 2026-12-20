@@ -300,7 +300,7 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
               const scopeLabel = entry.selection?.path || t("整个资产", "Entire asset");
               return readResearchRef(entry.reader).source_ref ? <p key={entry.selection_ref || `${scopeLabel}-${idx}`}><button type="button" onClick={() => void read(entry.reader!, `${selected.name} · ${scopeLabel}`)}>{scopeLabel}</button></p> : null;
             })}</div> : null}
-            {bodyMeta?.text === null ? <p>{t("这是二进制材料，不支持按文本展开，可原位读取只读路径或直接下载原件。", "This binary material cannot be expanded as text; read the read-only path in place or download the original.")}{typeof bodyMeta.hint === "string" && bodyMeta.hint ? <><br /><small>{bodyMeta.hint}</small></> : null}{typeof bodyMeta.access_path === "string" && bodyMeta.access_path ? <><br /><code>{bodyMeta.access_path}</code></> : null}<br /><a href={researchContentDownloadUrl(questRef, selected.reader, typeof bodyMeta.entry_path === "string" ? bodyMeta.entry_path : undefined)}>{t("下载原件", "Download original")}</a></p> : body ? <ReadableOriginal body={body} language={language} onTreatments={(constraintRef, versionRef) => expand(selected.name, { constraint_ref: constraintRef, version_ref: versionRef })} /> : null}
+            {bodyMeta?.text === null ? <p>{t("这是二进制材料，不支持按文本展开，可原位读取只读路径或直接下载原件。", "This binary material cannot be expanded as text; read the read-only path in place or download the original.")}{typeof bodyMeta.hint === "string" && bodyMeta.hint ? <><br /><small>{bodyMeta.hint}</small></> : null}{typeof bodyMeta.access_path === "string" && bodyMeta.access_path ? <><br /><code>{bodyMeta.access_path}</code></> : null}<br /><a href={researchContentDownloadUrl(questRef, selected.reader, typeof bodyMeta.entry_path === "string" ? bodyMeta.entry_path : undefined)}>{t("下载原件", "Download original")}</a></p> : body ? <ReadableOriginal body={body} language={language} onTreatments={(constraintRef) => expand(selected.name, { constraint_ref: constraintRef })} /> : null}
             {!body && bodyMeta?.text !== null && bodyMeta?.complete === true && bodyMeta?.kind !== "directory" && bodyMeta?.kind !== "selections" ? <p>{t("此原文为空。", "This original is empty.")}</p> : null}
             {bodyBusy ? <p role="status">{t("正在读取…", "Reading…")}</p> : null}
             {bodyError ? <div role="alert"><p>{bodyError === "content_drifted" ? t("读取期间记录已变化。请从头重读，避免混合不同版本。", "This record changed while reading. Restart to avoid mixing versions.") : t("原文暂时不可读。已读内容保留，可重试。", "The original is temporarily unavailable. Previously read content is retained.")}</p><button onClick={() => void read(selected.reader, selected.name, bodyNext ?? 0)}>{t("重试读取", "Retry reading")}</button><details><summary>{t("技术详情", "Technical details")}</summary><code>{bodyError}</code></details></div> : null}
@@ -334,7 +334,7 @@ function humanLabel(value: string, language: "zh" | "en"): string {
   };
   return labels[value]?.[language === "zh" ? 0 : 1] ?? value;
 }
-function ReadableOriginal({ body, language, onTreatments }: { body: string; language: "zh" | "en"; onTreatments: (constraintRef: string, versionRef: string) => void }) {
+function ReadableOriginal({ body, language, onTreatments }: { body: string; language: "zh" | "en"; onTreatments: (constraintRef: string) => void }) {
   let parsed: unknown;
   try { parsed = JSON.parse(body); } catch { return <pre className="library-prose">{body}</pre>; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return <pre className="library-prose">{body}</pre>;
@@ -369,7 +369,7 @@ function ReadableOriginal({ body, language, onTreatments }: { body: string; lang
       <p>{t("当前状态：", "Current status: ")}{humanLabel(text(record.status), language) || t("未记录", "Not recorded")}</p>
       <p>{t("约束力度：", "Strength: ")}{[t("供参考", "For reference"), t("有所倾向", "Some preference"), t("优先考虑", "Prioritize"), t("强烈要求", "Strong request"), t("按我设定", "Follow as specified")][Number(guidance.strength) - 1] ?? t("未记录", "Not recorded")}</p>
       <p>{t("作用范围：", "Scope: ")}{scope ? humanLabel(text(scope.kind), language) : t("原记录未单独指定，请查看完整原文。", "Not separately specified in this record; inspect the complete original.")}</p>
-      {record.treatment_count === 0 ? <p>{t("尚无处理记录。", "No treatment recorded yet.")}</p> : typeof record.treatment_count === "number" && text(record.constraint_ref) && text(record.guidance_hash) ? <button onClick={() => onTreatments(text(record.constraint_ref), text(record.guidance_hash))}>{t("查看处理记录", "View treatments")} ({record.treatment_count})</button> : null}
+      {record.treatment_count === 0 ? <p>{t("尚无处理记录。", "No treatment recorded yet.")}</p> : typeof record.treatment_count === "number" && text(record.constraint_ref) ? <button onClick={() => onTreatments(text(record.constraint_ref))}>{t("查看处理记录", "View treatments")} ({record.treatment_count})</button> : null}
     </section> : null}
     {isTreatment ? <section><h5>{t("处理结果与目标影响", "Treatment and goal impact")}</h5><p>{humanLabel(text(record.disposition), language)}</p><p>{humanLabel(text(record.goal_impact), language)}</p>
       <p>{t("处理来源：", "Handled by: ")}{humanLabel(text(identity?.root_kind), language)}</p>

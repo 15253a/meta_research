@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from meta_research.database import Database
+from meta_research.errors import DomainRejected
 from meta_research.feed import DurableFeed
 from meta_research.owners.common import (
     AcceptanceReceipt,
@@ -366,6 +367,14 @@ class SQLiteHumanRequestOwner:
             if replay is not None:
                 request_ref = replay
             else:
+                now = time.time()
+                if request_kind == "research_time_extension" and contract.get("quest_ref"):
+                    _materialize_expired_time_extensions_in_transaction(
+                        connection,
+                        quest_ref=cast(str, contract["quest_ref"]),
+                        now=now,
+                        feed=self._feed,
+                    )
                 contract, waiter = _freeze_research_time_request(connection, contract, waiter)
                 identity_hash = canonical_hash(contract)
                 row = connection.execute(
@@ -376,7 +385,12 @@ class SQLiteHumanRequestOwner:
                     ),
                     {"issuer": self._issuer, "identity_hash": identity_hash},
                 ).first()
-                now = time.time()
+                if request_kind == "research_time_extension" and contract.get("quest_ref"):
+                    _require_no_other_open_time_extension(
+                        connection,
+                        quest_ref=cast(str, contract["quest_ref"]),
+                        exclude_request_ref=None if row is None else cast(str, row.request_ref),
+                    )
                 created = row is None
                 if row is None:
                     request_id = new_ref("human_request")
@@ -494,15 +508,28 @@ class SQLiteHumanRequestOwner:
                 request_hash,
             )
             if replay is not None:
-                request_ref = replay
                 effect = _open_effect_row(
                     connection,
                     issuer=self._issuer,
                     effect_key=effect_key,
                 )
-                if effect is None or effect.request_ref != request_ref:
+                if effect is None:
                     raise OwnerConflict("human_request_open_effect_invalid")
+                # Same-request revisions transfer open_effect to the successor revision.
+                request_ref = cast(str, effect.request_ref)
             else:
+                now = time.time()
+                if request_kind == "research_time_extension" and contract.get("quest_ref"):
+                    _materialize_expired_time_extensions_in_transaction(
+                        connection,
+                        quest_ref=cast(str, contract["quest_ref"]),
+                        now=now,
+                        feed=self._feed,
+                    )
+                    _require_no_other_open_time_extension(
+                        connection,
+                        quest_ref=cast(str, contract["quest_ref"]),
+                    )
                 contract, waiter = _freeze_research_time_request(connection, contract, waiter)
                 predecessor = None
                 if predecessor_request_ref is not None:
@@ -517,7 +544,6 @@ class SQLiteHumanRequestOwner:
                         generation=cast(int, waiter["generation"]),
                         quest_ref=quest_ref,
                     )
-                now = time.time()
                 continues_system_operation = bool(
                     predecessor is not None
                     and predecessor.kind == "system_operation_help"
@@ -855,6 +881,14 @@ class SQLiteHumanRequestOwner:
             if replay is not None:
                 successor_ref = replay
             else:
+                now = time.time()
+                if current.kind == "research_time_extension" and current.quest_ref:
+                    _materialize_expired_time_extensions_in_transaction(
+                        connection,
+                        quest_ref=cast(str, current.quest_ref),
+                        now=now,
+                        feed=self._feed,
+                    )
                 row = _request_row(connection, self._issuer, request_ref)
                 if row is None:
                     raise OwnerConflict("human_request_not_found")
@@ -873,13 +907,18 @@ class SQLiteHumanRequestOwner:
                 ):
                     raise OwnerConflict("human_request_revision_stale")
                 if current.kind == "research_time_extension":
+                    if current.quest_ref:
+                        _require_no_other_open_time_extension(
+                            connection,
+                            quest_ref=cast(str, current.quest_ref),
+                            exclude_request_ref=request_ref,
+                        )
                     if any(waiter["target_assertion"] != contract["target_assertion"] for waiter in waiters):
                         raise OwnerConflict("research_time_extension_invalid")
                     contract, _ = _freeze_research_time_request(connection, contract, waiters[0])
                     waiters = tuple({**waiter, "target_assertion": contract["target_assertion"]} for waiter in waiters)
                 if canonical_hash(contract) == row.identity_hash:
                     raise OwnerConflict("human_request_revision_unchanged")
-                now = time.time()
                 successor_revision = expected_revision + 1
                 successor_ref = f"{row.request_id}:r{successor_revision}"
                 connection.execute(
@@ -914,6 +953,71 @@ class SQLiteHumanRequestOwner:
                         request_ref=successor_ref,
                         waiter=waiter,
                         now=now,
+                    )
+                prior_effect = connection.execute(
+                    text(
+                        "SELECT * FROM owner_human_request_open_effects WHERE "
+                        "issuer = :issuer AND request_ref = :request_ref"
+                    ),
+                    {"issuer": self._issuer, "request_ref": request_ref},
+                ).first()
+                if prior_effect is not None:
+                    if not any(
+                        w["waiter_ref"] == prior_effect.waiter_ref
+                        and int(w["generation"]) == int(prior_effect.generation)
+                        for w in waiters
+                    ):
+                        raise OwnerConflict("human_request_open_effect_invalid")
+                    binding_obj = decoded_object(prior_effect.operation_binding_json)
+                    yield_fact = _operation_yield_fact(
+                        request_ref=successor_ref,
+                        waiter={
+                            "waiter_ref": prior_effect.waiter_ref,
+                            "generation": int(prior_effect.generation),
+                        },
+                        operation_binding=binding_obj,
+                    )
+                    yield_hash = canonical_hash(yield_fact)
+                    new_receipt_hash = _open_effect_receipt_hash(
+                        issuer=self._issuer,
+                        effect_id=prior_effect.effect_id,
+                        request_ref=successor_ref,
+                        waiter_ref=prior_effect.waiter_ref,
+                        generation=int(prior_effect.generation),
+                        operation_binding_hash=prior_effect.operation_binding_hash,
+                        yield_fact_hash=yield_hash,
+                        predecessor_request_ref=request_ref,
+                    )
+                    connection.execute(
+                        text(
+                            "UPDATE owner_human_request_open_effects SET "
+                            "request_ref = :successor_ref, "
+                            "yield_fact_json = :yield_json, "
+                            "yield_fact_hash = :yield_hash, "
+                            "receipt_hash = :receipt_hash "
+                            "WHERE issuer = :issuer AND effect_key = :effect_key"
+                        ),
+                        {
+                            "successor_ref": successor_ref,
+                            "yield_json": canonical_json(yield_fact),
+                            "yield_hash": yield_hash,
+                            "receipt_hash": new_receipt_hash,
+                            "issuer": self._issuer,
+                            "effect_key": prior_effect.effect_key,
+                        },
+                    )
+                    connection.execute(
+                        text(
+                            "UPDATE owner_human_request_commands SET "
+                            "result_ref = :successor_ref "
+                            "WHERE issuer = :issuer AND idempotency_key = :effect_key "
+                            "AND command_kind = 'open_effect'"
+                        ),
+                        {
+                            "successor_ref": successor_ref,
+                            "issuer": self._issuer,
+                            "effect_key": prior_effect.effect_key,
+                        },
                     )
                 _record_command(
                     connection,
@@ -1614,16 +1718,89 @@ class SQLiteHumanRequestOwner:
         return self._response_verifier
 
 
+def _materialize_expired_time_extensions_in_transaction(
+    connection: Connection,
+    *,
+    quest_ref: str,
+    now: float,
+    feed: DurableFeed,
+) -> None:
+    """Materialize expired open research_time_extension zombie rows across ALL issuers."""
+    expired_rows = connection.execute(
+        text(
+            "SELECT * FROM owner_human_requests "
+            "WHERE quest_ref = :quest_ref AND kind = 'research_time_extension' "
+            "AND status = 'open' AND expires_at IS NOT NULL AND expires_at <= :now"
+        ),
+        {"quest_ref": quest_ref, "now": now},
+    ).all()
+    for row in expired_rows:
+        connection.execute(
+            text(
+                "UPDATE owner_human_requests SET status = 'expired', "
+                "updated_at = :now WHERE request_ref = :request_ref AND status = 'open'"
+            ),
+            {"now": now, "request_ref": row.request_ref},
+        )
+        connection.execute(
+            text(
+                "UPDATE owner_human_request_waiters SET status = 'cancelled', "
+                "updated_at = :now WHERE request_ref = :request_ref AND status = 'blocked'"
+            ),
+            {"now": now, "request_ref": row.request_ref},
+        )
+        _insert_disposition(
+            connection,
+            issuer=row.issuer,
+            request_ref=row.request_ref,
+            decision="expired",
+            evaluation_ref=None,
+            now=now,
+        )
+        state_table = _OWNER_STATE_TABLES.get(row.issuer)
+        if state_table is not None:
+            connection.execute(
+                text(f"UPDATE {state_table} SET revision = revision + 1 WHERE singleton = 'owner'")
+            )
+        feed.record(
+            connection,
+            f"{row.issuer}.human_request_expired",
+            {"request_ref": row.request_ref, "expires_at": float(row.expires_at)},
+        )
+
+
+def _require_no_other_open_time_extension(
+    connection: Connection,
+    *,
+    quest_ref: str,
+    exclude_request_ref: str | None = None,
+) -> None:
+    rows = connection.execute(
+        text(
+            "SELECT request_ref, issuer FROM owner_human_requests "
+            "WHERE quest_ref = :quest_ref AND kind = 'research_time_extension' "
+            "AND status = 'open'"
+        ),
+        {"quest_ref": quest_ref},
+    ).all()
+    for row in rows:
+        if row.request_ref != exclude_request_ref:
+            raise DomainRejected(
+                "resource.conflict",
+                message="An open research_time_extension request already exists for this Quest.",
+                legacy_code="research_time_extension_already_open",
+            )
+
+
 def _freeze_research_time_request(connection, contract, waiter):
-    """Bind the first submission to system time without changing replay inputs."""
+    """Freeze system budget_revision and time snapshot without requiring caller hashes."""
     if contract["kind"] != "research_time_extension":
         return contract, waiter
     target = contract["target_assertion"]
     condition = target.get("condition")
     extension = condition.get("time_extension") if isinstance(condition, dict) else None
     if (not isinstance(extension, dict)
-            or set(extension) != {"budget_revision", "requested_additional_seconds"}
-            or not isinstance(extension.get("budget_revision"), str)
+            or set(extension) != {"requested_additional_seconds"}
             or not contract.get("quest_ref")
             or waiter["target_assertion"] != target):
         raise OwnerConflict("research_time_extension_invalid")
@@ -1633,9 +1810,17 @@ def _freeze_research_time_request(connection, contract, waiter):
         raise OwnerConflict("research_time_extension_invalid")
     from meta_research.quest_research_time import read_quest_research_time_in_transaction
     snapshot = read_quest_research_time_in_transaction(connection, contract["quest_ref"])
-    if snapshot["budget_revision"] != extension["budget_revision"]:
-        raise OwnerConflict("research_time_budget_stale")
-    frozen = {**target, "condition": {**condition, "time_extension": {**extension, "snapshot": snapshot}}}
+    frozen = {
+        **target,
+        "condition": {
+            **condition,
+            "time_extension": {
+                "budget_revision": snapshot["budget_revision"],
+                "requested_additional_seconds": seconds,
+                "snapshot": snapshot,
+            },
+        },
+    }
     return {**contract, "target_assertion": frozen}, {**waiter, "target_assertion": frozen}
 
 

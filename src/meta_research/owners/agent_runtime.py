@@ -14346,39 +14346,54 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             if not isinstance(predecessor_ref, str):
                 raise OwnerConflict("root_human_request_scope_stale")
             predecessor = self.query_human_request(predecessor_ref)
-            predecessor_effect = (
-                None
-                if predecessor is None
-                else predecessor.get("open_effect")
-            )
-            predecessor_binding = (
-                None
-                if not isinstance(predecessor_effect, dict)
-                else predecessor_effect.get("operation_binding")
-            )
-            predecessor_generation = (
-                None if predecessor is None else predecessor.get("generation")
-            )
-            if (
-                not isinstance(predecessor_binding, dict)
-                or not isinstance(predecessor_generation, int)
-                or any(
-                    predecessor_binding.get(name) != binding.get(name)
-                    for name in (
-                        "quest_ref",
-                        "task_ref",
-                        "root_session_ref",
-                        "operation_id",
-                        "request_owner",
-                    )
+            # Same-request revisions transfer open_effect to the successor revision
+            # while superseding predecessor and keeping the waiter generation unchanged.
+            is_same_request_revision = (
+                predecessor is not None
+                and predecessor.get("request_id") == request.get("request_id")
+                and predecessor.get("status") == "superseded"
+                and predecessor.get("open_effect") is None
+                and any(
+                    isinstance(w, dict)
+                    and w.get("waiter_ref") == waiter.get("waiter_ref")
+                    and w.get("generation") == waiter.get("generation")
+                    for w in (predecessor.get("direct_waiters") or ())
                 )
-            ):
-                raise OwnerConflict("root_human_request_scope_stale")
-            if not isinstance(expected_generation, int):
-                raise OwnerConflict("root_human_request_scope_stale")
-            expected_generation = max(
-                expected_generation, predecessor_generation + 1
             )
+            if not is_same_request_revision:
+                predecessor_effect = (
+                    None
+                    if predecessor is None
+                    else predecessor.get("open_effect")
+                )
+                predecessor_binding = (
+                    None
+                    if not isinstance(predecessor_effect, dict)
+                    else predecessor_effect.get("operation_binding")
+                )
+                predecessor_generation = (
+                    None if predecessor is None else predecessor.get("generation")
+                )
+                if (
+                    not isinstance(predecessor_binding, dict)
+                    or not isinstance(predecessor_generation, int)
+                    or any(
+                        predecessor_binding.get(name) != binding.get(name)
+                        for name in (
+                            "quest_ref",
+                            "task_ref",
+                            "root_session_ref",
+                            "operation_id",
+                            "request_owner",
+                        )
+                    )
+                ):
+                    raise OwnerConflict("root_human_request_scope_stale")
+                if not isinstance(expected_generation, int):
+                    raise OwnerConflict("root_human_request_scope_stale")
+                expected_generation = max(
+                    expected_generation, predecessor_generation + 1
+                )
         if (
             scope.get("quest_ref") != binding.get("quest_ref")
             or scope.get("waiter_ref") != waiter.get("waiter_ref")

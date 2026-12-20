@@ -265,7 +265,8 @@ class CreationMaterialOperation:
         if material_snapshot(self.human, self.inputs.anchor).set_hash != self.inputs.set_hash:
             raise OwnerConflict("creation_input_stale")
         if reference_ref is not None and reference_ref not in {item["reference_ref"] for item in self.inputs.references}:
-            raise OwnerConflict("material_not_visible")
+            from meta_research.errors import DomainRejected
+            raise DomainRejected("resource.not_found", message="Material was not found.")
 
     def witness(self, reference_ref, path, page):
         content = material_bytes(page)

@@ -14,14 +14,51 @@ from meta_research.provider_supervisor import provider_operation_ref
 
 class GuidanceRuntimeMixin:
     def root_human_response_events(self, scope: GuidanceRuntimeScope):
+        from meta_research.work_materials import quest_material_aliases
+
         verified = self._verify_root_agent_runtime_scope(**scope.as_dict(),
             allowed_statuses=frozenset({"admitted", "executed", "running", "suspended"}))
+        quest_ref = verified["quest_ref"]
         with self._database.read() as connection:
             effects = connection.execute(text(
                 "SELECT request_ref, effect_id, operation_binding_json, operation_binding_hash "
                 "FROM owner_human_request_open_effects WHERE issuer='agent_runtime' "
                 "AND waiter_ref=:waiter ORDER BY created_at, request_ref"
             ), {"waiter": "root_run:" + scope.run_ref}).all()
+            material_entries = (
+                quest_material_aliases(connection, quest_ref, visible_only=False)
+                if quest_ref
+                else []
+            )
+            hidden_refs = {
+                entry.reference_ref
+                for entry in material_entries
+                if not (entry.ready and entry.visible_to_agents)
+            }
+            visible_alias_by_ref = {
+                entry.reference_ref: entry.material_key
+                for entry in material_entries
+                if entry.ready and entry.visible_to_agents
+            }
+            hidden_paths: set[str] = set()
+            if hidden_refs:
+                hidden_rows = connection.execute(
+                    text(
+                        "SELECT r.reference_ref, r.selection_json "
+                        "FROM hc_work_material_references r "
+                        "WHERE r.visible_to_agents = 0"
+                    )
+                ).all()
+                for hrow in hidden_rows:
+                    if hrow.reference_ref not in hidden_refs:
+                        continue
+                    try:
+                        sel = decoded_object(hrow.selection_json)
+                    except (TypeError, ValueError):
+                        continue
+                    abs_path = sel.get("absolute_path")
+                    if isinstance(abs_path, str) and abs_path:
+                        hidden_paths.add(abs_path)
         events = []
         for effect in effects:
             binding = decoded_object(effect.operation_binding_json)
@@ -30,22 +67,33 @@ class GuidanceRuntimeMixin:
             if (binding.get("root_kind") != scope.root_kind
                     or binding.get("task_ref") != scope.run_ref
                     or binding.get("root_session_ref") != scope.root_session_ref
-                    or binding.get("quest_ref") != verified["quest_ref"]):
+                    or binding.get("quest_ref") != quest_ref):
                 continue
             request = self.query_human_request(effect.request_ref)
             if request is None or request.get("current") is not True:
                 continue
             for response in request["responses"]:
                 delivery = response.get("delivery")
+                projected_delivery = None
+                if isinstance(delivery, dict):
+                    from meta_research.human_upload_content import filter_visible_response_delivery
+
+                    with self._database.read() as connection:
+                        projected_delivery = filter_visible_response_delivery(
+                            connection,
+                            quest_ref=quest_ref,
+                            response_ref=response["response_ref"],
+                            delivery=delivery,
+                            visible_alias_by_ref=visible_alias_by_ref,
+                            hidden_paths=hidden_paths,
+                        )
                 events.append({
                     "kind": "human_request_response", "request_ref": effect.request_ref,
                     "response_ref": response["response_ref"], "effect_id": effect.effect_id,
                     "prepared_at": response["created_at"],
                     "decision": response["decision"], "note": response["note"],
                     "facts": response["facts"],
-                    **({"delivery": {name: delivery[name] for name in
-                        ("reply_file", "uploaded_files", "linked_locators", "work_materials") if name in delivery}}
-                       if isinstance(delivery, dict) else {}),
+                    **({"delivery": projected_delivery} if projected_delivery else {}),
                 })
         return events
 

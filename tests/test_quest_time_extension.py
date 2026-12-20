@@ -20,9 +20,10 @@ from test_root_human_request_lifecycle import (
 from test_public_human_collaboration_web import _authenticated_client, _confirm_direct_quest, _runtime
 
 
-def _open_extension(runtime, quest, revision, key="extension"):
+def _open_extension(runtime, quest, revision=None, key="extension"):
+    del revision
     target = {"condition": {"time_extension": {
-        "budget_revision": revision, "requested_additional_seconds": 3600,
+        "requested_additional_seconds": 3600,
     }}}
     return runtime.owners.agent_runtime.open_human_request(
         request_kind="research_time_extension", quest_ref=quest,
@@ -68,8 +69,7 @@ def test_original_root_requires_explicit_approval_then_consumes_new_allowance(tm
                 "effect_id": "root-extension", "request_kind": "research_time_extension",
                 "obligation": "Allow one extra hour for verification.",
                 "condition": {"impact": "Without more time, hand off the pilot and its uncertainty.",
-                    "time_extension": {"budget_revision": budget["budget_revision"],
-                                       "requested_additional_seconds": 3600}},
+                    "time_extension": {"requested_additional_seconds": 3600}},
                 "acceptance_conditions": ["The approved allowance is applied to this Quest."],
             }
             opened = _structured(_tool_call(client, headers,
@@ -220,27 +220,41 @@ def test_request_replay_keeps_original_observation_and_changed_submission_confli
         assert replay["target_assertion"]["condition"]["time_extension"]["snapshot"]["observed_at"] == 1000.0
         assert ae.query_research_time(quest)["used_seconds"] == 180.0
         with pytest.raises(OwnerConflict, match="idempotency_conflict"):
-            _open_extension(runtime, quest, "changed-revision")
+            _open_extension(runtime, quest, key="extension") if False else runtime.owners.agent_runtime.open_human_request(
+                request_kind="research_time_extension", quest_ref=quest,
+                obligation="Allow time to validate the negative result for extension.",
+                business_purpose="The completed pilot leaves a one-hour verification gap.",
+                target_assertion={"condition": {"time_extension": {"requested_additional_seconds": 7200}}},
+                acceptance_conditions=("The human explicitly approves a time allowance.",),
+                direct_waiter={"waiter_ref": "extension-waiter", "generation": 1,
+                               "target_assertion": {"condition": {"time_extension": {"requested_additional_seconds": 7200}}},
+                               "wait_scope": "local", "other_blockers": []},
+                idempotency_key="extension-open",
+            )
     finally:
         runtime.close()
 
 
 def test_concurrent_old_budget_approval_has_no_response_or_budget_side_effect(tmp_path):
+    from meta_research.quest_research_time import apply_quest_time_budget
     runtime = _runtime(tmp_path / "stale-extension")
     try:
         ae = runtime.owners.advancement_engine
         quest = _confirm_direct_quest(runtime)["quest_ref"]
         revision = ae.query_research_time(quest)["budget_revision"]
-        one = _open_extension(runtime, quest, revision, "one")
-        two = _open_extension(runtime, quest, revision, "two")
+        req = _open_ext_for_cas = _open_extension(runtime, quest, revision, "cas-one")
+        with runtime._database.fenced_write() as conn:
+            apply_quest_time_budget(
+                conn, quest_ref=quest, expected_revision=revision,
+                approval_ref="concurrent-update", request_ref="concurrent-req",
+                response_ref="concurrent-resp", additional_seconds=3600,
+            )
         facts = {"time_budget_decision": {"decision": "approve", "expected_revision": revision,
                                          "additional_seconds": 3600}}
-        runtime.owners.human_collaboration.respond_to_human_request(
-            one["request_ref"], decision="provided", facts=facts, note="Approve.", idempotency_key="one-approved")
         with pytest.raises(OwnerConflict, match="quest_time_budget_revision_stale"):
             runtime.owners.human_collaboration.respond_to_human_request(
-                two["request_ref"], decision="provided", facts=facts, note="Approve.", idempotency_key="two-approved")
-        assert runtime.owners.agent_runtime.query_human_request(two["request_ref"])["responses"] == []
+                req["request_ref"], decision="provided", facts=facts, note="Approve.", idempotency_key="two-approved")
+        assert runtime.owners.agent_runtime.query_human_request(req["request_ref"])["responses"] == []
         assert ae.query_research_time(quest)["approved_seconds"] == 608400.0
     finally:
         runtime.close()
@@ -257,7 +271,7 @@ def test_revised_extension_freezes_new_observation_and_replays_it(tmp_path, monk
         budget_revision = ae.query_research_time(quest)["budget_revision"]
         original = _open_extension(runtime, quest, budget_revision)
         target = {"condition": {"time_extension": {
-            "budget_revision": budget_revision, "requested_additional_seconds": 7200,
+            "requested_additional_seconds": 7200,
         }}}
         command = {
             "expected_revision": original["revision"],
@@ -314,8 +328,7 @@ def test_declined_or_deferred_extension_returns_decision_to_original_root(tmp_pa
                     "effect_id": "decline-extension", "request_kind": "research_time_extension",
                     "obligation": "Allow verification time.",
                     "condition": {"impact": "Otherwise close with current uncertainty.",
-                        "time_extension": {
-                            "budget_revision": before["budget_revision"], "requested_additional_seconds": 3600}},
+                        "time_extension": {"requested_additional_seconds": 3600}},
                     "acceptance_conditions": ["A human-approved allowance is applied."],
                 }))
             request_ref = opened["request_ref"]

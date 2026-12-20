@@ -363,7 +363,7 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
         hr_view = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="responses", request_ref=opened["request_ref"], response_ref=response_ref))
         assert "upload_readers" not in hr_view or hr_view["upload_readers"] == []
         denied = _call(runtime, channel, "research_memory.content.read", source_ref=response_ref, entry_path="secret.pdf")
-        assert denied["isError"] is True and denied["structuredContent"]["code"] == "material_not_visible"
+        assert denied["isError"] is True and denied["structuredContent"]["code"] == "resource.not_found"
         # Web authorized human browser preview & download still succeed
         web_preview = client.get("/api/v1/research-content", params={"quest_ref": quest_ref, "source_ref": response_ref, "entry_path": "secret.pdf"})
         assert web_preview.status_code == 200 and web_preview.json()["text"] is None

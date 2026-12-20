@@ -113,6 +113,144 @@ def _response_uploads(human, connection, quest_ref, source_ref, version_ref, *, 
     return uploads, visibility_by_path, "human_response_spool_invalid"
 
 
+def filter_visible_response_delivery(
+    connection,
+    *,
+    quest_ref: str | None,
+    response_ref: str,
+    delivery: object,
+    visible_alias_by_ref: dict[str, str] | None = None,
+    hidden_paths: set[str] | None = None,
+) -> dict[str, object] | None:
+    """Filter response delivery using the authoritative upload_selections visibility mapping."""
+    if not isinstance(delivery, dict):
+        return None
+    hidden_rel_paths: set[str] = set()
+    row = connection.execute(
+        text(
+            "SELECT delivery_ref, idempotency_key, command_json "
+            "FROM hc_reply_deliveries WHERE response_ref = :response AND state = 'ready'"
+        ),
+        {"response": response_ref},
+    ).first()
+    if row is not None:
+        mat_rows = connection.execute(
+            text(
+                "SELECT r.selection_json, r.visible_to_agents "
+                "FROM hc_work_material_references r "
+                "JOIN hc_work_material_submissions s USING(submission_ref) "
+                "WHERE s.idempotency_key = :key AND s.state = 'ready'"
+            ),
+            {"key": row.idempotency_key},
+        ).all()
+        abs_visibility: dict[str, bool] = {}
+        for mat_row in mat_rows:
+            try:
+                sel = json.loads(mat_row.selection_json) if mat_row.selection_json else {}
+            except ValueError:
+                sel = {}
+            abs_path = sel.get("absolute_path") if isinstance(sel, dict) else None
+            if isinstance(abs_path, str):
+                abs_visibility[abs_path] = bool(getattr(mat_row, "visible_to_agents", 1))
+        try:
+            spool = json.loads(row.command_json) if row.command_json else {}
+        except ValueError:
+            spool = {}
+        prefix = "inbox/" + canonical_hash({"delivery_ref": row.delivery_ref}) + "/"
+        for saved in spool.get("upload_selections", ()) if isinstance(spool, dict) else ():
+            if not isinstance(saved, dict) or not isinstance(saved.get("relative_path"), str):
+                continue
+            sel = saved.get("selection")
+            abs_path = sel.get("absolute_path") if isinstance(sel, dict) else None
+            if isinstance(abs_path, str) and abs_path in abs_visibility and not abs_visibility[abs_path]:
+                hidden_rel_paths.add(saved["relative_path"])
+                hidden_rel_paths.add(prefix + saved["relative_path"])
+    alias_map = visible_alias_by_ref
+    denied_paths = set(hidden_paths) if hidden_paths is not None else None
+    if quest_ref and (alias_map is None or denied_paths is None):
+        from meta_research.work_materials import quest_material_aliases
+
+        material_entries = quest_material_aliases(connection, quest_ref, visible_only=False)
+        if alias_map is None:
+            alias_map = {
+                entry.reference_ref: entry.material_key
+                for entry in material_entries
+                if entry.ready and entry.visible_to_agents
+            }
+        if denied_paths is None:
+            denied_paths = set()
+            hidden_refs = {entry.reference_ref for entry in material_entries if not entry.visible_to_agents}
+            if hidden_refs:
+                hidden_rows = connection.execute(
+                    text(
+                        "SELECT r.reference_ref, r.selection_json "
+                        "FROM hc_work_material_references r "
+                        "WHERE r.visible_to_agents = 0"
+                    )
+                ).all()
+                for hrow in hidden_rows:
+                    if hrow.reference_ref not in hidden_refs:
+                        continue
+                    try:
+                        sel = json.loads(hrow.selection_json) if hrow.selection_json else {}
+                    except ValueError:
+                        continue
+                    abs_path = sel.get("absolute_path") if isinstance(sel, dict) else None
+                    if isinstance(abs_path, str) and abs_path:
+                        denied_paths.add(abs_path)
+    alias_map = alias_map or {}
+    denied_paths = denied_paths or set()
+    has_hidden_material = False
+    projected: dict[str, object] = {}
+    for name in ("reply_file", "uploaded_files", "linked_locators", "work_materials"):
+        if name not in delivery:
+            continue
+        if name == "work_materials":
+            raw_wm = delivery.get(name)
+            if isinstance(raw_wm, list):
+                visible_wm = [
+                    {"reference_ref": alias_map[str(item.get("reference_ref") or "")],
+                     "material_key": alias_map[str(item.get("reference_ref") or "")]}
+                    for item in raw_wm
+                    if isinstance(item, dict) and str(item.get("reference_ref") or "") in alias_map
+                ]
+                if len(visible_wm) < len(raw_wm):
+                    has_hidden_material = True
+                if visible_wm:
+                    projected[name] = visible_wm
+        elif name == "linked_locators":
+            raw_links = delivery.get(name)
+            if isinstance(raw_links, list):
+                kept_links = [
+                    item for item in raw_links
+                    if not (isinstance(item, dict) and item.get("locator") in denied_paths)
+                ]
+                if len(kept_links) < len(raw_links):
+                    has_hidden_material = True
+                if kept_links:
+                    projected[name] = kept_links
+        elif name == "uploaded_files":
+            raw_uploads = delivery.get(name)
+            if isinstance(raw_uploads, list):
+                kept_uploads = []
+                for item in raw_uploads:
+                    item_path = item.get("path") if isinstance(item, dict) else None
+                    if isinstance(item_path, str) and (
+                        item_path in hidden_rel_paths
+                        or item_path in denied_paths
+                    ):
+                        has_hidden_material = True
+                        continue
+                    kept_uploads.append(item)
+                if kept_uploads:
+                    projected[name] = kept_uploads
+        elif name == "reply_file":
+            projected[name] = delivery[name]
+    if has_hidden_material:
+        projected.pop("reply_file", None)
+    return projected or None
+
+
 def _uploads(human, *, quest_ref, source_ref, version_ref, respect_visibility: bool = False):
     database = getattr(human, "_database", None)
     if database is None:
@@ -208,7 +346,8 @@ def _select_upload(
     if len(selected) != 1:
         raise OwnerConflict("content_entry_invalid")
     if respect_visibility and not visibility_by_path.get(entry_path, True):
-        raise OwnerConflict("material_not_visible")
+        from meta_research.errors import DomainRejected
+        raise DomainRejected("resource.not_found", message="Material was not found.")
     if not decode:
         return resolved_version, selected[0], b"", str(selected[0].get("sha256") or ""), code
     content, digest = _bytes(selected[0], code)
@@ -320,13 +459,11 @@ def human_upload_readers(
             {
                 "path": upload["relative_path"],
                 "media_type": upload["media_type"],
-                "content_hash": digest,
                 "bytes": len(content),
                 "reader": canonical_reader(
                     "research_memory.content.read",
                     {
                         "source_ref": source_ref,
-                        "version_ref": version_ref,
                         "entry_path": upload["relative_path"],
                     },
                     source_quest_ref=source_quest_ref,
@@ -381,7 +518,7 @@ def read_human_upload(
             respect_visibility=respect_visibility,
             resolved_upload=(upload, content, digest),
         )
-        return binary_byte_page(
+        page = binary_byte_page(
             source_ref=source_ref,
             entry_path=entry_path,
             media_type=upload["media_type"],
@@ -391,9 +528,14 @@ def read_human_upload(
             content_hash=digest,
             entry_hash=digest,
         )
+        if respect_visibility:
+            page.pop("version_ref", None)
+            page.pop("content_hash", None)
+            page.pop("entry_hash", None)
+        return page
     complete = (len(content) == 0 and offset == 0) or (offset + consumed >= len(content))
     next_offset = None if complete else offset + consumed
-    return text_byte_page(
+    page = text_byte_page(
         source_ref=source_ref,
         entry_path=entry_path,
         text=decoded_text or "",
@@ -408,3 +550,8 @@ def read_human_upload(
         entry_hash=digest,
         offset_unit="utf8_bytes",
     )
+    if respect_visibility:
+        page.pop("version_ref", None)
+        page.pop("content_hash", None)
+        page.pop("entry_hash", None)
+    return page

@@ -3497,13 +3497,28 @@ function isCorrectableHumanResponseRejection(error: unknown): boolean {
   );
 }
 
-function isPermanentHumanResponseRejection(error: unknown): boolean {
+export function isPermanentHumanResponseRejection(error: unknown): boolean {
   return error instanceof ProductError && (
     error.code === "human_request_not_current"
     || error.code === "human_request_not_found"
     || error.code === "root_agent_human_request_scope_stale"
     || error.code === "root_human_request_scope_stale"
     || error.code === "idempotency_conflict"
+    || error.code === "quest_time_budget_revision_stale"
+    || error.code === "research_time_approval_request_mismatch"
+    || error.code === "research_time_approval_invalid"
+    || error.code === "research_time_approval_request_invalid"
+    || error.code === "quest_time_budget_already_unlimited"
+    || error.code === "quest_time_budget_correction_invalid"
+    || error.code === "human_request_response_conflict"
+    || error.code === "input.invalid"
+    || error.code === "reference.invalid"
+    || error.code === "resource.not_found"
+    || error.code === "access.denied"
+    || error.code === "precondition.failed"
+    || error.code === "resource.conflict"
+    || error.code === "idempotency.conflict"
+    || error.code === "fence.stale"
   );
 }
 

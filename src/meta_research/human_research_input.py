@@ -84,11 +84,11 @@ class HumanResearchInputMixin:
                 reader = canonical_reader(
                     "human_interaction.read",
                     {"entry_kind": "guidance", "constraint_ref": row.constraint_ref,
-                     "version_ref": row.guidance_hash},
+                     "revision": int(row.revision)},
                 )
                 content_reader = canonical_reader(
                     "research_memory.content.read",
-                    {"source_ref": row.constraint_ref, "version_ref": row.guidance_hash},
+                    {"source_ref": row.constraint_ref},
                 )
                 text_val = guide.get("text", "")
                 items.append({
@@ -117,7 +117,7 @@ class HumanResearchInputMixin:
             query_revision=revision,
         )
 
-    def read_research_guidance(self, constraint_ref, *, quest_ref, version_ref):
+    def read_research_guidance(self, constraint_ref, *, quest_ref, version_ref=None, revision=None):
         """Read the retained formal instruction; current status is explicit."""
         from meta_research.owners.human_collaboration_ladder import guidance_binding_from_row
         from meta_research.work_materials import material_submissions_for
@@ -128,21 +128,23 @@ class HumanResearchInputMixin:
             if row is None:
                 raise OwnerConflict("content_source_unbound")
             binding = guidance_binding_from_row(row)
-            if version_ref != binding["guidance_hash"]:
+            if revision is not None and int(row.revision) != revision:
+                raise OwnerConflict("content_version_unbound")
+            if version_ref is not None and version_ref != binding["guidance_hash"]:
                 raise OwnerConflict("content_version_unbound")
             count = connection.execute(text(
                 "SELECT count(*) FROM hc_guidance_effects e JOIN hc_guidance_deliveries d USING(delivery_ref) "
                 "WHERE e.kind='feedback' AND d.constraint_ref=:ref AND d.guidance_hash=:version"
-            ), {"ref": constraint_ref, "version": version_ref}).scalar_one()
+            ), {"ref": constraint_ref, "version": binding["guidance_hash"]}).scalar_one()
             return {**binding, "status": row.status, "meaning": "formally_submitted_guidance",
                     "treatment_count": count, "treatment_state": "recorded" if count else "not_processed",
                     "treatments_reader": {"operation_id": "human_interaction.read", "arguments": {
                         "entry_kind": "treatments", "constraint_ref": constraint_ref,
-                        "version_ref": version_ref}},
+                        "revision": int(row.revision)}},
                     "work_materials": material_submissions_for(self._database, "guidance", row.constraint_ref)}
 
-    def query_research_guidance_treatments(self, constraint_ref, *, quest_ref, version_ref,
-                                          query="", offset=0, limit=20, query_revision=None):
+    def query_research_guidance_treatments(self, constraint_ref, *, quest_ref, version_ref=None,
+                                          revision=None, query="", offset=0, limit=20, query_revision=None):
         """Discover every retained feedback, including assessments later resolved."""
         from meta_research.research_pagination import (
             bind_page,
@@ -161,14 +163,17 @@ class HumanResearchInputMixin:
             raise OwnerConflict("human_input_page_invalid")
         parsed = parse_query(query)
         with self._database.read_snapshot() as connection:
-            self.read_research_guidance(constraint_ref, quest_ref=quest_ref, version_ref=version_ref)
-            params = {"quest": quest_ref, "ref": constraint_ref, "version": version_ref}
+            resolved_guidance = self.read_research_guidance(
+                constraint_ref, quest_ref=quest_ref, version_ref=version_ref, revision=revision
+            )
+            resolved_hash = resolved_guidance["guidance_hash"]
+            params = {"quest": quest_ref, "ref": constraint_ref, "version": resolved_hash}
             selection = " AND d.constraint_ref=:ref AND d.guidance_hash=:version"
             revisions = connection.execute(text(
                 "SELECT e.effect_key,e.receipt_hash" + _TREATMENT_JOIN + selection + " ORDER BY e.effect_key"
             ), params).all()
-            revision = bind_page({"entry": "guidance_treatments", "quest_ref": quest_ref,
-                "constraint_ref": constraint_ref, "version_ref": version_ref, "query": query},
+            page_rev = bind_page({"entry": "guidance_treatments", "quest_ref": quest_ref,
+                "constraint_ref": constraint_ref, "revision": int(resolved_guidance["revision"]), "query": query},
                 [[row.effect_key, row.receipt_hash] for row in revisions], offset=offset,
                 query_revision=query_revision)
             if parsed.is_empty:
@@ -201,11 +206,11 @@ class HumanResearchInputMixin:
                 reader = canonical_reader(
                     "human_interaction.read",
                     {"entry_kind": "treatments", "constraint_ref": constraint_ref,
-                     "treatment_ref": row.effect_key, "version_ref": row.receipt_hash},
+                     "treatment_ref": row.effect_key},
                 )
                 content_reader = canonical_reader(
                     "research_memory.content.read",
-                    {"source_ref": row.effect_key, "version_ref": row.receipt_hash},
+                    {"source_ref": row.effect_key},
                 )
                 summary_text = compact_one_line(
                     f"[{receipt['disposition']}] {receipt['goal_impact']}",
@@ -234,15 +239,15 @@ class HumanResearchInputMixin:
             offset=offset,
             limit=limit,
             next_offset=next_offset,
-            query_revision=revision,
+            query_revision=page_rev,
         )
 
-    def read_research_guidance_treatment(self, treatment_ref, *, quest_ref, version_ref, constraint_ref=None):
+    def read_research_guidance_treatment(self, treatment_ref, *, quest_ref, version_ref=None, constraint_ref=None):
         with self._database.read_snapshot() as connection:
             row = connection.execute(text(_TREATMENT_SELECT + " AND e.effect_key=:ref"),
                 {"quest": quest_ref, "ref": treatment_ref}).first()
             if row is None or constraint_ref is not None and constraint_ref != row.constraint_ref:
                 raise OwnerConflict("content_source_unbound")
-            if version_ref != row.receipt_hash:
+            if version_ref is not None and version_ref != row.receipt_hash:
                 raise OwnerConflict("content_version_unbound")
             return _verified_treatment(row)

@@ -12,7 +12,8 @@ from meta_research.human_guidance import (
     normalize_guidance_scope,
 )
 from meta_research.owners.common import (
-    OwnerConflict, canonical_hash, canonical_json, decoded_object, new_ref,
+    OwnerConflict, canonical_hash, canonical_json, decoded_object,
+    deterministic_short_ref, new_ref,
 )
 from meta_research.owners.human_collaboration_ladder import guidance_binding_from_row
 from meta_research.quest_goal import ResearchRoot
@@ -274,11 +275,12 @@ class HumanGuidanceMixin:
                     "correction": "List without effect_id at offset=0, then select a delivery_ref. This call did not start an effect.",
                     "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "not_applied",
                 })
-            return {"binding": binding.as_dict(), "summary_only": True,
+            return {"summary_only": True,
                 "deliveries": [_summary(item) for item in cut.deliveries]}
         delivery = _delivery(cut, delivery_ref)
         guide = decoded_object(delivery.guide_json)
-        document = canonical_json(guide["guidance"]).encode("utf-8")
+        sanitized_guidance = _sanitized_guidance_body(guide["guidance"])
+        document = canonical_json(sanitized_guidance).encode("utf-8")
         if offset >= len(document) or document[offset] & 0xC0 == 0x80:
             raise OwnerConflict("guidance_read_bounds_invalid")
         command = {"delivery_ref": delivery_ref, "offset": offset, "limit": limit}
@@ -291,7 +293,12 @@ class HumanGuidanceMixin:
         with self._database.read_snapshot() as connection:
             replay = _effect(connection, key, "read", command)
             if replay is not None:
-                return replay
+                live_materials = _live_guidance_materials(
+                    connection,
+                    quest_ref=binding.quest_ref,
+                    constraint_ref=guide["constraint_ref"],
+                )
+                return _project_guidance_read_public(replay, materials=live_materials)
             if reconcile:
                 raise OwnerConflict("guidance_effect_not_found")
         end = min(len(document), offset + limit)
@@ -302,7 +309,12 @@ class HumanGuidanceMixin:
         with self._database.fenced_write() as connection:
             replay = _effect(connection, key, "read", command)
             if replay is not None:
-                return replay
+                live_materials = _live_guidance_materials(
+                    connection,
+                    quest_ref=binding.quest_ref,
+                    constraint_ref=guide["constraint_ref"],
+                )
+                return _project_guidance_read_public(replay, materials=live_materials)
             pages = connection.execute(text(
                 "SELECT start_offset,end_offset FROM hc_guidance_read_pages "
                 "WHERE delivery_ref=:delivery_ref ORDER BY start_offset"
@@ -318,19 +330,17 @@ class HumanGuidanceMixin:
                 "binding": binding.as_dict(), "delivery_ref": delivery_ref,
                 "guide_ref": {key: guide[key] for key in (
                     "constraint_ref", "revision", "guidance_hash", "receipt_ref", "receipt_hash")},
-                "original_text": guide["guidance"].get("text") if offset == 0
-                    and end == len(document) else None,
-                "strength": guide["guidance"].get("strength", 3),
-                "assistant_understanding": guide["guidance"].get("assistant_understanding"),
-                "semantic_scope": guide["guidance"].get("semantic_scope"),
-                "preserve_conditions": guide["guidance"].get("preserve_conditions", []),
+                "strength": sanitized_guidance.get("strength", 3),
+                "assistant_understanding": sanitized_guidance.get("assistant_understanding"),
+                "semantic_scope": sanitized_guidance.get("semantic_scope"),
+                "preserve_conditions": sanitized_guidance.get("preserve_conditions", []),
                 "scope_confirmation": delivery.scope_confirmation,
                 "guidance_status": delivery.guidance_status,
                 "applies_to_work": delivery.applies_to_work,
                 "background_only": not delivery.applies_to_work,
                 "text": document[offset:end].decode("utf-8"), "offset": offset,
                 "next_offset": None if end == len(document) else end,
-                "complete": offset == 0 and end == len(document),
+                "complete": end == len(document),
                 "full_read": full_read, "document_length": len(document),
                 "needs_treatment": delivery.needs_treatment,
                 "prior_treatment": None if delivery.prior_treatment_json is None
@@ -353,7 +363,12 @@ class HumanGuidanceMixin:
                 "delivery_ref": delivery_ref, "full_read": full_read,
                 "quest_ref": binding.quest_ref,
             })
-            return receipt
+            live_materials = _live_guidance_materials(
+                connection,
+                quest_ref=binding.quest_ref,
+                constraint_ref=guide["constraint_ref"],
+            )
+            return _project_guidance_read_public(receipt, materials=live_materials)
 
     def reconcile_operation_guidance(
         self,
@@ -375,14 +390,27 @@ class HumanGuidanceMixin:
                 text("SELECT * FROM hc_guidance_effects WHERE effect_key=:key"),
                 {"key": key},
             ).first()
-        if row is None:
-            return None
-        if row.kind != kind or (delivery_ref is not None and row.delivery_ref != delivery_ref):
-            raise OwnerConflict("guidance_effect_conflict")
-        receipt = decoded_object(row.receipt_json)
-        if canonical_hash(receipt) != row.receipt_hash:
-            raise OwnerConflict("guidance_receipt_invalid")
-        return receipt
+            if row is None:
+                return None
+            if row.kind != kind or (delivery_ref is not None and row.delivery_ref != delivery_ref):
+                raise OwnerConflict("guidance_effect_conflict")
+            receipt = decoded_object(row.receipt_json)
+            if canonical_hash(receipt) != row.receipt_hash:
+                raise OwnerConflict("guidance_receipt_invalid")
+            if kind == "read":
+                guide_ref = receipt.get("guide_ref") if isinstance(receipt.get("guide_ref"), dict) else {}
+                constraint_ref = str(guide_ref.get("constraint_ref") or "")
+                live_materials = (
+                    _live_guidance_materials(
+                        connection,
+                        quest_ref=binding.quest_ref,
+                        constraint_ref=constraint_ref,
+                    )
+                    if constraint_ref
+                    else []
+                )
+                return _project_guidance_read_public(receipt, materials=live_materials)
+            return receipt
 
     def feedback_operation_guidance(
         self, *, scope: GuidanceRuntimeScope, binding: FrozenGuidanceBinding,
@@ -596,12 +624,121 @@ def _delivery(cut, delivery_ref):
     raise OwnerConflict("guidance_delivery_unbound")
 
 
+def _sanitized_guidance_body(raw_guidance: dict[str, object]) -> dict[str, object]:
+    return {
+        k: v
+        for k, v in raw_guidance.items()
+        if k not in {"work_materials", "work_material_refs"}
+    }
+
+
+def _live_guidance_materials(
+    connection, *, quest_ref: str, constraint_ref: str
+) -> list[dict[str, object]]:
+    from meta_research.work_materials import quest_material_aliases
+
+    rows = connection.execute(
+        text(
+            "SELECT r.reference_ref, r.selection_json, s.command_json "
+            "FROM hc_work_material_references r "
+            "JOIN hc_work_material_submissions s USING(submission_ref) "
+            "WHERE s.anchor_kind='guidance' AND s.anchor_ref=:constraint_ref "
+            "AND s.state='ready' AND r.visible_to_agents=1 "
+            "ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC"
+        ),
+        {"constraint_ref": constraint_ref},
+    ).all()
+    if not rows:
+        return []
+    entries = quest_material_aliases(connection, quest_ref, visible_only=False)
+    visible_alias_by_ref = {
+        entry.reference_ref: entry.material_key
+        for entry in entries
+        if entry.ready and entry.visible_to_agents
+    }
+    materials: list[dict[str, object]] = []
+    for row in rows:
+        alias = visible_alias_by_ref.get(str(row.reference_ref))
+        if alias is None:
+            continue
+        selection = decoded_object(row.selection_json)
+        command = decoded_object(row.command_json)
+        materials.append(
+            {
+                "material_key": alias,
+                "reference_ref": alias,
+                "description": selection.get("description") or command.get("description", ""),
+                "path": selection.get("absolute_path"),
+                "reader": {
+                    "operation_id": "human_interaction.read",
+                    "arguments": {"entry_kind": "materials", "reference_ref": alias},
+                },
+            }
+        )
+    return materials
+
+
+def _sanitize_treatment_public(treatment: dict[str, object] | None) -> dict[str, object] | None:
+    if not isinstance(treatment, dict):
+        return None
+    guide_ref = treatment.get("guide_ref")
+    clean_guide_ref = (
+        {"constraint_ref": guide_ref.get("constraint_ref"), "revision": guide_ref.get("revision")}
+        if isinstance(guide_ref, dict)
+        else None
+    )
+    out: dict[str, object] = {
+        "delivery_ref": treatment.get("delivery_ref"),
+        "disposition": treatment.get("disposition"),
+        "goal_impact": treatment.get("goal_impact"),
+        "understanding": treatment.get("understanding"),
+        "reasons": treatment.get("reasons"),
+        "changes": treatment.get("changes", ""),
+        "continuing_work": treatment.get("continuing_work", ""),
+        "goal_update_pending": treatment.get("goal_update_pending"),
+    }
+    if clean_guide_ref is not None:
+        out["guide_ref"] = clean_guide_ref
+    return out
+
+
+def _project_guidance_read_public(
+    receipt: dict[str, object], *, materials: list[dict[str, object]]
+) -> dict[str, object]:
+    guide_ref = receipt.get("guide_ref") if isinstance(receipt.get("guide_ref"), dict) else {}
+    return {
+        "delivery_ref": receipt["delivery_ref"],
+        "constraint_ref": guide_ref.get("constraint_ref"),
+        "revision": guide_ref.get("revision"),
+        "strength": receipt.get("strength", 3),
+        "assistant_understanding": receipt.get("assistant_understanding"),
+        "semantic_scope": receipt.get("semantic_scope"),
+        "preserve_conditions": receipt.get("preserve_conditions", []),
+        "scope_confirmation": receipt.get("scope_confirmation"),
+        "guidance_status": receipt.get("guidance_status"),
+        "applies_to_work": receipt.get("applies_to_work"),
+        "background_only": receipt.get("background_only"),
+        "text": receipt["text"],
+        "offset": receipt["offset"],
+        "next_offset": receipt["next_offset"],
+        "complete": receipt["complete"],
+        "full_read": receipt["full_read"],
+        "document_length": receipt["document_length"],
+        "needs_treatment": receipt.get("needs_treatment"),
+        "prior_treatment": _sanitize_treatment_public(receipt.get("prior_treatment")),
+        "goal_assessments": list(receipt.get("goal_assessments") or []),
+        "materials": materials,
+        "received": bool(receipt.get("received", True)),
+    }
+
+
 def _summary(delivery):
     guide = decoded_object(delivery.guide_json)
+    guidance = _sanitized_guidance_body(guide["guidance"])
     return {"delivery_ref": delivery.delivery_ref, "constraint_ref": guide["constraint_ref"],
-        "revision": guide["revision"], "guidance_hash": guide["guidance_hash"],
-        "strength": guide["guidance"].get("strength", 3),
-        "semantic_scope": guide["guidance"].get("semantic_scope"),
+        "revision": guide["revision"],
+        "strength": guidance.get("strength", 3),
+        "semantic_scope": guidance.get("semantic_scope"),
         "scope_confirmation": delivery.scope_confirmation,
         "guidance_status": delivery.guidance_status,
         "applies_to_work": delivery.applies_to_work,
@@ -612,7 +749,7 @@ def _summary(delivery):
             "arguments": {"delivery_ref": delivery.delivery_ref},
         },
         "prior_treatment": None if delivery.prior_treatment_json is None
-            else decoded_object(delivery.prior_treatment_json)}
+            else _sanitize_treatment_public(decoded_object(delivery.prior_treatment_json))}
 
 
 def current_guidance_assessments(connection, *, constraint_ref, revision, guidance_hash):
@@ -649,8 +786,10 @@ def _effect_key(binding, kind, effect_id):
             "correction": "Supply a stable effect_id for this read or feedback. This call did not start an effect.",
             "execution_stage": "before_effect_lookup", "call_execution": "not_started", "effect_status": "not_applied",
         })
-    return "guidance_effect_" + canonical_hash({"identity": vars(binding.identity),
-        "snapshot_ref": binding.snapshot_ref, "kind": kind, "effect_id": effect_id})
+    return deterministic_short_ref(
+        "guidance_effect",
+        {"identity": vars(binding.identity), "snapshot_ref": binding.snapshot_ref, "kind": kind, "effect_id": effect_id},
+    )
 
 
 def _effect(connection, key, kind, command):

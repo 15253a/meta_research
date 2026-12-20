@@ -13,7 +13,7 @@
 | `offline_action` | 需要专家建议、现场观察、现实实验操作或其他由人组织的现实行动。 |
 | `capability_authorization` | 下一步需要尚未取得的明确权限，写清能力、对象与期限。 |
 | `system_operation_help` | Meta Research 自身运行或校验不兼容故障需要人介入，保留错误码与绑定。 |
-| `research_time_extension` | **正式阻塞式人类审批**：调整 Quest 规划总时长，在 `condition.time_extension` 中传当前 `budget_revision` 与正数 `requested_additional_seconds`。 |
+| `research_time_extension` | **正式阻塞式人类审批**：调整 Quest 规划总时长，在 `condition.time_extension` 中仅传正数 `requested_additional_seconds`（系统门后自动冻结当前预算版本，无需手抄 `budget_revision`）。 |
 
 提交 `human_request.open` 时顶层必填 `effect_id`、`request_kind`、`obligation`（简短标题）、`acceptance_conditions`（1..32 条非空唯一字符串数组）与 `condition`（通用请求必填 `impact`，可选 `background`、`problem`、`requested_delivery` 与 `attempted_work`——每项为 `{"action": "...", "result": "..."}` 对象数组；`target-bound` 高风险目标授权另有专属平铺字段）。仅当 `request_kind="capability_authorization"` 时必填且独占 `required_authorization`（通用授权含 `capability`、`destination`、`duration`、`exclusions`；目标授权为 `capability="execute_high_risk_target"` + `scope`），其他 `request_kind` 必须省略该字段；续接已终态请求时才传 `predecessor_request_ref`（仅重复 `system_operation_help` 沿用前驱 `effect_id`）。缺失必填组合时 handler 会给出人话提示。
 
@@ -37,7 +37,7 @@
 
 ## 反馈与未决判断
 
-根收到 `applies_to_work=true` 且 `needs_treatment=true` 的指导时，结合已交付原文（需补读则用 `human_guidance.read` 按 `utf8_bytes` 读完），调用 `human_guidance.feedback` 提交完整必填键（`delivery_ref`、`effect_id`、`understanding`、`reasons`、`disposition`—枚举 `applied | considered | deferred | goal_alignment_pending`）+ 可选文本（`changes`、`continuing_work`）与 `goal_impact`：
+根收到 `applies_to_work=true` 且 `needs_treatment=true` 的指导时，结合已交付原文（需补读则用 `human_guidance.read` 按 `utf8_bytes` 读完；返回严格区分 `complete`（本页到达正文末尾）与 `full_read`（累计阅读区间覆盖整份冻结正文，跳读末页时 `complete=true` 但 `full_read=false`），并在每次读取时实时投影当前可见的 `M1/M2` `materials`），调用 `human_guidance.feedback` 提交完整必填键（`delivery_ref`、`effect_id`、`understanding`、`reasons`、`disposition`—枚举 `applied | considered | deferred | goal_alignment_pending`）+ 可选文本（`changes`、`continuing_work`）与 `goal_impact`（成功后返回精简 `{status, delivery_ref, disposition, goal_impact}`）：
 
 | `goal_impact` | 含义与接续动作 |
 | :--- | :--- |

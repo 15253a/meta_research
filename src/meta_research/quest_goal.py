@@ -224,13 +224,12 @@ def parse_evolution_submission(value: object) -> EvolutionSubmission:
         "replacement",
         "criteria_review",
         "judgment",
-        "conditions",
         "following_direction",
     }
     if (
         not isinstance(value, dict)
         or not required <= set(value)
-        or not set(value) <= (required | {"arrangements"})
+        or not set(value) <= (required | {"conditions", "arrangements"})
     ):
         raise OwnerConflict("goal_evolution_decision_invalid")
     for name in (
@@ -242,7 +241,9 @@ def parse_evolution_submission(value: object) -> EvolutionSubmission:
         _bounded_text(value.get(name), name, maximum=16_000)
     replacement = _parse_replacement(value.get("replacement"))
     cause = _parse_submission_cause(value.get("cause"))
-    conditions = _parse_submission_conditions(value.get("conditions"))
+    conditions = _parse_submission_conditions(
+        value.get("conditions", {"assessments": [], "newly_identified": []})
+    )
     arrangements_value = value.get("arrangements")
     if arrangements_value is None:
         arrangements: tuple[WorkSubmission, ...] = ()
@@ -476,7 +477,11 @@ def evolution_input_schema() -> dict[str, object]:
             "cause": cause,
             "replacement": {
                 "type": "object",
-                "properties": {"goal": text, "completion_criteria": text},
+                "properties": {
+                    "goal": text,
+                    "completion_criteria": text,
+                    "background": {"type": "string", "maxLength": 12000},
+                },
                 "required": ["goal", "completion_criteria"],
                 "additionalProperties": False,
             },
@@ -504,7 +509,6 @@ def evolution_input_schema() -> dict[str, object]:
                 "replacement",
                 "criteria_review",
                 "judgment",
-                "conditions",
                 "following_direction",
             }
         ),
@@ -522,17 +526,23 @@ def evolution_input_schema() -> dict[str, object]:
 
 
 def _parse_replacement(value: object) -> dict[str, str]:
-    if not isinstance(value, dict) or set(value) != {
-        "goal",
-        "completion_criteria",
-    }:
+    if not isinstance(value, dict) or set(value) not in (
+        {"goal", "completion_criteria"},
+        {"goal", "completion_criteria", "background"},
+    ):
         raise OwnerConflict("goal_evolution_semantics_invalid")
     for name in ("goal", "completion_criteria"):
         _bounded_text(value.get(name), name, maximum=24_000)
-    return {
+    parsed = {
         "goal": str(value["goal"]),
         "completion_criteria": str(value["completion_criteria"]),
     }
+    if "background" in value:
+        background = value["background"]
+        if not isinstance(background, str) or len(background) > 12_000:
+            raise OwnerConflict("goal_evolution_semantics_invalid")
+        parsed["background"] = background
+    return parsed
 
 
 def _parse_submission_cause(value: object) -> dict[str, object]:

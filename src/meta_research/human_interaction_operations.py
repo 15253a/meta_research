@@ -7,8 +7,8 @@ verification, and snapshot staleness checks.
 from __future__ import annotations
 
 from meta_research.context_presentation import context_read_page
+from meta_research.errors import DomainRejected
 from meta_research.human_research_context import (
-    _request_content_hash,
     _request_summary,
     _response_summary,
 )
@@ -30,6 +30,44 @@ from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
 
 HUMAN_INTERACTION_READ_OPERATION = "human_interaction.read"
 _ENTRY_KINDS = ("requests", "responses", "guidance", "treatments", "materials")
+
+
+def _strip_public_hex64(value: object) -> object:
+    import re
+
+    hex64_re = re.compile(r"^(?:[A-Za-z0-9_-]+_)?[0-9a-f]{64}$")
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for key, item in value.items():
+            if key in {"receipt", "receipt_hash", "payload_hash", "manifest_hash", "content_hash", "guidance_hash", "budget_revision", "snapshot_hash"} or str(key).endswith("_hash"):
+                continue
+            if isinstance(item, str) and hex64_re.fullmatch(item):
+                continue
+            cleaned[key] = _strip_public_hex64(item)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_public_hex64(item) for item in value]
+    return value
+
+
+def _sanitize_public_response(human_collaboration, *, quest_ref: str | None, response: dict[str, object]) -> dict[str, object]:
+    out = dict(response)
+    delivery = out.get("delivery")
+    if isinstance(delivery, dict):
+        from meta_research.human_upload_content import filter_visible_response_delivery
+
+        with human_collaboration._database.read() as connection:
+            filtered = filter_visible_response_delivery(
+                connection,
+                quest_ref=quest_ref,
+                response_ref=str(out.get("response_ref") or ""),
+                delivery=delivery,
+            )
+        if filtered is not None:
+            out["delivery"] = filtered
+        else:
+            out.pop("delivery", None)
+    return _strip_public_hex64(out)
 
 
 def _human_reader(arguments: dict[str, object], source_quest_ref: str | None) -> dict[str, object]:
@@ -57,7 +95,6 @@ def _format_response_item(
             "entry_kind": "responses",
             "request_ref": request_ref,
             "response_ref": response["response_ref"],
-            "version_ref": summary["response_content_hash"],
         },
         source_quest_ref,
     )
@@ -73,7 +110,6 @@ def _format_request_item(
         {
             "entry_kind": "requests",
             "request_ref": request["request_ref"],
-            "version_ref": summary["request_content_hash"],
         },
         source_quest_ref,
     )
@@ -91,7 +127,6 @@ def _format_request_item(
                 "entry_kind": "responses",
                 "request_ref": request["request_ref"],
                 "response_ref": latest["response_ref"],
-                "version_ref": latest["response_content_hash"],
             },
             source_quest_ref,
         )
@@ -111,7 +146,7 @@ def read_human_interaction(
     response_ref = arguments.get("response_ref")
     constraint_ref = arguments.get("constraint_ref")
     treatment_ref = arguments.get("treatment_ref")
-    version_ref = arguments.get("version_ref")
+    revision = arguments.get("revision")
     reference_ref = arguments.get("reference_ref")
     material_path = arguments.get("path")
     observation_ref = arguments.get("observation_ref")
@@ -171,13 +206,13 @@ def read_human_interaction(
                     "correction": "Supply selectors matching one entry_kind only.",
                 },
             )
-        if version_ref is not None and not (has_req_selectors or has_guidance_selectors):
+        if revision is not None and entry_kind not in {"guidance", "treatments"} and constraint_ref is None:
             raise OwnerConflict(
                 "research_help_selection_invalid",
                 {
-                    "path": ["version_ref"],
-                    "message": "version_ref requires an exact record selector.",
-                    "correction": "Omit version_ref for listings or supply the matching selector.",
+                    "path": ["revision"],
+                    "message": "revision is only valid with constraint_ref for guidance or treatments.",
+                    "correction": "Pass constraint_ref with entry_kind=guidance or entry_kind=treatments.",
                 },
             )
         if status_filter is not None and entry_kind != "requests":
@@ -210,7 +245,7 @@ def read_human_interaction(
         if explicit_entry_kind:
             contradictory = (
                 (entry_kind == "requests" and (response_ref is not None or has_guidance_selectors or has_material_selectors))
-                or (entry_kind == "responses" and (has_guidance_selectors or has_material_selectors or (version_ref is not None and response_ref is None)))
+                or (entry_kind == "responses" and (has_guidance_selectors or has_material_selectors))
                 or (entry_kind == "guidance" and (has_req_selectors or has_material_selectors or treatment_ref is not None))
                 or (entry_kind == "treatments" and (has_req_selectors or has_material_selectors))
                 or (entry_kind == "materials" and (has_req_selectors or has_guidance_selectors))
@@ -240,23 +275,24 @@ def read_human_interaction(
                         "correction": "Follow the item reader from entry_kind=treatments and omit request selectors or cursor.",
                     },
                 )
-            if version_ref is None:
-                from sqlalchemy import text as _sa_text
-                with human_collaboration._database.read_snapshot() as _conn:
-                    _row = _conn.execute(
-                        _sa_text("SELECT receipt_hash FROM hc_guidance_effects WHERE effect_key=:ref AND kind='feedback'"),
-                        {"ref": treatment_ref},
-                    ).first()
-                    if _row is None:
-                        raise OwnerConflict("content_source_unbound")
-                    version_ref = str(_row.receipt_hash)
-            value = human_collaboration.read_research_guidance_treatment(
-                treatment_ref,
-                quest_ref=quest_ref,
-                constraint_ref=constraint_ref,
-                version_ref=version_ref,
+            value = dict(
+                human_collaboration.read_research_guidance_treatment(
+                    treatment_ref,
+                    quest_ref=quest_ref,
+                    constraint_ref=constraint_ref,
+                )
             )
+            value.pop("receipt", None)
+            if isinstance(value.get("binding"), dict):
+                clean_binding = dict(value["binding"])
+                clean_binding.pop("snapshot_hash", None)
+                value["binding"] = clean_binding
+            if isinstance(value.get("guide_ref"), dict):
+                value["guide_ref"] = {
+                    k: v for k, v in value["guide_ref"].items() if k in {"constraint_ref", "revision"}
+                }
             chunk = context_read_page(value, path=[], offset=byte_offset, limit=byte_limit)
+            chunk.pop("content_hash", None)
             return {
                 **chunk,
                 "entry_kind": "treatments",
@@ -267,7 +303,6 @@ def read_human_interaction(
         if constraint_ref is not None and entry_kind != "treatments":
             if (
                 not quest_ref
-                or version_ref is None
                 or request_ref is not None
                 or response_ref is not None
                 or cursor is not None
@@ -275,7 +310,7 @@ def read_human_interaction(
                 raise OwnerConflict(
                     "research_help_selection_invalid",
                     {
-                        "message": "Reading exact formal guidance requires constraint_ref and version_ref in an authorized Quest.",
+                        "message": "Reading exact formal guidance requires constraint_ref in an authorized Quest.",
                         "correction": "Follow the item reader from entry_kind=guidance and omit request selectors or cursor.",
                     },
                 )
@@ -283,22 +318,25 @@ def read_human_interaction(
                 human_collaboration.read_research_guidance(
                     constraint_ref,
                     quest_ref=quest_ref,
-                    version_ref=version_ref,
+                    revision=revision,
                 )
             )
             from meta_research.work_materials import project_agent_guidance_materials
 
             with human_collaboration._database.read() as connection:
                 value = project_agent_guidance_materials(connection, quest_ref, value)
-            value["treatments_reader"] = _human_reader(
-                {
-                    "entry_kind": "treatments",
-                    "constraint_ref": constraint_ref,
-                    "version_ref": version_ref,
-                },
-                carry_quest,
-            )
+            value.pop("guidance_hash", None)
+            value.pop("receipt_hash", None)
+            value.pop("receipt", None)
+            treatments_args: dict[str, object] = {
+                "entry_kind": "treatments",
+                "constraint_ref": constraint_ref,
+            }
+            if isinstance(value.get("revision"), int):
+                treatments_args["revision"] = value["revision"]
+            value["treatments_reader"] = _human_reader(treatments_args, carry_quest)
             chunk = context_read_page(value, path=[], offset=byte_offset, limit=byte_limit)
+            chunk.pop("content_hash", None)
             return {
                 **chunk,
                 "entry_kind": "guidance",
@@ -329,9 +367,6 @@ def read_human_interaction(
                     or binding.get("root_session_ref") != context.root_session_ref
                 ):
                     raise OwnerConflict("research_help_request_unbound")
-            if response_ref is None and version_ref is not None:
-                if version_ref != _request_content_hash(request):
-                    raise OwnerConflict("content_version_unbound")
             value: dict[str, object] = {
                 key: request.get(key)
                 for key in (
@@ -349,7 +384,7 @@ def read_human_interaction(
                     "successor_request_ref",
                 )
             }
-            value["request_content_hash"] = _request_content_hash(request)
+            value["target_assertion"] = _strip_public_hex64(value.get("target_assertion"))
             if response_ref is None:
                 if quest_ref:
                     value["response_count"] = request["response_count"]
@@ -386,10 +421,11 @@ def read_human_interaction(
                 )
                 if response is None:
                     raise OwnerConflict("research_help_response_unbound")
-                if version_ref is not None and version_ref != canonical_hash(response):
-                    raise OwnerConflict("content_version_unbound")
-                value["response"] = response
-                value["response_content_hash"] = canonical_hash(response)
+                value["response"] = _sanitize_public_response(
+                    human_collaboration,
+                    quest_ref=quest_ref,
+                    response=response,
+                )
                 evaluation = response_context.get("evaluation") or {}
                 value["used_by_owner_evaluation"] = response_ref in evaluation.get("response_refs", [])
                 value["owner_disposition"] = (response_context.get("disposition") or {}).get("decision")
@@ -400,7 +436,7 @@ def read_human_interaction(
                         human_collaboration,
                         quest_ref=quest_ref,
                         source_ref=response_ref,
-                        version_ref=value["response_content_hash"],
+                        version_ref=canonical_hash(response),
                         source_quest_ref=selected_quest,
                     )
                     if uploads:
@@ -408,6 +444,7 @@ def read_human_interaction(
                 source_ref = response_ref
                 resolved_kind = "responses"
             chunk = context_read_page(value, path=[], offset=byte_offset, limit=byte_limit)
+            chunk.pop("content_hash", None)
             return {
                 **chunk,
                 "entry_kind": resolved_kind,
@@ -593,7 +630,7 @@ def read_human_interaction(
                     {
                         "entry_kind": "guidance",
                         "constraint_ref": item["constraint_ref"],
-                        "version_ref": item["content_reader"]["arguments"]["version_ref"],
+                        "revision": item["revision"],
                     },
                     carry_quest,
                 )
@@ -634,24 +671,24 @@ def read_human_interaction(
             )
 
         if entry_kind == "treatments":
-            if constraint_ref is None or version_ref is None:
+            if constraint_ref is None:
                 raise OwnerConflict(
                     "research_help_selection_invalid",
                     {
-                        "path": ["constraint_ref" if constraint_ref is None else "version_ref"],
-                        "message": "entry_kind=treatments requires constraint_ref and version_ref.",
+                        "path": ["constraint_ref"],
+                        "message": "entry_kind=treatments requires constraint_ref.",
                         "correction": "Follow treatments_reader from a formal guidance record.",
                     },
                 )
             if decoded_cursor is not None and (
                 decoded_cursor.get("constraint_ref") != constraint_ref
-                or decoded_cursor.get("version_ref") != version_ref
+                or (revision is not None and decoded_cursor.get("revision") != revision)
             ):
                 raise OwnerConflict("research_help_cursor_invalid")
             page = human_collaboration.query_research_guidance_treatments(
                 constraint_ref,
                 quest_ref=quest_ref,
-                version_ref=version_ref,
+                revision=revision,
                 query=query,
                 offset=effective_offset,
                 limit=list_limit,
@@ -664,7 +701,6 @@ def read_human_interaction(
                         "entry_kind": "treatments",
                         "constraint_ref": constraint_ref,
                         "treatment_ref": item["treatment_ref"],
-                        "version_ref": item["content_reader"]["arguments"]["version_ref"],
                     },
                     carry_quest,
                 )
@@ -690,7 +726,7 @@ def read_human_interaction(
                     extra={
                         "entry_kind": "treatments",
                         "constraint_ref": constraint_ref,
-                        "version_ref": version_ref,
+                        **({"revision": revision} if revision is not None else {}),
                     },
                 )
                 if page["next_offset"] is not None
@@ -718,6 +754,7 @@ def read_human_interaction(
             if reference_ref is None:
                 page = human_collaboration.discover_work_materials(
                     context=context,
+                    quest_ref=quest_ref,
                     offset=effective_offset,
                     limit=list_limit,
                     query=query,
@@ -751,7 +788,19 @@ def read_human_interaction(
                             "availability": ref["availability"],
                             "read_state": ref["read_state"],
                             "reader": reader,
-                            **({"source_guidance": ref["source_guidance"]} if "source_guidance" in ref else {}),
+                            **(
+                                {
+                                    "source_guidance": {
+                                        k: v
+                                        for k, v in ref["source_guidance"].items()
+                                        if k != "guidance_hash" and not str(k).endswith("_hash")
+                                    }
+                                    if isinstance(ref["source_guidance"], dict)
+                                    else ref["source_guidance"]
+                                }
+                                if "source_guidance" in ref
+                                else {}
+                            ),
                         }
                     )
                 next_cursor = (
@@ -774,15 +823,15 @@ def read_human_interaction(
                     quest_ref=quest_ref,
                     next_cursor=next_cursor,
                 )
-            internal_ref = reference_ref
-            if MATERIAL_KEY_RE.fullmatch(reference_ref):
-                with human_collaboration._database.read() as connection:
-                    matched_entry = resolve_quest_material_ref(
-                        connection, quest_ref, reference_ref, require_visible=True, allow_internal=False
-                    )
-                if matched_entry is None:
-                    raise OwnerConflict("material_not_visible")
-                internal_ref = matched_entry.reference_ref
+            if not MATERIAL_KEY_RE.fullmatch(reference_ref):
+                raise DomainRejected("resource.not_found", message="Material was not found.")
+            with human_collaboration._database.read() as connection:
+                matched_entry = resolve_quest_material_ref(
+                    connection, quest_ref, reference_ref, require_visible=True, allow_internal=False
+                )
+            if matched_entry is None:
+                raise DomainRejected("resource.not_found", message="Material was not found.")
+            internal_ref = matched_entry.reference_ref
             public_ref = alias_by_ref.get(internal_ref, reference_ref)
             mat_path = "" if material_path is None else str(material_path)
             mat_path_hash = canonical_hash({"path": mat_path})
@@ -928,8 +977,8 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
             description=(
                 "Read Quest human interaction history across requests, responses, "
                 "formal guidance, guidance treatments, and Quest work materials using one unified entry_kind with offset+limit (list default 20/max 25, byte default 16384/max 65536). "
-                "Pass exact selectors (request_ref, response_ref, constraint_ref, treatment_ref, version_ref, reference_ref) "
-                "to read full records or expand/read Quest-scoped work materials without creating a guidance read receipt. "
+                "Pass exact selectors (request_ref, response_ref, constraint_ref, revision, treatment_ref, reference_ref) "
+                "to read full records or expand/read Quest-scoped work materials (M1/M2) without creating a guidance read receipt. "
                 "Before Quest creation (no quest_ref), only exact request_ref / response_ref reads for the caller's own HumanRequest are supported."
             ),
             return_description=(
@@ -984,7 +1033,7 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                     "response_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                     "constraint_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                     "treatment_ref": {"type": "string", "minLength": 1, "maxLength": 96},
-                    "version_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "revision": {"type": "integer", "minimum": 1},
                     "reference_ref": {"type": "string", "minLength": 1, "maxLength": 96},
                     "path": {"type": "string", "maxLength": 4096},
                     "observation_ref": {"type": "string", "minLength": 1, "maxLength": 256},

@@ -58,18 +58,37 @@ def _plan_live_guidance(connection, *, original, work, binding, guidance_applies
     return entries, needs_write
 
 
+def _sanitize_live_guide(guide: dict[str, object]) -> dict[str, object]:
+    sanitized = dict(guide)
+    raw_guidance = sanitized.get("guidance")
+    if isinstance(raw_guidance, dict):
+        sanitized["guidance"] = {
+            k: v for k, v in raw_guidance.items() if k not in {"work_materials", "work_material_refs"}
+        }
+    return sanitized
+
+
 def _format_live_guidance(entries, *, binding, _cut):
     messages = []
     for _row, change, _identity, stored in entries:
         frozen = _cut(stored)
+        sanitized_change = dict(change)
+        if isinstance(sanitized_change.get("guide"), dict):
+            sanitized_change["guide"] = _sanitize_live_guide(sanitized_change["guide"])
+        deliveries = []
+        for item in frozen.deliveries:
+            entry = item.as_dict()
+            if isinstance(entry.get("guide_json"), str):
+                entry["guide_json"] = canonical_json(_sanitize_live_guide(decoded_object(entry["guide_json"])))
+            deliveries.append(entry)
         messages.append(
             {
                 "kind": "confirmed_guidance_change",
-                "change": change,
+                "change": sanitized_change,
                 "prepared_at": stored.created_at,
                 "binding": binding.as_dict(),
                 "supplement": frozen.binding.as_dict(),
-                "deliveries": [item.as_dict() for item in frozen.deliveries],
+                "deliveries": deliveries,
                 "instruction": (
                     "这是当前原根内新正式确认的指导变化。说明相对于此前已收到指导的变化；"
                     "按其确认范围和力度处理。撤回不自动停止实验、删除成果或回滚目标。"

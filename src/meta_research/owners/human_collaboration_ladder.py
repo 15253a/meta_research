@@ -1681,17 +1681,6 @@ class SQLiteHumanCollaborationLadder:
         if semantic_scope is not None:
             from meta_research.human_guidance import normalize_guidance_scope
             raw_guidance["semantic_scope"] = normalize_guidance_scope(semantic_scope, quest_ref=quest_ref)
-        if work_materials is not None and semantic_scope is not None:
-            submission_ref = "material_submission:" + canonical_hash({"key": idempotency_key})
-            raw_guidance["work_material_refs"] = [
-                {
-                    "reference_ref": "material:" + canonical_hash({"submission": submission_ref, "ordinal": ordinal}),
-                    "kind": selection.get("kind"),
-                    "path": selection.get("absolute_path"),
-                    "description": selection.get("description") or work_materials.get("description", ""),
-                }
-                for ordinal, selection in enumerate(work_materials.get("selections", []))
-            ]
         guidance = _formal_guidance(raw_guidance, strength)
         scope_ref = "quest:" + _scope_ref(quest_ref, "guidance_quest_required")
         command_hash = canonical_hash({"scope_ref": scope_ref, "guidance": guidance,
@@ -1777,8 +1766,15 @@ class SQLiteHumanCollaborationLadder:
                 _confirmed_guidance(connection, expected_scope_ref, guidance, strength)
                 if guidance.get("work_materials") is not None and material_committer is None:
                     raise OwnerConflict("guidance_material_confirmation_required")
+                # Never freeze raw work_materials/work_material_refs into formal guidance_json;
+                # materials are projected live from hc_work_material_references with visible_to_agents=1.
+                formal_guidance = {
+                    k: v
+                    for k, v in guidance.items()
+                    if k not in {"work_materials", "work_material_refs"}
+                }
                 constraint_ref = _create_formal_guidance(
-                    connection, scope_ref=expected_scope_ref, guidance=guidance,
+                    connection, scope_ref=expected_scope_ref, guidance=formal_guidance,
                     strength=strength, source_proposal_ref=proposal_ref,
                     idempotency_key=idempotency_key,
                 )

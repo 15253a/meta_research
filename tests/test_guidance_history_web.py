@@ -38,7 +38,7 @@ def test_human_library_discovers_exact_guidance_without_consuming_it(tmp_path):
         assert original["treatment_count"] == 0
         assert original["treatment_state"] == "not_processed"
         treatments = client.get("/api/v1/research-library/human", params={
-            "quest_ref": quest, "constraint_ref": guide["constraint_ref"], "version_ref": reader["version_ref"]})
+            "quest_ref": quest, "constraint_ref": guide["constraint_ref"]})
         assert treatments.status_code == 200, treatments.text
         assert treatments.json()["total"] == 0 and treatments.json()["items"] == []
         assert client.get("/api/v1/research-content", params={"quest_ref": foreign, **reader}).status_code == 409
@@ -106,7 +106,9 @@ def test_http_treatment_pages_read_all_actual_root_receipts(tmp_path):
             args.update(offset=page["next_offset"], query_revision=page["query_revision"])
         assert len(receipts) == 3
         assert len({value["binding"]["identity"]["run_ref"] for value in receipts}) == 2
-        assert {value["receipt"]["receipt_ref"] for value in receipts} == {value["receipt"]["receipt_ref"] for value in feedback}
+        assert {(value["delivery_ref"], value["disposition"], value["goal_impact"]) for value in receipts} == {
+            (value["delivery_ref"], value["disposition"], value["goal_impact"]) for value in feedback
+        }
         assert hc.query_guidance_deliveries(guide["constraint_ref"]) == before
     finally:
         runtime.close()

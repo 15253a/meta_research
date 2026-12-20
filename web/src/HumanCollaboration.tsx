@@ -225,9 +225,16 @@ function reasonCode(error: unknown): string {
   return error instanceof Error ? error.message : "request_failed";
 }
 
-function humanRequestScopeStale(code: string): boolean {
+function humanRequestScopeStale(code: string, error?: unknown): boolean {
   return code === "root_agent_human_request_scope_stale"
-    || code === "root_human_request_scope_stale";
+    || code === "root_human_request_scope_stale"
+    || code === "quest_time_budget_revision_stale"
+    || code === "human_request_not_current"
+    || code === "human_request_response_conflict"
+    || code === "resource.conflict"
+    || code === "precondition.failed"
+    || code === "fence.stale"
+    || (error instanceof ProductError && error.httpStatus === 409);
 }
 
 function submitTextareaOnEnter(
@@ -3463,14 +3470,19 @@ function RequestForm({ request, commands, authorizations, onChanged, selectedRep
       markResponseRecorded();
     } catch (caught) {
       if (!mounted.current) return;
-      void pendingHumanRequestResponsePreview(request.request_ref).then(value => {
-        if (mounted.current) setSealedResponse(value);
-      }).catch(() => undefined);
       const code = reasonCode(caught);
-      setError(humanRequestScopeStale(code)
+      const stale = humanRequestScopeStale(code, caught);
+      if (stale) {
+        setSealedResponse(null);
+      } else {
+        void pendingHumanRequestResponsePreview(request.request_ref).then(value => {
+          if (mounted.current) setSealedResponse(value);
+        }).catch(() => undefined);
+      }
+      setError(stale
         ? "任务已更新，这次回应未提交。正在刷新当前待办，请在更新后重新选择。"
         : code);
-      if (humanRequestScopeStale(code)) onChanged();
+      if (stale) onChanged();
     } finally {
       delivering.current = false;
       if (mounted.current) { setPending(false); setReview(null); }
@@ -4045,7 +4057,7 @@ function PermissionForm({
       await submit({ authorization_receipt_ref: receipt.receipt_ref }, "provided", undefined, true);
     } catch (caught) {
       const code = reasonCode(caught);
-      setAuthorizationError(humanRequestScopeStale(code)
+      setAuthorizationError(humanRequestScopeStale(code, caught)
         ? "任务已更新，正在刷新当前待办，请在更新后重新选择。"
         : `接受未完成 · ${code}。可再次点击“接受”重试。`);
       onChanged();

@@ -4538,6 +4538,29 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     request_id=cast(str, request["request_id"]),
                     revision=cast(int, request["revision"]),
                 )
+                if request.get("kind") == "research_time_extension":
+                    prior_responses = connection.execute(
+                        text(
+                            "SELECT decision, facts_json FROM hc_human_request_responses "
+                            "WHERE request_ref = :request_ref"
+                        ),
+                        {"request_ref": request_ref},
+                    ).all()
+                    if any(
+                        prior.decision in {"declined", "deferred"}
+                        or (
+                            prior.decision == "provided"
+                            and decoded_object(prior.facts_json).get("time_budget_decision") is not None
+                        )
+                        for prior in prior_responses
+                    ):
+                        from meta_research.errors import DomainRejected
+
+                        raise DomainRejected(
+                            "resource.conflict",
+                            message="A conflicting decision was already recorded for this time extension request.",
+                            legacy_code="human_request_response_conflict",
+                        )
                 response_ref = (new_ref("human_response") if _delivery_row is None
                                 else _delivery_row.response_ref)
                 receipt_ref = new_ref("hc_receipt")
@@ -4723,6 +4746,10 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             return None
         if materials and current.get("kind") not in {"library_reconnect", "external_material_api_access", "offline_action"}:
             raise OwnerConflict("human_request_material_response_invalid")
+        if current.get("kind") == "research_time_extension":
+            # Attachment-free time-extension responses run atomically in DB only
+            # so losing concurrent decisions never publish contradictory reply.json files.
+            return None
         linked = [{**item, **_probe_linked_reply(item["locator"])}
                   for item in normalized if item["kind"] == "linked_local"]
         for item in linked:

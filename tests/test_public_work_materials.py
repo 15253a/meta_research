@@ -49,7 +49,7 @@ def test_current_guidance_and_input_save_exact_receivers_atomically_and_replay_a
                 accepted = client.post("/api/v1/human-collaboration/guidance", json=guide, headers={**headers, "Idempotency-Key": "current-guide"})
                 assert accepted.status_code == 201, accepted.text
                 assert accepted.json()["guidance"]["text"] == guide["text"]
-                assert accepted.json()["guidance"]["work_materials"] == command
+                assert "work_materials" not in accepted.json()["guidance"]
                 assert accepted.json()["work_materials"][0]["receiver"] == receiver
                 quest_guide_body = {
                     "scope_ref": f"quest:{self.quest}",
@@ -203,7 +203,7 @@ print(json.dumps(call({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
         assert not thread.is_alive()
         foreign = _external_context(_scope(runtime, quest_ref="foreign-quest", run_ref="foreign-work", root_ref="foreign-root"))
         denied = _call(runtime, _channel(runtime, foreign), "human_interaction.read", **child_arguments)
-        assert denied["structuredContent"]["code"] == "material_not_visible"
+        assert denied["structuredContent"]["code"] == "resource.not_found"
         assert runtime.owners.human_collaboration.query_work_material(reference_ref)["read_ranges"][0]["bytes"] == 20
         assert runtime.owners.research_memory.query_snapshot() == before
     finally:
