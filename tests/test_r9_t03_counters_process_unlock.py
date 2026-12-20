@@ -478,7 +478,7 @@ def test_ac1_target_4_rej_429_crash_rotation_4_rej_hits_8(
 
         # 4 formal rejections on handle generation 1
         for gen in range(1, 5):
-            doc["formal_runs"][0]["input_refs"] = [f"bad-input-{gen}"]
+            doc["runs"][0]["input_refs"] = [f"bad-input-{gen}"]
             p.write_text(canonical_json(doc), encoding="utf-8")
             ev = ev_t if gen == 1 else _fresh_evidence(ws_t, ev_t, gen=gen)
             rej = fin.finalize(handle=h_t, evidence=ev)
@@ -500,7 +500,7 @@ def test_ac1_target_4_rej_429_crash_rotation_4_rej_hits_8(
 
         # 4 more formal rejections after physical rotation -> total 8 (never reset!)
         for gen in range(5, 9):
-            doc["formal_runs"][0]["input_refs"] = [f"bad-input-{gen}"]
+            doc["runs"][0]["input_refs"] = [f"bad-input-{gen}"]
             p.write_text(canonical_json(doc), encoding="utf-8")
             ev = replace(
                 _fresh_evidence(ws_t, ev_t, gen=gen),
@@ -2231,7 +2231,7 @@ def test_razor_8_11_deepfetch_unavailable_timeout_requeue_and_semantic_barrier_g
                 "required_changes": ["Update plan."],
             },
             "retained_artifacts": [
-                {"role": "log", "relative_path": "logs/train.log"},
+                {"role": "log", "path": "logs/train.log"},
             ],
         }
         (ws_sb / "logs/train.log").parent.mkdir(parents=True, exist_ok=True)

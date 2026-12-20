@@ -585,8 +585,13 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration)),
         SemanticOperation(
             semantic_operation_id="research_graph.formal_results.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix) with verified lineage under items[] (no duplicate top-level primary copy) and canonical {\"operation_id\", \"arguments\"} artifact readers.",
-            input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "ref": _string(max_length=1024)},
+            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix), including Run-only executions, with paginated items[] and canonical {\"operation_id\", \"arguments\"} artifact readers carrying selection_path.",
+            input_schema={"type": "object", "properties": {
+                "source_quest_ref": _string(max_length=256),
+                "ref": _string(max_length=1024),
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
+            },
                 "required": ["ref"], "additionalProperties": False},
             output_schema={"type": "object", "properties": {
                 "status": {"type": "string", "enum": ["accepted", "not_found"]},
@@ -632,20 +637,71 @@ def _artifact_role_adjust_reconcile(research_graph, agent_runtime, context, argu
     return {"status": "not_found" if result is None else "accepted", "result": result}
 
 
+_SHORT_ARTIFACT_ROLES = {
+    "implementation_asset": "implementation",
+    "checkpoint_artifact": "checkpoint",
+    "log_asset": "log",
+    "analysis_asset": "analysis",
+    "data_asset": "data",
+    "environment_asset": "environment",
+    "literature_asset": "literature",
+    "result_content": "result",
+    "implementation": "implementation",
+    "checkpoint": "checkpoint",
+    "log": "log",
+    "analysis": "analysis",
+    "data": "data",
+    "environment": "environment",
+    "literature": "literature",
+    "result": "result",
+}
+
+
+def _short_role(raw_role: object) -> str:
+    return _SHORT_ARTIFACT_ROLES.get(str(raw_role), str(raw_role))
+
+
 def _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration=None):
     try:
         quest_ref = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
             human_collaboration=human_collaboration)
         result = research_graph.query_target_result_handoff(arguments["target_ref"], quest_ref=quest_ref)
-        projected = _target_content_readers(result, arguments.get("source_quest_ref"))
+        source_quest_ref = arguments.get("source_quest_ref")
+        projected = _target_content_readers(result, source_quest_ref)
         artifacts_offset = int(arguments.get("artifacts_offset", 0))
         artifacts_limit = int(arguments.get("artifacts_limit", 20))
-        all_artifacts = []
+        all_artifacts: list[dict[str, object]] = []
+        seen_artifacts: set[tuple[str, str | None, str | None]] = set()
+
+        def _append_artifact(entry: dict[str, object], *, group: str, variant_run_ref: str | None = None) -> None:
+            role_short = _short_role(entry.get("role"))
+            vref = entry.get("version_ref")
+            sel_path = entry.get("selection_path")
+            if sel_path is None and isinstance(entry.get("selection"), dict):
+                sel_path = entry["selection"].get("path")
+            dedup_key = (role_short, vref if isinstance(vref, str) else None, sel_path if isinstance(sel_path, str) else None)
+            if dedup_key in seen_artifacts:
+                return
+            seen_artifacts.add(dedup_key)
+            projected_entry = {
+                **entry,
+                "role": role_short,
+                "selection_path": sel_path,
+                "artifact_group": group,
+                **({"variant_run_ref": variant_run_ref} if variant_run_ref else {}),
+            }
+            all_artifacts.append(projected_entry)
+
         for card in projected.get("items", []):
             run_ref = card.get("variant_run_ref")
             for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts"):
                 for entry in card.get(key, []):
-                    all_artifacts.append({**entry, "artifact_group": key, **({"variant_run_ref": run_ref} if run_ref else {})})
+                    _append_artifact(entry, group=key, variant_run_ref=run_ref)
+        for entry in projected.get("target_commit_artifacts", []) or ():
+            _append_artifact(
+                {**entry, "reader": _asset_reader(entry, source_quest_ref=source_quest_ref)},
+                group="target_commit_artifacts",
+            )
         artifacts_total = len(all_artifacts)
         paged_artifacts = all_artifacts[artifacts_offset : artifacts_offset + artifacts_limit]
         next_artifacts_offset = (
@@ -653,6 +709,21 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
             if paged_artifacts and artifacts_offset + len(paged_artifacts) < artifacts_total
             else None
         )
+        # Strip internal receipt/binding noise from candidate cards.
+        raw_rc = projected.get("resource_candidates")
+        if isinstance(raw_rc, dict):
+            clean_rc = {
+                k: v for k, v in raw_rc.items()
+                if k != "manifest_receipt"
+            }
+            for ckey in ("dataset_candidates", "environment_candidates", "literature_candidates"):
+                if isinstance(clean_rc.get(ckey), list):
+                    clean_rc[ckey] = [
+                        {k: v for k, v in item.items() if k != "asset_binding"}
+                        for item in clean_rc[ckey]
+                        if isinstance(item, dict)
+                    ]
+            projected["resource_candidates"] = clean_rc
         return {
             **projected,
             "artifacts": paged_artifacts,
@@ -670,7 +741,11 @@ def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments
         quest_ref = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
             human_collaboration=human_collaboration)
         result = research_graph.query_formal_result_by_ref(
-            arguments["ref"], quest_ref=quest_ref)
+            arguments["ref"],
+            quest_ref=quest_ref,
+            offset=int(arguments.get("offset", 0)),
+            limit=int(arguments.get("limit", 20)),
+        )
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
     if result is None:
@@ -690,8 +765,11 @@ def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments
 def _asset_reader(binding, *, source_ref=None, source_quest_ref=None):
     from meta_research.research_pagination import canonical_reader
     args = {"source_ref": source_ref or binding["version_ref"], "version_ref": binding["version_ref"]}
-    if "selection" in binding:
-        args["selection_path"] = binding["selection"]["path"]
+    sel_path = binding.get("selection_path")
+    if sel_path is None and isinstance(binding.get("selection"), dict):
+        sel_path = binding["selection"].get("path")
+    if isinstance(sel_path, str) and sel_path:
+        args["selection_path"] = sel_path
     return canonical_reader("research_memory.content.read", args, source_quest_ref=source_quest_ref)
 
 

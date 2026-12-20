@@ -62,28 +62,29 @@ def _r8_five_run_scenario(tmp_path: Path):
             "All 5 fold-0 evaluations completed cleanly on fixed classifier_0_42 (seed=42); "
             "window-5 temporal smoothing consistently raises AUR (+0.1658 DeepLIFT, +0.1926 GradSHAP)."
         )
-        doc["summary"] = "Reproduced official baselines and verified local window-5 temporal aggregation gain."
-        doc["formal_runs"] = [
+        doc["runs"] = [
             {
                 "run_key": "fold0-official-baselines",
+                "status": "executed",
+                "summary": "Official baseline runs reproduced.",
                 "implementation_paths": ["implementation/v1"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run1.txt", "outputs/data/run2.txt"],
                 "evaluations": [
                     {
-                        "attempt_key": "deeplift-avg-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.3340},
                         "summary": "Official DeepLIFT (Average) matches reference baseline (CPD=0.1038, AUP=0.9355, AUR=0.3340).",
                         "verdict": "baseline_verified",
                     },
                     {
-                        "attempt_key": "ig-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.3294},
                         "summary": "Official Integrated Gradients baseline reproduced (CPD=0.1035, AUP=0.9347, AUR=0.3294).",
                         "verdict": "baseline_verified",
                     },
                     {
-                        "attempt_key": "gradshap-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.2902},
                         "summary": "Official GradSHAP baseline reproduced (CPD=0.1045, AUP=0.8925, AUR=0.2902).",
                         "verdict": "baseline_verified",
@@ -92,6 +93,8 @@ def _r8_five_run_scenario(tmp_path: Path):
             },
             {
                 "run_key": "fold0-local-temporal-ablation",
+                "status": "executed",
+                "summary": "Reproduced official baselines and verified local window-5 temporal aggregation gain.",
                 "implementation_paths": ["implementation/v2"],
                 "local_inputs": [
                     {"producer_run_key": "fold0-official-baselines", "artifact_path": "outputs/data/run1.txt"}
@@ -100,13 +103,13 @@ def _r8_five_run_scenario(tmp_path: Path):
                 "artifact_paths": ["outputs/data/run2.txt", "outputs/analysis/research-note.md"],
                 "evaluations": [
                     {
-                        "attempt_key": "deeplift-window5-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4998},
                         "summary": "DeepLIFT window-5 raises AUR +0.1658 (0.4998) and reduces CPD -0.0242.",
                         "verdict": "improved",
                     },
                     {
-                        "attempt_key": "gradshap-window5-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4819},
                         "summary": "GradSHAP window-5 reproduces temporal smoothing AUR gain (+0.1926 -> 0.4819).",
                         "verdict": "improved",
@@ -114,46 +117,49 @@ def _r8_five_run_scenario(tmp_path: Path):
                 ],
             },
         ]
-        doc["dataset_candidates"] = [
-            {
-                "artifact_path": "outputs/data/run1.txt",
-                "name": "HMM Fold0 Baseline Metrics Table",
-                "purpose": "Reusable fold-0 baseline metric table across DeepLIFT, IG, and GradSHAP.",
-            },
-            {
-                "artifact_path": "outputs/data/run2.txt",
-                "name": "HMM Fold0 Scratch Raw Dump",
-                "purpose": "Auxiliary unpromoted scratch dump kept in RM only.",
-            },
-        ]
-        doc["environment_candidates"] = [
-            {
-                "artifact_path": "implementation/v2",
-                "name": "HMM Temporal Attribution Runtime",
-                "purpose": "Pinned implementation snapshot for local temporal window attribution.",
-            },
-            {
-                "artifact_path": "implementation/v1",
-                "name": "Legacy Prototype Script",
-                "purpose": "Auxiliary baseline script kept in RM only.",
-            },
-        ]
-        doc["literature_candidates"] = [
-            {
-                "title": "Time-Series Saliency Evaluation Benchmark",
-                "source": "arXiv:2301.00001",
-                "fulltext_status": "obtained",
-                "artifact_path": "outputs/analysis/research-note.md",
-                "reading_summary": "Defines CPD/AUP/AUR evaluation protocol for temporal saliency.",
-                "record_ref": "arxiv:2301.00001",
-            },
-            {
-                "title": "Secondary Unpromoted Reference",
-                "source": "arXiv:2301.00002",
-                "fulltext_status": "missing",
-                "reading_summary": "Not selected for RG promotion.",
-            },
-        ]
+        doc["candidates"] = {
+            "datasets": [
+                {
+                    "path": "outputs/data/run1.txt",
+                    "semantic_key": "dataset:hmm-fold0-baseline-metrics-table",
+                    "summary": "Reusable fold-0 baseline metric table across DeepLIFT, IG, and GradSHAP.",
+                },
+                {
+                    "path": "outputs/data/run2.txt",
+                    "semantic_key": "dataset:hmm-fold0-scratch-raw-dump",
+                    "summary": "Auxiliary unpromoted scratch dump kept in RM only.",
+                },
+            ],
+            "environments": [
+                {
+                    "path": "implementation/v2",
+                    "semantic_key": "environment:hmm-temporal-attribution-runtime",
+                    "summary": "Pinned implementation snapshot for local temporal window attribution.",
+                },
+                {
+                    "path": "implementation/v1",
+                    "semantic_key": "environment:legacy-prototype-script",
+                    "summary": "Auxiliary baseline script kept in RM only.",
+                },
+            ],
+            "literature": [
+                {
+                    "path": "outputs/analysis/research-note.md",
+                    "paper_id": "arxiv:2301.00001",
+                    "title": "Time-Series Saliency Evaluation Benchmark",
+                    "source": "arXiv:2301.00001",
+                    "fulltext_status": "obtained",
+                    "summary": "Defines CPD/AUP/AUR evaluation protocol for temporal saliency.",
+                },
+                {
+                    "paper_id": "arxiv:2301.00002",
+                    "title": "Secondary Unpromoted Reference",
+                    "source": "arXiv:2301.00002",
+                    "fulltext_status": "missing",
+                    "summary": "Not selected for RG promotion.",
+                },
+            ],
+        }
 
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path, mutate)
     workspace_path = Path(evidence.workspace_path) if hasattr(evidence, "workspace_path") else None

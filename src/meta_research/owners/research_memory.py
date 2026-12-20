@@ -1622,7 +1622,9 @@ class SQLiteResearchMemoryReceiptVerifier:
         if "managed" not in {item.custody_mode for item in custodies}:
             raise OwnerConflict("asset_custody_unavailable")
         entries = manifest.get("entries")
-        if not isinstance(entries, list) or not entries:
+        if not isinstance(entries, list) or (
+            manifest.get("kind") != "directory" and not entries
+        ):
             raise OwnerConflict("asset_custody_unavailable")
         for entry in entries:
             verified = False

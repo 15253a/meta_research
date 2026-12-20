@@ -454,7 +454,6 @@ class TimelineSummarySourceReader:
             card: dict = {
                 "target_key": t.get("target_key"),
                 "status": t.get("status"),
-                "result_disposition": t.get("result_disposition"),
                 "metrics_rows": shown_rows,
                 "metrics_rows_total": t.get("metrics_rows_total", len(raw_rows)),
                 "research_note_excerpt": excerpt,

@@ -1021,7 +1021,7 @@ class SQLiteTargetRootLifecycleAuthority:
             handoff,
             expected_target_ref=handle.target_ref,
             expected_target_run_ref=handle.target_run_ref,
-            require_implementation=not is_semantic_barrier,
+            require_implementation=False,
         )
         history = self.query_handle_history(handle.target_ref)
         if history is None or history.handle_history[-1] != handle:

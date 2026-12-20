@@ -583,6 +583,7 @@ class ResearchEnvironmentOwnerMixin:
             readers = {
                 "environment": self.query_environment,
                 "dataset": self.query_dataset,
+                "literature": lambda ref, *, quest_ref, include_lineage_views=False: self.query_literature(ref, quest_ref=quest_ref),
             }
             resolved: ContentSelection | None = None
             for match in matches:

@@ -89,7 +89,6 @@ from meta_research.baseline_identity import (
 from meta_research.read_snapshot_cache import snapshot_cached
 from meta_research.experiment_contract import (
     EXPERIMENT_INPUT_BINDING_SCHEMA,
-    valid_optional_result_disposition,
     AcceptedExperimentInputBinding,
     AcceptedExperimentAssetRole,
     FormalMetricResult,
@@ -936,7 +935,6 @@ class TargetCommit:
     target_spec_hash: str
     closure: dict[str, object]
     closure_hash: str
-    result_disposition: str | None
     receipt: AcceptanceReceipt
 
 
@@ -1018,7 +1016,6 @@ class _NativeTargetCommitMaterial:
     canonical_terminal: AcceptedMeasurementClosure
     closure: dict[str, object]
     closure_hash: str
-    result_disposition: str | None
     execution_closure: AcceptedTargetNativeExecutionClosure
     execution_closure_payload: dict[str, object]
 
@@ -1030,7 +1027,6 @@ class _TargetRootCommitMaterial:
     canonical_terminal: AcceptedMeasurementClosure
     closure: dict[str, object]
     closure_hash: str
-    result_disposition: str | None
     measurement_ref: str
     metrics: dict[str, TargetMetricValue]
     checkpoint_refs: tuple[str, ...]
@@ -1301,7 +1297,7 @@ class TargetRootCommitTransitionReader(Protocol):
 
 class AssetQuestScopeVerifier(Protocol):
     def verify_asset_quest_scope(
-        self, version_ref: str, *, quest_ref: str
+        self, version_ref: str, *, quest_ref: str, allow_terminal_diagnostics: bool = False
     ) -> AcceptedAssetBinding: ...
 
 
@@ -2422,7 +2418,6 @@ class SQLiteResearchGraphReceiptVerifier:
             or commit.target_spec_hash != target.spec_hash
             or commit.closure != material.closure
             or commit.closure_hash != material.closure_hash
-            or commit.result_disposition != material.result_disposition
             or execution_document
             != projection_plain_value(material.execution_closure)
             or commit.receipt.issuer != RG_OWNER
@@ -7557,8 +7552,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             "execution_fence_ref": completion.handle.execution_fence_ref,
             "execution_input_binding_ref": completion.handle.execution_input_binding_ref,
         }
-        if result_document.schema_ref is not None:
-            authoritative_fields["schema_ref"] = authority.measurement_contract.result_schema_ref
         if "target_spec_binding" in result_content:
             authoritative_fields["target_spec_binding"] = projection_plain_value(
                 ContentBindingProof(subject_ref=target.target_ref,
@@ -7633,22 +7626,15 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             layer1_issues.append(conflict)
             if layer1_flags is not None:
                 layer1_flags["primary_metric_failed"] = True
-        if (
-            (result_document.schema_ref is not None and result_document.schema_ref
-                != authority.measurement_contract.result_schema_ref)
-            or any(
-                not valid_target_metric_value(value)
-                for value in actual_metrics.values()
-            )
-            or not valid_optional_result_disposition(result_document.result_disposition)
+        if any(
+            not valid_target_metric_value(value)
+            for value in actual_metrics.values()
         ):
             layer1_issues.append(
                 target_content_issue(
                     "target_root_commit_domain_invalid",
-                    "outputs/result.json failed domain validation: ensure optional schema_ref matches "
-                    f"{authority.measurement_contract.result_schema_ref!r}, all metric values are valid bounded JSON "
-                    "values (null, boolean, finite number, trimmed string, or bounded nested array/object), "
-                    "and optional result_disposition is omitted/null or a nonempty trimmed UTF-8 string of at most 256 bytes.",
+                    "outputs/result.json failed domain validation: ensure all metric values are valid bounded JSON "
+                    "values (null, boolean, finite number, trimmed string, or bounded nested array/object).",
                 )
             )
             if layer1_flags is not None:
@@ -7665,6 +7651,42 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         verify_retained_products(
             result_content, selected_entries, work=work, issues=layer1_issues
         )
+        # Online anti-Oracle validation for candidates.{datasets, environments}.source_*_refs
+        raw_cands = result_content.get("candidates") if isinstance(result_content, dict) else None
+        if isinstance(raw_cands, dict):
+            quest_ref = target.quest_ref if hasattr(target, "quest_ref") else None
+            if not isinstance(quest_ref, str) or not quest_ref:
+                with self._database.read() as _qconn:
+                    quest_ref = _qconn.execute(
+                        text("SELECT g.quest_ref FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref WHERE t.target_ref = :ref"),
+                        {"ref": target.target_ref},
+                    ).scalar_one_or_none()
+            for group, src_key, reader_fn, label in (
+                ("datasets", "source_dataset_refs", self.query_dataset, "Dataset"),
+                ("environments", "source_environment_refs", self.query_environment, "Environment"),
+            ):
+                cand_list = raw_cands.get(group)
+                if not isinstance(cand_list, list):
+                    continue
+                for c_idx, cand in enumerate(cand_list):
+                    if not isinstance(cand, dict):
+                        continue
+                    srefs = cand.get(src_key)
+                    if not isinstance(srefs, list):
+                        continue
+                    for r_idx, sref in enumerate(srefs):
+                        found = None
+                        if isinstance(sref, str) and sref.strip() and isinstance(quest_ref, str):
+                            try:
+                                found = reader_fn(sref, quest_ref=quest_ref)
+                            except OwnerConflict:
+                                found = None
+                        if found is None:
+                            err = target_content_issue(
+                                "reference.invalid",
+                                f"candidates.{group}[{c_idx}].{src_key}[{r_idx}]: referenced {label} is not available in this Quest.",
+                            )
+                            layer1_issues.append(err)
         if layer1_issues:
             if collect_issues is not None:
                 collect_issues.extend(layer1_issues)
@@ -7885,7 +7907,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 or source.get('target_ref') != manifest.target_ref
                 or source.get('target_run_ref') != manifest.target_run_ref):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
-        declarations = manifest.result_document.as_dict().get('formal_runs')
+        declarations = manifest.result_document.as_dict().get('runs')
         if declarations is None:
             declarations = [{'run_key': 'primary'}]
         selected = [
@@ -7900,15 +7922,20 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         entries = manifest_selection_entries(manifest)
         revision, tree_hash = implementation_binding(
             entries, paths,
-            selected[0].get('implementation_revision_ref'))
+            selected[0].get('implementation_revision_ref'),
+            fallback_revision_ref=manifest.implementation_revision_ref,
+            fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None))
         if (source.get('implementation_revision_ref') != revision
                 or source.get('implementation_tree_hash') != tree_hash
                 or run['implementation_revision_ref'] != revision):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
+        if paths == []:
+            return []
         return [{**entry['binding'], 'role': 'implementation',
                  'declared_relative_path': entry['declared_relative_path'],
                  'artifact_kind': entry['artifact_kind'], 'media_type': entry['media_type'],
                  'byte_count': entry['byte_count'], 'tree_hash': entry['tree_hash'],
+                 'selection_path': entry['path'],
                  'selection': {'asset_binding': entry['binding'], 'path': entry['path']},
                  'implementation_revision_ref': revision}
                 for entry in entries if entry['role'] == 'implementation'
@@ -7955,13 +7982,21 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 target_commit_ref=transition.target_commit_ref,
                 manifest_ref=manifest.manifest_ref,
                 manifest_receipt=manifest.receipt.as_public_dict())
+            raw_candidates = document.get("candidates") if isinstance(document.get("candidates"), dict) else {}
             with self._database.read() as connection:
-                for field in ("dataset_candidates", "environment_candidates", "literature_candidates"):
+                for group, out_field, id_prefix in (
+                    ("datasets", "dataset_candidates", "D"),
+                    ("environments", "environment_candidates", "E"),
+                    ("literature", "literature_candidates", "L"),
+                ):
                     candidates = []
-                    for declaration in document.get(field, []):
-                        path = declaration.get("artifact_path")
-                        if field == "literature_candidates" and path is None:
-                            candidates.append({**declaration, "asset_binding": None, "producers": []})
+                    for c_ord, declaration in enumerate(raw_candidates.get(group, []) or (), start=1):
+                        if not isinstance(declaration, dict):
+                            continue
+                        candidate_id = f"{id_prefix}{c_ord}"
+                        path = declaration.get("path")
+                        if group == "literature" and path is None:
+                            candidates.append({**declaration, "candidate_id": candidate_id, "asset_binding": None, "producers": []})
                             continue
                         entry = resolve_artifact_selection(entries, path)
                         if entry is None:
@@ -8025,7 +8060,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                             from meta_research.formal_run_bindings import implementation_binding
                             declarations = {
                                 run["run_key"]: run
-                                for run in (document.get("formal_runs") or [])
+                                for run in (document.get("runs") or [])
                                 if isinstance(run, dict)
                                 and run.get("status", "executed") not in {"blocked", "cancelled", "not_executed"}
                                 and run.get("run_key")
@@ -8049,7 +8084,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                             for selected_path in scope_paths)):
                                     continue
                                 revision, tree_hash = implementation_binding(
-                                    entries, paths)
+                                    entries, paths,
+                                    fallback_revision_ref=manifest.implementation_revision_ref,
+                                    fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None))
                                 if (source.get("implementation_revision_ref") != revision
                                         or source.get("implementation_tree_hash") != tree_hash):
                                     raise OwnerConflict("target_formal_entity_integrity_invalid")
@@ -8060,10 +8097,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                     "implementation_revision_ref": revision})
                         if not producers:
                             raise OwnerConflict("target_resource_candidate_producer_missing")
-                        candidates.append({**declaration, "asset_binding": binding.as_dict(),
+                        candidates.append({**declaration, "candidate_id": candidate_id,
+                            "asset_binding": binding.as_dict(),
                             "selection": {"asset_binding": binding.as_dict(), "path": entry["path"]},
                             "producers": producers})
-                    result[field] = candidates
+                    result[out_field] = candidates
             return result
 
     def query_target_result_handoff(
@@ -8097,38 +8135,57 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                             "notes": notes,
                         }
             return {"items": list(facts),
+                    "target_commit_artifacts": [
+                        dict(row) for row in (
+                            self._database_read_target_commit_artifacts(target_commit_ref)
+                            if isinstance(target_commit_ref, str) and target_commit_ref else ()
+                        )
+                    ],
                     "execution_registration": execution_registration,
                     "resource_candidates": candidates,
                     "target_commit_ref": target_commit_ref,
                     "research_notes_summary": research_notes_summary}
 
+    def _database_read_target_commit_artifacts(self, target_commit_ref: str) -> list[dict[str, object]]:
+        with self._database.read() as connection:
+            return [
+                dict(row) for row in connection.execute(text(
+                    "SELECT role_ref, role, ordinal, accepted_at, asset_ref, version_ref, "
+                    "selection_path, content_hash, manifest_hash "
+                    "FROM rg_experiment_asset_roles "
+                    "WHERE subject_kind = 'target_commit' AND subject_ref = :ref "
+                    "ORDER BY role, ordinal, accepted_at, role_ref"
+                ), {"ref": target_commit_ref}).mappings().all()
+            ]
+
     def query_formal_result_by_ref(
-        self, ref: str, *, quest_ref: str
+        self, ref: str, *, quest_ref: str, offset: int = 0, limit: int = 20
     ) -> dict[str, object] | None:
         """Read one exact formal entity and its verified lineage by bare ref.
 
-        Accepts a VariantRun, EvaluationAttempt or MetricResult ref, resolved
-        only within ``quest_ref``'s research.  The lineage reuses the same
-        verified reads as ``research_graph.target_formal_results.read``:
-        root-formal entities re-read through the accepted TargetCommit
-        transition, native measurement attempts through their receipt-verified
-        runtime facts.  Unknown or foreign-quest refs return ``None``.
+        Includes Run-only rows via UNION with rg_target_root_unassessed_runs.
         """
-
         if not isinstance(ref, str) or not ref or not isinstance(quest_ref, str) or not quest_ref:
             return None
         with self._database.read() as connection:
             owner_rows = connection.execute(
                 text(
-                    "SELECT m.target_ref AS target_ref FROM "
-                    "rg_target_root_formal_entities l JOIN "
-                    "rg_target_root_measurements m USING (measurement_ref) "
+                    "SELECT m.target_ref AS target_ref, m.accepted_at AS accepted_at, l.ordinal AS ordinal "
+                    "FROM rg_target_root_formal_entities l "
+                    "JOIN rg_target_root_measurements m USING (measurement_ref) "
                     "JOIN rg_targets t ON t.target_ref = m.target_ref "
                     "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
                     "WHERE g.quest_ref = :quest AND ("
                     "l.variant_run_ref = :ref OR "
-                    "l.evaluation_attempt_ref = :ref OR l.metric_result_ref = "
-                    ":ref) ORDER BY m.accepted_at, m.target_ref, l.ordinal"
+                    "l.evaluation_attempt_ref = :ref OR l.metric_result_ref = :ref) "
+                    "UNION "
+                    "SELECT u.target_ref AS target_ref, COALESCE(c.committed_at, 0.0) AS accepted_at, 0 AS ordinal "
+                    "FROM rg_target_root_unassessed_runs u "
+                    "JOIN rg_targets t ON t.target_ref = u.target_ref "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "LEFT JOIN rg_target_commits c ON c.target_ref = u.target_ref "
+                    "WHERE g.quest_ref = :quest AND u.variant_run_ref = :ref "
+                    "ORDER BY accepted_at, target_ref, ordinal"
                 ),
                 {"ref": ref, "quest": quest_ref},
             ).all()
@@ -8161,13 +8218,20 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                             }
                         )
             if matching_items:
+                total = len(matching_items)
+                page_items = matching_items[offset : offset + limit]
+                next_offset = offset + len(page_items) if page_items and offset + len(page_items) < total else None
                 primary = matching_items[0]
                 return {
                     "schema_ref": "meta-research/formal-result-lineage/v1",
                     "target_ref": primary["target_ref"],
                     "target_commit_ref": commit_refs[0] if commit_refs else None,
                     "target_commit_refs": commit_refs,
-                    "items": matching_items,
+                    "items": page_items,
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "next_offset": next_offset,
                 }
         with self._database.read() as connection:
             native = connection.execute(
@@ -8640,7 +8704,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             or commit.target_run_ref != completion.handle.target_run_ref
             or commit.evaluation_attempt_ref != terminal.evaluation_attempt_ref
             or commit.target_spec_hash != target.spec_hash
-            or commit.result_disposition != manifest.result_document.result_disposition
             or terminal.target_ref != target_ref
             or terminal.target_run_ref != completion.handle.target_run_ref
             or terminal.target_commit_ref != commit.commit_ref
@@ -16158,11 +16221,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 "Preserve the actual work and result bytes that do not need correction."
             )
             raise conflict
-        result_disposition = result_content.get("result_disposition")
-        if (
-            not valid_optional_result_disposition(result_disposition)
-        ):
-            raise OwnerConflict("target_measurement_result_disposition_invalid")
         schema = authority.measurement_contract.result_schema.as_dict()
         _validate_target_result_schema(
             schema=schema,
@@ -16184,7 +16242,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_role,
             result_content,
             metrics,
-            result_disposition,
         )
 
     def accept_target_formal_measurement(
@@ -16209,7 +16266,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_role,
             _result_content,
             metrics,
-            result_disposition,
         ) = self._target_formal_measurement_facts(evaluation_attempt_ref)
         if accepted_attempt.target_ref != target_ref:
             raise OwnerConflict("target_formal_measurement_target_invalid")
@@ -16226,7 +16282,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_schema_hash=canonical_hash(
                 authority.measurement_contract.result_schema.as_dict()
             ),
-            result_disposition=result_disposition,
             metrics_hash=metrics_hash,
         )
         try:
@@ -16455,7 +16510,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_role,
             _result_content,
             expected_metrics,
-            result_disposition,
         ) = self._target_formal_measurement_facts(evaluation_attempt_ref)
         try:
             stored_metrics = decoded_object(row.metrics_json)
@@ -16483,7 +16537,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_schema_hash=canonical_hash(
                 authority.measurement_contract.result_schema.as_dict()
             ),
-            result_disposition=result_disposition,
             metrics_hash=metrics_hash,
         )
         expected_receipt_hash = _receipt_hash(
@@ -17699,7 +17752,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     "evaluation_attempt_ref": evaluation_attempt_ref,
                     "target_spec_hash": target.spec_hash,
                     "closure_hash": material.closure_hash,
-                    "result_disposition": material.result_disposition,
                 }
                 commit_receipt_hash = _receipt_hash(
                     TARGET_COMMIT_RECEIPT_KIND,
@@ -17809,11 +17861,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     text(
                         "INSERT INTO rg_target_commits (commit_ref, target_ref, "
                         "target_run_ref, evaluation_attempt_ref, target_spec_hash, "
-                        "closure_json, closure_hash, result_disposition, "
+                        "closure_json, closure_hash, "
                         "receipt_ref, receipt_hash, committed_at) VALUES "
                         "(:commit_ref, :target_ref, :target_run_ref, "
                         ":evaluation_attempt_ref, :target_spec_hash, "
-                        ":closure_json, :closure_hash, :result_disposition, "
+                        ":closure_json, :closure_hash, "
                         ":receipt_ref, :receipt_hash, :committed_at)"
                     ),
                     {
@@ -18015,7 +18067,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             ),
             "target_spec_hash": target.spec_hash,
             "closure_hash": material.closure_hash,
-            "result_disposition": material.result_disposition,
         }
         receipt_hash = _receipt_hash(
             TARGET_COMMIT_RECEIPT_KIND,
@@ -18032,8 +18083,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 or existing.target_spec_hash != target.spec_hash
                 or existing.closure != material.closure
                 or existing.closure_hash != material.closure_hash
-                or existing.result_disposition
-                != material.result_disposition
                 or existing.receipt.receipt_ref != commit_receipt_ref
                 or existing.receipt.payload_hash != receipt_hash
             ):
@@ -18147,11 +18196,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                         "INSERT INTO rg_target_commits (commit_ref, target_ref, "
                         "target_run_ref, evaluation_attempt_ref, "
                         "target_spec_hash, closure_json, closure_hash, "
-                        "result_disposition, receipt_ref, receipt_hash, "
+                        "receipt_ref, receipt_hash, "
                         "committed_at) VALUES (:commit_ref, :target_ref, "
                         ":target_run_ref, :evaluation_attempt_ref, "
                         ":target_spec_hash, :closure_json, :closure_hash, "
-                        ":result_disposition, :receipt_ref, :receipt_hash, "
+                        ":receipt_ref, :receipt_hash, "
                         ":committed_at)"
                     ),
                     {
@@ -18434,6 +18483,14 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 {"ref": role_ref}).mappings().first()
             if role is None:
                 raise OwnerConflict("artifact_role_not_found")
+            # Unconditionally forbid re-attributing implementation_asset or target_commit;
+            # keep checkpoint_artifact cross-Run move intact.
+            if (
+                role["role"] == "implementation_asset"
+                or role["subject_kind"] == "target_commit"
+                or to_subject_kind == "target_commit"
+            ):
+                raise OwnerConflict("artifact_role_adjustment_role_subject_invalid")
             table, key = (
                 ("rg_variant_runs", "variant_run_ref")
                 if to_subject_kind == "variant_run"
@@ -18875,7 +18932,6 @@ def _target_formal_measurement_receipt_bindings(
     manifest: AcceptedTargetGenericResultManifest,
     result_role: AcceptedExperimentAssetRole,
     result_schema_hash: str,
-    result_disposition: str | None,
     metrics_hash: str,
 ) -> dict[str, object]:
     protocol = authority.measurement_contract.protocol_version
@@ -18903,7 +18959,6 @@ def _target_formal_measurement_receipt_bindings(
         "result_asset": result_role.binding.as_dict(),
         "result_schema_ref": authority.measurement_contract.result_schema_ref,
         "result_schema_hash": result_schema_hash,
-        "result_disposition": result_disposition,
         "experiment_keys": list(authority.experiment_keys),
         "measurement_unit_key": authority.measurement_unit_key,
         "protocol_version_ref": authority.identities.protocol_version_ref,
@@ -19002,10 +19057,10 @@ def _insert_target_measurement_asset_role(
     connection.execute(
         text(
             "INSERT INTO rg_experiment_asset_roles (role_ref, subject_kind, "
-            "subject_ref, role, ordinal, asset_ref, version_ref, content_hash, "
+            "subject_ref, role, ordinal, selection_path, asset_ref, version_ref, content_hash, "
             "manifest_hash, asset_receipt_ref, asset_receipt_hash, receipt_ref, "
             "receipt_hash, accepted_at) VALUES (:role_ref, :subject_kind, "
-            ":subject_ref, :role, :ordinal, :asset_ref, :version_ref, "
+            ":subject_ref, :role, :ordinal, :selection_path, :asset_ref, :version_ref, "
             ":content_hash, :manifest_hash, :asset_receipt_ref, "
             ":asset_receipt_hash, :receipt_ref, :receipt_hash, :accepted_at)"
         ),
@@ -19015,6 +19070,7 @@ def _insert_target_measurement_asset_role(
             "subject_ref": role["subject_ref"],
             "role": role["role"],
             "ordinal": role["ordinal"],
+            "selection_path": role.get("selection_path"),
             "asset_ref": binding.asset_ref,
             "version_ref": binding.version_ref,
             "content_hash": binding.content_hash,
@@ -19112,6 +19168,7 @@ def _accepted_experiment_asset_role(row) -> AcceptedExperimentAssetRole:
     # The immutable receipt was issued under the subject at acceptance
     # time; current attribution after an Owner adjustment is corrected by the
     # adjustment record itself, never by rewriting the receipt.
+    selection_path = getattr(row, "selection_path", None)
     receipt_bindings = {
         "subject_kind": getattr(row, "_adjusted_from_kind", None) or row.subject_kind,
         "subject_ref": getattr(row, "_adjusted_from_ref", None) or row.subject_ref,
@@ -19119,9 +19176,12 @@ def _accepted_experiment_asset_role(row) -> AcceptedExperimentAssetRole:
         "ordinal": int(row.ordinal),
         "asset": binding.as_dict(),
     }
+    if selection_path is not None:
+        receipt_bindings["selection_path"] = selection_path
     if (
         row.role
         not in {
+            "implementation_asset",
             "checkpoint_artifact",
             "log_asset",
             "analysis_asset",
@@ -19130,7 +19190,8 @@ def _accepted_experiment_asset_role(row) -> AcceptedExperimentAssetRole:
             "literature_asset",
             "result_content",
         }
-        or row.subject_kind not in {"variant_run", "evaluation_attempt"}
+        or row.subject_kind not in {"variant_run", "evaluation_attempt", "target_commit"}
+        or (row.role == "implementation_asset" and row.subject_kind not in {"variant_run", "target_commit"})
         or (row.role == "checkpoint_artifact" and row.subject_kind != "variant_run")
         or (row.role == "result_content" and row.subject_kind != "evaluation_attempt")
         or row.receipt_hash
@@ -21737,12 +21798,10 @@ def _target_commit(row) -> TargetCommit:
         "evaluation_attempt_ref": row.evaluation_attempt_ref,
         "target_spec_hash": row.target_spec_hash,
         "closure_hash": row.closure_hash,
-        "result_disposition": row.result_disposition,
     }
     if (
         canonical_json(closure) != row.closure_json
         or canonical_hash(closure) != row.closure_hash
-        or not valid_optional_result_disposition(row.result_disposition)
         or row.receipt_hash
         != _receipt_hash(TARGET_COMMIT_RECEIPT_KIND, row.commit_ref, bindings)
     ):
@@ -21755,7 +21814,6 @@ def _target_commit(row) -> TargetCommit:
         target_spec_hash=row.target_spec_hash,
         closure=closure,
         closure_hash=row.closure_hash,
-        result_disposition=row.result_disposition,
         receipt=AcceptanceReceipt(
             issuer=RG_OWNER,
             kind=TARGET_COMMIT_RECEIPT_KIND,
@@ -21994,11 +22052,7 @@ def _native_target_commit_material(
     result_entries = tuple(
         entry for entry in manifest.entries if entry.role == "result_content"
     )
-    result_disposition = result_content.get("result_disposition")
-    if (
-        len(result_entries) != 1
-        or not valid_optional_result_disposition(result_disposition)
-    ):
+    if len(result_entries) != 1:
         raise OwnerConflict("formal_v3_result_content_invalid")
 
     resolved_evaluation_ref = evaluation_ref or facts.get("evaluation_ref")
@@ -22129,7 +22183,6 @@ def _native_target_commit_material(
         canonical_terminal=measurement_closure,
         closure=closure,
         closure_hash=canonical_hash(closure),
-        result_disposition=cast(str | None, result_disposition),
         execution_closure=execution_closure,
         execution_closure_payload=execution_closure_payload,
     )
@@ -22541,7 +22594,6 @@ def _target_root_commit_material(
             "root_measurement": {**measurement_payload, "receipt": measurement_receipt.as_public_dict()},
             "result_content": {"asset": measurement_payload["result_asset"],
                                "schema_ref": authority.measurement_contract.result_schema_ref,
-                               "result_disposition": result_document.result_disposition,
                                "metrics": metrics,
                                "summary": str(result_document.domain_fields.get("summary", ""))[:2048]},
             "research_notes": manifest_research_notes(manifest),
@@ -22557,7 +22609,6 @@ def _target_root_commit_material(
         canonical_terminal=terminal,
         closure=closure,
         closure_hash=canonical_hash(closure),
-        result_disposition=result_document.result_disposition,
         measurement_ref=measurement_ref,
         metrics=metrics,
         checkpoint_refs=checkpoint_refs,

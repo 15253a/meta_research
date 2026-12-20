@@ -363,16 +363,16 @@ def _infer_terminal_card_state(
             ),
         )
     if isinstance(terminal, TechnicalBlocker):
-        origin = barrier_origin or "system"
+        origin = barrier_origin or getattr(terminal, "origin", None) or "system"
         return (
             "technical_blocker",
             _normalize_barrier(
                 kind="technical_blocker",
                 origin=origin,
                 reason=barrier_reason or terminal.reason,
-                attempted_work=attempted_work,
-                evidence_refs=evidence_refs,
-                required_changes=required_changes,
+                attempted_work=attempted_work or getattr(terminal, "attempted_work", None),
+                evidence_refs=evidence_refs if evidence_refs is not None else getattr(terminal, "evidence_refs", ()),
+                required_changes=required_changes if required_changes is not None else getattr(terminal, "required_changes", ()),
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -574,7 +574,7 @@ def project_target_outcome_card(
 
         commit_row = conn.execute(
             text(
-                "SELECT commit_ref, evaluation_attempt_ref, result_disposition, closure_json "
+                "SELECT commit_ref, evaluation_attempt_ref, closure_json "
                 "FROM rg_target_commits WHERE target_ref = :target_ref"
             ),
             {"target_ref": target_ref},
@@ -604,7 +604,6 @@ def project_target_outcome_card(
                         commit_ref=str(commit_row.commit_ref),
                         target_ref=target_ref,
                         evaluation_attempt_ref=commit_row.evaluation_attempt_ref,
-                        result_disposition=commit_row.result_disposition,
                         closure=parsed_closure,
                     )
         elif explicit_commit_ref is not None:

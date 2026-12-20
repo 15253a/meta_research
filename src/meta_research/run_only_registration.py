@@ -21,7 +21,7 @@ SCHEMA = "meta-research/unassessed-execution-inputs/v1"
 def _unassessed_inventory(document):
     if explicit_unexecuted_root_evidence(document) is not None:
         return None
-    declared = document.get("formal_runs")
+    declared = document.get("runs")
     if declared is None:
         return None
     if not isinstance(declared, list) or not declared or len(declared) > 100:
@@ -34,7 +34,7 @@ def _unassessed_inventory(document):
         if status in {"blocked", "cancelled", "not_executed"}:
             continue
         key = run.get("run_key")
-        if status != "executed" or not isinstance(key, str) or not key or len(key) > 128 or key in keys:
+        if status not in {"executed", "failed"} or not isinstance(key, str) or not key or len(key) > 128 or key in keys:
             raise OwnerConflict("target_formal_work_inventory_invalid")
         keys.add(key)
         revision_ref = run.get("implementation_revision_ref")
@@ -69,7 +69,10 @@ def _source_inputs(completion, manifest, target, authority, run, *, source_owner
     document = manifest.result_document.as_dict()
     revision_ref, tree_hash = implementation_binding(
         entries, run.get('implementation_paths'), run.get('implementation_revision_ref'),
-        declared_runs=document.get('formal_runs', ()), run_key=run['run_key'], verify_only=True)
+        declared_runs=document.get('runs', ()), run_key=run['run_key'],
+        fallback_revision_ref=manifest.implementation_revision_ref,
+        fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None),
+        verify_only=True)
     local_inputs, selected_local = resolve_local_inputs(document, entries, run, verify_only=True)
     defaults = list(dict.fromkeys([
         *completion.handle.accepted_input_target_commit_refs,

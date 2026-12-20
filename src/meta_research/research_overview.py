@@ -475,7 +475,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
             if "rg_target_commits" in tables:
                 for row in connection.execute(
                     text(
-                        "SELECT tc.target_ref, tc.commit_ref, tc.target_run_ref, tc.result_disposition "
+                        "SELECT tc.target_ref, tc.commit_ref, tc.target_run_ref "
                         "FROM rg_target_commits tc "
                         "JOIN rg_targets t ON t.target_ref = tc.target_ref "
                         "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
@@ -605,11 +605,6 @@ class ResearchOverviewReader(AcceptedResearchReader):
                     "commit_ref": commit_ref,
                     "target_run_ref": target_run_ref,
                     "root_session_ref": root_session_ref,
-                    "result_disposition": display.get("result_disposition") or (
-                        str(commit_info["result_disposition"])
-                        if commit_info and commit_info.get("result_disposition")
-                        else None
-                    ),
                     "metrics_rows": display.get("metrics_rows", []),
                     "metrics_rows_total": int(display.get("metrics_rows_total", 0)),
                     "metrics_rows_truncated": bool(display.get("metrics_rows_truncated", False)),

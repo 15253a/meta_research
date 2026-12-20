@@ -1275,7 +1275,6 @@ export type BundleTargetCommitProjection = {
   target_spec_hash: string;
   closure_hash: string;
   closure: Record<string, unknown>;
-  result_disposition?: string | null;
   receipt?: IdeaReceipt | null;
   [key: string]: unknown;
 };
@@ -1464,7 +1463,6 @@ export type BundleStageProjection = {
   baseline_pool: Array<{
     target_commit_ref: string;
     target_ref: string;
-    result_disposition?: string | null;
     metric_result?: Record<string, unknown>;
     receipt?: IdeaReceipt | null;
     [key: string]: unknown;

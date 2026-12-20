@@ -172,11 +172,89 @@ def verify_baseline_method_identity(forward, baseline_row, method_row=None, *, d
             )
 
 
+def normalize_baseline_declaration(
+    raw: object,
+    *,
+    target_label: str | None = None,
+    target_ref: str | None = None,
+    run_key: str | None = None,
+    field_path: str = "baseline",
+) -> dict[str, object]:
+    """Normalize r9 Baseline declaration into internal method envelope (no schema change).
+
+    Accepted forms:
+      - ``None``: lightweight Target-scoped anchor ``(target_label, run_key)`` scoped by ``target_ref``
+      - ``"baseline_..."`` or ``{"baseline_ref": "baseline_..."}``
+      - ``{"key": str, "version": str = "v1", "description": str}`` (new or reuse)
+      - ``{"key": str, "version": str = "v1"}`` (reuse existing)
+    """
+    if raw is None:
+        if not target_label or not run_key:
+            raise OwnerConflict(
+                "baseline_method_identity_required",
+                {"path": field_path, "missing_keys": ["baseline_ref", "key"]},
+            )
+        anchor_key = f"target-anchor:{target_label}:{run_key}"
+        return {
+            "method_key": anchor_key,
+            "method_version": target_ref or "v1",
+            "method_contract": {
+                "description": f"Target-scoped baseline anchor for {target_label}/{run_key}",
+            },
+        }
+    if isinstance(raw, str):
+        ref_val = _ref(raw, "baseline_reference_invalid", path=field_path)
+        return {"baseline_ref": ref_val}
+    if not isinstance(raw, dict) or not raw:
+        raise OwnerConflict(
+            "baseline_method_envelope_invalid",
+            {"path": field_path},
+        )
+    allowed_keys = {"baseline_ref", "key", "version", "description"}
+    extra = sorted(set(raw) - allowed_keys)
+    if extra:
+        raise OwnerConflict(
+            "baseline_method_envelope_invalid",
+            {"path": f"{field_path}.{extra[0]}", "unexpected_keys": extra},
+        )
+    if "baseline_ref" in raw:
+        if set(raw) != {"baseline_ref"}:
+            raise OwnerConflict(
+                "baseline_method_envelope_invalid",
+                {"path": field_path},
+            )
+        return {"baseline_ref": _ref(raw["baseline_ref"], "baseline_reference_invalid", path=f"{field_path}.baseline_ref")}
+    method_key = _ref(raw.get("key"), "baseline_method_key_required", path=f"{field_path}.key")
+    raw_version = raw.get("version", "v1")
+    if raw_version is None:
+        raw_version = "v1"
+    method_version = _ref(raw_version, "baseline_method_version_required", path=f"{field_path}.version")
+    envelope: dict[str, object] = {
+        "method_key": method_key,
+        "method_version": method_version,
+    }
+    if "description" in raw and raw["description"] is not None:
+        desc = raw["description"]
+        if (
+            not isinstance(desc, str)
+            or not desc.strip()
+            or "\x00" in desc
+            or len(desc) > 4000
+        ):
+            raise OwnerConflict(
+                "baseline_method_contract_required",
+                {"path": f"{field_path}.description"},
+            )
+        envelope["method_contract"] = {"description": desc.strip()}
+    return envelope
+
+
 def resolve_baseline_method_identity(connection, *, forward, quest_ref, accepted_at, draft: bool = False):
     """Register or select a Baseline inside the caller's RG transaction."""
     exact = connection.execute(text(
-        "SELECT * FROM rg_experiment_baselines WHERE forward_contract_hash = :hash"),
-        {"hash": canonical_hash(forward)}).first()
+        "SELECT * FROM rg_experiment_baselines "
+        "WHERE forward_contract_hash = :hash AND quest_ref = :quest_ref"),
+        {"hash": canonical_hash(forward), "quest_ref": quest_ref}).first()
     if exact is not None:
         method = connection.execute(text(
             "SELECT * FROM rg_baseline_method_versions WHERE baseline_ref = :ref"),
@@ -190,16 +268,17 @@ def resolve_baseline_method_identity(connection, *, forward, quest_ref, accepted
         raise OwnerConflict(
             "baseline_method_identity_required",
             {
-                "path": "baseline_forward_contract",
-                "missing_keys": ["baseline_ref", "method_key", "method_version", "method_contract"],
+                "path": "baseline",
+                "missing_keys": ["baseline_ref", "key", "version", "description"],
             },
         )
     method_row = None
     if "baseline_ref" in envelope:
         baseline_row = connection.execute(text(
-            "SELECT * FROM rg_experiment_baselines WHERE baseline_ref = :ref"),
-            {"ref": envelope["baseline_ref"]}).first()
-        method_row = connection.execute(text(
+            "SELECT * FROM rg_experiment_baselines "
+            "WHERE baseline_ref = :ref AND quest_ref = :quest_ref"),
+            {"ref": envelope["baseline_ref"], "quest_ref": quest_ref}).first()
+        method_row = None if baseline_row is None else connection.execute(text(
             "SELECT * FROM rg_baseline_method_versions WHERE baseline_ref = :ref"),
             {"ref": envelope["baseline_ref"]}).first()
         verify_baseline_method_identity(forward, baseline_row, method_row, draft=draft)
@@ -209,20 +288,27 @@ def resolve_baseline_method_identity(connection, *, forward, quest_ref, accepted
         "AND method_version = :method_version"), envelope).first()
     if method_row is not None:
         baseline_row = connection.execute(text(
-            "SELECT * FROM rg_experiment_baselines WHERE baseline_ref = :ref"),
-            {"ref": method_row.baseline_ref}).one()
-        verify_baseline_method_identity(forward, baseline_row, method_row, draft=draft)
-        return baseline_row.baseline_ref, False
+            "SELECT * FROM rg_experiment_baselines "
+            "WHERE baseline_ref = :ref AND quest_ref = :quest_ref"),
+            {"ref": method_row.baseline_ref, "quest_ref": quest_ref}).first()
+        if baseline_row is not None:
+            verify_baseline_method_identity(forward, baseline_row, method_row, draft=draft)
+            return baseline_row.baseline_ref, False
+        raise OwnerConflict(
+            "baseline_reference_not_found",
+            {"path": "baseline.key"},
+        )
     if "method_contract" not in envelope:
         raise OwnerConflict(
             "baseline_method_contract_required",
-            {"path": "baseline_forward_contract.method_contract"},
+            {"path": "baseline.description"},
         )
     stored = _stored_method(envelope)
     digest = canonical_hash(stored)
     existing = connection.execute(text(
-        "SELECT * FROM rg_experiment_baselines WHERE forward_contract_hash = :hash"),
-        {"hash": digest}).first()
+        "SELECT * FROM rg_experiment_baselines "
+        "WHERE forward_contract_hash = :hash AND quest_ref = :quest_ref"),
+        {"hash": digest, "quest_ref": quest_ref}).first()
     if existing is not None:
         verify_baseline_method_identity(forward, existing, method_row, draft=draft)
         return existing.baseline_ref, False
@@ -255,9 +341,15 @@ class BaselineIdentityQueries:
                 {"ref": baseline_ref}).first()
         verify_baseline_method_identity({"baseline_ref": baseline_ref}, row, method)
         contract = json.loads(row.forward_contract_json if method is None else method.method_contract_json)
+        description = (
+            contract.get("description")
+            if isinstance(contract, dict) and isinstance(contract.get("description"), str)
+            else None
+        )
         return {
             "baseline_ref": baseline_ref,
             "method_key": contract.get("method_key") if method is None else method.method_key,
+            **({"description": description} if description is not None else {}),
             "method_version": None if method is None else method.method_version,
             "method_contract": contract,
             "method_contract_hash": row.forward_contract_hash if method is None else method.method_contract_hash,

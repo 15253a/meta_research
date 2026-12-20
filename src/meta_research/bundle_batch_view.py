@@ -293,8 +293,6 @@ def render_delta_batch_reading_context(request, prompt_context, *, verified_plan
                 entry["accepted_commit_refs"] = list(commit_refs.get(ref, ()))
             else:
                 entry["target_ref"] = item["target_ref"]
-                if "result_disposition" in item:
-                    entry["result_disposition"] = deepcopy(item["result_disposition"])
         if field == "target_commits" and baseline is not None:
             omitted_items = [item for item in current if item[key] not in shown_refs]
             if omitted_items:

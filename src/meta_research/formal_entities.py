@@ -250,7 +250,7 @@ def explicit_run_only(document, *, work=None):
     Failed attempts are real attempts but supply no MetricResult. Full item,
     identity and provenance validation still occurs before the RG transaction.
     """
-    if 'formal_runs' not in document or explicit_unexecuted_root_evidence(document) is not None:
+    if 'runs' not in document or explicit_unexecuted_root_evidence(document) is not None:
         return False
     try:
         work = _declared_work(document) if work is None else work
@@ -267,15 +267,7 @@ def _declaration_value_summary(value):
 
 
 def _declared_work(result_document, *, verify_only=False):
-    if 'formal_runs' not in result_document:
-        primary_run = {'run_key': 'primary', 'evaluations': [
-            {'attempt_key': 'primary', 'metrics': result_document.get('metrics')}]}
-        for field in ('baseline_forward_contract', 'variant_recipe', 'variant_ref', 'variant_run_ref'):
-            if field in result_document:
-                primary_run[field] = result_document[field]
-        declared = [primary_run]
-    else:
-        declared = result_document.get('formal_runs')
+    declared = result_document.get('runs') if isinstance(result_document, dict) else None
     problems = []
     problem_code = 'target_formal_work_inventory_invalid'
 
@@ -294,7 +286,6 @@ def _declared_work(result_document, *, verify_only=False):
     def reject_problems():
         if not problems:
             return
-        # The existing root feedback channel admits at most 4096 characters.
         selected, used = [], 0
         for message in problems:
             if used + len(message) + 1 > 3000:
@@ -305,95 +296,77 @@ def _declared_work(result_document, *, verify_only=False):
         feedback = ('\n'.join(selected)
             + (f'\n{omitted} additional declaration errors omitted from this bounded feedback.' if omitted else '')
             + '\nCorrect the declaration and finish another normal turn in the same Root. '
-            'For lists over the limit of 100, merge overly fine Run or Evaluation declarations only '
-            'according to the actual research. Preserve complete research results, original evidence '
-            'and sources; do not invent Runs, discard evidence or arbitrarily average results. '
-            'The whole declaration is rejected without truncation or partial acceptance. '
-            'Keep existing artifacts and checkpoints; this correction does not require repeating the research.')
+            'Preserve existing artifacts and checkpoints; this correction does not require repeating the research.')
         raise target_content_issue(problem_code, feedback, verify_only=verify_only)
 
     if not isinstance(declared, list) or not declared:
-        problem('$.formal_runs', declared, 'must be a nonempty list of actual Runs; limit 100')
+        problem('runs', declared, 'must be a nonempty list of actual Runs; limit 100')
         reject_problems()
     if len(declared) > 100:
-        problem('$.formal_runs', declared, f'actual count {len(declared)} exceeds the limit 100')
-        # Report independent per-Run errors too; never accept a prefix of this declaration.
+        problem('runs', declared, f'actual count {len(declared)} exceeds the limit 100')
     measured, failed, unassessed, keys = [], [], [], set()
     for run_ordinal, run in enumerate(declared):
-        run_path = '$.formal_runs[' + str(run_ordinal) + ']'
+        run_path = 'runs[' + str(run_ordinal) + ']'
         if not isinstance(run, dict):
             problem(run_path, run, 'must be an object describing this actual Run')
             continue
         state = run.get('status', 'executed')
         if not isinstance(state, str) or state not in {'executed', 'failed', 'blocked', 'cancelled', 'not_executed'}:
             problem(run_path + '.status', state,
-                'must be executed, failed, blocked, cancelled or not_executed according to the actual work')
+                'must be executed, failed, or not_executed')
             continue
         if state in {'blocked', 'cancelled', 'not_executed'}:
             continue
         key = run.get('run_key')
         if not isinstance(key, str) or not key or len(key) > 128 or key in keys:
             problem(run_path + '.run_key', key,
-                'must be a nonempty string of at most 128 characters, unique among the actual Runs')
+                'must be a nonempty string of at most 128 characters, unique among active Runs')
         else:
             keys.add(key)
-        implementation_revision_ref = run.get('implementation_revision_ref')
-        if implementation_revision_ref is not None and (
-                not isinstance(implementation_revision_ref, str)
-                or not implementation_revision_ref or len(implementation_revision_ref) > 1024):
-            problem(run_path + '.implementation_revision_ref', implementation_revision_ref,
-                'must be omitted or a nonempty exact revision string of at most 1024 characters')
         paths(run.get('checkpoint_paths'), run_path + '.checkpoint_paths', _checkpoint_paths)
         paths(run.get('artifact_paths'), run_path + '.artifact_paths', _artifact_paths)
-        if 'evaluation' in run:
-            problem(run_path + '.evaluation', run.get('evaluation'),
-                'invalid singular key "evaluation"; use plural "evaluations" (a list of actual evaluations)')
         evaluations = run.get('evaluations', [])
+        if evaluations is None:
+            evaluations = []
         if not isinstance(evaluations, list):
             problem(run_path + '.evaluations', evaluations,
-                'must be a list of actual evaluations; limit 100; use [] for a Run not yet assessed')
+                'must be a list of evaluations; limit 100; use [] for a Run-only delivery')
             continue
         if len(evaluations) > 100:
             problem(run_path + '.evaluations', evaluations,
                 f'actual count {len(evaluations)} exceeds the per-Run limit 100')
-        attempt_keys = set()
+        active_eval_count = 0
         for attempt_ordinal, attempt in enumerate(evaluations):
             attempt_path = run_path + '.evaluations[' + str(attempt_ordinal) + ']'
             if not isinstance(attempt, dict):
-                problem(attempt_path, attempt, 'must be an object describing this actual evaluation')
+                problem(attempt_path, attempt, 'must be an object describing this evaluation')
                 continue
             status = attempt.get('status', 'executed')
             if not isinstance(status, str) or status not in {'executed', 'failed', 'blocked', 'cancelled', 'not_executed'}:
                 problem(attempt_path + '.status', status,
-                    'must be executed, failed, blocked, cancelled or not_executed according to the actual assessment')
+                    'must be executed, failed, or not_executed')
                 continue
             if status in {'blocked', 'cancelled', 'not_executed'}:
                 continue
-            key, metrics = attempt.get('attempt_key'), attempt.get('metrics')
-            if not isinstance(key, str) or not key or len(key) > 128 or key in attempt_keys:
-                problem(attempt_path + '.attempt_key', key,
-                    'must be a nonempty string of at most 128 characters, unique within this Run')
-            else:
-                attempt_keys.add(key)
+            active_eval_count += 1
+            derived_key = f'eval_{attempt_ordinal}'
+            metrics = attempt.get('metrics')
             if status == 'executed':
-                if metrics is None and not attempt.get('evaluation_attempt_ref'):
+                if metrics is None:
+                    metrics = {}
+                elif not isinstance(metrics, dict):
                     problem(attempt_path + '.metrics', metrics,
-                        'must be an object for an executed assessment; or supply evaluation_attempt_ref to reuse an accepted assessment')
-                elif metrics is not None and not isinstance(metrics, dict):
-                    problem(attempt_path + '.metrics', metrics,
-                        'must be an object for an executed assessment')
+                        'must be an object or omitted for an executed evaluation')
             elif metrics is not None and not isinstance(metrics, dict):
                 problem(attempt_path + '.metrics', metrics,
-                    'must be an object or omitted for a failed assessment')
-            if status == 'failed' and (attempt.get('evaluation_attempt_ref') or attempt.get('metric_result_ref')):
+                    'must be an object or omitted for a failed evaluation')
+            if status == 'failed' and attempt.get('evaluation_attempt_ref'):
                 if not problems:
                     problem_code = 'target_formal_reused_evaluation_invalid'
                 problem(
                     attempt_path,
-                    {'evaluation_attempt_ref': attempt.get('evaluation_attempt_ref'),
-                     'metric_result_ref': attempt.get('metric_result_ref')},
-                    "a failed evaluation must not specify evaluation_attempt_ref or metric_result_ref; "
-                    "omit those reused refs or record status='executed' when reusing an accepted evaluation",
+                    {'evaluation_attempt_ref': attempt.get('evaluation_attempt_ref')},
+                    "a failed evaluation must not specify evaluation_attempt_ref",
                 )
             from meta_research.target_execution_contract import (
                 qualifying_assessment_summary, qualifying_assessment_verdict,
@@ -406,16 +379,18 @@ def _declared_work(result_document, *, verify_only=False):
                     'must be a nonempty trimmed string of 1..128 characters when supplied')
             paths(attempt.get('checkpoint_paths'), attempt_path + '.checkpoint_paths', _checkpoint_paths)
             paths(attempt.get('artifact_paths'), attempt_path + '.artifact_paths', _artifact_paths)
-            (measured if status == 'executed' else failed).append((run, attempt))
-        if not attempt_keys:
+            normalized_attempt = {**attempt, 'attempt_key': derived_key}
+            if status == 'executed' and normalized_attempt.get('metrics') is None:
+                normalized_attempt['metrics'] = {} if not attempt.get('evaluation_attempt_ref') else None
+            (measured if status == 'executed' else failed).append((run, normalized_attempt))
+        if active_eval_count == 0:
             unassessed.append((run, None))
     reject_problems()
     if not measured and not failed and not unassessed:
         raise target_content_issue(
             'target_formal_work_has_no_executed_result',
-            '$.formal_runs contains no executed or failed Run (all declared entries were blocked, cancelled, or not_executed). '
-            'Include at least one executed or failed Run, submit semantic_barrier if a scientific premise prevents any Run, '
-            'or call human_request.open and end the turn if external assistance is required.',
+            'runs contains no executed or failed Run. Include at least one executed or failed Run, '
+            'or submit semantic_barrier / technical_blocker.',
             verify_only=verify_only,
         )
     return [*measured, *failed, *unassessed]
@@ -423,71 +398,72 @@ def _declared_work(result_document, *, verify_only=False):
 
 def has_variant_declaration(result_document, run_key):
     """Whether one declared run carries its own method identity declaration."""
-    declared = result_document.get('formal_runs') if isinstance(result_document, dict) else None
-    default_forward = result_document.get('baseline_forward_contract') if isinstance(result_document, dict) else None
-    default_recipe = result_document.get('variant_recipe') if isinstance(result_document, dict) else None
+    declared = result_document.get('runs') if isinstance(result_document, dict) else None
+    default_baseline = result_document.get('baseline') if isinstance(result_document, dict) else None
     if not isinstance(declared, list):
         return False
     for run in declared:
         if (isinstance(run, dict)
                 and run.get('status', 'executed') not in {'blocked', 'cancelled', 'not_executed'}
                 and run.get('run_key') == run_key):
-            return bool(run.get('variant_ref')) or _variant_declaration(
-                run, default_forward=default_forward, default_recipe=default_recipe
-            ) is not None
+            return True
     return False
 
 
-def _variant_declaration(run, *, path=None, default_forward=None, default_recipe=None, verify_only=False):
-    """Resolve one Run's inline or top-level Baseline/Variant declaration.
+def _variant_declaration(run, *, path=None, default_forward=None, default_recipe=None,
+                         target_label=None, target_ref=None, verify_only=False):
+    """Resolve one Run's Baseline/Variant declaration under the r9 contract.
 
-    ``baseline_forward_contract`` may be supplied per-run or inherited from the
-    top-level result document (except when the Run explicitly supplies
-    ``variant_ref``, ``variant_run_ref``, or single-key ``evaluation_attempt_ref``
-    reuse, in which case top-level defaults are never inherited and explicit
-    per-run ``baseline_forward_contract`` / ``variant_recipe`` is rejected as
-    mutually exclusive). Optional top-level ``variant_recipe`` is inherited only
-    when the Run omits both per-run ``baseline_forward_contract`` and per-run
-    ``variant_recipe``.
+    Per-Run ``baseline`` omitted inherits top-level; given value replaces;
+    explicit ``None`` detaches and builds a Target-scoped anchor.
     """
+    from meta_research.baseline_identity import normalize_baseline_declaration
+
     run_key = run.get('run_key')
-    location = path or '$.formal_runs entry'
-    explicit_forward = run.get('baseline_forward_contract')
-    recipe = run.get('variant_recipe')
+    location = path or 'runs entry'
     is_reused_or_explicit = bool(
         run.get('variant_ref')
         or run.get('variant_run_ref')
         or _run_uses_single_key_eval_reuse(run)
     )
     if is_reused_or_explicit:
-        if explicit_forward is not None or recipe is not None:
+        if 'baseline' in run and run.get('baseline') is not None:
             raise target_content_issue(
                 'target_formal_variant_declaration_invalid',
-                f"{location} (Run {run_key!r}) combines an inline variant declaration "
-                "(baseline_forward_contract/variant_recipe) with an explicit variant_ref, "
-                "variant_run_ref, or reused evaluation_attempt_ref. Supply either the "
-                "explicit/reused reference or the inline declaration, not both. Correct this "
-                "formal_runs entry, preserve the actual work and artifacts, and finish "
-                "another normal turn in the same Root.",
+                f"{location} (Run {run_key!r}) combines an inline baseline with an explicit "
+                "variant_ref, variant_run_ref, or reused evaluation_attempt_ref.",
                 verify_only=verify_only,
             )
         return None
-    forward = explicit_forward if explicit_forward is not None else default_forward
-    if recipe is None and explicit_forward is None and 'variant_recipe' not in run:
-        recipe = default_recipe
-    if forward is None and recipe is None:
-        return None
-    if not isinstance(forward, dict) or not isinstance(recipe, dict) or not recipe:
+    if 'baseline' in run:
+        raw_baseline = run['baseline']
+    else:
+        raw_baseline = default_forward
+    effective_target_label = target_label or run.get('label') or 'target'
+    try:
+        forward = normalize_baseline_declaration(
+            raw_baseline,
+            target_label=str(effective_target_label),
+            target_ref=target_ref,
+            run_key=str(run_key or 'primary'),
+            field_path=f"{location}.baseline",
+        )
+    except OwnerConflict as error:
         raise target_content_issue(
             'target_formal_variant_declaration_invalid',
-            f"{location} (Run {run_key!r}) has an incomplete variant declaration. "
-            "baseline_forward_contract and variant_recipe must be supplied together "
-            "(baseline_forward_contract may be on this Run or at top-level of outputs/result.json; "
-            "variant_recipe must be a nonempty object), or supply an existing variant_ref or variant_run_ref. "
-            "Correct this formal_runs entry, preserve the actual work and artifacts, and finish "
-            "another normal turn in the same Root.",
+            f"{location} (Run {run_key!r}) has an invalid baseline declaration ({error.code}).",
+            verify_only=verify_only,
+        ) from error
+    raw_variant = run.get('variant')
+    if raw_variant is None:
+        raw_variant = default_recipe if isinstance(default_recipe, dict) else {}
+    if not isinstance(raw_variant, dict):
+        raise target_content_issue(
+            'target_formal_variant_declaration_invalid',
+            f"{location} (Run {run_key!r}) variant must be a JSON object when supplied.",
             verify_only=verify_only,
         )
+    recipe = raw_variant if raw_variant else {'default': True}
     return {'forward': forward, 'recipe': recipe}
 
 
@@ -907,8 +883,10 @@ def _resolve_declared_variants(connection, *, items, result_document, root, acce
     seam, then gets-or-creates the Variant by recipe hash. Returns
     (created_baselines, created_variants, invalid_run_keys).
     """
-    default_forward = result_document.get('baseline_forward_contract') if isinstance(result_document, dict) else None
-    default_recipe = result_document.get('variant_recipe') if isinstance(result_document, dict) else None
+    default_forward = result_document.get('baseline') if isinstance(result_document, dict) else None
+    default_recipe = None
+    target_label = connection.execute(text(
+        'SELECT target_key FROM rg_targets WHERE target_ref=:ref'), {'ref': root['target_ref']}).scalar_one_or_none()
     declarations: dict[str, tuple[dict[str, object] | None, str, bool]] = {}
     invalid_run_keys: set[str] = set()
 
@@ -919,45 +897,28 @@ def _resolve_declared_variants(connection, *, items, result_document, root, acce
             return
         raise issue
 
-    if 'formal_runs' not in result_document:
-        primary_run = {'run_key': 'primary', 'evaluations': [
-            {'attempt_key': 'primary', 'metrics': result_document.get('metrics')}]}
-        for field in ('baseline_forward_contract', 'variant_recipe', 'variant_ref', 'variant_run_ref'):
-            if field in result_document:
-                primary_run[field] = result_document[field]
-        try:
-            declarations['primary'] = (
-                _variant_declaration(
-                    primary_run, path='$', default_forward=default_forward,
-                    default_recipe=default_recipe, verify_only=verify_only),
-                '$',
-                False,
+    declared = result_document.get('runs') if isinstance(result_document, dict) else None
+    if not isinstance(declared, list):
+        declared = []
+    for ordinal, run in enumerate(declared):
+        if isinstance(run, dict) and run.get('status') in {'blocked', 'cancelled', 'not_executed'}:
+            continue
+        if isinstance(run, dict) and run.get('run_key'):
+            run_path = 'runs[' + str(ordinal) + ']'
+            explicit_per_run = ('baseline' in run and run.get('baseline') is not None) or (
+                run.get('variant') is not None
             )
-        except TargetContentIssue as error:
-            record_issue(error, 'primary')
-    else:
-        declared = result_document.get('formal_runs')
-        if not isinstance(declared, list):
-            declared = []
-        for ordinal, run in enumerate(declared):
-            if isinstance(run, dict) and run.get('status') in {'blocked', 'cancelled', 'not_executed'}:
-                continue
-            if isinstance(run, dict) and run.get('run_key'):
-                run_path = '$.formal_runs[' + str(ordinal) + ']'
-                explicit_per_run = (
-                    run.get('baseline_forward_contract') is not None
-                    or run.get('variant_recipe') is not None
+            try:
+                declarations[run['run_key']] = (
+                    _variant_declaration(
+                        run, path=run_path, default_forward=default_forward,
+                        default_recipe=default_recipe, target_label=target_label,
+                        target_ref=root['target_ref'], verify_only=verify_only),
+                    run_path,
+                    explicit_per_run,
                 )
-                try:
-                    declarations[run['run_key']] = (
-                        _variant_declaration(
-                            run, path=run_path, default_forward=default_forward,
-                            default_recipe=default_recipe, verify_only=verify_only),
-                        run_path,
-                        explicit_per_run,
-                    )
-                except TargetContentIssue as error:
-                    record_issue(error, run['run_key'])
+            except TargetContentIssue as error:
+                record_issue(error, run['run_key'])
 
     from meta_research.baseline_identity import (
         BASELINE_METHOD_REJECTION_FEEDBACK, resolve_baseline_method_identity,
@@ -1116,9 +1077,9 @@ def root_work_items(*, payload, identities, result_document, verify_only=False, 
             work=_declared_work(result_document, verify_only=verify_only),
             payload=payload,
             identities=identities,
-            declared_runs=result_document.get('formal_runs') if isinstance(result_document, dict) else None,
-            default_forward=result_document.get('baseline_forward_contract') if isinstance(result_document, dict) else None,
-            default_recipe=result_document.get('variant_recipe') if isinstance(result_document, dict) else None,
+            declared_runs=result_document.get('runs') if isinstance(result_document, dict) else None,
+            default_forward=result_document.get('baseline') if isinstance(result_document, dict) else None,
+            default_recipe=None,
             verify_only=verify_only,
             issues=issues,
         )
@@ -1132,7 +1093,7 @@ def _root_work_items_from_declared(*, work, payload, identities, declared_runs=N
                                    default_forward=None, default_recipe=None, verify_only=False, issues=None):
     primary_key = work[0][0]['run_key']
     run_paths = (
-        {id(run): '$.formal_runs[' + str(index) + ']' for index, run in enumerate(declared_runs)}
+        {id(run): 'runs[' + str(index) + ']' for index, run in enumerate(declared_runs)}
         if isinstance(declared_runs, list) else {}
     )
     items = []
@@ -1218,9 +1179,9 @@ def primary_reused_run(result_document):
 
 
 def primary_work_metrics(document, *, work=None):
-    """The selected actual assessment owns metrics; summaries need not repeat them."""
-    if 'formal_runs' not in document or document.get('formal_runs') is None:
-        return document.get('metrics', {})
+    """The selected actual assessment owns metrics."""
+    if 'runs' not in document or document.get('runs') is None:
+        return {}
     _, attempt = (_declared_work(document) if work is None else work)[0]
     return (attempt.get('metrics') or {}) if attempt is not None and attempt.get('status', 'executed') == 'executed' else {}
 
@@ -1329,7 +1290,7 @@ def _is_target_note(entry):
 
 
 def primary_reused_references(result_document, *, work=None):
-    if 'formal_runs' not in result_document:
+    if 'runs' not in result_document:
         return {}
     run, attempt = (_declared_work(result_document) if work is None else work)[0]
     return {'variant_run_ref': run.get('variant_run_ref'),
@@ -1735,7 +1696,9 @@ def _register_root_entities_impl(connection, *, root, authority, manifest, compl
                 try:
                     implementation_revision_ref, implementation_tree_hash = implementation_binding(
                         entries, item.get('implementation_paths'), item.get('implementation_revision_ref'),
-                        declared_runs=result.get('formal_runs', ()), run_key=run_key,
+                        declared_runs=result.get('runs', ()), run_key=run_key,
+                        fallback_revision_ref=manifest.get('implementation_revision_ref'),
+                        fallback_tree_hash=manifest.get('implementation_tree_hash'),
                         verify_only=verify_only)
                 except TargetContentIssue as error:
                     record_issue(error)
@@ -1809,6 +1772,41 @@ def _register_root_entities_impl(connection, *, root, authority, manifest, compl
                     'variant_run_ref': run_ref, 'variant_ref': item['variant_ref'], 'input_binding_ref': vb,
                     'implementation_revision_ref': implementation_revision_ref,
                     'status': item['run_status'], 'created_at': at, 'updated_at': at}, insert_variant_run)
+                # Bind implementation assets to this variant_run (no re-attribution allowed).
+                impl_entries = [e for e in entries if e['role'] == 'implementation']
+                if item.get('implementation_paths') is not None:
+                    req_impl = set(item['implementation_paths'])
+                    selected_impl = [e for e in impl_entries if e['declared_relative_path'] in req_impl]
+                else:
+                    selected_impl = [e for e in impl_entries if e.get('path') is None] or impl_entries
+                impl_seen: set[tuple[str, str | None]] = set()
+                impl_ord = 0
+                for ie in selected_impl:
+                    ib = ie['binding']
+                    sel_path = ie.get('path')
+                    ikey = (ib['version_ref'], sel_path)
+                    if ikey in impl_seen:
+                        continue
+                    impl_seen.add(ikey)
+                    ir_ref = _artifact_role_ref('variant_run', run_ref, ie)
+                    receipt_bindings = {
+                        'subject_kind': 'variant_run', 'subject_ref': run_ref,
+                        'role': 'implementation_asset', 'ordinal': impl_ord, 'asset': ib,
+                    }
+                    if sel_path is not None:
+                        receipt_bindings['selection_path'] = sel_path
+                    ensure('rg_experiment_asset_roles', 'role_ref', {
+                        'role_ref': ir_ref, 'subject_kind': 'variant_run', 'subject_ref': run_ref,
+                        'role': 'implementation_asset', 'ordinal': impl_ord,
+                        'selection_path': sel_path,
+                        'asset_ref': ib['asset_ref'], 'version_ref': ib['version_ref'],
+                        'content_hash': ib['content_hash'], 'manifest_hash': ib['manifest_hash'],
+                        'asset_receipt_ref': ib['receipt']['receipt_ref'],
+                        'asset_receipt_hash': ib['receipt']['payload_hash'],
+                        'receipt_ref': _ref('formal_artifact_receipt', ir_ref),
+                        'receipt_hash': _receipt('experiment_asset_role_acceptance', ir_ref, receipt_bindings),
+                        'accepted_at': at})
+                    impl_ord += 1
             validated_runs.add(run_key)
         written_runs.add(run_ref)
         run_paths = item.get('artifact_paths')
@@ -2034,6 +2032,42 @@ def _register_root_entities_impl(connection, *, root, authority, manifest, compl
                                {'ref': root['measurement_ref']}).scalar_one()
     if links != len(items):
         raise OwnerConflict('target_formal_entity_integrity_invalid')
+    # Register standalone Target-level analysis retained_artifacts under subject_kind='target_commit'.
+    declared_target_analysis = _declared_analysis_retention_paths(result)
+    if declared_target_analysis:
+        tc_entries = [
+            e for e in entries
+            if e['role'] == 'analysis' and e['declared_relative_path'] in declared_target_analysis
+            and e['declared_relative_path'] != 'handoff/final-message.md'
+        ]
+        tc_seen: set[tuple[str, str | None]] = set()
+        tc_ord = 0
+        for te in tc_entries:
+            tb = te['binding']
+            sel_path = te.get('path')
+            tkey = (tb['version_ref'], sel_path)
+            if tkey in tc_seen:
+                continue
+            tc_seen.add(tkey)
+            tc_role_ref = _artifact_role_ref('target_commit', commit_ref, te)
+            tc_receipt_bindings = {
+                'subject_kind': 'target_commit', 'subject_ref': commit_ref,
+                'role': 'analysis_asset', 'ordinal': tc_ord, 'asset': tb,
+            }
+            if sel_path is not None:
+                tc_receipt_bindings['selection_path'] = sel_path
+            ensure('rg_experiment_asset_roles', 'role_ref', {
+                'role_ref': tc_role_ref, 'subject_kind': 'target_commit', 'subject_ref': commit_ref,
+                'role': 'analysis_asset', 'ordinal': tc_ord,
+                'selection_path': sel_path,
+                'asset_ref': tb['asset_ref'], 'version_ref': tb['version_ref'],
+                'content_hash': tb['content_hash'], 'manifest_hash': tb['manifest_hash'],
+                'asset_receipt_ref': tb['receipt']['receipt_ref'],
+                'asset_receipt_hash': tb['receipt']['payload_hash'],
+                'receipt_ref': _ref('formal_artifact_receipt', tc_role_ref),
+                'receipt_hash': _receipt('experiment_asset_role_acceptance', tc_role_ref, tc_receipt_bindings),
+                'accepted_at': at})
+            tc_ord += 1
     _ensure_execution_registration(connection, root=root, manifest=manifest, commit_ref=commit_ref,
                                    result_entry=result_entries[0], items=items,
                                    non_execution=None, verify_only=verify_only)
@@ -2323,6 +2357,9 @@ def produced_selections(entries, paths):
 
 
 def _artifact_role_ref(kind, subject, entry):
+    sel_path = entry.get('path')
+    if sel_path is not None:
+        return _ref('formal_artifact_parent_role', kind, subject, entry['role'], entry['binding']['version_ref'], sel_path)
     return _ref('formal_artifact_parent_role', kind, subject, entry['role'], entry['binding']['version_ref'])
 
 def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref,
@@ -2390,7 +2427,8 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
     ordinals, retained = {}, set()
     for entry in selected:
         binding = entry['binding']
-        dependency = (entry['role'], binding['version_ref'])
+        sel_path = entry.get('path')
+        dependency = (entry['role'], binding['version_ref'], sel_path)
         if dependency in retained:
             continue
         retained.add(dependency)
@@ -2404,28 +2442,31 @@ def _register_subject_artifacts(connection, *, ensure, subject_kind, subject_ref
         ordinal = ordinals.get(role, 0)
         ordinals[role] = ordinal + 1
         role_ref = _artifact_role_ref(subject_kind, subject_ref, entry)
+        receipt_bindings = {
+            'subject_kind': subject_kind, 'subject_ref': subject_ref,
+            'role': role, 'ordinal': ordinal, 'asset': binding,
+        }
+        if sel_path is not None:
+            receipt_bindings['selection_path'] = sel_path
         ensure('rg_experiment_asset_roles', 'role_ref', {
             'role_ref': role_ref, 'subject_kind': subject_kind, 'subject_ref': subject_ref,
-            'role': role, 'ordinal': ordinal, 'asset_ref': binding['asset_ref'],
+            'role': role, 'ordinal': ordinal, 'selection_path': sel_path,
+            'asset_ref': binding['asset_ref'],
             'version_ref': binding['version_ref'], 'content_hash': binding['content_hash'],
             'manifest_hash': binding['manifest_hash'], 'asset_receipt_ref': binding['receipt']['receipt_ref'],
             'asset_receipt_hash': binding['receipt']['payload_hash'],
             'receipt_ref': _ref('formal_artifact_receipt', role_ref),
-            'receipt_hash': _receipt('experiment_asset_role_acceptance', role_ref, {
-                'subject_kind': subject_kind, 'subject_ref': subject_ref,
-                'role': role, 'ordinal': ordinal, 'asset': binding}), 'accepted_at': accepted_at})
+            'receipt_hash': _receipt('experiment_asset_role_acceptance', role_ref, receipt_bindings),
+            'accepted_at': accepted_at})
     adjusted = {row[0] for row in connection.execute(text(
         'SELECT role_ref FROM rg_experiment_asset_role_adjustments'))}
-    actual = connection.execute(text("SELECT role_ref,version_ref FROM rg_experiment_asset_roles WHERE subject_kind=:kind "
+    actual = connection.execute(text("SELECT role_ref,version_ref,selection_path FROM rg_experiment_asset_roles WHERE subject_kind=:kind "
         "AND subject_ref=:ref AND role IN ('log_asset','analysis_asset','data_asset','environment_asset','literature_asset')"),
         {'kind': subject_kind, 'ref': subject_ref}).all()
-    # Roles whose current attribution was legitimately corrected by a later
-    # Owner adjustment no longer participate in this subject's set comparison
-    # on either side: the manifest selection keeps its deterministic role_ref.
-    selected_versions = {
-        entry['binding']['version_ref'] for entry in selected
+    selected_keys = {
+        (entry['binding']['version_ref'], entry.get('path')) for entry in selected
         if _artifact_role_ref(subject_kind, subject_ref, entry) not in adjusted}
-    if {row[1] for row in actual if row[0] not in adjusted} != selected_versions:
+    if {(row[1], row[2]) for row in actual if row[0] not in adjusted} != selected_keys:
         raise OwnerConflict('target_formal_artifact_assignment_conflict')
 
 
@@ -2513,7 +2554,7 @@ def _qualitative_evaluations_by_key(result_document_json: str | None) -> dict[tu
         document = json.loads(result_document_json)
     except (TypeError, ValueError):
         return {}
-    runs = document.get('formal_runs') if isinstance(document, dict) else None
+    runs = document.get('runs') if isinstance(document, dict) else None
     if not isinstance(runs, list):
         return {}
     by_key: dict[tuple[str, str], dict[str, str]] = {}
@@ -2526,12 +2567,10 @@ def _qualitative_evaluations_by_key(result_document_json: str | None) -> dict[tu
         evaluations = run.get('evaluations')
         if not isinstance(evaluations, list):
             continue
-        for attempt in evaluations:
+        for eval_idx, attempt in enumerate(evaluations):
             if not isinstance(attempt, dict) or attempt.get('status', 'executed') in {'blocked', 'cancelled', 'not_executed'}:
                 continue
-            attempt_key = attempt.get('attempt_key')
-            if not isinstance(attempt_key, str) or not attempt_key:
-                continue
+            attempt_key = f'eval_{eval_idx}'
             fields: dict[str, str] = {}
             for name in ('summary', 'verdict'):
                 val = attempt.get(name)
@@ -2636,7 +2675,7 @@ def query_target_formal_results(connection, target_ref):
         for label, kind, key in (('run_artifacts', 'variant_run', 'variant_run_ref'),
                                  ('evaluation_artifacts', 'evaluation_attempt', 'evaluation_attempt_ref')):
             item[label] = [] if link[key] is None else [dict(row) for row in connection.execute(text(
-                'SELECT role_ref,role,ordinal,accepted_at,asset_ref,version_ref,content_hash,manifest_hash FROM rg_experiment_asset_roles '
+                'SELECT role_ref,role,ordinal,accepted_at,asset_ref,version_ref,selection_path,content_hash,manifest_hash FROM rg_experiment_asset_roles '
                 'WHERE subject_kind=:kind AND subject_ref=:ref ORDER BY role,ordinal,accepted_at,role_ref'),
                 {'kind': kind, 'ref': link[key]}).mappings()]
         results.append(item)
@@ -2766,7 +2805,7 @@ def _declared_analysis_retention_paths(document) -> set[str]:
     for item in retained:
         if not isinstance(item, dict) or item.get('role') != 'analysis':
             continue
-        rel_path = item.get('relative_path')
+        rel_path = item.get('path')
         if not isinstance(rel_path, str):
             continue
         try:
@@ -2811,9 +2850,9 @@ def verify_retained_products(document, entries, *, work=None, issues=None):
         payload={'measurement_ref': 'inventory', 'variant_run_ref': primary.get('variant_run_ref', 'primary'),
                  'evaluation_attempt_ref': 'assessment', 'metric_result_ref': 'result'},
         identities={'variant_ref': 'inventory', 'evaluation_ref': 'inventory'},
-        declared_runs=document.get('formal_runs') if isinstance(document, dict) else None,
-        default_forward=document.get('baseline_forward_contract') if isinstance(document, dict) else None,
-        default_recipe=document.get('variant_recipe') if isinstance(document, dict) else None,
+        declared_runs=document.get('runs') if isinstance(document, dict) else None,
+        default_forward=document.get('baseline') if isinstance(document, dict) else None,
+        default_recipe=None,
         issues=collected,
     )
     _verify_declared_subject_artifact_bindings(work, entries, issues=collected)
@@ -2856,125 +2895,101 @@ def verify_retained_products(document, entries, *, work=None, issues=None):
 
 
 def _verify_reusable_candidates(document, entries, assigned, *, issues=None):
-    """Index candidates refer to the same exact, attributed completion assets."""
+    """Index candidates refer to exact, attributed completion assets."""
     from meta_research.target_implementation_bundle import (
         TargetImplementationBundleError, validate_bundle_relative_path,
     )
 
     collected: list[TargetContentIssue] = issues if issues is not None else []
+    raw_candidates = document.get('candidates') if isinstance(document, dict) else None
+    if raw_candidates is None:
+        return
+    if not isinstance(raw_candidates, dict):
+        error = TargetContentIssue('target_root_commit_domain_invalid')
+        error.feedback = 'candidates must be a JSON object with optional datasets, environments, literature lists.'
+        collected.append(error)
+        if issues is None and collected:
+            raise combine_target_content_issues(collected)
+        return
     declarations = []
-    for field, label, roles in (
-        ('dataset_candidates', 'Dataset', {'data', 'analysis'}),
-        ('environment_candidates', 'Environment', {'environment', 'data', 'analysis', 'implementation', 'checkpoint', 'log'}),
+    for group, label, roles in (
+        ('datasets', 'Dataset', {'data', 'analysis'}),
+        ('environments', 'Environment', {'environment', 'data', 'analysis', 'implementation', 'checkpoint', 'log'}),
     ):
-        candidates = document.get(field, [])
+        candidates = raw_candidates.get(group, [])
+        if candidates is None:
+            candidates = []
         if not isinstance(candidates, list):
             error = TargetContentIssue('target_root_commit_domain_invalid')
-            error.feedback = ('$.' + field + ' received ' + _declaration_value_summary(candidates)
-                + '; must be a list of declarations, each with '
-                'nonempty artifact_path, name and purpose. Preserve the retained research products, '
-                'correct this declaration in the result document and finish another normal root turn.')
+            error.feedback = f'candidates.{group} must be a list of objects with path and summary.'
             collected.append(error)
             continue
         for ordinal, candidate in enumerate(candidates):
-            if (not isinstance(candidate, dict) or any(not isinstance(candidate.get(key), str)
-                    or not candidate[key].strip() for key in ('artifact_path', 'name', 'purpose'))):
+            if (not isinstance(candidate, dict) or 'name' in candidate
+                    or any(not isinstance(candidate.get(key), str) or not candidate[key].strip()
+                           for key in ('path', 'summary'))):
                 error = TargetContentIssue('target_root_commit_domain_invalid')
-                error.feedback = ('$.' + field + '[' + str(ordinal) + '] received '
-                    + _declaration_value_summary(candidate) + '; each entry needs nonempty artifact_path, name and '
-                    'purpose. Preserve the retained research products, correct the incomplete declaration '
-                    'and finish another normal root turn.')
+                error.feedback = (f'candidates.{group}[{ordinal}] requires nonempty path and summary '
+                                  '(field "name" is forbidden).')
                 collected.append(error)
                 continue
             try:
-                validate_bundle_relative_path(candidate['artifact_path'])
+                validate_bundle_relative_path(candidate['path'])
             except TargetImplementationBundleError:
                 error = TargetContentIssue('target_root_commit_domain_invalid')
-                error.feedback = (label + ' candidate artifact_path must be a canonical relative workspace '
-                    'path without traversal, absolute prefixes or unsupported characters: '
-                    + repr(candidate['artifact_path']) + '. Correct the declaration to an existing exact '
-                    'retained path, preserve all files and finish another normal root turn.')
+                error.feedback = f'{label} candidate path must be a canonical relative workspace path.'
                 collected.append(error)
                 continue
-            declarations.append((field, label, roles, candidate))
-    lit_candidates = document.get('literature_candidates', [])
+            declarations.append((f'candidates.{group}', label, roles, candidate))
+    lit_candidates = raw_candidates.get('literature', [])
+    if lit_candidates is None:
+        lit_candidates = []
     if not isinstance(lit_candidates, list):
         error = TargetContentIssue('target_root_commit_domain_invalid')
-        error.feedback = ('$.literature_candidates received ' + _declaration_value_summary(lit_candidates)
-            + '; must be a list of declarations, each with nonempty title, source, reading_summary, '
-            'fulltext_status (obtained/missing/waiting_user) and optional artifact_path when obtained. '
-            'Preserve the retained research products, correct this declaration in the result document '
-            'and finish another normal root turn.')
+        error.feedback = ('candidates.literature must be a list of objects with summary, '
+                          'fulltext_status (obtained|abstract_only|missing) and optional path when obtained.')
         collected.append(error)
     else:
         for ordinal, candidate in enumerate(lit_candidates):
             if (not isinstance(candidate, dict)
-                    or any(not isinstance(candidate.get(key), str) or not candidate[key].strip()
-                           for key in ('title', 'source', 'reading_summary'))
-                    or candidate.get('fulltext_status') not in {'obtained', 'missing', 'waiting_user'}
-                    or ('record_ref' in candidate and candidate['record_ref'] is not None
-                        and (not isinstance(candidate['record_ref'], str) or not candidate['record_ref'].strip()))):
+                    or not isinstance(candidate.get('summary'), str) or not candidate['summary'].strip()
+                    or candidate.get('fulltext_status') not in {'obtained', 'abstract_only', 'missing'}):
                 error = TargetContentIssue('target_root_commit_domain_invalid')
-                error.feedback = ('$.literature_candidates[' + str(ordinal) + '] received '
-                    + _declaration_value_summary(candidate) + '; each entry needs nonempty title, source, '
-                    'reading_summary and fulltext_status (obtained/missing/waiting_user). Preserve the retained '
-                    'research products, correct the incomplete declaration and finish another normal root turn.')
+                error.feedback = (f'candidates.literature[{ordinal}] requires nonempty summary and '
+                                  'fulltext_status in {obtained, abstract_only, missing}.')
                 collected.append(error)
                 continue
             status = candidate['fulltext_status']
-            artifact_path = candidate.get('artifact_path')
+            lit_path = candidate.get('path')
             if status == 'obtained':
-                if not isinstance(artifact_path, str) or not artifact_path.strip():
+                if not isinstance(lit_path, str) or not lit_path.strip():
                     error = TargetContentIssue('target_root_commit_domain_invalid')
-                    error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path is required when '
-                        'fulltext_status is obtained. Preserve the retained research products, correct the incomplete '
-                        'declaration and finish another normal root turn.')
+                    error.feedback = f'candidates.literature[{ordinal}].path is required when fulltext_status is obtained.'
                     collected.append(error)
                     continue
                 try:
-                    validate_bundle_relative_path(artifact_path)
+                    validate_bundle_relative_path(lit_path)
                 except TargetImplementationBundleError:
                     error = TargetContentIssue('target_root_commit_domain_invalid')
-                    error.feedback = ('Literature candidate artifact_path must be a canonical relative workspace '
-                        'path without traversal, absolute prefixes or unsupported characters: '
-                        + repr(artifact_path) + '. Correct the declaration to an existing exact '
-                        'retained path, preserve all files and finish another normal root turn.')
+                    error.feedback = 'Literature candidate path must be a canonical relative workspace path.'
                     collected.append(error)
                     continue
-                declarations.append(('literature_candidates', 'Literature', {'literature', 'analysis'}, candidate))
-            elif artifact_path is not None:
+                declarations.append(('candidates.literature', 'Literature', {'literature', 'analysis'}, candidate))
+            elif lit_path is not None:
                 error = TargetContentIssue('target_root_commit_domain_invalid')
-                error.feedback = ('$.literature_candidates[' + str(ordinal) + '].artifact_path must be omitted or null '
-                    'when fulltext_status is ' + status + '. Preserve the retained research products, correct the '
-                    'declaration and finish another normal root turn.')
+                error.feedback = f'candidates.literature[{ordinal}].path must be omitted or null unless fulltext_status is obtained.'
                 collected.append(error)
                 continue
     for field, label, roles, candidate in declarations:
-        path = candidate['artifact_path']
+        path = candidate['path']
         resolved = resolve_artifact_selection(entries, path)
-        owner_paths = assigned
-        owned = path in owner_paths or (resolved is not None
-            and any(path.startswith(parent + '/') for parent in owner_paths))
+        owned = path in assigned or (resolved is not None
+            and any(path.startswith(parent + '/') for parent in assigned))
         if (not owned or resolved is None or resolved['role'] not in roles):
-            parents = [entry['declared_relative_path'] for entry in entries
-                       if entry['role'] in {'data', 'analysis', 'environment', 'literature'}
-                       and path.startswith(entry['declared_relative_path'] + '/')]
             error = TargetContentIssue('target_root_commit_domain_invalid')
             error.feedback = (
-                label + ' candidate ' + canonical_json(path) + ' must name its exact retained artifact '
-                'and actual Run or Evaluation owner, with nonempty name and purpose. '
-                + ('The existing immutable completion froze the containing collection at '
-                   + canonical_json(parents) + '. First confirm that the exact candidate path exists '
-                   'in the workspace and identifies the intended contents. If that subpath is correct, '
-                   'keep ' + field + ' unchanged and finish another normal root '
-                   'turn; the host will freeze the new completion at the declared candidate boundary. '
-                   'Do not broaden this resource to its parent, download it again or rerun the research. '
-                   if parents else
-                   'Check the exact workspace path and its actual producer attribution. For implementation, '
-                   'checkpoint and log candidates, select a verified logical content selection; implementation_paths '
-                   'selects the actual adopted Run snapshot. Preserve existing results and correct '
-                   'the path and producer declaration before finishing another normal root turn. ')
-                + 'The previous manifest and accepted content remain unchanged.'
+                f'{label} candidate {canonical_json(path)} must name an exact retained artifact '
+                'and its actual Run or Evaluation owner.'
             )
             collected.append(error)
     if issues is None and collected:

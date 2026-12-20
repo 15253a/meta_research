@@ -469,8 +469,8 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
     target_ws = tmp_path / "target-ws"
     (target_ws / "implementation").mkdir(parents=True, exist_ok=True)
     (target_ws / "outputs/literature").mkdir(parents=True, exist_ok=True)
-    (target_ws / "outputs/literature/sample-paper.txt").write_text(
-        "Sample Paper Title\nExact baseline bound proof text.\n", encoding="utf-8"
+    (target_ws / "outputs/literature/sample-paper.pdf").write_bytes(
+        b"%PDF-1.4 sample paper\n"
     )
     (target_ws / "outputs/result.json").write_text(json.dumps(target_raw), encoding="utf-8")
     monkeypatch.chdir(target_ws)
@@ -496,7 +496,6 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         max_document_bytes=target_run_finalizer.TARGET_ROOT_MAX_RESULT_DOCUMENT_BYTES,
     )
     assert target_validation.issues == ()
-    assert target_validation.copied_identity_mismatch is None
 
     from test_target_root_finalizer import (
         _CurrentBindingBundleSkill,
@@ -523,8 +522,8 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         )
         try:
             (fin_ws / "outputs/literature").mkdir(parents=True, exist_ok=True)
-            (fin_ws / "outputs/literature/sample-paper.txt").write_text(
-                "Sample Paper Title\nExact baseline bound proof text.\n", encoding="utf-8"
+            (fin_ws / "outputs/literature/sample-paper.pdf").write_bytes(
+                b"%PDF-1.4 sample paper\n"
             )
             (fin_ws / "outputs/result.json").write_text(json.dumps(target_raw), encoding="utf-8")
             finalized = target_run_finalizer.TargetRunFinalizer(

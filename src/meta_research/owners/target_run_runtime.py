@@ -433,7 +433,7 @@ class ResearchGraphTargetReader(Protocol):
     ) -> tuple[AcceptedAssetRole, ...]: ...
 
     def verify_asset_quest_scope(
-        self, version_ref: str, *, quest_ref: str
+        self, version_ref: str, *, quest_ref: str, allow_terminal_diagnostics: bool = False
     ) -> AcceptedAssetBinding: ...
 
     def query_target_graph(self, request_ref: str) -> object | None: ...
@@ -2791,10 +2791,9 @@ class SQLiteTargetRunGraphAuthority:
                     reference_baselines.append(
                         {
                             "baseline_ref": ref,
-                            "identity_kind": record.get("identity_kind"),
-                            "method_key": record.get("method_key"),
-                            "method_version": record.get("method_version"),
-                            "method_contract": record.get("method_contract"),
+                            "key": record.get("method_key"),
+                            "version": record.get("method_version"),
+                            "description": record.get("description"),
                             "variant_count": variant_count,
                             "reader": reader,
                         }
@@ -2803,10 +2802,9 @@ class SQLiteTargetRunGraphAuthority:
                     reference_baselines.append(
                         {
                             "baseline_ref": ref,
-                            "identity_kind": None,
-                            "method_key": None,
-                            "method_version": None,
-                            "method_contract": None,
+                            "key": None,
+                            "version": None,
+                            "description": None,
                             "variant_count": 0,
                             "reader": reader,
                         }
@@ -4195,7 +4193,6 @@ class SQLiteTargetRunGraphAuthority:
             evaluation_attempt_ref=row.evaluation_attempt_ref,
             metric_result_ref=row.metric_result_ref,
             metric_values=metric_values,
-            result_disposition=payload.get("result_disposition"),
             checkpoint_artifact_refs=tuple(payload["checkpoint_artifact_refs"]),
             variant_run_input_binding=variant_binding,
             evaluation_attempt_input_binding=evaluation_binding,

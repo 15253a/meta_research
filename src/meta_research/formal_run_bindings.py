@@ -38,28 +38,33 @@ def db_manifest_selection_entries(manifest):
 
 
 
-def implementation_binding(entries, paths=None, asserted_revision=None, *, declared_runs=(), run_key=None, verify_only=False):
+def implementation_binding(entries, paths=None, asserted_revision=None, *, declared_runs=(), run_key=None,
+                           fallback_revision_ref=None, fallback_tree_hash=None, verify_only=False):
     available = [entry for entry in entries if entry['role'] == 'implementation']
     run_label = f' for Run {run_key!r}' if run_key else ''
-    if paths is None:
-        available = [entry for entry in available if entry.get('path') is None]
-        if len(available) != 1:
+    if paths == []:
+        selected = []
+    elif paths is None:
+        available_whole = [entry for entry in available if entry.get('path') is None]
+        if not available:
+            selected = []
+        elif len(available_whole) == 1:
+            selected = available_whole
+        else:
             raise target_content_issue(
                 'target_formal_implementation_selection_required',
                 f'implementation_paths must be supplied{run_label} when multiple implementation selections exist '
-                'or no unique whole implementation directory is retained. Declare implementation_paths as a list '
-                'of distinct retained implementation relative paths and finish another normal turn in this Root.',
+                'or no unique whole implementation directory is retained.',
                 verify_only=verify_only,
             )
-        selected = available
     else:
-        if (not isinstance(paths, list) or not paths
+        if (not isinstance(paths, list)
                 or any(not isinstance(path, str) for path in paths)
                 or len(set(paths)) != len(paths)):
             raise target_content_issue(
                 'target_formal_implementation_paths_invalid',
-                f'implementation_paths{run_label} must be a nonempty list of distinct relative path strings '
-                'pointing to retained implementation assets. Correct implementation_paths and finish another normal turn.',
+                f'implementation_paths{run_label} must be [] or a list of distinct relative path strings '
+                'pointing to retained implementation assets.',
                 verify_only=verify_only,
             )
         selected = [entry for entry in available if entry['declared_relative_path'] in paths]
@@ -67,13 +72,16 @@ def implementation_binding(entries, paths=None, asserted_revision=None, *, decla
             missing = [path for path in paths if path not in {entry['declared_relative_path'] for entry in available}]
             raise target_content_issue(
                 'target_formal_implementation_path_not_bound',
-                f'implementation_paths{run_label} references unbound implementation paths {missing!r}. '
-                'Select exact retained implementation paths from this completion and finish another normal turn.',
+                f'implementation_paths{run_label} references unbound implementation paths {missing!r}.',
                 verify_only=verify_only,
             )
-    if not selected:
-        raise OwnerConflict('target_root_implementation_missing')
     from meta_research.owners.common import short_ref_from_hash
+    if not selected:
+        if fallback_revision_ref and fallback_tree_hash:
+            return fallback_revision_ref, fallback_tree_hash
+        tree_hash = canonical_hash({'schema_ref': 'meta-research/target-root-no-implementation/v1', 'run_key': run_key or 'primary'})
+        revision = short_ref_from_hash('target_impl', tree_hash)
+        return revision, tree_hash
     tree_hash = implementation_set_hash(selected)
     revision = short_ref_from_hash('target_impl', tree_hash)
     if asserted_revision is not None and asserted_revision != revision:
@@ -139,7 +147,7 @@ def resolve_local_inputs(document, entries, run, *, verify_only=False):
             'producer_run_key and artifact_path. Correct local_inputs and finish another normal turn.',
             verify_only=verify_only,
         )
-    raw_declared = document.get('formal_runs')
+    raw_declared = document.get('runs')
     declared = raw_declared if isinstance(raw_declared, list) else []
     indexes = {item['run_key']: index for index, item in enumerate(declared)
                if isinstance(item, dict)
@@ -169,7 +177,7 @@ def resolve_local_inputs(document, entries, run, *, verify_only=False):
             report_issue(
                 'target_formal_local_input_order_invalid',
                 f'Run {run_key!r} local_inputs references producer_run_key {choice["producer_run_key"]!r}, '
-                'which must appear strictly earlier in $.formal_runs. Reorder or fix local_inputs and finish another turn.',
+                'which must appear strictly earlier in runs. Reorder or fix local_inputs and finish another turn.',
             )
             continue
         producer = declared[producer_index]

@@ -965,7 +965,7 @@ def resolve_quest_evidence_ref(
                         ),
                     )
             elif candidate.startswith("asset_version_"):
-                research_graph.verify_asset_quest_scope(candidate, quest_ref=quest_ref)
+                research_graph.verify_asset_quest_scope(candidate, quest_ref=quest_ref, allow_terminal_diagnostics=True)
                 if research_memory is not None:
                     if research_memory.query_asset_version(candidate) is None:
                         resolved = None

@@ -192,7 +192,11 @@ def _completion_handoff(workspace, evidence):
         handoff = target_run_finalizer_module._system_target_completion_handoff(
             handle=evidence, evidence=evidence, root_descriptor=pinned.descriptor)
         document = json.loads((workspace / "outputs/result.json").read_text(encoding="utf-8"))
-        declared = {item["relative_path"] for item in document.get("retained_artifacts", [])}
+        declared = {
+            item.get("path") or item.get("relative_path")
+            for item in document.get("retained_artifacts", [])
+            if isinstance(item, dict)
+        }
         # Tests alter explicit declarations. Newly discovered conventional files
         # remain for the real finalizer to discover, rather than being declared
         # a second time when a test appends its intended selection.
@@ -208,13 +212,13 @@ def _replace_completion_evidence(workspace, evidence, *, handoff=None, **changes
         document_path = workspace / "outputs/result.json"
         document = json.loads(document_path.read_text(encoding="utf-8"))
         document["retained_artifacts"] = [
-            {"role": artifact.role, "relative_path": artifact.relative_path}
+            {"role": artifact.role, "path": artifact.relative_path}
             for artifact in handoff.artifacts if artifact.role not in {"implementation", "result"}
         ]
         implementation = [artifact.relative_path for artifact in handoff.artifacts
                           if artifact.role == "implementation"]
         if implementation != ["implementation"]:
-            for run in document.get("formal_runs", []):
+            for run in document.get("runs", []):
                 if not run.get("variant_run_ref"):
                     run["implementation_paths"] = implementation
         document_path.write_text(canonical_json(document), encoding="utf-8")
@@ -281,22 +285,12 @@ def _root_finalizer_fixture(tmp_path: Path, *, runtime=None, ready=None):
         )
     }
     result_document = {
-        "metrics": metrics,
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-        "baseline_forward_contract": {
-            "method_key": "test/accepted-baseline-prediction",
-            "method_version": "1",
-            "method_contract": {
-                "schema_ref": "test/baseline-forward/v1",
-                "input_role": "accepted baseline",
-                "output_role": "frozen prediction",
-            },
+        "baseline": {
+            "key": "test/accepted-baseline-prediction",
+            "version": "1",
+            "description": "accepted baseline -> frozen prediction",
         },
-        "variant_recipe": {
-            "schema_ref": "test/variant-recipe/v1",
-            "semantic_delta": "fixture-primary-run",
-        },
+        "notes": "Root finished implementation and training.",
     }
     (workspace / "logs" / "train.log").write_text(
         "epoch 1 complete\n", encoding="utf-8"
@@ -312,15 +306,18 @@ def _root_finalizer_fixture(tmp_path: Path, *, runtime=None, ready=None):
             1,
             {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
         )
-    result_document["formal_runs"] = [{
+    result_document["runs"] = [{
         "run_key": "primary",
+        "status": "executed",
+        "summary": "fixture-primary-run",
         "artifact_paths": ["logs/train.log"],
         "checkpoint_paths": [artifact["relative_path"] for artifact in artifacts
                              if artifact["role"] == "checkpoint"],
-        "evaluations": [{"attempt_key": "primary", "metrics": metrics, "artifact_paths": []}],
+        "evaluations": [{"status": "executed", "metrics": metrics}],
     }]
     result_document["retained_artifacts"] = [
-        artifact for artifact in artifacts if artifact["role"] not in {"implementation", "result"}
+        {"role": artifact["role"], "path": artifact["relative_path"]}
+        for artifact in artifacts if artifact["role"] not in {"implementation", "result"}
     ]
     (workspace / "outputs/result.json").write_text(canonical_json(result_document), encoding="utf-8")
     final_text = "Root finished implementation and training."

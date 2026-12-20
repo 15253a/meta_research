@@ -28,8 +28,6 @@ def target_commit_projection(commit, *, research_graph=None):
         "evaluation_attempt_ref": commit.evaluation_attempt_ref,
         "target_spec_hash": commit.target_spec_hash,
         "closure_hash": commit.closure_hash,
-        **({"result_disposition": commit.result_disposition}
-           if commit.result_disposition is not None else {}),
         "protocol": commit.closure["protocol"],
         "metric_result": target_commit_metric_result(commit),
         "receipt": commit.receipt.as_public_dict(),
