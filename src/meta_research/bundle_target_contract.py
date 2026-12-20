@@ -1555,36 +1555,43 @@ def _plan_briefs(
     if (
         plan_document.get("schema_ref") != PLAN_DOCUMENT_SCHEMA_REF
         or plan_document.get("kind") != "PlanDocument"
-        or plan_document.get("bundle_disposition") != "experiments_required"
+        or plan_document.get("bundle_disposition") != "work_required"
     ):
         raise BundleTargetContractError("completion_contract_plan_invalid")
     gaps_value = plan_document.get("gap_set")
-    briefs_value = plan_document.get("experiment_briefs")
+    briefs_value = plan_document.get("work_briefs")
     gaps = set(_string_list(gaps_value, "Plan gap_set"))
     if not gaps or type(briefs_value) is not list or not briefs_value:
         raise BundleTargetContractError("completion_contract_plan_has_no_work")
     result: dict[str, dict[str, object]] = {}
     for value in briefs_value:
-        fields = set(_PLAN_BRIEF_FIELDS)
-        if isinstance(value, dict) and "reuse_material_refs" in value:
-            fields.add("reuse_material_refs")
-        brief = _exact_dict(value, fields, "plan_brief_invalid")
-        key = _ref(brief["experiment_key"], "ExperimentKey")
+        brief = _exact_dict(
+            value,
+            {"key", "obligation_keys", "goal", "design_and_constraints", "idea_refs"},
+            "plan_brief_invalid",
+        )
+        key = _ref(brief["key"], "ExperimentKey")
         if key in result:
             raise BundleTargetContractError("plan_brief_duplicate")
-        brief_gaps = set(_string_list(brief["gap_obligation_keys"], "brief gaps"))
-        if not brief_gaps or not brief_gaps <= gaps:
+        brief_gaps = _string_list(brief["obligation_keys"], "brief gaps")
+        if not brief_gaps or not set(brief_gaps) <= gaps:
             raise BundleTargetContractError("plan_brief_gap_invalid")
-        for field in _PLAN_PROSE_FIELDS:
-            _plan_text(brief[field], field)
-        _string_list(
-            brief["contributing_idea_refs"],
+        goal = _plan_text(brief["goal"], "goal")
+        design = _plan_text(brief["design_and_constraints"], "design_and_constraints")
+        idea_refs = _string_list(
+            brief["idea_refs"],
             "contributing idea refs",
             allow_empty=True,
         )
-        if "reuse_material_refs" in brief:
-            _string_list(brief["reuse_material_refs"], "reuse material refs", allow_empty=True)
-        result[key] = brief
+        result[key] = {
+            "experiment_key": key,
+            "gap_obligation_keys": brief_gaps,
+            "goal": goal,
+            "characteristics": design,
+            "boundary_constraints": design,
+            "semantic_delta": design,
+            "contributing_idea_refs": idea_refs,
+        }
     return plan_hash, result
 
 

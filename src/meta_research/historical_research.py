@@ -159,6 +159,11 @@ def _stage_summary(connection, row):
                 "research_memory.content.read",
                 {"source_ref": source.scientific_outcome_ref, "version_ref": source.scientific_outcome_ref},
             )
+        elif row.stage in {"idea", "plan"}:
+            item["reader"] = canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": source.content_ref},
+            )
         else:
             item["reader"] = canonical_reader(
                 "research_memory.content.read",

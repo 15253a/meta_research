@@ -12,7 +12,7 @@
 | Target | 自主完成具体研究，交接实际工作、产物、定性/定量评价、限制与三类候选。 |
 | Reasoning | 综合本轮认识，反思问题与目标，安排后继研究或提交 `CandidateCompletion`。 |
 
-Plan 正常接收本轮前一 Idea 接纳的一份完整 `IdeaSet`；跳过 Idea 时沿前驱 Reasoning 指定的 `reuse_idea_set_ref` 沿用既有集合（不因 Workspace 滑窗失去身份，也不继承旧 Plan 覆盖）。Plan 的 `experiment_briefs=[]` 时 AE 自动跳过 Bundle 交 Reasoning（具体路由见[Plan 合同](../plan_stage/references/contract.md)）。后继入口仅限 `idea | plan | reasoning`（不直接进 `bundle`）。
+Plan 正常接收本轮前一 Idea 接纳的一份完整 `IdeaSet`；跳过 Idea 时沿前驱 Reasoning 指定的 `reuse_idea_set_ref` 沿用既有集合（不因 Workspace 滑窗失去身份，也不继承旧 Plan 覆盖）。Plan 的 `work_briefs=[]` 时 AE 自动跳过 Bundle 直交 Reasoning（`no_new_work_required`，具体路由见[Plan 合同](../plan_stage/references/contract.md)）。后继入口仅限 `idea | plan | reasoning`（不直接进 `bundle`）。时间预算仅作范围取舍的软估计（Appetite），不得机械截断高价值研究；优先采用成熟开源框架与基线，不重复造轮子。
 
 ## 本次阶段定位
 

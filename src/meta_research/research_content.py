@@ -318,6 +318,32 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
             page.pop("content_hash", None)
             return {**page, "source_ref": source_ref}
+    if source_ref.startswith(("idea_content_", "plan_content_")):
+        table, method, field = (
+            ("rm_idea_outcome_contents", "query_idea_outcome_content", "outcome")
+            if source_ref.startswith("idea_content_")
+            else ("rm_plan_documents", "query_plan_document", "plan_document")
+        )
+        with memory._database.read_snapshot() as connection:
+            row = connection.execute(
+                text(
+                    f"SELECT c.submission_ref,c.payload_hash,r.quest_ref FROM {table} c "
+                    "JOIN ae_stage_run_requests r ON r.request_ref=c.request_ref "
+                    "WHERE c.content_ref=:ref"
+                ),
+                {"ref": source_ref},
+            ).first()
+        if row is None or row.quest_ref != quest_ref:
+            raise OwnerConflict("content_source_unbound")
+        if version_ref is not None and version_ref != source_ref:
+            raise OwnerConflict("content_version_unbound")
+        accepted = getattr(memory, method)(row.submission_ref)
+        if accepted is None or accepted.content_ref != source_ref or accepted.payload_hash != row.payload_hash:
+            raise OwnerConflict("content_receipt_invalid")
+        value = getattr(accepted, field)
+        page = exact_page(value, version_token=source_ref)
+        page.pop("content_hash", None)
+        return {**page, "source_ref": source_ref}
     if (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
         resolved_version = version_ref or source_ref
         graph.verify_asset_quest_scope(resolved_version, quest_ref=quest_ref)
@@ -1158,10 +1184,13 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=D
                         if accepted is None:
                             raise OwnerConflict("literature_judgment_source_invalid")
                         value = getattr(accepted, field)
+                        stage_reader_args = {"source_ref": content_ref}
+                        if not content_ref.startswith(("idea_content_", "plan_content_")):
+                            stage_reader_args["version_ref"] = payload_hash
                         judgments.append({
                             "question_ref": question_ref,
                             "summary": summarize_structured_dict(value, max_chars=200),
-                            "reader": _canonical_reader("research_memory.content.read", {"source_ref": content_ref, "version_ref": payload_hash}, source_quest_ref),
+                            "reader": _canonical_reader("research_memory.content.read", stage_reader_args, source_quest_ref),
                         })
                 df_abstract = compact_one_line(
                     primary_paper.get("abstract")
@@ -1291,7 +1320,7 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
             raise SemanticMcpError(error.code, error.details) from error
     operations=[SemanticOperation(semantic_operation_id="research_memory.content.read",owning_module="research_memory",
         description="Read an exact authorized source using its returned ReaderRef arguments ({"
-                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, Question, ScientificOutcome, treatment, human response/upload, creation_basis) allow omitting version_ref (Question auto-binds the latest accepted content version); multi-version sources (TargetCommit, Dataset, Environment, Guidance, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; list/dir max 25).",
+                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, Question, ScientificOutcome, idea_content_*, plan_content_*, treatment, human response/upload, creation_basis) allow omitting version_ref (Question auto-binds the latest accepted content version; idea_content_*/plan_content_* bind their exact immutable document without 64-hex version hashes); multi-version sources (TargetCommit, Dataset, Environment, Guidance, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; list/dir max 25).",
         return_description="Text and JSON sources return the canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}; UTF-8 byte offsets, UTF-8 char boundary safe, complete=true and next_offset=null at EOF or empty). Binary files/uploads return {source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint} with a read-only in-place path and no base64. Directory pages return PageEnvelope ({items, total, offset, limit, next_offset}) with {path, size, access_path, reader} entries.",
         error_descriptions={
             "content_version_unbound": "This source requires an exact version_ref or the supplied version_ref does not match. Reopen the discovery/history ReaderRef and copy its exact arguments.",

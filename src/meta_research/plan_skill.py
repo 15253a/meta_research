@@ -42,6 +42,7 @@ from meta_research.plan_contract import (
     MAX_PLAN_EVIDENCE_REFS,
     MAX_PLAN_EXPERIMENT_BRIEFS,
     MAX_PLAN_OBLIGATIONS,
+    MAX_PLAN_WORK_BRIEFS,
     PLAN_DOCUMENT_SCHEMA_REF,
     PLAN_REVIEW_SCHEMA_REF,
     PLAN_TEXT_MAX_CHARS,
@@ -149,7 +150,10 @@ def validate_plan_skill_draft(
         )
     except PlanSkillContractError as error:
         raise RecoverablePlanSkillCandidateError(
-            str(error), diagnostic=error.diagnostic
+            str(error),
+            detail_path=error.detail_path,
+            diagnostic=error.diagnostic,
+            issues=error.issues,
         ) from error
 
 
@@ -189,7 +193,10 @@ def validate_plan_skill_result(
         )
     except PlanSkillContractError as error:
         raise RecoverablePlanSkillCandidateError(
-            str(error), diagnostic=error.diagnostic
+            str(error),
+            detail_path=error.detail_path,
+            diagnostic=error.diagnostic,
+            issues=error.issues,
         ) from error
 
     feedback_revision = request.owner_rejection_kind is not None
@@ -225,7 +232,10 @@ def validate_plan_skill_result(
         )
     except PlanSkillContractError as error:
         raise RecoverablePlanSkillCandidateError(
-            str(error), diagnostic=error.diagnostic
+            str(error),
+            detail_path=error.detail_path,
+            diagnostic=error.diagnostic,
+            issues=error.issues,
         ) from error
     return draft_hash, final_hash, review_hash
 
@@ -476,47 +486,26 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         )
         primary_prompt = (
             stage_position_prompt(request, "plan") + stage_replacement_prompt(request) + STAGE_CONTEXT_DELIVERY_GUIDANCE +
-            "Discovery pages are bounded indexes, not an exhaustive history or an adopted set. "
-            "Read exact sources before citing them. "
-            "Use RG six entrypoints (research_graph.questions.page, research_graph.question_history.read, "
-            "research_graph.question_relations.read, research_graph.baselines.page, "
-            "research_graph.formal_results.read, research_graph.target_formal_results.read, "
-            "research_graph.datasets.page, research_graph.environments.page, research_graph.literature.page, "
-            "research_graph.quest_goal.read, human_interaction.read), "
-            "research_memory.stage_context.read(source=...), research_memory.research_notes.read, "
-            "research_memory.creation_basis.read, research_memory.assets.page, "
-            "and research_memory.content.read to discover and read "
-            "frozen stage inputs, same-Quest human input, earlier ScientificOutcome, TargetCommit, "
-            "LiteratureSnapshot, or accepted AssetVersion relevant to this Plan. "
-            "Return the complete actually adopted set in selected_evidence_bindings as "
-            '[{"evidence_ref": "<EvidenceRef>"}]; the assembly layer will backfill the authoritative '
-            "Owner binding and align adopted TargetCommits in evidence_accounting. "
-            "The source kind is TargetCommit, HumanInput, ScientificOutcome, AssetVersion or LiteratureSnapshot. "
-            "Use its evidence_ref in coverage.evidence_uses with supported_claim, support_boundary, and contributing_idea_refs. "
-            "Preserve human input scope and distinguish reported opinion from observation or assessment. "
-            "evidence_accounting is required (pass null unless recording explicit "
-            "considered, deferred or not_used dispositions for specific TargetCommits); each supplied item "
-            "uses {evidence_ref, status, reason} with status in considered, deferred or not_used. "
-            "Briefs may leave documented gaps unarranged; explain the insufficiency, reason and limits "
-            "without claiming them complete. Never invent receipt/hash fields or copy a discovery "
-            "summary as an EvidenceRef. "
-            "在当前原根中连续完成研究、独立审阅和修订后再交回最终完整候选。"
-            "你是 Plan 主 Agent。进展消息可用短句说明当前工作。只在最终答复中返回 {\"plan\": ...}，其中 plan 是完整、"
-            "自洽且可由 Owner 验证的 PlanDocument 候选。必须从 accepted Question "
-            "选择本 Cycle 承担的 AnswerContract obligations，逐已选 obligation 交代实际相关的 Idea 候选，只引用经过 Owner 核验与读回的精确 EvidenceRef，并且只为 gap 形成 ExperimentBrief。不得创建 "
-            "FormalPlan identity、Owner receipt、StageCommit、Bundle Run、Target、DAG、"
-            "Worker 或 Provider。\n"
-            "AcceptedQuestionBinding 和完整 IdeaSet 都是冻结输入；不得用 latest、"
-            "猜测或搜索结果替换。system 字段（schema_ref/kind/question_ref/idea_set_ref/"
-            "context_pack_ref/answer_contract_hash/source_bindings/gap_set/bundle_disposition/idea_trace "
-            "及 evidence_uses[].obligation_key/evidence_reuse_set）由适配器自动补全或派生。\n"
+            "你是 Plan 主 Agent。时间预算仅作范围取舍的软估计（Appetite），不得机械截断高价值研究；"
+            "优先采用成熟框架与开源基线，并仅在确需新实验/数据/综述等重工作量时拆分 work_briefs（无新工作时返回 work_briefs=[]）。"
+            "Discovery pages are bounded indexes, not an exhaustive history. Read exact sources before citing them. "
+            "Use research_graph.* / research_memory.* / human_interaction.read to discover and read sources. "
+            "Cite verified Quest-scoped references (target_commit_*, variant_run_*, evaluation_attempt_*, metric_result_*, "
+            "baseline_*, dataset_*, environment_*, asset_version_*, literature_snapshot_*, paper_id, M1/M2..., "
+            "human_response_*, soft_constraint_*, goal_rev_*, reasoning_outcome_*) directly in "
+            "obligations[].evidence_uses[].evidence_ref. "
+            "status='covered' requires at least one evidence_use and gap_reason=null; "
+            "status='gap' allows evidence_uses=[] and requires non-empty gap_reason. "
+            "只在最终答复中返回单层 3 块 JSON 对象：{rationale, obligations, work_briefs}。"
+            "不得创建 FormalPlan identity、Owner receipt、StageCommit、Bundle Run、Target、DAG、"
+            "Worker 或 Provider；不要回传任何 64 位哈希。\n"
+            "AcceptedQuestionBinding 和完整 IdeaSet 都是冻结输入。\n"
             f"{lineage}{provider_correction}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"cycle_ref={request.cycle_ref}\n"
             f"question_ref={request.question_ref}\n"
             f"idea_set_ref={request.idea_set_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"context_pack_hash={request.context_pack_hash}\n"
             + goal_guidance + "\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             f"完整 IdeaSet={canonical_json(request.accepted_idea_set)}\n"
@@ -552,8 +541,11 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
             raise PlanSkillUnavailable("codex_primary_session_missing")
         # Collaboration trace is advisory provenance.  Acceptance is based on
         # the sealed PlanDocument and the Skill-defined domain validator.
-        plan_value = primary_output.get("plan")
-        if not isinstance(plan_value, dict):
+        if (
+            not isinstance(primary_output, dict)
+            or _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
+            or set(primary_output) != {"rationale", "obligations", "work_briefs"}
+        ):
             is_decode_failure = (
                 isinstance(primary_output, dict)
                 and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
@@ -564,17 +556,17 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
                 native_session_ref=primary_session,
                 failure_code="plan_primary_result_contract_invalid",
                 detail_code="codex_plan_invalid",
-                detail_path=None if is_decode_failure else "$.plan",
+                detail_path=None if is_decode_failure else "$",
                 diagnostic=(
                     None
                     if is_decode_failure
-                    else f"$.plan must be a JSON object, got {type(plan_value).__name__}."
+                    else "Result must be a flat 3-block JSON object with exact keys {rationale, obligations, work_briefs}."
                 ),
                 rejected_candidate=primary_output,
             )
         try:
-            derived_draft = _with_derived_answer_contract_hash(
-                cast(dict[str, object], plan_value), request
+            derived_draft = _normalize_plan_document(
+                cast(dict[str, object], primary_output), request
             )
         except PlanSkillContractError as error:
             raise self._sealed_result_failure(
@@ -615,7 +607,7 @@ class CodexPlanSkillAdapter(CodexIdeaSkillAdapter):
         # The final document and substantive review contents remain validated
         # through ``validate_plan_skill_result``.
         try:
-            derived_final_plan = _with_derived_answer_contract_hash(
+            derived_final_plan = _normalize_plan_document(
                 cast(dict[str, object], final_value), request
             )
         except PlanSkillContractError as error:
@@ -693,7 +685,7 @@ def _schema_template_request() -> PlanSkillRequest:
         context_pack_hash="__context_pack_hash__",
         context_pack=context_pack,
         accepted_question_content={},
-        accepted_idea_set={"candidates": [{"candidate_key": "__idea_ref__"}]},
+        accepted_idea_set={"candidates": [{"key": "__idea_ref__"}]},
         root_session_ref="__root_session_ref__",
         submission_revision=1,
         runtime_binding=PlanRuntimeBinding(
@@ -708,378 +700,102 @@ def _schema_template_request() -> PlanSkillRequest:
     )
 
 
-def _plan_envelope_schema(request: PlanSkillRequest) -> dict[str, object]:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {"plan": _plan_document_schema(request)},
-        "required": ["plan"],
-    }
+def _plan_envelope_schema(request: PlanSkillRequest | None = None) -> dict[str, object]:
+    return _plan_document_schema(request)
 
 
-
-
-def _plan_document_schema(request: PlanSkillRequest) -> dict[str, object]:
-    candidate_refs = _candidate_refs(request.accepted_idea_set)
+def _plan_document_schema(request: PlanSkillRequest | None = None) -> dict[str, object]:
+    del request
     text = {"type": "string", "minLength": 1, "maxLength": PLAN_TEXT_MAX_CHARS}
-    # Candidate/evidence membership is request-specific and remains enforced
-    # by ``validate_plan_document`` after decode.  Expanding those refs into
-    # repeated enums can exceed the provider's global 1,000-enum-value budget
-    # for otherwise-valid Owner inputs.
-    idea_ref = text
-    evidence_ref = text
-    relevance = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "idea_ref": idea_ref,
-            "role": {
-                "type": "string",
-                "enum": ["query_lens", "experiment_lens", "not_relevant"],
-            },
-            "rationale": text,
-        },
-        "required": ["idea_ref", "role", "rationale"],
-    }
     evidence_use = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "evidence_ref": evidence_ref,
-            "supported_claim": text,
-            "support_boundary": text,
-            "contributing_idea_refs": {
-                "type": "array",
-                "items": idea_ref,
-                "uniqueItems": True,
-            },
+            "evidence_ref": text,
+            "claim": text,
         },
-        "required": [
-            "evidence_ref",
-            "supported_claim",
-            "support_boundary",
-            "contributing_idea_refs",
-        ],
+        "required": ["evidence_ref", "claim"],
     }
     obligation = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "obligation_key": text,
+            "key": text,
             "statement": text,
             "minimum_support": text,
-            "question_trace": {
-                "type": "array",
-                "minItems": 1,
-                "uniqueItems": True,
-                "items": {
-                    "type": "string",
-                    "enum": [
-                        "unknown_statement",
-                        "answer_shape",
-                        "applicability_scope",
-                    ],
-                },
-            },
-            "idea_relevance": {
-                "type": "array",
-                "minItems": 0,
-                "maxItems": len(candidate_refs),
-                "items": relevance,
-            },
+            "status": {"type": "string", "enum": ["covered", "gap"]},
+            "evidence_uses": {"type": "array", "items": evidence_use},
+            "gap_reason": {"anyOf": [{"type": "null"}, text]},
         },
-        "required": [
-            "obligation_key",
-            "statement",
-            "minimum_support",
-            "question_trace",
-            "idea_relevance",
-        ],
+        "required": ["key", "statement", "minimum_support", "status", "evidence_uses", "gap_reason"],
     }
-    schema = {
+    work_brief = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "answer_contract": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "obligations": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": MAX_PLAN_OBLIGATIONS,
-                        "items": obligation,
-                    },
-                },
-                "required": [
-                    "obligations",
-                ],
+            "key": text,
+            "obligation_keys": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": text,
             },
-            "coverage": {
+            "goal": text,
+            "design_and_constraints": text,
+            "idea_refs": {
+                "type": "array",
+                "uniqueItems": True,
+                "items": text,
+            },
+        },
+        "required": ["key", "obligation_keys", "goal", "design_and_constraints", "idea_refs"],
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "rationale": text,
+            "obligations": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_PLAN_OBLIGATIONS,
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "obligation_key": text,
-                        "disposition": {
-                            "type": "string",
-                            "enum": ["covered", "gap"],
-                        },
-                        "evidence_uses": {
-                            "type": "array",
-                            "items": evidence_use,
-                        },
-                        "insufficiency": {
-                            "anyOf": [{"type": "null"}, text],
-                        },
-                    },
-                    "required": [
-                        "obligation_key",
-                        "disposition",
-                        "evidence_uses",
-                        "insufficiency",
-                    ],
-                },
+                "items": obligation,
             },
-            "experiment_briefs": {
+            "work_briefs": {
                 "type": "array",
-                "maxItems": MAX_PLAN_EXPERIMENT_BRIEFS,
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "experiment_key": text,
-                        "gap_obligation_keys": {
-                            "type": "array",
-                            "minItems": 1,
-                            "items": text,
-                            "uniqueItems": True,
-                        },
-                        "goal": text,
-                        "characteristics": text,
-                        "boundary_constraints": text,
-                        "semantic_delta": text,
-                        "contributing_idea_refs": {
-                            "type": "array",
-                            "items": idea_ref,
-                            "uniqueItems": True,
-                        },
-                        "reuse_material_refs": {"type": "array", "items": text, "uniqueItems": True},
-                    },
-                    "required": [
-                        "experiment_key",
-                        "gap_obligation_keys",
-                        "goal",
-                        "characteristics",
-                        "boundary_constraints",
-                        "semantic_delta",
-                        "contributing_idea_refs",
-                        "reuse_material_refs",
-                    ],
-                },
+                "maxItems": MAX_PLAN_WORK_BRIEFS,
+                "items": work_brief,
             },
         },
-        "required": [
-            "answer_contract",
-            "coverage",
-            "experiment_briefs",
-        ],
+        "required": ["rationale", "obligations", "work_briefs"],
     }
 
-    schema["properties"]["notes"] = {"type": "string"}
-    schema["required"].append("notes")
-    schema["properties"]["selected_evidence_bindings"] = {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {"evidence_ref": text},
-            "required": ["evidence_ref"],
-        },
-    }
-    schema["required"].append("selected_evidence_bindings")
-    schema["properties"]["evidence_accounting"] = {
-        "anyOf": [
-            {"type": "null"},
-            {
-                "type": "array",
-                "maxItems": MAX_PLAN_EVIDENCE_REFS,
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "evidence_ref": text,
-                        "status": {"type": "string", "enum": [
-                            "considered", "deferred", "not_used",
-                        ]},
-                        "reason": text,
-                    },
-                    "required": ["evidence_ref", "status", "reason"],
-                },
-            },
-        ],
-    }
-    schema["required"].append("evidence_accounting")
-    return schema
 
-
-def _with_derived_answer_contract_hash(
+def _normalize_plan_document(
     plan: dict[str, object], request: PlanSkillRequest | None = None,
 ) -> dict[str, object]:
+    normalized = dict(plan)
     if request is not None:
-        plan = dict(plan)
-        plan.setdefault("schema_ref", PLAN_DOCUMENT_SCHEMA_REF)
-        plan.setdefault("kind", "PlanDocument")
-        plan.setdefault("question_ref", request.question_ref)
-        plan.setdefault("idea_set_ref", request.idea_set_ref)
-        plan.setdefault("context_pack_ref", request.context_pack_ref)
-        if isinstance(plan.get("answer_contract"), dict):
-            normalized_input_contract = dict(plan["answer_contract"])
-            normalized_input_contract.setdefault("source_question_ref", request.question_ref)
-            normalized_input_contract.setdefault("source_idea_set_ref", request.idea_set_ref)
-            plan["answer_contract"] = normalized_input_contract
-        if "evidence_accounting" in plan and plan["evidence_accounting"] is None:
-            plan.pop("evidence_accounting")
-        coverage = plan.get("coverage")
-        contract = plan.get("answer_contract")
-        obligations = contract.get("obligations") if isinstance(contract, dict) else None
-        if isinstance(coverage, list) and all(isinstance(item, dict) for item in coverage):
-            normalized_coverage: list[dict[str, object]] = []
-            uses: list[dict[str, object]] | None = []
-            for item in coverage:
-                item_copy = dict(item)
-                item_uses = item_copy.get("evidence_uses")
-                item_key = item_copy.get("obligation_key")
-                if isinstance(item_uses, list):
-                    normalized_uses: list[dict[str, object]] = []
-                    for raw_use in item_uses:
-                        if isinstance(raw_use, dict):
-                            use_copy = dict(raw_use)
-                            if "obligation_key" not in use_copy:
-                                if isinstance(item_key, str) and item_key:
-                                    use_copy["obligation_key"] = item_key
-                            elif isinstance(item_key, str) and use_copy["obligation_key"] != item_key:
-                                raise PlanSkillContractError(
-                                    "plan_evidence_use_invalid",
-                                    diagnostic=(
-                                        f"coverage[{item_key!r}].evidence_uses contains mismatched "
-                                        f"obligation_key={use_copy['obligation_key']!r}."
-                                    ),
-                                )
-                            normalized_uses.append(use_copy)
-                        else:
-                            normalized_uses.append(raw_use)
-                    item_copy["evidence_uses"] = normalized_uses
-                    if uses is not None:
-                        uses.extend(normalized_uses)
-                else:
-                    uses = None
-                normalized_coverage.append(item_copy)
-            plan["coverage"] = normalized_coverage
-            if uses is not None:
-                plan.setdefault("evidence_reuse_set", uses)
-            gaps = [item.get("obligation_key") for item in coverage if item.get("disposition") == "gap"]
-            plan.setdefault("gap_set", gaps)
-        briefs = plan.get("experiment_briefs")
-        if isinstance(briefs, list):
-            plan.setdefault("bundle_disposition", "experiments_required" if briefs else "no_new_experiment_required")
-        if isinstance(obligations, list) and all(isinstance(item, dict) and isinstance(item.get("idea_relevance"), list) for item in obligations):
-            plan.setdefault("idea_trace", [
-                {"idea_ref": ref, "obligation_roles": [
-                    {"obligation_key": item.get("obligation_key"), "role": relevance.get("role")}
-                    for item in obligations for relevance in item["idea_relevance"]
-                    if isinstance(relevance, dict) and relevance.get("idea_ref") == ref
-                ]} for ref in _candidate_refs(request.accepted_idea_set)
-                if any(isinstance(relevance,dict) and relevance.get("idea_ref")==ref
-                    for item in obligations for relevance in item["idea_relevance"])
-            ])
-        selected = plan.pop("selected_evidence_bindings", None)
-        plan.setdefault("source_bindings", {
-            "question_ref": request.question_ref, "idea_set_ref": request.idea_set_ref,
-            "context_pack_ref": request.context_pack_ref, "context_pack_hash": request.context_pack_hash,
-            "evidence_reference_revision": request.context_pack.get("evidence_reference_revision", 0),
-        })
-        if not isinstance(plan["source_bindings"], dict):
-            raise PlanSkillContractError(
-                "plan_document_source_invalid",
-                diagnostic="$.source_bindings must be a JSON object.",
-            )
-        source = dict(plan["source_bindings"])
-        frozen_catalog = request.context_pack.get("evidence_catalog")
-        frozen_list = frozen_catalog if isinstance(frozen_catalog, list) else ()
-        question_binding = request.context_pack.get("accepted_question_binding")
-        quest_ref = (
-            question_binding.get("quest_ref")
-            if isinstance(question_binding, dict)
-            and isinstance(question_binding.get("quest_ref"), str)
-            else None
-        )
-        tc_remap: dict[str, str] = {}
-        assembled_bindings: list[dict[str, object]] = []
-        if selected is not None:
-            from meta_research.plan_evidence_assembly import (
-                _assemble_selected_evidence_binding_list_with_remap,
-                assemble_selected_evidence_binding_list,
-            )
-            assembled_selected, tc_remap = _assemble_selected_evidence_binding_list_with_remap(
-                selected, frozen_catalog=frozen_list, quest_ref=quest_ref,
-            )
-            existing = source.get("selected_evidence_bindings")
-            if existing is not None:
-                assembled_existing = assemble_selected_evidence_binding_list(
-                    existing, frozen_catalog=frozen_list, quest_ref=quest_ref,
-                )
-                if assembled_existing != assembled_selected:
-                    raise PlanSkillContractError(
-                        "plan_selected_evidence_bindings_conflict",
-                        diagnostic=(
-                            "Top-level selected_evidence_bindings conflicts with "
-                            "source_bindings.selected_evidence_bindings; provide only top-level "
-                            "selected_evidence_bindings or ensure both lists match identically."
-                        ),
-                    )
-            source["selected_evidence_bindings"] = assembled_selected
-            assembled_bindings = assembled_selected
-        elif "selected_evidence_bindings" in source:
-            from meta_research.plan_evidence_assembly import (
-                _assemble_selected_evidence_binding_list_with_remap,
-            )
-            assembled_bindings, tc_remap = _assemble_selected_evidence_binding_list_with_remap(
-                source["selected_evidence_bindings"],
-                frozen_catalog=frozen_list,
-                quest_ref=quest_ref,
-            )
-            source["selected_evidence_bindings"] = assembled_bindings
-        plan["source_bindings"] = source
-        if tc_remap:
-            from meta_research.plan_evidence_assembly import _apply_evidence_ref_remap
+        normalized["schema_ref"] = PLAN_DOCUMENT_SCHEMA_REF
+        normalized["kind"] = "PlanDocument"
+        normalized["question_ref"] = request.question_ref
+        normalized["idea_set_ref"] = request.idea_set_ref
+        normalized["context_pack_ref"] = request.context_pack_ref
+    obligations = normalized.get("obligations")
+    if isinstance(obligations, list):
+        normalized["gap_set"] = [
+            item["key"]
+            for item in obligations
+            if isinstance(item, dict) and item.get("status") == "gap" and isinstance(item.get("key"), str)
+        ]
+    briefs = normalized.get("work_briefs")
+    if isinstance(briefs, list):
+        normalized["bundle_disposition"] = "work_required" if briefs else "no_new_work_required"
+    normalized.setdefault("selected_evidence_bindings", [])
+    return normalized
 
-            _apply_evidence_ref_remap(plan, tc_remap, assembled_bindings)
-        if "evidence_accounting" in plan:
-            from meta_research.plan_evidence_assembly import _align_evidence_accounting
 
-            _align_evidence_accounting(
-                plan,
-                source.get("selected_evidence_bindings", []),
-                frozen_catalog=frozen_list,
-                research_graph=None,
-                quest_ref=quest_ref,
-                defer_unresolved_target_commits=True,
-            )
-    answer_contract = plan.get("answer_contract")
-    if not isinstance(answer_contract, dict):
-        return plan
-    normalized_contract = dict(answer_contract)
-    normalized_contract.pop("answer_contract_hash", None)
-    normalized_contract["answer_contract_hash"] = canonical_hash(
-        normalized_contract
-    )
-    normalized_plan = dict(plan)
-    normalized_plan["answer_contract"] = normalized_contract
-    return normalized_plan
+_with_derived_answer_contract_hash = _normalize_plan_document
 
 
 def _candidate_refs(idea_set: dict[str, object]) -> list[str]:
@@ -1087,9 +803,9 @@ def _candidate_refs(idea_set: dict[str, object]) -> list[str]:
     if not isinstance(candidates, list):
         return []
     return [
-        cast(str, candidate["candidate_key"])
+        cast(str, candidate["key"])
         for candidate in candidates
         if isinstance(candidate, dict)
-        and isinstance(candidate.get("candidate_key"), str)
-        and candidate["candidate_key"]
+        and isinstance(candidate.get("key"), str)
+        and candidate["key"]
     ]

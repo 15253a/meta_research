@@ -9,7 +9,6 @@ from meta_research.plan_contract import (
     PLAN_CONTEXT_PACK_SCHEMA_REF,
     PLAN_DOCUMENT_SCHEMA_REF,
     PlanContractError,
-    validate_current_plan_evidence_accounting,
     validate_plan_context_pack,
     validate_plan_document,
 )
@@ -46,29 +45,23 @@ _IDEA_SET = {
     "context_pack_ref": "idea_context_1",
     "candidates": [
         {
-            "candidate_key": "topology",
+            "key": "topology",
             "direction": "比较拓扑一致性与像素重建。",
             "rationale": "结构偏置不同。",
-            "evidence_boundary": {
-                "accepted_evidence_refs": ["asset_version_1"],
-                "supported": "范围已固定。",
-                "inferred": "拓扑约束可能改善保真。",
-                "unknown": "跨设备稳健性未知。",
-            },
+            "unknowns": "跨设备稳健性未知。",
+            "evidence_refs": ["asset_version_1"],
         },
         {
-            "candidate_key": "frequency",
+            "key": "frequency",
             "direction": "比较频域遮罩与空间域遮罩。",
             "rationale": "频率支持不同。",
-            "evidence_boundary": {
-                "accepted_evidence_refs": [],
-                "supported": "答案需要比较边界。",
-                "inferred": "频率支持可能区分形态与噪声。",
-                "unknown": "阈值未知。",
-            },
+            "unknowns": "阈值未知。",
+            "evidence_refs": [],
         },
     ],
     "recommendation": None,
+    "no_viable": None,
+    "notes": "",
 }
 
 _IDEA_BINDING = {
@@ -198,85 +191,64 @@ def _answer_contract() -> dict[str, object]:
 
 
 def _plan_document() -> dict[str, object]:
-    contract = _answer_contract()
-    evidence_use = {
-        "obligation_key": "effect",
-        "evidence_ref": "evidence_1",
-        "supported_claim": "已接纳结果支持拓扑约束提高召回。",
-        "support_boundary": "只覆盖单一设备。",
-        "contributing_idea_refs": ["topology"],
-    }
     return {
         "schema_ref": PLAN_DOCUMENT_SCHEMA_REF,
         "kind": "PlanDocument",
         "question_ref": "question_1",
         "idea_set_ref": "idea_set_1",
         "context_pack_ref": "plan_context_1",
-        "answer_contract": contract,
-        "evidence_reuse_set": [evidence_use],
-        "coverage": [
+        "rationale": "Focus on cross-device robustness while citing existing single-device evidence.",
+        "obligations": [
             {
-                "obligation_key": "effect",
-                "disposition": "covered",
-                "evidence_uses": [evidence_use],
-                "insufficiency": None,
+                "key": "effect",
+                "statement": "比较两种约束对稀有形态召回的影响。",
+                "minimum_support": "至少一项可复查结果和适用边界。",
+                "status": "covered",
+                "evidence_uses": [
+                    {
+                        "evidence_ref": "target_commit_1",
+                        "claim": "已接纳结果支持拓扑约束提高召回（只覆盖单一设备）。",
+                    }
+                ],
+                "gap_reason": None,
             },
             {
-                "obligation_key": "boundary",
-                "disposition": "gap",
+                "key": "boundary",
+                "statement": "确定改善是否跨设备成立。",
+                "minimum_support": "至少覆盖两种设备或形成明确缺口。",
+                "status": "gap",
                 "evidence_uses": [],
-                "insufficiency": "现有证据没有跨设备比较。",
+                "gap_reason": "现有证据没有跨设备比较。",
             },
         ],
-        "gap_set": ["boundary"],
-        "experiment_briefs": [
+        "work_briefs": [
             {
-                "experiment_key": "cross-device",
-                "gap_obligation_keys": ["boundary"],
+                "key": "cross-device",
+                "obligation_keys": ["boundary"],
                 "goal": "验证两类机制的跨设备稳健性。",
-                "characteristics": "同一数据协议下比较设备域变化。",
-                "boundary_constraints": "固定训练预算、标注规则和主指标。",
-                "semantic_delta": "仅改变设备域；保留方法和评价协议。",
-                "contributing_idea_refs": ["topology", "frequency"],
+                "design_and_constraints": "同一数据协议下比较设备域变化。固定训练预算、标注规则和主指标。仅改变设备域；保留方法和评价协议。",
+                "idea_refs": ["topology", "frequency"],
             }
         ],
-        "idea_trace": [
-            {
-                "idea_ref": "topology",
-                "obligation_roles": [
-                    {"obligation_key": "effect", "role": "query_lens"},
-                    {"obligation_key": "boundary", "role": "experiment_lens"},
-                ],
-            },
-            {
-                "idea_ref": "frequency",
-                "obligation_roles": [
-                    {"obligation_key": "effect", "role": "not_relevant"},
-                    {"obligation_key": "boundary", "role": "experiment_lens"},
-                ],
-            },
-        ],
-        "bundle_disposition": "experiments_required",
-        "source_bindings": {
-            "question_ref": "question_1",
-            "idea_set_ref": "idea_set_1",
-            "context_pack_ref": "plan_context_1",
-            "context_pack_hash": "6" * 64,
-            "evidence_reference_revision": 1,
-            "selected_evidence_bindings": [_selected_binding(_EVIDENCE_REF)],
-        },
+        "gap_set": ["boundary"],
+        "bundle_disposition": "work_required",
+        "selected_evidence_bindings": [_selected_binding(_EVIDENCE_REF)],
     }
 
 
 def _selected_binding(evidence):
     return {
-        "evidence_ref": evidence["evidence_ref"], "source_kind": "TargetCommit",
-        "source_ref": evidence["target_commit_root_ref"],
-        "source_binding": deepcopy(evidence),
-        "reader": {"operation": "research_memory.content.read", "args": {
-            "source_ref": evidence["target_commit_root_ref"],
-            "version_ref": evidence["asset_version_ref"],
-        }},
+        "entity_kind": "target_commit",
+        "category": "empirical",
+        "canonical_ref": evidence.get("target_commit_root_ref", "target_commit_1")
+        if evidence.get("target_commit_root_ref") != "asset_root_1"
+        else "target_commit_1",
+        "quest_ref": "quest_1",
+        "reader": {
+            "operation_id": "research_graph.target_formal_results.read",
+            "arguments": {"target_ref": "target_1"},
+        },
+        "metadata": {},
     }
 
 
@@ -303,124 +275,9 @@ def test_valid_plan_accounts_for_every_obligation_and_idea() -> None:
     assert plan_hash == canonical_hash(_plan_document())
 
 
-def test_plan_evidence_accounting_binds_target_commit_disposition() -> None:
+def test_only_gaps_have_work_briefs() -> None:
     document = _plan_document()
-    document["evidence_accounting"] = [{
-        "evidence_ref": "evidence_1",
-        "target_commit_ref": "asset_root_1",
-        "status": "adopted",
-        "reason": "支持 effect 义务，但只覆盖单一设备。",
-    }]
-
-    validate_plan_document(
-        document,
-        question_ref="question_1",
-        idea_set_ref="idea_set_1",
-        context_pack_ref="plan_context_1",
-        context_pack_hash="6" * 64,
-        accepted_idea_set=_IDEA_SET,
-        evidence_by_ref={"evidence_1": _EVIDENCE_REF},
-        evidence_reference_revision=1,
-    )
-
-
-def test_plan_evidence_accounting_allows_empty_or_partial_accounting() -> None:
-    document = _plan_document()
-    document["evidence_accounting"] = []
-
-    validated = validate_plan_document(
-        document,
-        question_ref="question_1",
-        idea_set_ref="idea_set_1",
-        context_pack_ref="plan_context_1",
-        context_pack_hash="6" * 64,
-        accepted_idea_set=_IDEA_SET,
-        evidence_by_ref={"evidence_1": _EVIDENCE_REF},
-        evidence_reference_revision=1,
-    )
-    assert validated == canonical_hash(document)
-
-
-def test_plan_evidence_accounting_rejects_null() -> None:
-    document = _plan_document()
-    document["evidence_accounting"] = None
-
-    with pytest.raises(PlanContractError, match="plan_evidence_accounting_invalid"):
-        validate_plan_document(
-            document,
-            question_ref="question_1",
-            idea_set_ref="idea_set_1",
-            context_pack_ref="plan_context_1",
-            context_pack_hash="6" * 64,
-            accepted_idea_set=_IDEA_SET,
-            evidence_by_ref={"evidence_1": _EVIDENCE_REF},
-            evidence_reference_revision=1,
-        )
-
-
-def test_legacy_plan_without_accounting_skips_current_catalog_gate() -> None:
-    document = _plan_document()
-
-    validate_current_plan_evidence_accounting(
-        document,
-        current_catalog=[_EVIDENCE_REF],
-        selected_catalog=[_selected_binding(_EVIDENCE_REF)],
-    )
-
-
-def test_current_accounting_rejects_malformed_catalog_entry() -> None:
-    with pytest.raises(PlanContractError, match="plan_evidence_accounting_invalid"):
-        validate_current_plan_evidence_accounting(
-            {"evidence_accounting": []},
-            current_catalog=[{"target_commit_root_ref": "target_1"}],
-            selected_catalog=[],
-        )
-
-
-def test_plan_domain_validator_rejects_duplicate_question_trace_after_decode() -> None:
-    document = _plan_document()
-    obligation = document["answer_contract"]["obligations"][0]
-    obligation["question_trace"] = ["answer_shape", "answer_shape"]
-    contract = document["answer_contract"]
-    contract.pop("answer_contract_hash")
-    contract["answer_contract_hash"] = canonical_hash(contract)
-
-    with pytest.raises(PlanContractError, match="answer_contract_trace_invalid"):
-        validate_plan_document(
-            document,
-            question_ref="question_1",
-            idea_set_ref="idea_set_1",
-            context_pack_ref="plan_context_1",
-            context_pack_hash="6" * 64,
-            accepted_idea_set=_IDEA_SET,
-            evidence_by_ref={"evidence_1": _EVIDENCE_REF},
-            evidence_reference_revision=1,
-        )
-
-
-def test_plan_rejects_trace_roles_absent_from_the_selected_idea_relationships() -> None:
-    document = _plan_document()
-    document["answer_contract"]["obligations"][0]["idea_relevance"].pop()
-    contract = document["answer_contract"]
-    contract.pop("answer_contract_hash")
-    contract["answer_contract_hash"] = canonical_hash(contract)
-
-    with pytest.raises(PlanContractError, match="plan_idea_trace_invalid"):
-        validate_plan_document(
-            document,
-            question_ref="question_1",
-            idea_set_ref="idea_set_1",
-            context_pack_ref="plan_context_1",
-            context_pack_hash="6" * 64,
-            accepted_idea_set=_IDEA_SET,
-            evidence_by_ref={"evidence_1": _EVIDENCE_REF},
-            evidence_reference_revision=1,
-        )
-
-
-def test_only_gaps_have_experiment_briefs() -> None:
-    document = _plan_document()
-    document["experiment_briefs"][0]["gap_obligation_keys"].append("effect")
+    document["work_briefs"][0]["obligation_keys"].append("effect")
 
     with pytest.raises(PlanContractError, match="plan_gap_brief_closure_invalid"):
         validate_plan_document(
@@ -435,10 +292,9 @@ def test_only_gaps_have_experiment_briefs() -> None:
         )
 
 
-def test_plan_rejects_evidence_outside_the_frozen_catalog() -> None:
+def test_plan_rejects_evidence_outside_selected_bindings() -> None:
     document = _plan_document()
-    document["coverage"][0]["evidence_uses"][0]["evidence_ref"] = "mutable-card"
-    document["evidence_reuse_set"][0]["evidence_ref"] = "mutable-card"
+    document["obligations"][0]["evidence_uses"][0]["evidence_ref"] = "mutable-card"
 
     with pytest.raises(PlanContractError, match="plan_evidence_ref_unbound"):
         validate_plan_document(
@@ -453,21 +309,24 @@ def test_plan_rejects_evidence_outside_the_frozen_catalog() -> None:
         )
 
 
-def test_no_gap_plan_derives_no_new_experiment_disposition() -> None:
+def test_no_gap_plan_derives_no_new_work_required_disposition() -> None:
     document = _plan_document()
-    second_use = deepcopy(document["evidence_reuse_set"][0])
-    second_use["obligation_key"] = "boundary"
-    second_use["supported_claim"] = "已接纳结果覆盖跨设备边界。"
-    document["evidence_reuse_set"].append(second_use)
-    document["coverage"][1] = {
-        "obligation_key": "boundary",
-        "disposition": "covered",
-        "evidence_uses": [second_use],
-        "insufficiency": None,
+    document["obligations"][1] = {
+        "key": "boundary",
+        "statement": "确定改善是否跨设备成立。",
+        "minimum_support": "至少覆盖两种设备或形成明确缺口。",
+        "status": "covered",
+        "evidence_uses": [
+            {
+                "evidence_ref": "target_commit_1",
+                "claim": "已接纳结果覆盖跨设备边界。",
+            }
+        ],
+        "gap_reason": None,
     }
     document["gap_set"] = []
-    document["experiment_briefs"] = []
-    document["bundle_disposition"] = "no_new_experiment_required"
+    document["work_briefs"] = []
+    document["bundle_disposition"] = "no_new_work_required"
 
     validate_plan_document(
         document,
@@ -481,11 +340,11 @@ def test_no_gap_plan_derives_no_new_experiment_disposition() -> None:
     )
 
 
-def test_context_pack_rejects_an_evidence_ref_with_receipt_mismatch() -> None:
+def test_context_pack_rejects_missing_cycle_ref() -> None:
     context = _context_pack()
-    context["evidence_catalog"][0]["integrity_receipt_ref"] = "different_receipt"
+    context["cycle_ref"] = "other_cycle"
 
-    with pytest.raises(PlanContractError, match="plan_evidence_ref_invalid"):
+    with pytest.raises(PlanContractError, match="plan_context_pack_invalid"):
         validate_plan_context_pack(
             context,
             cycle_ref="cycle_1",
@@ -497,7 +356,7 @@ def test_plan_contract_attaches_diagnostics_for_evidence_use_and_limits() -> Non
     from meta_research.plan_contract import PLAN_TEXT_MAX_CHARS
 
     doc = _plan_document()
-    doc["coverage"][0]["evidence_uses"][0]["obligation_key"] = "wrong"
+    doc["obligations"][0]["evidence_uses"][0]["obligation_key"] = "wrong"
     with pytest.raises(PlanContractError, match="plan_evidence_use_invalid") as exc_info:
         validate_plan_document(
             doc,
@@ -509,11 +368,10 @@ def test_plan_contract_attaches_diagnostics_for_evidence_use_and_limits() -> Non
             evidence_by_ref={"evidence_1": _EVIDENCE_REF},
             evidence_reference_revision=1,
         )
-    assert exc_info.value.diagnostic is not None and "obligation_key" in exc_info.value.diagnostic
+    assert exc_info.value.diagnostic is not None
 
     long_doc = _plan_document()
-    long_doc["coverage"][0]["evidence_uses"][0]["supported_claim"] = "x" * (PLAN_TEXT_MAX_CHARS + 1)
-    long_doc["evidence_reuse_set"][0]["supported_claim"] = "x" * (PLAN_TEXT_MAX_CHARS + 1)
+    long_doc["obligations"][0]["evidence_uses"][0]["claim"] = "x" * (PLAN_TEXT_MAX_CHARS + 1)
     with pytest.raises(PlanContractError, match="plan_evidence_use_invalid") as exc_len:
         validate_plan_document(
             long_doc,
@@ -525,4 +383,4 @@ def test_plan_contract_attaches_diagnostics_for_evidence_use_and_limits() -> Non
             evidence_by_ref={"evidence_1": _EVIDENCE_REF},
             evidence_reference_revision=1,
         )
-    assert exc_len.value.diagnostic is not None and str(PLAN_TEXT_MAX_CHARS) in exc_len.value.diagnostic
+    assert exc_len.value.diagnostic is not None

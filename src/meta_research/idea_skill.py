@@ -1461,8 +1461,10 @@ class CodexIdeaSkillAdapter:
         directory = self._workspace / "provider-operations" / canonical_hash({"job_ref": job_ref}) / operation_name
         if (directory / "invocation.json").exists():
             return prompt, cut.binding
-        prior, _ = self._prior_native_inputs(native_session_ref, run_ref=run_ref,
+        prior, ordered = self._prior_native_inputs(native_session_ref, run_ref=run_ref,
             root_session_ref=root_session_ref, exclude_directory=directory)
+        if ordered:
+            prior = tuple(reversed(prior))
         if native_session_ref is not None:
             try:
                 prior += native_human_input_history(self._workspace, native_session_ref, exclude_directory=directory)
@@ -1489,9 +1491,12 @@ class CodexIdeaSkillAdapter:
                     delivered_goal = req_material.get("quest_goal_revision") if isinstance(req_material, dict) else None
                     if delivered_goal is None and isinstance(view, dict):
                         sections = view.get("sections")
-                        rc = sections.get("research_context") if isinstance(sections, dict) else None
-                        if isinstance(rc, dict):
-                            delivered_goal = rc.get("quest_goal_revision")
+                        if isinstance(sections, dict):
+                            delivered_goal = sections.get("quest_goal_revision")
+                            if delivered_goal is None:
+                                rc = sections.get("research_context")
+                                if isinstance(rc, dict):
+                                    delivered_goal = rc.get("quest_goal_revision")
                     direction_goal = cut.direction_cut.get("goal")
                     goal_matches = (
                         isinstance(delivered_goal, dict)
@@ -1516,12 +1521,17 @@ class CodexIdeaSkillAdapter:
                         )
                     )
                     conditions_match = (
-                        cut_conditions is None
-                        or cut_conditions == {}
+                        cut_conditions in (None, {}, [])
                         or cut_conditions == delivered_conditions
                     )
                     if goal_matches and conditions_match:
                         effective_include_direction = False
+                    elif goal_matches and not conditions_match:
+                        effective_include_direction = False
+                        prompt = prompt + "\ncurrent_conditions=" + canonical_json({
+                            "goal_revision_ref": delivered_goal.get("goal_revision_ref"),
+                            "conditions": cut_conditions,
+                        })
                     break
         return prompt + guidance_prompt(cut, resident=resident, include_body=include_body,
                                         include_direction=effective_include_direction, previous_prompts=prior), cut.binding
@@ -2278,23 +2288,22 @@ class CodexIdeaSkillAdapter:
         )
         primary_prompt = (
             stage_position_prompt(request, "idea") + stage_replacement_prompt(request) + STAGE_CONTEXT_DELIVERY_GUIDANCE +
-            "你是 Idea 主 Agent。完成独立审阅与修订后，只在最终答复中返回 {\"outcome\": ...}，"
-            "其中 outcome 是完整 IdeaSet 或 NoViableCandidate（outcome.kind 写结果种类，"
-            "outcome.payload 写其余字段；仍有值得 Plan 推进的候选时交回 IdeaSet，均不可行时交回 NoViableCandidate）。"
+            "你是 Idea 主 Agent。完成独立审阅与修订后，只在最终答复中返回单层平铺 JSON 对象："
+            "{kind, candidates, recommendation, no_viable, notes}。"
+            "当 kind=\"IdeaSet\" 时填写非空 candidates 数组（每项 {key, direction, rationale, unknowns, evidence_refs}）、"
+            "可选 recommendation（字符串或 null）与 no_viable=null；"
+            "当 kind=\"NoViableCandidate\" 时填写 candidates=null、recommendation=null 与 "
+            "no_viable={summary, considered:[{approach, why_unviable}], overturn_conditions, evidence_refs}。"
             "不得创建 Question、Plan、Run、receipt、selected Idea 或 StageCommit；需要检索材料时按需通过 "
-            "RG 六入口（research_graph.questions.page / question_history.read / question_relations.read / "
-            "baselines.page / datasets.page / environments.page / literature.page 与 human_interaction.read）、"
-            "research_memory.stage_context.read / research_memory.research_notes.read / "
-            "research_memory.creation_basis.read / research_memory.assets.page / research_memory.content.read 读取，"
-            "并在 evidence_boundary.accepted_evidence_refs 中仅引用本 Quest 的精确 asset_version_... refs（合计最多100，其余来源写入 supported/inferred 正文）。"
+            "research_graph.* / research_memory.* / human_interaction.read 读取，"
+            "并在 evidence_refs 中仅引用本 Quest 已接受的精确引用（合计最多100，可为空数组 []）。"
             f"{lineage}{provider_correction}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"question_ref={request.question_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"context_pack_hash={request.context_pack_hash}\n"
             + goal_guidance + "\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
-            f"provider_context_view={stage_context_json('idea', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, extra_required_material=({'creation_understanding': request.creation_understanding} if request.creation_understanding is not None else None), rg_overview=request.rg_overview)}"
+            f"provider_context_view={stage_context_json('idea', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "idea") +
             "继续当前原生会话的 Idea 工作。处理本次反馈，交回完整候选。\n"
@@ -2332,9 +2341,12 @@ class CodexIdeaSkillAdapter:
         # Child/tool trace is diagnostic provenance, not part of the Idea
         # artifact contract.  A sealed, structurally valid draft must remain
         # usable even when the Harness omits or reshapes collaboration events.
-        outcome = primary_output.get("outcome")
-        if (not isinstance(outcome, dict) or set(outcome) != {"kind", "payload"}
-                or not isinstance(outcome["payload"], dict) or "kind" in outcome["payload"]):
+        if (
+            not isinstance(primary_output, dict)
+            or _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
+            or set(primary_output) != {"kind", "candidates", "recommendation", "no_viable", "notes"}
+            or primary_output.get("kind") not in {"IdeaSet", "NoViableCandidate"}
+        ):
             is_decode_failure = (
                 isinstance(primary_output, dict)
                 and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
@@ -2345,19 +2357,19 @@ class CodexIdeaSkillAdapter:
                 native_session_ref=primary_session,
                 failure_code="idea_primary_result_contract_invalid",
                 detail_code="codex_outcome_invalid",
-                detail_path=None if is_decode_failure else "$.outcome",
+                detail_path=None if is_decode_failure else "$",
                 diagnostic=(
                     None
                     if is_decode_failure
-                    else "$.outcome must be {\"kind\": \"IdeaSet\" | \"NoViableCandidate\", \"payload\": {...}} without nested 'kind' in payload."
+                    else "Result must be a flat object with exact keys {kind, candidates, recommendation, no_viable, notes}."
                 ),
                 rejected_candidate=primary_output,
             )
-        payload = dict(outcome["payload"])
-        payload.setdefault("question_ref", request.question_ref)
-        payload.setdefault("context_pack_ref", request.context_pack_ref)
+        draft_payload = dict(primary_output)
+        draft_payload["question_ref"] = request.question_ref
+        draft_payload["context_pack_ref"] = request.context_pack_ref
         return IdeaSkillDraft(
-            draft={"kind": outcome["kind"], **payload},
+            draft=draft_payload,
             primary_session_ref=primary_session,
             adapter_kind="codex_cli",
         )
@@ -3895,99 +3907,75 @@ def _idea_skill_instructions(*, binding_identity_root: str | None = None) -> str
 
 def _outcome_schema(question_ref: str = "", context_pack_ref: str = "") -> dict[str, object]:
     del question_ref, context_pack_ref
-    evidence = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "accepted_evidence_refs": {"type": "array", "items": {"type": "string"}},
-            "supported": {"type": "string", "minLength": 1},
-            "inferred": {"type": "string", "minLength": 1},
-            "unknown": {"type": "string", "minLength": 1},
-        },
-        "required": ["accepted_evidence_refs", "supported", "inferred", "unknown"],
-    }
     candidate = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "candidate_key": {"type": "string", "minLength": 1},
+            "key": {"type": "string", "minLength": 1},
             "direction": {"type": "string", "minLength": 1},
             "rationale": {"type": "string", "minLength": 1},
-            "evidence_boundary": evidence,
+            "unknowns": {"type": "string"},
+            "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
         },
-        "required": ["candidate_key", "direction", "rationale", "evidence_boundary"],
+        "required": ["key", "direction", "rationale", "unknowns", "evidence_refs"],
     }
-    base = {
-        "notes": {"type": "string"},
+    no_viable = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "summary": {"type": "string", "minLength": 1},
+            "considered": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "approach": {"type": "string", "minLength": 1},
+                        "why_unviable": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["approach", "why_unviable"],
+                },
+            },
+            "overturn_conditions": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        },
+        "required": ["summary", "considered", "overturn_conditions", "evidence_refs"],
     }
     return {
-        "anyOf": [
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "kind": {"const": "IdeaSet"},
-                    **base,
-                    "candidates": {"type": "array", "minItems": 1, "items": candidate},
-                    "recommendation": {
-                        "anyOf": [
-                            {"type": "null"},
-                            {"type": "string", "minLength": 1},
-                        ]
-                    },
-                },
-                "required": ["kind", "candidates", "recommendation", "notes"],
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"type": "string", "enum": ["IdeaSet", "NoViableCandidate"]},
+            "candidates": {
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "array", "minItems": 1, "items": candidate},
+                ]
             },
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "kind": {"const": "NoViableCandidate"},
-                    **base,
-                    "exploration_scope": {"type": "string", "minLength": 1},
-                    "candidate_families_considered": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "properties": {
-                                "family": {"type": "string", "minLength": 1},
-                                "why_not_viable": {"type": "string", "minLength": 1},
-                                "evidence_refs": {"type": "array", "items": {"type": "string"}},
-                            },
-                            "required": ["family", "why_not_viable", "evidence_refs"],
-                        },
-                    },
-                    "evidence_boundary": evidence,
-                    "overturn_conditions": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                    "why_plan_cannot_proceed": {"type": "string", "minLength": 1},
-                },
-                "required": ["kind", "exploration_scope", "candidate_families_considered", "evidence_boundary", "overturn_conditions", "why_plan_cannot_proceed", "notes"],
+            "recommendation": {
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "string", "minLength": 1},
+                ]
             },
-        ]
+            "no_viable": {
+                "anyOf": [
+                    {"type": "null"},
+                    no_viable,
+                ]
+            },
+            "notes": {"type": "string"},
+        },
+        "required": ["kind", "candidates", "recommendation", "no_viable", "notes"],
     }
 
 
 def _outcome_envelope_schema(
     question_ref: str, context_pack_ref: str
 ) -> dict[str, object]:
-    # Both variants begin with the same decision field even when the provider
-    # sorts property names. Route-specific fields follow that decision.
-    tagged = []
-    for variant in _outcome_schema(question_ref, context_pack_ref)["anyOf"]:
-        fields = dict(variant["properties"])
-        kind = fields.pop("kind")
-        payload = {**variant, "properties": fields,
-                   "required": [key for key in variant["required"] if key != "kind"]}
-        tagged.append({"type": "object", "additionalProperties": False,
-                       "properties": {"kind": kind, "payload": payload},
-                       "required": ["kind", "payload"]})
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "outcome": {"anyOf": tagged},
-        },
-        "required": ["outcome"],
-    }
+    return _outcome_schema(question_ref, context_pack_ref)

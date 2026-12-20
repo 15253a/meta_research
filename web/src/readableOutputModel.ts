@@ -295,8 +295,8 @@ export function publicMessageContent(text: string): {
   if (Array.isArray(value.candidates) && value.candidates.length > 0) {
     parts.push(`包含 ${value.candidates.length} 项候选方向/任务。`);
   }
-  if (Array.isArray(value.experiment_briefs) && value.experiment_briefs.length > 0) {
-    parts.push(`包含 ${value.experiment_briefs.length} 项对照实验设计。`);
+  if (Array.isArray(value.work_briefs) && value.work_briefs.length > 0) {
+    parts.push(`包含 ${value.work_briefs.length} 项工作任务设计。`);
   }
   if (Array.isArray(value.formal_runs) && value.formal_runs.length > 0) {
     parts.push(`记录了 ${value.formal_runs.length} 组正式运行结果。`);

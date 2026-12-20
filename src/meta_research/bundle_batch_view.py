@@ -16,7 +16,7 @@ _SEMANTIC_FIELDS = frozenset({
 
 
 def _brief_plan_bindings(plan, completion):
-    briefs = plan.get("experiment_briefs")
+    briefs = plan.get("work_briefs")
     experiments = completion.get("experiments")
     if not isinstance(briefs, list) or not isinstance(experiments, list):
         return None
@@ -38,14 +38,25 @@ def _brief_plan_bindings(plan, completion):
     for brief in briefs:
         if not isinstance(brief, dict):
             return None
-        key = brief.get("experiment_key")
+        key = brief.get("key")
         if (not isinstance(key, str) or key in seen
-                or not _SEMANTIC_FIELDS.issubset(brief)
-                or semantics.get(key) != {name: brief[name] for name in _SEMANTIC_FIELDS}):
+                or "goal" not in brief or "design_and_constraints" not in brief):
+            return None
+        projected = {
+            "experiment_key": key,
+            "goal": brief["goal"],
+            "characteristics": brief["design_and_constraints"],
+            "boundary_constraints": brief["design_and_constraints"],
+            "semantic_delta": brief["design_and_constraints"],
+        }
+        if semantics.get(key) != projected:
             return None
         seen.add(key)
-        bindings.append({name: value for name, value in brief.items()
-                         if name == "experiment_key" or name not in _SEMANTIC_FIELDS})
+        bindings.append({
+            "experiment_key": key,
+            "obligation_keys": deepcopy(brief.get("obligation_keys", [])),
+            "idea_refs": deepcopy(brief.get("idea_refs", [])),
+        })
     return bindings if seen == set(semantics) else None
 
 
@@ -301,14 +312,23 @@ def render_delta_batch_reading_context(request, prompt_context, *, verified_plan
         indexes[field] = index
         if baseline is not None:
             indexes[field + "_removed_refs"] = sorted({item[key] for item in previous} - current_refs)
-    coverage = request.plan_document.get("coverage", [])
-    briefs = request.plan_document.get("experiment_briefs", [])
+    obligations = request.plan_document.get("obligations", [])
+    briefs = request.plan_document.get("work_briefs", [])
     view["responsibility_index"] = {
         "completion_contract_hash": canonical_hash(completion),
-        "coverage": [{"obligation_key": item.get("obligation_key"), "disposition": item.get("disposition"),
-                      "experiment_keys": [brief["experiment_key"] for brief in briefs
-                          if item.get("obligation_key") in brief.get("gap_obligation_keys", [])]}
-                     for item in coverage if isinstance(item, dict)],
+        "coverage": [
+            {
+                "obligation_key": item.get("key"),
+                "disposition": item.get("status"),
+                "experiment_keys": [
+                    brief["key"]
+                    for brief in briefs
+                    if isinstance(brief, dict) and item.get("key") in brief.get("obligation_keys", [])
+                ],
+            }
+            for item in obligations
+            if isinstance(item, dict)
+        ],
         "gap_keys": deepcopy(request.plan_document.get("gap_set", [])),
         "experiments": [{"experiment_key": deepcopy(item["brief"]["experiment_key"])}
             for item in completion["experiments"]],

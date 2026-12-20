@@ -100,16 +100,17 @@ from meta_research.idea_contract import (
     MAX_IDEA_CONTEXT_EVIDENCE_REFS,
     material_text,
     validate_idea_content,
+    idea_used_evidence_ref_paths,
     idea_used_evidence_refs,
     IDEA_CONTEXT_PACK_SCHEMA_V4_REF,
     validate_idea_context_pack,
 )
 from meta_research.plan_contract import (
     MAX_PLAN_EVIDENCE_REFS,
-    _evidence_target_commit_ref,
-    selected_plan_evidence_catalog,
     PlanContractError,
-    validate_current_plan_evidence_accounting,
+    plan_cited_evidence_ref_paths,
+    plan_evidence_uses,
+    selected_plan_evidence_catalog,
     validate_plan_context_pack,
     validate_plan_document,
 )
@@ -504,7 +505,7 @@ class AcceptedPlanContent(Protocol):
     content_ref: str
     payload_hash: str
     plan_document_hash: str
-    answer_contract_hash: str
+    answer_contract_hash: str | None
     reviewed_draft_hash: str
     review_hash: str
     plan_document: dict[str, object]
@@ -664,7 +665,7 @@ class FormalPlanDecision:
     decision: str
     formal_plan_ref: str | None
     plan_document_hash: str
-    answer_contract_hash: str
+    answer_contract_hash: str | None
     bundle_disposition: str
     reason_code: str | None
     feedback: tuple[str, ...]
@@ -1768,6 +1769,8 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
         question_content: dict[str, object],
         content: AcceptedIdeaContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> IdeaOutcomeDecision: ...
 
     def query_stage_decision_display(
@@ -1877,6 +1880,8 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
         question_content: dict[str, object],
         content: AcceptedPlanContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> FormalPlanDecision: ...
 
     def query_formal_plan_decision(
@@ -3397,8 +3402,7 @@ class SQLiteResearchGraphReceiptVerifier:
         quest_ref: str,
         accepted_formal_plan: AcceptedFormalPlanBinding,
     ) -> tuple[EvidenceReuseLeaf, ...]:
-        """Rebuild an accepted Plan's evidence leaves from its frozen request."""
-
+        """Rebuild an accepted Plan's unified evidence leaves from its accepted bindings."""
         if self._stage_request_verifier is None:
             raise OwnerConflict("stage_request_verifier_unavailable")
         self.verify_accepted_formal_plan_binding(accepted_formal_plan)
@@ -3413,100 +3417,59 @@ class SQLiteResearchGraphReceiptVerifier:
             ).first()
         if decision is None or decision.quest_ref != quest_ref:
             raise OwnerConflict("plan_evidence_reuse_lineage_invalid")
-        verified_request = (
-            self._stage_request_verifier.query_verified_plan_stage_request(
-                request_ref=str(decision.request_ref),
-                context_pack_ref=str(decision.context_pack_ref),
-            )
-        )
-        context_pack = verified_request.context_pack
-        evidence_catalog = context_pack.get("evidence_catalog")
-        reference_revision = context_pack.get("evidence_reference_revision")
-        evidence_reuse_set = accepted_formal_plan.plan_document.get(
-            "evidence_reuse_set"
-        )
-        if (
-            verified_request.accepted_question.quest_ref != quest_ref
-            or not isinstance(evidence_catalog, list)
-            or not isinstance(reference_revision, int)
-            or isinstance(reference_revision, bool)
-            or not isinstance(evidence_reuse_set, list)
-            or not all(isinstance(item, dict) for item in evidence_reuse_set)
-        ):
-            raise OwnerConflict("plan_evidence_reuse_lineage_invalid")
-        authority = self._target_commit_evidence_authority
-        if authority is None:
-            if evidence_reuse_set:
-                raise OwnerConflict(
-                    "target_commit_evidence_authority_unavailable"
-                )
-            return ()
-        resolver = getattr(
-            authority, "resolve_plan_evidence_reuse_leaves", None
-        )
-        if not callable(resolver):
-            if evidence_reuse_set:
-                raise OwnerConflict(
-                    "target_commit_evidence_reuse_resolver_unavailable"
-                )
+        evidence_uses = plan_evidence_uses(accepted_formal_plan.plan_document)
+        if not evidence_uses:
             return ()
         try:
-            evidence_catalog = selected_plan_evidence_catalog(
-                accepted_formal_plan.plan_document, evidence_catalog
+            selected_catalog = selected_plan_evidence_catalog(
+                accepted_formal_plan.plan_document
             )
         except PlanContractError as error:
             raise OwnerConflict(str(error)) from error
-        reference_revision = len(evidence_catalog)
-        leaves = resolver(
-            quest_ref=quest_ref,
-            evidence_catalog=evidence_catalog,
-            expected_reference_revision=reference_revision,
-            evidence_reuse_set=evidence_reuse_set,
-        )
-        if (
-            not isinstance(leaves, tuple)
-            or not all(type(leaf) is EvidenceReuseLeaf for leaf in leaves)
-            or len({leaf.evidence_item_ref for leaf in leaves}) != len(leaves)
-            or {leaf.evidence_ref for leaf in leaves}
-            != {
-                cast(str, item["evidence_ref"])
-                for item in evidence_reuse_set
-            }
-            or any(
-                sum(
-                    leaf.evidence_ref == evidence_ref
-                    and leaf.role in {"MetricResult", "WorkProduct", "HumanInput", "ScientificOutcome", "AssetVersion", "LiteratureSnapshot"}
-                    for leaf in leaves
-                )
-                != 1
-                for evidence_ref in {
-                    cast(str, item["evidence_ref"])
-                    for item in evidence_reuse_set
-                }
-            )
-        ):
-            raise OwnerConflict("plan_evidence_reuse_closure_invalid")
-        role_order = {
-            "MetricResult": 0,
-            "WorkProduct": 1,
-            "HumanInput": 2,
-            "ScientificOutcome": 6,
-            "AssetVersion": 7,
-            "LiteratureSnapshot": 8,
-            "CheckpointArtifact": 3,
-            "LogAsset": 4,
-            "AnalysisAsset": 5,
+        uses_by_ref: dict[str, list[dict[str, object]]] = {}
+        for use in evidence_uses:
+            ref = use.get("evidence_ref")
+            if isinstance(ref, str) and ref:
+                uses_by_ref.setdefault(ref, []).append(use)
+        catalog_by_ref = {
+            cast(str, entry["canonical_ref"]): entry for entry in selected_catalog
         }
-        return tuple(
-            sorted(
-                leaves,
-                key=lambda leaf: (
-                    leaf.evidence_ref,
-                    role_order[leaf.role],
-                    leaf.evidence_item_ref,
-                ),
+        leaves: list[EvidenceReuseLeaf] = []
+        for evidence_ref in sorted(uses_by_ref):
+            entry = catalog_by_ref.get(evidence_ref)
+            if entry is None:
+                raise OwnerConflict("plan_evidence_reuse_closure_invalid")
+            entity_kind = cast(str, entry["entity_kind"])
+            leaves.append(
+                EvidenceReuseLeaf(
+                    evidence_ref=evidence_ref,
+                    role=entity_kind,
+                    evidence_item_ref=evidence_ref,
+                    source_role_ref=None,
+                    source_variant_run_ref=None,
+                    source_evaluation_attempt_ref=None,
+                    source_subject_kind=entity_kind,
+                    source_subject_ref=evidence_ref,
+                    target_commit_ref=None,
+                    asset_version_ref=evidence_ref if entity_kind == "asset_version" else None,
+                    evidence_catalog_entry_hash=canonical_hash(entry),
+                    evidence_use_hashes=tuple(
+                        canonical_hash(use) for use in uses_by_ref[evidence_ref]
+                    ),
+                    evidence_asset_receipt=None,
+                    evidence_role_receipt=None,
+                    formal_measurement_acceptance_receipt=None,
+                    target_commit_acceptance_receipt=None,
+                    source_binding={
+                        "kind": entity_kind,
+                        "ref": evidence_ref,
+                        "source_subject_ref": evidence_ref,
+                        "reader": entry["reader"],
+                        "metadata": entry["metadata"],
+                    },
+                )
             )
-        )
+        return tuple(leaves)
 
     def resolve_reasoning_target_evidence_leaves(
         self,
@@ -4877,13 +4840,14 @@ class SQLiteResearchGraphReceiptVerifier:
                 quest_ref=accepted_question.quest_ref,
                 version_refs=tuple(sorted(verified_evidence_refs)),
                 context_schema_ref=verified_request.context_pack.get("schema_ref"),
+                require_visible_materials=(row.decision != "accepted"),
             )
         except OwnerConflict as error:
             # Read the signed rejection without requiring its rejected source
             # to become valid. Content, execution and receipt checks still apply.
             if not (
                 row.decision == "rejected"
-                and row.reason_code == "asset_quest_scope_invalid"
+                and row.reason_code in {"reference.invalid", "asset_quest_scope_invalid"}
                 and error.code == row.reason_code
             ):
                 raise
@@ -6872,7 +6836,7 @@ class SQLiteResearchGraphReceiptVerifier:
         if (
             stage == "bundle"
             and disposition == "skipped"
-            and basis_kind == "formal_plan_no_new_experiment_required"
+            and basis_kind == "formal_plan_no_new_work_required"
         ):
             with self._database.read() as connection:
                 row = connection.execute(
@@ -6886,7 +6850,7 @@ class SQLiteResearchGraphReceiptVerifier:
                 row.quest_ref != quest_ref
                 or row.question_ref != question_ref
                 or row.decision != "accepted"
-                or row.bundle_disposition != "no_new_experiment_required"
+                or row.bundle_disposition != "no_new_work_required"
             ):
                 raise OwnerConflict("stage_commit_basis_invalid")
             self.verify_formal_plan_decision(
@@ -6902,10 +6866,17 @@ class SQLiteResearchGraphReceiptVerifier:
         # evidence that both Idea outcome forms are exhausted.
         raise OwnerConflict("stage_commit_basis_invalid")
 
-    def verify_idea_outcome_evidence_refs(self, *, quest_ref, version_refs, context_schema_ref):
-        # V4's discovery page is not an allowlist. Existing Quest material and
-        # committed Target artifacts retain their exact source without needing
-        # an additional evidence role. Older frozen contracts stay unchanged.
+    def verify_idea_outcome_evidence_refs(
+        self,
+        *,
+        quest_ref,
+        version_refs,
+        context_schema_ref,
+        require_visible_materials: bool = True,
+    ):
+        # V4 uses the unified Quest-scoped evidence resolver (empirical outcomes,
+        # literature, human inputs & mounted materials) instead of assuming every
+        # reference is an asset_version_*. Older frozen contracts stay unchanged.
         if context_schema_ref != IDEA_CONTEXT_PACK_SCHEMA_V4_REF:
             return self.verify_evidence_refs(quest_ref=quest_ref, version_refs=version_refs)
         if tuple(sorted(set(version_refs))) != version_refs or len(version_refs) > 100:
@@ -6915,13 +6886,31 @@ class SQLiteResearchGraphReceiptVerifier:
         verifier = self._asset_quest_scope_verifier
         if verifier is None:
             raise OwnerConflict("asset_quest_scope_verifier_unavailable")
+        from meta_research.errors import ContractViolation
+        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+
+        rm = getattr(verifier, "_quest_goal_research_memory", None)
         with self._database.read_snapshot():
-            for version_ref in version_refs:
-                binding = verifier.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
-                self._asset_verifier.verify_asset_receipt(
-                    asset_ref=binding.asset_ref, version_ref=version_ref,
-                    content_hash=binding.content_hash, manifest_hash=binding.manifest_hash,
-                    receipt=binding.receipt)
+            for ref in version_refs:
+                try:
+                    resolved = resolve_quest_evidence_ref(
+                        quest_ref,
+                        ref,
+                        research_graph=verifier,
+                        research_memory=rm,
+                        require_visible_materials=require_visible_materials,
+                    )
+                except ContractViolation as error:
+                    raise OwnerConflict("reference.invalid") from error
+                if resolved.entity_kind == "asset_version":
+                    binding = verifier.verify_asset_quest_scope(ref, quest_ref=quest_ref)
+                    self._asset_verifier.verify_asset_receipt(
+                        asset_ref=binding.asset_ref,
+                        version_ref=ref,
+                        content_hash=binding.content_hash,
+                        manifest_hash=binding.manifest_hash,
+                        receipt=binding.receipt,
+                    )
 
     def _verify_selected_evidence_refs(self, *, quest_ref, version_refs):
         if not version_refs:
@@ -12922,6 +12911,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         question_content: dict[str, object],
         content: AcceptedIdeaContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> IdeaOutcomeDecision:
         if (
             self._idea_content_verifier is None
@@ -12994,27 +12985,35 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             or validated_review_hash != content.review_hash
         ):
             raise OwnerConflict("idea_outcome_content_hash_invalid")
-        try:
-            self._receipt_verifier.verify_idea_outcome_evidence_refs(
-                quest_ref=accepted_question.quest_ref,
-                version_refs=tuple(sorted(verified_evidence_refs)),
-                context_schema_ref=verified_request.context_pack.get("schema_ref"),
-            )
-        except OwnerConflict as error:
-            # A candidate's unresolved/foreign source is correctable by the
-            # existing Idea rejection path, not by retrying its sealed content.
-            if error.code != "asset_quest_scope_invalid":
-                raise
+        from meta_research.errors import ContractViolation, ValidationIssueCollector
+        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+
+        ref_collector = ValidationIssueCollector()
+        rm = research_memory if research_memory is not None else self._quest_goal_research_memory
+        for ref, ref_path in idea_used_evidence_ref_paths(content.outcome):
+            try:
+                resolve_quest_evidence_ref(
+                    accepted_question.quest_ref,
+                    ref,
+                    research_graph=self,
+                    research_memory=rm,
+                    human_collaboration=human_collaboration,
+                    path=ref_path,
+                )
+            except ContractViolation as error:
+                if error.issues:
+                    ref_collector.extend(error.issues)
+                else:
+                    ref_collector.add(
+                        error.code,
+                        path=error.path or ref_path,
+                        expected=error.expected,
+                        message=error.message or "Evidence reference is not valid or not accessible in this Quest.",
+                    )
+        if ref_collector.issues:
             decision = "rejected"
-            reason_code = error.code
-            feedback = (
-                "One or more Idea evidence references do not resolve to an "
-                "exact accepted asset version in this Quest. Discover and read "
-                "the cited sources, then copy the exact asset version reference "
-                "returned by the tools into accepted_evidence_refs or "
-                "candidate_families_considered[].evidence_refs. Do not guess "
-                "or reconstruct identifiers, or use another Quest's assets.",
-            )
+            reason_code = "reference.invalid"
+            feedback = (canonical_json(ref_collector.as_stage_rejection(max_items=8)),)
         else:
             decision, reason_code, feedback = _evaluate_idea_outcome(
                 question_content, content.outcome
@@ -13232,6 +13231,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         question_content: dict[str, object],
         content: AcceptedPlanContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> FormalPlanDecision:
         if (
             self._plan_content_verifier is None
@@ -13299,27 +13300,18 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             != verified_request.context_pack_hash
         ):
             raise OwnerConflict("formal_plan_request_lineage_invalid")
-        accounting_rejection: str | None = None
-        accounting_diagnostic: str | None = None
         try:
             evidence_by_ref = validate_plan_context_pack(
                 verified_request.context_pack,
                 cycle_ref=verified_request.cycle_ref,
                 accepted_question_binding=accepted_question.as_dict(),
             )
-            evidence_catalog = verified_request.context_pack.get("evidence_catalog")
             evidence_revision = verified_request.context_pack.get(
                 "evidence_reference_revision"
             )
-            if (
-                not isinstance(evidence_catalog, list)
-                or not isinstance(evidence_revision, int)
-                or isinstance(evidence_revision, bool)
-            ):
+            if not isinstance(evidence_revision, int) or isinstance(evidence_revision, bool):
                 raise PlanContractError("plan_evidence_catalog_invalid")
-            selected_catalog = selected_plan_evidence_catalog(
-                content.plan_document, evidence_catalog
-            )
+            selected_catalog = selected_plan_evidence_catalog(content.plan_document)
             validated_plan_hash = validate_plan_document(
                 content.plan_document,
                 question_ref=accepted_question.question_ref,
@@ -13330,117 +13322,68 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 evidence_by_ref=evidence_by_ref,
                 evidence_reference_revision=evidence_revision,
             )
-            if "evidence_accounting" in content.plan_document:
-                known_refs = {
-                    tc
-                    for item in selected_catalog
-                    if isinstance(item, dict)
-                    and (tc := _evidence_target_commit_ref(item)) is not None
-                }
-                raw_accounting = content.plan_document.get("evidence_accounting")
-                extra_refs = (
-                    tuple(
-                        dict.fromkeys(
-                            entry["target_commit_ref"]
-                            for entry in raw_accounting[:MAX_PLAN_EVIDENCE_REFS]
-                            if isinstance(entry, dict)
-                            and isinstance(entry.get("target_commit_ref"), str)
-                            and entry["target_commit_ref"].strip()
-                            and entry["target_commit_ref"] not in known_refs
-                        )
-                    )
-                    if isinstance(raw_accounting, list)
-                    else ()
-                )
-                additional_catalog = (
-                    self._query_quest_plan_evidence_catalog_for_refs(
-                        quest_ref=accepted_question.quest_ref,
-                        target_commit_refs=extra_refs,
-                    )
-                    if extra_refs
-                    else []
-                )
-                try:
-                    validate_current_plan_evidence_accounting(
-                        content.plan_document,
-                        current_catalog=[],
-                        selected_catalog=selected_catalog,
-                        additional_known_catalog=additional_catalog,
-                    )
-                except PlanContractError as error:
-                    accounting_rejection = str(error)
-                    accounting_diagnostic = error.diagnostic
         except PlanContractError as error:
             raise OwnerConflict(str(error)) from error
-        answer_contract = content.plan_document.get("answer_contract")
-        if (
-            validated_plan_hash != content.plan_document_hash
-            or not isinstance(answer_contract, dict)
-            or answer_contract.get("answer_contract_hash")
-            != content.answer_contract_hash
-        ):
+        if validated_plan_hash != content.plan_document_hash:
             raise OwnerConflict("formal_plan_content_hash_invalid")
-        try:
-            self._receipt_verifier.verify_plan_evidence_catalog(
-                quest_ref=accepted_question.quest_ref,
-                evidence_catalog=selected_catalog,
-                expected_reference_revision=len(selected_catalog),
-                require_current=True,
-                require_complete=False,
-                selected_evidence_refs=_selected_plan_evidence_refs(content.plan_document),
-            )
-        except OwnerConflict as error:
-            # An unresolvable candidate reference needs correction by the Plan
-            # Session, not repeated acceptance of the same sealed document.
-            # Receipt, lineage and infrastructure failures still fail closed.
-            if error.code not in {"plan_evidence_source_invalid", "plan_evidence_catalog_invalid"}:
-                raise
-            decision = "rejected"
-            reason_code = error.code
-            feedback = (
-                "Selected evidence does not resolve to an exact accepted source "
-                "of the declared kind in this Quest. Discover and read the source, "
-                "then correct its evidence_ref in selected_evidence_bindings. For "
-                "LiteratureSnapshot, use the actual literature_snapshot_ref "
-                "returned by the literature tools as evidence_ref; a DOI or "
-                "citation_key locates a paper within that snapshot and belongs "
-                "in the supported claim or notes, not in evidence_ref. "
-                "Papers from the same snapshot share one source binding.",
-            )
-        else:
-            if accounting_rejection is not None:
-                decision = "rejected"
-                reason_code = accounting_rejection
-                if accounting_rejection == "plan_evidence_accounting_incomplete":
-                    feedback_items = [
-                        "evidence_accounting has an incomplete TargetCommit entry. "
-                        "Adopted TargetCommits belong in selected_evidence_bindings; "
-                        "for un-adopted TargetCommits you choose to record in "
-                        "evidence_accounting, supply {evidence_ref, status "
-                        "(considered|deferred|not_used), reason}."
-                    ]
-                else:
-                    feedback_items = [
-                        "evidence_accounting contains an invalid, unknown, duplicate, "
-                        "or non-TargetCommit entry. Adopted TargetCommits belong in "
-                        "selected_evidence_bindings; optional evidence_accounting "
-                        "entries only accept TargetCommit evidence_ref values with "
-                        "status in (considered, deferred, not_used) and reason."
-                    ]
-                if accounting_diagnostic:
-                    feedback_items.append(accounting_diagnostic)
-                feedback = tuple(feedback_items)
-            else:
-                decision, reason_code, feedback = _evaluate_formal_plan(
-                    question_content,
-                    content.plan_document,
+
+        from meta_research.errors import ContractViolation, ValidationIssueCollector
+        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+        from meta_research.plan_evidence_assembly import sanitize_resolved_evidence_binding
+
+        ref_collector = ValidationIssueCollector()
+        resolved_bindings: list[dict[str, object]] = []
+        seen_canonical: set[str] = set()
+        rm = research_memory if research_memory is not None else self._quest_goal_research_memory
+        for ref, ref_path in plan_cited_evidence_ref_paths(content.plan_document):
+            try:
+                resolved = resolve_quest_evidence_ref(
+                    accepted_question.quest_ref,
+                    ref,
+                    research_graph=self,
+                    research_memory=rm,
+                    human_collaboration=human_collaboration,
+                    path=ref_path,
                 )
+            except ContractViolation as error:
+                if error.issues:
+                    ref_collector.extend(error.issues)
+                else:
+                    ref_collector.add(
+                        error.code,
+                        path=error.path or ref_path,
+                        expected=error.expected,
+                        message=error.message or "Evidence reference is not valid or not accessible in this Quest.",
+                    )
+                continue
+            if resolved.canonical_ref not in seen_canonical:
+                seen_canonical.add(resolved.canonical_ref)
+                resolved_bindings.append(sanitize_resolved_evidence_binding(resolved))
+
+        if ref_collector.issues:
+            decision = "rejected"
+            reason_code = "reference.invalid"
+            feedback = (canonical_json(ref_collector.as_stage_rejection(max_items=8)),)
+        elif resolved_bindings != selected_catalog:
+            ref_collector.add(
+                "reference.invalid",
+                path="$.selected_evidence_bindings",
+                message="selected_evidence_bindings does not match the Quest-verified cited evidence references.",
+            )
+            decision = "rejected"
+            reason_code = "reference.invalid"
+            feedback = (canonical_json(ref_collector.as_stage_rejection(max_items=8)),)
+        else:
+            decision, reason_code, feedback = _evaluate_formal_plan(
+                question_content,
+                content.plan_document,
+            )
         feedback_json = canonical_json(list(feedback))
         feedback_hash = canonical_hash(list(feedback))
         bundle_disposition = content.plan_document.get("bundle_disposition")
         if bundle_disposition not in {
-            "experiments_required",
-            "no_new_experiment_required",
+            "work_required",
+            "no_new_work_required",
         }:
             raise OwnerConflict("formal_plan_bundle_disposition_invalid")
         bindings = {
@@ -14900,7 +14843,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             "stage_request_ref": graph.request_ref,
             "plan_content_ref": plan_binding.content_ref,
             "plan_document_hash": plan_binding.plan_document_hash,
-            "answer_contract_hash": plan_binding.answer_contract_hash,
+            "answer_contract_hash": plan_binding.answer_contract_hash or plan_binding.plan_document_hash,
             "accepted_formal_plan_binding_hash": canonical_hash(
                 plan_binding.as_dict()
             ),
@@ -19488,7 +19431,7 @@ def _target_measurement_authority_payload(
             "formal_plan_ref": plan_binding.formal_plan_ref,
             "plan_content_ref": plan_binding.content_ref,
             "plan_document_hash": plan_binding.plan_document_hash,
-            "answer_contract_hash": plan_binding.answer_contract_hash,
+            "answer_contract_hash": plan_binding.answer_contract_hash or plan_binding.plan_document_hash,
             "content_receipt": plan_binding.content_receipt.as_public_dict(),
             "formal_plan_receipt": (
                 plan_binding.formal_plan_receipt.as_public_dict()
@@ -19951,7 +19894,7 @@ def _insert_target_with_measurement_authority(
             "stage_request_ref": stage_request_ref,
             "plan_content_ref": plan_binding.content_ref,
             "plan_document_hash": plan_binding.plan_document_hash,
-            "answer_contract_hash": plan_binding.answer_contract_hash,
+            "answer_contract_hash": plan_binding.answer_contract_hash or plan_binding.plan_document_hash,
             "accepted_formal_plan_binding_hash": canonical_hash(
                 plan_binding.as_dict()
             ),

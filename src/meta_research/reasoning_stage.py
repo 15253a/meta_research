@@ -1911,14 +1911,24 @@ def _frozen_evidence_closure(
     # The complete four-field membership index is transient validation input;
     # it is neither a Provider prompt nor a copy in the frozen ContextPack.
     values = reasoning_literature_leaves(context_pack, revision_reader=revision_reader)
+    lit_refs = {
+        leaf["ref"] for leaf in values
+        if isinstance(leaf, dict) and leaf.get("kind") == "LiteratureRecord" and isinstance(leaf.get("ref"), str)
+    }
 
     try:
-        values.extend(plan_evidence_reuse_leaves(context_pack))
+        for leaf in plan_evidence_reuse_leaves(context_pack):
+            if isinstance(leaf, dict) and leaf.get("kind") == "paper" and leaf.get("ref") in lit_refs:
+                continue
+            values.append(leaf)
     except ReasoningContractError as error:
         raise OwnerConflict(str(error)) from error
 
     try:
-        values.extend(current_target_evidence_leaves(context_pack))
+        for leaf in current_target_evidence_leaves(context_pack):
+            if isinstance(leaf, dict) and leaf.get("kind") == "paper" and leaf.get("ref") in lit_refs:
+                continue
+            values.append(leaf)
     except ReasoningContractError as error:
         raise OwnerConflict(str(error)) from error
     return tuple(values)

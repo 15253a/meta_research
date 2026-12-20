@@ -117,11 +117,11 @@ def test_brief_semantics_must_match_before_deduplication(tmp_path, change):
 def test_deduplication_keeps_old_evidence_and_unknown_brief_linkage(tmp_path):
     request, prompt, reader = _inputs(tmp_path)
     plan = deepcopy(request.plan_document)
-    plan["experiment_briefs"][0]["future_condition"] = "preserve unknown original field"
+    plan["work_briefs"][0]["future_condition"] = "preserve unknown original field"
     request = replace(request, plan_document=plan)
     prompt = {**prompt, "formal_plan": plan}
     reader = {**reader, "plan_hash": canonical_hash(plan)}
     view = render_delta_batch_reading_context(request, prompt, verified_plan_reader=reader)
     assert view["formal_plan_reader"]["content_hash"] == canonical_hash(plan)
-    assert view["responsibility_index"]["experiments"][0]["experiment_key"] == plan["experiment_briefs"][0]["experiment_key"]
-    assert plan["experiment_briefs"][0]["future_condition"] == "preserve unknown original field"
+    assert view["responsibility_index"]["experiments"][0]["experiment_key"] == plan["work_briefs"][0]["key"]
+    assert plan["work_briefs"][0]["future_condition"] == "preserve unknown original field"

@@ -236,9 +236,9 @@ test("Chrome observes the daemon execute a real Plan StageRun through every Owne
     },
     plan_acceptance: {
       status: "accepted",
-      bundle_disposition: "experiments_required",
+      bundle_disposition: "work_required",
       gap_count: 1,
-      experiment_brief_count: 1,
+      work_brief_count: 1,
       content: {
         status: "accepted",
         receipt: {

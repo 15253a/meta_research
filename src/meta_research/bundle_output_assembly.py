@@ -18,17 +18,17 @@ _SEMANTIC_FIELDS = ("experiment_key", "goal", "characteristics", "boundary_const
 
 
 def assemble_completion_contract(plan_document):
-    briefs = plan_document.get("experiment_briefs")
+    briefs = plan_document.get("work_briefs")
     if not isinstance(briefs, list):
         raise BundleTargetContractError("completion_contract_invalid")
     normalizations = tuple(
         {
-            "experiment_key": brief["experiment_key"],
+            "experiment_key": brief["key"],
             "held_fixed_slots": [],
             "required_measurement_unit_keys": [],
         }
         for brief in briefs
-        if isinstance(brief, dict) and isinstance(brief.get("experiment_key"), str)
+        if isinstance(brief, dict) and isinstance(brief.get("key"), str)
     )
     return normalized_completion_contract_to_dict(
         build_normalized_completion_contract(plan_document, normalizations)
@@ -42,8 +42,16 @@ def assemble_strategy_update(value, plan_document, *, revision=None):
     result.setdefault("schema_ref", FORMAL_STRATEGY_UPDATE_SCHEMA_REF)
     if "revision" not in result and revision is not None:
         result["revision"] = revision
-    semantics = {brief["experiment_key"]: {key: deepcopy(brief[key]) for key in _SEMANTIC_FIELDS}
-                 for brief in plan_document["experiment_briefs"]}
+    semantics = {
+        brief["key"]: {
+            "experiment_key": brief["key"],
+            "goal": brief["goal"],
+            "characteristics": brief["design_and_constraints"],
+            "boundary_constraints": brief["design_and_constraints"],
+            "semantic_delta": brief["design_and_constraints"],
+        }
+        for brief in plan_document["work_briefs"]
+    }
     for index, candidate_wrapper in enumerate(result["candidates"]):
         if not isinstance(candidate_wrapper, dict) or not isinstance(candidate_wrapper.get("candidate"), dict):
             raise BundleTargetContractError(

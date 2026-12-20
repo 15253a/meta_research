@@ -880,6 +880,7 @@ def resolve_quest_evidence_ref(
     research_memory: Any | None = None,
     human_collaboration: Any | None = None,
     path: str | None = None,
+    require_visible_materials: bool = True,
 ) -> ResolvedEvidenceRef:
     """Verify Quest ownership/visibility and resolve any legal evidence ref to a canonical `ReaderRef`.
 
@@ -906,7 +907,7 @@ def resolve_quest_evidence_ref(
                     connection,
                     quest_ref,
                     candidate,
-                    require_visible=True,
+                    require_visible=require_visible_materials,
                     allow_internal=False,
                 )
                 if entry is not None:

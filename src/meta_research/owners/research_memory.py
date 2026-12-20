@@ -671,7 +671,7 @@ class AcceptedPlanDocument:
     content_ref: str
     payload_hash: str
     plan_document_hash: str
-    answer_contract_hash: str
+    answer_contract_hash: str | None
     reviewed_draft_hash: str
     review_hash: str
     plan_document: dict[str, object]
@@ -7398,12 +7398,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
         except PlanContractError as error:
             raise OwnerConflict(str(error)) from error
-        answer_contract = plan_document.get("answer_contract")
-        if not isinstance(answer_contract, dict):
-            raise OwnerConflict("answer_contract_invalid")
-        answer_contract_hash = answer_contract.get("answer_contract_hash")
-        if not isinstance(answer_contract_hash, str):
-            raise OwnerConflict("answer_contract_invalid")
+        answer_contract_hash: str | None = None
         payload = {
             "schema_ref": PLAN_ATTEMPT_EXECUTION_SCHEMA,
             "outcome": plan_document,
@@ -13213,13 +13208,10 @@ def _verify_idea_payload(
 
 
 def _verify_plan_document_projection(row, plan_document: dict[str, object]) -> None:
-    """Bind the SQL query projection to the accepted Plan and answer contract."""
-    answer_contract = plan_document.get("answer_contract")
+    """Bind the SQL query projection to the accepted Plan document."""
     if (
         canonical_json(plan_document) != row.plan_document_json
         or canonical_hash(plan_document) != row.plan_document_hash
-        or not isinstance(answer_contract, dict)
-        or answer_contract.get("answer_contract_hash") != row.answer_contract_hash
     ):
         raise OwnerConflict("plan_content_invalid")
 
@@ -13381,8 +13373,15 @@ def _frozen_reasoning_evidence_closure(
         revision_verifier=revision_verifier,
         cited_documents=cited_documents,
     )
+    lit_refs = {
+        leaf["ref"] for leaf in evidence
+        if isinstance(leaf, dict) and leaf.get("kind") == "LiteratureRecord" and isinstance(leaf.get("ref"), str)
+    }
     try:
-        evidence.extend(plan_evidence_reuse_metric_leaves(context_pack))
+        for leaf in plan_evidence_reuse_metric_leaves(context_pack):
+            if isinstance(leaf, dict) and leaf.get("kind") == "paper" and leaf.get("ref") in lit_refs:
+                continue
+            evidence.append(leaf)
     except ReasoningContractError as error:
         raise OwnerConflict(str(error)) from error
     target_closures = context_pack.get("accepted_target_commit_closures")
@@ -13489,7 +13488,11 @@ def _verify_reasoning_plan_evidence_reuse_authority(
             formal_plan_ref=str(formal_value["formal_plan_ref"]),
             content_ref=str(formal_value["content_ref"]),
             plan_document_hash=str(formal_value["plan_document_hash"]),
-            answer_contract_hash=str(formal_value["answer_contract_hash"]),
+            answer_contract_hash=(
+                None
+                if formal_value.get("answer_contract_hash") is None
+                else str(formal_value["answer_contract_hash"])
+            ),
             content_receipt=_acceptance_receipt_from_public(
                 formal_value["content_receipt"]
             ),

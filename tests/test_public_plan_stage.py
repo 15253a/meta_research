@@ -93,22 +93,20 @@ class _DeterministicIdeaSkill:
                 "kind": "NoViableCandidate",
                 "question_ref": request.question_ref,
                 "context_pack_ref": request.context_pack_ref,
-                "exploration_scope": "比较当前证据支持的结构保持机制。",
-                "candidate_families_considered": [
-                    {
-                        "family": "跨增强结构一致性",
-                        "why_not_viable": "当前证据没有可识别稀有形态的代理信号。",
-                        "evidence_refs": [],
-                    }
-                ],
-                "evidence_boundary": {
-                    "accepted_evidence_refs": [],
-                    "supported": "Accepted Question 仅固定了低照度场景。",
-                    "inferred": "现有代理目标不足以支持负责的候选。",
-                    "unknown": "补充形态标注后能否形成候选仍未知。",
+                "candidates": None,
+                "recommendation": None,
+                "no_viable": {
+                    "summary": "当前没有可冻结为实验承诺的机制。",
+                    "considered": [
+                        {
+                            "approach": "跨增强结构一致性",
+                            "why_unviable": "当前证据没有可识别稀有形态的代理信号。",
+                        }
+                    ],
+                    "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
+                    "evidence_refs": [],
                 },
-                "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
-                "why_plan_cannot_proceed": "当前没有可冻结为实验承诺的机制。",
+                "notes": "",
             }
         else:
             outcome = {
@@ -117,18 +115,16 @@ class _DeterministicIdeaSkill:
                 "context_pack_ref": request.context_pack_ref,
                 "candidates": [
                     {
-                        "candidate_key": "rare-morphology-consistency",
+                        "key": "rare-morphology-consistency",
                         "direction": "以跨增强一致性约束自监督去噪。",
                         "rationale": "结构一致性与像素重建具有不同偏置。",
-                        "evidence_boundary": {
-                            "accepted_evidence_refs": [],
-                            "supported": "Question 固定了低照度形态保真范围。",
-                            "inferred": "结构一致性可能改善稀有形态保真。",
-                            "unknown": "跨设备稳健性未知。",
-                        },
+                        "unknowns": "跨设备稳健性未知。",
+                        "evidence_refs": [],
                     }
                 ],
                 "recommendation": None,
+                "no_viable": None,
+                "notes": "",
             }
         return IdeaSkillDraft(
             draft=outcome,
@@ -173,61 +169,61 @@ class _DeterministicPlanSkill:
         )
 
     def _document(self, request: PlanSkillRequest) -> dict[str, object]:
-        idea_ref = request.accepted_idea_set["candidates"][0]["candidate_key"]
+        idea_ref = request.accepted_idea_set["candidates"][0]["key"]
         statement = "比较去噪条件对稀有形态保真的差异并报告反例边界。"
-        obligation = {
-            "obligation_key": "rare-morphology-comparison",
-            "statement": statement,
-            "minimum_support": "至少一项可复查结果及适用范围。",
-            "question_trace": ["unknown_statement", "answer_shape"],
-            "idea_relevance": [
-                {
-                    "idea_ref": idea_ref,
-                    "role": "query_lens" if self.no_gap else "experiment_lens",
-                    "rationale": "该候选直接限定比较结构与证伪边界。",
-                }
-            ],
-        }
-        contract_without_hash = {
-            "source_question_ref": request.question_ref,
-            "source_idea_set_ref": request.idea_set_ref,
-            "obligations": [obligation],
-        }
-        contract = {
-            **contract_without_hash,
-            "answer_contract_hash": canonical_hash(contract_without_hash),
-        }
-        evidence_reuse_set: list[dict[str, object]] = []
+        evidence_uses: list[dict[str, object]] = []
+        selected: list[dict[str, object]] = []
         if self.no_gap:
-            evidence = self.selected_evidence_bindings[0]
-            evidence_reuse_set = [
+            raw_selected = getattr(self, "selected_evidence_bindings", [])
+            if raw_selected:
+                first = raw_selected[0]
+                ref = first.get("canonical_ref") or first.get("evidence_ref")
+                evidence_uses = [
+                    {
+                        "evidence_ref": ref,
+                        "claim": "已接纳观察支持稀有形态在比较条件中可辨识。",
+                    }
+                ]
+                selected = list(raw_selected)
+        elif self.reject_once and not request.owner_feedback:
+            evidence_uses = [
                 {
-                    "obligation_key": "rare-morphology-comparison",
-                    "evidence_ref": evidence["evidence_ref"],
-                    "supported_claim": "已接纳观察支持稀有形态在比较条件中可辨识。",
-                    "support_boundary": "只覆盖当前获准数据和设备范围。",
-                    "contributing_idea_refs": [idea_ref],
+                    "evidence_ref": "missing-evidence",
+                    "claim": "Trigger genuine RG domain rejection.",
                 }
             ]
-        coverage = {
-            "obligation_key": "rare-morphology-comparison",
-            "disposition": "covered" if self.no_gap else "gap",
-            "evidence_uses": evidence_reuse_set,
-            "insufficiency": (
-                None if self.no_gap else "当前证据没有可比较的条件级结果。"
+            selected = [
+                {
+                    "entity_kind": "asset_version",
+                    "category": "empirical",
+                    "canonical_ref": "missing-evidence",
+                    "quest_ref": request.context_pack["accepted_question_binding"]["quest_ref"],
+                    "reader": {
+                        "operation_id": "research_memory.content.read",
+                        "arguments": {"source_ref": "missing-evidence"},
+                    },
+                    "metadata": {},
+                }
+            ]
+        obligation = {
+            "key": "rare-morphology-comparison",
+            "statement": statement,
+            "minimum_support": "至少一项可复查结果及适用范围。",
+            "status": "covered" if (self.no_gap and evidence_uses) else "gap",
+            "evidence_uses": evidence_uses,
+            "gap_reason": (
+                None if (self.no_gap and evidence_uses) else "当前证据没有可比较的条件级结果。"
             ),
         }
         briefs: list[dict[str, object]] = []
         if not self.no_gap:
             briefs = [
                 {
-                    "experiment_key": "compare-denoising-conditions",
-                    "gap_obligation_keys": ["rare-morphology-comparison"],
+                    "key": "compare-denoising-conditions",
+                    "obligation_keys": ["rare-morphology-comparison"],
                     "goal": "比较两类去噪条件的形态保真与伪影。",
-                    "characteristics": "固定数据拆分并报告召回率和伪影率。",
-                    "boundary_constraints": "固定预算、标注规则和主指标。",
-                    "semantic_delta": "仅改变去噪条件；保留数据与评价协议。",
-                    "contributing_idea_refs": [idea_ref],
+                    "design_and_constraints": "固定数据拆分、预算、标注规则和主指标，仅改变去噪条件。",
+                    "idea_refs": [idea_ref],
                 }
             ]
         return {
@@ -236,51 +232,16 @@ class _DeterministicPlanSkill:
             "question_ref": request.question_ref,
             "idea_set_ref": request.idea_set_ref,
             "context_pack_ref": request.context_pack_ref,
-            "answer_contract": contract,
-            "evidence_accounting": (
-                [
-                    {
-                        "evidence_ref": "missing-evidence",
-                        "target_commit_ref": "missing-commit",
-                        "status": "not_used",
-                        "reason": "Trigger genuine RG domain rejection.",
-                    }
-                ]
-                if self.reject_once and not request.owner_feedback
-                else []
-            ),
-            "evidence_reuse_set": evidence_reuse_set,
-            "coverage": [coverage],
-            "gap_set": [] if self.no_gap else ["rare-morphology-comparison"],
-            "experiment_briefs": briefs,
-            "idea_trace": [
-                {
-                    "idea_ref": idea_ref,
-                    "obligation_roles": [
-                        {
-                            "obligation_key": "rare-morphology-comparison",
-                            "role": (
-                                "query_lens" if self.no_gap else "experiment_lens"
-                            ),
-                        }
-                    ],
-                }
-            ],
+            "rationale": "Focus Cycle 1 on comparing denoising conditions on rare morphology.",
+            "obligations": [obligation],
+            "work_briefs": briefs,
+            "gap_set": [] if (self.no_gap and evidence_uses) else ["rare-morphology-comparison"],
             "bundle_disposition": (
-                "no_new_experiment_required"
+                "no_new_work_required"
                 if self.no_gap
-                else "experiments_required"
+                else "work_required"
             ),
-            "source_bindings": {
-                "question_ref": request.question_ref,
-                "idea_set_ref": request.idea_set_ref,
-                "context_pack_ref": request.context_pack_ref,
-                "context_pack_hash": request.context_pack_hash,
-                "evidence_reference_revision": request.context_pack[
-                    "evidence_reference_revision"
-                ],
-                "selected_evidence_bindings": getattr(self, "selected_evidence_bindings", []),
-            },
+            "selected_evidence_bindings": selected,
         }
 
     def generate_draft(self, request: PlanSkillRequest) -> PlanSkillDraft:
@@ -536,12 +497,12 @@ def test_plan_stage_keeps_five_fact_layers_with_a_real_gap(
         assert committed["plan_acceptance"]["content"]["status"] == "accepted"
         assert committed["plan_acceptance"]["domain"]["status"] == "accepted"
         assert committed["plan_acceptance"]["bundle_disposition"] == (
-            "experiments_required"
+            "work_required"
         )
         assert committed["stage_commit"]["outcome_kind"] == "FormalPlan"
         assert committed["stage_commit"]["next_stage"] == "Bundle"
         assert committed["stage_commit"]["bundle_disposition"] == (
-            "experiments_required"
+            "work_required"
         )
         assert "bundle_run" not in committed
 
@@ -575,7 +536,7 @@ def test_plan_stage_keeps_five_fact_layers_with_a_real_gap(
         assert plan_skill.documents[-1]["gap_set"] == [
             "rare-morphology-comparison"
         ]
-        assert len(plan_skill.documents[-1]["experiment_briefs"]) == 1
+        assert len(plan_skill.documents[-1]["work_briefs"]) == 1
     finally:
         runtime.close()
 
@@ -693,12 +654,15 @@ def test_domain_and_completion_rejections_compose_in_the_same_native_session(
         _finish_idea_stage(runtime)
 
         rejected: dict[str, object] | None = None
-        for _step in range(12):
-            assert runtime.plan_stage.process_once()
-            current = runtime.plan_stage.query_current()
-            if current["plan_acceptance"]["status"] == "rejected":
-                rejected = current
-                break
+        with monkeypatch.context() as bypass:
+            bypass.setattr(runtime.plan_stage, "_assemble_plan_draft_evidence", lambda _req, draft: draft)
+            bypass.setattr(runtime.plan_stage, "_assemble_plan_result_evidence", lambda _req, result: result)
+            for _step in range(12):
+                assert runtime.plan_stage.process_once()
+                current = runtime.plan_stage.query_current()
+                if current["plan_acceptance"]["status"] == "rejected":
+                    rejected = current
+                    break
         assert rejected is not None
         assert rejected["plan_acceptance"]["domain"]["status"] == "rejected"
         assert rejected["plan_acceptance"]["rejection"]["feedback"]

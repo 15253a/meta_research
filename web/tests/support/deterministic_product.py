@@ -522,50 +522,39 @@ class DeterministicIdeaSkill:
             "question_ref": request.question_ref,
             "context_pack_ref": request.context_pack_ref,
             "exploration_scope": "比较当前证据支持的结构保持机制。",
-            "candidate_families_considered": [
-                {
-                    "family": "跨增强结构一致性",
-                    "why_not_viable": "当前证据没有可识别稀有形态的代理信号。",
-                    "evidence_refs": [],
-                }
-            ],
-            "evidence_boundary": {
-                "accepted_evidence_refs": [],
-                "supported": "Accepted Question 只固定了低照度场景。",
-                "inferred": "现有代理目标不足以支持负责的候选。",
-                "unknown": "补充形态标注后能否形成候选仍未知。",
+            "kind": "NoViableCandidate",
+            "question_ref": request.question_ref,
+            "context_pack_ref": request.context_pack_ref,
+            "candidates": None,
+            "recommendation": None,
+            "no_viable": {
+                "summary": "当前没有可冻结为实验承诺的机制。",
+                "considered": [
+                    {
+                        "approach": "跨增强结构一致性",
+                        "why_unviable": "当前证据没有可识别稀有形态的代理信号。",
+                    }
+                ],
+                "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
+                "evidence_refs": [],
             },
-            "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
-            "why_plan_cannot_proceed": "当前没有可冻结为实验承诺的机制。",
+            "notes": "",
         } if self._no_viable else {
             "kind": "IdeaSet",
             "question_ref": request.question_ref,
             "context_pack_ref": request.context_pack_ref,
             "candidates": [
                 {
-                    "candidate_key": "rare-morphology-consistency",
+                    "key": "rare-morphology-consistency",
                     "direction": "以跨增强一致性约束自监督去噪。",
                     "rationale": "结构一致性与像素重建具有不同偏置。",
-                    "assumptions": ["稀有形态在受控增强下保持拓扑稳定。"],
-                    "risks": ["一致性约束可能同时保留传感器伪影。"],
-                    "evidence_boundary": {
-                        "accepted_evidence_refs": [],
-                        "supported": "Question 固定了低照度形态保真范围。",
-                        "inferred": "结构一致性可能改善稀有形态保真。",
-                        "unknown": "跨设备稳健性未知。",
-                    },
-                    "falsification_hint": {
-                        "test": "比较稀有形态召回率与伪影率。",
-                        "would_refute": "召回率未改善或伪影显著增加。",
-                    },
-                    "material_difference": {
-                        "from_history": "当前 ContextPack 没有同一机制。",
-                        "from_peers": "干预轴是结构一致性而非像素误差。",
-                        "plan_commitment_change": "Plan 需比较一致性与像素基线。",
-                    },
+                    "unknowns": "跨设备稳健性未知。",
+                    "evidence_refs": [],
                 }
             ],
             "recommendation": None,
+            "no_viable": None,
+            "notes": "",
         }
         return IdeaSkillDraft(
             draft=outcome,
@@ -915,79 +904,36 @@ class ControlledDeterministicPlanSkill:
         )
 
     def _document(self, request: PlanSkillRequest) -> dict[str, object]:
-        idea_ref = request.accepted_idea_set["candidates"][0]["candidate_key"]
-        obligation = {
-            "obligation_key": "rare-morphology-comparison",
-            "statement": "比较去噪条件对稀有形态保真的差异并报告反例边界。",
-            "minimum_support": "至少一项可复查结果及适用范围。",
-            "question_trace": ["unknown_statement", "answer_shape"],
-            "idea_relevance": [
-                {
-                    "idea_ref": idea_ref,
-                    "role": "experiment_lens",
-                    "rationale": "该候选直接限定比较结构与证伪边界。",
-                }
-            ],
-        }
-        contract_without_hash = {
-            "source_question_ref": request.question_ref,
-            "source_idea_set_ref": request.idea_set_ref,
-            "obligations": [obligation],
-        }
-        answer_contract = {
-            **contract_without_hash,
-            "answer_contract_hash": canonical_hash(contract_without_hash),
-        }
+        idea_ref = request.accepted_idea_set["candidates"][0]["key"]
         return {
             "schema_ref": PLAN_DOCUMENT_SCHEMA_REF,
             "kind": "PlanDocument",
             "question_ref": request.question_ref,
             "idea_set_ref": request.idea_set_ref,
             "context_pack_ref": request.context_pack_ref,
-            "answer_contract": answer_contract,
-            "evidence_reuse_set": [],
-            "coverage": [
+            "rationale": "Focus on comparing denoising conditions on rare morphology.",
+            "obligations": [
                 {
-                    "obligation_key": "rare-morphology-comparison",
-                    "disposition": "gap",
+                    "key": "rare-morphology-comparison",
+                    "statement": "比较去噪条件对稀有形态保真的差异并报告反例边界。",
+                    "minimum_support": "至少一项可复查结果及适用范围。",
+                    "status": "gap",
                     "evidence_uses": [],
-                    "insufficiency": "当前证据没有可比较的条件级结果。",
+                    "gap_reason": "当前证据没有可比较的条件级结果。",
+                }
+            ],
+            "work_briefs": [
+                {
+                    "key": "compare-denoising-conditions",
+                    "obligation_keys": ["rare-morphology-comparison"],
+                    "goal": "比较两类去噪条件的形态保真与伪影。",
+                    "design_and_constraints": "固定数据拆分、预算、标注规则和主指标，仅改变去噪条件。",
+                    "idea_refs": [idea_ref],
                 }
             ],
             "gap_set": ["rare-morphology-comparison"],
-            "experiment_briefs": [
-                {
-                    "experiment_key": "compare-denoising-conditions",
-                    "gap_obligation_keys": ["rare-morphology-comparison"],
-                    "goal": "比较两类去噪条件的形态保真与伪影。",
-                    "characteristics": "固定数据拆分并报告召回率和伪影率。",
-                    "boundary_constraints": "固定预算、标注规则和主指标。",
-                    "semantic_delta": "仅改变去噪条件；保留数据与评价协议。",
-                    "contributing_idea_refs": [idea_ref],
-                }
-            ],
-            "idea_trace": [
-                {
-                    "idea_ref": idea_ref,
-                    "obligation_roles": [
-                        {
-                            "obligation_key": "rare-morphology-comparison",
-                            "role": "experiment_lens",
-                        }
-                    ],
-                }
-            ],
-            "bundle_disposition": "experiments_required",
-            "source_bindings": {
-                "question_ref": request.question_ref,
-                "idea_set_ref": request.idea_set_ref,
-                "context_pack_ref": request.context_pack_ref,
-                "context_pack_hash": request.context_pack_hash,
-                "evidence_reference_revision": request.context_pack[
-                    "evidence_reference_revision"
-                ],
-                "selected_evidence_bindings": [],
-            },
+            "bundle_disposition": "work_required",
+            "selected_evidence_bindings": [],
         }
 
     def generate_draft(self, request: PlanSkillRequest) -> PlanSkillDraft:
@@ -1056,13 +1002,13 @@ class DeterministicExhaustionBundleSkill:
 
     def _assessment(self, request: BundleSkillRequest) -> dict[str, object]:
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]], request.plan_document["work_briefs"]
         )
         normalization: list[dict[str, object]] = []
         records: list[dict[str, object]] = []
         plan_hash = canonical_hash(request.plan_document)
         for ordinal, brief in enumerate(briefs, start=1):
-            experiment_key = cast(str, brief["experiment_key"])
+            experiment_key = cast(str, brief["key"])
             measurement_unit_key = f"measurement:{experiment_key}"
             route = RouteSpec(
                 route_ref=f"route:semantic:{experiment_key}",

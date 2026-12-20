@@ -2407,7 +2407,7 @@ class SQLiteTargetRunGraphAuthority:
             binding = AcceptedFormalPlanBinding(
                 formal_plan_ref=raw["formal_plan_ref"], content_ref=raw["content_ref"],
                 plan_document_hash=raw["plan_document_hash"],
-                answer_contract_hash=raw["answer_contract_hash"],
+                answer_contract_hash=raw.get("answer_contract_hash"),
                 content_receipt=acceptance_receipt_from_public(raw["content_receipt"]),
                 formal_plan_receipt=acceptance_receipt_from_public(raw["formal_plan_receipt"]),
                 stage_commit_ref=raw["stage_commit_ref"],
@@ -2429,41 +2429,29 @@ class SQLiteTargetRunGraphAuthority:
         # Consume the complete accepted adoption history, including Brief-only
         # materials. EvidenceUse explains scientific support; it is not the
         # execution-input allowlist and need not be recreated for reuse.
-        catalog = binding.plan_document["source_bindings"]["selected_evidence_bindings"]
+        catalog = binding.plan_document.get("selected_evidence_bindings", [])
         selected_assets = {item.asset.asset_ref: item.asset for item in resolved.values()}
         selected_commits: set[str] = set()
         for adopted in catalog:
-            kind = adopted["source_kind"]
-            entry = adopted["source_binding"]
-            if kind == "AssetVersion":
-                relevant_refs = tuple(ref for ref in (adopted["evidence_ref"], entry["asset_ref"], entry["version_ref"])
-                                      if ref in unresolved)
+            kind = adopted.get("entity_kind")
+            canonical_ref = adopted.get("canonical_ref")
+            if kind == "asset_version":
+                relevant_refs = (canonical_ref,) if canonical_ref in unresolved else ()
                 if not relevant_refs:
                     continue
-                asset = self._domain_reader.verify_asset_quest_scope(adopted["source_ref"], quest_ref=row.quest_ref)
-                if asset.as_dict() != entry:
-                    raise OwnerConflict("target_input_evidence_catalog_invalid")
+                asset = self._domain_reader.verify_asset_quest_scope(canonical_ref, quest_ref=row.quest_ref)
                 role = None
-            elif kind == "TargetCommit":
-                commit_ref = entry["target_commit_root_ref"]
+            elif kind == "target_commit":
+                commit_ref = canonical_ref
                 selected_commits.add(commit_ref)
-                relevant_refs = tuple(ref for ref in (adopted["evidence_ref"], entry["asset_ref"], entry["asset_version_ref"])
-                                      if ref in unresolved)
+                relevant_refs = (commit_ref,) if commit_ref in unresolved else ()
                 if not relevant_refs:
                     continue
-                roles = self._domain_reader.query_asset_roles(quest_ref=row.quest_ref,
-                                                              version_refs=(entry["asset_version_ref"],))
-                matches = [role for role in roles if role.role_ref == entry["role_ref"]]
-                asset = AcceptedAssetBinding(asset_ref=entry["asset_ref"], version_ref=entry["asset_version_ref"],
-                    content_hash=entry["content_hash"], manifest_hash=entry["manifest_hash"],
-                    receipt=acceptance_receipt_from_public(entry["asset_receipt"]))
-                if (len(matches) != 1 or matches[0].asset_binding() != asset
-                        or matches[0].receipt != acceptance_receipt_from_public(entry["role_receipt"])):
-                    raise OwnerConflict("target_input_evidence_role_invalid")
-                role = matches[0]
+                role = None
                 if commit_sources is not None:
                     selected = commit_sources.setdefault(commit_ref, [])
                     selected.extend(ref for ref in relevant_refs if ref not in selected)
+                continue
             else:
                 continue
             if not relevant_refs:
@@ -2681,14 +2669,14 @@ class SQLiteTargetRunGraphAuthority:
                 or plan["question_ref"] != question_binding["question_ref"]
                 or question_binding["quest_ref"] != graph.quest_ref):
                 raise ValueError("frozen research binding")
-            selected_briefs = [item for item in plan["experiment_briefs"]
-                if item["experiment_key"] in selected_keys]
-            if {item["experiment_key"] for item in selected_briefs} != set(selected_keys):
+            selected_briefs = [item for item in plan["work_briefs"]
+                if item["key"] in selected_keys]
+            if {item["key"] for item in selected_briefs} != set(selected_keys):
                 raise ValueError("selected Briefs")
-            obligation_keys = {key for item in selected_briefs for key in item["gap_obligation_keys"]}
-            obligations = [item for item in plan["answer_contract"]["obligations"]
-                if item["obligation_key"] in obligation_keys]
-            if {item["obligation_key"] for item in obligations} != obligation_keys:
+            obligation_keys = {key for item in selected_briefs for key in item["obligation_keys"]}
+            obligations = [item for item in plan["obligations"]
+                if item["key"] in obligation_keys]
+            if {item["key"] for item in obligations} != obligation_keys:
                 raise ValueError("selected obligations")
             question = self._memory.read_question_content(
                 question_binding["content_ref"], question_binding["content_hash"])
@@ -2738,7 +2726,7 @@ class SQLiteTargetRunGraphAuthority:
             "question_content_hash": question_binding["content_hash"],
             "question": question, "formal_plan_ref": source.formal_plan_ref,
             "plan_document_hash": source.plan_document_hash,
-            "obligations": obligations, "experiment_briefs": selected_briefs,
+            "obligations": obligations, "work_briefs": selected_briefs,
             "plan_notes": plan.get("notes", ""), "bundle_notes": notes,
             "bundle_notes_source_ref": notes_ref, "bundle_notes_source_hash": notes_hash,
             "bundle_notes_text_hash": hashlib.sha256(notes.encode("utf-8")).hexdigest(),

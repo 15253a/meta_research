@@ -941,7 +941,7 @@ def _validate_request(request: BundleSkillRequest) -> None:
         question.get("question_ref") != request.question_ref
         or formal_plan.get("formal_plan_ref") != request.formal_plan_ref
         or plan != request.plan_document
-        or plan.get("bundle_disposition") != "experiments_required"
+        or plan.get("bundle_disposition") != "work_required"
     ):
         raise BundleSkillContractError("bundle_skill_request_binding_mismatch")
 
@@ -2113,18 +2113,26 @@ def _rolling_position_prompt(request: BundleDispatchRequest | BundleTargetBatchR
 def _schema_template_request() -> BundleSkillRequest:
     plan = {
         "gap_set": ["__gap__"],
-        "experiment_briefs": [
+        "obligations": [
             {
-                "experiment_key": "__experiment__",
-                "gap_obligation_keys": ["__gap__"],
-                "goal": "__goal__",
-                "characteristics": "__characteristics__",
-                "boundary_constraints": "__boundary__",
-                "semantic_delta": "__delta__",
-                "contributing_idea_refs": ["__idea__"],
+                "key": "__gap__",
+                "statement": "__statement__",
+                "minimum_support": "__support__",
+                "status": "gap",
+                "evidence_uses": [],
+                "gap_reason": "__reason__",
             }
         ],
-        "bundle_disposition": "experiments_required",
+        "work_briefs": [
+            {
+                "key": "__experiment__",
+                "obligation_keys": ["__gap__"],
+                "goal": "__goal__",
+                "design_and_constraints": "__characteristics__",
+                "idea_refs": ["__idea__"],
+            }
+        ],
+        "bundle_disposition": "work_required",
     }
     context = {
         "cycle_position": {"cycle_ref": "__cycle__", "round": 1,
