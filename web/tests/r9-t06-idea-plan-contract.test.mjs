@@ -105,3 +105,11 @@ test("mapStageCoreResult handles flat IdeaSet, NoViableCandidate, and 3-block Pl
   assert.ok(plan.sections.some((s) => s.label === "需要回答什么" && s.items[0].text === "Check baseline"));
   assert.ok(plan.sections.some((s) => s.label === "验证安排" && s.items[0].text === "Run baseline"));
 });
+
+test("no_new_work_required card reports scheduling status instead of claiming coverage", () => {
+  const mainSource = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.ok(mainSource.includes("本轮暂不派发新工作任务"));
+  assert.ok(!mainSource.includes("现有证据已经覆盖问题"));
+  assert.ok(!mainSource.includes("没有新的验证缺口"));
+  assert.ok(mainSource.includes("acceptance.gap_count"));
+});

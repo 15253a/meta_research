@@ -846,3 +846,221 @@ def test_cited_evidence_valid_and_anti_oracle_rejection_end_to_end(tmp_path: Pat
         assert forged_plan.requests
     finally:
         runtime_bad_plan.close()
+
+
+def test_razor_adjudication_regressions_t06(tmp_path: Path) -> None:
+    # #1: Duplicate paper vs LiteratureRecord reconciled cleanly in _frozen_evidence_closure
+    from meta_research.evidence_resolution import ResolvedEvidenceRef
+    from meta_research.plan_evidence_assembly import sanitize_resolved_evidence_binding
+    from meta_research.reasoning_contract import validate_scientific_evidence_selection
+    from meta_research.research_overview import ResearchOverviewReader
+
+    # #3: tuple in metadata.variant_run_refs normalized to JSON list
+    resolved_tc = ResolvedEvidenceRef(
+        entity_kind="target_commit",
+        category="empirical",
+        canonical_ref="target_commit_abc",
+        internal_ref="target_commit_abc",
+        quest_ref="quest_1",
+        reader={"operation_id": "research_graph.target_formal_results.read", "arguments": {"target_ref": "target_1"}},
+        metadata={"target_ref": "target_1", "variant_run_refs": ("variant_run_1", "variant_run_2")},
+    )
+    sanitized_tc = sanitize_resolved_evidence_binding(resolved_tc)
+    assert isinstance(sanitized_tc["metadata"]["variant_run_refs"], list)
+    assert sanitized_tc == json.loads(json.dumps(sanitized_tc))
+
+    # #4: plan_contract serializes aggregated ErrorEnvelope directly into diagnostic
+    bad_obs = [
+        {
+            "key": f"ob_{i}",
+            "statement": f"Statement {i}",
+            "minimum_support": "Verified evidence.",
+            "status": "covered",
+            "evidence_uses": [],
+            "gap_reason": None,
+        }
+        for i in range(10)
+    ]
+    with pytest.raises(PlanContractError) as exc_info:
+        validate_plan_document(
+            _sample_plan_document(obligations=bad_obs, work_briefs=[]),
+            question_ref="question_test1",
+            idea_set_ref="idea_outcome_test1",
+            context_pack_ref="plan_ctx_test1",
+            context_pack_hash="a" * 64,
+            accepted_idea_set=_sample_idea_set(),
+            evidence_by_ref={},
+            evidence_reference_revision=0,
+        )
+    env = json.loads(exc_info.value.diagnostic)
+    assert len(env["errors"]) == 8
+    assert env["truncated_count"] == 2
+
+    # #1: validate_scientific_evidence_selection passes after deduping paper vs LiteratureRecord
+    from meta_research.reasoning_stage import _frozen_evidence_closure
+    import meta_research.reasoning_stage as rs_mod
+    import meta_research.reasoning_literature as rl_mod
+
+    orig_lit = rl_mod.reasoning_literature_leaves
+    orig_plan_leaves = rs_mod.plan_evidence_reuse_leaves
+    orig_cur = rs_mod.current_target_evidence_leaves
+    lit_leaf = {
+        "kind": "LiteratureRecord",
+        "ref": "doi:10.1000/test",
+        "evidence_basis": "abstract",
+        "evidence_basis_ref": "qlr_1",
+    }
+    paper_leaf = {
+        "kind": "paper",
+        "ref": "doi:10.1000/test",
+        "source_subject_ref": "doi:10.1000/test",
+        "reader": {"operation_id": "research_memory.content.read", "arguments": {"source_ref": "doi:10.1000/test"}},
+        "metadata": {},
+    }
+    rl_mod.reasoning_literature_leaves = lambda *a, **kw: [lit_leaf]
+    rs_mod.plan_evidence_reuse_leaves = lambda *a, **kw: [paper_leaf]
+    rs_mod.current_target_evidence_leaves = lambda *a, **kw: []
+    try:
+        closure = _frozen_evidence_closure({})
+        assert len(closure) == 1
+        assert closure[0]["kind"] == "LiteratureRecord"
+        validate_scientific_evidence_selection(
+            [{"kind": "LiteratureRecord", "ref": "doi:10.1000/test", "finding": "supporting"}],
+            frozen_evidence_closure=closure,
+        )
+    finally:
+        rl_mod.reasoning_literature_leaves = orig_lit
+        rs_mod.plan_evidence_reuse_leaves = orig_plan_leaves
+        rs_mod.current_target_evidence_leaves = orig_cur
+
+    # #6: _writing_artifact omits version_ref for plan_content_*, keeps it for bundle/reasoning
+    plan_art = ResearchOverviewReader._writing_artifact(
+        {
+            "stage": "plan",
+            "status": "accepted",
+            "source": {"content_ref": "plan_content_123", "content_hash": "a" * 64},
+            "content": {"bundle_disposition": "no_new_work_required", "rationale": "r"},
+        },
+        SimpleNamespace(commit_ref="commit_1", receipt=SimpleNamespace(payload_hash="b" * 64)),
+    )
+    assert "version_ref" not in plan_art["reader"]["arguments"]
+    assert plan_art["reader"]["arguments"]["source_ref"] == "plan_content_123"
+    reasoning_art = ResearchOverviewReader._writing_artifact(
+        {
+            "stage": "reasoning",
+            "status": "accepted",
+            "source": {"content_ref": "reasoning_content_123", "content_hash": "c" * 64},
+            "content": {"disposition": "supported"},
+        },
+        SimpleNamespace(commit_ref="commit_2", receipt=SimpleNamespace(payload_hash="d" * 64)),
+    )
+    assert reasoning_art["reader"]["arguments"]["version_ref"] == "c" * 64
+
+    # #5: _prepare_stage_guidance dedupes Goal when conditions dict is populated & strips draft_hash
+    adapter = CodexIdeaSkillAdapter.__new__(CodexIdeaSkillAdapter)
+    adapter._workspace = tmp_path
+    adapter._root_agent_kind = "idea"
+    goal_v1 = {
+        "goal_revision_ref": "goal_rev_111111111111",
+        "draft_hash": "e" * 64,
+        "goal": {"goal": "v1"},
+    }
+    cut = SimpleNamespace(
+        binding=SimpleNamespace(),
+        deliveries=(),
+        direction_cut={
+            "goal": goal_v1,
+            "conditions": {"runtime_conditions": [], "enduring": [], "basis_ref": "b1"},
+        },
+    )
+    adapter._human_guidance_authority = SimpleNamespace(
+        freeze_operation_guidance=lambda op: cut,
+        human_response_events=lambda scope: (),
+    )
+    adapter._prior_native_inputs = lambda *a, **kw: ((), False)
+    import meta_research.idea_skill as idea_skill_mod
+    orig_bind = idea_skill_mod.bind_live_guidance
+    orig_hist = idea_skill_mod.native_human_input_history
+    idea_skill_mod.bind_live_guidance = lambda *a, **kw: None
+    idea_skill_mod.native_human_input_history = lambda *a, **kw: ()
+    try:
+        view = {
+            "sections": {"quest_goal_revision": {"goal_revision_ref": "goal_rev_111111111111", "goal": {"goal": "v1"}}},
+            "required_material": {},
+        }
+        out, _ = adapter._prepare_stage_guidance(
+            run_ref="r1",
+            attempt_ref="a1",
+            root_session_ref="rs1",
+            fence_ref="f1",
+            runtime_binding_hash="h" * 64,
+            job_ref="j1",
+            operation_name="primary",
+            prompt=f"hdr\nprovider_context_view={json.dumps(view)}\n",
+            resident=True,
+            include_direction=True,
+            native_session_ref=None,
+        )
+        assert "current_goal_and_conditions=" not in out
+        assert "current_conditions=" in out
+        assert "e" * 64 not in out
+    finally:
+        idea_skill_mod.bind_live_guidance = orig_bind
+        idea_skill_mod.native_human_input_history = orig_hist
+
+
+def test_hiding_material_after_idea_acceptance_does_not_isolate_plan(tmp_path: Path) -> None:
+    import base64
+    from meta_research.work_materials import quest_material_aliases
+
+    # #2: Idea cites visible M1 -> accepted -> user hides M1 -> Plan still reads/accepts Idea!
+    idea_skill = _FlatIdeaSkill(no_viable=False)
+    plan_skill = _ThreeBlockPlanSkill(empty_briefs=True)
+    runtime = _plan_runtime(tmp_path / "hide-m1", idea_skill=idea_skill, plan_skill=plan_skill)
+    try:
+        quest = _confirm_direct_quest(runtime)
+        quest_ref = str(quest["quest_ref"])
+        receiver = runtime.owners.human_collaboration.material_receiver("quest", quest_ref)
+        guided = runtime.owners.human_collaboration.submit_human_guidance(
+            quest_ref=quest_ref,
+            original_text="Attached M1 material",
+            strength=3,
+            idempotency_key="t06-m1-reg",
+            work_materials={
+                "receiver": receiver,
+                "selections": [],
+                "uploads": [
+                    {
+                        "relative_path": "m1-visible.txt",
+                        "media_type": "text/plain",
+                        "content_base64": base64.b64encode(b"Material M1 content.\n").decode("ascii"),
+                    }
+                ],
+                "description": "M1 visible material",
+            },
+            semantic_scope={"kind": "quest", "quest_ref": quest_ref},
+        )
+        internal_ref = str(guided["work_materials"][0]["references"][0]["reference_ref"])
+        with runtime._database.read() as conn:
+            aliases = quest_material_aliases(conn, quest_ref)
+        assert [(a.material_key, a.reference_ref) for a in aliases] == [("M1", internal_ref)]
+        idea_skill.evidence_refs = ["M1"]
+        for _ in range(12):
+            if not runtime.idea_stage.process_once():
+                break
+        idea_cur = runtime.idea_stage.query_current()
+        assert idea_cur["stage_commit"] is not None
+
+        # User hides M1 during Plan stage
+        runtime.owners.human_collaboration.set_work_material_visibility(
+            internal_ref, visible_to_agents=False
+        )
+        # Plan must still verify historical accepted Idea decision without isolating Cycle
+        for _ in range(12):
+            if not runtime.plan_stage.process_once():
+                break
+        plan_cur = runtime.plan_stage.query_current()
+        assert plan_cur["stage_commit"] is not None
+        assert plan_cur["plan_acceptance"]["domain"]["status"] == "accepted"
+    finally:
+        runtime.close()

@@ -639,7 +639,7 @@ def validate_plan_document(
         raise PlanContractError(
             first_error[0],
             detail_path=first_error[1],
-            diagnostic=first_error[2],
+            diagnostic=canonical_json(collector.as_stage_rejection(max_items=8)),
             issues=collector.issues,
         )
     return canonical_hash(document)

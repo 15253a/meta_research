@@ -2726,7 +2726,7 @@ class SQLiteTargetRunGraphAuthority:
             "question_content_hash": question_binding["content_hash"],
             "question": question, "formal_plan_ref": source.formal_plan_ref,
             "plan_document_hash": source.plan_document_hash,
-            "obligations": obligations, "experiment_briefs": selected_briefs,
+            "obligations": obligations, "work_briefs": selected_briefs,
             "plan_notes": plan.get("notes", ""), "bundle_notes": notes,
             "bundle_notes_source_ref": notes_ref, "bundle_notes_source_hash": notes_hash,
             "bundle_notes_text_hash": hashlib.sha256(notes.encode("utf-8")).hexdigest(),

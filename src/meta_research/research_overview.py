@@ -276,10 +276,14 @@ class ResearchOverviewReader(AcceptedResearchReader):
         # Bundle's accepted report is retained in its immutable StageCommit
         # closure; Plan and Reasoning already have exact RM content readers.
         from meta_research.research_pagination import canonical_reader
-        result["reader"] = canonical_reader("research_memory.content.read", {
+        reader_args = {
             "source_ref": commit.commit_ref if artifact["stage"] == "bundle" else source["content_ref"],
-            "version_ref": commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"],
-        })
+        }
+        if artifact["stage"] != "plan" and not str(reader_args["source_ref"]).startswith(("idea_content_", "plan_content_")):
+            reader_args["version_ref"] = (
+                commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"]
+            )
+        result["reader"] = canonical_reader("research_memory.content.read", reader_args)
         fields = {
             "plan": ("bundle_disposition", "rationale", "obligations", "gap_set",
                      "work_briefs", "selected_evidence_bindings"),

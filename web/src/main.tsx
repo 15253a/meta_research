@@ -2383,10 +2383,14 @@ function PlanStageCard({
       ) : null}
       {noGap ? (
         <div className="lumen-plan-disposition" data-testid="plan-no-gap-disposition">
-          <span aria-hidden="true">✓</span>
+          <span aria-hidden="true">→</span>
           <p>
-            <b>现有证据已经覆盖问题</b>
-            <small>没有新的验证缺口，不会启动无意义的实验。</small>
+            <b>本轮暂不派发新工作任务</b>
+            <small>
+              {(acceptance.gap_count ?? 0) > 0
+                ? `仍有 ${acceptance.gap_count} 个待补缺口，交由后续推理阶段综合评估。`
+                : "当前无待安排的验证缺口，交由推理阶段继续综合。"}
+            </small>
           </p>
         </div>
       ) : null}

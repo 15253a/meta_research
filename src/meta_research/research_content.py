@@ -1184,10 +1184,13 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=D
                         if accepted is None:
                             raise OwnerConflict("literature_judgment_source_invalid")
                         value = getattr(accepted, field)
+                        stage_reader_args = {"source_ref": content_ref}
+                        if not content_ref.startswith(("idea_content_", "plan_content_")):
+                            stage_reader_args["version_ref"] = payload_hash
                         judgments.append({
                             "question_ref": question_ref,
                             "summary": summarize_structured_dict(value, max_chars=200),
-                            "reader": _canonical_reader("research_memory.content.read", {"source_ref": content_ref, "version_ref": payload_hash}, source_quest_ref),
+                            "reader": _canonical_reader("research_memory.content.read", stage_reader_args, source_quest_ref),
                         })
                 df_abstract = compact_one_line(
                     primary_paper.get("abstract")

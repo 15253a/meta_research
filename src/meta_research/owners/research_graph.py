@@ -4840,6 +4840,7 @@ class SQLiteResearchGraphReceiptVerifier:
                 quest_ref=accepted_question.quest_ref,
                 version_refs=tuple(sorted(verified_evidence_refs)),
                 context_schema_ref=verified_request.context_pack.get("schema_ref"),
+                require_visible_materials=(row.decision != "accepted"),
             )
         except OwnerConflict as error:
             # Read the signed rejection without requiring its rejected source
@@ -6865,7 +6866,14 @@ class SQLiteResearchGraphReceiptVerifier:
         # evidence that both Idea outcome forms are exhausted.
         raise OwnerConflict("stage_commit_basis_invalid")
 
-    def verify_idea_outcome_evidence_refs(self, *, quest_ref, version_refs, context_schema_ref):
+    def verify_idea_outcome_evidence_refs(
+        self,
+        *,
+        quest_ref,
+        version_refs,
+        context_schema_ref,
+        require_visible_materials: bool = True,
+    ):
         # V4 uses the unified Quest-scoped evidence resolver (empirical outcomes,
         # literature, human inputs & mounted materials) instead of assuming every
         # reference is an asset_version_*. Older frozen contracts stay unchanged.
@@ -6890,6 +6898,7 @@ class SQLiteResearchGraphReceiptVerifier:
                         ref,
                         research_graph=verifier,
                         research_memory=rm,
+                        require_visible_materials=require_visible_materials,
                     )
                 except ContractViolation as error:
                     raise OwnerConflict("reference.invalid") from error

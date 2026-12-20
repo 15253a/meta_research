@@ -1526,6 +1526,12 @@ class CodexIdeaSkillAdapter:
                     )
                     if goal_matches and conditions_match:
                         effective_include_direction = False
+                    elif goal_matches and not conditions_match:
+                        effective_include_direction = False
+                        prompt = prompt + "\ncurrent_conditions=" + canonical_json({
+                            "goal_revision_ref": delivered_goal.get("goal_revision_ref"),
+                            "conditions": cut_conditions,
+                        })
                     break
         return prompt + guidance_prompt(cut, resident=resident, include_body=include_body,
                                         include_direction=effective_include_direction, previous_prompts=prior), cut.binding

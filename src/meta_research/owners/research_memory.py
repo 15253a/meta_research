@@ -13373,8 +13373,15 @@ def _frozen_reasoning_evidence_closure(
         revision_verifier=revision_verifier,
         cited_documents=cited_documents,
     )
+    lit_refs = {
+        leaf["ref"] for leaf in evidence
+        if isinstance(leaf, dict) and leaf.get("kind") == "LiteratureRecord" and isinstance(leaf.get("ref"), str)
+    }
     try:
-        evidence.extend(plan_evidence_reuse_metric_leaves(context_pack))
+        for leaf in plan_evidence_reuse_metric_leaves(context_pack):
+            if isinstance(leaf, dict) and leaf.get("kind") == "paper" and leaf.get("ref") in lit_refs:
+                continue
+            evidence.append(leaf)
     except ReasoningContractError as error:
         raise OwnerConflict(str(error)) from error
     target_closures = context_pack.get("accepted_target_commit_closures")

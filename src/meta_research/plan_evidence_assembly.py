@@ -28,7 +28,7 @@ def _strip_hex64_fields(mapping: object) -> dict[str, object]:
             continue
         if isinstance(value, dict):
             cleaned[key] = _strip_hex64_fields(value)
-        elif isinstance(value, list):
+        elif isinstance(value, (list, tuple)):
             cleaned[key] = [
                 _strip_hex64_fields(item) if isinstance(item, dict) else item
                 for item in value

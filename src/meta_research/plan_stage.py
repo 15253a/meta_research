@@ -28,6 +28,7 @@ from meta_research.owners.common import (
     AcceptanceReceipt,
     OwnerConflict,
     canonical_hash,
+    canonical_json,
     accepted_idea_set_binding_from_public,
 )
 from meta_research.owners.research_graph import (
@@ -836,8 +837,39 @@ class PlanStageWorker:
                 human_collaboration=self._human_collaboration,
             )
         except PlanSkillContractError as error:
+            from meta_research.errors import ValidationIssueCollector
+            from meta_research.plan_contract import validate_plan_document
+            collector = ValidationIssueCollector()
+            ref_paths = {issue.path for issue in error.issues if issue.path}
+            collector.extend(error.issues)
+            if request.accepted_idea_set is not None:
+                try:
+                    validate_plan_document(
+                        document,
+                        question_ref=request.accepted_question.question_ref,
+                        idea_set_ref=request.accepted_idea_set.outcome_ref,
+                        context_pack_ref=request.context_pack_ref,
+                        context_pack_hash=request.context_pack_hash,
+                        accepted_idea_set=request.accepted_idea_set.idea_set,
+                        evidence_by_ref={},
+                        evidence_reference_revision=int(
+                            request.context_pack.get("evidence_reference_revision", 0)
+                        ),
+                    )
+                except PlanSkillContractError as struct_error:
+                    for issue in struct_error.issues:
+                        if issue.path and issue.path in ref_paths:
+                            continue
+                        if issue.code == "plan_evidence_ref_unbound" and ref_paths:
+                            continue
+                        collector.extend((issue,))
+            diag = (
+                canonical_json(collector.as_stage_rejection(max_items=8))
+                if collector.issues
+                else error.diagnostic
+            )
             raise RecoverablePlanSkillCandidateError(
-                str(error), diagnostic=error.diagnostic
+                str(error), diagnostic=diag, issues=collector.issues
             ) from error
         except OwnerConflict as error:
             if error.code not in {"plan_evidence_catalog_invalid", "plan_evidence_source_invalid"}:

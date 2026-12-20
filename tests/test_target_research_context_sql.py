@@ -84,7 +84,7 @@ def test_appended_context_reads_exact_accepted_proposal_content(context_owner):
     assert result["bundle_notes_source_ref"] == "proposal-1"
     assert result["bundle_notes_source_hash"] == canonical_hash(proposal)
     assert result["bundle_notes_text_hash"] == hashlib.sha256(b"Accepted audit handoff").hexdigest()
-    assert result["experiment_briefs"][0]["key"] == "audit"
+    assert result["work_briefs"][0]["key"] == "audit"
     assert result["obligations"] == [{"key": "split"}]
 
 
