@@ -9,7 +9,7 @@ description: 将当前 Question、完整 IdeaSet 和必要前驱交接转化为�
 
 ## 1. 角色、输入与输出 Union
 
-首轮收 Question 六字段、完整 `IdeaSet`、有效 Goal 与条件、前驱交接、`cycle_focus` 原文（若与冻结 Goal 完全一致，系统会省略 `cycle_focus` 并标为 `cycle_focus_same_as_goal: true`）、可选 `context_pack.creation_basis` 及 `rg_overview`；若读 `creation_basis`，按需传 `basis_ref`、必填 `expected_basis_hash` 与 `view="understanding"|"source"|"literature"` 调 `research_memory.creation_basis.read`。
+首轮收 Question 五字段、完整 `IdeaSet`、有效 Goal 与条件、前驱交接、`cycle_focus` 原文（若与冻结 Goal 完全一致，系统会省略 `cycle_focus` 并标为 `cycle_focus_same_as_goal: true`）、可选 `context_pack.creation_basis` 及 `rg_overview`；若读 `creation_basis`，按需传 `basis_ref`（通道已绑定时可省，无哈希参数）与 `view="understanding"|"source"|"literature"` 调 `research_memory.creation_basis.read`。
 
 输出唯一闭合信封 `{"plan": PlanDocument}`，含 `answer_contract.obligations`、同级 `coverage`、`experiment_briefs`、`selected_evidence_bindings`、`notes` 与必传 `evidence_accounting`（无处置说明传 `null`）。系统按 `experiment_briefs` 派生去向：非空进 Bundle（`experiments_required`）；`[]` 跳过 Bundle 交 Reasoning（`no_new_experiment_required`，不代表义务全履行）。
 

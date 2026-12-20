@@ -37,7 +37,7 @@ class _QuestionRestatingPlanSkill(_DeterministicPlanSkill):
         document = super()._document(request)
         contract = document["answer_contract"]
         contract["obligations"][0]["statement"] = request.accepted_question_content[
-            "unknown_statement"
+            "objective"
         ]
         without_hash = {
             key: value

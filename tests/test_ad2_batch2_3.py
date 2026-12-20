@@ -64,11 +64,10 @@ class _DraftingProvider:
             request,
             content={
                 "title": "Bounded first question",
-                "unknown_statement": "Which evidence gap decides feasibility?",
-                "answer_shape": "Direct comparative evidence table.",
-                "applicability_scope": "Active Quest",
-                "background_context": "Initial setup",
-                "requirements_constraints": "Keep provenance intact",
+                "objective": "Which evidence gap decides feasibility?",
+                "completion_criteria": "Direct comparative evidence table.",
+                "background": "Initial setup",
+                "scope_and_constraints": "Active Quest. Keep provenance intact",
             },
             adapter_kind="codex_companion_root",
             companion_native_session_ref=request.companion_native_session_ref or "native_ad2_companion",
@@ -87,11 +86,10 @@ class _DraftingProvider:
                     reply=json.dumps({
                         "proposal": {
                             "title": "Rewritten draft B",
-                            "unknown_statement": "Does rewriting produce updated draft B?",
-                            "answer_shape": "Direct structured research proposal B.",
-                            "applicability_scope": "Active Quest",
-                            "background_context": "Rewritten via AI draft turn.",
-                            "requirements_constraints": "Keep saved draft A separate until confirmed.",
+                            "objective": "Does rewriting produce updated draft B?",
+                            "completion_criteria": "Direct structured research proposal B.",
+                            "background": "Rewritten via AI draft turn.",
+                            "scope_and_constraints": "Active Quest. Keep saved draft A separate until confirmed.",
                         }
                     }),
                     native_session_ref=request.native_session_ref or "native_ad2_manual",
@@ -101,11 +99,10 @@ class _DraftingProvider:
                 reply=json.dumps({
                     "proposal": {
                         "title": "AI drafted manual question",
-                        "unknown_statement": "Does unified AI drafting produce 6 fields?",
-                        "answer_shape": "Direct structured research proposal.",
-                        "applicability_scope": "Active Quest",
-                        "background_context": "Synthesized asynchronously via 202.",
-                        "requirements_constraints": "Preserve existing Quest Goal.",
+                        "objective": "Does unified AI drafting produce 5 fields?",
+                        "completion_criteria": "Direct structured research proposal.",
+                        "background": "Synthesized asynchronously via 202.",
+                        "scope_and_constraints": "Active Quest. Preserve existing Quest Goal.",
                     }
                 }),
                 native_session_ref=request.native_session_ref or "native_ad2_manual",
@@ -121,11 +118,10 @@ class _DraftingProvider:
         return {
             "content": {
                 "title": "AI drafted manual question",
-                "unknown_statement": "Does unified AI drafting produce 6 fields?",
-                "answer_shape": "Direct structured research proposal.",
-                "applicability_scope": "Active Quest",
-                "background_context": "Synthesized asynchronously via 202.",
-                "requirements_constraints": "Preserve existing Quest Goal.",
+                "objective": "Does unified AI drafting produce 5 fields?",
+                "completion_criteria": "Direct structured research proposal.",
+                "background": "Synthesized asynchronously via 202.",
+                "scope_and_constraints": "Active Quest. Preserve existing Quest Goal.",
             },
             "native_session_ref": getattr(request, "native_session_ref", None) or "native_manual_draft",
             "adapter_kind": "codex_companion_root",
@@ -593,7 +589,7 @@ def test_ad2_2_to_ad2_5_companion_surface_fresh_goals_and_streamlined_creation(
             f"/api/v1/manual-question-creations/{context_ref}/ai-draft",
             headers={**auth_headers, "Idempotency-Key": "manual-ai-draft"},
             json={
-                "fields": {"title": "Partial idea", "unknown_statement": ""},
+                "fields": {"title": "Partial idea", "objective": ""},
                 "intent": "Fill out clean structured proposal",
                 "use_deepfetch": False,
             },
@@ -605,11 +601,10 @@ def test_ad2_2_to_ad2_5_companion_surface_fresh_goals_and_streamlined_creation(
 
         six_fields = {
             "title": "Single-tx manual question",
-            "unknown_statement": "Does the unified flow commit atomically?",
-            "answer_shape": "Accepted RG Question with provenance.",
-            "applicability_scope": "Active Quest",
-            "background_context": "Direct 6-field confirmation.",
-            "requirements_constraints": "Zero separate preview or seed clicks.",
+            "objective": "Does the unified flow commit atomically?",
+            "completion_criteria": "Accepted RG Question with provenance.",
+            "background": "Direct 5-field confirmation.",
+            "scope_and_constraints": "Active Quest. Zero separate preview or seed clicks.",
         }
         confirmed = client.post(
             f"/api/v1/manual-question-creations/{context_ref}/proposal-confirmation",
@@ -700,7 +695,7 @@ def test_ad2_2_to_ad2_5_companion_surface_fresh_goals_and_streamlined_creation(
             f"/api/v1/manual-question-creations/{context_ref2}/ai-draft",
             headers={**auth_headers, "Idempotency-Key": "manual-ai-draft-plain-advice"},
             json={
-                "fields": {"title": "Partial idea", "unknown_statement": ""},
+                "fields": {"title": "Partial idea", "objective": ""},
                 "intent": "plain-advice-only check",
                 "use_deepfetch": False,
             },
@@ -729,16 +724,14 @@ def test_ad2_manual_deepfetch_only_passes_literature_snapshot_to_companion(
         captured["prompt"] = str(kwargs["prompt"])
         return (
             {
-                "reply": json.dumps(
-                    {
-                        "title": "Lit-backed draft",
-                        "unknown_statement": "Does literature snapshot reach drafting prompt?",
-                        "answer_shape": "Snapshot-backed draft.",
-                        "applicability_scope": "Active Quest",
-                        "background_context": "DeepFetch only without uploaded files.",
-                        "requirements_constraints": "Reference accepted snapshot only.",
-                    }
-                )
+                "reply": "Drafted literature-backed 5-field proposal.",
+                "proposal": {
+                    "title": "Lit-backed draft",
+                    "objective": "Does literature snapshot reach drafting prompt?",
+                    "completion_criteria": "Snapshot-backed draft.",
+                    "background": "DeepFetch only without uploaded files.",
+                    "scope_and_constraints": "Active Quest. Reference accepted snapshot only.",
+                },
             },
             "native_lit_only",
             "",
@@ -772,7 +765,7 @@ def test_ad2_manual_deepfetch_only_passes_literature_snapshot_to_companion(
     )
     prompt = captured["prompt"]
     assert "lit_snap_test_01" in prompt
-    assert ("a" * 64) in prompt
+    assert ("a" * 64) not in prompt
     assert "Key literature finding X." in prompt
     assert "Small sample" in prompt
     assert "Paper One" in prompt

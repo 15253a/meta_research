@@ -20,9 +20,13 @@ from test_creation_material_consumption import _call, _open, _value
 from test_root_workspace import _make
 
 
-QUESTION = {"title": "Compare the calibration", "unknown_statement": "Does the cold condition reproduce the effect?",
-    "answer_shape": "A controlled comparison", "applicability_scope": "Small calibration experiment",
-    "background_context": "Reported original16 and trial25", "requirements_constraints": "Keep conditions explicit"}
+QUESTION = {
+    "title": "Compare the calibration",
+    "objective": "Does the cold condition reproduce the effect?",
+    "completion_criteria": "A controlled comparison with explicit conditions.",
+    "background": "Reported original16 and trial25",
+    "scope_and_constraints": "Small calibration experiment; keep conditions explicit",
+}
 
 
 class ProtectedCreationFixture(CodexCompanionAdapter):
@@ -49,7 +53,7 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
         (work.work_directory / "trial.txt").write_text("trial 25\n", encoding="utf-8")
         if arguments["operation_name"] == "initialization-understanding":
             prompt = arguments["prompt"]
-            loaded = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])[0]
+            loaded = json.JSONDecoder().raw_decode(prompt[prompt.index('{"'):])[0]
             assert loaded["instruction_bundle"]["bundle_hash"] == first_creation_instructions()["bundle_hash"]
         assert arguments["operation_name"] in {"initialization-understanding", "first-question-synthesis", "companion-turn"}
         assert "extra_runtime_conditions" in arguments
@@ -59,76 +63,67 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
         gateway = self._workspaces._creation_gateway
         if work.read_basis is not None and not work.read_basis_historical:
             references = []
+        elif arguments["mcp_token"] is None:
+            references = list(work.operation.inputs.references)
         else:
             listing = _value(_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[0]))
             references = listing["references"]
         reassessment = None
         if work.read_basis_historical:
             prompt = arguments["prompt"]
-            reassessment = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])[0]["reassessment"]
-        inherited = []
-        old = None if reassessment is None else reassessment["prior_understanding"]
-        retained_refs = set()
+            reassessment = json.JSONDecoder().raw_decode(prompt[prompt.index('{"'):])[0]["reassessment"]
         understanding = empty_understanding()
-        for reference in references:
+        for idx, reference in enumerate(references):
             ref = reference["reference_ref"]
-            eligible = [] if reassessment is None else [item["witness"] for item in reassessment["evidence_facts"]
-                if item["live_source_eligible"] and item["witness"]["reference_ref"] == ref]
-            if eligible:
-                prior_coverage = next(item for item in old["coverage"] if item["material_key"] == ref)
-                old_refs = {item["witness_ref"] for item in eligible}
-                if all(citation["witness_ref"] in old_refs for citation in prior_coverage["read_ranges"]):
-                    understanding["coverage"].append(copy.deepcopy(prior_coverage))
-                    inherited.extend({"kind": "live_source", "witness_ref": item["witness_ref"], "selected_material_key": None} for item in eligible)
-                    retained_refs.update(item["ref"] for field in ("material_composition", "work_already_done", "claims_and_conditions", "conflicts", "gaps", "unfinished_questions")
-                        for item in old[field] if all(citation["witness_ref"] in old_refs for citation in item["sources"]))
-                    continue
-            entries = _value(_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[0], reference_ref=ref))["entries"]
-            entry = entries[0]
-            path = entry["path"]
-            if reference["source"]["kind"] == "directory":
-                entry = next(item for item in entries if item["path"] == "note.txt")
-                path = "note.txt"
-            page = _value(_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[1], reference_ref=ref,
-                path=path, observation_ref=entry["observation"]["observation_ref"], max_bytes=65536))
-            citation = {"witness_ref": page["read_witness"]["witness_ref"], "location": "original note"}
-            understanding["coverage"].append({"material_key": ref, "kind": "partial" if reference["source"]["kind"] == "directory" else "read",
-                "read_ranges": [citation], "unread_description": "Large sibling was not read." if reference["source"]["kind"] == "directory" else ""})
-            statement_ref = ref if reassessment is None else ref + ":" + work.operation.operation_ref
-            understanding["claims_and_conditions"].append({"ref": statement_ref, "text": page["text"], "kind": "reported_work",
-                "conditions": ["Calibration condition recorded in the note."], "sources": [citation]})
-            if self.selection in {"original", "both"}:
-                understanding["selection"].append({"source": {"kind": "original_file", "reference_ref": ref,
-                    "path": path, "observation_ref": entry["observation"]["observation_ref"]}, "custody": self.original_custody, "reason": "Keep the original."})
-        if self.selection in {"result", "both"} and reassessment is None:
-            understanding["selection"].append({"source": {"kind": "work_file", "work_ref": work.work_ref, "path": "trial.txt", "trial_ref": None},
-                "custody": "linked_local", "reason": "Keep the selected trial."})
+            mat_key = f"M{idx + 1}" if reassessment is not None else ref
+            if arguments["mcp_token"] is None:
+                abs_path = Path(reference["source"]["absolute_path"])
+                if reference["source"]["kind"] == "directory":
+                    candidate = abs_path / "note.txt"
+                    if not candidate.is_file():
+                        candidate = next(p for p in sorted(abs_path.iterdir()) if p.is_file())
+                    target_file = candidate
+                    path = candidate.name
+                else:
+                    target_file = abs_path
+                    path = abs_path.name
+                text_body = target_file.read_text(encoding="utf-8")
+            else:
+                entries = _value(_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[0], reference_ref=ref))["entries"]
+                entry = entries[0]
+                path = entry["path"]
+                if reference["source"]["kind"] == "directory":
+                    entry = next(item for item in entries if item["path"] == "note.txt")
+                    path = "note.txt"
+                page = _value(_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[1], reference_ref=ref,
+                    path=path, observation_ref=entry["observation"]["observation_ref"], max_bytes=65536))
+                text_body = page["text"]
+            understanding["materials"].append({
+                "material_key": mat_key,
+                "read_status": "partial" if reference["source"]["kind"] == "directory" else "read",
+                "summary": f"Read {path}.",
+                "unread_scope": "Large sibling was not read." if reference["source"]["kind"] == "directory" else "",
+            })
+            understanding["key_findings"].append({
+                "text": text_body,
+                "kind": "observed",
+                "sources": [{"material_key": mat_key, "location": "original note"}],
+            })
         if arguments["operation_name"] == "initialization-understanding":
             from jsonschema import Draft202012Validator
             if reassessment is not None:
-                keys = []
-                for source in reassessment["prior_sources"]:
-                    if source["binding"] is None:
-                        continue
-                    try:
-                        self._workspaces._hc._research_memory.creation_bases.read_source(
-                            self._workspaces._hc._research_memory.creation_bases.query(work.read_basis["basis_ref"]), source["material_key"], 0, 1)
-                    except OwnerConflict:
-                        continue
-                    if not any(item["source"] == source["source"] for item in understanding["selection"]):
-                        keys.append(source["material_key"])
-                replacements = [item["ref"] for item in understanding["claims_and_conditions"]]
-                delta = {"predecessor": reassessment["predecessor"], "change_assessment": "Apply the current goal and read only changed entrances.",
-                    "decisions": [{"prior_statement_ref": item["ref"], "disposition": "retain" if item["ref"] in retained_refs else "replace",
-                        "explanation": "Original observations remain valid." if item["ref"] in retained_refs else "Changed material was read in this operation.",
-                        "applicable_conditions": item["conditions"], "affected_scope": "" if item["ref"] in retained_refs else "Changed material",
-                        "creation_limit": "none", "replacement_refs": [] if item["ref"] in retained_refs else replacements}
-                        for field in ("material_composition", "work_already_done", "claims_and_conditions", "conflicts", "gaps", "unfinished_questions") for item in old[field]],
-                    "additions": understanding, "inherited_evidence": inherited, "inherited_selection_keys": keys,
-                    "literature_decisions": [{"snapshot_ref": ref, "snapshot_hash": item["snapshot"]["snapshot_hash"],
-                        "disposition": "retain", "applicable_conditions": ["Existing condition-specific literature."],
-                        "affected_scope": "Current goal still needs a controlled comparison.", "limitations": "Existing snapshot only, no new search."}
-                        for ref, item in reassessment["prior_literature"].items()]}
+                delta = {
+                    "change_summary": "Apply the current goal and read updated entrances.",
+                    "understanding": understanding,
+                    "literature_decisions": [
+                        {
+                            "snapshot_ref": ref,
+                            "disposition": "retain",
+                            "reason": "Existing snapshot still applies to this comparison.",
+                        }
+                        for ref in (reassessment.get("prior_literature") or {})
+                    ],
+                }
                 Draft202012Validator(arguments["schema"]).validate(delta)
                 return delta, "native-parent", ""
             expected_aliases = [f"M{i + 1}" for i in range(len(references))]
@@ -141,8 +136,8 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
             return {"reply": "The bounded notes support an editable calibration comparison."}, "native-parent", ""
         basis = self._workspaces._hc._research_memory.creation_bases.query(work.read_basis["basis_ref"], work.read_basis["basis_hash"])
         value = _value(_call(gateway, Connection(), "research_memory.creation_basis.read", basis_ref=basis["basis_ref"],
-            expected_basis_hash=basis["basis_hash"], view="understanding", limit=16384))
-        assert value["basis_hash"] == basis["basis_hash"]
+            view="understanding", limit=16384))
+        assert "basis_hash" not in value
         for source in basis["sources"]:
             if source["binding"] is not None:
                 version = source["binding"]["version_ref"]
@@ -159,15 +154,17 @@ class ProtectedCreationFixture(CodexCompanionAdapter):
             snapshot = work.read_literature["snapshot_ref"]
             summary = _value(_call(gateway, Connection(), "research_memory.content.read", source_ref=snapshot, version_ref=snapshot))
             assert summary
-            revised = copy.deepcopy(basis["understanding"])
-            claim = revised["claims_and_conditions"][0]
-            claim["text"] = "The literature counterproof qualifies the original16 claim: a condition-specific comparison remains necessary."
-            claim["conditions"].append("The accepted paper does not establish transfer to the cold condition.")
             original_ref = next(item["reference_ref"] for item in basis["material_references"]["references"])
-            revision = {"understanding": revised, "corrections": [{"prior_statement_ref": claim["ref"],
-                "disposition": "qualified", "explanation": "The accepted paper supplies a counterexample to unrestricted transfer.",
-                "original_sources": [original_ref], "literature_sources": [{"paper_id": "doi:10.1000/example.one", "locator": "loc-1"}]}],
-                "search_assessment": "One accepted paper qualifies transfer; the second has no accepted full text."}
+            revision = {
+                "corrections": [{
+                    "subject": "original16 claim",
+                    "disposition": "qualified",
+                    "explanation": "The accepted paper supplies a counterexample to unrestricted transfer.",
+                    "material_keys": [original_ref],
+                    "citations": [{"paper_id": "doi:10.1000/example.one", "locator": "loc-1"}],
+                }],
+                "search_assessment": "One accepted paper qualifies transfer; the second has no accepted full text.",
+            }
         if arguments["operation_name"] == "companion-turn":
             return {"reply": "The bounded notes and accepted evidence support an editable calibration comparison.",
                 **({} if revision is None else {"revision": revision})}, "native-parent", ""
@@ -227,7 +224,7 @@ def test_actual_adapter_methods_share_current_protected_gateway_and_readers(tmp_
             request = InitializationUnderstandingRequest(anchor.ref, anchor.draft_revision, anchor.draft_hash, {}, empty_manifest(),
                 "adapter-understanding", binding.location.root_session_ref, None, inputs=inputs)
             result = adapter.understand_initialization(request)
-            assert len(result.input_identity.consumed) == 1
+            assert len(result.input_identity.consumed) == 0
             memory = runtime.owners.research_memory.creation_bases
             basis = memory.accept_reference_prepared(request, result)
             context = memory.project(basis, None, binding)

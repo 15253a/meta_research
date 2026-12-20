@@ -790,7 +790,7 @@ export function QuestCompanion({
                 </span>
               </summary>
               <div className="assistant-fold-body">
-                <p>{questionContext.unknown_statement ?? "这个问题暂时没有更多说明。"}</p>
+                <p>{questionContext.objective ?? "这个问题暂时没有更多说明。"}</p>
               </div>
             </details>
           </article>

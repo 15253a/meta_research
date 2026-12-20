@@ -10,9 +10,9 @@ const QUESTION = {
   question_ref: "question-plan-038",
   graph_revision: 208,
   title: "必要结构信息",
-  unknown_statement: "压缩推理轨迹后，哪些结构信息是保持长链一致性的必要条件？",
-  answer_shape: "形成带反例和证据边界的比较结论。",
-  applicability_scope: "覆盖 1.5B–3B 模型；不包含必须调用外部工具的任务。",
+  objective: "压缩推理轨迹后，哪些结构信息是保持长链一致性的必要条件？",
+  completion_criteria: "形成带反例和证据边界的比较结论。",
+  scope_and_constraints: "覆盖 1.5B–3B 模型；不包含必须调用外部工具的任务。",
 };
 
 function receipt(

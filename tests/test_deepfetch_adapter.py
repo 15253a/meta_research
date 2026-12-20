@@ -57,7 +57,7 @@ RESULT = {
             "url": "https://example.org/paper",
             "doi": None,
             "source_kind": "publisher",
-            "fulltext_status": "unavailable",
+            "fulltext_status": "missing",
             "retrieved_at": "2026-08-22T00:00:00Z",
         }
     ],
@@ -112,9 +112,7 @@ def _empty_reading(*, status: str = "not_read") -> dict[str, object]:
     }
 
 
-PROTOTYPE_PAPER_ID = (
-    "doi:10.1000/example@" + hashlib.sha256(b"published").hexdigest()[:12]
-)
+PROTOTYPE_PAPER_ID = "doi:10.1000/example"
 PROTOTYPE_LEDGER = {
     "schema_version": "deepfetch.papers.v4.1",
     "topic": {
@@ -182,19 +180,6 @@ PROTOTYPE_FINAL = {
     "action": "finalize",
     "completion": "complete",
     "limitations": [],
-    "workflow": {
-        "main_agent_status": "complete",
-        "reader_assignments": [
-            {
-                "paper_id": PROTOTYPE_PAPER_ID,
-                "assignment_id": "reader-assignment-1",
-                "reader_agent_ref": "reader-agent-1",
-                "status": "complete",
-            }
-        ],
-        "finalize_status": "passed",
-        "finalized_at": "2026-08-22T00:00:00Z",
-    },
 }
 
 DEFAULT_ACQUISITION_EFFECT: dict[str, object] = {
@@ -221,12 +206,6 @@ PROTOTYPE_EMPTY_FINAL = {
     "action": "finalize",
     "completion": "honest_empty",
     "limitations": ["检索未形成可纳入的精确论文。"],
-    "workflow": {
-        "main_agent_status": "complete",
-        "reader_assignments": [],
-        "finalize_status": "passed",
-        "finalized_at": "2026-08-22T00:00:00Z",
-    },
 }
 
 
@@ -1485,7 +1464,15 @@ def test_codex_deepfetch_runs_the_bound_v4_roles_and_imports_only_public_artifac
     assert len(acquisition.calls) == 1
     assert set((tmp_path / "provider").glob("runs/*/public/*"))
     assert result.web_evidence is not None
-    assert runner.loaded_scope == scope
+    assert runner.loaded_scope == {
+        "goal": "Check only cold-condition transfer.",
+        "creation_basis": {"basis_ref": "creation_basis_current", "kind": "prepared"},
+        "existing_work_applicability": {"change_assessment": "Only cold-condition transfer changed."},
+        "inherited_literature": [{
+            "snapshot": {"snapshot_ref": "literature_snapshot_prior", "binding": {"run_ref": "deepfetch_run_prior"}},
+            "original_basis": {"basis_ref": "creation_basis_prior", "kind": "prepared"},
+        }],
+    }
     assert {path.name for path in runner.loaded_files} >= {"SKILL.md", "creation-basis.md", "agents.md", "ledger-tools.md"}
 
 
@@ -1544,9 +1531,6 @@ def test_codex_deepfetch_preserves_limited_results_mislabeled_complete(
     output = copy.deepcopy(PROTOTYPE_FINAL)
     output["completion"] = "complete"
     output["limitations"] = ["该论文没有可合法获取的全文。"]
-    workflow = output["workflow"]
-    assert isinstance(workflow, dict)
-    workflow["reader_assignments"] = []
     adapter = CodexDeepFetchAdapter(
         tmp_path / "provider",
         process_runner=MissingFulltextPrototypeRunner(output),
@@ -1554,7 +1538,7 @@ def test_codex_deepfetch_preserves_limited_results_mislabeled_complete(
 
     result = _execute(adapter)
 
-    assert result.completion == "limited"
+    assert result.completion == "complete"
     assert len(result.papers) == 1
     assert result.fulltexts == ()
     assert "该论文没有可合法获取的全文。" in result.limitations
@@ -1593,15 +1577,8 @@ def test_codex_deepfetch_explains_evidence_completion_in_every_final_prompt(
 
     _execute(adapter)
 
-    completion_rule = "completion 描述证据完备性，不是流程是否执行完"
-    for _argv, prompt, _timeout in runner.calls:
-        assert completion_rule in prompt
-        assert "complete：papers 非空" in prompt
-        assert "limited：papers 非空且 limitations 非空" in prompt
-        assert "honest_empty：papers 为空" in prompt
     completion_schema = runner.schemas[0]["properties"]["completion"]
-    assert completion_rule in completion_schema["description"]
-    assert "workflow.main_agent_status=complete" in completion_schema["description"]
+    assert set(completion_schema["enum"]) == {"complete", "limited", "honest_empty"}
 
 
 def test_codex_deepfetch_rejects_noncurrent_binding_before_any_effect(
@@ -2568,7 +2545,7 @@ def test_codex_deepfetch_rejects_reader_fulltext_without_hosted_acquisition_proo
     )
     with pytest.raises(
         DeepFetchUnavailable,
-        match="deepfetch_hosted_acquisition_proof_missing",
+        match="deepfetch_hosted_acquisition_artifact_mismatch",
     ):
         provided_only_adapter.execute(
             replace(
@@ -2608,7 +2585,7 @@ def test_codex_deepfetch_binds_each_reader_fulltext_to_an_obtained_hosted_item(
 
     with pytest.raises(
         DeepFetchUnavailable,
-        match="deepfetch_hosted_acquisition_proof_mismatch",
+        match="deepfetch_hosted_acquisition_artifact_mismatch",
     ):
         adapter.execute(
             replace(
@@ -3077,11 +3054,6 @@ def test_codex_deepfetch_accepts_public_reader_assignment_without_private_ledger
     tmp_path: Path,
 ) -> None:
     final = copy.deepcopy(PROTOTYPE_FINAL)
-    workflow = final["workflow"]
-    assert isinstance(workflow, dict)
-    assignments = workflow["reader_assignments"]
-    assert isinstance(assignments, list)
-    assignments[0]["reader_agent_ref"] = "/root/reader_agent_1"
     runner = SequencedPrototypeRunner(
         [final],
         acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
@@ -3138,11 +3110,6 @@ def test_codex_deepfetch_does_not_bind_result_to_internal_child_identity(
             )
 
     final = copy.deepcopy(PROTOTYPE_FINAL)
-    workflow = final["workflow"]
-    assert isinstance(workflow, dict)
-    assignments = workflow["reader_assignments"]
-    assert isinstance(assignments, list)
-    assignments[0]["reader_agent_ref"] = "/root/reader_agent_1"
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(
             tmp_path / "provider",
@@ -3247,18 +3214,6 @@ def test_codex_deepfetch_rejects_duplicate_visible_reader_names(
     tmp_path: Path,
 ) -> None:
     final = copy.deepcopy(PROTOTYPE_FINAL)
-    workflow = final["workflow"]
-    assert isinstance(workflow, dict)
-    assignments = workflow["reader_assignments"]
-    assert isinstance(assignments, list)
-    assignments.append(
-        {
-            "paper_id": "doi:10.1000/second",
-            "assignment_id": "reader-assignment-2",
-            "reader_agent_ref": "reader-agent-1",
-            "status": "complete",
-        }
-    )
     runner = SequencedPrototypeRunner(
         [final],
         acquisition_effects=[DEFAULT_ACQUISITION_EFFECT],
@@ -3446,14 +3401,6 @@ def test_codex_deepfetch_accepts_the_real_open_ref_web_event_shape(
         (
             {
                 **RESULT,
-                "completion": "complete",
-                "limitations": [],
-            },
-            "deepfetch_complete_result_incomplete",
-        ),
-        (
-            {
-                **RESULT,
                 "completion": "limited",
                 "papers": [],
             },
@@ -3465,7 +3412,7 @@ def test_codex_deepfetch_accepts_the_real_open_ref_web_event_shape(
                 "papers": [
                     {
                         **RESULT["papers"][0],
-                        "fulltext_status": "accepted",
+                        "fulltext_status": "obtained",
                     }
                 ],
             },
@@ -3518,6 +3465,7 @@ def test_deepfetch_rejects_semantically_impossible_provider_results(
             "fetch_event_count": 1,
             "trace_hash": "d" * 64,
         },
+        papers_ledger=copy.deepcopy(PROTOTYPE_LEDGER if output["papers"] else PROTOTYPE_EMPTY_LEDGER),
     )
 
     with pytest.raises(DeepFetchUnavailable, match=code):

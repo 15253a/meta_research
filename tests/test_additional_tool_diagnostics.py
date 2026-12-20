@@ -178,7 +178,7 @@ def test_creation_source_missing_selector_is_argument_error_and_original_basis_s
             assert _native(work, "echo ready").returncode == 0
             channel = work.channel(("research_memory.creation_basis.read",))
             gateway = runtime.harnesses._gateway
-            arguments = {"basis_ref": basis["basis_ref"], "expected_basis_hash": basis["basis_hash"], "view": "source"}
+            arguments = {"basis_ref": basis["basis_ref"], "view": "source"}
             material = basis["sources"][0]
             original = gateway_call(gateway, channel, "research_memory.creation_basis.read", **arguments,
                                     material_key=material["material_key"])
@@ -194,7 +194,8 @@ def test_creation_source_missing_selector_is_argument_error_and_original_basis_s
             assert not continued["isError"], continued
             assert continued["structuredContent"] == original["structuredContent"]
             assert continued["structuredContent"]["text"] == "original 16\n"
-            assert continued["structuredContent"]["basis_hash"] == basis["basis_hash"]
+            assert "basis_hash" not in continued["structuredContent"]
+            assert continued["structuredContent"]["basis_ref"] == basis["basis_ref"]
             page_failure = gateway_call(gateway, channel, "research_memory.creation_basis.read",
                 **{**arguments, "view": "understanding"}, offset=10**9)
             assert page_failure["structuredContent"]["code"] == "stage_context_offset_invalid"

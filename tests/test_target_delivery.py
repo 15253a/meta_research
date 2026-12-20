@@ -50,7 +50,7 @@ def test_target_prompt_has_complete_selected_science_without_unrelated_briefs():
         frozen_input_manifest_path='/isolated/frozen/manifest.json',
         research_context={'cycle_ref': 'cycle:target', 'graph_ref': 'graph:target', 'stage_request_ref': 'stage-request:target', 'target_ref': handle.target_ref, 'cycle_position': {'cycle_ref': 'cycle:target', 'round': 1,
             'cycle_focus': 'Audit patient split', 'focus_source': {'request_ref': 'fixture-start'}},
-            'question':{'unknown_statement':'Is the patient split leakage-free?'},
+            'question':{'objective':'Is the patient split leakage-free?'},
             'obligations':[{'statement':'Audit actual patient overlap'}],
             'experiment_briefs':[{'goal':'Get independent split evidence'}],
             'plan_notes':'diagnostic priority', 'bundle_notes':'中文'*6000})

@@ -66,7 +66,7 @@ def context_owner():
 
     owner = object.__new__(SQLiteTargetRunGraphAuthority)
     owner._database = Database()
-    owner._memory = SimpleNamespace(read_question_content=lambda *_: {"unknown_statement": "Is the split valid?"})
+    owner._memory = SimpleNamespace(read_question_content=lambda *_: {"objective": "Is the split valid?"})
     graph = SimpleNamespace(
         cycle_ref="cycle:target", graph_ref="graph-1", request_ref="request-1", quest_ref="quest-1", submission_ref="initial-submission", target_plan_hash="b" * 64,
         target_plan={"initial_strategy_update": {"notes": "Initial handoff"}},

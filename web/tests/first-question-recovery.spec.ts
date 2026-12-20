@@ -102,8 +102,8 @@ test("late creation assistant completion clears its obsolete polling timeout wit
   creation.proposal_generation!.completed_at = started.getTime() / 1000 + 240;
   creation.proposal = { ref: "proposal-recovery", revision: 1, hash: "b".repeat(64), basis_revision: 1,
     basis_hash: creation.quest_draft.hash, status: "current", literature_snapshot_ref: null,
-    content: { title: "A supported research question", unknown_statement: "What can transfer?", answer_shape: "Evidence and limitations",
-      applicability_scope: "Observed conditions", background_context: "", requirements_constraints: "" } };
+    content: { title: "A supported research question", objective: "What can transfer?", completion_criteria: "Evidence and limitations",
+      scope_and_constraints: "Observed conditions", background: "" } };
   creation.confirmation_preview = { ref: "preview-recovery", hash: "c".repeat(64), schema_ref: "fixture", basis_revision: 1,
     basis_hash: creation.quest_draft.hash, proposal_ref: creation.proposal.ref, proposal_hash: creation.proposal.hash,
     status: "current", target_assertions: [], will_happen: ["Create the accepted research task"], will_not_happen: [], feed_revision: 1 };
@@ -114,7 +114,7 @@ test("late creation assistant completion clears its obsolete polling timeout wit
   await expect(assistant).toContainText("The task and limits remain intact.");
   await expect(timeout).toHaveCount(0);
   await expect(page.locator(".seed-field[data-field=title] .seed-field-head")).toContainText("首问题标题");
-  await expect(page.locator(".seed-field[data-field=unknown_statement] .seed-field-head")).toContainText("首问题要解决的未知");
+  await expect(page.locator(".seed-field[data-field=objective] .seed-field-head")).toContainText("首问题核心目标");
   expect(calls.generations).toBe(1);
   expect(calls.messages).toBe(1);
   for (const width of [1440, 390]) {

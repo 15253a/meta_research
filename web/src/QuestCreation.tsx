@@ -90,43 +90,35 @@ const proposalFields: Array<{
     placeholder: "简短、稳定的导航标题",
   },
   {
-    key: "unknown_statement",
-    label: "首问题要解决的未知",
-    code: "unknown_statement",
+    key: "objective",
+    label: "首问题核心目标",
+    code: "objective",
     required: true,
     rows: 3,
-    placeholder: "真正还不知道、需要研究回答的是什么？",
+    placeholder: "要解决的研究问题或要达成的核心里程碑目标。",
   },
   {
-    key: "answer_shape",
-    label: "首问题的答案形态",
-    code: "answer_shape",
+    key: "completion_criteria",
+    label: "首问题完成标准",
+    code: "completion_criteria",
     required: true,
     rows: 3,
-    placeholder: "需要回答什么、形成何种结论并说明哪些边界？保留题意已有的真实要求。",
+    placeholder: "客观验收/完成标准，保留题意已有的真实要求，不预定正结果。",
   },
   {
-    key: "applicability_scope",
-    label: "首问题的适用范围",
-    code: "applicability_scope",
-    required: true,
-    rows: 3,
-    full: true,
-    placeholder: "答案适用于哪些对象、条件和范围？明确排除什么？",
-  },
-  {
-    key: "background_context",
+    key: "background",
     label: "首问题背景上下文",
-    code: "background_context",
+    code: "background",
     rows: 3,
     placeholder: "按需补充理解问题所需的背景，可留空。",
   },
   {
-    key: "requirements_constraints",
-    label: "首问题含义约束",
-    code: "requirements_constraints",
+    key: "scope_and_constraints",
+    label: "首问题范围与约束",
+    code: "scope_and_constraints",
     rows: 3,
-    placeholder: "按需写会改变题意的真实要求、约束及来源；普通实施偏好不作为硬约束。可留空。",
+    full: true,
+    placeholder: "按需写适用范围、排除项与会改变题意的真实约束及来源；普通实施偏好不作为硬约束。可留空。",
   },
 ];
 
@@ -2431,7 +2423,21 @@ function sameQuestion(left: QuestionContent | null, right: QuestionContent | nul
 
 function meaningful(value: string): boolean {
   const normalized = value.trim().toLowerCase();
-  return Boolean(normalized) && !["unknown", "not_applicable", "not applicable", "n/a", "na"].includes(normalized);
+  return Boolean(normalized) && ![
+    "unknown",
+    "not_applicable",
+    "not applicable",
+    "n/a",
+    "na",
+    "tbd",
+    "none",
+    "null",
+    "-",
+    "无",
+    "暂无",
+    "待定",
+    "略",
+  ].includes(normalized);
 }
 
 function draftIsComplete(value: QuestDraft): boolean {
@@ -2443,9 +2449,8 @@ function draftIsComplete(value: QuestDraft): boolean {
 function questionIsComplete(value: QuestionContent | null): boolean {
   return Boolean(value && [
     value.title,
-    value.unknown_statement,
-    value.answer_shape,
-    value.applicability_scope,
+    value.objective,
+    value.completion_criteria,
   ].every(meaningful));
 }
 

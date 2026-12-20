@@ -41,11 +41,10 @@ from meta_research.quest_drafting import (
 
 QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": "尚不明确哪种自监督去噪条件能保留稀有形态。",
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "研究稀有细胞形态。",
-    "requirements_constraints": "两周内，使用获准 GPU。",
+    "objective": "尚不明确哪种自监督去噪条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "研究稀有细胞形态。",
+    "scope_and_constraints": "低照度荧光显微公开数据。 两周内，使用获准 GPU。",
 }
 
 
@@ -283,7 +282,7 @@ def test_question_drafting_allows_empty_optional_background_and_constraints(
 ) -> None:
     from jsonschema import Draft202012Validator
 
-    question = {**QUESTION, "background_context": "", "requirements_constraints": ""}
+    question = {**QUESTION, "background": "", "scope_and_constraints": ""}
     output = (
         {"content": question, "revision": None}
         if companion_fork else question
@@ -342,12 +341,12 @@ def test_companion_proposal_fork_returns_public_content_without_replacing_root_s
 
 
 @pytest.mark.parametrize(
-    "field", ["title", "unknown_statement", "answer_shape", "applicability_scope"],
+    "field", ["title", "objective", "completion_criteria"],
 )
 def test_question_drafting_still_rejects_a_missing_core_field(
     tmp_path: Path, field: str,
 ) -> None:
-    question = {**QUESTION, field: " ", "background_context": "", "requirements_constraints": ""}
+    question = {**QUESTION, field: " ", "background": "", "scope_and_constraints": ""}
     adapter = CodexDraftingAdapter(
         tmp_path / "drafting", process_runner=RecordingRunner(question),
         version_runner=_locked_codex_version,
@@ -2131,15 +2130,14 @@ def test_manual_question_creation_proposal_validation_and_prompt_contract(tmp_pa
     valid = _validate_question_content(
         {
             "title": "Test question title",
-            "unknown_statement": "Does method A hold under condition B?",
-            "answer_shape": "Controlled comparison with failure bounds.",
-            "applicability_scope": "Target benchmark split.",
-            "background_context": "",
-            "requirements_constraints": "",
+            "objective": "Does method A hold under condition B?",
+            "completion_criteria": "Controlled comparison with failure bounds.",
+            "background": "",
+            "scope_and_constraints": "Target benchmark split.",
         },
         require_complete=True,
     )
-    assert valid["background_context"] == "" and valid["requirements_constraints"] == ""
+    assert valid["background"] == "" and valid["scope_and_constraints"] == "Target benchmark split."
 
     for bad_val in ("N/A", "na", "TBD", "none", "null", "-", "无", "暂无", "待定", "略"):
         assert bad_val.casefold() in _PSEUDO_VALUES
@@ -2151,7 +2149,7 @@ def test_manual_question_creation_proposal_validation_and_prompt_contract(tmp_pa
 
     def _fake_invoke(**kwargs):
         captured["prompt"] = kwargs["prompt"]
-        return ({"reply": json.dumps(valid)}, "native-manual-1", "")
+        return ({"reply": "Drafted 5-field proposal.", "proposal": valid}, "native-manual-1", "")
 
     adapter._invoke_optional_root_task_operation = _fake_invoke
     res = adapter.reply(
@@ -2170,7 +2168,7 @@ def test_manual_question_creation_proposal_validation_and_prompt_contract(tmp_pa
             literature_snapshot={"source_snapshot": {"snapshot_ref": "s1", "snapshot_hash": "b" * 64}},
         )
     )
-    assert json.loads(res.reply)["title"] == "Test question title"
+    assert res.proposal is not None and res.proposal["title"] == "Test question title"
     assert "不输出" not in captured["prompt"] and "原始 JSON" not in captured["prompt"]
     marker = "Creation guidance paths: "
     shown_paths = json.JSONDecoder().raw_decode(captured["prompt"].split(marker, 1)[1])[0]

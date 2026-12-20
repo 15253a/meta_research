@@ -57,9 +57,9 @@ function currentCycleSnapshot(base: JsonRecord): JsonRecord {
         question_ref: QUESTION_REF,
         graph_revision: 143,
         title: "非完整路径的可信研究问题",
-        unknown_statement: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
-        answer_shape: "按来源分离事实、活动和不可用边界。",
-        applicability_scope: "仅覆盖当前 foreground Cycle。",
+        objective: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
+        completion_criteria: "按来源分离事实、活动和不可用边界。",
+        scope_and_constraints: "仅覆盖当前 foreground Cycle。",
       },
     },
     research_control: {
@@ -138,7 +138,7 @@ function currentCycleSnapshot(base: JsonRecord): JsonRecord {
         quest_ref: QUEST_REF,
         parent_question_ref: null,
         title: "非完整路径的可信研究问题",
-        unknown_statement: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
+        objective: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
         content_ref: "question-content-143-current",
         content_hash: "3".repeat(64),
         schema_ref: "meta-research/question/v1",
@@ -181,7 +181,7 @@ function currentCycleSnapshot(base: JsonRecord): JsonRecord {
         quest_ref: QUEST_REF,
         parent_question_ref: QUESTION_REF,
         title: "尚未绑定的旁支问题",
-        unknown_statement: "这个旁支不应被误标为当前攻克。",
+        objective: "这个旁支不应被误标为当前攻克。",
         content_ref: "question-content-143-sibling",
         content_hash: "4".repeat(64),
         schema_ref: "meta-research/question/v1",
@@ -350,7 +350,7 @@ async function openTimeline(page: Page, { runningBundle = false, secondTargetFir
   await page.setViewportSize({ width: 1440, height: 900 });
   const snapshot = currentCycleSnapshot(JSON.parse(await readFile(new URL("./snapshot-before.json", import.meta.url), "utf8")));
   const foreground = snapshot.research_control.foreground;
-  const currentQuestionCopy = { title: "异质基准下的一致性约束增益能否复现？", unknown_statement: "在五个异质基准上，跨模态一致性约束的迁移增益能否复现？" };
+  const currentQuestionCopy = { title: "异质基准下的一致性约束增益能否复现？", objective: "在五个异质基准上，跨模态一致性约束的迁移增益能否复现？" };
   Object.assign(snapshot.research_space.current_question, currentQuestionCopy);
   Object.assign(snapshot.question_tree.items[0], currentQuestionCopy);
   snapshot.bundle_stage.target_graph.targets[0].target_key = "五基准扩展评测";

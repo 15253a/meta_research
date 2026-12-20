@@ -21,11 +21,11 @@ for (const routeKind of ["direct", "deepfetch"] as const) {
       } },
       compute: null, resource_envelope: null,
       creation_basis: { basis_ref: "previous-basis", basis_hash: previousHash, kind: "prepared", freshness: "stale",
-        understanding: { material_composition: [], work_already_done: [], claims_and_conditions: [], conflicts: [], gaps: [], unfinished_questions: [] },
+        understanding: { materials: [], key_findings: [], gaps_and_conflicts: [] },
         sources: [], corrections: [], search_assessment: null },
       proposal: { ref: "previous-proposal", revision: 1, hash: previousHash, basis_revision: 2, basis_hash: previousHash, status: "stale",
-        content: { title: "此前的问题草稿", unknown_statement: "哪些结果可复用？", answer_shape: "有条件的判断", applicability_scope: "已有材料",
-          background_context: "", requirements_constraints: "" }, literature_snapshot_ref: null },
+        content: { title: "此前的问题草稿", objective: "哪些结果可复用？", completion_criteria: "有条件的判断", scope_and_constraints: "已有材料",
+          background: "" }, literature_snapshot_ref: null },
       proposal_generation: routeKind === "direct" ? { ref: "current-generation", basis_revision: 3, basis_hash: hash, status: "running",
         adapter_kind: "production", attempt_count: 1, started_at: startedAt, completed_at: null, failure: null, literature_snapshot_ref: null } : null,
       deepfetch: routeKind === "deepfetch" ? { request_ref: "current-deepfetch", correlation_ref: "current-correlation", basis_revision: 3, basis_hash: hash,
@@ -243,7 +243,7 @@ test("DeepFetch streams material understanding before generation, then changes p
   preparation.completed_at = null;
 
   creation.creation_basis = { basis_ref: "prepared-material-basis", basis_hash: hash, kind: "prepared", freshness: "current",
-    understanding: { material_composition: [], work_already_done: [], claims_and_conditions: [], conflicts: [], gaps: [], unfinished_questions: [] },
+    understanding: { materials: [], key_findings: [], gaps_and_conflicts: [] },
     sources: [{ material_key: "research-notes", relative_path: "research-notes.md", selection_reason: null,
       coverage: { kind: "read", unread_description: "" } }], corrections: [], search_assessment: null };
   const deepfetch = creation.deepfetch!;

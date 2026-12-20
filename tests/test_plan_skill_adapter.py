@@ -162,9 +162,9 @@ def _request(**changes: object) -> PlanSkillRequest:
         "context_pack_hash": canonical_hash(context_pack),
         "context_pack": context_pack,
         "accepted_question_content": {
-            "unknown_statement": "哪种约束保留稀有形态？",
-            "answer_shape": "比较召回与适用边界。",
-            "applicability_scope": "低照度、多设备。",
+            "objective": "哪种约束保留稀有形态？",
+            "completion_criteria": "比较召回与适用边界。",
+            "scope_and_constraints": "低照度、多设备。",
         },
         "accepted_idea_set": _IDEA_SET,
         "root_session_ref": "ar-session:1",

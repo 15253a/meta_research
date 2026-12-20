@@ -715,7 +715,7 @@ function exactForegroundQuestion(snapshot: PublicSnapshot): IdeaQuestionSummary 
     question_ref: item.question_ref,
     graph_revision: snapshot.owners.research_graph?.revision,
     title: item.title ?? undefined,
-    unknown_statement: item.unknown_statement ?? undefined,
+    objective: item.objective ?? undefined,
   } : null;
 }
 
@@ -1602,7 +1602,7 @@ function CurrentCycleOverview({ snapshot }: { snapshot: PublicSnapshot }) {
     >
       <p className="lumen-eyebrow">当前攻克 · 本轮研究</p>
       <h1 id="workspace-title">
-        {question?.title ?? question?.unknown_statement ?? "当前研究问题"}<br />
+        {question?.title ?? question?.objective ?? "当前研究问题"}<br />
         <em>{currentPurpose}</em>
       </h1>
       <p>一轮研究围绕一个问题确定重心，按需要开展工作，再根据所得决定下一轮做什么。每轮用时由实际工作决定。</p>
@@ -1803,12 +1803,12 @@ function CurrentQuestionCard({
         </small>
       </header>
       <div className="lumen-question-copy">
-        <small>未知点 · 回答形式 · 适用范围</small>
-        <h2>{question.unknown_statement ?? question.title ?? "当前已接纳 Question"}</h2>
+        <small>核心目标 · 完成标准 · 范围与约束</small>
+        <h2>{question.objective ?? question.title ?? "当前已接纳 Question"}</h2>
         <p>
-          {question.applicability_scope
-            ?? question.answer_shape
-            ?? "根 Agent 围绕这个问题读取已有材料、形成产物并接受核验。"}
+          {question.scope_and_constraints
+            || question.completion_criteria
+            || "根 Agent 围绕这个问题读取已有材料、形成产物并接受核验。"}
         </p>
       </div>
       <details className="lumen-cycle-identity">
@@ -3815,7 +3815,7 @@ function ReasoningFollowupDock({
                 <IdeaDetail label="Checkpoint hash" value={autonomousCreation?.checkpoint.hash ?? recordText(checkpoint ?? {}, "checkpoint_hash")} />
                 <IdeaDetail label="Source outcome" value={recordText(autonomousCreation?.source ?? {}, "scientific_outcome_ref")} />
                 <IdeaDetail label="Preliminary science receipt" value={recordText(autonomousCreation?.source ?? {}, "preliminary_scientific_acceptance_receipt_ref")} />
-                <IdeaDetail label="Question" value={recordText(autonomousQuestion ?? {}, "title", "unknown_statement")} />
+                <IdeaDetail label="Question" value={recordText(autonomousQuestion ?? {}, "title", "objective")} />
                 <IdeaDetail label="DeepFetch request" value={autonomousCreation?.deepfetch.request_ref} />
                 <IdeaDetail label="DeepFetch run" value={autonomousCreation?.deepfetch.run_ref} />
                 <IdeaDetail label="Literature snapshot" value={autonomousCreation?.deepfetch.literature_snapshot_ref} />
@@ -4204,7 +4204,7 @@ function WorkspaceMain({
                   {overview.error && !overview.data ? <button type="button" onClick={overview.retry} aria-label="重新读取研究轮次">↻</button> : null}
                 </div>
               </div>
-              <h1 id="workspace-title">{currentQuestion?.title ?? currentQuestion?.unknown_statement ?? "当前研究问题"}</h1>
+              <h1 id="workspace-title">{currentQuestion?.title ?? currentQuestion?.objective ?? "当前研究问题"}</h1>
               <ResearchBrief snapshot={snapshot} overview={overview.data} error={overview.error} rootConversations={rootConversations} onOpenOutput={() => openOutput()} />
               {targetActivity}
             </div>
@@ -4766,7 +4766,7 @@ function DetailedApp() {
     () => manualPanel
       ? adaptManualQuestionCreation(manualPanel.raw, {
           parent_question_title:
-            manualPanel.parent.title ?? manualPanel.parent.unknown_statement,
+            manualPanel.parent.title ?? manualPanel.parent.objective,
           research_receipt: manualPanel.researchReceipt,
         })
       : null,
@@ -5121,7 +5121,7 @@ function DetailedApp() {
     );
     await reload();
     return adaptManualQuestionCreation(raw, {
-      parent_question_title: basis.parent.title ?? basis.parent.unknown_statement,
+      parent_question_title: basis.parent.title ?? basis.parent.objective,
       research_receipt: researchReceipt,
     });
   }, [reload]);

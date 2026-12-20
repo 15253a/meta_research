@@ -35,11 +35,10 @@ SCIENTIFIC_OUTCOMES = frozenset(
 )
 FORMAL_QUESTION_FIELDS = (
     "title",
-    "unknown_statement",
-    "answer_shape",
-    "applicability_scope",
-    "background_context",
-    "requirements_constraints",
+    "objective",
+    "completion_criteria",
+    "background",
+    "scope_and_constraints",
 )
 
 _OUTCOME_FIELDS = {
@@ -1211,7 +1210,7 @@ def _validate_formal_question(question: dict[str, object]) -> None:
     )
     for field in FORMAL_QUESTION_FIELDS:
         value = question.get(field)
-        if field in {"background_context", "requirements_constraints"}:
+        if field in {"background", "scope_and_constraints"}:
             if not isinstance(value, str):
                 raise ReasoningContractError("autonomous_question_six_fields_incomplete")
         else:

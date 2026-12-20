@@ -40,11 +40,10 @@ from test_harness_full_conformance import (
 
 _QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": "尚不明确哪种自监督条件能保留稀有形态。",
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "研究稀有细胞形态。",
-    "requirements_constraints": "两周内，使用获准 GPU。",
+    "objective": "尚不明确哪种自监督条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "研究稀有细胞形态。",
+    "scope_and_constraints": "低照度荧光显微公开数据。 两周内，使用获准 GPU。",
 }
 
 
@@ -608,9 +607,10 @@ def test_restart_resumes_each_durable_boundary_without_provider_replay(
             "question_ref": completed["question_ref"],
             "graph_revision": projection["owners"]["research_graph"]["revision"],
             "title": _QUESTION["title"],
-            "unknown_statement": _QUESTION["unknown_statement"],
-            "answer_shape": _QUESTION["answer_shape"],
-            "applicability_scope": _QUESTION["applicability_scope"],
+            "objective": _QUESTION["objective"],
+            "completion_criteria": _QUESTION["completion_criteria"],
+            "background": _QUESTION["background"],
+            "scope_and_constraints": _QUESTION["scope_and_constraints"],
         }
         run = projection["idea_stage"]["run"]
         assert run["attempt_execution_receipt"]["kind"] == (

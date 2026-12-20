@@ -309,11 +309,10 @@ def _autonomous_question_proposal() -> dict[str, object]:
         "source_foreground_epoch": 7,
         "question": {
             "title": "Which condition resolves the remaining uncertainty?",
-            "unknown_statement": "It is unknown which condition is causal.",
-            "answer_shape": "A bounded comparison with a falsifiable result.",
-            "applicability_scope": "The current Quest and accepted dataset.",
-            "background_context": "The prior accepted results do not converge.",
-            "requirements_constraints": "Reuse only accepted evidence bindings.",
+            "objective": "It is unknown which condition is causal.",
+            "completion_criteria": "A bounded comparison with a falsifiable result.",
+            "background": "The prior accepted results do not converge.",
+            "scope_and_constraints": "The current Quest and accepted dataset. Reuse only accepted evidence bindings.",
         },
         "is_authoritative": False,
     }
@@ -953,14 +952,14 @@ def test_autonomous_question_proposal_binds_source_and_all_six_fields() -> None:
 
 def test_autonomous_question_retains_empty_optional_background_and_constraints() -> None:
     proposal = _autonomous_question_proposal()
-    proposal["question"]["background_context"] = ""
-    proposal["question"]["requirements_constraints"] = ""
+    proposal["question"]["background"] = ""
+    proposal["question"]["scope_and_constraints"] = ""
     assert len(validate_autonomous_question_proposal(
         proposal, source_outcome=_scientific_outcome("uncertain"),
     )) == 64
 
 
-@pytest.mark.parametrize("field", ["title", "unknown_statement", "answer_shape", "applicability_scope"])
+@pytest.mark.parametrize("field", ["title", "objective", "completion_criteria"])
 def test_autonomous_question_still_requires_nonempty_core_text(field: str) -> None:
     proposal = _autonomous_question_proposal()
     proposal["question"][field] = ""
@@ -1185,11 +1184,10 @@ def test_candidate_cannot_relabel_a_frozen_diagnostic_asset() -> None:
     "field",
     [
         "title",
-        "unknown_statement",
-        "answer_shape",
-        "applicability_scope",
-        "background_context",
-        "requirements_constraints",
+        "objective",
+        "completion_criteria",
+        "background",
+        "scope_and_constraints",
     ],
 )
 def test_autonomous_question_requires_each_formal_question_field(field: str) -> None:

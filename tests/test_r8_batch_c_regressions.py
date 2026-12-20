@@ -834,7 +834,7 @@ def test_presentation_denoising_strips_section_receipts_and_hashes_while_preserv
     # Reader arguments MUST stay intact (never stripped)!
     cb = view["sections"]["creation_basis"]
     assert "basis_hash" not in cb
-    assert cb["reader"]["arguments"]["expected_basis_hash"] == "e" * 64
+    assert "expected_basis_hash" not in cb["reader"]["arguments"]
     assert cb["reader"]["arguments"]["basis_ref"] == "creation_basis_1"
     leaf_reader = view["sections"]["plan_evidence_input"]["evidence_reuse_closure"][0]["reader"]
     assert leaf_reader["arguments"] == {

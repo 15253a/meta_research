@@ -37,11 +37,10 @@ from meta_research.quest_drafting import (
 
 QUESTION = {
     "title": "压缩推理轨迹的上下文保真",
-    "unknown_statement": "尚不清楚压缩推理轨迹何时会遗忘关键前文。",
-    "answer_shape": "形成带反例和适用边界的比较结论。",
-    "applicability_scope": "长上下文工具调用型研究任务。",
-    "background_context": "显存和上下文窗口均受限。",
-    "requirements_constraints": "只使用可复现实验与获准材料。",
+    "objective": "尚不清楚压缩推理轨迹何时会遗忘关键前文。",
+    "completion_criteria": "形成带反例和适用边界的比较结论。",
+    "background": "显存和上下文窗口均受限。",
+    "scope_and_constraints": "长上下文工具调用型研究任务。 只使用可复现实验与获准材料。",
 }
 
 
@@ -90,14 +89,13 @@ class DeterministicManualConfirmationAuthority:
         revision: int = 1,
     ) -> tuple[str, str, str, AcceptanceReceipt]:
         normalized = {
-            field: str(content[field]).strip()
+            field: str(content.get(field, "")).strip()
             for field in (
                 "title",
-                "unknown_statement",
-                "answer_shape",
-                "applicability_scope",
-                "background_context",
-                "requirements_constraints",
+                "objective",
+                "completion_criteria",
+                "background",
+                "scope_and_constraints",
             )
         }
         content_hash = canonical_hash(normalized)

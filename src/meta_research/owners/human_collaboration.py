@@ -106,12 +106,15 @@ from meta_research.runtime_protection import (
 
 
 QUESTION_FIELDS = tuple(QUESTION_FIELD_MAX_LENGTHS)
-REQUIRED_QUESTION_FIELDS = QUESTION_FIELDS[:4]
+from meta_research.quest_drafting import (
+    REQUIRED_QUESTION_FIELDS,
+    is_question_placeholder,
+)
 PREVIEW_SCHEMA = "meta-research/quest-initialization-impact-preview/v1"
 PREVIEW_V2_SCHEMA = "meta-research/quest-initialization-impact-preview/v2"
 DRAFT_V1_SCHEMA = "meta-research/quest-initialization-draft/v1"
 DRAFT_V2_SCHEMA = "meta-research/quest-initialization-draft/v2"
-# The six-field QuestionProposal contract is unchanged; draft/envelope currentness
+# Five-field QuestionProposal contract; draft/envelope currentness
 # lives in its basis binding, so downstream receipt verifiers remain compatible.
 PROPOSAL_V2_SCHEMA = QUESTION_PROPOSAL_SCHEMA
 PROPOSAL_BINDING_V2_SCHEMA = "meta-research/question-proposal-binding/v2"
@@ -2578,7 +2581,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     "lifecycle_status": lifecycle["status"],
                     "lifecycle_revision": lifecycle["revision"],
                     "title": content.get("title"),
-                    "unknown_statement": content.get("unknown_statement"),
+                    "objective": content.get("objective"),
                 }
         research_targets: list[dict[str, object]] = []
         cycle_ref = foreground.get("cycle_ref") if isinstance(foreground, dict) else None
@@ -5811,9 +5814,9 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             raise OwnerConflict("creation_deepfetch_basis_unbound")
         scope = {**request.scope, "preparation": {**preparation,
             "started_at": started_at, "completed_at": time.time()}, "creation_basis": reference,
-            "existing_work_applicability": basis.get("applicability"),
-            "inherited_literature": basis.get("inherited_literature", []),
-            "existing_work_retrieval": {key: basis["understanding"][key] for key in ("claims_and_conditions", "conflicts", "gaps", "unfinished_questions")}}
+            "existing_work_applicability": memory.public_applicability(basis.get("applicability")),
+            "inherited_literature": memory.public_inherited_literature(basis.get("inherited_literature", [])),
+            "existing_work_retrieval": {key: basis["understanding"][key] for key in ("materials", "key_findings", "gaps_and_conflicts")}}
         mounted_refs = [
             {
                 "reference_ref": item["reference_ref"],
@@ -13483,7 +13486,7 @@ def _companion_question_context(
             "lifecycle_status": lifecycle["status"],
             "lifecycle_revision": lifecycle["revision"],
             "title": content.get("title"),
-            "unknown_statement": content.get("unknown_statement"),
+            "objective": content.get("objective"),
         },
     }
 
@@ -13648,10 +13651,17 @@ def _validate_generation_basis(draft: dict[str, object]) -> None:
 def _validate_question_content(
     content: dict[str, object], *, require_complete: bool = True
 ) -> dict[str, object]:
-    if set(content) != set(QUESTION_FIELDS):
+    keys = set(content)
+    if require_complete:
+        if not set(REQUIRED_QUESTION_FIELDS).issubset(keys) or not keys.issubset(set(QUESTION_FIELDS)):
+            raise OwnerConflict("question_proposal_schema_invalid")
+    elif not keys.issubset(set(QUESTION_FIELDS)):
         raise OwnerConflict("question_proposal_schema_invalid")
     normalized: dict[str, object] = {}
     for field in QUESTION_FIELDS:
+        if field not in content:
+            normalized[field] = ""
+            continue
         value = content[field]
         if not isinstance(value, str):
             raise OwnerConflict(f"{field}_invalid")
@@ -13661,11 +13671,7 @@ def _validate_question_content(
         if (
             require_complete
             and field in REQUIRED_QUESTION_FIELDS
-            and (
-                not value
-                or value.lower()
-                in {"unknown", "not_applicable", "not applicable", "n/a", "na"}
-            )
+            and (not value or is_question_placeholder(value))
         ):
             raise OwnerConflict(f"{field}_required")
         normalized[field] = value

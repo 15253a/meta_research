@@ -31,7 +31,7 @@ class ResearchLiteratureOwnerMixin:
                             asset_bindings=(), metadata=None, idempotency_key, effect_scope=None):
         payload = {k: dataset_text(v, k) for k, v in dict(quest_ref=quest_ref,
             record_ref=record_ref, title=title, source=source).items()}
-        if fulltext_status not in {"obtained", "missing", "waiting_user"}:
+        if fulltext_status not in {"obtained", "abstract_only", "missing", "waiting_user"}:
             raise OwnerConflict("literature_fulltext_status_invalid")
         payload.update(fulltext_status=fulltext_status, asset_bindings=self._literature_bindings(asset_bindings),
                        metadata=dataset_metadata(metadata))

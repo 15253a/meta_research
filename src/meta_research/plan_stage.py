@@ -403,9 +403,10 @@ class PlanStageWorker:
         }
         for field in (
             "title",
-            "unknown_statement",
-            "answer_shape",
-            "applicability_scope",
+            "objective",
+            "completion_criteria",
+            "background",
+            "scope_and_constraints",
         ):
             value = content.get(field)
             if isinstance(value, str):

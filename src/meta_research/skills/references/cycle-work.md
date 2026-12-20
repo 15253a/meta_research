@@ -24,7 +24,7 @@ Plan 正常接收本轮前一 Idea 接纳的一份完整 `IdeaSet`；跳过 Idea
 
 ## 新问题与后继 Cycle
 
-Question 承载需明确推进的研究议题或重要交付节点（可一轮完成或跨多轮推进）。结构固定为**四项核心 + 两项按需可空补充**：`title`、`unknown_statement`、`answer_shape`、`applicability_scope`（四项核心）与 `background_context`、`requirements_constraints`（两项按需补充，无实质内容可为空）。慎用硬约束，不预定正结果。
+Question 承载需明确推进的研究议题或重要交付节点（可一轮完成或跨多轮推进）。结构固定为**三项必填 + 两项选填**：`title`、`objective`、`completion_criteria`（必填）与 `background`、`scope_and_constraints`（选填，无实质内容可为空串 `""`）。慎用硬约束，不预定正结果。
 
 每个 Cycle 自主研究流程最多新建 0–1 个 Question（先判断已有题能否承载）；具体 DeepFetch 调查、`create | retry | decline` 与后继选题由[Reasoning Skill](../reasoning_stage/SKILL.md)判断。**建题与选题分别判断**：新题成立不自动使它成为下一轮重心。
 

@@ -64,7 +64,7 @@ def test_manual_question_read_verifies_file_once_and_detects_later_drift(tmp_pat
         assert memory.query_manual_question_content(seeded['context_ref']) == accepted
         assert len(reads) == 1, reads
         body = memory.read_question_content(accepted.content_ref, accepted.content_hash)
-        assert body['unknown_statement']
+        assert body['objective']
         assert len(reads) == 2, reads
         raw = original(path)
         path.write_bytes(b' ' + raw[1:])
@@ -95,7 +95,7 @@ def test_question_consumption_verifies_one_read_and_rechecks_next_call(tmp_path,
             return result
         monkeypatch.setattr(Path, 'read_bytes', observed)
         first = memory.read_question_content(question.content_ref, question.content_hash)
-        assert first['unknown_statement']
+        assert first['objective']
         assert len(reads) == 1, reads
         assert memory.read_question_content(question.content_ref, question.content_hash) == first
         assert len(reads) == 2, reads

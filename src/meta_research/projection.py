@@ -622,7 +622,7 @@ class PublicProjection:
                                 "quest_ref": question.quest_ref,
                                 "parent_question_ref": question.parent_question_ref,
                                 "title": content.get("title"),
-                                "unknown_statement": content.get("unknown_statement"),
+                                "objective": content.get("objective"),
                                 "content_ref": question.content_ref,
                                 "content_hash": question.content_hash,
                                 "schema_ref": question.schema_ref,
@@ -1108,9 +1108,10 @@ def _query_foreground_question(
     }
     for field in (
         "title",
-        "unknown_statement",
-        "answer_shape",
-        "applicability_scope",
+        "objective",
+        "completion_criteria",
+        "background",
+        "scope_and_constraints",
     ):
         value = content.get(field)
         if isinstance(value, str):

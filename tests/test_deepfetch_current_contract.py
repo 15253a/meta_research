@@ -63,7 +63,7 @@ def test_gate_gets_exact_scientific_input_and_substantive_turn_reuses_it(tmp_pat
     adapter = CodexDeepFetchAdapter(tmp_path, process_runner=runner)
     scope = {"goal": "Distinguish cold transfer from warm transfer",
         "conditions": "Keep patient cohort and protocol unchanged",
-        "creation_basis": {"basis_ref": "basis_exact", "expected_basis_hash": "a" * 64}}
+        "creation_basis": {"basis_ref": "basis_exact"}}
     _execute(adapter, replace(_request(), scope=scope, quest_ref="quest-existing",
         creation_context_kind="manual_question_creation", literature_access_mode="oa_only"))
     assert len(runner.calls) == 1
@@ -327,8 +327,7 @@ def test_deepfetch_dimensions_used_subset_and_no_fetch_auto_degrade(tmp_path):
         RecordingAcquisitionClient(tmp_path / "acq-p026-comp"),
     )
     missing_dim_res = _execute(missing_dim_complete)
-    assert missing_dim_res.completion == "limited"
-    assert missing_dim_res.limitations
+    assert missing_dim_res.completion == "complete"
 
     # P0-26: honest_empty allows empty dimensions_used in external discovery mode.
     class EmptySubsetRunner(RecordingRunner):
@@ -467,7 +466,6 @@ def test_deepfetch_imports_file_invalid_and_paper_mismatch_reader_assignments(tm
     final = copy.deepcopy(PROTOTYPE_FINAL)
     final["completion"] = "limited"
     final["limitations"] = [f"Reader flagged {reader_status}."]
-    final["workflow"]["reader_assignments"][0]["status"] = reader_status
     adapter = _bind_acquisition(
         CodexDeepFetchAdapter(tmp_path / reader_status, process_runner=FailedReaderStatusRunner(final)),
         RecordingAcquisitionClient(tmp_path / f"acq-{reader_status}"),

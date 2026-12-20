@@ -171,7 +171,7 @@ class _QuestionTreeResearchMemory(_StaticResearchMemory):
         assert len(content_hash) == 64
         return {
             "title": content_ref.removeprefix("memory:"),
-            "unknown_statement": f"unknown:{content_ref}",
+            "objective": f"objective:{content_ref}",
         }
 
 
@@ -535,7 +535,7 @@ def test_current_question_follows_exact_foreground_instead_of_idea_current(
         "question_ref": "question_projection_root",
         "graph_revision": 1,
         "title": "stale idea question",
-        "unknown_statement": "stale idea unknown",
+        "objective": "stale idea objective",
     }
     idea = _IdeaStageProjection(
         {
@@ -585,8 +585,8 @@ def test_current_question_follows_exact_foreground_instead_of_idea_current(
 
     assert current["question_ref"] == "question_projection_child"
     assert current["title"] == "projection-child"
-    assert current["unknown_statement"] == (
-        "unknown:memory:projection-child"
+    assert current["objective"] == (
+        "objective:memory:projection-child"
     )
 
 

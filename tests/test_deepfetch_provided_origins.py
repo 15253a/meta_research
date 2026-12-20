@@ -19,7 +19,7 @@ from test_deepfetch_adapter import PROTOTYPE_FINAL, PROTOTYPE_LEDGER, _empty_rea
 @pytest.mark.parametrize("origins", [[], [{"receipt_ref": "rm_asset_receipt_d3acf857920143a0a1c2ea45c8a28d3c"}]])
 def test_provided_material_receipt_is_not_a_supplemental_discovery_receipt(tmp_path, origins):
     """The actual final CLI must explain the same boundary as the host importer."""
-    paper_id = "doi:10.1000/example@" + hashlib.sha256(b"published").hexdigest()[:12]
+    paper_id = "doi:10.1000/example"
     ledger = copy.deepcopy(PROTOTYPE_LEDGER)
     paper = ledger["papers"].pop(next(iter(ledger["papers"])))
     paper["identity"]["paper_id"] = paper_id
@@ -35,7 +35,6 @@ def test_provided_material_receipt_is_not_a_supplemental_discovery_receipt(tmp_p
     (public / "summary.md").write_text(f"Provided material only [{paper_id}].", encoding="utf-8")
     envelope = copy.deepcopy(PROTOTYPE_FINAL)
     envelope.update(completion="limited", limitations=ledger["limitations"])
-    envelope["workflow"]["reader_assignments"] = []
 
     completed = subprocess.run([
         sys.executable, str(_deepfetch_skill_root() / "scripts" / "papers.py"),

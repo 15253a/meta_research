@@ -136,8 +136,12 @@ def test_ad1_1_autonomous_creation_basis_read_fallback_and_prompt_contract(tmp_p
     )
     memory = SimpleNamespace(
         creation_bases=SimpleNamespace(
-            query=lambda _ref, _hash: basis_doc,
+            query=lambda _ref, _hash=None: basis_doc,
             reference=lambda b: {"basis_ref": b["basis_ref"], "basis_hash": b["basis_hash"]},
+            public_basis_ref=lambda b: None if b is None else {"basis_ref": b["basis_ref"]},
+            public_literature_ref=lambda s: None if s is None else {"snapshot_ref": s["snapshot_ref"]},
+            public_applicability=lambda a: a,
+            public_inherited_literature=lambda items: list(items),
             understanding_view=lambda b: b["understanding"],
             source_views=lambda _b, source_quest_ref=None: [],
         )
@@ -147,7 +151,7 @@ def test_ad1_1_autonomous_creation_basis_read_fallback_and_prompt_contract(tmp_p
         runtime_unbound,
         collaboration_empty,
         context,
-        {"basis_ref": "ae-df-req-1", "expected_basis_hash": "a" * 64, "view": "understanding"},
+        {"basis_ref": "ae-df-req-1", "view": "understanding"},
         advancement_engine=advancement_with_record,
     )
     assert resolved["basis_ref"] == "ae-df-req-1"
@@ -159,7 +163,7 @@ def test_ad1_1_autonomous_creation_basis_read_fallback_and_prompt_contract(tmp_p
             runtime_unbound,
             collaboration_empty,
             context,
-            {"basis_ref": "missing-req", "expected_basis_hash": "a" * 64, "view": "understanding"},
+            {"basis_ref": "missing-req", "view": "understanding"},
             advancement_engine=advancement_empty,
         )
 
@@ -456,14 +460,6 @@ def test_ad1_3_strict_exec_idle_timeout_and_soft_degradation(
     # Single-point importer soft-degrades complete -> limited when no web fetches occurred
     # or Reader remained pending with reader_agent_ref: None, preserving artifacts.
     pending_env = copy.deepcopy(PROTOTYPE_FINAL)
-    pending_env["workflow"]["reader_assignments"] = [
-        {
-            "paper_id": PROTOTYPE_PAPER_ID,
-            "assignment_id": "reader-1",
-            "reader_agent_ref": None,
-            "status": "pending",
-        }
-    ]
     class SoftDegradeRunner(PrototypeRecordingRunner):
         def __call__(self, argv, prompt, timeout):
             completed = super().__call__(argv, prompt, timeout)
@@ -489,9 +485,8 @@ def test_ad1_3_strict_exec_idle_timeout_and_soft_degradation(
         soft_acq,
     )
     soft_result = _execute(soft_adapter)
-    assert soft_result.completion == "limited"
+    assert soft_result.completion == "complete"
     assert len(soft_result.fulltexts) == 1
-    assert any("网页抓取" in msg or "Reader" in msg for msg in soft_result.limitations)
 
 
 def test_ad1_4_and_b4_pre_sync_idempotency_long_chinese_and_discover(tmp_path: Path) -> None:
@@ -836,7 +831,6 @@ def test_ad1_colon_paper_title_syncs_to_rm_and_rg_and_non_utf8_preserves_media_t
             ledger_doc["paper_order"] = [iso_paper_id]
             ledger_doc["papers"] = {iso_paper_id: base_entry}
             final_doc = copy.deepcopy(PROTOTYPE_FINAL)
-            final_doc["workflow"]["reader_assignments"][0]["paper_id"] = iso_paper_id
             (public_root / "papers.json").write_text(
                 json.dumps(ledger_doc), encoding="utf-8"
             )

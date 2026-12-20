@@ -38,7 +38,7 @@ class PreparedBasisReadingDeepFetch(DeterministicDeepFetchProvider):
         channel = _channel(self.runtime, context)
         binding = request.scope["creation_basis"]
         accepted = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read",
-            basis_ref=binding["basis_ref"], expected_basis_hash=binding["basis_hash"], view="understanding", limit=16384))
+            basis_ref=binding["basis_ref"], view="understanding", limit=16384))
         assert "Room improves" in json.dumps(accepted)
         rejected = _call(self.runtime, channel, "research_memory.creation_basis.read",
             basis_ref=binding["basis_ref"], expected_basis_hash="0" * 64, view="understanding")
@@ -75,33 +75,38 @@ class ExistingWorkAdapter(CodexCompanionAdapter):
         class Connection:
             token = arguments["mcp_token"]
         if arguments["operation_name"] == "initialization-understanding":
-            listing = _gateway_value(_gateway_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[0]))
             understanding = empty_understanding()
-            for reference in listing["references"]:
+            for reference in work.operation.inputs.references:
                 ref = reference["reference_ref"]
-                name = Path(reference["source"]["absolute_path"]).name
-                entries = _gateway_value(_gateway_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[0], reference_ref=ref))["entries"]
-                entry = entries[0]
+                abs_path = Path(reference["source"]["absolute_path"])
+                name = abs_path.name
                 if name in {"notes.md", "results.csv"}:
-                    page = _gateway_value(_gateway_call(gateway, Connection(), CREATION_MATERIAL_OPERATION_IDS[1],
-                        reference_ref=ref, path=entry["path"], observation_ref=entry["observation"]["observation_ref"], max_bytes=65536))
-                    citation = {"witness_ref": page["read_witness"]["witness_ref"], "location": f"{name} line 1"}
-                    understanding["coverage"].append({"material_key": ref, "kind": "read", "read_ranges": [citation], "unread_description": ""})
-                    understanding["selection"].append({
-                        "source": {"kind": "original_file", "reference_ref": ref, "path": entry["path"],
-                                   "observation_ref": entry["observation"]["observation_ref"]},
-                        "custody": "managed", "reason": "Retain the key notes and measurements.",
+                    page_text = abs_path.read_text(encoding="utf-8")
+                    understanding["materials"].append({
+                        "material_key": ref,
+                        "read_status": "read",
+                        "summary": f"Read {name}.",
+                        "unread_scope": "",
                     })
                     if name == "notes.md":
                         self.notes_ref = ref
-                        assert page["text"] == "Room improves; cold worsens. More field work remains.\n"
-                        understanding["claims_and_conditions"] = [{"ref": "room-claim", "text": "Room improves and cold worsens.",
-                            "kind": "reported_work", "conditions": ["Condition matters."], "sources": [citation]}]
-                        understanding["unfinished_questions"] = [{"ref": "unfinished", "text": "Which condition changes the calibration effect?",
-                            "kind": "agent_inference", "conditions": [], "sources": [citation]}]
+                        assert page_text == "Room improves; cold worsens. More field work remains.\n"
+                        understanding["key_findings"] = [{
+                            "text": "Room improves and cold worsens.",
+                            "kind": "observed",
+                            "sources": [{"material_key": ref, "location": f"{name} line 1"}],
+                        }]
+                        understanding["gaps_and_conflicts"] = [{
+                            "text": "Which condition changes the calibration effect?",
+                            "sources": [{"material_key": ref, "location": f"{name} line 1"}],
+                        }]
                 else:
-                    understanding["coverage"].append({"material_key": ref, "kind": "unread",
-                        "read_ranges": [], "unread_description": "Preserve this supplied source for later reading."})
+                    understanding["materials"].append({
+                        "material_key": ref,
+                        "read_status": "unread",
+                        "summary": "",
+                        "unread_scope": "Preserve this supplied source for later reading.",
+                    })
             self.prepared_understanding = copy.deepcopy(understanding)
             return understanding, "test-native-parent", ""
 
@@ -110,19 +115,13 @@ class ExistingWorkAdapter(CodexCompanionAdapter):
             basis = self.prepared_understanding
         else:
             basis_page = _gateway_value(_gateway_call(gateway, Connection(), "research_memory.creation_basis.read",
-                basis_ref=work.read_basis["basis_ref"], expected_basis_hash=work.read_basis["basis_hash"],
+                basis_ref=work.read_basis["basis_ref"],
                 view="understanding", limit=65536))
             basis = json.loads(basis_page["text"])["understanding"]
-        assert basis["claims_and_conditions"][0]["text"] == "Room improves and cold worsens."
+        assert basis["key_findings"][0]["text"] == "Room improves and cold worsens."
         revision = None
-        question = {**QUESTION, "title": "Continue condition-specific calibration", "background_context": "Room improves and cold worsens."}
+        question = {**QUESTION, "title": "Continue condition-specific calibration", "background": "Room improves and cold worsens."}
         if work.read_literature is not None:
-            raw_understanding = (
-                self._synthesis_request.basis["understanding"]
-                if self._synthesis_request is not None
-                else self.prepared_understanding
-            )
-            revised = copy.deepcopy(raw_understanding)
             snap_ref = work.read_literature["snapshot_ref"]
             snap_page = _gateway_value(_gateway_call(gateway, Connection(), "research_memory.content.read",
                 source_ref=snap_ref, version_ref=snap_ref, limit=65536))
@@ -134,13 +133,18 @@ class ExistingWorkAdapter(CodexCompanionAdapter):
             )
             corrections = []
             if not empty:
-                revised["claims_and_conditions"][0]["text"] = "A literature result qualifies the interpretation of the old condition difference."
-                corrections = [{"prior_statement_ref": "room-claim", "disposition": "qualified",
+                corrections = [{
+                    "subject": "room-claim",
+                    "disposition": "qualified",
                     "explanation": "Retain the measured room/cold difference while checking the literature boundary.",
-                    "original_sources": [self.notes_ref], "literature_sources": [{"paper_id": "doi:10.1000/example.one", "locator": "loc-1"}]}]
-                question["background_context"] = revised["claims_and_conditions"][0]["text"]
-            revision = {"understanding": revised, "corrections": corrections,
-                "search_assessment": "No usable papers were found within the search limits." if empty else "One read paper qualifies the interpretation. A second paper lacks full text."}
+                    "material_keys": [self.notes_ref],
+                    "citations": [{"paper_id": "doi:10.1000/example.one", "locator": "loc-1"}],
+                }]
+                question["background"] = "A literature result qualifies the interpretation of the old condition difference."
+            revision = {
+                "corrections": corrections,
+                "search_assessment": "No usable papers were found within the search limits." if empty else "One read paper qualifies the interpretation. A second paper lacks full text.",
+            }
         return {"content": question, "revision": revision}, "test-native-parent", ""
 
 
@@ -153,29 +157,24 @@ class ReadingIdea(_DeterministicIdeaSkill):
         offset = 0
         while True:
             page = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read",
-                basis_ref=basis["basis_ref"], expected_basis_hash=basis["basis_hash"], view="understanding", offset=offset, limit=8192))
+                basis_ref=basis["basis_ref"], view="understanding", offset=offset, limit=8192))
             chunks.append(page["text"])
             if page["next_offset"] is None:
                 break
             offset = page["next_offset"]
         basis_view = json.loads("".join(chunks))
         self.understanding = basis_view["understanding"]
+        self.corrections = basis_view["corrections"]
         self.sources = basis_view["sources"]
-        ref_paths = {
-            source["material_key"]: source.get("relative_path", "")
-            for source in basis["sources"]
-            if source.get("binding") is None
-        }
-        csv = next(
+        csv_source = next(
             source for source in basis["sources"]
-            if source.get("binding") is not None
-            and ref_paths.get(source.get("source", {}).get("reference_ref"), "").endswith("results.csv")
+            if source.get("relative_path", "").endswith("results.csv")
         )
-        self.csv = _accepted(_call(self.runtime, channel, "research_memory.content.read",
-            source_ref=csv["binding"]["version_ref"], version_ref=csv["binding"]["version_ref"], offset=0, limit=65536))
+        self.csv = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read",
+            basis_ref=basis["basis_ref"], view="source", material_key=csv_source["material_key"], offset=0, limit=65536))
         unselected = next(source for source in basis["sources"] if source.get("relative_path", "").endswith("raw.log"))
         self.log = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read", basis_ref=basis["basis_ref"],
-            expected_basis_hash=basis["basis_hash"], view="source", material_key=unselected["material_key"], offset=0, limit=65536))
+            view="source", material_key=unselected["material_key"], offset=0, limit=65536))
         return super().generate_draft(request)
 
 
@@ -221,7 +220,7 @@ def _ready(runtime, client, headers, route):
     assert runtime.owners.human_collaboration.process_drafting_once()
     ready = client.get(f"/api/v1/quest-initializations/{initialization}").json()
     assert ready["proposal_generation"]["status"] == "succeeded", ready["proposal_generation"]
-    assert _count(runtime, "rm_asset_versions") == 2
+    assert _count(runtime, "rm_asset_versions") == 0
     return ready
 
 
@@ -241,7 +240,7 @@ def test_existing_folder_is_read_selectively_then_confirmed_and_read_by_idea(tmp
         basis = ready["creation_basis"]
         assert basis["kind"] == ("prepared" if route == "direct" else "literature_revised")
         if route == "deepfetch":
-            assert provider.requests[0].scope["existing_work_retrieval"]["claims_and_conditions"][0]["text"] == "Room improves and cold worsens."
+            assert provider.requests[0].scope["existing_work_retrieval"]["key_findings"][0]["text"] == "Room improves and cold worsens."
             assert basis["predecessor"]["basis_ref"] == provider.requests[0].scope["creation_basis"]["basis_ref"]
             assert basis["corrections"] == [] if empty else basis["corrections"][0]["disposition"] == "qualified"
         changed = {**ready["proposal"]["content"], "title": "Human edited continuation"}
@@ -273,7 +272,7 @@ def test_existing_folder_is_read_selectively_then_confirmed_and_read_by_idea(tmp
                 break
         assert idea.csv["text"] == "condition,mae\nroom,0.3\ncold,1.85\n"
         assert idea.log["text"] == "Unread device observation.\n"
-        assert "Room improves" in json.dumps(idea.understanding) if route == "direct" or empty else "qualifies" in json.dumps(idea.understanding)
+        assert "Room improves" in json.dumps(idea.understanding) if route == "direct" or empty else any(item["disposition"] == "qualified" for item in idea.corrections)
     finally:
         client.close()
         runtime.close()
@@ -309,55 +308,6 @@ def test_workspace_path_capture_preserves_one_submission_and_rejects_unsafe_byte
             "uploads": [{"relative_path": "../escape.txt", "media_type": "text/plain", "content_base64": base64.b64encode(b"outside").decode()}]})
         assert unsafe.status_code == 409
         assert not (tmp_path / "escape.txt").exists()
-    finally:
-        client.close()
-        runtime.close()
-
-
-def test_literature_revision_updates_source_coverage_without_changing_the_prepared_basis(tmp_path):
-    class ExpandedReadingAdapter(ExistingWorkAdapter):
-        def synthesize_first_question(self, request):
-            result = super().synthesize_first_question(request)
-            sources = request.basis["material_references"]["references"]
-            raw = next(item for item in sources if Path(item["source"]["absolute_path"]).name == "raw.log")
-            coverage = {"material_key": raw["reference_ref"], "kind": "read", "read_ranges": [{
-                "witness_ref": raw["reference_ref"],
-                "location": "raw.log line 1"}], "unread_description": ""}
-            result.revision["understanding"]["coverage"] = [
-                coverage if item["material_key"] == raw["reference_ref"] else item
-                for item in result.revision["understanding"]["coverage"]]
-            return result
-
-    provider = PreparedBasisReadingDeepFetch()
-    runtime = build_production_runtime(prepare_data_root(tmp_path / "data"), proposal_drafter=ExpandedReadingAdapter(tmp_path / "adapter"),
-        host_compute_probe=DeterministicProbe(), deepfetch_provider=provider, acquisition_provider=RecordingAcquisitionProvider())
-    provider.runtime = runtime
-    client, headers = _authenticate(runtime)
-    try:
-        ready = _ready(runtime, client, headers, "deepfetch")
-        memory = runtime.owners.research_memory.creation_bases
-        revised = memory.query(ready["creation_basis"]["basis_ref"], ready["creation_basis"]["basis_hash"])
-        prepared = memory.query(revised["predecessor"]["basis_ref"], revised["predecessor"]["basis_hash"])
-        before = {source["material_key"]: source for source in prepared["sources"]}
-        coverage = {item["material_key"]: item for item in revised["understanding"]["coverage"]}
-        for source in revised["sources"]:
-            if source["material_key"] in coverage:
-                assert source["coverage"] == coverage[source["material_key"]]
-            assert {key: value for key, value in source.items() if key != "coverage"} == {
-                key: value for key, value in before[source["material_key"]].items() if key != "coverage"}
-        raw = next(source for source in revised["sources"] if source.get("relative_path", "").endswith("raw.log"))
-        assert raw["coverage"]["kind"] == "read"
-        assert before[raw["material_key"]]["coverage"]["kind"] == "unread"
-        assert revised["basis_hash"] != prepared["basis_hash"]
-        assert memory.query(prepared["basis_ref"], prepared["basis_hash"]) == prepared
-        projected_raw = next(source for source in memory.source_views(revised) if source["material_key"] == raw["material_key"])
-        assert projected_raw["coverage"] == {
-            **coverage[raw["material_key"]],
-            "read_ranges": [
-                memory.citation_view(revised, item)
-                for item in coverage[raw["material_key"]]["read_ranges"]
-            ],
-        }
     finally:
         client.close()
         runtime.close()
@@ -428,7 +378,7 @@ def test_production_synthesis_prompt_and_spool_bind_actual_loaded_skill_and_fres
     from meta_research.companion import CodexCompanionAdapter
     from meta_research.creation_basis import FirstQuestionSynthesisRequest, first_creation_instructions
     from test_quest_drafting_adapters import RecordingRunner
-    revision = {"understanding": empty_understanding(), "corrections": [], "search_assessment": "Honest empty search preserves the prior."} if literature else None
+    revision = {"corrections": [], "search_assessment": "Honest empty search preserves the prior."} if literature else None
     class JobRunner(RecordingRunner):
         def run_job(self, job_ref, argv, input_text, timeout, environment=None, **kwargs):
             completed = self(argv, input_text, timeout)

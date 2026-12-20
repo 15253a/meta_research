@@ -66,14 +66,11 @@ from test_public_advancement_runtime_control import (
 _CHECKPOINT_SCHEMA_REF = REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF
 AUTONOMOUS_QUESTION = {
     "title": "跨数据域的稀有形态保持边界",
-    "unknown_statement": (
-        "尚不明确低照度去噪的稀有形态保持结论"
-        "能否跨显微数据域成立。"
-    ),
-    "answer_shape": "形成带反例和迁移边界的跨域比较结论。",
-    "applicability_scope": "两个获准的低照度荧光显微公开数据域。",
-    "background_context": "来源 Reasoning 只肯定了当前数据域内的有界结论。",
-    "requirements_constraints": "保持原标注口径，并显式报告域偏移限制。",
+    "objective": "尚不明确低照度去噪的稀有形态保持结论"
+        "能否跨显微数据域成立。",
+    "completion_criteria": "形成带反例和迁移边界的跨域比较结论。",
+    "background": "来源 Reasoning 只肯定了当前数据域内的有界结论。",
+    "scope_and_constraints": "两个获准的低照度荧光显微公开数据域。 保持原标注口径，并显式报告域偏移限制。",
 }
 
 

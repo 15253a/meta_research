@@ -98,7 +98,12 @@ from meta_research.owners.agent_runtime import (
     DeepFetchRun,
 )
 from meta_research.owners.research_graph import AcceptedQuest, EvidenceReuseLeaf
-from meta_research.quest_drafting import QUESTION_FIELD_MAX_LENGTHS
+from meta_research.quest_drafting import (
+    QUESTION_FIELD_MAX_LENGTHS,
+    QUESTION_PLACEHOLDER_VALUES,
+    REQUIRED_QUESTION_FIELDS,
+    is_question_placeholder,
+)
 
 
 class ResearchGraphReferenceReader(AssetReferenceReader, Protocol):
@@ -225,14 +230,7 @@ _WRITING_PATH_LOCATOR = re.compile(
     r"path:([^#]+)#(line|page):([1-9][0-9]{0,8})\Z"
 )
 QUESTION_FIELDS = tuple(QUESTION_FIELD_MAX_LENGTHS)
-REQUIRED_QUESTION_FIELDS = QUESTION_FIELDS[:4]
-_PSEUDO_QUESTION_VALUES = {
-    "unknown",
-    "not_applicable",
-    "not applicable",
-    "n/a",
-    "na",
-}
+_PSEUDO_QUESTION_VALUES = QUESTION_PLACEHOLDER_VALUES
 
 AssetSourceKind = Literal[
     "text",
@@ -9512,7 +9510,11 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         evidence_basis_ref: str | None = None, entry_path: str | None = None,
         offset: int = 0, limit: int = 16384,
     ) -> dict[str, object]:
+        import base64
+        import os
+        import tempfile
         from meta_research.context_presentation import context_read_page
+        from meta_research.research_pagination import binary_byte_page
 
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 65536:
             raise OwnerConflict("content_page_invalid")
@@ -9530,24 +9532,41 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 (item for item in metadata["fulltexts"] if item.get("record_ref") == record_ref),
                 None,
             )
-            expected_path = None if selected is None else "fulltexts/" + selected["content_hash"]
-            if entry_path is not None and entry_path != expected_path:
+            allowed_paths = set()
+            if selected is not None:
+                allowed_paths.add("fulltexts/" + selected["record_ref"])
+                allowed_paths.add("fulltexts/" + selected["content_hash"])
+            if entry_path is not None and entry_path not in allowed_paths:
                 raise OwnerConflict("content_entry_invalid")
             if selected is None:
                 if evidence_basis_ref not in {None, record_ref}:
                     raise OwnerConflict("content_source_unbound")
-                return {
-                    **context_read_page(paper, path=[], offset=offset, limit=limit,
-                        cache=self._json_content_pages, identity=(snapshot_ref, record_ref, 'paper-metadata'),
-                        source_ref=record_ref or snapshot_ref),
-                    "paper": paper,
-                }
-            if evidence_basis_ref is not None and evidence_basis_ref != selected["content_hash"]:
+                page = context_read_page(
+                    paper,
+                    path=[],
+                    offset=offset,
+                    limit=limit,
+                    cache=self._json_content_pages,
+                    identity=(snapshot_ref, record_ref, "paper-metadata"),
+                    source_ref=record_ref or snapshot_ref,
+                )
+                page.pop("content_hash", None)
+                page.pop("snapshot_hash", None)
+                page.pop("entry_hash", None)
+                return {**page, "paper": paper}
+            if evidence_basis_ref is not None and evidence_basis_ref not in {
+                selected["content_hash"],
+                selected["record_ref"],
+            }:
                 raise OwnerConflict("content_source_unbound")
         elif entry_path not in {None, "summary.md"}:
             selected = next(
-                (item for item in metadata["fulltexts"]
-                 if entry_path == "fulltexts/" + item["content_hash"]),
+                (
+                    item
+                    for item in metadata["fulltexts"]
+                    if entry_path == "fulltexts/" + item["record_ref"]
+                    or entry_path == "fulltexts/" + item["content_hash"]
+                ),
                 None,
             )
             if selected is None:
@@ -9557,12 +9576,76 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 None,
             )
         body = metadata["summary_body"] if selected is None else selected["body"]
-        result = self._literature_content_pages.read_page(body, offset=offset, limit=limit)
-        resolved_entry = "summary.md" if selected is None else "fulltexts/" + selected["content_hash"]
+        resolved_entry = "summary.md" if selected is None else "fulltexts/" + selected["record_ref"]
+        source_ref = record_ref or snapshot_ref
+        if selected is not None:
+            media_type = str(selected.get("media_type") or "application/octet-stream")
+            is_binary_type = media_type == "application/pdf" or not (
+                media_type.startswith("text/")
+                or media_type in {"application/json", "application/xml"}
+            )
+            raw_content = None
+            result = None
+            if is_binary_type:
+                raw_content = self._literature_content_pages.read_all(body)
+            else:
+                result = self._literature_content_pages.read_page(body, offset=offset, limit=limit)
+                first_text = result.get("text")
+                if offset == 0 and isinstance(first_text, str) and first_text.startswith("base64:"):
+                    raw_content = self._literature_content_pages.read_all(body)
+            if raw_content is not None:
+                if isinstance(raw_content, str) and raw_content.startswith("base64:"):
+                    raw_bytes = base64.b64decode(raw_content[7:])
+                elif isinstance(raw_content, bytes):
+                    raw_bytes = raw_content
+                else:
+                    raw_bytes = str(raw_content).encode("utf-8")
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                ext = {
+                    "application/pdf": ".pdf",
+                    "text/html": ".html",
+                    "application/xml": ".xml",
+                    "text/xml": ".xml",
+                }.get(media_type, ".bin")
+                target_dir = Path(self._object_store) / "literature-snapshot" / "files" / digest[:2]
+                target_path = target_dir / f"{digest}{ext}"
+                if not target_path.is_file():
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=f".{digest}.")
+                    try:
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(raw_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.chmod(tmp_name, 0o400)
+                        os.replace(tmp_name, target_path)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+                page = binary_byte_page(
+                    source_ref=source_ref,
+                    entry_path=resolved_entry,
+                    media_type=media_type,
+                    total_bytes=len(raw_bytes),
+                    access_path=str(target_path),
+                    version_ref=snapshot_ref,
+                )
+                return {**page, "paper": paper}
+        else:
+            result = None
+        if result is None:
+            result = self._literature_content_pages.read_page(body, offset=offset, limit=limit)
+        result.pop("content_hash", None)
+        result.pop("snapshot_hash", None)
+        result.pop("entry_hash", None)
         return {
-            **result, "source_ref": record_ref or snapshot_ref, "version_ref": snapshot_ref,
-            "content_hash": metadata["summary_hash"] if selected is None else selected["content_hash"],
-            "snapshot_hash": metadata["snapshot_hash"], "paper": paper,
+            **result,
+            "source_ref": source_ref,
+            "version_ref": snapshot_ref,
+            "paper": paper,
             "entry_path": resolved_entry,
         }
 
@@ -10119,6 +10202,139 @@ def _validated_stored_papers_document(
             raise OwnerConflict("literature_snapshot_invalid")
         return _validated_v4_ledger(value.get("ledger"), expected_count=len(display))
     raise OwnerConflict("literature_snapshot_invalid")
+
+
+def project_literature_snapshot_for_agent(
+    snapshot_or_evidence: dict[str, object],
+    *,
+    max_authors: int = 8,
+    snapshot_metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Project a LiteratureSnapshot to Agent-facing shape without 64-hex hashes."""
+    from meta_research.research_pagination import canonical_reader
+
+    source_snap = snapshot_or_evidence.get("source_snapshot")
+    snapshot_ref = (
+        str(source_snap.get("snapshot_ref"))
+        if isinstance(source_snap, dict) and source_snap.get("snapshot_ref")
+        else str(snapshot_or_evidence.get("snapshot_ref") or "")
+    )
+    raw_ledger = snapshot_or_evidence.get("papers_ledger")
+    if not isinstance(raw_ledger, dict) and isinstance(snapshot_metadata, dict):
+        raw_ledger = snapshot_metadata.get("papers_ledger")
+    ledger_papers = (
+        raw_ledger.get("papers")
+        if isinstance(raw_ledger, dict) and isinstance(raw_ledger.get("papers"), dict)
+        else {}
+    )
+    meta_ledger = (
+        snapshot_metadata.get("papers_ledger")
+        if isinstance(snapshot_metadata, dict) and isinstance(snapshot_metadata.get("papers_ledger"), dict)
+        else None
+    )
+    meta_ledger_papers = (
+        meta_ledger.get("papers")
+        if isinstance(meta_ledger, dict) and isinstance(meta_ledger.get("papers"), dict)
+        else {}
+    )
+    meta_papers_by_id: dict[str, dict[str, object]] = {}
+    if isinstance(snapshot_metadata, dict):
+        for meta_item in snapshot_metadata.get("papers") or []:
+            if isinstance(meta_item, dict):
+                mid = str(meta_item.get("paper_id") or meta_item.get("record_ref") or "").strip()
+                if mid:
+                    meta_papers_by_id[mid] = meta_item
+    projected_papers: list[dict[str, object]] = []
+    for item in snapshot_or_evidence.get("papers") or []:
+        if not isinstance(item, dict):
+            continue
+        paper_id = str(item.get("paper_id") or item.get("record_ref") or "").strip()
+        if not paper_id:
+            continue
+        ledger_entry = ledger_papers.get(paper_id) if isinstance(ledger_papers, dict) else None
+        ledger_dict = ledger_entry if isinstance(ledger_entry, dict) else {}
+        meta_ledger_entry = meta_ledger_papers.get(paper_id) if isinstance(meta_ledger_papers, dict) else None
+        meta_ledger_dict = meta_ledger_entry if isinstance(meta_ledger_entry, dict) else {}
+        meta_paper = meta_papers_by_id.get(paper_id, {})
+        ledger_meta = (
+            meta_ledger_dict.get("metadata")
+            if isinstance(meta_ledger_dict.get("metadata"), dict)
+            else (ledger_dict.get("metadata") if isinstance(ledger_dict.get("metadata"), dict) else {})
+        )
+        ledger_reading = (
+            ledger_dict.get("reading")
+            if isinstance(ledger_dict.get("reading"), dict)
+            else (meta_ledger_dict.get("reading") if isinstance(meta_ledger_dict.get("reading"), dict) else {})
+        )
+        raw_authors = item.get("authors")
+        if not isinstance(raw_authors, list) or not raw_authors:
+            raw_authors = ledger_meta.get("authors")
+        if not isinstance(raw_authors, list) or not raw_authors:
+            raw_authors = meta_paper.get("authors")
+        authors_list = [str(a) for a in (raw_authors if isinstance(raw_authors, list) else []) if isinstance(a, str) and a.strip()]
+        authors_total = len(authors_list)
+        truncated_authors = authors_list[:max_authors]
+        raw_ft = str(item.get("fulltext_status") or meta_paper.get("fulltext_status") or "").strip()
+        fulltext_status = {
+            "obtained": "obtained",
+            "accepted": "obtained",
+            "abstract_only": "abstract_only",
+            "missing": "missing",
+            "unavailable": "missing",
+        }.get(raw_ft, "missing")
+        reading_status = str(
+            item.get("reading_status")
+            or ledger_reading.get("status")
+            or meta_paper.get("reading_status")
+            or "not_read"
+        ).strip()
+        if reading_status not in {"complete", "failed", "pending", "not_read"}:
+            reading_status = "not_read"
+        year = item.get("year") if item.get("year") is not None else (
+            ledger_meta.get("year") if ledger_meta.get("year") is not None else meta_paper.get("year")
+        )
+        venue = item.get("venue") if item.get("venue") is not None else (
+            ledger_meta.get("venue") if ledger_meta.get("venue") is not None else meta_paper.get("venue")
+        )
+        paper_view: dict[str, object] = {
+            "paper_id": paper_id,
+            "title": item.get("title") or meta_paper.get("title"),
+            "authors": truncated_authors,
+            "year": year,
+            "venue": venue,
+            "doi": item.get("doi") if item.get("doi") is not None else meta_paper.get("doi"),
+            "url": item.get("url") if item.get("url") is not None else meta_paper.get("url"),
+            "fulltext_status": fulltext_status,
+            "reading_status": reading_status,
+            "fulltext_reader": (
+                canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": snapshot_ref, "entry_path": f"fulltexts/{paper_id}"},
+                )
+                if snapshot_ref and fulltext_status == "obtained"
+                else None
+            ),
+        }
+        if authors_total > max_authors:
+            paper_view["authors_total"] = authors_total
+        projected_papers.append(paper_view)
+    return {
+        "snapshot_ref": snapshot_ref,
+        "completion": snapshot_or_evidence.get("completion"),
+        "summary": str(snapshot_or_evidence.get("summary") or ""),
+        "limitations": [
+            str(limit) for limit in (snapshot_or_evidence.get("limitations") or []) if isinstance(limit, str)
+        ],
+        "summary_reader": (
+            canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": snapshot_ref, "entry_path": "summary.md"},
+            )
+            if snapshot_ref
+            else None
+        ),
+        "papers": projected_papers,
+    }
 
 
 def _proposal_literature_evidence(
@@ -13892,10 +14108,14 @@ def _manual_confirmation_receipt(row) -> AcceptanceReceipt:
 
 
 def _normalized_question_content(content: dict[str, object]) -> dict[str, object]:
-    if set(content) != set(QUESTION_FIELDS):
+    keys = set(content)
+    if not set(REQUIRED_QUESTION_FIELDS).issubset(keys) or not keys.issubset(set(QUESTION_FIELDS)):
         raise OwnerConflict("question_proposal_schema_invalid")
     normalized: dict[str, object] = {}
     for field in QUESTION_FIELDS:
+        if field not in content:
+            normalized[field] = ""
+            continue
         value = content[field]
         if not isinstance(value, str):
             raise OwnerConflict(f"{field}_invalid")
@@ -13903,7 +14123,7 @@ def _normalized_question_content(content: dict[str, object]) -> dict[str, object
         if len(value) > QUESTION_FIELD_MAX_LENGTHS[field]:
             raise OwnerConflict(f"{field}_too_long")
         if field in REQUIRED_QUESTION_FIELDS and (
-            not value or value.lower() in _PSEUDO_QUESTION_VALUES
+            not value or is_question_placeholder(value)
         ):
             raise OwnerConflict(f"{field}_required")
         normalized[field] = value

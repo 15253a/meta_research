@@ -40,11 +40,10 @@ from provider_supervisor_support import closed_tree_fixture
 
 _QUESTION = {
     "title": "A bounded question",
-    "unknown_statement": "What remains unknown?",
-    "answer_shape": "A falsifiable answer",
-    "applicability_scope": "This Quest",
-    "background_context": "",
-    "requirements_constraints": "",
+    "objective": "What remains unknown?",
+    "completion_criteria": "A falsifiable answer",
+    "background": "",
+    "scope_and_constraints": "This Quest",
 }
 
 
@@ -758,7 +757,7 @@ def test_companion_binds_an_exact_current_question_view_context_into_the_agent_t
             "lifecycle_status": "active",
             "lifecycle_revision": lifecycle["revision"],
             "title": "A bounded question",
-            "unknown_statement": "What remains unknown?",
+            "objective": "What remains unknown?",
         }
         assert current_context["quest"]["goal"] == (
             "Answer a bounded research question."
