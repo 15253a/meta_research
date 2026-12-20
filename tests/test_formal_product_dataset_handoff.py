@@ -31,7 +31,7 @@ def _accepted(response):
 def _counts(runtime):
     with runtime._database.read() as connection:
         return tuple(connection.execute(text("SELECT COUNT(*) FROM " + table)).scalar_one()
-            for table in ("rg_dataset_versions", "rg_dataset_references", "rg_dataset_commands"))
+            for table in ("rg_datasets", "rg_dataset_references", "rg_dataset_commands"))
 
 
 def test_native_formal_product_read_register_reference_and_reconcile(accepted_research):
@@ -46,9 +46,6 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
     )
     scope = _scope(runtime, quest_ref=own.quest_ref, run_ref="product-handoff", root_ref="product-handoff-root", root_kind="idea")
     channel = _channel(gateway, scope)
-    dataset = _accepted(_call(gateway, channel, "research_graph.datasets.register",
-        effect_id="product-dataset", semantic_key="formal-output:bounded-observation",
-        name="Retained actual observation", meaning="Actual Target output, not a new execution"))["result"]
     facts = graph.query_target_formal_results(refs["target"])
     artifact = next(item for fact in facts for item in fact["run_artifacts"] if item["role"] == "data_asset")
     version_ref = artifact["version_ref"]
@@ -63,25 +60,25 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
     assert binding["content_hash"] == artifact["content_hash"]
     assert binding["manifest_hash"] == artifact["manifest_hash"]
     before = _counts(runtime)
-    forged = deepcopy(binding)
-    forged["receipt"]["receipt_ref"] = "rm_receipt_forged"
-    invalid = _call(gateway, channel, "research_graph.datasets.register_version", effect_id="forged",
-        dataset_ref=dataset["dataset_ref"], version_label="forged", meaning="Must reject altered receipt",
-        selections=[{"asset_binding": forged, "path": None}])
-    assert invalid.get("isError") and "content_selection_binding_invalid" in str(invalid)
+    invalid = _call(gateway, channel, "research_graph.datasets.register", effect_id="forged",
+        semantic_key="formal-output:forged", name="Forged", meaning="Must reject legacy 10-field binding",
+        selections=[{"asset_binding": binding, "path": None}])
+    assert invalid.get("isError")
     assert _counts(runtime) == before
-    registered = _accepted(_call(gateway, channel, "research_graph.datasets.register_version",
-        effect_id="exact-version", dataset_ref=dataset["dataset_ref"], version_label="retained-v1",
-        meaning="Unchanged real Target output", selections=[{"asset_binding": binding, "path": None}]))
-    version = registered["result"]
-    assert version["asset_bindings"] == [binding]
+    registered = _accepted(_call(gateway, channel, "research_graph.datasets.register",
+        effect_id="product-dataset", semantic_key="formal-output:bounded-observation",
+        name="Retained actual observation", meaning="Unchanged real Target output",
+        selections=[{"version_ref": version_ref, "path": None}]))
+    dataset = registered["result"]
+    for forbidden in ("payload_hash", "receipt", "receipt_hash", "asset_bindings"):
+        assert forbidden not in dataset
     reference = _accepted(_call(gateway, channel, "research_graph.datasets.reference",
-        effect_id="exact-reference", dataset_version_ref=version["dataset_version_ref"],
+        effect_id="exact-reference", dataset_ref=dataset["dataset_ref"],
         question_ref=own.question_ref, research_ref=refs["target"], purpose="Reuse the actual bounded observation"))
-    assert reference["result"]["dataset_version_ref"] == version["dataset_version_ref"]
+    assert reference["result"]["dataset_ref"] == dataset["dataset_ref"]
     # Dataset source reads return the same binding and receipt, not a reconstructed claim.
     dataset_page = _accepted(_call(gateway, channel, "research_memory.content.read",
-        **{**args, "source_ref": version["dataset_version_ref"]}))
+        **{**args, "source_ref": dataset["dataset_ref"]}))
     assert dataset_page["asset_binding"] == binding
     foreign_scope = _scope(runtime, quest_ref=foreign.quest_ref,
         run_ref="foreign-product-handoff", root_ref="foreign-product-handoff-root", root_kind="idea")
@@ -89,21 +86,21 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
     before = _counts(runtime)
     denied = _call(gateway, foreign_channel, "research_memory.content.read", **args)
     assert denied.get("isError") and "scope" in str(denied)
-    denied = _call(gateway, foreign_channel, "research_graph.datasets.register_version", effect_id="foreign-version",
-        dataset_ref=dataset["dataset_ref"], version_label="foreign", meaning="Foreign Quest cannot adopt origin",
-        selections=[{"asset_binding": binding, "path": None}])
+    denied = _call(gateway, foreign_channel, "research_graph.datasets.register", effect_id="foreign-dataset",
+        semantic_key="formal-output:foreign", name="Foreign", meaning="Foreign Quest cannot adopt origin",
+        selections=[{"version_ref": version_ref, "path": None}])
     assert denied.get("isError") and "scope" in str(denied)
     assert _counts(runtime) == before
     next_scope = _scope(runtime, quest_ref=own.quest_ref, run_ref="product-handoff",
         root_ref="product-handoff-root", generation=2, root_kind="idea")
     assert _call(gateway, channel, "research_memory.content.read", **args).get("isError")
     assert _call(gateway, channel, "effects.reconcile",
-        operation_id="research_graph.datasets.register_version",
-        effect_id="exact-version").get("isError")
+        operation_id="research_graph.datasets.register",
+        effect_id="product-dataset").get("isError")
     current = _channel(gateway, next_scope)
     assert _accepted(_call(gateway, current, "effects.reconcile",
-        operation_id="research_graph.datasets.register_version",
-        effect_id="exact-version")) == registered
+        operation_id="research_graph.datasets.register",
+        effect_id="product-dataset")) == registered
     assert _accepted(_call(gateway, current, "effects.reconcile",
         operation_id="research_graph.datasets.reference",
         effect_id="exact-reference")) == reference

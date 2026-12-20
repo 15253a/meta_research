@@ -183,12 +183,10 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "research_graph.baselines.page",
             "research_graph.baselines.read",
             "research_graph.candidates.promote",
-            "research_graph.datasets.derive",
             "research_graph.datasets.page",
             "research_graph.datasets.read",
             "research_graph.datasets.reference",
             "research_graph.datasets.register",
-            "research_graph.datasets.register_version",
             "research_graph.environments.page",
             "research_graph.environments.read",
             "research_graph.environments.reference",
@@ -218,7 +216,7 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "tools.catalog.page",
             "tools.contracts.read",
         })
-        assert len(expected_live_47) == 48
+        assert len(expected_live_47) == 46
         assert live_47 == expected_live_47, f"Unexpected live business ops diff: {live_47 ^ expected_live_47}"
 
         grants = _ten_role_grants(runtime)

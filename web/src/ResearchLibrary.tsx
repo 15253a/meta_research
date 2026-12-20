@@ -220,7 +220,9 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
           {page && page.items.length === 0 ? <p>{page.next_offset != null ? t("还有记录尚未查完，请继续翻页。", "More records remain to be checked. Continue to the next page.") : query ? t("没有找到匹配材料。试试其他线索或入口。", "No matching material. Try another clue or entry.") : t("此入口尚无已保存记录。", "No saved records in this entry yet.")}</p> : null}
           {page?.items.map((item, index) => {
             const isEnvironmentReference = entry === "environments" && Boolean(item.environment_reference_ref);
-            const name = item.treatment_ref ? humanLabel(text(item.root_kind), language) : itemName(item, isEnvironmentReference ? t("研究采用记录", "Research use") : item.variant_ref ? t("方法变体", "Method variant") : t("研究记录", "Research record"));
+            const isDatasetReference = entry === "datasets" && Boolean(item.dataset_reference_ref);
+            const isResourceReference = isEnvironmentReference || isDatasetReference;
+            const name = item.treatment_ref ? humanLabel(text(item.root_kind), language) : itemName(item, isResourceReference ? t("研究采用记录", "Research use") : item.variant_ref ? t("方法变体", "Method variant") : t("研究记录", "Research record"));
             const reader = item.reader;
             const readerFields = readResearchRef(reader);
             const historyQuestionRef = readResearchRef(item.history_reader).question_ref;
@@ -246,15 +248,23 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
                 {item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0 ? <details><summary>{t("能力与已知使用条件", "Capabilities and known conditions")}</summary><pre>{JSON.stringify(item.metadata, null, 2)}</pre></details> : null}
                 {!isEnvironmentReference ? <button onClick={() => expand(name, { environment_ref: text(item.environment_ref) })}>{t("查看用途与研究关联", "View uses and related research")}</button> : null}
               </> : null}
-              {entry === "datasets" && item.dataset_ref && !item.dataset_version_ref ? <button onClick={() => expand(name, { dataset_ref: text(item.dataset_ref) })}>{t("查看数据版本", "View data versions")}</button> : null}
+              {entry === "datasets" ? <>
+                {isDatasetReference ? <>
+                  <p><b>{t("研究问题：", "Question: ")}</b>{text(item.question_ref)}</p>
+                  {text(item.research_ref) ? <p><b>{t("相关研究工作：", "Related research work: ")}</b>{text(item.research_ref)}</p> : null}
+                </> : text(item.source) ? <p><b>{t("位置与来源：", "Location and source: ")}</b>{text(item.source)}</p> : null}
+                {text(item.notes) ? <p>{text(item.notes)}</p> : null}
+                {item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0 ? <details><summary>{t("元数据与说明", "Metadata and notes")}</summary><pre>{JSON.stringify(item.metadata, null, 2)}</pre></details> : null}
+                {!isDatasetReference && item.dataset_ref ? <button onClick={() => expand(name, { dataset_ref: text(item.dataset_ref) })}>{t("查看用途与研究关联", "View uses and related research")}</button> : null}
+              </> : null}
               {entry === "baselines" && item.baseline_ref && !item.variant_ref ? <button onClick={() => expand(name, { baseline_ref: text(item.baseline_ref) })}>{t("查看方法变体", "View method variants")}</button> : null}
               {entry === "baselines" && item.variant_ref && item.baseline_ref && !item.variant_run_ref && !item.evaluation_ref && !Array.isArray(item.runs) ? <button onClick={() => expand(name, { baseline_ref: text(item.baseline_ref), variant_ref: text(item.variant_ref) })}>{t("查看实施与评价", "View runs and evaluations")}</button> : null}
               {entry === "baselines" && item.variant_run_ref && !Array.isArray(item.runs) ? <button type="button" onClick={() => expand(itemName(item, t("实施产物", "Run artifacts")), { formal_ref: text(item.variant_run_ref) })}>{t("查看实施产物", "View run artifacts")}</button> : null}
-              {reader && readerFields.source_ref ? <button type="button" onClick={() => void read(reader, name)}>{entry === "environments" ? t("阅读说明或材料", "Read documentation or material") : t("阅读原文", "Read original")}</button> : isEnvironmentReference ? null : <p className="library-muted">{entry === "environments" ? t("这是资源信息，未关联数字材料。可根据位置、来源与使用条件采用。", "This is resource information without attached digital material. Refer to its location, source, and conditions for use.") : t("展开详情查看版本与关联。", "Expand details for versions and relationships.")}</p>}
+              {reader && readerFields.source_ref ? <button type="button" onClick={() => void read(reader, name)}>{entry === "environments" ? t("阅读说明或材料", "Read documentation or material") : t("阅读原文", "Read original")}</button> : isResourceReference ? null : <p className="library-muted">{entry === "environments" ? t("这是资源信息，未关联数字材料。可根据位置、来源与使用条件采用。", "This is resource information without attached digital material. Refer to its location, source, and conditions for use.") : t("展开详情查看快照与关联。", "Expand details for snapshots and relationships.")}</p>}
               {historyQuestionRef ? <button onClick={() => expand(name, { question_ref: historyQuestionRef })}>{t("阅读研究历史", "Read research history")}</button> : null}
               {entry === "questions" && item.question_ref && !item.stage && !item.relation_kind ? <button type="button" onClick={() => expand(name, { question_ref: text(item.question_ref), view: "relations" })}>{typeof item.relation_count === "number" && item.relation_count > 0 ? `${t("查看问题关系", "View question relations")} (${item.relation_count})` : t("查看问题关系", "View question relations")}</button> : null}
               {creationBasisFields.source_ref ? <button type="button" onClick={() => void read(item.creation_basis_reader!, `${name} · ${t("创建依据", "Creation basis")}`)}>{t("阅读创建依据", "Read creation basis")}</button> : null}
-              {Array.isArray(item.readers) && item.readers.length > 1 ? <details><summary>{entry === "environments" ? t("此环境关联的所有材料", "All material for this environment") : t("此版本的所有材料", "All material in this version")}</summary>{(item.readers as ResearchContentReader[]).map((value, idx) => {
+              {Array.isArray(item.readers) && item.readers.length > 1 ? <details><summary>{entry === "environments" ? t("此环境关联的所有材料", "All material for this environment") : t("此快照的所有材料", "All material in this snapshot")}</summary>{(item.readers as ResearchContentReader[]).map((value, idx) => {
                 const subFields = readResearchRef(value);
                 return <button key={idx} type="button" onClick={() => void read(value, subFields.selection_path ? `${name} · ${subFields.selection_path}` : name)}>{t("读取材料", "Read material")} {idx + 1}{subFields.selection_path ? ` (${subFields.selection_path})` : ""}</button>;
               })}</details> : null}
@@ -270,7 +280,7 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
                   return noteFields.source_ref ? <button key={nIdx} type="button" onClick={() => void read(noteReader, `${name} · ${t("阅读笔记", "Reading note")}`)}>{t("阅读笔记材料", "Read note material")}{judgment.readers && (judgment.readers as ResearchContentReader[]).length > 1 ? ` ${nIdx + 1}` : ""}</button> : null;
                 }) : null}</div>;
               })}</details> : null}
-              <details><summary>{isEnvironmentReference ? t("用途与研究关联详情", "Use and research relationship details") : entry === "environments" ? t("资源与关联详情", "Resource and relationship details") : t("版本与关联详情", "Version and relationship details")}</summary><pre>{JSON.stringify(item, null, 2)}</pre></details>
+              <details><summary>{isResourceReference ? t("用途与研究关联详情", "Use and research relationship details") : entry === "environments" ? t("资源与关联详情", "Resource and relationship details") : t("快照与关联详情", "Snapshot and relationship details")}</summary><pre>{JSON.stringify(item, null, 2)}</pre></details>
             </article>;
           })}
           {entry === "human" && page?.request_next_cursor ? <button disabled={requestBusy || busy} onClick={() => void moreRequests()}>{requestBusy ? t("正在读取回复…", "Reading responses…") : t("更多请求回复", "More request responses")}</button> : null}

@@ -5,7 +5,7 @@ from pathlib import Path
 from sqlalchemy import text
 
 from meta_research.bundle_protocol import projection_plain_value
-from test_resource_content_selections import _parent, _selection, _environment, _quest
+from test_resource_content_selections import _parent, _sel_input, _environment, _quest
 from test_target_root_finalizer import _CurrentBindingBundleSkill, _current_bundle_runtime, _root_finalizer_fixture, _EvidenceReader
 
 
@@ -29,7 +29,7 @@ def test_environment_children_reach_real_target_handle_and_only_selected_readonl
         graph.accept_asset_role(binding=binding, role="evidence", quest_ref=quest.quest_ref,
                                 idempotency_key="resource-origin")
         environment = _environment(graph, quest_ref=quest.quest_ref,
-            selections=[_selection(binding, "one"), _selection(binding, "two")])
+            selections=[_sel_input(binding, "one"), _sel_input(binding, "two")])
         skill.input_refs = tuple(sorted(item["selection_ref"] for item in environment["selection_readers"]))
 
         # Reuse the already accepted Quest; all subsequent Bundle, input, launch

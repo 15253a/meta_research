@@ -158,7 +158,7 @@ def adopted_source_binding(graph, *, quest_ref, source_ref, leaf=None):
 
 def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True):
     byte_limit = DEFAULT_BYTE_PAGE_LIMIT if limit is None else limit
-    if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_version_", "asset_version_")):
+    if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_", "asset_version_")):
         raise OwnerConflict("content_selection_unbound")
     def exact_page(value, *, version_token: str | None = version_ref):
         return context_read_page(
@@ -299,7 +299,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             return memory.read_selection_page(binding, selection_path,
                 entry_path=entry_path, offset=offset, limit=limit)
         return memory.read_asset_content_page(resolved_version, entry_path=entry_path, offset=offset, limit=limit)
-    dataset = graph.query_dataset_version(source_ref, quest_ref=quest_ref)
+    dataset = graph.query_dataset(source_ref, quest_ref=quest_ref)
     if dataset is not None:
         if version_ref is None or version_ref not in {b["version_ref"] for b in dataset["asset_bindings"]}:
             raise OwnerConflict("content_version_unbound")
@@ -1246,7 +1246,7 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
             raise SemanticMcpError(error.code, error.details) from error
     operations=[SemanticOperation(semantic_operation_id="research_memory.content.read",owning_module="research_memory",
         description="Read an exact authorized source using its returned ReaderRef arguments ({"
-                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, ScientificOutcome, treatment, human response/upload, creation_basis) allow omitting version_ref; multi-version sources (TargetCommit, DatasetVersion, Environment, Guidance, Question, multi-judgment papers) require version_ref. Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; list/dir max 25).",
+                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, ScientificOutcome, treatment, human response/upload, creation_basis) allow omitting version_ref; multi-version sources (TargetCommit, Dataset, Environment, Guidance, Question, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; list/dir max 25).",
         return_description="Text and JSON sources return the canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}; UTF-8 byte offsets, UTF-8 char boundary safe, complete=true and next_offset=null at EOF or empty). Binary files/uploads return {source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint} with a read-only in-place path and no base64. Directory pages return PageEnvelope ({items, total, offset, limit, next_offset}) with {path, size, access_path, reader} entries.",
         error_descriptions={
             "content_version_unbound": "This source requires an exact version_ref or the supplied version_ref does not match. Reopen the discovery/history ReaderRef and copy its exact arguments.",

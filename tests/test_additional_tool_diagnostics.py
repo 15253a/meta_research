@@ -52,7 +52,9 @@ def test_environment_reference_diagnostic_corrects_in_original_grant(tmp_path, i
         continued = _call(runtime, channel, "research_graph.environments.read",
                           environment_ref=original["environment_ref"])
         assert not continued["isError"], continued
-        assert continued["structuredContent"]["result"] == original
+        read_back = continued["structuredContent"]["result"]
+        assert read_back["derived"] == [] and read_back["derived_count"] == 0 and read_back["reference_count"] == 0
+        assert {k: v for k, v in read_back.items() if k not in {"derived", "derived_count", "reference_count"}} == original
         reconciled = _call(runtime, channel, "effects.reconcile",
                            operation_id="research_graph.environments.register",
                            effect_id="retained-environment")

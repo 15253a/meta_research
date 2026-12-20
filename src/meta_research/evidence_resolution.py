@@ -4,7 +4,7 @@ Single backend authority for verifying and resolving agent-cited `evidence_refs`
 across three legal evidence categories (r9 §3.3 / §9.0 / D14):
   1. Empirical outcomes (`target_commit_*` including multi-Run whole-commit refs
      without `ambiguous`, `variant_run_*`, `evaluation_attempt_*`, `metric_result_*`,
-     `reasoning_outcome_*`, `baseline_*`, `dataset_*`, `dataset_version_*`,
+     `reasoning_outcome_*`, `baseline_*`, `dataset_*`,
      `environment_*`, `asset_version_*`, `soft_constraint_*`, `literature_reference_*`).
   2. External literature (`literature_snapshot_*`, `literature_*`, and clean
      `paper_id` such as `doi:...` / `arxiv:...` / `openalex:...`).
@@ -939,20 +939,6 @@ def resolve_quest_evidence_ref(
                 resolved = _resolve_metric_result(connection, quest_ref=quest_ref, ref=candidate)
             elif candidate.startswith("baseline_"):
                 resolved = _resolve_baseline(connection, research_graph, quest_ref=quest_ref, ref=candidate)
-            elif candidate.startswith("dataset_version_"):
-                dv = research_graph.query_dataset_version(candidate, quest_ref=quest_ref)
-                if dv is not None:
-                    resolved = ResolvedEvidenceRef(
-                        entity_kind="dataset_version",
-                        category="empirical",
-                        canonical_ref=candidate,
-                        internal_ref=candidate,
-                        quest_ref=quest_ref,
-                        reader=_canonical_reader(
-                            "research_graph.datasets.read",
-                            {"dataset_version_ref": candidate},
-                        ),
-                    )
             elif candidate.startswith("dataset_"):
                 ds = research_graph.query_dataset(candidate, quest_ref=quest_ref)
                 if ds is not None:

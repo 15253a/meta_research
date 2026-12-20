@@ -56,13 +56,16 @@ def test_empty_question_search_has_explicit_meaning(tmp_path):
 
 @pytest.mark.parametrize('entry', ['datasets', 'environments'])
 def test_resource_entry_continuation_binds_selected_owner_records(tmp_path, entry):
-    from test_research_datasets import _dataset
+    from test_research_datasets import _asset, _dataset
     from test_research_environments import _environment
     runtime = _runtime(tmp_path / entry)
     try:
         graph = runtime.owners.research_graph
-        create = (lambda key: _dataset(graph, key)) if entry == 'datasets' else (
-            lambda key: _environment(graph, key=key, semantic_key='equipment:' + key))
+        if entry == 'datasets':
+            binding = _asset(runtime, content=b'dataset continuation fixture', key='cont-asset')
+            create = lambda key: _dataset(graph, key, binding=binding)
+        else:
+            create = lambda key: _environment(graph, key=key, semantic_key='equipment:' + key)
         read = getattr(graph, 'query_' + entry)
         create('one'); create('two')
         first = read(limit=1)

@@ -143,26 +143,23 @@ def test_bundle_registers_one_original_for_dataset_and_environment_and_successor
             graph.cycle_ref).accepted_question.question_ref
         dataset = _accepted(_call(runtime, channel, "research_graph.datasets.register",
             effect_id="retained-observations", semantic_key="squared:observations",
-            name=candidate["name"], meaning=candidate["purpose"]))["result"]
-        version = _accepted(_call(runtime, channel, "research_graph.datasets.register_version",
-            effect_id="observation-version", dataset_ref=dataset["dataset_ref"],
-            version_label="first-retained", meaning=candidate["purpose"],
-            selections=[candidate["selection"]]))["result"]
+            name=candidate["name"], meaning=candidate["purpose"],
+            selections=[{"version_ref": candidate["selection"]["asset_binding"]["version_ref"], "path": candidate["selection"]["path"]}]))["result"]
         reference = _accepted(_call(runtime, channel, "research_graph.datasets.reference",
-            effect_id="observation-use", dataset_version_ref=version["dataset_version_ref"],
+            effect_id="observation-use", dataset_ref=dataset["dataset_ref"],
             question_ref=question_ref, research_ref=handle.target_ref, purpose=candidate["purpose"]))["result"]
         environment = _accepted(_call(runtime, channel, "research_graph.environments.register",
             effect_id="fixture-environment", semantic_key="squared:fixtures",
             name=environment_candidate["name"], meaning=environment_candidate["purpose"],
             source="Retained first simulator run in " + handle.target_ref,
-            selections=[environment_candidate["selection"]]))["result"]
+            selections=[{"version_ref": environment_candidate["selection"]["asset_binding"]["version_ref"], "path": environment_candidate["selection"]["path"]}]))["result"]
         environment_reference = _accepted(_call(runtime, channel, "research_graph.environments.reference",
             effect_id="fixture-use", environment_ref=environment["environment_ref"],
             question_ref=question_ref, research_ref=candidate["producers"][0]["subject_ref"],
             purpose=environment_candidate["purpose"]))["result"]
         assert _accepted(_call(runtime, channel, "effects.reconcile",
-            operation_id="research_graph.datasets.register_version",
-            effect_id="observation-version"))["result"] == version
+            operation_id="research_graph.datasets.register",
+            effect_id="retained-observations"))["result"] == dataset
         assert _accepted(_call(runtime, channel, "effects.reconcile",
             operation_id="research_graph.environments.register",
             effect_id="fixture-environment"))["result"] == environment
@@ -184,11 +181,11 @@ def test_bundle_registers_one_original_for_dataset_and_environment_and_successor
             return _accepted(response["result"])
 
         assert read("research_graph.datasets.page", query="squared:observations")["items"][0]["dataset_ref"] == dataset["dataset_ref"]
-        assert read("research_graph.datasets.read", dataset_version_ref=version["dataset_version_ref"])["result"]["asset_bindings"] == [candidate["asset_binding"]]
-        assert read("research_graph.datasets.read", dataset_reference_ref=reference["dataset_reference_ref"])["result"] == reference
+        assert read("research_graph.datasets.read", dataset_ref=dataset["dataset_ref"])["result"]["selections"] == [{"version_ref": candidate["asset_binding"]["version_ref"], "path": candidate["selection"]["path"]}]
+        assert read("research_graph.datasets.read", dataset_reference_ref=reference["dataset_reference_ref"])["result"]["dataset_reference_ref"] == reference["dataset_reference_ref"]
         assert read("research_graph.environments.page", query="squared:fixtures")["items"][0]["environment_ref"] == environment["environment_ref"]
-        assert read("research_graph.environments.read", environment_reference_ref=environment_reference["environment_reference_ref"])["result"] == environment_reference
-        for source_ref in (version["dataset_version_ref"], environment["environment_ref"]):
+        assert read("research_graph.environments.read", environment_reference_ref=environment_reference["environment_reference_ref"])["result"]["environment_reference_ref"] == environment_reference["environment_reference_ref"]
+        for source_ref in (dataset["dataset_ref"], environment["environment_ref"]):
             content = read("research_memory.content.read", source_ref=source_ref,
                 version_ref=candidate["asset_binding"]["version_ref"], offset=0, limit=1024)
             assert content["text"] == "36\n"

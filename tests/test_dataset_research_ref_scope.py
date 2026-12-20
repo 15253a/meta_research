@@ -11,7 +11,7 @@ from test_research_notes_and_call_observations import _SystemEvidenceReader
 from test_target_root_finalizer import _CurrentBindingBundleSkill
 import test_public_bundle_stage as bundle_fixtures
 from test_dataset_effect_scope_recovery import _scope, _channel, _call
-from test_research_datasets import _quest, _asset, _dataset, _version
+from test_research_datasets import _quest, _asset, _dataset
 
 
 @pytest.fixture(scope="module")
@@ -63,9 +63,9 @@ def accepted_research(tmp_path_factory):
     for label, question in (("own", own), ("foreign", foreign)):
         graph.accept_asset_role(binding=binding, role="evidence", quest_ref=question.quest_ref,
             idempotency_key=label + "-data-origin")
-    dataset = _dataset(graph, "research-scope")
-    source = _version(graph, dataset, binding, key="scope-source")
-    derived = _version(graph, dataset, binding, label="derived", key="scope-derived")
+    source = _dataset(graph, "research-scope-source", binding=binding, quest_ref=own.quest_ref)
+    derived = _dataset(graph, "research-scope-derived", binding=binding, quest_ref=own.quest_ref,
+        source_dataset_refs=[source["dataset_ref"]], processing="Scope checked transformation")
     refs = dict(baseline=lineage.baseline_ref, variant=lineage.variant_ref,
         run=evaluated["variant_run_ref"], evaluation=lineage.evaluation_ref,
         attempt=evaluated["evaluation_attempt_ref"], target=handle.target_ref,
@@ -76,19 +76,16 @@ def accepted_research(tmp_path_factory):
 
 def _arguments(action, question, source, derived, research_ref):
     common = dict(question_ref=question.question_ref, research_ref=research_ref)
-    if action == "reference":
-        return dict(common, dataset_version_ref=source["dataset_version_ref"])
-    return dict(common, source_dataset_version_ref=source["dataset_version_ref"],
-        derived_dataset_version_ref=derived["dataset_version_ref"], processing="Scope checked transformation")
+    return dict(common, dataset_ref=source["dataset_ref"])
 
 
 def _counts(runtime):
     with runtime._database.read() as connection:
         return tuple(connection.execute(text("SELECT COUNT(*) FROM " + table)).scalar_one()
-            for table in ("rg_dataset_references", "rg_dataset_derivations", "rg_dataset_commands"))
+            for table in ("rg_dataset_references", "rg_dataset_commands"))
 
 
-@pytest.mark.parametrize("action", ["reference", "derive"])
+@pytest.mark.parametrize("action", ["reference"])
 @pytest.mark.parametrize("boundary", ["owner", "gateway"])
 def test_all_research_lineages_require_same_quest(accepted_research, action, boundary):
     runtime, own, foreign, source, derived, refs = accepted_research
@@ -129,7 +126,7 @@ def test_all_research_lineages_require_same_quest(accepted_research, action, bou
         assert _counts(runtime) == before
 
 
-@pytest.mark.parametrize("action", ["reference", "derive"])
+@pytest.mark.parametrize("action", ["reference"])
 def test_owner_revalidates_research_lineage_inside_fenced_write(accepted_research, action, monkeypatch):
     runtime, own, foreign, source, derived, refs = accepted_research
     graph = runtime.owners.research_graph

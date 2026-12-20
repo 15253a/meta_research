@@ -931,9 +931,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_memory.research_notes.read",
             "research_memory.stage_context.read",
             "research_graph.datasets.read",
-            "research_graph.datasets.register_version",
             "research_graph.datasets.reference",
-            "research_graph.datasets.derive",
             "research_graph.environments.read",
             "research_graph.environments.reference",
             "research_graph.literature.reference",
@@ -950,9 +948,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
         }
         unrelated_writes_denied = (
             "research_graph.datasets.register",
-            "research_graph.datasets.register_version",
             "research_graph.datasets.reference",
-            "research_graph.datasets.derive",
             "research_graph.environments.register",
             "research_graph.environments.reference",
             "research_graph.literature.register",

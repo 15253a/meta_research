@@ -1,6 +1,6 @@
 # Reasoning 的 Owner 操作
 
-当前获授目录与 `tools.contracts.read` 决定可用能力；输入已完整提供时不要求机械重读。权限与 Bundle 对称（共 41 项，较 Idea/Plan 多 `research_graph.candidates.promote`）。
+当前获授目录与 `tools.contracts.read` 决定可用能力；输入已完整提供时不要求机械重读。权限与 Bundle 对称（共 39 项，较 Idea/Plan 多 `research_graph.candidates.promote`）。
 
 ## 发现、阅读与资源承接
 
@@ -22,7 +22,7 @@
 
 若最后一个 Target 后 Bundle 未再运行，Reasoning 须承接整理（见[Reasoning 主 Skill](../SKILL.md)与[资源整理与正式登记](../../references/materials-and-custody.md#资源整理与正式登记)）：
 - 优先审阅 Target 成果摘要卡片中的短号候选（`D1..Dn`、`E1..En`、`L1..Ln`），对高价值条目直接调用 `research_graph.candidates.promote(commit_ref=..., candidate_ids=[...], effect_id=...)` 零哈希一键幂等转正进 RG（未选条目静默留 RM）；
-- 如需自定义 metadata/衍生关系，再沿 `target_formal_results.read` 读回精确 `asset_binding` 调用基础 `datasets.*` / `environments.*` / `literature.*` 写口并读回核实；无保留价值或阻塞如实说明。
+- 如需自定义 metadata/多父同型血缘（`source_*_refs`）或 `processing` 说明，再传极简 `selections: [{version_ref, path?}]` 调用基础 `datasets.*` / `environments.*` 写口（无 64 位哈希）并读回核实；无保留价值或阻塞如实说明。
 
 效果未知时一律沿原 `effect_id` 调 `effects.reconcile` 纯只读对账，不换身份重做或重传整包 payload。
 

@@ -35,7 +35,7 @@ def failure(result, code):
 
 @pytest.mark.parametrize('operation,arguments,code,field', [
     ('research_graph.datasets.page', {'dataset_ref': 'x', 'question_ref': 'y'}, 'dataset_page_filter_invalid', 'dataset_ref'),
-    ('research_graph.datasets.page', {'direction': 'sources'}, 'dataset_page_filter_invalid', 'dataset_version_ref'),
+    ('research_graph.datasets.page', {'query': 'instrument', 'semantic_key': 'instrument'}, 'dataset_page_filter_invalid', 'query'),
     ('research_graph.environments.page', {'environment_ref': 'x', 'question_ref': 'y'}, 'environment_page_filter_invalid', 'environment_ref'),
     ('research_graph.environments.page', {'query': 'instrument', 'semantic_key': 'instrument'}, 'environment_page_filter_invalid', 'query'),
 ])
@@ -50,8 +50,18 @@ def test_dataset_read_requires_one_reference_and_preserves_owner_diagnosis(admit
     runtime, channel = admitted
     details = failure(_call(runtime, channel, 'research_graph.datasets.read'), 'dataset_read_ref_invalid')
     assert 'exactly one' in details['message'] and 'dataset_ref' in details['message']
+    from sqlalchemy import text
+    from meta_research.owners.research_memory import AssetIntakeRequest
+    with runtime._database.read() as connection:
+        quest_ref = connection.execute(text('SELECT quest_ref FROM rg_quests LIMIT 1')).scalar_one()
+    asset = runtime.owners.research_memory.submit_asset_intake(AssetIntakeRequest(
+        source_kind='text', custody_mode='managed', display_name='diag.txt',
+        content=b'diagnostic dataset', media_type='text/plain'), idempotency_key='diag-asset').asset.as_binding()
+    runtime.owners.research_graph.accept_asset_role(
+        binding=asset, role='evidence', quest_ref=quest_ref, idempotency_key='diag-origin')
     registered = _call(runtime, channel, 'research_graph.datasets.register', effect_id='original-dataset',
-        semantic_key='diagnostics', name='Retained observations', meaning='Actual measured observations')
+        semantic_key='diagnostics', name='Retained observations', meaning='Actual measured observations',
+        selections=[{'version_ref': asset.version_ref}])
     assert not registered['isError']
     ref = registered['structuredContent']['result']['dataset_ref']
     graph = runtime.owners.research_graph

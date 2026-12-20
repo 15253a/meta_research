@@ -200,7 +200,7 @@ def test_companion_download_checks_exact_file_and_hidden_paths(tmp_path):
 
 def test_all_asset_entry_readers_share_authorized_quest_selection(tmp_path):
     from test_dataset_effect_scope_recovery import _scope
-    from test_research_datasets import _asset, _dataset, _version
+    from test_research_datasets import _asset, _dataset
     from test_root_workspace import _channel, _call, _accepted, _external_context
     runtime = _build_runtime(tmp_path / "runtime")
     try:
@@ -209,9 +209,8 @@ def test_all_asset_entry_readers_share_authorized_quest_selection(tmp_path):
         graph = runtime.owners.research_graph
         asset = _asset(runtime, content=b"Other Quest dataset bytes")
         graph.accept_asset_role(binding=asset, role="evidence", quest_ref=other, idempotency_key="reader-source")
-        dataset = _dataset(graph)
-        version = _version(graph, dataset, asset)
-        graph.reference_dataset(dataset_version_ref=version["dataset_version_ref"], question_ref=other_question,
+        dataset = _dataset(graph, binding=asset, quest_ref=other)
+        graph.reference_dataset(dataset_ref=dataset["dataset_ref"], question_ref=other_question,
             idempotency_key="reader-reference")
         environment = graph.register_environment(semantic_key="reader-environment", name="Microscope", meaning="Calibrated microscope",
             source="Room B", quest_ref=other, idempotency_key="reader-environment")
@@ -219,7 +218,7 @@ def test_all_asset_entry_readers_share_authorized_quest_selection(tmp_path):
         channel = _channel(runtime, _external_context(scope))
         cases = (
             ("research_graph.datasets.page", {}),
-            ("research_graph.datasets.read", {"dataset_version_ref": version["dataset_version_ref"]}),
+            ("research_graph.datasets.read", {"dataset_ref": dataset["dataset_ref"]}),
             ("research_graph.environments.page", {}),
             ("research_graph.environments.read", {"environment_ref": environment["environment_ref"]}),
             ("research_graph.baselines.page", {}),
@@ -235,8 +234,8 @@ def test_all_asset_entry_readers_share_authorized_quest_selection(tmp_path):
             denied = _call(runtime, channel, operation, source_quest_ref="no-current-authority", **arguments)
             assert denied.get("isError") and "content_quest_not_authorized" in str(denied), (operation, denied)
         exact = _accepted(_call(runtime, channel, "research_graph.datasets.read",
-            source_quest_ref=other, dataset_version_ref=version["dataset_version_ref"]))
-        assert exact["result"]["dataset_version_ref"] == version["dataset_version_ref"]
+            source_quest_ref=other, dataset_ref=dataset["dataset_ref"]))
+        assert exact["result"]["dataset_ref"] == dataset["dataset_ref"]
     finally:
         runtime.close()
 
