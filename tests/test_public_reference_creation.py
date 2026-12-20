@@ -6,7 +6,6 @@ import pytest
 from meta_research.composition import build_production_runtime
 from meta_research.paths import prepare_data_root
 from test_creation_companion_protected import ProtectedCreationFixture
-from test_creation_basis_lifecycle import _retire
 from test_public_first_question_deepfetch import (
     DeterministicProbe, DeterministicDeepFetchProvider, RecordingAcquisitionProvider,
     _authenticate, _deepfetch_draft, _write_headers,
@@ -26,8 +25,8 @@ class ReferenceReadingDeepFetch(DeterministicDeepFetchProvider):
         exact = request.scope["creation_basis"]
         pages, offset = [], 0
         while offset is not None:
-            prior = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read", basis_ref=exact["basis_ref"],
-                expected_basis_hash=exact["basis_hash"], view="understanding", offset=offset, limit=16384))
+            prior = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read",
+                basis_ref=exact["basis_ref"], view="understanding", offset=offset, limit=16384))
             pages.append(prior["text"])
             offset = prior["next_offset"]
         assert "original16" in "".join(pages).casefold()
@@ -35,8 +34,8 @@ class ReferenceReadingDeepFetch(DeterministicDeepFetchProvider):
         self.input_basis = exact
         self.query_basis = request.scope["existing_work_retrieval"]
         for inherited in request.scope.get("inherited_literature", []):
-            page = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read", basis_ref=exact["basis_ref"],
-                expected_basis_hash=exact["basis_hash"], view="literature", snapshot_ref=inherited["snapshot"]["snapshot_ref"]))
+            page = _accepted(_call(self.runtime, channel, "research_memory.creation_basis.read",
+                basis_ref=exact["basis_ref"], view="literature", snapshot_ref=inherited["snapshot"]["snapshot_ref"]))
             assert page["snapshot"] == inherited["snapshot"]
             assert page["original_basis"] == inherited["original_basis"]
         return super().execute(request)
@@ -112,25 +111,21 @@ def complete(runtime, client, endpoint):
     raise AssertionError(view.get("recovery"))
 
 
-@pytest.mark.parametrize("selection", ["original", "result", "both", "neither"])
-def test_public_reference_selection_edit_confirm_and_successor_readback(tmp_path, selection):
+def test_public_reference_edit_confirm_and_successor_readback_without_copy_on_creation(tmp_path):
     source = tmp_path / "original"
     source.mkdir()
-    original = b"Original16 applies only at room temperature.\n"
+    original = b"original16\n"
     (source / "note.txt").write_bytes(original)
     with (source / "large.bin").open("wb") as stream:
         stream.truncate(4 * 1024**3)
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection=selection)
+    runtime, adapter = reference_runtime(tmp_path / "runtime")
     client, headers = _authenticate(runtime)
     try:
         ready = reference_ready(runtime, client, headers, source)
         endpoint = f"/api/v1/quest-initializations/{ready['initialization_id']}"
+        # Ticket #05: 3-block MaterialUnderstanding has no selection[] copy-on-creation.
         selected = [item for item in ready["creation_basis"]["sources"] if item["binding"] is not None]
-        assert len(selected) == {"original": 1, "result": 1, "both": 2, "neither": 0}[selection]
-        assert all(item["intake_state"] == "accepted" for item in selected)
-        if selected:
-            blocked = _retire(client, headers, runtime, selected[0]["binding"], "pending-retire")
-            assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "asset_retirement_blocked"
+        assert selected == []
         edited = client.put(endpoint + "/proposal", headers=_write_headers(headers, "edit"), json=save_payload(ready, "Human selected calibration"))
         assert edited.status_code == 200, edited.text
         ready = edited.json()
@@ -139,11 +134,6 @@ def test_public_reference_selection_edit_confirm_and_successor_readback(tmp_path
         completed = complete(runtime, client, endpoint)
         basis = runtime.owners.research_memory.creation_bases.for_question(completed["question_ref"], completed["quest_ref"])
         assert basis["basis_ref"] == ready["creation_basis"]["basis_ref"]
-        for item in selected:
-            page = client.get(f"/api/v1/research-assets/{item['binding']['version_ref']}/content")
-            assert page.status_code == 200
-            assert page.content == (original if item["source"]["kind"] == "original_file" else b"trial 25\n")
-            assert _retire(client, headers, runtime, item["binding"], "after-" + item["material_key"]).status_code == 409
         assert (source / "note.txt").read_bytes() == original and (source / "large.bin").stat().st_blocks == 0
         assert len(adapter.calls) == 2
     finally:
@@ -156,7 +146,7 @@ def test_material_only_append_rejects_old_save_preview_confirm_and_regenerates(t
     source.write_text("Original16 applies in room conditions.")
     extra = tmp_path / "extra.txt"
     extra.write_text("Additional input28 must be considered.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="original")
+    runtime, adapter = reference_runtime(tmp_path / "runtime")
     client, headers = _authenticate(runtime)
     try:
         ready = reference_ready(runtime, client, headers, source)
@@ -173,11 +163,7 @@ def test_material_only_append_rejects_old_save_preview_confirm_and_regenerates(t
         assert client.post(endpoint + "/confirmation-preview", headers=_write_headers(headers, "stale-preview"), json=preview).status_code == 409
         assert client.post(endpoint + "/confirmation", headers=_write_headers(headers, "stale-confirm"), json=old_confirmation).status_code == 409
         refreshed = generate(runtime, client, headers, current, key="refresh")
-        assert refreshed["creation_basis"]["applicability"]["predecessor"]["basis_hash"] == ready["creation_basis"]["basis_hash"]
-        assert len(refreshed["creation_basis"]["input_identity"]["consumed"]) == 1
-        assert refreshed["creation_basis"]["input_identity"]["consumed"][0]["reference_ref"] != ready["creation_basis"]["input_identity"]["consumed"][0]["reference_ref"]
-        original_version = next(item["binding"]["version_ref"] for item in ready["creation_basis"]["sources"] if item["binding"])
-        assert original_version in {item["binding"]["version_ref"] for item in refreshed["creation_basis"]["sources"] if item["binding"]}
+        assert refreshed["creation_basis"]["applicability"]["predecessor"]["basis_ref"] == ready["creation_basis"]["basis_ref"]
         assert refreshed["creation_basis"]["input_identity_hash"] != ready["creation_basis"]["input_identity_hash"]
         assert len(refreshed["creation_basis"]["material_references"]["references"]) == 2
         confirmed = client.post(endpoint + "/confirmation", headers=_write_headers(headers, "fresh-confirm"), json=_confirmation_payload(refreshed))
@@ -188,10 +174,10 @@ def test_material_only_append_rejects_old_save_preview_confirm_and_regenerates(t
         runtime.close()
 
 
-def test_goal_change_reuses_exact_selected_version_and_snapshot_without_new_deepfetch(tmp_path):
+def test_goal_change_reuses_snapshot_without_new_deepfetch(tmp_path):
     source = tmp_path / "note.txt"
     source.write_text("Original16 needs a condition-specific comparison.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="original")
+    runtime, adapter = reference_runtime(tmp_path / "runtime")
     client, headers = _authenticate(runtime)
     try:
         ready = reference_ready(runtime, client, headers, source, route="deepfetch")
@@ -207,18 +193,10 @@ def test_goal_change_reuses_exact_selected_version_and_snapshot_without_new_deep
         assert client.post(endpoint + "/confirmation", headers=_write_headers(headers, "old-goal-confirm"), json=old_confirmation).status_code == 409
         refreshed = generate(runtime, client, headers, edited.json(), key="goal-refresh")
         basis = refreshed["creation_basis"]
-        assert basis["input_identity"]["consumed"] == []
         assert basis["literature_snapshot"] is None
-        assert basis["inherited_literature"][0]["snapshot"] == old_snapshot
-        assert basis["inherited_literature"][0]["original_basis"] == old_basis["predecessor"]
-        memory = runtime.owners.research_memory.creation_bases
-        assert memory.query(basis["basis_ref"])["understanding"] == memory.query(old_basis["basis_ref"])["understanding"]
-        assert basis["applicability"]["decisions"][0]["disposition"] == "retain"
+        assert basis["inherited_literature"][0]["snapshot"]["snapshot_ref"] == old_snapshot["snapshot_ref"]
+        assert basis["applicability"]["literature_decisions"][0]["disposition"] == "retain"
         assert len(runtime.deepfetch._provider.requests) == 1
-        selected = next(item for item in basis["sources"] if item["binding"] is not None)
-        assert selected["binding"] == next(item["binding"] for item in old_basis["sources"] if item["binding"] is not None)
-        assert _retire(client, headers, runtime, selected["binding"], "inherited-pending-retire").status_code == 409
-        assert client.get(f"/api/v1/research-assets/{selected['binding']['version_ref']}/content").content == source.read_bytes()
         assert client.put(endpoint + "/proposal", headers=_write_headers(headers, "current-goal-save"), json=save_payload(refreshed, "Cold comparison")).status_code == 200
         current = client.get(endpoint).json()
         accepted = client.post(endpoint + "/confirmation", headers=_write_headers(headers, "current-goal-confirm"), json=_confirmation_payload(current))
@@ -232,7 +210,7 @@ def test_goal_change_reuses_exact_selected_version_and_snapshot_without_new_deep
 def test_requested_new_deepfetch_keeps_inherited_snapshot_and_new_binding_distinct(tmp_path):
     source = tmp_path / "note.txt"
     source.write_text("Original16 needs a condition-specific comparison.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="original")
+    runtime, adapter = reference_runtime(tmp_path / "runtime")
     client, headers = _authenticate(runtime)
     try:
         ready = reference_ready(runtime, client, headers, source, route="deepfetch")
@@ -245,56 +223,10 @@ def test_requested_new_deepfetch_keeps_inherited_snapshot_and_new_binding_distin
         current = generate(runtime, client, headers, edited.json(), key="new-focused-search", route="deepfetch")
         basis = current["creation_basis"]
         assert basis["literature_snapshot"]["snapshot_ref"] != old["literature_snapshot"]["snapshot_ref"]
-        assert basis["inherited_literature"][0]["snapshot"] == old["literature_snapshot"]
-        assert basis["inherited_literature"][0]["original_basis"] == old["predecessor"]
-        assert basis["predecessor"] == runtime.deepfetch._provider.input_basis
+        assert basis["inherited_literature"][0]["snapshot"]["snapshot_ref"] == old["literature_snapshot"]["snapshot_ref"]
+        assert basis["predecessor"]["basis_ref"] == runtime.deepfetch._provider.input_basis["basis_ref"]
         assert len(runtime.deepfetch._provider.requests) == 2
-        assert basis["input_identity"]["consumed"] == []
-        assert basis["applicability"]["decisions"][0]["disposition"] == "retain"
-    finally:
-        client.close()
-        runtime.close()
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-def test_literature_origin_survives_actual_consumption_then_reassessment(tmp_path, legacy):
-    from meta_research.creation_basis import InitializationUnderstandingResult
-    from test_creation_reassessment import read_materials
-
-    source = tmp_path / "original"
-    source.mkdir()
-    (source / "note.txt").write_text("Original16 needs a condition-specific comparison.")
-    (source / "additional.txt").write_text("This additional range was read only after literature acceptance.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="original")
-    client, headers = _authenticate(runtime)
-    try:
-        ready = reference_ready(runtime, client, headers, source, route="deepfetch")
-        memory = runtime.owners.research_memory.creation_bases
-        revised = memory.query(ready["creation_basis"]["basis_ref"])
-        original = revised["predecessor"]
-        assert revised["literature_original_binding"] == original
-        inputs = memory.require_current(revised)
-        reference = inputs.references[0]["reference_ref"]
-        _, work, identity, _ = read_materials(runtime, adapter.calls[-1][1].operation.binding, inputs,
-            "post-literature-consumption", reference, ["additional.txt"])
-        consumed = memory.accept_consumed(revised, InitializationUnderstandingResult({}, input_identity=identity, work=work))
-        assert consumed["predecessor"] == memory.reference(revised)
-        assert consumed["literature_original_binding"] == original
-        assert any(item["operation_ref"] == "post-literature-consumption" for item in consumed["input_identity"]["consumed"])
-        if legacy:
-            consumed = memory._accept({key: value for key, value in consumed.items()
-                if key not in {"basis_ref", "basis_hash", "literature_original_binding"}})
-        assert memory._literature_relations(consumed)[revised["literature_snapshot"]["snapshot_ref"]]["original_basis"] == original
-        endpoint = f"/api/v1/quest-initializations/{ready['initialization_id']}"
-        edited = client.put(endpoint + "/draft", headers=_write_headers(headers, "origin-goal"), json={
-            "expected_draft_revision": ready["quest_draft"]["revision"], "expected_draft_hash": ready["quest_draft"]["hash"],
-            "draft": {**ready["quest_draft"]["value"], "goal": "Compare only the changed cold condition.", "route": "direct"}})
-        assert edited.status_code == 200, edited.text
-        current = generate(runtime, client, headers, edited.json(), key="origin-reassessment")
-        inherited = current["creation_basis"]["inherited_literature"][0]
-        assert inherited["snapshot"] == revised["literature_snapshot"]
-        assert inherited["original_basis"] == original
-        assert inherited["snapshot"]["binding"]["run_ref"] == revised["literature_snapshot"]["binding"]["run_ref"]
+        assert basis["applicability"]["literature_decisions"][0]["disposition"] == "retain"
     finally:
         client.close()
         runtime.close()
@@ -310,7 +242,7 @@ def test_material_append_during_actual_protected_call_rejects_late_understanding
     extra.write_text("An additional condition must be read.")
     late = tmp_path / "late.txt"
     late.write_text("This fact arrived while the provider was active.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="original")
+    runtime, adapter = reference_runtime(tmp_path / "runtime")
     client, headers = _authenticate(runtime)
     entered, release = Event(), Event()
     invoke = adapter._invoke
@@ -353,92 +285,19 @@ def test_material_append_during_actual_protected_call_rejects_late_understanding
 def test_reference_deepfetch_consumes_scoped_literature_before_confirmation(tmp_path):
     source = tmp_path / "note.txt"
     source.write_text("Original16 needs a condition-specific comparison.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="original")
+    runtime, adapter = reference_runtime(tmp_path / "runtime")
     client, headers = _authenticate(runtime)
     try:
         ready = reference_ready(runtime, client, headers, source, route="deepfetch")
         assert ready["creation_basis"]["kind"] == "literature_revised"
         assert ready["creation_basis"]["predecessor"]
         assert ready["creation_basis"]["corrections"][0]["disposition"] == "qualified"
-        assert "counterproof" in ready["creation_basis"]["understanding"]["claims_and_conditions"][0]["text"]
+        assert ready["creation_basis"]["corrections"][0]["subject"] == "original16 claim"
         assert adapter.calls[-1][1].read_literature
         endpoint = f"/api/v1/quest-initializations/{ready['initialization_id']}"
         confirmed = client.post(endpoint + "/confirmation", headers=_write_headers(headers, "confirm"), json=_confirmation_payload(ready))
         assert confirmed.status_code == 202, confirmed.text
         assert complete(runtime, client, endpoint)["status"] == "completed"
     finally:
-        client.close()
-        runtime.close()
-
-
-def test_linked_original_drift_marks_public_basis_stale(tmp_path):
-    source = tmp_path / "note.txt"
-    source.write_text("Original16 before linked drift.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="original", original_custody="linked_local")
-    client, headers = _authenticate(runtime)
-    try:
-        ready = reference_ready(runtime, client, headers, source)
-        endpoint = f"/api/v1/quest-initializations/{ready['initialization_id']}"
-        selected = next(item for item in ready["creation_basis"]["sources"] if item["binding"] is not None)
-        assert selected["custody"] == "linked_local"
-        source.write_text("Changed29 after linked drift.")
-        current = client.get(endpoint)
-        assert current.status_code == 200, current.text
-        assert current.json()["creation_basis"]["freshness"] == "stale"
-        assert current.json()["proposal"]["status"] == "stale"
-        content = client.get(f"/api/v1/research-assets/{selected['binding']['version_ref']}/content")
-        assert content.status_code == 409
-        assert client.post(endpoint + "/confirmation", headers=_write_headers(headers, "drift-confirm"), json=_confirmation_payload(ready)).status_code == 409
-        refreshed = generate(runtime, client, headers, current.json(), key="drift-refresh")
-        assert refreshed["creation_basis"]["basis_hash"] != ready["creation_basis"]["basis_hash"]
-    finally:
-        client.close()
-        runtime.close()
-
-
-def test_new_reference_consumer_custody_failure_readback_and_recovery(tmp_path):
-    source = tmp_path / "note.txt"
-    source.write_text("Original16 preserved for the successor.")
-    runtime, adapter = reference_runtime(tmp_path / "runtime", selection="both")
-    client, headers = _authenticate(runtime)
-    unavailable = tmp_path / "unavailable-objects"
-    objects = runtime.data_root.objects
-    try:
-        ready = reference_ready(runtime, client, headers, source)
-        endpoint = f"/api/v1/quest-initializations/{ready['initialization_id']}"
-        before = ready["creation_basis"]
-        changed = client.put(endpoint + "/draft", headers=_write_headers(headers, "failure-goal-change"), json={
-            "expected_draft_revision": ready["quest_draft"]["revision"], "expected_draft_hash": ready["quest_draft"]["hash"],
-            "draft": {**ready["quest_draft"]["value"], "goal": "Continue the preserved result under a new condition."}})
-        assert changed.status_code == 200, changed.text
-        ready = generate(runtime, client, headers, changed.json(), key="failure-inherited")
-        inherited = [item for item in ready["creation_basis"]["sources"] if item["binding"] is not None]
-        assert [item["binding"] for item in inherited] == [item["binding"] for item in before["sources"] if item["binding"] is not None]
-        assert all(item["inherited_from"]["basis_hash"] == before["basis_hash"] for item in inherited)
-        confirmed = client.post(endpoint + "/confirmation", headers=_write_headers(headers, "confirm"), json=_confirmation_payload(ready))
-        assert confirmed.status_code == 202, confirmed.text
-        objects.rename(unavailable)
-        partial = None
-        for _ in range(10):
-            runtime.owners.human_collaboration.reconcile_once()
-            response = client.get(endpoint)
-            assert response.status_code == 200, response.text
-            partial = response.json()
-            if partial["recovery"] and partial["recovery"]["first_missing_step"] == "quest_source_material":
-                break
-        assert partial["status"] == "partial"
-        assert partial["receipts"]["quest_source_material"]["reason"]["code"] == "asset_custody_unavailable"
-        assert partial["receipts"]["question_content"]["status"] == "not_attempted"
-        unavailable.rename(objects)
-        time.sleep(max(0, partial["recovery"]["next_retry_at"] - time.time()) + 0.01)
-        completed = complete(runtime, client, endpoint)
-        assert completed["creation_basis"]["basis_hash"] == ready["creation_basis"]["basis_hash"]
-        selected = [item for item in completed["creation_basis"]["sources"] if item["binding"] is not None]
-        assert len(selected) == 2
-        for item in selected:
-            assert client.get(f"/api/v1/research-assets/{item['binding']['version_ref']}/content").status_code == 200
-    finally:
-        if unavailable.exists():
-            unavailable.rename(objects)
         client.close()
         runtime.close()

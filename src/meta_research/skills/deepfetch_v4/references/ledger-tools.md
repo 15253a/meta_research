@@ -20,16 +20,16 @@ python3 "$DEEPFETCH_ROOT/scripts/papers.py" init \
 
 ```bash
 python3 "$DEEPFETCH_ROOT/scripts/papers.py" register-fulltext \
-  --out-dir "$OUTPUT_DIR" --paper-id "openalex:W123@<12hex>" \
+  --out-dir "$OUTPUT_DIR" --paper-id "openalex:W123" \
   --file "/absolute/provider/result.pdf"
 
 python3 "$DEEPFETCH_ROOT/scripts/papers.py" record-failure \
-  --out-dir "$OUTPUT_DIR" --paper-id "openalex:W123@<12hex>" \
+  --out-dir "$OUTPUT_DIR" --paper-id "openalex:W123" \
   --code "oa_not_found" --detail "不含凭据的简短失败原因" \
   [--material-limitation "可选：写入 papers.json 的运行级局限"]
 ```
 
-`--paper-id` 必须**原样复制** `papers.py upsert` 返回的完整带 `@<12hex>` 版本哈希的 ID（不可省略后缀）；`record-failure` 用于 Acquisition 返回 `missing` 或获取失败时登记私有失败记录，并按需附加 `--material-limitation`。单次运行最多登记 10 篇不同论文的全文；额外发现仍可作为元数据占位。替换同篇已登记／分配论文的文件不另占名额，首次 Reader 分配后的名额规则见[角色契约](agents.md)。
+`--paper-id` 使用 `papers.py upsert` 返回的 clean 学术 ID（如 `openalex:W123`；仅同篇多版本冲突时自动拼 `@v2` / `@v3`）；`record-failure` 用于 Acquisition 返回 `missing` 或获取失败时登记私有失败记录，并按需附加 `--material-limitation`。单次运行最多登记 10 篇不同论文的全文；额外发现仍可作为元数据占位。替换同篇已登记／分配论文的文件不另占名额，首次 Reader 分配后的名额规则见[角色契约](agents.md)。
 
 ```bash
 python3 "$DEEPFETCH_ROOT/scripts/papers.py" prepare-readers \

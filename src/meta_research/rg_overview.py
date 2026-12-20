@@ -296,7 +296,7 @@ def _build_question_tree(
             active_count += 1
         body = _loads(row.body_json)
         title = _trim(body.get("title") or q_ref, 48)
-        one_line = outcome_by_q.get(q_ref) or _trim(body.get("unknown_statement") or title, 72)
+        one_line = outcome_by_q.get(q_ref) or _trim(body.get("objective") or title, 72)
         by_ref[q_ref] = {
             "ref": q_ref,
             "parent_ref": parent_ref,

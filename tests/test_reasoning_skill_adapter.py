@@ -52,9 +52,11 @@ from meta_research.semantic_mcp import McpConnection, ResidentMcpBinding
 
 def _request() -> ReasoningSkillRequest:
     question = {
-        "title": "Compare explanations", "unknown_statement": "Which explanation holds?",
-        "answer_shape": "Bounded evidence", "applicability_scope": "Frozen observations",
-        "background_context": "", "requirements_constraints": "",
+        "title": "Compare explanations",
+        "objective": "Which explanation holds?",
+        "completion_criteria": "Bounded evidence",
+        "background": "",
+        "scope_and_constraints": "Frozen observations",
     }
     context_pack: dict[str, object] = {
         "cycle_position": {"cycle_ref": "cycle:1", "round": 1, "cycle_focus": "Compare evidence and limitations", "focus_source": {"draft_hash": "a" * 64}},
@@ -1321,8 +1323,8 @@ def test_autonomous_question_checkpoint_accepts_empty_optional_fields() -> None:
     request = _request()
     checkpoint = _autonomous_checkpoint_fixture(request)
     question = checkpoint["autonomous_scope"]["question_blueprint"]
-    question["background_context"] = ""
-    question["requirements_constraints"] = ""
+    question["background"] = ""
+    question["scope_and_constraints"] = ""
     checkpoint["scientific_outcome"]["notes"] = ""
 
     validate_reasoning_skill_draft(request, ReasoningSkillDraft(
@@ -1367,7 +1369,7 @@ def test_autonomous_question_checkpoint_accepts_empty_optional_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    "field", ["title", "unknown_statement", "answer_shape", "applicability_scope"],
+    "field", ["title", "objective", "completion_criteria"],
 )
 def test_autonomous_question_checkpoint_rejects_a_missing_core(field: str) -> None:
     request = _request()

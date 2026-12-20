@@ -74,11 +74,10 @@ type PublicQuestCreation = {
     literature_snapshot_ref: string | null;
     content: {
       title: string;
-      unknown_statement: string;
-      answer_shape: string;
-      applicability_scope: string;
-      background_context: string;
-      requirements_constraints: string;
+      objective: string;
+      completion_criteria: string;
+      background: string;
+      scope_and_constraints: string;
     };
   };
   proposal_generation: null | {

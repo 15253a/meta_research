@@ -264,14 +264,12 @@ def _denoise_presentation_value(
     if (
         path == ("creation_basis",)
         and isinstance(value.get("basis_ref"), str)
-        and isinstance(value.get("basis_hash"), str)
         and "reader" not in value
     ):
         result["reader"] = {
             "operation_id": "research_memory.creation_basis.read",
             "arguments": {
                 "basis_ref": value["basis_ref"],
-                "expected_basis_hash": value["basis_hash"],
                 "view": "understanding",
             },
         }
@@ -364,14 +362,12 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
             if (
                 path == ["creation_basis"]
                 and isinstance(value.get("basis_ref"), str)
-                and isinstance(value.get("basis_hash"), str)
                 and "reader" not in value
             ):
                 result["reader"] = {
                     "operation_id": "research_memory.creation_basis.read",
                     "arguments": {
                         "basis_ref": value["basis_ref"],
-                        "expected_basis_hash": value["basis_hash"],
                         "view": "understanding",
                     },
                 }

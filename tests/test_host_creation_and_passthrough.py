@@ -1,6 +1,7 @@
 """Targeted verification for host-direct creation, lightweight understanding, full path passthrough, and live activity backend."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 
@@ -95,25 +96,18 @@ def test_pillar1_companion_uses_unified_host_invoke_and_open_prompt(tmp_path):
             def fake_invoke(**kwargs):
                 captured.update(kwargs)
                 return {
-                    "material_composition": [],
-                    "work_already_done": [],
-                    "claims_and_conditions": [{
-                        "ref": "c1",
-                        "text": "Experiment notes present.",
-                        "kind": "reported_work",
-                        "conditions": ["Host direct check"],
-                        "sources": [{"witness_ref": reference["reference_ref"], "location": "readme.md:1"}],
-                    }],
-                    "conflicts": [],
-                    "gaps": [],
-                    "unfinished_questions": [],
-                    "coverage": [{
+                    "materials": [{
                         "material_key": reference["reference_ref"],
-                        "kind": "partial",
-                        "read_ranges": [{"witness_ref": reference["reference_ref"], "location": "readme.md:1"}],
-                        "unread_description": "Other files unread.",
+                        "read_status": "partial",
+                        "summary": "Read readme.md.",
+                        "unread_scope": "Other files unread.",
                     }],
-                    "selection": [],
+                    "key_findings": [{
+                        "text": "Experiment notes present.",
+                        "kind": "observed",
+                        "sources": [{"material_key": reference["reference_ref"], "location": "readme.md:1"}],
+                    }],
+                    "gaps_and_conflicts": [],
                 }, "native-host-1", ""
 
             adapter._invoke = fake_invoke
@@ -141,12 +135,11 @@ def test_pillar1_companion_uses_unified_host_invoke_and_open_prompt(tmp_path):
             assert "reassessment" not in task_payload
             assert "temporarily copy files into" not in prompt
             assert str(source) in prompt
-            # Pillar 2: accept host-direct citations with selection == []
+            # Pillar 2: accept 3-block host-direct understanding without selection copy bloat
             memory = runtime.owners.research_memory.creation_bases
             basis = memory.accept_reference_prepared(request, result)
-            assert basis["understanding"]["selection"] == []
             view = memory.understanding_view(basis)
-            assert view["claims_and_conditions"][0]["sources"][0]["provenance"]["kind"] == "host_direct"
+            assert view["key_findings"][0]["sources"][0]["material_key"] == reference["reference_ref"]
     finally:
         runtime.close()
 
@@ -177,61 +170,46 @@ def test_pillar2_dual_citations_accept_host_direct_and_reject_forged(tmp_path):
         inputs = MaterialSet(anchor, (dir_ref, file_ref))
         identity = CreationInputIdentity(anchor, inputs.set_hash, ())
 
-        # Accept exact reference_ref, host:<reference_ref>, and nested absolute path.
+        # Accept exact material_key values in 3-block MaterialUnderstanding.
         valid = empty_understanding()
-        valid["coverage"] = [
+        valid["materials"] = [
             {
                 "material_key": "material:dir1",
-                "kind": "partial",
-                "read_ranges": [{"witness_ref": str(directory / "note.txt"), "location": "note.txt:1"}],
-                "unread_description": "Only inspected note.txt.",
+                "read_status": "partial",
+                "summary": "Only inspected note.txt.",
+                "unread_scope": "Rest unread.",
             },
             {
                 "material_key": "material:file1",
-                "kind": "read",
-                "read_ranges": [{"witness_ref": "host:material:file1", "location": "single.txt:1"}],
-                "unread_description": "",
+                "read_status": "read",
+                "summary": "Read single.txt.",
+                "unread_scope": "",
             },
         ]
-        valid["claims_and_conditions"] = [
+        valid["key_findings"] = [
             {
-                "ref": "claim-dir",
                 "text": "Directory note says hello.",
-                "kind": "reported_work",
-                "conditions": ["Host direct"],
-                "sources": [{"witness_ref": "material:dir1", "location": "note.txt:1"}],
+                "kind": "observed",
+                "sources": [{"material_key": "material:dir1", "location": "note.txt:1"}],
             },
             {
-                "ref": "claim-file",
                 "text": "Single file says content.",
-                "kind": "reported_work",
-                "conditions": ["Host direct"],
-                "sources": [{"witness_ref": "host:material:file1", "location": "single.txt:1"}],
+                "kind": "observed",
+                "sources": [{"material_key": "material:file1", "location": "single.txt:1"}],
             },
         ]
         normalized = validate_reference_understanding(valid, inputs, identity, server_files)
-        assert normalized["coverage"][0]["read_ranges"][0]["witness_ref"] == "material:dir1"
-        assert normalized["coverage"][1]["read_ranges"][0]["witness_ref"] == "material:file1"
-        assert normalized["claims_and_conditions"][0]["sources"][0]["witness_ref"] == "material:dir1"
-        assert normalized["claims_and_conditions"][1]["sources"][0]["witness_ref"] == "material:file1"
+        assert normalized["key_findings"][0]["sources"][0]["material_key"] == "material:dir1"
+        assert normalized["key_findings"][1]["sources"][0]["material_key"] == "material:file1"
 
-        # Reject forged / outside witness_ref values.
+        # Reject forged / outside material_key values.
         for forged in ("fake-witness", "host:material:unknown", "/etc/passwd", str(tmp_path / "outside.txt")):
             bad = empty_understanding()
-            bad["coverage"] = [
-                {
-                    "material_key": "material:dir1",
-                    "kind": "partial",
-                    "read_ranges": [{"witness_ref": forged, "location": "x:1"}],
-                    "unread_description": "partial",
-                },
-                {
-                    "material_key": "material:file1",
-                    "kind": "unread",
-                    "read_ranges": [],
-                    "unread_description": "unread",
-                },
-            ]
+            bad["key_findings"] = [{
+                "text": "Forged citation.",
+                "kind": "observed",
+                "sources": [{"material_key": forged, "location": "x:1"}],
+            }]
             with pytest.raises(OwnerConflict, match="creation_understanding_invalid"):
                 validate_reference_understanding(bad, inputs, identity, server_files)
     finally:
@@ -307,18 +285,16 @@ def test_pillar2_quest_directory_references_includes_acquired_and_deepfetch_scop
             identity = work.seal()
             ref = request.inputs.references[0]["reference_ref"]
             understanding = empty_understanding()
-            understanding["coverage"] = [{
+            understanding["materials"] = [{
                 "material_key": ref,
-                "kind": "partial",
-                "read_ranges": [{"witness_ref": ref, "location": "notes.md:1"}],
-                "unread_description": "Rest unread.",
+                "read_status": "partial",
+                "summary": "Read notes.md.",
+                "unread_scope": "Rest unread.",
             }]
-            understanding["claims_and_conditions"] = [{
-                "ref": "b1",
+            understanding["key_findings"] = [{
                 "text": "Baseline is 0.72.",
-                "kind": "reported_work",
-                "conditions": ["Provided repo"],
-                "sources": [{"witness_ref": ref, "location": "notes.md:1"}],
+                "kind": "observed",
+                "sources": [{"material_key": ref, "location": "notes.md:1"}],
             }]
             return InitializationUnderstandingResult(understanding, "native-df-1", identity, work)
 
@@ -636,11 +612,8 @@ def test_p1_corrupt_spool_during_protected_creation_revokes_token_and_fails_oper
             with pytest.raises(DraftingUnavailable) as failure:
                 adapter.understand_initialization(request)
             assert failure.value.code == "protected_creation_unknown_outcome"
-            # Live MCP token must be revoked and DB row must NOT remain active.
-            assert captured_token
-            import hashlib
-            token_hash = hashlib.sha256(captured_token[0].encode()).hexdigest()
-            assert token_hash not in roots._creation_channels
+            # With include_direct_mcp=False, no live MCP token is issued and DB row must NOT remain active.
+            assert captured_token == [None]
             with human._database.read() as connection:
                 state = connection.execute(
                     text("SELECT state FROM hc_creation_material_operations WHERE operation_ref=:ref"),
@@ -718,26 +691,24 @@ def test_p1_host_direct_predecessor_reassessment_support_and_rejection(tmp_path)
             work1.completed_handoff()
             identity1 = work1.seal()
             u1 = empty_understanding()
-            u1["coverage"] = [
+            u1["materials"] = [
                 {
                     "material_key": ref1["reference_ref"],
-                    "kind": "partial",
-                    "read_ranges": [{"witness_ref": ref1["reference_ref"], "location": "notes.md:1"}],
-                    "unread_description": "Other files unread.",
+                    "read_status": "partial",
+                    "summary": "Read notes.md.",
+                    "unread_scope": "Other files unread.",
                 },
                 {
                     "material_key": ref2["reference_ref"],
-                    "kind": "unread",
-                    "read_ranges": [],
-                    "unread_description": "Not inspected yet.",
+                    "read_status": "unread",
+                    "summary": "",
+                    "unread_scope": "Not inspected yet.",
                 },
             ]
-            u1["claims_and_conditions"] = [{
-                "ref": "c1",
+            u1["key_findings"] = [{
                 "text": "Baseline is 0.72.",
-                "kind": "reported_work",
-                "conditions": ["Host direct check"],
-                "sources": [{"witness_ref": ref1["reference_ref"], "location": "notes.md:1"}],
+                "kind": "observed",
+                "sources": [{"material_key": ref1["reference_ref"], "location": "notes.md:1"}],
             }]
             req1 = InitializationUnderstandingRequest(
                 anchor.ref, anchor.draft_revision, anchor.draft_hash,
@@ -750,41 +721,14 @@ def test_p1_host_direct_predecessor_reassessment_support_and_rejection(tmp_path)
             )
             assert predecessor["input_identity"]["consumed"] == []
 
-            def make_delta(pred, inherited_evidence):
-                additions = empty_understanding()
-                additions["coverage"] = [
-                    {
-                        "material_key": ref1["reference_ref"],
-                        "kind": "partial",
-                        "read_ranges": [{"witness_ref": ref1["reference_ref"], "location": "notes.md:1"}],
-                        "unread_description": "Other files unread.",
-                    },
-                    {
-                        "material_key": ref2["reference_ref"],
-                        "kind": "unread",
-                        "read_ranges": [],
-                        "unread_description": "Still unread.",
-                    },
-                ]
+            def make_delta():
                 return {
-                    "predecessor": memory.reference(pred),
-                    "change_assessment": "Draft refined; mounted repo unchanged.",
-                    "decisions": [{
-                        "prior_statement_ref": "c1",
-                        "disposition": "retain",
-                        "explanation": "Unchanged host-direct finding.",
-                        "applicable_conditions": ["Host direct check"],
-                        "affected_scope": "",
-                        "creation_limit": "none",
-                        "replacement_refs": [],
-                    }],
-                    "additions": additions,
-                    "inherited_evidence": inherited_evidence,
-                    "inherited_selection_keys": [],
+                    "change_summary": "Draft refined; mounted repo unchanged.",
+                    "understanding": copy.deepcopy(u1),
                     "literature_decisions": [],
                 }
 
-            # Round 2a: user refines draft -> reassessment with inherited_evidence == [] succeeds cleanly.
+            # Round 2a: user refines draft -> diff-less reassessment succeeds cleanly.
             view1 = human.query_quest_creation(anchor.ref)
             saved2a = human.revise_quest_draft(
                 anchor.ref,
@@ -799,12 +743,6 @@ def test_p1_host_direct_predecessor_reassessment_support_and_rejection(tmp_path)
             )
             inputs2a = human.creation_material_snapshot(anchor2a)
             context2a = memory.reassessment_context(inputs2a)
-            assert context2a["evidence_facts"] == []
-            assert context2a["host_cited_references"] == [{
-                "reference_ref": ref1["reference_ref"],
-                "present_in_current_materials": True,
-                "absolute_path": str(dir1),
-            }]
             work2a = roots.protected_creation(binding, inputs2a, operation_ref="host-r2a")
             work2a.completed_handoff()
             identity2a = work2a.seal()
@@ -815,69 +753,16 @@ def test_p1_host_direct_predecessor_reassessment_support_and_rejection(tmp_path)
                 inputs=inputs2a, reassessment=context2a,
             )
             accepted_a = memory.accept_reference_prepared(
-                req2a, InitializationUnderstandingResult({}, "native-r2a", identity2a, work2a, reassessment=make_delta(predecessor, []))
+                req2a, InitializationUnderstandingResult({}, "native-r2a", identity2a, work2a, reassessment=make_delta())
             )
-            assert accepted_a["inherited_evidence"] == []
-            assert memory.understanding_view(accepted_a)["claims_and_conditions"][0]["sources"][0]["provenance"]["kind"] == "host_direct"
-
-            # Round 2b: chained reassessment with live_source host-ref entry succeeds without bogus ReadWitness.
-            saved2b = human.revise_quest_draft(
-                anchor.ref,
-                {**saved2a["quest_draft"]["value"], "goal": "Updated goal 2"},
-                saved2a["quest_draft"]["hash"],
-                "rev-host-2b",
-                saved2a["quest_draft"]["revision"],
-            )
-            anchor2b = CreationAnchor(
-                "quest_initialization", anchor.ref, None,
-                saved2b["quest_draft"]["revision"], saved2b["quest_draft"]["hash"],
-            )
-            inputs2b = human.creation_material_snapshot(anchor2b)
-            context2b = memory.reassessment_context(inputs2b)
-            assert context2b["predecessor"] == memory.reference(accepted_a)
-            assert context2b["host_cited_references"] == [{
-                "reference_ref": ref1["reference_ref"],
-                "present_in_current_materials": True,
-                "absolute_path": str(dir1),
-            }]
-            work2b = roots.protected_creation(binding, inputs2b, operation_ref="host-r2b")
-            work2b.completed_handoff()
-            identity2b = work2b.seal()
-            req2b = InitializationUnderstandingRequest(
-                anchor2b.ref, anchor2b.draft_revision, anchor2b.draft_hash,
-                {"goal": "Updated goal 2"}, empty_manifest(),
-                "host-r2b", binding.location.root_session_ref, "native-r2a",
-                inputs=inputs2b, reassessment=context2b,
-            )
-            accepted_b = memory.accept_reference_prepared(
-                req2b,
-                InitializationUnderstandingResult(
-                    {}, "native-r2b", identity2b, work2b,
-                    reassessment=make_delta(
-                        accepted_a,
-                        [{"kind": "live_source", "witness_ref": ref1["reference_ref"], "selected_material_key": None}],
-                    ),
-                ),
-            )
-            assert accepted_b["inherited_evidence"] == []
-
-            # Round 2c: Reject forged, uncited, managed_history, non-null selection key, and removed references.
-            invalid_cases = [
-                [{"kind": "live_source", "witness_ref": "fake-witness", "selected_material_key": None}],
-                [{"kind": "live_source", "witness_ref": ref2["reference_ref"], "selected_material_key": None}],
-                [{"kind": "managed_history", "witness_ref": ref1["reference_ref"], "selected_material_key": None}],
-                [{"kind": "live_source", "witness_ref": ref1["reference_ref"], "selected_material_key": "sel-1"}],
-            ]
-            for bad_inherited in invalid_cases:
-                with pytest.raises(OwnerConflict, match="creation_reassessment_invalid"):
-                    memory._compose_reassessment(inputs2b, make_delta(accepted_a, bad_inherited))
-
-            # Removed reference: inputs without ref1 must reject inheriting ref1.
-            reduced_inputs = MaterialSet(anchor2b, tuple(item for item in inputs2b.references if item["reference_ref"] != ref1["reference_ref"]))
-            with pytest.raises(OwnerConflict, match="creation_reassessment_invalid"):
-                memory._compose_reassessment(
-                    reduced_inputs,
-                    make_delta(accepted_a, [{"kind": "live_source", "witness_ref": ref1["reference_ref"], "selected_material_key": None}]),
+            assert accepted_a["applicability"]["change_summary"] == "Draft refined; mounted repo unchanged."
+            assert memory.understanding_view(accepted_a)["key_findings"][0]["text"] == "Baseline is 0.72."
+            # Reject forged material_key inside diff-less reassessment understanding.
+            bad_delta = make_delta()
+            bad_delta["understanding"]["key_findings"][0]["sources"] = [{"material_key": "fake-key", "location": "notes.md:1"}]
+            with pytest.raises(OwnerConflict, match="creation_understanding_invalid"):
+                memory.accept_reference_prepared(
+                    req2a, InitializationUnderstandingResult({}, "native-r2-bad", identity2a, work2a, reassessment=bad_delta)
                 )
     finally:
         runtime.close()

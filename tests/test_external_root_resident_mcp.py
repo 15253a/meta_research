@@ -160,11 +160,10 @@ class _QuestDrafter:
         return synthesis_result(request,
             content={
                 "title": "Resident MCP acquisition",
-                "unknown_statement": "Which source remains unavailable?",
-                "answer_shape": "A bounded source availability result.",
-                "applicability_scope": "This Quest.",
-                "background_context": "",
-                "requirements_constraints": "",
+                "objective": "Which source remains unavailable?",
+                "completion_criteria": "A bounded source availability result.",
+                "background": "",
+                "scope_and_constraints": "This Quest.",
             },
             adapter_kind="test",
         )

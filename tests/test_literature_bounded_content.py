@@ -20,7 +20,7 @@ class CorpusProvider(DeterministicDeepFetchProvider):
         for i in range(self.paper_count):
             url=f"https://example.org/large/{i}"
             record_ref=f"doi:10.1000/large.{i}"
-            papers.append({"record_ref":record_ref,"title":f"Large paper {i}","url":url,"doi":f"10.1000/large.{i}","source_kind":"publisher","fulltext_status":"accepted","retrieved_at":"2026-09-23T00:00:00Z"})
+            papers.append({"record_ref":record_ref,"title":f"Large paper {i}","url":url,"doi":f"10.1000/large.{i}","source_kind":"publisher","fulltext_status":"obtained","retrieved_at":"2026-09-23T00:00:00Z"})
             fulltexts.append({"record_ref":record_ref,"paper_url":url,"media_type":"text/plain","content":f"Paper {i}\n"+"文献结果与限制。"*self.repeats})
         return replace(result,papers=tuple(papers),fulltexts=tuple(fulltexts),papers_ledger=None)
 
@@ -131,7 +131,7 @@ def test_exact_literature_pages_recover_and_revalidate_authority(tmp_path, monke
         entry_path = "fulltexts/" + descriptor["content_hash"]
         body = read_content(runtime.owners.research_graph, memory, **args, entry_path=entry_path)
         assert body["text"] == full["fulltexts"][0]["content"]
-        assert body["entry_hash"] == descriptor["body"]["sha256"]
+        assert "entry_hash" not in body
         with pytest.raises(OwnerConflict, match="content_entry_invalid"):
             read_content(runtime.owners.research_graph, memory, quest_ref=quest_ref, **item["reader"].get("arguments", item["reader"]), entry_path="fulltexts/wrong")
         with pytest.raises(OwnerConflict, match="content_source_unbound"):

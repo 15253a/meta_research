@@ -51,19 +51,15 @@ function loadDeclarations(relativePath, names, extraContext = {}) {
 
 function emptyUnderstanding() {
   return {
-    material_composition: [],
-    work_already_done: [],
-    claims_and_conditions: [],
-    conflicts: [],
-    gaps: [],
-    unfinished_questions: [],
+    materials: [],
+    key_findings: [],
+    gaps_and_conflicts: [],
   };
 }
 
 function makeBasis(overrides = {}) {
   return {
     basis_ref: "basis-1",
-    basis_hash: "a".repeat(64),
     kind: "prepared",
     freshness: "current",
     understanding: emptyUnderstanding(),
@@ -76,27 +72,24 @@ function makeBasis(overrides = {}) {
 
 const { CreationUnderstanding, custodyStatus } = loadDeclarations(
   "../src/CreationUnderstanding.tsx",
-  ["understandingFields", "sourceKind", "custodyStatus", "CreationUnderstanding"],
+  ["READ_STATUS_LABELS", "sourceKind", "custodyStatus", "CreationUnderstanding"],
 );
 
-test("CreationUnderstanding hides empty buckets and keeps exact Chinese labels for populated ones", () => {
+test("CreationUnderstanding hides empty blocks and keeps exact Chinese labels for populated ones", () => {
   const basis = makeBasis({
     understanding: {
-      ...emptyUnderstanding(),
-      material_composition: [{
-        ref: "s1",
-        text: "包含训练脚本和日志目录。",
-        kind: "reported_work",
-        conditions: [],
+      materials: [{
+        material_key: "ref-1",
+        read_status: "partial",
+        summary: "包含训练脚本和日志目录。",
+        unread_scope: "未读完子目录",
+      }],
+      key_findings: [{
+        text: "实验日志显示基础配置已跑通。",
+        kind: "observed",
         sources: [{ material_key: "ref-1", location: "README.md" }],
       }],
-      gaps: [{
-        ref: "s2",
-        text: "尚未给出消融实验对比。",
-        kind: "agent_inference",
-        conditions: ["仅基于当前目录"],
-        sources: [],
-      }],
+      gaps_and_conflicts: [],
     },
     sources: [{
       material_key: "ref-1",
@@ -111,19 +104,15 @@ test("CreationUnderstanding hides empty buckets and keeps exact Chinese labels f
   });
 
   const html = renderToStaticMarkup(React.createElement(CreationUnderstanding, { basis }));
-  assert.match(html, /<h3>资料构成<\/h3>/);
-  assert.match(html, /<h3>证据缺口<\/h3>/);
-  assert.doesNotMatch(html, /<h3>已完成工作<\/h3>/);
-  assert.doesNotMatch(html, /<h3>已有结论与条件<\/h3>/);
-  assert.doesNotMatch(html, /<h3>冲突<\/h3>/);
-  assert.doesNotMatch(html, /<h3>尚未解决的问题<\/h3>/);
+  assert.match(html, /<h3>材料概览<\/h3>/);
+  assert.match(html, /<h3>关键发现<\/h3>/);
+  assert.doesNotMatch(html, /<h3>缺口与冲突<\/h3>/);
   assert.doesNotMatch(html, /当前资料未形成这一项结论/);
-  assert.match(html, /<small>资料报告 · \/data\/project README\.md<\/small>/);
-  assert.match(html, /<small>系统推断<\/small>/);
-  assert.doesNotMatch(html, /<small>系统推断\s*·/);
+  assert.match(html, /<small>直接观察 · \/data\/project README\.md<\/small>/);
+  assert.doesNotMatch(html, /"a"{64}/);
 });
 
-test("CreationUnderstanding renders a single empty-state line when all six buckets are empty", () => {
+test("CreationUnderstanding renders a single empty-state line when all three blocks are empty", () => {
   const html = renderToStaticMarkup(React.createElement(CreationUnderstanding, { basis: makeBasis() }));
   assert.doesNotMatch(html, /quest-understanding-grid/);
   assert.match(html, /<p class="quest-understanding-empty-note">当前尚未从挂载资料形成结构化要点。<\/p>/);
@@ -202,15 +191,15 @@ test("custodyStatus uses calm host-direct copy for unselected originals while pr
   );
 });
 
-test("CreationUnderstanding omits blank 原资料 label when correction.original_sources is empty", () => {
+test("CreationUnderstanding omits blank 原资料 label when correction.material_keys is empty", () => {
   const basis = makeBasis({
     kind: "literature_revised",
     corrections: [{
-      prior_statement_ref: "s1",
+      subject: "s1",
       disposition: "qualified",
       explanation: "已有文献补充了适用边界。",
-      original_sources: [],
-      literature_sources: [{ paper_id: "arxiv:2501.00001", locator: "Section 3" }],
+      material_keys: [],
+      citations: [{ paper_id: "arxiv:2501.00001", locator: "Section 3" }],
     }],
   });
   const html = renderToStaticMarkup(React.createElement(CreationUnderstanding, { basis }));

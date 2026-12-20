@@ -161,26 +161,24 @@ def _insufficient_outcome_scope(
 
 QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": "尚不明确哪种自监督去噪条件能保留稀有形态。",
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "研究稀有细胞形态。",
-    "requirements_constraints": "两周内，使用获准 GPU。",
+    "objective": "尚不明确哪种自监督去噪条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "研究稀有细胞形态。",
+    "scope_and_constraints": "低照度荧光显微公开数据。两周内，使用获准 GPU。",
 }
 
 AUTONOMOUS_QUESTION = {
     "title": "跨数据域的稀有形态保持边界",
-    "unknown_statement": (
+    "objective": (
         "尚不明确低照度去噪的稀有形态保持结论"
         "能否跨显微数据域成立。"
     ),
-    "answer_shape": "形成带反例和迁移边界的跨域比较结论。",
-    "applicability_scope": "两个获准的低照度荧光显微公开数据域。",
-    "background_context": (
+    "completion_criteria": "形成带反例和迁移边界的跨域比较结论。",
+    "background": (
         "来源 Reasoning 只形成当前数据域内的有界判断。"
     ),
-    "requirements_constraints": (
-        "保持原标注口径，并显式报告域偏移限制。"
+    "scope_and_constraints": (
+        "两个获准的低照度荧光显微公开数据域。保持原标注口径，并显式报告域偏移限制。"
     ),
 }
 
@@ -315,14 +313,15 @@ class DeterministicDraftingAdapter:
         time.sleep(2.0)
         content = dict(QUESTION)
         if request.literature_snapshot is not None:
-            content["background_context"] = (
+            content["background"] = (
                 "DeepFetch 已核查两篇论文；一篇没有可合法获取的开放全文。"
             )
         revision = None
         if request.literature_snapshot is not None:
-            revision = {"understanding": deepcopy(request.basis["understanding"]),
-                        "corrections": [],
-                        "search_assessment": "The supplied literature retains this fixture's prepared understanding."}
+            revision = {
+                "search_assessment": "The supplied literature retains this fixture's prepared understanding.",
+                "corrections": [],
+            }
         return FirstQuestionSynthesisResult(
             content=content,
             adapter_kind="chrome_deterministic",

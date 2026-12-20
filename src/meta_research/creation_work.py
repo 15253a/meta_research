@@ -125,19 +125,30 @@ class ProtectedCreation:
                 or (metadata.get("creation_context_ref") or metadata["initialization_id"]) != anchor.ref
                 or generation != anchor.generation):
                 raise OwnerConflict("creation_literature_unbound")
-        self.execution_binding["context_readers"] = {"basis": self.read_basis, "literature": self.read_literature}
+        self.execution_binding["context_readers"] = {
+            "basis": memory.public_basis_ref(self.read_basis),
+            "literature": memory.public_literature_ref(self.read_literature),
+        }
 
     def bind_reassessment_readers(self, reassessment):
         memory = self.owner._hc._research_memory.creation_bases
-        predecessor = memory.query(reassessment["predecessor"]["basis_ref"], reassessment["predecessor"]["basis_hash"])
+        predecessor = memory.query(
+            reassessment["predecessor"]["basis_ref"],
+            reassessment["predecessor"].get("basis_hash"),
+        )
         anchor = predecessor["input_identity"]["anchor"]
         if (anchor["kind"], anchor["ref"]) != (self.operation.inputs.anchor.kind, self.operation.inputs.anchor.ref):
             raise OwnerConflict("creation_basis_unbound")
         self.read_basis = memory.reference(predecessor)
         self.read_basis_historical = True
         self.read_inherited_literature = tuple(item["snapshot"] for item in memory._literature_relations(predecessor).values())
-        self.execution_binding["context_readers"] = {"basis": self.read_basis,
-            "historical": True, "inherited_literature": self.read_inherited_literature}
+        self.execution_binding["context_readers"] = {
+            "basis": memory.public_basis_ref(self.read_basis),
+            "historical": True,
+            "inherited_literature": tuple(
+                memory.public_literature_ref(item) for item in self.read_inherited_literature
+            ),
+        }
 
     def completed_handoff(self):
         self._executed = True

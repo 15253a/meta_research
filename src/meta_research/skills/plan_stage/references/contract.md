@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | 当前 Question | 完整六字段正文与准确来源（见[新问题与后继 Cycle](../../references/cycle-work.md#新问题与后继-cycle)）。 | 相关问题从 RG Question 发现；Question 保持稳定。 |
 | 当前 IdeaSet | 一份明确绑定的完整正文（含全部候选），或前驱 Reasoning 明确沿用的准确集合与来路。 | 其他历史集合经 RG Question 按需查阅；沿用不自动继承旧 Plan 覆盖。 |
-| 目标、指导、立项与前驱 | 当前完整 Quest Goal、持续条件、研究风格、适用指导与回复、必要前驱 Reasoning 交接，以及可选 `context_pack.creation_basis`。 | 历史指导与材料按[研究导航](../../references/research-navigation.md)及[人类协作](../../references/human-guidance.md)展开；读 `creation_basis` 需传 `basis_ref`、必填 `expected_basis_hash` 与 `view="understanding"|"source"|"literature"`（含 `snapshot_ref`）。 |
+| 目标、指导、立项与前驱 | 当前完整 Quest Goal、持续条件、研究风格、适用指导与回复、必要前驱 Reasoning 交接，以及可选 `context_pack.creation_basis`。 | 历史指导与材料按[研究导航](../../references/research-navigation.md)及[人类协作](../../references/human-guidance.md)展开；读 `creation_basis` 按需传 `basis_ref`（无哈希参数）与 `view="understanding"|"source"|"literature"`（含 `snapshot_ref`）。 |
 | 材料与能力入口 | 已有材料引用与 3 轮窗口可读目录；常用操作摘要与 `tools.catalog.page` / `tools.contracts.read`。 | 仅按未知需要查证，不把整个目录预先塞入首轮。 |
 
 ## AnswerContract 与采用来源

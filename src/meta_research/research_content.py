@@ -210,26 +210,28 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             ), {"quest": quest_ref, "basis": source_ref}).first()
         if visible is None:
             raise OwnerConflict("content_source_unbound")
+        resolved_version = source_ref if version_ref is None else version_ref
+        if resolved_version != source_ref:
+            raise OwnerConflict("content_version_unbound")
         try:
-            basis = memory.creation_bases.query(source_ref, version_ref)
+            basis = memory.creation_bases.query(source_ref)
         except OwnerConflict as error:
             if error.code == "creation_basis_hash_invalid":
                 raise OwnerConflict("content_version_unbound") from error
             if error.code == "creation_basis_missing":
                 raise OwnerConflict("content_source_unbound") from error
             raise
-        resolved_basis_hash = basis["basis_hash"]
         value = {
             "understanding": memory.creation_bases.understanding_view(basis),
             "sources": memory.creation_bases.source_views(basis, source_quest_ref=reader_source_quest_ref),
             "corrections": basis["corrections"],
             "search_assessment": basis["search_assessment"],
-            "literature_snapshot": basis["literature_snapshot"],
-            "predecessor": basis["predecessor"],
-            "applicability": basis.get("applicability"),
-            "inherited_literature": basis.get("inherited_literature", []),
+            "literature_snapshot": memory.creation_bases.public_literature_ref(basis["literature_snapshot"]),
+            "predecessor": memory.creation_bases.public_basis_ref(basis["predecessor"]),
+            "applicability": memory.creation_bases.public_applicability(basis.get("applicability")),
+            "inherited_literature": memory.creation_bases.public_inherited_literature(basis.get("inherited_literature", [])),
         }
-        return {**exact_page(value, version_token=resolved_basis_hash), "source_ref": source_ref, "version_ref": resolved_basis_hash}
+        return {**exact_page(value, version_token=resolved_version), "source_ref": source_ref, "version_ref": resolved_version}
     if human_collaboration is not None:
         if source_ref.startswith("soft_constraint_"):
             value = dict(
@@ -342,11 +344,14 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             source_quest_ref=reader_source_quest_ref)
     question = graph.query_question_history_by_ref(source_ref)
     if question is not None:
-        if version_ref is None or question.quest_ref != quest_ref or version_ref != question.content_ref:
+        if question.quest_ref != quest_ref:
+            raise OwnerConflict("content_source_unbound")
+        resolved_version = question.content_ref if version_ref is None else version_ref
+        if resolved_version != question.content_ref:
             raise OwnerConflict("content_version_unbound")
         value=memory.read_question_content(question.content_ref,question.content_hash)
-        return {**exact_page(value),
-                "source_ref":source_ref,"version_ref":version_ref}
+        return {**exact_page(value, version_token=resolved_version),
+                "source_ref":source_ref,"version_ref":resolved_version}
     with memory._database.read_snapshot() as connection:
         outcome=connection.execute(text("SELECT outcome_ref,transition_json FROM rg_reasoning_outcome_decisions WHERE (outcome_ref=:ref OR scientific_outcome_ref=:ref) AND decision='accepted'"),{"ref":source_ref}).first()
         if outcome is not None:
@@ -374,14 +379,29 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             page=memory.read_literature_content_page(binding["literature_snapshot_ref"], record_ref=source_ref,
                 evidence_basis_ref=record["evidence_basis_ref"], entry_path=entry_path, offset=offset, limit=byte_limit)
             paper=page.pop("paper",None) or {}
-            return {**page,
-                    "source_ref":source_ref,"version_ref":version_ref,"evidence_basis":record["evidence_basis"],
-                    "citation_source":{"paper_ref":source_ref,"question_literature_revision_ref":version_ref,
-                        "literature_snapshot_ref":binding["literature_snapshot_ref"],
-                        "evidence_basis_ref":record["evidence_basis_ref"],"title":paper.get("title"),
-                        "doi":paper.get("doi"),"url":paper.get("url"),
-                        "location":{"unit":page.get("offset_unit","serialized_source_character"),"offset":offset,
-                                    "note":"For article sections or page numbers, use locators present in the retrieved source; do not invent them."}}}
+            citation_source = {
+                "paper_ref": source_ref,
+                "question_literature_revision_ref": version_ref,
+                "literature_snapshot_ref": binding["literature_snapshot_ref"],
+                "title": paper.get("title"),
+                "doi": paper.get("doi"),
+                "url": paper.get("url"),
+                "location": {
+                    "unit": page.get("offset_unit", "serialized_source_character"),
+                    "offset": offset,
+                    "note": "For article sections or page numbers, use locators present in the retrieved source; do not invent them.",
+                },
+            }
+            raw_eb_ref = record.get("evidence_basis_ref")
+            if isinstance(raw_eb_ref, str) and not (len(raw_eb_ref) == 64 and all(c in "0123456789abcdef" for c in raw_eb_ref)):
+                citation_source["evidence_basis_ref"] = raw_eb_ref
+            return {
+                **page,
+                "source_ref": source_ref,
+                "version_ref": version_ref,
+                "evidence_basis": record["evidence_basis"],
+                "citation_source": citation_source,
+            }
     if version_ref is None:
         with memory._database.read_snapshot() as connection:
             commit_row = connection.execute(
@@ -621,10 +641,10 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DE
                     if latest_outcome_disposition:
                         latest_outcome_one_line = f"[{latest_outcome_disposition}]"
             title = body.get("title", q.question_ref)
-            unknown_summary = compact_one_line(body.get("unknown_statement", ""), max_chars=200)
+            objective_summary = compact_one_line(body.get("objective", ""), max_chars=200)
             one_line = compact_one_line(
                 f"[{row.status}] {title}",
-                latest_outcome_one_line or unknown_summary,
+                latest_outcome_one_line or objective_summary,
                 max_chars=200,
             ) or str(q.question_ref)
             q_reader = _canonical_reader("research_memory.content.read", {"source_ref": q.question_ref, "version_ref": q.content_ref}, source_quest_ref)
@@ -641,7 +661,7 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DE
                 "name": title,
                 "parent_question_ref": q.parent_question_ref,
                 "one_line": one_line,
-                "summary": unknown_summary,
+                "summary": objective_summary,
                 "status": row.status,
                 "latest_outcome_ref": latest_outcome_ref,
                 "latest_outcome_disposition": latest_outcome_disposition,
@@ -1271,7 +1291,7 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
             raise SemanticMcpError(error.code, error.details) from error
     operations=[SemanticOperation(semantic_operation_id="research_memory.content.read",owning_module="research_memory",
         description="Read an exact authorized source using its returned ReaderRef arguments ({"
-                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, ScientificOutcome, treatment, human response/upload, creation_basis) allow omitting version_ref; multi-version sources (TargetCommit, Dataset, Environment, Guidance, Question, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; list/dir max 25).",
+                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, Question, ScientificOutcome, treatment, human response/upload, creation_basis) allow omitting version_ref (Question auto-binds the latest accepted content version); multi-version sources (TargetCommit, Dataset, Environment, Guidance, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; list/dir max 25).",
         return_description="Text and JSON sources return the canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}; UTF-8 byte offsets, UTF-8 char boundary safe, complete=true and next_offset=null at EOF or empty). Binary files/uploads return {source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint} with a read-only in-place path and no base64. Directory pages return PageEnvelope ({items, total, offset, limit, next_offset}) with {path, size, access_path, reader} entries.",
         error_descriptions={
             "content_version_unbound": "This source requires an exact version_ref or the supplied version_ref does not match. Reopen the discovery/history ReaderRef and copy its exact arguments.",

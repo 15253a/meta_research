@@ -17,11 +17,10 @@ import "./ManualCreation.css";
 
 export type ManualQuestionContent = {
   title: string;
-  unknown_statement: string;
-  answer_shape: string;
-  applicability_scope: string;
-  background_context: string;
-  requirements_constraints: string;
+  objective: string;
+  completion_criteria: string;
+  background: string;
+  scope_and_constraints: string;
 };
 
 export type ManualCreationReceiptState =
@@ -240,27 +239,24 @@ type BusyAction =
 
 const blankQuestion: ManualQuestionContent = {
   title: "",
-  unknown_statement: "",
-  answer_shape: "",
-  applicability_scope: "",
-  background_context: "",
-  requirements_constraints: "",
+  objective: "",
+  completion_criteria: "",
+  background: "",
+  scope_and_constraints: "",
 };
 
 const requiredFields: ReadonlyArray<keyof ManualQuestionContent> = [
   "title",
-  "unknown_statement",
-  "answer_shape",
-  "applicability_scope",
+  "objective",
+  "completion_criteria",
 ];
 
 const questionFieldMaxLengths: Record<keyof ManualQuestionContent, number> = {
   title: 500,
-  unknown_statement: 8_000,
-  answer_shape: 8_000,
-  applicability_scope: 8_000,
-  background_context: 12_000,
-  requirements_constraints: 12_000,
+  objective: 8_000,
+  completion_criteria: 8_000,
+  background: 12_000,
+  scope_and_constraints: 12_000,
 };
 const seedIntentMaxLength = 12_000;
 const draftingMessageMaxLength = 12_000;
@@ -271,6 +267,14 @@ const pseudoQuestionValues = new Set([
   "not applicable",
   "n/a",
   "na",
+  "tbd",
+  "none",
+  "null",
+  "-",
+  "无",
+  "暂无",
+  "待定",
+  "略",
 ]);
 
 const proposalFields: ReadonlyArray<{
@@ -290,39 +294,32 @@ const proposalFields: ReadonlyArray<{
     rows: 1,
   },
   {
-    key: "unknown_statement",
-    label: "要解决的未知",
-    seedLabel: "要解决的未知，可选",
-    placeholder: "你真正还不知道、希望研究回答的是什么？",
+    key: "objective",
+    label: "核心目标 / 研究问题",
+    seedLabel: "核心目标，可选",
+    placeholder: "说明要解决的研究问题或要达成的核心里程碑目标。",
     rows: 3,
   },
   {
-    key: "answer_shape",
-    label: "合格答案的形状",
-    seedLabel: "合格答案的形状，可选",
-    placeholder: "需要回答什么、形成何种结论并说明哪些边界？题意已有的真实阈值应保留，不用报告格式或实验步骤代替。",
+    key: "completion_criteria",
+    label: "完成标准",
+    seedLabel: "完成标准，可选",
+    placeholder: "客观验收/完成标准，保留题意已有的真实阈值，不预定正结果。",
     rows: 3,
   },
   {
-    key: "applicability_scope",
-    label: "适用范围与排除项",
-    seedLabel: "适用范围与排除项，可选",
-    placeholder: "答案适用于哪些对象、条件和范围？明确排除什么？",
-    full: true,
-    rows: 3,
-  },
-  {
-    key: "background_context",
+    key: "background",
     label: "背景上下文",
     seedLabel: "背景上下文，可选",
-    placeholder: "理解这个问题所需的背景。",
+    placeholder: "按需补充理解这个问题所需的背景，可留空。",
     rows: 3,
   },
   {
-    key: "requirements_constraints",
-    label: "会改变问题含义的约束",
-    seedLabel: "会改变问题含义的约束，可选",
-    placeholder: "按需写会改变问题含义的真实要求、约束及来源；普通实现偏好不作为题意硬约束。可留空。",
+    key: "scope_and_constraints",
+    label: "范围与约束",
+    seedLabel: "范围与约束，可选",
+    placeholder: "按需写适用范围、排除项与会改变问题含义的真实约束及来源，可留空。",
+    full: true,
     rows: 3,
   },
 ];
@@ -345,11 +342,10 @@ function cloneContent(content: ManualQuestionContent): ManualQuestionContent {
 function normalizeContent(content: ManualQuestionContent): ManualQuestionContent {
   return {
     title: content.title.trim(),
-    unknown_statement: content.unknown_statement.trim(),
-    answer_shape: content.answer_shape.trim(),
-    applicability_scope: content.applicability_scope.trim(),
-    background_context: content.background_context.trim(),
-    requirements_constraints: content.requirements_constraints.trim(),
+    objective: content.objective.trim(),
+    completion_criteria: content.completion_criteria.trim(),
+    background: (content.background ?? "").trim(),
+    scope_and_constraints: (content.scope_and_constraints ?? "").trim(),
   };
 }
 

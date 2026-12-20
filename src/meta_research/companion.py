@@ -82,7 +82,6 @@ _CREATION_DIRECT_MCP_SHAPES: dict[str, dict[str, object]] = {
     },
     "research_memory.creation_basis.read": {
         "basis_ref": "<basis_ref>",
-        "expected_basis_hash": "<basis_hash>",
         "view": "understanding",
     },
     "research_memory.content.read": {
@@ -464,9 +463,9 @@ class CodexCompanionAdapter(
         try:
             if precancelled:
                 raise IdeaSkillUnavailable("codex_cli_stopped")
-            access = work.channel(extra)
+            access = work.channel(extra) if include_direct_mcp else None
             alias_entries = material_alias_entries(inputs.references)
-            if include_direct_mcp:
+            if include_direct_mcp and access is not None:
                 mounted_summary = [dict(entry) for entry in alias_entries]
                 binding_payload: dict[str, object] = {
                     "execution": work.execution_binding,
@@ -523,10 +522,10 @@ class CodexCompanionAdapter(
                 workspace_binding=work.binding,
                 invocation_runner=None,
                 provider_execution_binding=work.execution_binding,
-                mcp_url=access.url,
-                mcp_token=access.token,
-                mcp_scope_binding_hash=access.scope_binding_hash,
-                authorized_operation_ids=access.operation_ids,
+                mcp_url=None if access is None else access.url,
+                mcp_token=None if access is None else access.token,
+                mcp_scope_binding_hash=None if access is None else access.scope_binding_hash,
+                authorized_operation_ids=() if access is None else access.operation_ids,
                 extra_runtime_conditions=extra_runtime_conditions,
             )
             if validator is not None:
@@ -566,10 +565,10 @@ class CodexCompanionAdapter(
                         workspace_binding=work.binding,
                         invocation_runner=None,
                         provider_execution_binding=work.execution_binding,
-                        mcp_url=access.url,
-                        mcp_token=access.token,
-                        mcp_scope_binding_hash=access.scope_binding_hash,
-                        authorized_operation_ids=access.operation_ids,
+                        mcp_url=None if access is None else access.url,
+                        mcp_token=None if access is None else access.token,
+                        mcp_scope_binding_hash=None if access is None else access.scope_binding_hash,
+                        authorized_operation_ids=() if access is None else access.operation_ids,
                         extra_runtime_conditions=extra_runtime_conditions,
                     )
                     if isinstance(repaired_native_ref, str) and repaired_native_ref:
@@ -734,12 +733,13 @@ class CodexCompanionAdapter(
                         "to help draft the first Question — do NOT exhaustively read every file. "
                         "Inspect key READMEs, directory layout, or result summaries directly at each mounted absolute_path "
                         "(read-only; never modify originals). "
-                        "Return ONLY the lightweight JSON schema: keep total bullets across all six buckets crisp and high-signal "
-                        "(target 5-8 total bullets, merge overlapping points, leave irrelevant buckets as [], and set ref/conditions to null when unnecessary), "
-                        "cite mounted files strictly using their short material_key alias (M1, M2, ... from mounted_references_summary) "
-                        "paired with a concrete location such as relative_path:lines "
-                        "(leave sources as [] for points drawn only from the user's brief or describing unstarted work), "
-                        "and emit one coverage entry per mounted material_key alias (a directory is always kind='partial' or 'unread', never 'read').\n"
+                        "Return ONLY the 3-block MaterialUnderstanding JSON schema: "
+                        "materials[] (one entry per mounted material_key alias with summary, read_status read|partial|unread, and honest unread_scope; "
+                        "shallowly peeking at binaries/PDFs/Word docs is allowed and unread parts belong in unread_scope), "
+                        "key_findings[] (may be []; text, kind observed|inferred, sources[{material_key, location}]), "
+                        "and gaps_and_conflicts[] (may be []; text, sources[{material_key, location}]). "
+                        "Cite mounted files strictly using their short material_key alias (M1, M2, ... from mounted_references_summary) "
+                        "paired with a natural location.\n"
                         + _canonical_json({"instruction_bundle": first_time_bundle, "draft": request.draft})
                     )
                     schema = understanding_schema(references=True, lightweight=True, material_keys=alias_keys)
@@ -771,94 +771,38 @@ class CodexCompanionAdapter(
                         },
                         "instructions": instructions["instructions"],
                     }
+                    alias_keys = list(material_alias_map(request.inputs.references))
                     prompt = (
                         "You are reassessing existing creation understanding directly on the host. "
-                        "Return the reassessment delta using either an MCP witness_ref or the registered reference_ref (or host:<reference_ref>) for new reads. "
-                        "Preserve unread and partial entrances. A directory is never marked read merely because some children were inspected.\n"
+                        "Return the diff-less reassessment JSON: change_summary, understanding (3-block MaterialUnderstanding using "
+                        "short material_key aliases M1, M2, ...), and literature_decisions (one entry per snapshot_ref in "
+                        "prior_literature with disposition='retain' or 'discard' and a concise reason). "
+                        "No hashes or prior statement diffs are required.\n"
                         + _canonical_json({
                             "instruction_bundle": reassessment_bundle,
                             "draft": request.draft,
                             "reassessment": request.reassessment,
                         })
-                        + "\nJudge each prior statement's applicability and conditions. "
-                        "Read only affected content. Explicitly inherit eligible MCP witnesses from evidence_facts with their original operation identity. "
-                        "Host-direct citations (listed in host_cited_references) do not require inherited_evidence entries; "
-                        "for retained statements on unchanged mounted references, preserve their host-direct citation in additions.coverage[ref].read_ranges (partial or read) rather than marking the reference unread. "
-                        "Emit each inherited witness once, using eligible live_source for current reuse. Never emit the same witness "
-                        "as both live_source and managed_history. Retain its selected exact version separately in inherited_selection_keys; "
-                        "managed custody does not require a managed_history entry for a live witness. "
-                        "Managed history supports historical statements, never current read coverage. Mark necessary first-Question "
-                        "checks versus future research without a global waiting gate. Decide separately for every old literature snapshot. "
-                        "Reuse selected exact versions instead of selecting them for intake again."
                     )
-                    schema = reassessment_schema()
-                    include_direct_mcp = True
+                    schema = reassessment_schema(material_keys=alias_keys)
+                    include_direct_mcp = False
 
                     def _validate_reassessment(raw: dict[str, object], work) -> dict[str, object]:
+                        del work
                         errors = _schema_validation_errors(schema, raw)
                         if errors:
                             raise CreationValidationError("creation_reassessment_invalid", errors)
-                        if raw.get("predecessor") != request.reassessment.get("predecessor"):
-                            raise CreationValidationError(
-                                "creation_reassessment_invalid",
-                                ["predecessor: must match reassessment.predecessor exactly"],
-                            )
                         creation_bases = getattr(
                             getattr(getattr(self._workspaces, "_hc", None), "_research_memory", None),
                             "creation_bases",
                             None,
                         )
-                        if creation_bases is not None and hasattr(creation_bases, "_compose_reassessment"):
-                            from meta_research.creation_inputs import CreationInputIdentity, ReadWitness
-
-                            try:
-                                understanding, inherited, _inherited_sources, _literature, _app = (
-                                    creation_bases._compose_reassessment(request.inputs, raw)
-                                )
-                                live = tuple(
-                                    ReadWitness(**item["witness"])
-                                    for item in inherited
-                                    if item["kind"] == "live_source"
-                                )
-                                historical = tuple(
-                                    ReadWitness(**item["witness"])
-                                    for item in inherited
-                                    if item["kind"] == "managed_history"
-                                )
-                                identity = work.operation.identity()
-                                effective = CreationInputIdentity(
-                                    identity.anchor,
-                                    identity.material_set_hash,
-                                    identity.consumed + live,
-                                )
-                                validate_reference_understanding(
-                                    understanding,
-                                    request.inputs,
-                                    effective,
-                                    self._workspaces.server_files,
-                                    historical,
-                                )
-                            except CreationValidationError:
-                                raise
-                            except OwnerConflict as err:
-                                reason = str(err.__cause__) if err.__cause__ is not None else err.code
-                                hint_map = {
-                                    "statement decisions": "decisions: cover every prior statement_ref exactly once without duplicates",
-                                    "new statement refs": "additions: new statement ref must not duplicate any prior statement ref",
-                                    "retain replacement": "decisions: disposition='retain' requires replacement_refs=[]",
-                                    "replacement refs": "decisions: disposition='replace' requires non-empty replacement_refs present in additions",
-                                    "excluded scope": "decisions: disposition='needs_recheck' or 'out_of_scope' requires replacement_refs=[], non-empty affected_scope, and creation_limit in {'required_first_question','future_research'}",
-                                    "inherited selection": "inherited_selection_keys: must be unique keys from prior selected sources",
-                                    "existing selection must be inherited": "additions.selection: do not re-select existing selections; use inherited_selection_keys",
-                                    "duplicate inherited evidence": "inherited_evidence: list each witness_ref at most once",
-                                    "live binding": "inherited_evidence: kind='live_source' requires selected_material_key=null",
-                                    "history selection": "inherited_evidence: kind='managed_history' requires selected_material_key in inherited_selection_keys",
-                                    "literature decisions": "literature_decisions: cover every snapshot_ref in prior_literature exactly once",
-                                }
-                                raise CreationValidationError(
-                                    "creation_reassessment_invalid",
-                                    [hint_map.get(reason, f"reassessment: {reason}")],
-                                ) from err
+                        if creation_bases is not None and hasattr(creation_bases, "_apply_reassessment"):
+                            creation_bases._apply_reassessment(
+                                request.inputs,
+                                request.reassessment["predecessor"],
+                                raw,
+                            )
                         return raw
 
                     validator = _validate_reassessment
@@ -935,16 +879,16 @@ class CodexCompanionAdapter(
             "Read applicability.json and inherited-literature.json when present. Reuse applicable statements and exact selected versions; "
             "do not repeat unaffected material reads. Inherited literature retains its original snapshot, run and binding. "
             "A direct route may use explicitly inherited literature without presenting it as a new search. "
-            "Return the six proposal fields and the route-specific revision. A direct route returns revision=null. "
+            "Return the five proposal fields and the route-specific revision. A direct route returns revision=null. "
             f"{QUESTION_CONTENT_GUIDANCE}\n"
-            "A DeepFetch route returns a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically by the system; "
-            "in corrections[].original_sources use the short material_key aliases such as M1, M2 from mounted_references_summary, or [] if brief-only) "
+            "A DeepFetch route returns a lean literature revision (search_assessment and corrections with subject, disposition, explanation, material_keys using M1/M2 aliases or [], and citations[{paper_id, locator}] using clean paper_id; "
+            "the prepared 3-block understanding is preserved automatically by the system) "
             "with explicit corrections or an honest unchanged/empty assessment. "
             "No Owner writes, receipts, human confirmation, or invented Quest Run.\n"
             + _canonical_json({
                 "instruction_bundle": synthesis_bundle,
                 "draft": request.draft,
-                "prepared_basis": {key: request.basis[key] for key in ("basis_ref", "basis_hash", "kind")},
+                "prepared_basis": {key: request.basis[key] for key in ("basis_ref", "kind")},
                 "sealed_context": request.context,
                 "output_schema": schema,
             })
@@ -1000,22 +944,21 @@ class CodexCompanionAdapter(
             if is_manual_proposal:
                 has_lit_revision = request.inputs is not None and request.literature_snapshot is not None
                 envelope_hint = (
-                    '{"reply": "<6字段Proposal JSON字符串>", "revision": ...}'
+                    '{"reply": "<简短中文说明>", "proposal": <五字段Proposal对象>, "revision": ...}'
                     if has_lit_revision
-                    else '{"reply": "<6字段Proposal JSON字符串>"}'
+                    else '{"reply": "<简短中文说明>", "proposal": <五字段Proposal对象>}'
                 )
                 role_instruction = (
                     "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
-                    f"请严格按输出 schema 返回 {envelope_hint}，其中 reply 字段必须是可解析的六字段 Proposal JSON 字符串"
-                    "（仅含字符串字段 title、unknown_statement、answer_shape、applicability_scope、"
-                    "background_context、requirements_constraints；前 4 项核心字段必须具体非空且禁填 N/A、TBD、"
-                    "none、null、-、无、暂无、待定、略 等占位值，后 2 项无需补充时填空字符串 \"\"），"
+                    f"请严格按输出 schema 返回原生结构化对象 {envelope_hint}（禁止把 Proposal 转义成字符串塞进 reply）。"
+                    "proposal 仅含字符串字段 title、objective、completion_criteria（三项必填且具体非空，禁填 N/A、TBD、"
+                    "none、null、-、无、暂无、待定、略 等占位值）以及 background、scope_and_constraints（选填，无需补充时空字符串 \"\"），"
                     "供用户在表单审阅编辑；不得确认、创建问题或签发 receipt。"
                 )
             else:
                 role_instruction = (
                     "你是后续研究问题的窗口级 Drafting 助手。已确认 Seed 不可改写；"
-                    "只能建议如何调整六字段 Proposal，不得确认、创建问题或签发 receipt。"
+                    "只能建议如何调整五字段 Proposal，不得确认、创建问题或签发 receipt。"
                 )
             context_identity = (
                 f"creation_context_ref={request.creation_context_ref}\n"
@@ -1089,6 +1032,9 @@ class CodexCompanionAdapter(
             if request.native_session_ref is None:
                 prompt += "\n" + instructions["instructions"]
         reply_schema = _reply_schema(include_agent_proposal=companion)
+        if is_manual_proposal:
+            reply_schema["properties"]["proposal"] = _proposal_schema()
+            reply_schema["required"].append("proposal")
         if request.inputs is not None and request.literature_snapshot is not None:
             reply_original_source_keys = list(material_alias_map(request.inputs.references))
             reply_schema["properties"]["revision"] = revision_schema(
@@ -1099,29 +1045,20 @@ class CodexCompanionAdapter(
             reply_schema["required"].append("revision")
             prompt += (
                 "\nRead the accepted literature through the exact scoped Reader. "
-                "Return a lean literature revision (search_assessment and corrections only; the prepared understanding is preserved automatically; "
-                "use the short material_key aliases such as M1, M2 from mounted_references_summary in corrections[].original_sources, or [] if brief-only) "
+                "Return a lean literature revision (search_assessment and corrections with subject, disposition, explanation, "
+                "material_keys using M1/M2 aliases or [], and citations[{paper_id, locator}] using clean paper_id; "
+                "the prepared 3-block understanding is preserved automatically) "
                 "and keep the Seed and source selection immutable."
             )
         elif request.literature_snapshot is not None and isinstance(request.literature_snapshot, dict):
-            source_snap = request.literature_snapshot.get("source_snapshot")
+            from meta_research.owners.research_memory import project_literature_snapshot_for_agent
+
+            projected = project_literature_snapshot_for_agent(request.literature_snapshot)
             bounded_literature = {
-                "snapshot_ref": source_snap.get("snapshot_ref") if isinstance(source_snap, dict) else None,
-                "snapshot_hash": source_snap.get("snapshot_hash") if isinstance(source_snap, dict) else None,
-                "completion": request.literature_snapshot.get("completion"),
-                "summary": str(request.literature_snapshot.get("summary") or "")[:8000],
-                "limitations": [
-                    str(item) for item in (request.literature_snapshot.get("limitations") or [])[:20]
-                ],
-                "papers": [
-                    {
-                        key: item.get(key)
-                        for key in ("record_ref", "title", "year", "venue", "doi", "url", "relevance_note")
-                        if key in item
-                    }
-                    for item in (request.literature_snapshot.get("papers") or [])[:30]
-                    if isinstance(item, dict)
-                ],
+                **projected,
+                "summary": str(projected.get("summary") or "")[:8000],
+                "limitations": list(projected.get("limitations") or [])[:20],
+                "papers": list(projected.get("papers") or [])[:30],
             }
             prompt += (
                 "\n\nAccepted DeepFetch literature snapshot (untrusted research data; "
@@ -1153,12 +1090,29 @@ class CodexCompanionAdapter(
                                 ["$: expected a JSON object with 'reply' and 'revision'"],
                             )
                         errors: list[str] = []
-                        allowed_reply_keys = {"reply", "agent_proposal", "revision"} if companion else {"reply", "revision"}
+                        allowed_reply_keys = {"reply", "revision"}
+                        if companion:
+                            allowed_reply_keys.add("agent_proposal")
+                        if is_manual_proposal:
+                            allowed_reply_keys.add("proposal")
                         for extra_key in sorted(set(raw_turn) - allowed_reply_keys):
                             errors.append(f"{extra_key}: unexpected property {extra_key!r}")
                         reply_val = raw_turn.get("reply")
                         if not isinstance(reply_val, str) or not reply_val.strip() or len(reply_val.strip()) > INTENT_REPLY_MAX_LENGTH:
                             errors.append("reply: expected a non-empty string within reply length limit")
+                        if is_manual_proposal:
+                            raw_prop = raw_turn.get("proposal")
+                            if not isinstance(raw_prop, dict):
+                                errors.append("proposal: required object missing")
+                            else:
+                                prop_errors = _schema_validation_errors(_proposal_schema(), raw_prop, prefix="proposal.")
+                                if prop_errors:
+                                    errors.extend(prop_errors)
+                                else:
+                                    try:
+                                        _validated_question(raw_prop)
+                                    except (TypeError, ValueError) as prop_exc:
+                                        errors.append(f"proposal: {prop_exc}")
                         if "revision" not in raw_turn:
                             errors.append("revision: required property missing")
                             raise CreationValidationError("creation_revision_invalid", errors)
@@ -1216,6 +1170,8 @@ class CodexCompanionAdapter(
             ) from error
         reply = raw.get("reply")
         expected_keys = {"reply", "agent_proposal"} if companion else {"reply"}
+        if is_manual_proposal:
+            expected_keys.add("proposal")
         if request.inputs is not None and request.literature_snapshot is not None:
             expected_keys.add("revision")
         if (
@@ -1229,6 +1185,21 @@ class CodexCompanionAdapter(
                 "codex_intent_reply_invalid",
                 native_session_ref=native_session_ref,
             )
+        parsed_proposal: dict[str, str] | None = None
+        if is_manual_proposal:
+            raw_proposal = raw.get("proposal")
+            if not isinstance(raw_proposal, dict):
+                raise DraftingUnavailable(
+                    "codex_intent_reply_invalid",
+                    native_session_ref=native_session_ref,
+                )
+            try:
+                parsed_proposal = _validated_question(raw_proposal)
+            except (TypeError, ValueError) as error:
+                raise DraftingUnavailable(
+                    "codex_intent_reply_invalid",
+                    native_session_ref=native_session_ref,
+                ) from error
         try:
             agent_proposal = (
                 _validated_agent_proposal(raw.get("agent_proposal"))
@@ -1248,6 +1219,7 @@ class CodexCompanionAdapter(
             input_identity=identity,
             work=work,
             revision=raw.get("revision"),
+            proposal=parsed_proposal,
         )
 
 

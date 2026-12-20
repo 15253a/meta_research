@@ -1323,8 +1323,12 @@ def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
         read=lambda: nullcontext(SimpleNamespace(execute=lambda *a, **kw: SimpleNamespace(first=lambda: (1,)))),
     )
     fake_cb = SimpleNamespace(
-        query=lambda ref, h: fake_basis,
+        query=lambda ref, h=None: fake_basis,
         reference=lambda b: {"basis_ref": b["basis_ref"], "basis_hash": b["basis_hash"], "kind": b["kind"]},
+        public_basis_ref=lambda b: None if b is None else {"basis_ref": b["basis_ref"], "kind": b.get("kind")},
+        public_literature_ref=lambda s: None if s is None else {"snapshot_ref": s["snapshot_ref"]},
+        public_applicability=lambda a: a,
+        public_inherited_literature=lambda items: list(items),
         understanding_view=lambda b: b["understanding"],
         source_views=lambda b, **_kw: [],
         read_source=lambda b, key, off, lim: (
@@ -1343,13 +1347,13 @@ def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
     )
     dir_res = read_creation_basis(
         fake_memory, fake_runtime, None, fake_ctx,
-        {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "source", "material_key": "dir_key"},
+        {"basis_ref": "cb:test", "view": "source", "material_key": "dir_key"},
     )
     assert dir_res["offset_unit"] == "entries"
 
     bin_res = read_creation_basis(
         fake_memory, fake_runtime, None, fake_ctx,
-        {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "source", "material_key": "bin_key"},
+        {"basis_ref": "cb:test", "view": "source", "material_key": "bin_key"},
     )
     assert bin_res["text"] is None
     assert bin_res["complete"] is True and bin_res["next_offset"] is None
@@ -1357,7 +1361,7 @@ def test_8_compact_schema_pattern_branch_and_creation_basis_offset_units():
 
     und_res = read_creation_basis(
         fake_memory, fake_runtime, None, fake_ctx,
-        {"basis_ref": "cb:test", "expected_basis_hash": "a" * 64, "view": "understanding"},
+        {"basis_ref": "cb:test", "view": "understanding"},
     )
     assert isinstance(und_res["text"], str) and und_res["complete"] is True
 

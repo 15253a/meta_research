@@ -27,11 +27,10 @@ from meta_research.quest_drafting import (
 
 _QUESTION = {
     "title": "跨 Owner receipt 的验证边界",
-    "unknown_statement": "尚不明确哪些跨 Owner 验证是充分且必要的。",
-    "answer_shape": "形成可复核的 lineage 与失败边界。",
-    "applicability_scope": "当前 SQLite Owner Interfaces。",
-    "background_context": "验证 receipt 不能由调用者伪造。",
-    "requirements_constraints": "保持 Owner 权限与精确 binding。",
+    "objective": "尚不明确哪些跨 Owner 验证是充分且必要的。",
+    "completion_criteria": "形成可复核的 lineage 与失败边界。",
+    "background": "验证 receipt 不能由调用者伪造。",
+    "scope_and_constraints": "当前 SQLite Owner Interfaces。 保持 Owner 权限与精确 binding。",
 }
 
 

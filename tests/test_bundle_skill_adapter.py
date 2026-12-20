@@ -76,11 +76,10 @@ from meta_research.quest_drafting import (
 def _question_content() -> dict[str, object]:
     return {
         "title": "结构冻结与结果复现",
-        "unknown_statement": "结构变化是否改变复现结果？",
-        "answer_shape": "比较结果并说明不确定性。",
-        "applicability_scope": "冻结输入与协议。",
-        "background_context": "",
-        "requirements_constraints": "",
+        "objective": "结构变化是否改变复现结果？",
+        "completion_criteria": "比较结果并说明不确定性。",
+        "background": "",
+        "scope_and_constraints": "冻结输入与协议。",
     }
 
 

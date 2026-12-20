@@ -57,7 +57,8 @@ _MEDIUM_WEIGHT_KEYS = frozenset({
     "description",
     "summary",
     "claim",
-    "unknown_statement",
+    "objective",
+    "completion_criteria",
     "business_purpose",
     "processing",
     "source",
@@ -66,7 +67,7 @@ _MEDIUM_WEIGHT_KEYS = frozenset({
     "notes",
     "formal_rejection_code",
     "exploration_scope",
-    "answer_shape",
+    "scope_and_constraints",
 })
 
 
@@ -308,7 +309,7 @@ def summarize_structured_dict(mapping: object, *, max_chars: int = 180) -> str:
     priority_keys = (
         "title", "name", "method_key", "semantic_key", "run_key", "attempt_key",
         "meaning", "purpose", "description", "claim", "summary", "exploration_scope",
-        "unknown_statement", "procedure", "inputs", "outputs", "split", "notes",
+        "objective", "completion_criteria", "scope_and_constraints", "procedure", "inputs", "outputs", "split", "notes",
     )
     pieces: list[str] = []
     used: set[str] = set()
@@ -316,7 +317,7 @@ def summarize_structured_dict(mapping: object, *, max_chars: int = 180) -> str:
         if key in mapping and not _is_excluded_key(key):
             rendered = _brief_value(mapping[key])
             if rendered:
-                pieces.append(rendered if key in {"title", "name", "meaning", "purpose", "description", "claim", "summary", "exploration_scope", "unknown_statement"} else f"{key}: {rendered}")
+                pieces.append(rendered if key in {"title", "name", "meaning", "purpose", "description", "claim", "summary", "exploration_scope", "objective"} else f"{key}: {rendered}")
                 used.add(key)
         if sum(len(p) for p in pieces) >= max_chars:
             break

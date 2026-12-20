@@ -10,6 +10,9 @@ from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.research_memory import AssetIntakeRequest
 
 _STATUS_MAP: dict[str, str] = {
+    "obtained": "obtained",
+    "abstract_only": "abstract_only",
+    "missing": "missing",
     "accepted": "obtained",
     "retrieved": "obtained",
     "unavailable": "missing",

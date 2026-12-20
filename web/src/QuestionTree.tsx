@@ -475,7 +475,7 @@ function HistoryInspector({
         <div>
           <small>ACCEPTED CONTENT / RM</small>
           <h3>{content.title}</h3>
-          <p>{content.unknown_statement}</p>
+          <p>{content.objective}</p>
         </div>
         <dl>
           <div><dt>Identity / RG</dt><dd>{value.question.question_ref} · parent {value.question.parent_question_ref ?? "root"}</dd></div>
@@ -1138,7 +1138,7 @@ export function QuestionTree({
                         <mark className="question-node-current">当前攻克</mark>
                       ) : null}
                     </small>
-                    <b>{item.title ?? item.unknown_statement ?? item.question_ref}</b>
+                    <b>{item.title ?? item.objective ?? item.question_ref}</b>
                     <span>{lifecycleCopy(item)}</span>
                     {!controlsInert && relatedHumanRequestCount(item) ? (
                       <i
@@ -1245,7 +1245,7 @@ export function QuestionTree({
                 ) : null}
               </div>
               <h2>{selected.title ?? "已接纳 Question"}</h2>
-              <p>{selected.unknown_statement ?? "公开 Projection 没有附带 unknown statement。"}</p>
+              <p>{selected.objective ?? "公开 Projection 没有附带 objective。"}</p>
               <div className="question-tree-inspector-actions">
                 <button
                   type="button"

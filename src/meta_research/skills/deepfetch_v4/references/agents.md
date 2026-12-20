@@ -14,7 +14,7 @@
     "effect_id": "acq-<run>-<batch>",
     "targets": [
       {
-        "paper_id": "doi:10.xxxx/...@<12hex>",
+        "paper_id": "doi:10.xxxx/...",
         "title": "Exact Verified Title",
         "doi": "10.xxxx/...",
         "arxiv_id": "2501.00001",
@@ -25,7 +25,7 @@
 }
 ```
 
-  `paper_id` 必须**原样复制** `papers.py upsert` 返回的完整带版本哈希字符串（含 `@<12hex>` 后缀）；`doi`、`arxiv_id` 为可选平铺字段（`string | null`），无值时可直接省略或传 `null`（不传空字符串 `""`）。
+  `paper_id` 使用 `papers.py upsert` 返回的 clean 学术 ID（如 `doi:10.xxxx/...`、`arxiv:...`、`openalex:...`，无 `@<12hex>` 后缀；仅同篇多版本冲突时自动拼 `@v2` / `@v3`）；`doi`、`arxiv_id` 为可选平铺字段（`string | null`），无值时可直接省略或传 `null`（不传空字符串 `""`）。
 
 - **结构化逐项返回**：Acquisition 在顶层 `results[]` 中对每个请求条目返回明确类型字段：
   - `paper_id`
@@ -48,29 +48,16 @@
 
 ## 3. 终态输出封包与完成口径
 
-最终回传 JSON 仅含以下 4 个顶层键（无历史废弃 `acquisition_request` 或 `prototype_commit` 字段）：
+最终回传 JSON 仅含以下 3 个顶层键（无 `workflow`、`reader_assignments`、历史废弃 `acquisition_request` 或 `prototype_commit` 字段；`papers.py finalize` 自动落盘 `pending` 阅读状态）：
 
 ```json
 {
   "action": "finalize",
   "completion": "complete | limited | honest_empty",
-  "limitations": [],
-  "workflow": {
-    "main_agent_status": "complete",
-    "reader_assignments": [
-      {
-        "paper_id": "doi:10.xxxx/...@<12hex>",
-        "assignment_id": "reader-assignment-1",
-        "reader_agent_ref": "reader-agent-1",
-        "status": "complete | failed | file_invalid | paper_mismatch | pending"
-      }
-    ],
-    "finalize_status": "passed",
-    "finalized_at": "2026-08-22T00:00:00Z"
-  }
+  "limitations": []
 }
 ```
 
-- `complete`：`papers` 非空、每篇均取得全文且独立 Reader 成功完成（`reading.status="complete"`）、运行级与封包 `limitations` 均为空（外部发现模式还须记录全部 3 个 `dimensions_used`）。
-- `limited`：`papers` 非空且存在缺失全文、未读/失败/`pending` Reader 或任何非空 `limitations`（外部发现模式允许非空维度子集；当 `reader_assignments[].status` 为 `file_invalid` 或 `paper_mismatch` 时，若由 `papers.py reader-apply` 隔离文件则 `fulltext_path=null` 且 `reading.status="not_read"`，若保留文件则 `papers.json` 写 `reading.status="failed"` 并在 `reading.notes` 记明原因，同时 `reader_assignments[].status` 保留原始诊断值）。
-- `honest_empty`：`papers` 为空且 `limitations` 非空（外部发现模式允许 `[]` 或实际尝试的维度子集）。
+- `complete`：`papers` 非空，由 DeepFetch Agent 判断证据已足够支持当前研究问题（两层策略 `abstract_only` 或未满 3 个 `dimensions_used` 不会被系统强覆写为 `limited`）。
+- `limited`：`papers` 非空且 `limitations` 非空，存在影响判断的关键缺口/未读/失败/`pending` Reader（当 `papers.py apply-reader` 隔离错文时 `fulltext_path=null` 且 `reading.status="not_read"`，若保留文件则 `papers.json` 写 `reading.status="failed"` 并在 `reading.notes` 记明原因）。
+- `honest_empty`：`papers` 为空且 `limitations` 非空。

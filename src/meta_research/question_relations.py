@@ -217,14 +217,12 @@ def question_creation_basis_descriptor(research_graph, research_memory, *, quest
         "research_memory.creation_basis.read",
         {
             "basis_ref": basis_ref_info["basis_ref"],
-            "expected_basis_hash": basis_ref_info["basis_hash"],
             "view": "understanding",
         },
         source_quest_ref=source_quest_ref,
     )
     return {
         "basis_ref": basis_ref_info["basis_ref"],
-        "basis_hash": basis_ref_info["basis_hash"],
         "kind": basis_ref_info["kind"],
         "reader": reader,
     }

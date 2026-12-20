@@ -6,7 +6,7 @@
 
 首轮直接提供当前 Question 六字段全文（四项核心加两项按需可空补充，见[新问题与后继 Cycle](../../references/cycle-work.md#新问题与后继-cycle)）及同一冻结前序 Reasoning 的完整 `notes` 与结构化摘要各一份。`cycle_focus` 原文随本轮各根传给 Plan，有据调整写入 `notes`，不改写 Question 正文或自造 focus 版本。已有完整交接正文直接使用；真正缺失或不可读时如实说明。
 
-有 `creation_basis` 时，首轮 `required_material.creation_understanding` 已内联立项理解，无需重复调用 `research_memory.creation_basis.read`（`view="understanding"`）；仅需核查原材料或先导文献细节时，按需传入 `basis_ref`、必填 `expected_basis_hash` 与 `view="source"` 或 `view="literature"`（配合 `snapshot_ref`）读取。选中原件沿返回的 `research_memory.content.read` 入口读取。**目录引用保留材料描述与覆盖情况，`reader` 为 `null`**：其 `retained_files` 仅列本 basis 已保管的原文件，按各自精确 `reader` 读取，不得用目录 `material_key` 拼 `entry_path` 替代。
+有 `creation_basis` 时，首轮 `required_material.creation_understanding` 已内联立项理解，无需重复调用 `research_memory.creation_basis.read`（`view="understanding"`）；仅需核查原材料或先导文献细节时，按需传入 `basis_ref`（通道已绑定时可省，无哈希参数）与 `view="source"` 或 `view="literature"`（配合 `snapshot_ref`）读取。选中原件沿返回的 `research_memory.content.read` 入口读取。**目录引用保留材料描述与覆盖情况，`reader` 为 `null`**：其 `retained_files` 仅列本 basis 已保管的原文件，按各自精确 `reader` 读取，不得用目录 `material_key` 拼 `entry_path` 替代。
 
 ## 判断条件与材料发现
 

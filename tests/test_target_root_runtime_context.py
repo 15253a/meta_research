@@ -72,7 +72,7 @@ def capture_target_context(tmp_path: Path, retained_session: bool, *, verify=Fal
     class TargetGraph:
         def query_target_research_context(self, *, target_ref):
             return {"cycle_ref": "cycle:target", "graph_ref": launch.graph_ref, "stage_request_ref": launch.stage_request_ref, "target_ref": target_ref, "cycle_position": {"cycle_ref": "cycle:target", "round": 1, "cycle_focus": "Target input", "focus_source": {"request_ref": "fixture-start"}},
-                    "question": {"unknown_statement": "fixture research question" + "q" * 5000},
+                    "question": {"objective": "fixture research question" + "q" * 5000},
                     "plan_notes": "plan failed, unmeasured, limited: " + "p" * 9000,
                     "bundle_notes": "bundle held-fixed caveats: " + "b" * 9000}
         binding: object | None = None
@@ -250,7 +250,7 @@ def capture_target_context(tmp_path: Path, retained_session: bool, *, verify=Fal
         if index == 0 or not retained_session:
             material = json.loads(prompt.split("Exact Owner context:\n", 1)[1])
             research = material["research_context"]
-            assert research["question"]["unknown_statement"] == "fixture research question" + "q" * 5000
+            assert research["question"]["objective"] == "fixture research question" + "q" * 5000
             assert research["plan_notes"] == "plan failed, unmeasured, limited: " + "p" * 9000
             assert research["bundle_notes"] == "bundle held-fixed caveats: " + "b" * 9000
             assert "exact_context_path" not in research
@@ -357,7 +357,7 @@ def capture_target_rejection(tmp_path: Path, *, verify=False):
 
     class TargetGraph:
         def query_target_research_context(self, *, target_ref):
-            return {"cycle_ref": "cycle:target", "graph_ref": launch.graph_ref, "stage_request_ref": launch.stage_request_ref, "target_ref": target_ref, "cycle_position": {"cycle_ref": "cycle:target", "round": 1, "cycle_focus": "Target input", "focus_source": {"request_ref": "fixture-start"}}, "question": {"unknown_statement": "fixture research question"}}
+            return {"cycle_ref": "cycle:target", "graph_ref": launch.graph_ref, "stage_request_ref": launch.stage_request_ref, "target_ref": target_ref, "cycle_position": {"cycle_ref": "cycle:target", "round": 1, "cycle_focus": "Target input", "focus_source": {"request_ref": "fixture-start"}}, "question": {"objective": "fixture research question"}}
         def query_execution_input_binding_for_attempt(self, **_values):
             return SimpleNamespace(binding_ref="target-input-revision")
 
@@ -533,7 +533,7 @@ def test_failed_harness_tick_only_recovers_then_next_ticks_finish_same_root() ->
 
     class TargetGraph:
         def query_target_research_context(self, *, target_ref):
-            return {"cycle_ref": "cycle:target", "graph_ref": launch.graph_ref, "stage_request_ref": launch.stage_request_ref, "target_ref": target_ref, "cycle_position": {"cycle_ref": "cycle:target", "round": 1, "cycle_focus": "Target input", "focus_source": {"request_ref": "fixture-start"}}, "question": {"unknown_statement": "fixture research question"}}
+            return {"cycle_ref": "cycle:target", "graph_ref": launch.graph_ref, "stage_request_ref": launch.stage_request_ref, "target_ref": target_ref, "cycle_position": {"cycle_ref": "cycle:target", "round": 1, "cycle_focus": "Target input", "focus_source": {"request_ref": "fixture-start"}}, "question": {"objective": "fixture research question"}}
         query_calls = 0
 
         def query_execution_input_binding_for_attempt(self, **_values):

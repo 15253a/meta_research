@@ -32,11 +32,10 @@ from test_public_plan_stage import (
 
 _AUTONOMOUS_QUESTION = {
     "title": "跨设备的稀有形态保持边界",
-    "unknown_statement": "尚不明确当前结论能否跨显微设备成立。",
-    "answer_shape": "形成带反例与适用边界的跨设备比较结论。",
-    "applicability_scope": "两个获准的低照度荧光显微设备域。",
-    "background_context": "当前结论只覆盖一个设备域。",
-    "requirements_constraints": "只复用已接纳证据并显式报告域偏移。",
+    "objective": "尚不明确当前结论能否跨显微设备成立。",
+    "completion_criteria": "形成带反例与适用边界的跨设备比较结论。",
+    "background": "当前结论只覆盖一个设备域。",
+    "scope_and_constraints": "两个获准的低照度荧光显微设备域。 只复用已接纳证据并显式报告域偏移。",
 }
 
 

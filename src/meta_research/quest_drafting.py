@@ -55,11 +55,10 @@ class DraftingUnavailable(RuntimeError):
 
 QUESTION_FIELD_MAX_LENGTHS = {
     "title": 500,
-    "unknown_statement": 8000,
-    "answer_shape": 8000,
-    "applicability_scope": 8000,
-    "background_context": 12000,
-    "requirements_constraints": 12000,
+    "objective": 8000,
+    "completion_criteria": 8000,
+    "background": 12000,
+    "scope_and_constraints": 12000,
 }
 INTENT_MESSAGE_MAX_LENGTH = 12000
 INTENT_REPLY_MAX_LENGTH = CHAT_REPLY_MAX_LENGTH
@@ -181,16 +180,38 @@ _DRAFTING_CODEX_CONFIG_OVERRIDES = (
     "skills.bundled.enabled=false",
 )
 QUESTION_FIELDS = tuple(QUESTION_FIELD_MAX_LENGTHS)
-REQUIRED_QUESTION_FIELDS = QUESTION_FIELDS[:4]
+REQUIRED_QUESTION_FIELDS = ("title", "objective", "completion_criteria")
+OPTIONAL_QUESTION_FIELDS = ("background", "scope_and_constraints")
+QUESTION_PLACEHOLDER_VALUES = frozenset({
+    "unknown",
+    "not_applicable",
+    "not applicable",
+    "n/a",
+    "na",
+    "tbd",
+    "none",
+    "null",
+    "-",
+    "无",
+    "暂无",
+    "待定",
+    "略",
+})
+_PSEUDO_VALUES = QUESTION_PLACEHOLDER_VALUES
+
+
+def is_question_placeholder(value: str) -> bool:
+    return value.strip().casefold() in QUESTION_PLACEHOLDER_VALUES
+
+
 QUESTION_CONTENT_GUIDANCE = (
-    "保留六字段字符串结构；title、unknown_statement、answer_shape、applicability_scope "
-    "四核心必须具体，禁止用 unknown、N/A、not_applicable 等占位值。background_context "
-    "与 requirements_constraints 按需补充，无需补充时返回空字符串，不编造背景或约束。"
-    "answer_shape 描述回答责任、所需结论及其适用边界，不以报告格式、实验步骤或指定方法"
-    "替代，不预定正结果或无依据的证明门槛。题意确有阈值或约束时保留真实要求与来源；"
-    "普通实施偏好不升级为题意硬约束。"
+    "采用五字段字符串结构：title、objective、completion_criteria 三项必填且必须具体，"
+    "禁止用 unknown、N/A、not_applicable、TBD、none、null、-、无、暂无、待定、略 等占位值。"
+    "background 与 scope_and_constraints 两项选填，无需补充时返回空字符串，不编造背景或约束。"
+    "objective 说明要解决的研究问题或要达成的核心里程碑目标；completion_criteria 说明客观完成/验收标准，"
+    "不预定正结果或无依据的证明门槛。题意确有阈值或约束时写入 scope_and_constraints 并保留真实来源；"
+    "普通实施偏好不升级为硬约束。"
 )
-_PSEUDO_VALUES = {"unknown", "not_applicable", "not applicable", "n/a", "na"}
 
 
 @dataclass(frozen=True)
@@ -222,6 +243,7 @@ class IntentTurnResult:
     input_identity: object | None = None
     work: object | None = None
     revision: dict[str, object] | None = None
+    proposal: dict[str, str] | None = None
 
 
 class ProposalDrafter(Protocol):
@@ -2141,16 +2163,22 @@ def _thread_id(stdout: str) -> str | None:
 
 
 def _validated_question(value: dict[str, object]) -> dict[str, str]:
-    if set(value) != set(QUESTION_FIELDS):
+    if not isinstance(value, dict):
+        raise ValueError("question fields must be an object")
+    keys = set(value)
+    if not set(REQUIRED_QUESTION_FIELDS).issubset(keys) or not keys.issubset(set(QUESTION_FIELDS)):
         raise ValueError("question fields do not match schema")
     normalized: dict[str, str] = {}
     for field in QUESTION_FIELDS:
+        if field not in value:
+            normalized[field] = ""
+            continue
         item = value[field]
         if not isinstance(item, str):
             raise TypeError(field)
         item = item.strip()
         if field in REQUIRED_QUESTION_FIELDS and (
-            not item or item.lower() in _PSEUDO_VALUES
+            not item or is_question_placeholder(item)
         ):
             raise ValueError(field)
         if len(item) > QUESTION_FIELD_MAX_LENGTHS[field]:

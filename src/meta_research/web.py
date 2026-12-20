@@ -746,18 +746,17 @@ class QuestionContentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(max_length=QUESTION_FIELD_MAX_LENGTHS["title"])
-    unknown_statement: str = Field(
-        max_length=QUESTION_FIELD_MAX_LENGTHS["unknown_statement"]
+    objective: str = Field(max_length=QUESTION_FIELD_MAX_LENGTHS["objective"])
+    completion_criteria: str = Field(
+        max_length=QUESTION_FIELD_MAX_LENGTHS["completion_criteria"]
     )
-    answer_shape: str = Field(max_length=QUESTION_FIELD_MAX_LENGTHS["answer_shape"])
-    applicability_scope: str = Field(
-        max_length=QUESTION_FIELD_MAX_LENGTHS["applicability_scope"]
+    background: str = Field(
+        default="",
+        max_length=QUESTION_FIELD_MAX_LENGTHS["background"],
     )
-    background_context: str = Field(
-        max_length=QUESTION_FIELD_MAX_LENGTHS["background_context"]
-    )
-    requirements_constraints: str = Field(
-        max_length=QUESTION_FIELD_MAX_LENGTHS["requirements_constraints"]
+    scope_and_constraints: str = Field(
+        default="",
+        max_length=QUESTION_FIELD_MAX_LENGTHS["scope_and_constraints"],
     )
 
 
@@ -3575,7 +3574,7 @@ def create_app(
                 result={**page,"cycles":page["items"],"items":items}
                 if cb is not None:
                     result["creation_basis"]=cb
-                    result["creation_basis_reader"]=canonical_reader("research_memory.content.read",{"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]})
+                    result["creation_basis_reader"]=canonical_reader("research_memory.content.read",{"source_ref":cb["basis_ref"]})
                 return result
             page=discover_questions(graph,memory,**args)
             for item in page["items"]:
@@ -3584,8 +3583,8 @@ def create_app(
                 if isinstance(item.get("history_reader"), dict):
                     item["history_reader"]=_keep_canonical_reader(item["history_reader"])
                 cb=item.get("creation_basis")
-                if isinstance(cb,dict) and cb.get("basis_ref") and cb.get("basis_hash"):
-                    item["creation_basis_reader"]=canonical_reader("research_memory.content.read",{"source_ref":cb["basis_ref"],"version_ref":cb["basis_hash"]})
+                if isinstance(cb,dict) and cb.get("basis_ref"):
+                    item["creation_basis_reader"]=canonical_reader("research_memory.content.read",{"source_ref":cb["basis_ref"]})
             return page
         if entry=="literature":
             page=discover_literature(graph,memory,**args)

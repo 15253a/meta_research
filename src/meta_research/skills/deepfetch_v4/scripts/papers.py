@@ -89,7 +89,7 @@ DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.I)
 ARXIV_PREFIX_RE = re.compile(r"^(?:https?://arxiv\.org/(?:abs|pdf)/|arxiv:\s*)", re.I)
 OPENALEX_PREFIX_RE = re.compile(r"^(?:https?://openalex\.org/|openalex:\s*)", re.I)
 SUMMARY_CITATION_RE = re.compile(
-    r"(?:\[|`)((?:doi|arxiv|openalex|title):[^\]`\s]+)(?:\]|`)", re.I,
+    r"(?:\[|`)((?:doi|arxiv|openalex):[^\]`\s]+)(?:\]|`)", re.I,
 )
 
 
@@ -472,16 +472,32 @@ def normalized_intake(
     }
 
 
-def generated_paper_id(item: Dict[str, Any], *, source_schema: bool = True) -> str:
-    if not source_schema:
-        raise PapersError("papers.json schema_version must be %s" % LEDGER_SCHEMA)
+def _base_paper_id(item: Dict[str, Any]) -> str:
     base = next(("%s:%s" % (prefix, item[field]) for prefix, field in
                  (("doi", "doi"), ("arxiv", "arxiv_id"), ("openalex", "openalex_id")) if item[field]), None)
     if base is None:
         raise PapersError("new paper records require a verified scholarly identifier; keep title-only or web leads outside the paper ledger")
-    version = item["paper_version"]
-    suffix = hashlib.sha256(version.encode("utf-8")).hexdigest()[:12]
-    return "%s@%s" % (base, suffix)
+    return base
+
+
+def generated_paper_id(
+    item: Dict[str, Any],
+    *,
+    source_schema: bool = True,
+    ledger: Optional[Dict[str, Any]] = None,
+) -> str:
+    if not source_schema:
+        raise PapersError("papers.json schema_version must be %s" % LEDGER_SCHEMA)
+    base = _base_paper_id(item)
+    if not isinstance(ledger, dict):
+        return base
+    papers = ledger.get("papers")
+    if not isinstance(papers, dict) or base not in papers:
+        return base
+    version_index = 2
+    while ("%s@v%d" % (base, version_index)) in papers:
+        version_index += 1
+    return "%s@v%d" % (base, version_index)
 
 
 def find_existing_id(ledger: Dict[str, Any], item: Dict[str, Any]) -> Optional[str]:
@@ -902,7 +918,7 @@ def command_upsert(args: argparse.Namespace) -> None:
             if paper_id is None:
                 if state["frozen_paper_ids"] is not None:
                     raise PapersError("discovery is stopped; cannot add new candidates")
-                paper_id = generated_paper_id(item)
+                paper_id = generated_paper_id(item, ledger=ledger)
                 if paper_id in ledger["papers"]:
                     raise PapersError("paper_id collision")
                 ledger["papers"][paper_id] = new_paper(paper_id, item["title"])
@@ -2012,9 +2028,14 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
                                   "search strings in discovery_origins" % prefix)
                 identity_prefix = paper_id.partition(":")[0]
                 identity_field = {"doi": "doi", "arxiv": "arxiv_id", "openalex": "openalex_id"}.get(identity_prefix)
-                version_hash = hashlib.sha256(item["paper_version"].encode("utf-8")).hexdigest()[:12]
-                if identity_field is None or not item[identity_field] or paper_id != "%s:%s@%s" % (identity_prefix, item[identity_field], version_hash):
-                    errors.append("%s: versioned paper_id disagrees with identity or paper_version" % prefix)
+                if identity_field is None or not item[identity_field]:
+                    errors.append("%s: paper_id disagrees with identity" % prefix)
+                else:
+                    clean_base = "%s:%s" % (identity_prefix, item[identity_field])
+                    if paper_id != clean_base:
+                        suffix_match = re.fullmatch(r"@v([2-9]|[1-9][0-9]+)", paper_id[len(clean_base):])
+                        if not paper_id.startswith(clean_base) or suffix_match is None:
+                            errors.append("%s: paper_id must be clean %s or %s@vN (N>=2)" % (prefix, clean_base, clean_base))
             except (PapersError, KeyError, TypeError) as exc:
                 errors.append("%s: %s" % (prefix, exc))
 
@@ -2094,6 +2115,11 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
 
         if reading == empty_reading():
             pass
+        elif isinstance(reading, dict) and reading.get("status") == "pending" and relative is not None:
+            pending_shape = empty_reading()
+            pending_shape["status"] = "pending"
+            if reading != pending_shape:
+                errors.append("%s: pending reading must match empty reading shape with status=pending" % prefix)
         elif isinstance(reading, dict) and reading.get("status") == "complete":
             check(lambda reading=reading: validate_complete_reading(reading, strict=True), prefix)
             if relative is None:
@@ -2103,7 +2129,7 @@ def validate_public_ledger(out_dir: Path, ledger: Dict[str, Any], state: Dict[st
             if relative is None:
                 errors.append("%s: failed reading requires fulltext_path" % prefix)
         else:
-            errors.append("%s: reading must be exact not_read, complete, or failed shape" % prefix)
+            errors.append("%s: reading must be exact not_read, pending, complete, or failed shape" % prefix)
         if relative is None and isinstance(reading, dict) and reading.get("status") != "not_read":
             errors.append("%s: a missing fulltext requires reading.status=not_read" % prefix)
     return errors
@@ -2172,6 +2198,26 @@ def command_validate(args: argparse.Namespace) -> None:
 def command_finalize(args: argparse.Namespace) -> None:
     out_dir = resolve_out_dir(args.out_dir)
     with ledger_lock(out_dir):
+        ledger = load_ledger(out_dir)
+        state = load_state(out_dir)
+        pending_paper_ids = {
+            item.get("paper_id")
+            for item in (state.get("assignments") or {}).values()
+            if isinstance(item, dict) and item.get("status") == "pending"
+        }
+        updated = False
+        for paper_id, paper in ledger.get("papers", {}).items():
+            if (
+                paper_id in pending_paper_ids
+                and isinstance(paper, dict)
+                and paper.get("fulltext_path") is not None
+                and isinstance(paper.get("reading"), dict)
+                and paper["reading"].get("status") == "not_read"
+            ):
+                paper["reading"]["status"] = "pending"
+                updated = True
+        if updated:
+            atomic_write_json(out_dir / "papers.json", ledger)
         ledger, _, errors = collect_validation_errors(out_dir, final=True, literature_access_mode=args.literature_access_mode)
         if errors:
             raise PapersError("validation failed:\n- " + "\n- ".join(errors))

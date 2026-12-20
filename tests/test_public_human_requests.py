@@ -28,11 +28,10 @@ class _DeterministicDraftingProvider:
         return synthesis_result(_request,
             content={
                 "title": "A bounded question",
-                "unknown_statement": "What remains unknown?",
-                "answer_shape": "A falsifiable answer",
-                "applicability_scope": "This Quest",
-                "background_context": "",
-                "requirements_constraints": "",
+                "objective": "What remains unknown?",
+                "completion_criteria": "A falsifiable answer",
+                "background": "",
+                "scope_and_constraints": "This Quest",
             },
             adapter_kind="deterministic_test_adapter",
         )

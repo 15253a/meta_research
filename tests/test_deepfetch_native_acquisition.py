@@ -139,7 +139,7 @@ def _setup_provided_only(tmp_path, *, commit=True, emit=True):
 def test_native_trace_without_owner_commit_cannot_supply_fulltext_proof(tmp_path):
     adapter, request, authority, _ = _setup_provided_only(tmp_path, commit=False)
     # RF-012: unknown_outcome does not block OA import, while provided_only still rejects missing proof.
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_hosted_acquisition_proof_missing"):
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_hosted_acquisition_artifact_mismatch"):
         adapter.execute(request)
     assert not authority.calls
 
@@ -160,7 +160,7 @@ def test_native_acquisition_uses_the_authorized_human_resume_phase(tmp_path):
 
 def test_owner_commit_without_native_trace_does_not_bypass_provenance(tmp_path):
     adapter, request, _, _ = _setup_provided_only(tmp_path, emit=False)
-    with pytest.raises(DeepFetchUnavailable, match="deepfetch_hosted_acquisition_proof_missing"):
+    with pytest.raises(DeepFetchUnavailable, match="deepfetch_hosted_acquisition_artifact_mismatch"):
         adapter.execute(request)
 
 

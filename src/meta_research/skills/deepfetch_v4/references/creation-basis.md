@@ -8,9 +8,9 @@
 
 ## 2. 按需读取 `creation_basis` 与 `host-direct-v1` 挂载材料
 
-- **`scope.creation_basis` 按需读取**：请求首包已提供检索投影（旧主张摘要、冲突/缺口、未决问题与适用条件）。仅当检索规划或证据核查确需补全细节时，再用精确 `basis_ref` 与 `expected_basis_hash` 调用 `research_memory.creation_basis.read(view="understanding")` 按需翻页，**无需首轮机械翻完所有分页**。
+- **`scope.creation_basis` 按需读取**：请求首包已提供检索投影（3 块摸底单摘要与适用条件）。仅当检索规划或证据核查确需补全细节时，直接用 `basis_ref`（通道已绑定时可省，无任何 64 位哈希参数）调用 `research_memory.creation_basis.read(view="understanding")` 按需翻页，**无需首轮机械翻完所有分页**。
 - **`host-direct-v1` 宿主机直读**：`mounted_material_references` 中的用户材料在宿主机持久只读可用，**直接读取其 `source.absolute_path`** 即可。目录型 `material_key` 描述覆盖范围且 `reader=null`（不对其加 `entry_path` 调 `view=source`，否则必报错）；仅当 `basis` 显式保留了已入库单文件且确需按版本读取时，再沿文件自身的精确 reader 或 `view=source`（仅单文件 `material_key`）读取。
-- **历史文献快照（可选）**：仅当 `scope.inherited_literature` 中显式保留了先验快照时，才用同一精确 `basis`、`view="literature"` 与 `snapshot_ref`（配合 `entry_path`、`offset`、`limit`）分页读取，并原样保留其原始 `snapshot`、`hash`、`run` 与 `basis` 绑定。历史文献仅作背景，不计入本次新获取或新阅读产出；不编造或请求不存在的历史快照。
+- **历史文献快照（可选）**：仅当 `scope.inherited_literature` 中显式保留了先验快照时，才用同一精确 `basis`、`view="literature"` 与 `snapshot_ref`（配合 `entry_path`、`offset`、`limit`）分页读取，并原样保留其原始 `snapshot_ref`、`run_ref` 与 `basis_ref` 绑定。历史文献仅作背景，不计入本次新获取或新阅读产出；不编造或请求不存在的历史快照。
 
 ## 3. 文献综合与交回边界
 

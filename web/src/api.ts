@@ -336,45 +336,55 @@ export type CreationResearchBasis = {
   input_identity_hash?: string | null;
   predecessor?: { basis_ref: string; basis_hash: string; kind: string } | null;
   applicability?: {
-    predecessor: { basis_ref: string; basis_hash: string; kind: string };
-    change_assessment: string;
-    decisions: Array<{
-      prior_statement_ref: string; prior_text: string;
-      disposition: "retain" | "replace" | "needs_recheck" | "out_of_scope";
-      explanation: string; applicable_conditions: string[]; affected_scope: string;
-      creation_limit: "none" | "required_first_question" | "future_research";
-      replacement_refs: string[];
-    }>;
+    predecessor: { basis_ref: string; basis_hash?: string; kind: string };
+    change_summary: string;
     literature_decisions: Array<{
-      snapshot_ref: string; snapshot_hash: string;
-      disposition: "retain" | "needs_recheck" | "out_of_scope";
-      applicable_conditions: string[]; affected_scope: string; limitations: string;
+      snapshot_ref: string;
+      disposition: "retain" | "discard";
+      reason: string;
     }>;
   } | null;
   inherited_literature?: Array<{
-    snapshot: { snapshot_ref: string; snapshot_hash: string; binding: { run_ref: string } };
-    original_basis: { basis_ref: string; basis_hash: string; kind: string };
-    applicability: { applicable_conditions: string[]; affected_scope: string; limitations: string };
+    snapshot: { snapshot_ref: string; snapshot_hash?: string; binding?: { run_ref?: string } };
+    original_basis: { basis_ref: string; basis_hash?: string; kind: string };
+    applicability?: { disposition?: string; reason?: string };
   }>;
   material_references?: {
     anchor: CreationAnchor;
     references: Array<{ reference_ref: string; submission_ref: string; source: ServerMaterialSelection; description: string }>;
     set_hash: string;
   };
-  understanding: Record<"material_composition" | "work_already_done" | "claims_and_conditions" | "conflicts" | "gaps" | "unfinished_questions", Array<{
-    ref: string; text: string; kind: "reported_work" | "agent_inference"; conditions: string[];
-    sources: Array<{ material_key: string; location: string; offset?: number; length?: number } & Partial<CreationReadWitness>>;
-  }>>;
+  understanding: {
+    materials: Array<{
+      material_key: string;
+      summary: string;
+      read_status: "read" | "partial" | "unread";
+      unread_scope: string;
+    }>;
+    key_findings: Array<{
+      text: string;
+      kind: "observed" | "inferred";
+      sources: Array<{ material_key: string; location: string }>;
+    }>;
+    gaps_and_conflicts: Array<{
+      text: string;
+      sources: Array<{ material_key: string; location: string }>;
+    }>;
+  };
   sources: Array<{ material_key: string; relative_path: string; selection_reason: string | null;
     source?: CreationMaterialSource;
-    inherited_from?: { basis_ref: string; basis_hash: string; kind: string };
+    inherited_from?: { basis_ref: string; basis_hash?: string; kind: string };
     custody?: "managed" | "linked_local" | null;
     binding?: AssetEvidenceBinding | null;
     intake_state?: "pending" | "accepted" | "failed" | null;
-    coverage: { kind: "read" | "partial" | "unread"; unread_description: string;
-      read_ranges?: Array<{ material_key: string; location: string; offset?: number; length?: number } & Partial<CreationReadWitness>> } }>;
-  corrections: Array<{ prior_statement_ref: string; disposition: string; explanation: string;
-    original_sources: string[]; literature_sources: Array<{ paper_id: string; locator: string }> }>;
+    coverage?: { read_status?: "read" | "partial" | "unread"; summary?: string; unread_scope?: string; kind?: "read" | "partial" | "unread"; unread_description?: string } }>;
+  corrections: Array<{
+    subject: string;
+    disposition: string;
+    explanation: string;
+    material_keys?: string[];
+    citations: Array<{ paper_id: string; locator?: string }>;
+  }>;
   search_assessment: { assessment: string; completion: string; limitations: string[] } | null;
 };
 
@@ -394,11 +404,10 @@ export type QuestionProposalWriteBasis = {
 
 export type QuestionContent = {
   title: string;
-  unknown_statement: string;
-  answer_shape: string;
-  applicability_scope: string;
-  background_context: string;
-  requirements_constraints: string;
+  objective: string;
+  completion_criteria: string;
+  background: string;
+  scope_and_constraints: string;
 };
 
 export type ReceiptState =
@@ -717,7 +726,7 @@ export type QuestionTreeItem = {
   quest_ref: string;
   parent_question_ref: string | null;
   title: string | null;
-  unknown_statement: string | null;
+  objective: string | null;
   content_ref: string;
   content_hash: string;
   schema_ref: string;
@@ -1044,9 +1053,10 @@ export type IdeaQuestionSummary = {
   question_ref?: string;
   graph_revision?: number;
   title?: string;
-  unknown_statement?: string;
-  answer_shape?: string;
-  applicability_scope?: string;
+  objective?: string;
+  completion_criteria?: string;
+  background?: string;
+  scope_and_constraints?: string;
   [key: string]: unknown;
 };
 
@@ -1977,11 +1987,10 @@ function adaptManualReceipt(receipt: ManualRawReceiptState): ManualCreationRecei
 function adaptManualContent(content: QuestionContent): ManualQuestionContent {
   return {
     title: content.title,
-    unknown_statement: content.unknown_statement,
-    answer_shape: content.answer_shape,
-    applicability_scope: content.applicability_scope,
-    background_context: content.background_context,
-    requirements_constraints: content.requirements_constraints,
+    objective: content.objective,
+    completion_criteria: content.completion_criteria,
+    background: content.background ?? "",
+    scope_and_constraints: content.scope_and_constraints ?? "",
   };
 }
 

@@ -38,8 +38,11 @@ from meta_research.quest_drafting import (
     INTENT_MESSAGE_MAX_LENGTH,
     INTENT_REPLY_MAX_LENGTH,
     QUESTION_FIELD_MAX_LENGTHS,
+    QUESTION_PLACEHOLDER_VALUES,
+    REQUIRED_QUESTION_FIELDS,
     IntentDraftingProvider,
     IntentTurnRequest,
+    is_question_placeholder,
 )
 from meta_research.runtime_protection import (
     RuntimeBoundary,
@@ -65,24 +68,9 @@ PROPOSAL_CONFIRMATION_KIND = "manual_question_proposal_confirmation"
 CANCEL_RECEIPT_KIND = "manual_question_creation_cancellation"
 DEEPFETCH_REQUEST_RECEIPT_KIND = "deepfetch_run_request"
 QUESTION_FIELDS = tuple(QUESTION_FIELD_MAX_LENGTHS)
-REQUIRED_QUESTION_FIELDS = QUESTION_FIELDS[:4]
 MAX_SEED_INTENT_LENGTH = 12_000
 MAX_ACCEPTED_MATERIAL_BINDINGS = 100
-_PSEUDO_VALUES = {
-    "unknown",
-    "not_applicable",
-    "not applicable",
-    "n/a",
-    "na",
-    "tbd",
-    "none",
-    "null",
-    "-",
-    "无",
-    "暂无",
-    "待定",
-    "略",
-}
+_PSEUDO_VALUES = QUESTION_PLACEHOLDER_VALUES
 _ACTIVE_STATUSES = {
     "draft",
     "seed_confirmed",
@@ -730,7 +718,8 @@ class ManualQuestionCreation:
         from meta_research.creation_inputs import CreationAnchor
         anchor = CreationAnchor("manual_question_creation", str(row.context_ref), int(row.generation), int(row.generation),
             canonical_hash({"context_ref": row.context_ref, "generation": int(row.generation),
-                "quest_ref": row.quest_ref, "parent_question_ref": row.parent_question_ref}))
+                "quest_ref": row.quest_ref, "parent_question_ref": row.parent_question_ref,
+                "seed_hash": row.seed_hash}))
         memory = self._research_memory.creation_bases
         return memory.workspaces._hc.creation_material_snapshot(anchor)
 
@@ -1053,7 +1042,7 @@ class ManualQuestionCreation:
         seed_intent = (
             intent.strip()
             if isinstance(intent, str) and intent.strip()
-            else str(raw_fields.get("title") or raw_fields.get("unknown_statement") or "研究问题草稿").strip()
+            else str(raw_fields.get("title") or raw_fields.get("objective") or "研究问题草稿").strip()
         )[:MAX_SEED_INTENT_LENGTH]
         normalized = _validate_seed(
             {
@@ -1346,10 +1335,10 @@ class ManualQuestionCreation:
         if prepared_basis is not None:
             memory = self._research_memory.creation_bases
             scope["creation_basis"] = memory.reference(prepared_basis)
-            scope["existing_work_applicability"] = prepared_basis.get("applicability")
-            scope["inherited_literature"] = prepared_basis.get("inherited_literature", [])
+            scope["existing_work_applicability"] = memory.public_applicability(prepared_basis.get("applicability"))
+            scope["inherited_literature"] = memory.public_inherited_literature(prepared_basis.get("inherited_literature", []))
             scope["existing_work_retrieval"] = {field: prepared_basis["understanding"][field]
-                for field in ("claims_and_conditions", "conflicts", "gaps", "unfinished_questions")}
+                for field in ("materials", "key_findings", "gaps_and_conflicts")}
             mounted_refs = [
                 {
                     "reference_ref": item["reference_ref"],
@@ -1726,17 +1715,16 @@ class ManualQuestionCreation:
             scope = {
                 **request.scope,
                 "creation_basis": reference,
-                "existing_work_applicability": prepared_basis.get("applicability"),
-                "inherited_literature": prepared_basis.get(
-                    "inherited_literature", []
+                "existing_work_applicability": memory.public_applicability(prepared_basis.get("applicability")),
+                "inherited_literature": memory.public_inherited_literature(
+                    prepared_basis.get("inherited_literature", [])
                 ),
                 "existing_work_retrieval": {
                     field: prepared_basis["understanding"][field]
                     for field in (
-                        "claims_and_conditions",
-                        "conflicts",
-                        "gaps",
-                        "unfinished_questions",
+                        "materials",
+                        "key_findings",
+                        "gaps_and_conflicts",
                     )
                 },
             }
@@ -2092,8 +2080,8 @@ class ManualQuestionCreation:
             if isinstance(intent, str) and intent.strip()
             else (
                 normalized_fields["title"].strip()
-                or normalized_fields["unknown_statement"].strip()
-                or "请根据当前研究目标、已有材料和草稿生成或重写完整的六字段研究问题草稿。"
+                or normalized_fields["objective"].strip()
+                or "请根据当前研究目标、已有材料和草稿生成或重写完整的五字段研究问题草稿。"
             )
         )
         if use_deepfetch:
@@ -2226,7 +2214,7 @@ class ManualQuestionCreation:
                         "Return a complete six-field Question Proposal JSON draft for human review "
                         "and editing in the form; never claim to confirm or create the Question."
                         if generate_proposal
-                        else "Discuss and suggest changes to the six-field Question draft; "
+                        else "Discuss and suggest changes to the five-field Question draft; "
                         "never claim to edit or confirm it directly."
                     ),
                     **({"draft_fields": draft_fields} if draft_fields is not None else {}),
@@ -2234,10 +2222,9 @@ class ManualQuestionCreation:
                         {
                             "generate_proposal": True,
                             "output_format": (
-                                "Return a complete JSON object containing keys "
-                                "title, unknown_statement, answer_shape, "
-                                "applicability_scope, background_context, "
-                                "requirements_constraints (all strings)."
+                                "Return native structured object {reply, proposal} where proposal has "
+                                "title, objective, completion_criteria (required), "
+                                "background, scope_and_constraints (optional, default empty string)."
                             ),
                         }
                         if generate_proposal
@@ -2655,21 +2642,32 @@ class ManualQuestionCreation:
             reply = result.reply.strip()
             if not reply or len(reply) > INTENT_REPLY_MAX_LENGTH:
                 raise DraftingUnavailable("intent_reply_invalid")
+            stored_assistant_content = reply
             if bool(drafting_context.get("generate_proposal")):
-                parsed_proposal = _extract_suggested_proposal(reply)
+                parsed_proposal = getattr(result, "proposal", None)
+                if parsed_proposal is None:
+                    parsed_proposal = _extract_suggested_proposal(reply)
                 if (
-                    parsed_proposal is None
+                    not isinstance(parsed_proposal, dict)
+                    or not set(REQUIRED_QUESTION_FIELDS).issubset(parsed_proposal)
+                    or not set(parsed_proposal).issubset(set(QUESTION_FIELDS))
                     or any(
-                        not isinstance(parsed_proposal.get(key), str)
+                        not isinstance(parsed_proposal.get(key, ""), str)
                         for key in QUESTION_FIELDS
                     )
                     or any(
-                        not str(parsed_proposal.get(key)).strip()
-                        or str(parsed_proposal.get(key)).strip().casefold() in _PSEUDO_VALUES
+                        not str(parsed_proposal.get(key) or "").strip()
+                        or is_question_placeholder(str(parsed_proposal.get(key) or ""))
                         for key in REQUIRED_QUESTION_FIELDS
                     )
                 ):
                     raise DraftingUnavailable("manual_proposal_draft_invalid")
+                normalized_proposal = _validate_question_content(parsed_proposal, require_complete=True)
+                stored_assistant_content = canonical_json(
+                    {"reply": reply, "proposal": normalized_proposal}
+                )
+                if len(stored_assistant_content) > INTENT_REPLY_MAX_LENGTH:
+                    stored_assistant_content = canonical_json(normalized_proposal)
             if (
                 not isinstance(result.native_session_ref, str)
                 or not result.native_session_ref
@@ -2757,8 +2755,8 @@ class ManualQuestionCreation:
                             drafting_context["current_submitted_proposal"]
                         )
                     ),
-                    "reply": reply,
-                    "reply_hash": canonical_hash(reply),
+                    "reply": stored_assistant_content,
+                    "reply_hash": canonical_hash(stored_assistant_content),
                     "now": now,
                 },
             ).first()
@@ -4843,10 +4841,19 @@ def _validate_seed(seed: dict[str, object]) -> dict[str, object]:
 def _validate_question_content(
     content: dict[str, object], *, require_complete: bool = True
 ) -> dict[str, object]:
-    if not isinstance(content, dict) or set(content) != set(QUESTION_FIELDS):
+    if not isinstance(content, dict):
+        raise OwnerConflict("question_proposal_schema_invalid")
+    keys = set(content)
+    if require_complete:
+        if not set(REQUIRED_QUESTION_FIELDS).issubset(keys) or not keys.issubset(set(QUESTION_FIELDS)):
+            raise OwnerConflict("question_proposal_schema_invalid")
+    elif not keys.issubset(set(QUESTION_FIELDS)):
         raise OwnerConflict("question_proposal_schema_invalid")
     normalized: dict[str, object] = {}
     for field in QUESTION_FIELDS:
+        if field not in content:
+            normalized[field] = ""
+            continue
         value = content[field]
         if not isinstance(value, str):
             raise OwnerConflict(f"{field}_invalid")
@@ -4854,7 +4861,7 @@ def _validate_question_content(
         if len(value) > QUESTION_FIELD_MAX_LENGTHS[field]:
             raise OwnerConflict(f"{field}_too_long")
         if require_complete and field in REQUIRED_QUESTION_FIELDS and (
-            not value or value.casefold() in _PSEUDO_VALUES
+            not value or is_question_placeholder(value)
         ):
             raise OwnerConflict(f"{field}_required")
         normalized[field] = value
