@@ -147,7 +147,7 @@ def adopted_source_binding(graph, *, quest_ref, source_ref, leaf=None):
     if leaf is None or leaf.get("kind") not in {"AssetVersion", "HumanInput", "ScientificOutcome", "LiteratureSnapshot"}:
         raise OwnerConflict("plan_evidence_source_invalid")
     kind = leaf["kind"]
-    binding = (graph.verify_asset_quest_scope(source_ref, quest_ref=quest_ref).as_dict()
+    binding = (graph.verify_asset_quest_scope(source_ref, quest_ref=quest_ref, allow_terminal_diagnostics=True).as_dict()
                if kind == "AssetVersion" else leaf)
     version_ref = leaf["content_hash"] if kind == "HumanInput" else source_ref
     return {"evidence_ref": source_ref, "source_kind": kind, "source_ref": source_ref,
@@ -158,7 +158,7 @@ def adopted_source_binding(graph, *, quest_ref, source_ref, leaf=None):
 
 def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True):
     byte_limit = DEFAULT_BYTE_PAGE_LIMIT if limit is None else limit
-    if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_", "asset_version_")):
+    if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_", "literature_", "asset_version_")):
         raise OwnerConflict("content_selection_unbound")
     def exact_page(value, *, version_token: str | None = version_ref):
         return context_read_page(
@@ -200,6 +200,28 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         lit = graph.query_literature(source_ref, quest_ref=quest_ref)
         if lit is None:
             raise OwnerConflict("content_source_unbound")
+        if (
+            selection_path is not _UNSELECTED
+            or (
+                version_ref != lit["payload_hash"]
+                and any(
+                    isinstance(s, dict)
+                    and s.get("asset_binding", {}).get("version_ref") == version_ref
+                    for s in (lit.get("selections") or ())
+                )
+            )
+        ):
+            sel_list = lit.get("selections") or ()
+            if not any(
+                isinstance(s, dict)
+                and s.get("asset_binding", {}).get("version_ref") == version_ref
+                for s in sel_list
+            ):
+                raise OwnerConflict("content_version_unbound")
+            graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref, allow_terminal_diagnostics=True)
+            return _read_resource_selection(memory, lit, source_ref=source_ref, version_ref=version_ref,
+                selection_path=selection_path, entry_path=entry_path, offset=offset, limit=limit,
+                source_quest_ref=reader_source_quest_ref)
         if version_ref != lit["payload_hash"]:
             raise OwnerConflict("content_version_unbound")
         return {**exact_page(lit), "source_ref": source_ref, "version_ref": version_ref}
@@ -346,7 +368,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         return {**page, "source_ref": source_ref}
     if (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
         resolved_version = version_ref or source_ref
-        graph.verify_asset_quest_scope(resolved_version, quest_ref=quest_ref)
+        graph.verify_asset_quest_scope(resolved_version, quest_ref=quest_ref, allow_terminal_diagnostics=True)
         if selection_path is not _UNSELECTED:
             binding = memory.query_asset_version(resolved_version).as_binding()
             return memory.read_selection_page(binding, selection_path,
@@ -356,7 +378,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
     if dataset is not None:
         if version_ref is None or version_ref not in {b["version_ref"] for b in dataset["asset_bindings"]}:
             raise OwnerConflict("content_version_unbound")
-        graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
+        graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref, allow_terminal_diagnostics=True)
         return _read_resource_selection(memory, dataset, source_ref=source_ref, version_ref=version_ref,
             selection_path=selection_path, entry_path=entry_path, offset=offset, limit=limit,
             source_quest_ref=reader_source_quest_ref)
@@ -364,7 +386,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
     if environment is not None:
         if version_ref is None or version_ref not in {binding["version_ref"] for binding in environment["asset_bindings"]}:
             raise OwnerConflict("content_version_unbound")
-        graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
+        graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref, allow_terminal_diagnostics=True)
         return _read_resource_selection(memory, environment, source_ref=source_ref, version_ref=version_ref,
             selection_path=selection_path, entry_path=entry_path, offset=offset, limit=limit,
             source_quest_ref=reader_source_quest_ref)
@@ -709,10 +731,8 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DE
 
 
 def _normalize_literature_record_ref(record_ref: str) -> str:
-    value = str(record_ref).strip()
-    if value.lower().startswith("doi:"):
-        return "doi:" + value[4:].strip().lower()
-    return value
+    from meta_research.owners.research_literature import _canonical_paper_id
+    return _canonical_paper_id(str(record_ref))
 
 
 def _deepfetch_paper_for_record(snapshot: dict, record_ref: str) -> dict:
@@ -1128,12 +1148,23 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=D
                 verified_regs = [graph.query_literature(row.ref, quest_ref=quest_ref) for row in group["manual"]]
                 preferred = next((reg for reg in verified_regs if reg["fulltext_status"] == "obtained"), verified_regs[0])
                 readers = []
-                seen_versions = set()
+                seen_selections: set[tuple[str, str | None]] = set()
                 for reg in verified_regs:
-                    for b in reg["asset_bindings"]:
-                        if b["version_ref"] not in seen_versions:
-                            seen_versions.add(b["version_ref"])
-                            readers.append(_canonical_reader("research_memory.content.read", {"source_ref": b["version_ref"], "version_ref": b["version_ref"]}, source_quest_ref))
+                    sels = reg.get("selections") or (
+                        {"asset_binding": b, "path": None} for b in reg["asset_bindings"]
+                    )
+                    for sel in sels:
+                        vref = sel["asset_binding"]["version_ref"]
+                        norm_entry = sel.get("path")
+                        if isinstance(norm_entry, str):
+                            norm_entry = norm_entry.strip().lstrip("/") or None
+                        skey = (vref, norm_entry)
+                        if skey not in seen_selections:
+                            seen_selections.add(skey)
+                            r_args = {"source_ref": reg["ref"] if norm_entry else vref, "version_ref": vref}
+                            if norm_entry:
+                                r_args["selection_path"] = norm_entry
+                            readers.append(_canonical_reader("research_memory.content.read", r_args, source_quest_ref))
                 for reg in verified_regs:
                     for ref_row in refs_by_lit.get(reg["ref"], ()):
                         usage = graph.query_literature(ref_row.ref, quest_ref=quest_ref)

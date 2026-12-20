@@ -78,7 +78,7 @@ def test_gateway_unknown_effect_recovery_and_unauthorized_write(tmp_path):
         q = SimpleNamespace(**_confirm_direct_quest(runtime))
         old_scope, call = _gateway(runtime,q)
         args = dict(effect_id="one-paper",record_ref="doi:10.1000/partial",title="Partial",
-            source="Authors; publisher",fulltext_status="waiting_user",metadata={"failure":"library access unavailable"})
+            source="Authors; publisher",fulltext_status="missing",metadata={"failure":"library access unavailable"})
         first = call("register",**args)
         assert not first["isError"],first
         expected = first["structuredContent"]["result"]

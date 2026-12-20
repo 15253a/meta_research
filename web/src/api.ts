@@ -1275,7 +1275,6 @@ export type BundleTargetCommitProjection = {
   target_spec_hash: string;
   closure_hash: string;
   closure: Record<string, unknown>;
-  result_disposition?: string | null;
   receipt?: IdeaReceipt | null;
   [key: string]: unknown;
 };
@@ -1464,7 +1463,6 @@ export type BundleStageProjection = {
   baseline_pool: Array<{
     target_commit_ref: string;
     target_ref: string;
-    result_disposition?: string | null;
     metric_result?: Record<string, unknown>;
     receipt?: IdeaReceipt | null;
     [key: string]: unknown;
@@ -6120,7 +6118,7 @@ export const fetchOutputLanguage = fetchPreferences;
 export const saveOutputLanguage = (output_language: OutputLanguage) => savePreferences({ output_language });
 export function fetchResearchLibrary(entry: ResearchLibraryEntry, questRef: string, query: string, offset: number, signal?: AbortSignal, scope: Record<string, string> = {}) {
   if (scope.formal_ref) {
-    const parameters = new URLSearchParams({ quest_ref: questRef, ref: scope.formal_ref });
+    const parameters = new URLSearchParams({ quest_ref: questRef, ref: scope.formal_ref, offset: String(offset), limit: "20" });
     return readResearchJson<ResearchLibraryPage>(`/api/v1/research-formal?${parameters}`, signal);
   }
   const parameters = new URLSearchParams({ quest_ref: questRef, query, offset: String(offset), limit: "20", ...scope });

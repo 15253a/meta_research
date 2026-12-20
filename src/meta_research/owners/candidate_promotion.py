@@ -391,7 +391,13 @@ class ResearchCandidatePromotionMixin:
                 )
 
             # Assign short IDs using the exact same single source of truth as T2-D3 display!
-            indexed = assign_candidate_short_ids(candidates_payload)
+            indexed = assign_candidate_short_ids({
+                "candidates": {
+                    "datasets": candidates_payload.get("dataset_candidates") or [],
+                    "environments": candidates_payload.get("environment_candidates") or [],
+                    "literature": candidates_payload.get("literature_candidates") or [],
+                }
+            })
             by_id: dict[str, tuple[str, dict[str, object]]] = {}
             for kind_key, kind_name in (
                 ("datasets", "dataset"),
@@ -430,14 +436,21 @@ class ResearchCandidatePromotionMixin:
                                 "candidate_promote_selection_missing",
                                 details=_precondition_details(candidate_id=cid, commit_ref=commit_ref),
                             )
-                        artifact_path = str(entry.get("artifact_path") or "")
-                        name = dataset_text(entry.get("name"), "name")
-                        purpose = dataset_text(entry.get("purpose"), "meaning")
+                        artifact_path = str(entry.get("path") or entry.get("artifact_path") or "")
+                        raw_purpose = entry.get("summary") if entry.get("summary") is not None else entry.get("purpose")
+                        purpose = dataset_text(raw_purpose, "meaning")
                         raw_sk = entry.get("semantic_key")
+                        fallback_label = artifact_path.rstrip("/").split("/")[-1] or kind_name
+                        name = dataset_text(
+                            raw_sk.strip()
+                            if isinstance(raw_sk, str) and raw_sk.strip()
+                            else fallback_label,
+                            "name",
+                        )
                         sk = dataset_text(
                             raw_sk.strip()
                             if isinstance(raw_sk, str) and raw_sk.strip()
-                            else _normalized_candidate_semantic_key(kind_name, name, artifact_path),
+                            else _normalized_candidate_semantic_key(kind_name, fallback_label, artifact_path),
                             "semantic_key",
                         )
                         raw_processing = entry.get("processing")
@@ -529,48 +542,55 @@ class ResearchCandidatePromotionMixin:
                         )
                     else:  # literature
                         selection = entry.get("selection")
-                        if isinstance(selection, dict) and selection.get("path") is not None:
-                            raise OwnerConflict(
-                                "candidate_promote_literature_subpath_unsupported",
-                                details=_precondition_details(
-                                    candidate_id=cid,
-                                    commit_ref=commit_ref,
-                                    artifact_path=entry.get("artifact_path"),
-                                    selected_path=selection.get("path"),
-                                    message=(
-                                        f"Literature candidate {cid!r} points to subpath {selection.get('path')!r} "
-                                        "inside a directory asset; ordinary literature registration supports whole-file assets only."
-                                    ),
-                                ),
-                            )
-                        title = dataset_text(entry.get("title"), "title")
-                        source = dataset_text(entry.get("source"), "source")
+                        sel_path = selection.get("path") if isinstance(selection, dict) else None
+                        lit_artifact_path = str(entry.get("path") or entry.get("artifact_path") or "")
+                        raw_summary = entry.get("summary") if entry.get("summary") is not None else entry.get("reading_summary")
+                        reading_summary = dataset_text(str(raw_summary or ""), "reading_summary", optional=True)
+                        raw_title = entry.get("title")
+                        title = dataset_text(
+                            raw_title.strip()
+                            if isinstance(raw_title, str) and raw_title.strip()
+                            else (lit_artifact_path.rstrip("/").split("/")[-1] or str(raw_summary or "")[:120]),
+                            "title",
+                        )
+                        raw_source = entry.get("source")
+                        source = dataset_text(
+                            raw_source.strip()
+                            if isinstance(raw_source, str) and raw_source.strip()
+                            else (f"target_commit:{commit_ref}:{lit_artifact_path}" if lit_artifact_path else f"target_commit:{commit_ref}"),
+                            "source",
+                        )
                         fulltext_status = str(entry.get("fulltext_status") or "")
-                        if fulltext_status not in {"obtained", "missing", "waiting_user"}:
+                        if fulltext_status not in {"obtained", "abstract_only", "missing"}:
                             raise OwnerConflict(
                                 "literature_fulltext_status_invalid",
                                 details=_precondition_details(candidate_id=cid, commit_ref=commit_ref),
                             )
-                        raw_record_ref = entry.get("record_ref")
-                        record_ref = dataset_text(
+                        raw_record_ref = entry.get("paper_id") or entry.get("record_ref")
+                        from meta_research.owners.research_literature import _canonical_paper_id
+                        record_ref = _canonical_paper_id(dataset_text(
                             raw_record_ref.strip()
                             if isinstance(raw_record_ref, str) and raw_record_ref.strip()
-                            else "target-lit:" + canonical_hash({"title": title, "source": source})[:24],
+                            else "target-lit:" + canonical_hash({
+                                "title": title,
+                                "source": source,
+                                "path": sel_path or lit_artifact_path,
+                            })[:24],
                             "record_ref",
-                        )
+                        ))
                         lit_purpose = dataset_text(
                             normalized_notes or f"Promoted from target commit {commit_ref}",
                             "purpose",
-                        )
-                        reading_summary = dataset_text(
-                            str(entry.get("reading_summary") or ""),
-                            "reading_summary",
-                            optional=True,
                         )
                         asset_bindings = (
                             (entry["asset_binding"],)
                             if fulltext_status == "obtained" and isinstance(entry.get("asset_binding"), dict)
                             else ()
+                        )
+                        lit_selections = (
+                            [{"asset_binding": entry["asset_binding"], "path": sel_path}]
+                            if fulltext_status == "obtained" and isinstance(entry.get("asset_binding"), dict)
+                            else None
                         )
                         if (fulltext_status == "obtained") != bool(asset_bindings):
                             raise OwnerConflict(
@@ -596,6 +616,8 @@ class ResearchCandidatePromotionMixin:
                                     "purpose": lit_purpose,
                                     "reading_summary": reading_summary,
                                     "asset_bindings": asset_bindings,
+                                    "selections": lit_selections,
+                                    "artifact_path": lit_artifact_path,
                                 },
                             )
                         )
@@ -872,8 +894,8 @@ class ResearchCandidatePromotionMixin:
                         "commit_ref": commit_ref,
                         "target_ref": target_ref,
                     }
-                    if isinstance(cand.get("artifact_path"), str) and cand["artifact_path"].strip():
-                        lit_meta["artifact_path"] = cand["artifact_path"]
+                    if isinstance(pre.get("artifact_path"), str) and pre["artifact_path"].strip():
+                        lit_meta["artifact_path"] = pre["artifact_path"]
 
                     reg_lit = self.register_literature(
                         quest_ref=quest_ref,
@@ -882,6 +904,7 @@ class ResearchCandidatePromotionMixin:
                         source=source,
                         fulltext_status=fulltext_status,
                         asset_bindings=asset_bindings,
+                        selections=pre.get("selections"),
                         metadata=lit_meta,
                         idempotency_key=sub_key(cid, "lit-reg"),
                         effect_scope=effect_scope,

@@ -156,7 +156,6 @@ def _shrink_target_fact(target: dict, *, max_rows: int, max_metrics: int, includ
     out: dict = {
         "target_key": target.get("target_key"),
         "status": target.get("status"),
-        "result_disposition": target.get("result_disposition"),
         "metrics_rows_total": target.get("metrics_rows_total", len(rows)),
     }
     if trimmed_rows:

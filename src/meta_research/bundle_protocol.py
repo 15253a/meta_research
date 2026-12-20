@@ -495,6 +495,12 @@ class TechnicalBlocker:
     pending_obligation_refs: Tuple[str, ...] = ()
     escalation_evidence: Optional[ContentBindingProof] = None
     escalation_receipt: Optional[ReceiptProof] = None
+    origin: str = "system"
+    attempted_work: Optional[str] = None
+    evidence_refs: Tuple[str, ...] = ()
+    required_changes: Tuple[str, ...] = ()
+    asset_manifest_ref: Optional[str] = None
+    asset_manifest_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -895,7 +901,7 @@ def validate_closed_bundle_projection(
                 ) or (
                     type(item_value) is BundleReportTargetOutcome and item.name == "summary"
                 ) or (
-                    type(item_value) is SemanticBarrier and item.name in {"reason", "attempted_work"}
+                    type(item_value) in {SemanticBarrier, TechnicalBlocker} and item.name in {"reason", "attempted_work"}
                 )
                 visit(field_value, plan_text=inherited_plan_text)
             return
@@ -1134,7 +1140,12 @@ def validate_target_run_handoff(handoff: TargetRunHandoff) -> str:
         type(terminal) is SemanticBarrier
         and terminal.asset_manifest_ref is not None
     )
-    if is_root_semantic_barrier:
+    is_root_agent_technical_blocker = (
+        type(terminal) is TechnicalBlocker
+        and terminal.origin == "agent"
+        and terminal.asset_manifest_ref is not None
+    )
+    if is_root_semantic_barrier or is_root_agent_technical_blocker:
         handle = handoff.handle_history[-1] if handoff.handle_history else None
         if (
             handle is None

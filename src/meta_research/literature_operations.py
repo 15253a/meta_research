@@ -28,8 +28,10 @@ def literature_operations(graph, agent_runtime, human_collaboration=None):
     bindings = {"type": "array", "items": ASSET_BINDING_SCHEMA}
     schemas = {
         "register": ({"record_ref":string,"title":string,"source":string,
-            "fulltext_status":{"type":"string","enum":["obtained","missing","waiting_user"]},
-            "asset_bindings":bindings,"metadata":{"type":"object"}},
+            "fulltext_status":{"type":"string","enum":["obtained","abstract_only","missing"]},
+            "asset_bindings":bindings,
+            "selections":{"type":"array","items":{"type":"object","properties":{"asset_binding":ASSET_BINDING_SCHEMA,"path":{"type":["string","null"]}},"required":["asset_binding"],"additionalProperties":False}},
+            "metadata":{"type":"object"}},
             ["record_ref","title","source","fulltext_status"]),
         "reference": ({"literature_ref":string,"question_ref":string,"purpose":string,
             "research_ref":string,"reading_summary":{"type":"string","maxLength":65536},"reading_bindings":bindings},
@@ -70,7 +72,7 @@ def literature_operations(graph, agent_runtime, human_collaboration=None):
     for action,(properties,required) in schemas.items():
         name="research_graph.literature."+action
         operations.append(SemanticOperation(semantic_operation_id=name,owning_module="research_graph",
-            description=("Register an ordinary paper's external source and exact accepted RM originals. obtained requires originals; missing/waiting_user retain honest limitations. Does not claim reading or create a DeepFetch run. "
+            description=("Register an ordinary paper's external source and exact accepted RM originals (supports single-file selections inside a directory asset). obtained requires originals; abstract_only/missing retain honest limitations. Does not claim reading or create a DeepFetch run. "
                 if action == "register" else "Associate a registered paper with Question/research purpose and actual reading summary/accepted note assets. Keep external authorship separate from this reading work. Target reading assets must belong to the accepted Target. ") +
                 "Use effects.reconcile with this operation_id and effect_id for unknown effects. Empty or valueless candidates need no record.",
             access_mode="effect",reconciliation_operation_id="effects.reconcile",

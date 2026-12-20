@@ -696,7 +696,7 @@ class TargetRunRuntime:
                     harness_request_ref=harness.harness_request_ref,
                     revision=revision,
                 )
-            return getattr(revision, "status", None) in {"completed", "semantic_barrier"}
+            return getattr(revision, "status", None) in {"completed", "semantic_barrier", "technical_blocker"}
 
         frozen_input_paths = self._finalizer.materialize_inputs(handle=handle)
         if self._mcp_base_url is None:
@@ -778,7 +778,7 @@ class TargetRunRuntime:
                     harness_request_ref=harness.harness_request_ref,
                     revision=revision,
                 )
-            return getattr(revision, "status", None) in {"completed", "semantic_barrier"}
+            return getattr(revision, "status", None) in {"completed", "semantic_barrier", "technical_blocker"}
         self._set_status(target_ref, "root_turn_completed")
         return True
 
@@ -790,7 +790,7 @@ class TargetRunRuntime:
     ) -> object | None:
         result = self._finalizer.finalize(handle=handle, evidence=evidence)
         status = getattr(result, "status", None)
-        if status not in {"rm_accepted", "revision_required", "completed", "semantic_barrier"}:
+        if status not in {"rm_accepted", "revision_required", "completed", "semantic_barrier", "technical_blocker"}:
             raise OwnerConflict("target_root_finalization_invalid")
         pending_code = getattr(result, "pending_code", None)
         if pending_code is not None and type(pending_code) is not str:
@@ -837,6 +837,20 @@ class TargetRunRuntime:
             ):
                 raise OwnerConflict("target_root_finalization_invalid")
             self._agent_runtime.publish_target_root_semantic_barrier(
+                target_ref=handle.target_ref,
+                completion_ref=completion_ref,
+                manifest_ref=manifest_ref,
+            )
+        elif status == "technical_blocker":
+            manifest_ref = getattr(result, "manifest_ref", None)
+            if (
+                target_commit_ref is not None
+                or pending_code is not None
+                or type(manifest_ref) is not str
+                or not manifest_ref
+            ):
+                raise OwnerConflict("target_root_finalization_invalid")
+            self._agent_runtime.publish_target_root_agent_technical_blocker(
                 target_ref=handle.target_ref,
                 completion_ref=completion_ref,
                 manifest_ref=manifest_ref,
@@ -1072,26 +1086,20 @@ class TargetRunRuntime:
                     "log": "logs",
                 },
                 "result_document_fields": [
-                    "baseline_forward_contract",
-                    "formal_runs",
-                    "metrics",
+                    "baseline",
+                    "runs",
                     "retained_artifacts",
-                    "dataset_candidates",
-                    "environment_candidates",
-                    "literature_candidates",
+                    "candidates",
                     "notes",
                 ],
-                "formal_runs_evaluation_fields": [
-                    "attempt_key",
+                "runs_evaluation_fields": [
                     "status",
                     "metrics",
                     "summary",
                     "verdict",
                     "artifact_paths",
                     "checkpoint_paths",
-                    "evaluation_ref",
                     "evaluation_attempt_ref",
-                    "metric_result_ref",
                 ],
                 "retained_artifact_roles": [
                     "data",
@@ -1101,24 +1109,18 @@ class TargetRunRuntime:
                     "literature",
                     "log",
                 ],
-                "semantic_barrier_branch": {
-                    "mutually_exclusive_with": [
-                        "formal_runs",
-                        "metrics",
-                        "dataset_candidates",
-                        "environment_candidates",
-                        "literature_candidates",
-                    ],
-                    "fields": {
-                        "semantic_barrier": {
-                            "reason": "1..4000 chars",
-                            "attempted_work": "1..4000 chars",
-                            "evidence_refs": "optional unique nonempty strings",
-                            "required_changes": "optional unique nonempty strings",
-                        },
-                        "retained_artifacts": "optional",
-                        "notes": "optional",
+                "barrier_branches": {
+                    "mutually_exclusive": ["committed (runs + notes)", "semantic_barrier", "technical_blocker"],
+                    "forbidden_fields": ["origin"],
+                    "shared_inner_fields": {
+                        "reason": "1..4000 chars",
+                        "attempted_work": "1..4000 chars",
+                        "evidence_refs": "optional unique nonempty strings",
+                        "artifact_paths": "optional canonical relative workspace paths",
+                        "required_changes": "optional unique nonempty strings",
                     },
+                    "retained_artifacts": "optional [{path, role}]",
+                    "notes": "optional string",
                 },
                 "system_carried_fields": [
                     "target_ref", "target_run_ref", "root_session_ref",

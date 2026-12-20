@@ -1067,10 +1067,15 @@ def _terminal_notice_projection(
     if type(terminal) is AcceptedMeasurementClosure:
         return "target_completed", terminal.target_commit_ref, "terminal candidate ready", ()
     if type(terminal) is TechnicalBlocker:
+        compact_reason = (
+            compact_notice_reason(terminal.reason)
+            if terminal.asset_manifest_ref is not None
+            else terminal.reason
+        )
         return (
             "coordination_required",
             terminal.blocker_ref,
-            terminal.reason,
+            compact_reason,
             terminal.pending_obligation_refs,
         )
     if type(terminal) is SemanticBarrier:
@@ -1165,12 +1170,18 @@ def _validate_target_root_non_scientific_handoff_notice(
     is_root_semantic_barrier = (
         type(terminal) is SemanticBarrier and terminal.asset_manifest_ref is not None
     )
+    is_root_agent_blocker = (
+        type(terminal) is TechnicalBlocker
+        and getattr(terminal, "origin", "system") == "agent"
+        and terminal.asset_manifest_ref is not None
+    )
     if (
         not (
             type(terminal) is GoalWorkDisposition
             and terminal.disposition == "cancelled"
             or is_target_root_interruption(terminal)
             or is_root_semantic_barrier
+            or is_root_agent_blocker
         )
         or expected_review_scopes
         or not handoff.handle_history
@@ -1439,6 +1450,11 @@ def validate_target_run_handoff_notice(
         or is_target_root_interruption(handoff.terminal)
         or (
             type(handoff.terminal) is SemanticBarrier
+            and handoff.terminal.asset_manifest_ref is not None
+        )
+        or (
+            type(handoff.terminal) is TechnicalBlocker
+            and getattr(handoff.terminal, "origin", "system") == "agent"
             and handoff.terminal.asset_manifest_ref is not None
         )
     ):

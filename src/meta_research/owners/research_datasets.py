@@ -233,8 +233,12 @@ class ResearchDatasetOwnerMixin:
         return self._query_dataset_fact("reference", dataset_reference_ref, quest_ref=quest_ref)
 
     @snapshot_cached
-    def verify_asset_quest_scope(self, version_ref, *, quest_ref):
-        """Use accepted source facts, never the reference that is being written."""
+    def verify_asset_quest_scope(self, version_ref, *, quest_ref, allow_terminal_diagnostics: bool = False):
+        """Use accepted source facts, never the reference that is being written.
+
+        Terminal barrier/blocker diagnostic assets are read-only visible ONLY when
+        ``allow_terminal_diagnostics=True``; rejected drafts are never admitted.
+        """
         roles = self.query_asset_roles(quest_ref=quest_ref, version_refs=(version_ref,))
         if roles:
             role = roles[0]
@@ -282,36 +286,133 @@ class ResearchDatasetOwnerMixin:
                     )
                     self._verify_dataset_asset(binding, current=False)
                     return binding
-            rows = connection.execute(
-                text(
-                    "SELECT DISTINCT t.target_ref,m.manifest_ref "
-                    "FROM rm_target_root_completion_manifests m "
-                    "JOIN rg_targets t ON t.target_ref=m.target_ref "
-                    "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
-                    "JOIN rg_target_commits c ON c.target_ref=t.target_ref, "
-                    "json_each(m.entries_json) e "
-                    "WHERE g.quest_ref=:quest AND json_extract(e.value,'$.binding.version_ref')=:version"
-                ),
-                {"quest": quest_ref, "version": version_ref},
-            ).all()
-            for row in rows:
-                transition = self.query_target_root_commit_transition(row.target_ref)
-                if transition is None or row.manifest_ref != transition.canonical_terminal.asset_manifest_ref:
-                    continue
-                manifest = self._target_root_manifest_reader.query(row.manifest_ref)
-                if (
-                    manifest is not None
-                    and manifest.target_ref == row.target_ref
-                    and manifest.target_run_ref == transition.target_run_ref
-                    and receipt_proof(manifest.receipt, subject_ref=manifest.manifest_ref)
-                    == transition.canonical_terminal.rm_asset_receipt
-                    and any(entry.binding.version_ref == version_ref for entry in manifest.entries)
-                ):
-                    return next(
-                        entry.binding
-                        for entry in manifest.entries
-                        if entry.binding.version_ref == version_ref
+            # Avoid full json_each scan: look up provenance_json target_ref/completion_ref first.
+            prov_target_ref = None
+            prov_completion_ref = None
+            if asset is not None and getattr(asset, "provenance_json", None):
+                try:
+                    prov = json.loads(asset.provenance_json)
+                except (TypeError, ValueError):
+                    prov = None
+                if isinstance(prov, dict):
+                    raw_t = prov.get("target_ref")
+                    raw_c = prov.get("completion_ref")
+                    if isinstance(raw_t, str) and raw_t:
+                        prov_target_ref = raw_t
+                    if isinstance(raw_c, str) and raw_c:
+                        prov_completion_ref = raw_c
+            candidate_rows = []
+            if prov_target_ref is not None or prov_completion_ref is not None:
+                candidate_rows = connection.execute(
+                    text(
+                        "SELECT DISTINCT t.target_ref, m.manifest_ref, "
+                        "CASE WHEN c.commit_ref IS NOT NULL THEN 1 ELSE 0 END AS is_committed "
+                        "FROM rm_target_root_completion_manifests m "
+                        "JOIN rg_targets t ON t.target_ref = m.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "LEFT JOIN rg_target_commits c ON c.target_ref = t.target_ref "
+                        "WHERE g.quest_ref = :quest "
+                        "AND (:tref IS NULL OR t.target_ref = :tref) "
+                        "AND (:cref IS NULL OR m.completion_ref = :cref)"
+                    ),
+                    {"quest": quest_ref, "tref": prov_target_ref, "cref": prov_completion_ref},
+                ).all()
+            if not candidate_rows:
+                candidate_rows = connection.execute(
+                    text(
+                        "SELECT DISTINCT m.target_ref, m.manifest_ref, 1 AS is_committed "
+                        "FROM rg_experiment_asset_roles r "
+                        "JOIN rg_target_root_formal_entities l ON "
+                        "(r.subject_kind = 'variant_run' AND l.variant_run_ref = r.subject_ref) "
+                        "OR (r.subject_kind = 'evaluation_attempt' AND l.evaluation_attempt_ref = r.subject_ref) "
+                        "OR (r.subject_kind = 'target_commit' AND l.target_commit_ref = r.subject_ref) "
+                        "JOIN rg_target_root_measurements m USING (measurement_ref) "
+                        "JOIN rg_targets t ON t.target_ref = m.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "WHERE g.quest_ref = :quest AND r.version_ref = :version "
+                        "UNION "
+                        "SELECT DISTINCT u.target_ref, u.manifest_ref, 1 AS is_committed "
+                        "FROM rg_experiment_asset_roles r "
+                        "JOIN rg_target_root_unassessed_runs u ON u.variant_run_ref = r.subject_ref "
+                        "JOIN rg_targets t ON t.target_ref = u.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "WHERE r.subject_kind = 'variant_run' AND g.quest_ref = :quest AND r.version_ref = :version "
+                        "UNION "
+                        "SELECT DISTINCT c.target_ref, m.manifest_ref, 1 AS is_committed "
+                        "FROM rg_experiment_asset_roles r "
+                        "JOIN rg_target_commits c ON c.commit_ref = r.subject_ref "
+                        "JOIN rm_target_root_completion_manifests m ON m.target_ref = c.target_ref "
+                        "JOIN rg_targets t ON t.target_ref = c.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "WHERE r.subject_kind = 'target_commit' AND g.quest_ref = :quest AND r.version_ref = :version"
+                    ),
+                    {"quest": quest_ref, "version": version_ref},
+                ).all()
+            for row in candidate_rows:
+                if row.is_committed:
+                    transition = self.query_target_root_commit_transition(row.target_ref)
+                    if transition is None or row.manifest_ref != transition.canonical_terminal.asset_manifest_ref:
+                        continue
+                    manifest = self._target_root_manifest_reader.query(row.manifest_ref)
+                    if (
+                        manifest is not None
+                        and manifest.target_ref == row.target_ref
+                        and manifest.target_run_ref == transition.target_run_ref
+                        and receipt_proof(manifest.receipt, subject_ref=manifest.manifest_ref)
+                        == transition.canonical_terminal.rm_asset_receipt
+                        and any(entry.binding.version_ref == version_ref for entry in manifest.entries)
+                    ):
+                        return next(
+                            entry.binding
+                            for entry in manifest.entries
+                            if entry.binding.version_ref == version_ref
+                        )
+                elif allow_terminal_diagnostics:
+                    # Only admit published canonical terminal barrier/blocker manifests (never rejected or mid-flight drafts).
+                    rej_row = connection.execute(
+                        text(
+                            "SELECT 1 FROM rm_target_root_completion_manifests m "
+                            "JOIN ar_target_root_completions c ON c.completion_ref = m.completion_ref "
+                            "LEFT JOIN ar_target_root_completion_rejections r ON r.completion_ref = m.completion_ref "
+                            "WHERE m.manifest_ref = :mref "
+                            "AND (c.candidate_rejection_code IS NOT NULL OR r.completion_ref IS NOT NULL) LIMIT 1"
+                        ),
+                        {"mref": row.manifest_ref},
+                    ).first()
+                    if rej_row is not None:
+                        continue
+                    handoff_row = connection.execute(
+                        text(
+                            "SELECT handoff_json FROM ar_target_handoff_manifests "
+                            "WHERE target_ref = :tref LIMIT 1"
+                        ),
+                        {"tref": row.target_ref},
+                    ).first()
+                    if handoff_row is None:
+                        continue
+                    try:
+                        handoff_doc = json.loads(handoff_row.handoff_json)
+                    except (TypeError, ValueError):
+                        continue
+                    term_doc = handoff_doc.get("terminal") if isinstance(handoff_doc, dict) else None
+                    if not isinstance(term_doc, dict) or term_doc.get("asset_manifest_ref") != row.manifest_ref:
+                        continue
+                    manifest = self._target_root_manifest_reader.query(row.manifest_ref)
+                    if manifest is None or manifest.target_ref != row.target_ref:
+                        continue
+                    res_doc = getattr(manifest, "result_document", None)
+                    is_diag_terminal = bool(
+                        res_doc is not None
+                        and (
+                            getattr(res_doc, "is_semantic_barrier", False)
+                            or getattr(res_doc, "is_technical_blocker", False)
+                        )
                     )
+                    if not is_diag_terminal:
+                        continue
+                    for entry in manifest.entries:
+                        if entry.binding.version_ref == version_ref:
+                            return entry.binding
         raise OwnerConflict("asset_quest_scope_invalid")
 
     def verify_dataset_quest_scope(self, dataset_ref, *, quest_ref):

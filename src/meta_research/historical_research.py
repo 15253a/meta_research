@@ -76,7 +76,7 @@ def discover_question_cycles(graph, *, quest_ref, question_ref, offset=0, limit=
             stages.extend({"request_ref": row.request_ref, "stage": row.stage, "epoch": row.epoch,
                            "disposition": "requested", "content_state": "not_committed"} for row in requests)
             tc_rows = connection.execute(text(
-                "SELECT tc.commit_ref,tc.target_ref,tc.target_run_ref,tc.result_disposition "
+                "SELECT tc.commit_ref,tc.target_ref,tc.target_run_ref "
                 "FROM rg_target_commits tc JOIN rg_targets t ON t.target_ref=tc.target_ref "
                 "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
                 "WHERE g.cycle_ref=:cycle ORDER BY tc.committed_at,tc.commit_ref"
@@ -86,7 +86,6 @@ def discover_question_cycles(graph, *, quest_ref, question_ref, offset=0, limit=
                     "commit_ref": row.commit_ref,
                     "target_ref": row.target_ref,
                     "target_run_ref": row.target_run_ref,
-                    "result_disposition": row.result_disposition,
                     "reader": canonical_reader(
                         "research_graph.target_formal_results.read",
                         {"target_ref": row.target_ref},

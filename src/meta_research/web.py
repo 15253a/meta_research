@@ -3332,33 +3332,55 @@ def create_app(
             return payload
 
     @app.get("/api/v1/research-formal")
-    def read_research_formal(quest_ref: str,ref: str) -> dict[str,object]:
+    def read_research_formal(quest_ref: str, ref: str, offset: int = Query(default=0, ge=0), limit: int = Query(default=20, ge=1, le=100)) -> dict[str,object]:
         from meta_research.research_pagination import canonical_reader
+        _short = {
+            "implementation_asset": "implementation",
+            "checkpoint_artifact": "checkpoint",
+            "log_asset": "log",
+            "analysis_asset": "analysis",
+            "data_asset": "data",
+            "environment_asset": "environment",
+            "literature_asset": "literature",
+            "result_content": "result",
+        }
         graph=runtime.owners.research_graph
-        result=graph.query_formal_result_by_ref(ref,quest_ref=quest_ref)
+        result=graph.query_formal_result_by_ref(ref,quest_ref=quest_ref,offset=offset,limit=limit)
         if result is None:raise OwnerConflict("formal_result_quest_scope_invalid")
         items=[]
         sources = result.get("items") or [result]
+        seen_art: set[tuple[str, str, str | None]] = set()
         for entry_card in sources:
-            artifacts=(entry_card.get("implementation_artifacts",[])
-                       +entry_card.get("run_artifacts",[])
-                       +entry_card.get("evaluation_artifacts",[]))
+            artifacts=(entry_card.get("artifacts")
+                       or (entry_card.get("implementation_artifacts",[])
+                           +entry_card.get("run_artifacts",[])
+                           +entry_card.get("evaluation_artifacts",[])
+                           +entry_card.get("target_commit_artifacts",[])))
             for artifact in artifacts:
                 version=artifact.get("version_ref") or artifact.get("asset_version_ref")
-                if version:
-                    rel_path=artifact.get("declared_relative_path",artifact.get("relative_path",""))
-                    read_args: dict[str,object]={"source_ref":version,"version_ref":version}
-                    selection=artifact.get("selection")
-                    if isinstance(selection,dict) and "path" in selection:
-                        read_args["selection_path"]=selection["path"]
-                    items.append({
-                        "ref":artifact.get("role_ref") or f"{artifact.get('role','artifact')}:{version}:{rel_path}",
-                        "name":artifact.get("role","Research product"),
-                        "summary":rel_path,
-                        "reader":canonical_reader("research_memory.content.read",read_args),
-                        "details":artifact,
-                    })
-        return {"result":result,"items":items,"next_offset":None}
+                if not version:
+                    continue
+                role_short = _short.get(str(artifact.get("role", "")), str(artifact.get("role", "Research product")))
+                sel_path = artifact.get("selection_path")
+                if sel_path is None and isinstance(artifact.get("selection"), dict):
+                    sel_path = artifact["selection"].get("path")
+                dedup_key = (role_short, str(version), sel_path if isinstance(sel_path, str) else None)
+                if dedup_key in seen_art:
+                    continue
+                seen_art.add(dedup_key)
+                rel_path=artifact.get("declared_relative_path",artifact.get("relative_path",sel_path or ""))
+                read_args: dict[str,object]={"source_ref":version,"version_ref":version}
+                if isinstance(sel_path, str) and sel_path:
+                    read_args["selection_path"]=sel_path
+                items.append({
+                    "ref":artifact.get("role_ref") or f"{role_short}:{version}:{rel_path}",
+                    "name":role_short,
+                    "summary":rel_path,
+                    "selection_path":sel_path,
+                    "reader":canonical_reader("research_memory.content.read",read_args),
+                    "details":{**artifact,"role":role_short,"selection_path":sel_path},
+                })
+        return {"result":result,"items":items,"next_offset":result.get("next_offset")}
 
     @app.get("/api/v1/research-content")
     def read_research_content(request: Request,quest_ref: str,source_ref: str,version_ref: str | None = None,
@@ -3442,14 +3464,23 @@ def create_app(
             resolved_asset_ref = version_ref
         elif (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
             resolved = version_ref or source_ref
-            graph.verify_asset_quest_scope(resolved, quest_ref=quest_ref)
+            graph.verify_asset_quest_scope(resolved, quest_ref=quest_ref, allow_terminal_diagnostics=True)
             resolved_asset_ref = resolved
+        elif source_ref.startswith("literature_"):
+            lit = graph.query_literature(source_ref, quest_ref=quest_ref)
+            if lit is None:
+                raise HTTPException(status_code=409, detail={"code": "content_source_unbound"})
+            if version_ref is None or version_ref not in {b["version_ref"] for b in lit.get("asset_bindings", ())}:
+                raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
+            graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref, allow_terminal_diagnostics=True)
+            resolved_asset_ref = version_ref
+            selected_record = lit
         else:
             dataset = graph.query_dataset(source_ref, quest_ref=quest_ref)
             if dataset is not None:
                 if version_ref is None or version_ref not in {b["version_ref"] for b in dataset["asset_bindings"]}:
                     raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
-                graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
+                graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref, allow_terminal_diagnostics=True)
                 resolved_asset_ref = version_ref
                 selected_record = dataset
             else:
@@ -3457,7 +3488,7 @@ def create_app(
                 if env is not None:
                     if version_ref is None or version_ref not in {b["version_ref"] for b in env["asset_bindings"]}:
                         raise HTTPException(status_code=409, detail={"code": "content_version_unbound"})
-                    graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
+                    graph.verify_asset_quest_scope(version_ref, quest_ref=quest_ref, allow_terminal_diagnostics=True)
                     resolved_asset_ref = version_ref
                     selected_record = env
 

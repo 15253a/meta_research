@@ -1896,6 +1896,14 @@ class AgentRuntimeInterface(HumanRequestOwnerInterface, Protocol):
         manifest_ref: str,
     ) -> TargetRunHandoff: ...
 
+    def publish_target_root_agent_technical_blocker(
+        self,
+        *,
+        target_ref: str,
+        completion_ref: str,
+        manifest_ref: str,
+    ) -> TargetRunHandoff: ...
+
     def query_target_root_completion_handoff(
         self,
         *,
@@ -4821,6 +4829,101 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             )
         return persisted
 
+    def publish_target_root_agent_technical_blocker(
+        self,
+        *,
+        target_ref: str,
+        completion_ref: str,
+        manifest_ref: str,
+    ) -> TargetRunHandoff:
+        """Publish an AR/RM-verified Agent-origin TechnicalBlocker handoff."""
+        if any(
+            type(value) is not str
+            or not value
+            or value != value.strip()
+            or len(value.encode("utf-8")) > 128
+            for value in (target_ref, completion_ref, manifest_ref)
+        ):
+            raise OwnerConflict("target_root_technical_blocker_publication_invalid")
+        verified = _query_verified_root_semantic_barrier_material(
+            completion_reader=self._target_root_completion_reader,
+            manifest_verifier=self._target_completion_manifest_verifier,
+            target_ref=target_ref,
+            manifest_ref=manifest_ref,
+            completion_ref=completion_ref,
+            barrier_key="technical_blocker",
+            unavailable_code="target_root_technical_blocker_authority_unavailable",
+            invalid_code="target_root_technical_blocker_publication_authority_invalid",
+        )
+        with self._database.read() as connection:
+            _initial_handle, _candidate, _formal_plan, lifecycle_row = (
+                _load_target_root_lifecycle_records(
+                    connection,
+                    target_ref,
+                    error_code="target_root_technical_blocker_publication_authority_invalid",
+                )
+            )
+            if (
+                lifecycle_row.completion_ref != completion_ref
+                or lifecycle_row.cancel_ref is not None
+                or lifecycle_row.status not in {"finalizing", "completed"}
+            ):
+                raise OwnerConflict(
+                    "target_root_technical_blocker_publication_authority_invalid"
+                )
+        from meta_research.owners.common import short_ref_from_hash
+        from meta_research.target_run_runtime_contract import receipt_proof
+
+        blocker_ref = short_ref_from_hash(
+            "agent_blocker",
+            canonical_hash({
+                "target_ref": target_ref,
+                "completion_ref": completion_ref,
+                "manifest_ref": manifest_ref,
+            }),
+        )
+        blocker = TechnicalBlocker(
+            target_ref=target_ref,
+            target_run_ref=verified.handle.target_run_ref,
+            execution_attempt_ref=verified.handle.execution_attempt_ref,
+            execution_fence_ref=verified.handle.execution_fence_ref,
+            blocker_ref=blocker_ref,
+            blocker_receipt=receipt_proof(
+                verified.manifest.receipt,
+                subject_ref=verified.manifest.manifest_ref,
+            ),
+            reason=verified.reason,
+            recovery_ready=False,
+            bundle_decision_required=True,
+            origin="agent",
+            attempted_work=verified.attempted_work,
+            evidence_refs=verified.evidence_refs,
+            required_changes=verified.required_changes,
+            asset_manifest_ref=verified.manifest.manifest_ref,
+            asset_manifest_sha256=verified.manifest_sha256,
+        )
+        handoff = TargetRunHandoff(
+            handle_history=verified.handle_history,
+            code_review_preflights=(),
+            stop_decisions=(),
+            recovered_blockers=verified.recovered_blockers,
+            recovery_evidence_refs=verified.recovery_evidence_refs,
+            terminal=blocker,
+        )
+        idempotency_key = "target-root-agent-technical-blocker:" + canonical_hash({
+            "target_ref": target_ref,
+            "completion_ref": completion_ref,
+            "manifest_ref": manifest_ref,
+        })
+        notice = self.publish_target_run_handoff(handoff, idempotency_key=idempotency_key)
+        mark_completed = getattr(self._target_root_completion_reader, "mark_completed", None)
+        if callable(mark_completed):
+            mark_completed(target_ref=target_ref, completion_ref=completion_ref)
+        persisted = self.read_target_run_handoff(notice.handoff_manifest_ref)
+        if persisted != handoff:
+            raise OwnerConflict("target_root_technical_blocker_publication_integrity_invalid")
+        return persisted
+
     def query_target_root_completion_handoff(
         self,
         *,
@@ -4977,6 +5080,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             raise OwnerConflict("target_run_handoff_invalid") from error
         root_completion = _is_target_root_completion_terminal(handoff.terminal)
         root_semantic_barrier = _is_root_semantic_barrier_terminal(handoff.terminal)
+        root_agent_blocker = _is_root_agent_technical_blocker_terminal(handoff.terminal)
         root_interruption = is_target_root_interruption(handoff.terminal)
         goal_disposition = type(handoff.terminal) is GoalWorkDisposition
         verified_goal_history = None
@@ -4995,7 +5099,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     "target_root_cancel_publication_authority_invalid"
                 )
         terminal_blocker_verified = False
-        if type(handoff.terminal) is TechnicalBlocker and not root_interruption:
+        if type(handoff.terminal) is TechnicalBlocker and not root_interruption and not root_agent_blocker:
             verifier = self._target_run_harness_verifier
             try:
                 verified_blocker = (
@@ -5199,22 +5303,33 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 elif root_interruption:
                     context = _target_root_interruption_context(
                         connection, handoff, self._target_root_completion_reader)
-                elif root_semantic_barrier:
-                    barrier_terminal = cast(SemanticBarrier, handoff.terminal)
+                elif root_semantic_barrier or root_agent_blocker:
+                    barrier_terminal = handoff.terminal
+                    pub_invalid_code = (
+                        "target_root_technical_blocker_publication_authority_invalid"
+                        if root_agent_blocker
+                        else "target_root_semantic_barrier_publication_authority_invalid"
+                    )
+                    pub_unavailable_code = (
+                        "target_root_technical_blocker_authority_unavailable"
+                        if root_agent_blocker
+                        else "target_root_semantic_barrier_authority_unavailable"
+                    )
                     verified_barrier = _query_verified_root_semantic_barrier_material(
                         completion_reader=self._target_root_completion_reader,
                         manifest_verifier=self._target_completion_manifest_verifier,
                         target_ref=target_ref,
                         manifest_ref=cast(str, barrier_terminal.asset_manifest_ref),
                         expected_barrier=barrier_terminal,
-                        unavailable_code="target_root_semantic_barrier_authority_unavailable",
-                        invalid_code="target_root_semantic_barrier_publication_authority_invalid",
+                        barrier_key="technical_blocker" if root_agent_blocker else "semantic_barrier",
+                        unavailable_code=pub_unavailable_code,
+                        invalid_code=pub_invalid_code,
                     )
                     _initial_handle, candidate, formal_plan, lifecycle_row = (
                         _load_target_root_lifecycle_records(
                             connection,
                             target_ref,
-                            error_code="target_root_semantic_barrier_publication_authority_invalid",
+                            error_code=pub_invalid_code,
                         )
                     )
                     if (
@@ -5222,19 +5337,16 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         != verified_barrier.completion.completion_ref
                         or lifecycle_row.status != "finalizing"
                     ):
-                        raise OwnerConflict(
-                            "target_root_semantic_barrier_publication_authority_invalid"
-                        )
-                    try:
-                        validate_semantic_barrier(
-                            barrier_terminal,
-                            candidate=candidate,
-                            handle=verified_barrier.handle,
-                        )
-                    except (BundleProtocolError, TargetRunContractError) as error:
-                        raise OwnerConflict(
-                            "target_root_semantic_barrier_publication_authority_invalid"
-                        ) from error
+                        raise OwnerConflict(pub_invalid_code)
+                    if root_semantic_barrier:
+                        try:
+                            validate_semantic_barrier(
+                                cast(SemanticBarrier, barrier_terminal),
+                                candidate=candidate,
+                                handle=verified_barrier.handle,
+                            )
+                        except (BundleProtocolError, TargetRunContractError) as error:
+                            raise OwnerConflict(pub_invalid_code) from error
                     frontier, request = (
                         _target_frontier_and_request_for_local_write(
                             connection,
@@ -5336,7 +5448,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     )
                 if context.frontier is not None and context.frontier.state != "running":
                     raise OwnerConflict("target_run_terminal")
-                if (not root_completion) and (not root_semantic_barrier) and (not goal_disposition) and bool(
+                if (not root_completion) and (not root_semantic_barrier) and (not root_agent_blocker) and (not goal_disposition) and bool(
                     context.monitor.snapshot_required
                 ) and not (
                     terminal_blocker_verified
@@ -5408,7 +5520,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                             "target_run_handoff_target_commit_invalid"
                         )
                     measurement_transition_verified = True
-                if not root_completion and not root_semantic_barrier and not goal_disposition and not root_interruption:
+                if not root_completion and not root_semantic_barrier and not root_agent_blocker and not goal_disposition and not root_interruption:
                     _validate_persisted_target_terminal(
                         handoff,
                         candidate=context.candidate,
@@ -5549,13 +5661,15 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                                 if root_completion
                                 else "root-semantic-barrier"
                                 if root_semantic_barrier
+                                else "root-agent-technical-blocker"
+                                if root_agent_blocker
                                 else "goal-work-disposition"
                                 if goal_disposition or root_interruption
                                 else context.candidate.implementation_revision_ref
                             ),
                             expected_initial_code_changed=(
                                 False
-                                if root_completion or root_semantic_barrier or goal_disposition or root_interruption
+                                if root_completion or root_semantic_barrier or root_agent_blocker or goal_disposition or root_interruption
                                 else context.candidate.code_changed
                             ),
                             semantic_barrier_fact_ref=semantic_fact_ref,
@@ -5687,7 +5801,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                             "target_commit_ref": terminal_fact_ref,
                         },
                     )
-                elif root_semantic_barrier:
+                elif root_semantic_barrier or root_agent_blocker:
                     completion_ref = verified_barrier.completion.completion_ref
                     lifecycle_update = connection.execute(
                         text(
@@ -5704,16 +5818,26 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     )
                     if lifecycle_update.rowcount != 1:
                         raise OwnerConflict(
-                            "target_root_semantic_barrier_publication_stale"
+                            "target_root_technical_blocker_publication_stale"
+                            if root_agent_blocker
+                            else "target_root_semantic_barrier_publication_stale"
                         )
                     self._feed.record(
                         connection,
-                        "agent_runtime.target_root_semantic_barrier_published",
+                        (
+                            "agent_runtime.target_root_agent_technical_blocker_published"
+                            if root_agent_blocker
+                            else "agent_runtime.target_root_semantic_barrier_published"
+                        ),
                         {
                             "target_ref": target_ref,
                             "completion_ref": completion_ref,
                             "manifest_ref": handoff.terminal.asset_manifest_ref,
-                            "semantic_barrier_fact_ref": semantic_fact_ref,
+                            **(
+                                {"blocker_ref": handoff.terminal.blocker_ref}
+                                if root_agent_blocker
+                                else {"semantic_barrier_fact_ref": semantic_fact_ref}
+                            ),
                         },
                     )
                 elif root_interruption:
@@ -6291,7 +6415,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 handoff=handoff,
             )
             return
-        if _is_root_semantic_barrier_terminal(handoff.terminal):
+        if _is_root_semantic_barrier_terminal(handoff.terminal) or _is_root_agent_technical_blocker_terminal(handoff.terminal):
             self._verify_target_root_semantic_barrier_handoff_readback(
                 connection,
                 row=row,
@@ -6739,33 +6863,47 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
         """Re-read root completion, RM manifest, terminal frontier, and inbox."""
 
         try:
+            is_agent_blocker = _is_root_agent_technical_blocker_terminal(handoff.terminal)
+            rb_invalid_code = (
+                "target_root_technical_blocker_publication_integrity_invalid"
+                if is_agent_blocker
+                else "target_root_semantic_barrier_publication_integrity_invalid"
+            )
+            rb_unavailable_code = (
+                "target_root_technical_blocker_authority_unavailable"
+                if is_agent_blocker
+                else "target_root_semantic_barrier_authority_unavailable"
+            )
             if not handoff.handle_history:
-                raise OwnerConflict(
-                    "target_root_semantic_barrier_publication_integrity_invalid"
-                )
+                raise OwnerConflict(rb_invalid_code)
             handle = handoff.handle_history[-1]
             target_ref = handle.target_ref
-            terminal = cast(SemanticBarrier, handoff.terminal)
+            terminal = handoff.terminal
             verified = _query_verified_root_semantic_barrier_material(
                 completion_reader=self._target_root_completion_reader,
                 manifest_verifier=self._target_completion_manifest_verifier,
                 target_ref=target_ref,
                 manifest_ref=cast(str, terminal.asset_manifest_ref),
                 expected_barrier=terminal,
-                unavailable_code="target_root_semantic_barrier_authority_unavailable",
-                invalid_code="target_root_semantic_barrier_publication_integrity_invalid",
+                barrier_key="technical_blocker" if is_agent_blocker else "semantic_barrier",
+                unavailable_code=rb_unavailable_code,
+                invalid_code=rb_invalid_code,
             )
             initial_handle, candidate, _formal_plan, lifecycle_row = (
                 _load_target_root_lifecycle_records(
                     connection,
                     target_ref,
-                    error_code="target_root_semantic_barrier_publication_integrity_invalid",
+                    error_code=rb_invalid_code,
                 )
             )
-            validate_semantic_barrier(
-                terminal,
-                candidate=candidate,
-                handle=verified.handle,
+            if not is_agent_blocker:
+                validate_semantic_barrier(
+                    cast(SemanticBarrier, terminal),
+                    candidate=candidate,
+                    handle=verified.handle,
+                )
+            expected_fact_ref = (
+                terminal.blocker_ref if is_agent_blocker else row.semantic_barrier_fact_ref
             )
             frontier, request = _target_frontier_and_request_for_local_write(
                 connection,
@@ -6811,25 +6949,23 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 or lifecycle_row.completion_ref
                 != verified.completion.completion_ref
                 or row.target_ref != target_ref
-                or row.semantic_barrier_fact_ref is None
+                or (row.semantic_barrier_fact_ref is not None if is_agent_blocker else row.semantic_barrier_fact_ref is None)
                 or frontier.state != "terminal"
                 or frontier.current_handle != handle
-                or frontier.terminal_fact_ref != row.semantic_barrier_fact_ref
+                or frontier.terminal_fact_ref != expected_fact_ref
                 or notice is None
                 or notice.target_ref != target_ref
                 or notice.target_run_ref != handle.target_run_ref
                 or notice.execution_attempt_ref != handle.execution_attempt_ref
                 or notice.execution_fence_ref != handle.execution_fence_ref
-                or notice.terminal_fact_ref != row.semantic_barrier_fact_ref
+                or notice.terminal_fact_ref != expected_fact_ref
                 or notice.handoff_manifest_ref != row.manifest_ref
                 or notice.handoff_manifest_sha256 != row.handoff_hash
                 or inbox_row is None
                 or type(inbox_row.sequence) is not int
                 or inbox_row.sequence < 1
             ):
-                raise OwnerConflict(
-                    "target_root_semantic_barrier_publication_integrity_invalid"
-                )
+                raise OwnerConflict(rb_invalid_code)
             validate_target_run_handoff_notice(
                 handoff,
                 notice,
@@ -6841,9 +6977,11 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                     request.target_spec_acceptance_receipt
                 ),
                 expected_review_scopes=(),
-                expected_initial_implementation_revision_ref="root-semantic-barrier",
+                expected_initial_implementation_revision_ref=(
+                    "root-agent-technical-blocker" if is_agent_blocker else "root-semantic-barrier"
+                ),
                 expected_initial_code_changed=False,
-                semantic_barrier_fact_ref=row.semantic_barrier_fact_ref,
+                semantic_barrier_fact_ref=None if is_agent_blocker else row.semantic_barrier_fact_ref,
             )
         except OwnerConflict:
             raise
@@ -27289,6 +27427,7 @@ def _bundle_report_target_evidence(
             continue
         root_completion = _is_target_root_completion_terminal(handoff.terminal)
         root_semantic_barrier = _is_root_semantic_barrier_terminal(handoff.terminal)
+        root_agent_blocker = _is_root_agent_technical_blocker_terminal(handoff.terminal)
         root_interruption = is_target_root_interruption(handoff.terminal)
         if root_interruption:
             context = _target_root_interruption_context(
@@ -27298,14 +27437,15 @@ def _bundle_report_target_evidence(
             ), {"target": target_ref}).scalar_one()
             if status != "failed":
                 raise OwnerConflict("bundle_report_handoff_invalid")
-        elif root_semantic_barrier:
-            barrier = cast(SemanticBarrier, handoff.terminal)
+        elif root_semantic_barrier or root_agent_blocker:
+            barrier = handoff.terminal
             verified_barrier = _query_verified_root_semantic_barrier_material(
                 completion_reader=target_root_completion_reader,
                 manifest_verifier=target_completion_manifest_verifier,
                 target_ref=target_ref,
                 manifest_ref=cast(str, barrier.asset_manifest_ref),
                 expected_barrier=barrier,
+                barrier_key="technical_blocker" if root_agent_blocker else "semantic_barrier",
                 unavailable_code="bundle_report_replan_evidence_verifier_unavailable",
                 invalid_code="bundle_report_handoff_invalid",
             )
@@ -27331,7 +27471,7 @@ def _bundle_report_target_evidence(
                 or lifecycle_row.completion_ref
                 != verified_barrier.completion.completion_ref
                 or lifecycle_row.status not in {"finalizing", "completed"}
-                or manifest_row.semantic_barrier_fact_ref is None
+                or (manifest_row.semantic_barrier_fact_ref is not None if root_agent_blocker else manifest_row.semantic_barrier_fact_ref is None)
             ):
                 raise OwnerConflict("bundle_report_handoff_invalid")
             context = SimpleNamespace(
@@ -27523,20 +27663,22 @@ def _bundle_report_target_evidence(
                     if root_completion
                     else "root-semantic-barrier"
                     if root_semantic_barrier
+                    else "root-agent-technical-blocker"
+                    if root_agent_blocker
                     else "goal-work-disposition"
                     if goal_disposition or root_interruption
                     else context.candidate.implementation_revision_ref
                 ),
                 expected_initial_code_changed=(
                     False
-                    if root_semantic_barrier or goal_disposition or root_interruption
+                    if root_semantic_barrier or root_agent_blocker or goal_disposition or root_interruption
                     else context.candidate.code_changed
                 ),
-                semantic_barrier_fact_ref=manifest_row.semantic_barrier_fact_ref,
+                semantic_barrier_fact_ref=None if root_agent_blocker else manifest_row.semantic_barrier_fact_ref,
             )
         except (BundleProtocolError, TargetRunContractError, TypeError, ValueError) as error:
             raise OwnerConflict("bundle_report_handoff_invalid") from error
-        if not root_completion and not goal_disposition and not root_interruption:
+        if not root_completion and not root_agent_blocker and not goal_disposition and not root_interruption:
             _validate_persisted_target_terminal(
                 handoff,
                 candidate=context.candidate,
@@ -29331,6 +29473,14 @@ def _is_root_semantic_barrier_terminal(terminal: object) -> bool:
     )
 
 
+def _is_root_agent_technical_blocker_terminal(terminal: object) -> bool:
+    return (
+        type(terminal) is TechnicalBlocker
+        and getattr(terminal, "origin", "system") == "agent"
+        and terminal.asset_manifest_ref is not None
+    )
+
+
 def _load_target_root_lifecycle_records(
     connection,
     target_ref: str,
@@ -29374,7 +29524,8 @@ def _query_verified_root_semantic_barrier_material(
     target_ref: str,
     manifest_ref: str,
     completion_ref: str | None = None,
-    expected_barrier: SemanticBarrier | None = None,
+    expected_barrier: SemanticBarrier | TechnicalBlocker | None = None,
+    barrier_key: str = "semantic_barrier",
     unavailable_code: str,
     invalid_code: str,
 ):
@@ -29470,7 +29621,7 @@ def _query_verified_root_semantic_barrier_material(
     result_document = getattr(manifest, "result_document", None)
     as_dict = getattr(result_document, "as_dict", None)
     doc = as_dict() if callable(as_dict) else None
-    sb = doc.get("semantic_barrier") if isinstance(doc, dict) else None
+    sb = doc.get(barrier_key) if isinstance(doc, dict) else None
     if not isinstance(sb, dict):
         raise OwnerConflict(invalid_code)
     reason = sb.get("reason")
@@ -29496,7 +29647,23 @@ def _query_verified_root_semantic_barrier_material(
     evidence_refs = tuple(raw_evidence)
     required_changes = tuple(raw_required_changes)
     if expected_barrier is not None:
-        if (
+        if barrier_key == "technical_blocker":
+            if (
+                type(expected_barrier) is not TechnicalBlocker
+                or getattr(expected_barrier, "origin", "system") != "agent"
+                or expected_barrier.target_ref != target_ref
+                or expected_barrier.target_run_ref != handle.target_run_ref
+                or expected_barrier.execution_attempt_ref != handle.execution_attempt_ref
+                or expected_barrier.execution_fence_ref != handle.execution_fence_ref
+                or expected_barrier.reason != reason
+                or expected_barrier.attempted_work != attempted_work
+                or expected_barrier.evidence_refs != evidence_refs
+                or expected_barrier.required_changes != required_changes
+                or expected_barrier.asset_manifest_ref != manifest_ref
+                or expected_barrier.asset_manifest_sha256 != manifest_sha256
+            ):
+                raise OwnerConflict(invalid_code)
+        elif (
             type(expected_barrier) is not SemanticBarrier
             or expected_barrier.target_ref != target_ref
             or expected_barrier.target_run_ref != handle.target_run_ref
@@ -30272,10 +30439,15 @@ def _target_terminal_notice_values(
             (),
         )
     if type(terminal) is TechnicalBlocker:
+        compact_reason = (
+            compact_notice_reason(terminal.reason)
+            if terminal.asset_manifest_ref is not None
+            else terminal.reason
+        )
         return (
             "coordination_required",
             terminal.blocker_ref,
-            terminal.reason,
+            compact_reason,
             terminal.pending_obligation_refs,
         )
     if type(terminal) is SemanticBarrier and semantic_barrier_fact_ref is not None:

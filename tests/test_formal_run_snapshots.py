@@ -26,18 +26,25 @@ def _scenario(tmp_path, mutate=lambda doc: None, *, runtime=None, ready=None):
         artifact = workspace / f'outputs/data/run{index+1}.txt'
         artifact.parent.mkdir(exist_ok=True)
         artifact.write_bytes(output)
-    metrics = json.loads((workspace / 'outputs/result.json').read_text())
+    base_doc = json.loads((workspace / 'outputs/result.json').read_text())
     evaluator=workspace/'implementation/v2/evaluate.py'
     evaluator.write_text('from pathlib import Path\nimport json\na=int(Path("outputs/data/run1.txt").read_text())\nb=int(Path("outputs/data/run2.txt").read_text())\nprint(json.dumps({"metric:effect":b-a}))\n')
-    metrics['metrics']=json.loads(subprocess.check_output([sys.executable,str(evaluator)],cwd=workspace))
-    doc = {**metrics, 'formal_runs': [
-        {'run_key': 'first', 'implementation_paths': ['implementation/v1'],
-         'checkpoint_paths': [], 'artifact_paths': ['outputs/data/run1.txt'], 'evaluations': []},
-        {'run_key': 'second', 'implementation_paths': ['implementation/v2'],
-         'local_inputs': [{'producer_run_key': 'first', 'artifact_path': 'outputs/data/run1.txt'}],
-         'checkpoint_paths': [], 'artifact_paths': ['outputs/data/run2.txt'],
-         'evaluations': [{'attempt_key': 'check', 'metrics': metrics['metrics']}]},
-    ]}
+    eval_metrics=json.loads(subprocess.check_output([sys.executable,str(evaluator)],cwd=workspace))
+    doc = {
+        'baseline': base_doc['baseline'],
+        'runs': [
+            {'run_key': 'first', 'status': 'executed', 'summary': 'Squared 6',
+             'implementation_paths': ['implementation/v1'],
+             'checkpoint_paths': [], 'artifact_paths': ['outputs/data/run1.txt'], 'evaluations': []},
+            {'run_key': 'second', 'status': 'executed', 'summary': 'Squared 13',
+             'implementation_paths': ['implementation/v2'],
+             'local_inputs': [{'producer_run_key': 'first', 'artifact_path': 'outputs/data/run1.txt'}],
+             'checkpoint_paths': [], 'artifact_paths': ['outputs/data/run2.txt'],
+             'evaluations': [{'status': 'executed', 'metrics': eval_metrics}]},
+        ],
+        'retained_artifacts': base_doc.get('retained_artifacts', []),
+        'notes': base_doc.get('notes', 'Squared 6 and 13.'),
+    }
     mutate(doc)
     (workspace / 'outputs/result.json').write_text(canonical_json(doc))
     workspace_ref, _ = runtime.target_run_authorities.agent_runtime.resolve_target_workspace(
@@ -80,34 +87,26 @@ def test_two_real_snapshots_and_local_input_are_frozen_and_readable(tmp_path):
         runtime.close()
 
 
-@pytest.mark.parametrize('case, code', [('revision','implementation_revision_mismatch'),
-    ('second_revision','implementation_revision_mismatch'),
-    ('cycle','local_input_order_invalid'), ('unowned','local_input_ownership_invalid')])
-def test_false_run_bindings_are_rejected_after_real_freezing(tmp_path, case, code):
+@pytest.mark.parametrize('case, expected_code, expected_path', [
+    ('revision', 'input.invalid', 'runs[0].implementation_revision_ref'),
+    ('second_revision', 'input.invalid', 'runs[1].implementation_revision_ref'),
+    ('cycle', 'reference.invalid', 'runs[0].local_inputs[0]'),
+    ('unowned', 'reference.invalid', 'runs[1].local_inputs[0]'),
+])
+def test_false_run_bindings_are_rejected_before_freezing(tmp_path, case, expected_code, expected_path):
     def mutate(doc):
-        if case == 'revision': doc['formal_runs'][0]['implementation_revision_ref'] = 'invented'
-        elif case == 'second_revision': doc['formal_runs'][1]['implementation_revision_ref'] = '\x01' * 1024
-        elif case == 'cycle': doc['formal_runs'][0]['local_inputs'] = [
+        if case == 'revision': doc['runs'][0]['implementation_revision_ref'] = 'invented'
+        elif case == 'second_revision': doc['runs'][1]['implementation_revision_ref'] = '\x01' * 1024
+        elif case == 'cycle': doc['runs'][0]['local_inputs'] = [
             {'producer_run_key': 'second', 'artifact_path': 'outputs/data/run2.txt'}]
-        else: doc['formal_runs'][1]['local_inputs'][0]['artifact_path'] = 'outputs/data/run2.txt'
+        else: doc['runs'][1]['local_inputs'][0]['artifact_path'] = 'outputs/data/run2.txt'
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path, mutate)
     try:
-        frozen = finalizer.finalize(handle=handle, evidence=evidence)
-        manifest = memory.query(frozen.manifest_ref)
-        rejected = runtime.owners.research_graph.accept_target_commit_from_root_completion(
-            completion=lifecycle.query_completion(handle.target_ref), manifest=manifest,
-            result_document=manifest.result_document, idempotency_key='false-run-binding')
-        assert rejected.issuer == 'research_graph'
-        assert code in rejected.code
-        if case in {'revision', 'second_revision'}:
-            from meta_research.formal_run_bindings import implementation_binding, manifest_selection_entries
-            index = 0 if case == 'revision' else 1
-            run = manifest.result_document.as_dict()['formal_runs'][index]
-            revision, _ = implementation_binding(manifest_selection_entries(manifest), run['implementation_paths'])
-            assert f'$.formal_runs[{index}].implementation_revision_ref' in rejected.feedback
-            assert ('"invented"' if index == 0 else '1024 characters') in rejected.feedback
-            assert revision in rejected.feedback and 'optional' in rejected.feedback
-            assert len(rejected.feedback) <= 4096
+        rejected = finalizer.finalize(handle=handle, evidence=evidence)
+        assert rejected.status == 'revision_required'
+        assert rejected.pending_code == expected_code
+        assert rejected.manifest_ref is None
+        assert expected_path in (rejected.rejection_feedback or '')
         with runtime._database.read() as connection:
             assert connection.execute(text('SELECT COUNT(*) FROM rg_variant_runs')).scalar_one() == 0
     finally:

@@ -1150,16 +1150,17 @@ def test_c1_target_outcome_card_committed_exact_metrics_neutral_label_and_budget
 
     def mutate(doc: dict[str, object]) -> None:
         doc["notes"] = "Run r1 outperforms baseline on AUR with lower ECE."
-        doc["summary"] = "Multi-run evaluation completed cleanly."
-        doc["formal_runs"] = [
+        doc["runs"] = [
             {
                 "run_key": "spectral-norm-resnet",
+                "status": "executed",
+                "summary": "Multi-run evaluation completed cleanly.",
                 "implementation_paths": ["implementation/v1"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run1.txt", "outputs/analysis/research-note.md"],
                 "evaluations": [
                     {
-                        "attempt_key": "primary",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4998},
                         "summary": "Held-out fold 1",
                         "verdict": "improved",
@@ -1168,12 +1169,14 @@ def test_c1_target_outcome_card_committed_exact_metrics_neutral_label_and_budget
             },
             {
                 "run_key": "baseline-mlp",
+                "status": "executed",
+                "summary": "Baseline MLP evaluation.",
                 "implementation_paths": ["implementation/v2"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run2.txt"],
                 "evaluations": [
                     {
-                        "attempt_key": "primary",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.41},
                         "summary": "Held-out fold 2",
                         "verdict": "baseline_verified",
@@ -1181,13 +1184,15 @@ def test_c1_target_outcome_card_committed_exact_metrics_neutral_label_and_budget
                 ],
             },
         ]
-        doc["dataset_candidates"] = [
-            {
-                "name": "Clean EEG v2",
-                "artifact_path": "outputs/data/run1.txt",
-                "purpose": "Cleaned epochs",
-            }
-        ]
+        doc["candidates"] = {
+            "datasets": [
+                {
+                    "path": "outputs/data/run1.txt",
+                    "summary": "Cleaned epochs",
+                    "semantic_key": "dataset:clean-eeg-v2",
+                }
+            ]
+        }
 
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path / "card-real", mutate)
     try:
@@ -1612,12 +1617,12 @@ def test_d2_persisted_auth_declined_and_unbounded_blocked_runs_card_projection(t
 
         # P1-14: 1 executed run (with 1 blocked evaluation) + 25 blocked runs -> runs_total == 26, runs_truncated == True
         blocked_doc = {
-            "formal_runs": [
+            "runs": [
                 {
                     "run_key": "primary",
                     "status": "executed",
                     "evaluations": [
-                        {"attempt_key": "blocked_eval", "status": "blocked", "reason": "Missing GPU memory"}
+                        {"status": "blocked", "reason": "Missing GPU memory"}
                     ],
                 },
                 *[
@@ -1630,7 +1635,6 @@ def test_d2_persisted_auth_declined_and_unbounded_blocked_runs_card_projection(t
             commit_ref=new_ref("target_commit"),
             target_ref="target_many_blocked",
             evaluation_attempt_ref=None,
-            result_disposition="confirmed",
             closure={
                 "formal_metric": {"metrics": {"AUR": 0.45}},
                 "result_content": {"content": blocked_doc},
@@ -1648,7 +1652,7 @@ def test_d2_persisted_auth_declined_and_unbounded_blocked_runs_card_projection(t
         assert len(many_card["runs"]) == 25
         # Blocked evaluation on executed run 'primary' was attached, NOT dropped!
         primary_evals = many_card["runs"][0]["evaluations"]
-        assert any(ev.get("attempt_key") == "blocked_eval" and ev.get("status") == "not_executed" for ev in primary_evals)
+        assert any(ev.get("attempt_key") == "eval_0" and ev.get("status") == "not_executed" for ev in primary_evals)
     finally:
         runtime.close()
 

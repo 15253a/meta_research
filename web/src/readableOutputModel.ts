@@ -298,8 +298,8 @@ export function publicMessageContent(text: string): {
   if (Array.isArray(value.work_briefs) && value.work_briefs.length > 0) {
     parts.push(`包含 ${value.work_briefs.length} 项工作任务设计。`);
   }
-  if (Array.isArray(value.formal_runs) && value.formal_runs.length > 0) {
-    parts.push(`记录了 ${value.formal_runs.length} 组正式运行结果。`);
+  if (Array.isArray(value.runs) && value.runs.length > 0) {
+    parts.push(`记录了 ${value.runs.length} 组运行结果。`);
   }
   return { body: parts.length ? parts.join(" ") : null, action, structured: true };
 }
