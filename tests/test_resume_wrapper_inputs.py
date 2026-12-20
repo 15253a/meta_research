@@ -39,12 +39,20 @@ def test_shared_wrapper_sends_changes_once_and_keeps_sealed_input(tmp_path, monk
         work, quest_ref="quest:1", cycle_ref="cycle:1"), "a" * 64)
     runtime = {"quest_ref": "quest:1", "revision": "revision:a", "text": "CONDITIONS_A " * 500,
                "research_time": {"remaining_seconds": 500, "observed_at": 1, "budget_policy": "advisory"}}
-    directories = [{"workspace_ref": "workspace:own", "directory": str(work), "access": "read_write"},
-                   {"workspace_ref": "workspace:prior", "directory": "/research/prior", "access": "read"}]
+    directories = [
+        {"workspace_ref": "workspace:own", "root_kind": "idea", "cycle_ref": "cycle:1", "directory": str(work), "access": "read_write"},
+        {"workspace_ref": "workspace:prior", "root_kind": "idea", "cycle_ref": "cycle:0", "directory": "/research/prior", "access": "read"},
+    ]
     monkeypatch.setattr("meta_research.idea_skill.render_runtime_conditions",
         lambda *args, **kwargs: "Fixed runtime instructions\n" + canonical_json(runtime))
-    adapter._workspaces = SimpleNamespace(native_directory_prompt=lambda location:
-        "\n\nFixed directory instructions. Work directories: " + canonical_json(directories))
+    adapter._workspaces = SimpleNamespace(
+        current_delivery_scope=lambda location: {
+            "work_directories": [dict(item) for item in directories],
+            "mounted_materials": [],
+            "mounted_materials_query_revision": None,
+            "is_cycle": True,
+        }
+    )
     order = []
     adapter._human_guidance_authority = SimpleNamespace(root_input_order=lambda scope: tuple(reversed(order)))
     session = None
@@ -62,14 +70,14 @@ def test_shared_wrapper_sends_changes_once_and_keeps_sealed_input(tmp_path, monk
     initial = invoke("initial", first=True)
     unchanged = invoke("unchanged")
     assert "CONDITIONS_A " * 500 in initial
-    assert "Fixed directory instructions" in initial
+    assert "Use native file or shell tools in these work directories." in initial
     assert "CONDITIONS_A" not in unchanged and "/research/prior" not in unchanged
     assert "remaining_seconds" in unchanged
     runtime.update(revision="revision:b", text="CONDITIONS_B " * 500)
     directories.pop()
     changed = invoke("changed")
     assert "CONDITIONS_B " * 500 in changed
-    assert '"removed_workspace_refs":["workspace:prior"]' in changed
+    assert '"mode":"delta"' in changed and '"removed":["workspace:prior"]' in changed
     assert "CONDITIONS_B" not in invoke("after-change")
     runtime.update(revision="revision:a", text="CONDITIONS_A " * 500)
     assert "CONDITIONS_A " * 500 in invoke("reverted")

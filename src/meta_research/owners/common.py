@@ -976,6 +976,22 @@ def deterministic_short_ref(
     return short_ref_from_hash(prefix, canonical_hash(value), width=width)
 
 
+def is_safe_workspace_dirname(name: object) -> bool:
+    """Minimal path-safety guard for single-segment workspace directory names."""
+    from pathlib import Path
+
+    return (
+        isinstance(name, str)
+        and 1 <= len(name) <= 96
+        and name != "."
+        and ".." not in name
+        and "/" not in name
+        and "\\" not in name
+        and "\x00" not in name
+        and Path(name).name == name
+    )
+
+
 def new_ref(prefix: str) -> str:
     return f"{prefix}_{random_base36(SHORT_REF_SUFFIX_LEN)}"
 

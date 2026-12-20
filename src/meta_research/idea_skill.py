@@ -4,6 +4,7 @@ from meta_research.sealed_provider_operations import (
     ProviderOperationUnavailable as IdeaSkillUnavailable,
     ProviderTransportLimits,
     _fsync_directory,
+    inspect_stage_delivered_scope,
     operation_transport_limits as _operation_transport_limits,
     hard_ceiling_checkpoint as _provider_hard_ceiling_checkpoint,
     _provider_hard_ceiling_error,
@@ -70,6 +71,13 @@ from typing import Callable, Protocol, cast
 
 from meta_research.system_prompt import read_output_language
 from meta_research.runtime_binding_compatibility import idea_bindings_compatible
+from meta_research.delivery_scope import (
+    PENDING_DELIVERED_SCOPE_FILENAME,
+    build_delivered_scope_snapshot,
+    render_continuation_scope_prompt,
+    render_initial_scope_prompt,
+    strip_scope_lines,
+)
 from meta_research.runtime_conditions import (
     compose_runtime_prompt, render_runtime_conditions, split_runtime_prompt, selected_stage_model,
     resume_runtime_conditions,
@@ -2795,20 +2803,75 @@ class CodexIdeaSkillAdapter:
             return tuple(text for _, text in sorted(ranked)), True
         return tuple(text for _, _, text in inputs), False
 
+    def _turn_conditions_and_scope(
+        self,
+        runner,
+        run_ref,
+        workspace_binding,
+        *,
+        native_session_ref=None,
+        exclude_directory=None,
+        extra_runtime_conditions=None,
+    ) -> tuple[str, dict[str, object] | None]:
+        time_conditions = (
+            getattr(runner, "runtime_conditions", None)
+            or extra_runtime_conditions
+            or render_runtime_conditions(self._workspace, run_ref=run_ref)
+        )
+        if native_session_ref is not None:
+            prior, ordered = self._prior_native_inputs(
+                native_session_ref,
+                run_ref=run_ref,
+                root_session_ref=workspace_binding.location.root_session_ref if workspace_binding else None,
+                exclude_directory=exclude_directory,
+            )
+            time_conditions = resume_runtime_conditions(
+                time_conditions,
+                tuple(
+                    cleaned
+                    for text in prior
+                    if (cleaned := strip_scope_lines(split_runtime_prompt(text)[0]))
+                ),
+                ordered=ordered,
+            )
+        scope_text = ""
+        delivered_scope: dict[str, object] | None = None
+        if workspace_binding is not None and workspace_binding.location.cycle_ref and self._workspaces is not None:
+            current_scope = self._workspaces.current_delivery_scope(workspace_binding.location)
+            if native_session_ref is None:
+                scope_text = render_initial_scope_prompt(current_scope, is_cycle=True)
+                delivered_scope = build_delivered_scope_snapshot(
+                    current_scope, sequence=1, acknowledged_dirty_invocations=()
+                )
+            else:
+                _, key = self._transport_key()
+                baseline_scope, is_dirty, dirty_invocations, next_seq = inspect_stage_delivered_scope(
+                    self._workspace,
+                    native_session_ref,
+                    key=key,
+                    exclude_directory=exclude_directory,
+                )
+                scope_text = render_continuation_scope_prompt(
+                    current_scope, baseline_scope=baseline_scope, dirty=is_dirty
+                )
+                delivered_scope = build_delivered_scope_snapshot(
+                    current_scope,
+                    sequence=next_seq,
+                    acknowledged_dirty_invocations=dirty_invocations,
+                )
+        combined = "\n".join(part for part in (time_conditions, scope_text) if part)
+        return combined, delivered_scope
+
     def _turn_conditions(self, runner, run_ref, workspace_binding, *, native_session_ref=None,
                          exclude_directory=None, extra_runtime_conditions=None):
-        conditions = (getattr(runner, "runtime_conditions", None)
-                      or extra_runtime_conditions
-                      or render_runtime_conditions(self._workspace, run_ref=run_ref))
-        if workspace_binding is not None and workspace_binding.location.cycle_ref and self._workspaces is not None:
-            conditions += self._workspaces.native_directory_prompt(workspace_binding.location)
-        if native_session_ref is not None:
-            prior, ordered = self._prior_native_inputs(native_session_ref, run_ref=run_ref,
-                root_session_ref=workspace_binding.location.root_session_ref if workspace_binding else None,
-                exclude_directory=exclude_directory)
-            conditions = resume_runtime_conditions(conditions,
-                tuple(value for text in prior if (value := split_runtime_prompt(text)[0])), ordered=ordered)
-        return conditions
+        return self._turn_conditions_and_scope(
+            runner,
+            run_ref,
+            workspace_binding,
+            native_session_ref=native_session_ref,
+            exclude_directory=exclude_directory,
+            extra_runtime_conditions=extra_runtime_conditions,
+        )[0]
 
     def _invoke(
         self,
@@ -3047,6 +3110,7 @@ class CodexIdeaSkillAdapter:
         runner = self._runner if invocation_runner is None else invocation_runner
         directory.mkdir(parents=True, exist_ok=True)
         invocation_path = directory / "invocation.json"
+        delivered_scope: dict[str, object] | None = None
         if invocation_path.exists():
             try:
                 persisted_prompt = _read_spool_text(
@@ -3087,11 +3151,15 @@ class CodexIdeaSkillAdapter:
             prompt = persisted_prompt
         else:
             model_ref = selected_stage_model(self._workspace, self._root_agent_kind, run_ref=run_ref, default=self._model_ref)
-            prompt = compose_runtime_prompt(
-                prompt, self._turn_conditions(invocation_runner, run_ref, workspace_binding,
-                    native_session_ref=native_session_ref, exclude_directory=directory,
-                    extra_runtime_conditions=extra_runtime_conditions)
+            turn_conditions, delivered_scope = self._turn_conditions_and_scope(
+                invocation_runner,
+                run_ref,
+                workspace_binding,
+                native_session_ref=native_session_ref,
+                exclude_directory=directory,
+                extra_runtime_conditions=extra_runtime_conditions,
             )
+            prompt = compose_runtime_prompt(prompt, turn_conditions)
         _validate_provider_inputs(prompt, schema, transport_limits=transport_limits)
         capability_profile = root_capability_profile(self._root_agent_kind, model_ref)
         entry_path: RootCapabilityEntryPath = (
@@ -3140,6 +3208,11 @@ class CodexIdeaSkillAdapter:
         if not invocation_path.exists() and any(directory.iterdir()):
             raise IdeaSkillUnavailable("codex_operation_spool_invalid")
         created = _write_exclusive(invocation_path, invocation_json)
+        if created and delivered_scope is not None:
+            _write_durable(
+                directory / PENDING_DELIVERED_SCOPE_FILENAME,
+                canonical_json(delivered_scope),
+            )
         if created and operation_input is not None:
             _ensure_durable_text(directory / "business-input.json", canonical_json(operation_input))
         if not created:
@@ -3243,6 +3316,7 @@ class CodexIdeaSkillAdapter:
             decoded=result[0],
             native_session_ref=result[1],
             transport_limits=transport_limits,
+            delivered_scope=delivered_scope,
         )
         if not isinstance(diagnostics_for_projection, dict):
             raise IdeaSkillUnavailable("codex_operation_spool_invalid")

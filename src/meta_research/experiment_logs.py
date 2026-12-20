@@ -13,7 +13,7 @@ import stat
 import threading
 from typing import Any
 
-from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.owners.common import OwnerConflict, is_safe_workspace_dirname
 from meta_research.owners.agent_runtime_harness import AgentRuntimeHarnessError
 
 
@@ -47,7 +47,7 @@ class _Scope:
 
     @property
     def root_name(self) -> str:
-        return canonical_hash({'workspace_ref': self.workspace_ref})
+        return self.workspace_ref
 
     def public(self) -> dict[str, str]:
         return {'target_ref': self.target_ref, 'target_run_ref': self.target_run_ref,
@@ -91,6 +91,8 @@ class TargetExperimentLogs:
 
     @contextmanager
     def _workspace(self, scope: _Scope):
+        if not is_safe_workspace_dirname(scope.root_name):
+            raise ExperimentLogError('experiment_log_workspace_unavailable', 503)
         base = directory = -1
         try:
             base = os.open(self._root, self._directory_flags())

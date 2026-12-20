@@ -33,7 +33,7 @@ def bind(authority, base, target='target-A', run='run-A', workspace='workspace-A
         reservation_root_session_ref='root-'+run, reservation_attempt_ref='attempt-'+run,
         reservation_fence_ref='fence-'+run,
         workspace_ref=workspace)
-    root = base / canonical_hash({'workspace_ref': workspace})
+    root = base / workspace
     root.mkdir(parents=True, exist_ok=True)
     return root
 

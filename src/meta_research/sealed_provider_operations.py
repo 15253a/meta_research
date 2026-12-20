@@ -208,7 +208,7 @@ def read_invocation(
 
 
 def _write_durable(path: Path, value: str) -> None:
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
     try:
         with temporary.open("x", encoding="utf-8") as destination:
             destination.write(value)
@@ -679,6 +679,99 @@ def _with_failed_native_session(
     )
 
 
+def inspect_stage_delivered_scope(
+    workspace: Path,
+    native_session_ref: str,
+    *,
+    key: bytes,
+    exclude_directory: Path | None = None,
+) -> tuple[dict[str, object] | None, bool, tuple[str, ...], int]:
+    """Scan ALL non-excluded ``invocation.json`` dirs for a native session.
+
+    Returns ``(latest_baseline_scope, is_dirty, dirty_invocation_hashes, next_sequence)``.
+    """
+    from meta_research.delivery_scope import DELIVERED_SCOPE_FILENAME, parse_delivered_scope
+
+    root = workspace / "provider-operations"
+    if not root.is_dir():
+        return None, True, (), 1
+    completed_baselines: list[tuple[int, int, str, dict[str, object]]] = []
+    unclosed_invocations: set[str] = set()
+    resolved_exclude = None if exclude_directory is None else exclude_directory.resolve()
+
+    for inv_path in sorted(root.glob("*/*/invocation.json")):
+        directory = inv_path.parent
+        if resolved_exclude is not None and directory.resolve() == resolved_exclude:
+            continue
+        unreadable_id = f"unreadable:{directory.relative_to(root).as_posix()}"
+        try:
+            invocation = read_sealed_invocation(inv_path, key=key)
+        except (OSError, ValueError, ProviderOperationUnavailable, ProviderSupervisorError):
+            # Best-effort check whether an unreadable envelope belonged to another session.
+            try:
+                raw_payload = json.loads(inv_path.read_text(encoding="utf-8")).get("payload", {})
+                raw_session = raw_payload.get("native_session_ref") if isinstance(raw_payload, dict) else None
+                if isinstance(raw_session, str) and raw_session != native_session_ref:
+                    continue
+            except Exception:
+                pass
+            unclosed_invocations.add(unreadable_id)
+            continue
+
+        inv_session = invocation.get("native_session_ref")
+        if inv_session is not None and inv_session != native_session_ref:
+            continue
+        completed_path = directory / "completed.json"
+        if inv_session is None:
+            if completed_path.is_file():
+                try:
+                    completion = json.loads(completed_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError):
+                    unclosed_invocations.add(unreadable_id)
+                    continue
+                if not isinstance(completion, dict) or completion.get("native_session_ref") != native_session_ref:
+                    continue
+            else:
+                stdout_path = directory / "stdout.jsonl"
+                if not stdout_path.is_file():
+                    continue
+                try:
+                    stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if _recover_failed_native_session(stdout_text, expected=native_session_ref) != native_session_ref:
+                    continue
+
+        inv_hash = canonical_hash(invocation)
+        scope_path = directory / DELIVERED_SCOPE_FILENAME
+        if not completed_path.is_file() or not scope_path.is_file():
+            unclosed_invocations.add(inv_hash)
+            continue
+        try:
+            completion = json.loads(completed_path.read_text(encoding="utf-8"))
+            if not isinstance(completion, dict) or completion.get("native_session_ref") != native_session_ref:
+                unclosed_invocations.add(inv_hash)
+                continue
+            scope = parse_delivered_scope(scope_path.read_text(encoding="utf-8"))
+            if scope is None or scope.get("native_session_ref") not in (None, native_session_ref):
+                unclosed_invocations.add(inv_hash)
+                continue
+            seq = int(scope.get("sequence") or 0)
+            mtime_ns = completed_path.stat().st_mtime_ns
+            completed_baselines.append((seq, mtime_ns, inv_hash, scope))
+        except (OSError, ValueError, UnicodeDecodeError):
+            unclosed_invocations.add(inv_hash)
+
+    if not completed_baselines:
+        return None, True, tuple(sorted(unclosed_invocations)), 1
+    latest_seq, _, _, latest_scope = max(completed_baselines, key=lambda item: (item[0], item[1]))
+    already_acked = set(latest_scope.get("acknowledged_dirty_invocations") or ())  # type: ignore[arg-type]
+    unacked_dirty = unclosed_invocations - already_acked
+    if unacked_dirty:
+        return None, True, tuple(sorted(unclosed_invocations)), latest_seq + 1
+    return latest_scope, False, tuple(sorted(unclosed_invocations)), latest_seq + 1
+
+
 def _write_completed_operation(
     directory: Path,
     *,
@@ -686,7 +779,13 @@ def _write_completed_operation(
     decoded: dict[str, object],
     native_session_ref: str | None,
     transport_limits: ProviderTransportLimits,
+    delivered_scope: dict[str, object] | None = None,
 ) -> None:
+    from meta_research.delivery_scope import (
+        DELIVERED_SCOPE_FILENAME,
+        PENDING_DELIVERED_SCOPE_FILENAME,
+    )
+
     exit_marker = _verified_success_exit(
         directory,
         invocation_hash=invocation_hash,
@@ -698,6 +797,23 @@ def _write_completed_operation(
         stdout,
         expected=native_session_ref,
     )
+    scope_source = delivered_scope
+    pending_path = directory / PENDING_DELIVERED_SCOPE_FILENAME
+    if scope_source is None and pending_path.is_file():
+        try:
+            loaded = json.loads(pending_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            loaded = None
+        if isinstance(loaded, dict):
+            scope_source = loaded
+    if isinstance(scope_source, dict):
+        scope_record = {
+            **scope_source,
+            "invocation_hash": invocation_hash,
+            "native_session_ref": verified_session,
+        }
+        # Persist and fsync delivered-scope.json strictly BEFORE completed.json.
+        _write_durable(directory / DELIVERED_SCOPE_FILENAME, canonical_json(scope_record))
     completion = {
         "schema_ref": "meta-research/codex-provider-operation-result/v1",
         "invocation_hash": invocation_hash,
@@ -708,6 +824,8 @@ def _write_completed_operation(
         "native_session_ref": verified_session,
     }
     _write_durable(directory / "completed.json", canonical_json(completion))
+    if pending_path.exists():
+        pending_path.unlink(missing_ok=True)
 
 
 def read_completed_operation(

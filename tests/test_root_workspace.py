@@ -284,7 +284,7 @@ def test_bundle_reads_issued_target_work_without_frozen_inputs_or_formal_intake(
         lease = target.query_target_workspace(handle.target_run_ref)
         original_lease, path = target.read_target_workspace_location(handle.target_run_ref)
         assert original_lease == lease
-        assert path.name == canonical_hash({"workspace_ref": lease.workspace_ref})
+        assert path.name == lease.workspace_ref
         (path / "notes.txt").write_bytes(b"pending Target observation")
         before = tuple(replace(item, verification_observed_at=None)
                        for item in runtime.owners.research_memory.query_asset_inventory())

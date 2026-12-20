@@ -2,7 +2,7 @@
 
 ## 调用闭包与阶段范围
 
-`BundleStageRunRequest` 冻结 stage request、Cycle、epoch、Bundle Run、Fence、ContextPack ref/hash、已接纳 FormalPlan、完整 `experiment_briefs` 与 `selected_evidence_bindings`、授权及资源边界。首轮与续轮/恢复开头按[本次阶段定位](../../references/cycle-work.md#本次阶段定位)标明 Cycle 身份/轮次、`Bundle` 阶段与同一 `cycle_focus` 原文。提示中内联的 `Mounted server materials` 首页仅显示前 8 条，存在 `next_offset` 时按 `human_interaction.read(entry_kind="materials", offset=..., limit=...)` 分页续读。
+`BundleStageRunRequest` 冻结 stage request、Cycle、epoch、Bundle Run、Fence、ContextPack ref/hash、已接纳 FormalPlan、完整 `experiment_briefs` 与 `selected_evidence_bindings`、授权及资源边界。首轮与续轮/恢复开头按[本次阶段定位](../../references/cycle-work.md#本次阶段定位)标明 Cycle 身份/轮次、`Bundle` 阶段与同一 `cycle_focus` 原文。提示中内联的 `Mounted server materials` 首页仅显示前 8 条，超限时附合规 `mounted_materials_page`（`offset=8`、`limit=20` 与共享 `query_revision`），续读按 `reader.arguments` 调用 `human_interaction.read(entry_kind="materials", offset=..., limit=20, query_revision=...)`；同会话续轮按原子基线推送 `mode: "delta"`（含 `added`、`removed`、`added_total` 及按 `added_all[8]` 定位的 `mounted_materials_page`）或在脏会话时推送 `mode: "replace_all"` 覆盖全集。
 
 FormalPlan 中 `experiment_briefs=[]` 时由 AE 核验并跳过 Bundle；非空时进入本阶段（详情见[Plan 合同](../../plan_stage/references/contract.md#brief后继和最终交接)）。冻结科学承诺确需实质改变时，首轮可通过 `{"provider_output": {"replan_required": {"rationale": "...", "replan_basis": {...}}}}` 直接交 Reasoning 与后继 Cycle（`rationale` 必填 1..1000 非空字符，`replan_basis` 结构同批次重规划）。
 

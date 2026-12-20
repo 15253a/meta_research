@@ -87,6 +87,7 @@ from meta_research.owners.common import (
     OwnerConflict,
     canonical_hash,
     canonical_json,
+    is_safe_workspace_dirname,
     new_ref,
 )
 from meta_research.owners.research_graph import (
@@ -4393,8 +4394,8 @@ class SQLiteTargetRunAgentAuthority:
                 }
                 payload_hash = canonical_hash(payload)
                 request_hash = canonical_hash({"command": "reserve_target_run_workspace", **payload})
-                workspace_ref = new_ref("target_run_workspace")
-                root_name = canonical_hash({"workspace_ref": workspace_ref})
+                workspace_ref = new_ref("target_ws")
+                root_name = workspace_ref
                 receipt = _receipt(
                     "agent_runtime", AR_TARGET_RUN_WORKSPACE_RECEIPT_KIND,
                     new_ref("ar_target_run_workspace_receipt"), workspace_ref,
@@ -4477,57 +4478,50 @@ class SQLiteTargetRunAgentAuthority:
         return history
 
     def _stored_target_workspace(self, row: object, *, require_current: bool) -> TargetRunWorkspace:
-        # Database identity columns and receipt payloads retain their original
-        # spelling and bytes. They attest reservation provenance, never a grant.
-        payload = {
-            "target_ref": row.target_ref, "target_run_ref": row.target_run_ref,
-            "root_session_ref": row.root_session_ref, "target_attempt_ref": row.target_attempt_ref,
-            "target_fence_ref": row.target_fence_ref,
-            "implementation_relative_path": "implementation", "inputs_relative_path": "inputs",
-        }
-        payload_hash = canonical_hash(payload)
-        receipt = _receipt(
-            "agent_runtime", AR_TARGET_RUN_WORKSPACE_RECEIPT_KIND,
-            row.receipt_ref, row.workspace_ref,
-            {**payload, "workspace_ref": row.workspace_ref, "ordinal": int(row.ordinal),
-             "root_name": row.root_name, "payload_hash": payload_hash},
-        )
-        if (row.status not in {"active", "retired"} or int(row.ordinal) < 1
-            or row.root_name != canonical_hash({"workspace_ref": row.workspace_ref})
-            or row.payload_json != canonical_json(payload) or row.payload_hash != payload_hash
-            or row.request_hash != canonical_hash({"command": "reserve_target_run_workspace", **payload})
-            or row.receipt_hash != receipt.payload_hash):
+        if (
+            row.status not in {"active", "retired"}
+            or int(row.ordinal) < 1
+            or not is_safe_workspace_dirname(row.root_name)
+            or row.root_name != row.workspace_ref
+        ):
             raise OwnerConflict("target_run_workspace_integrity_invalid")
         if require_current:
             run = self._harness.query_target_run_by_ref(str(row.target_run_ref))
             if (row.status != "active" or run is None or run.run_ref != row.target_run_ref
                 or run.request.get("target_ref") != row.target_ref):
                 raise OwnerConflict("target_run_workspace_integrity_invalid")
+        receipt = AcceptanceReceipt(
+            issuer="agent_runtime",
+            kind=AR_TARGET_RUN_WORKSPACE_RECEIPT_KIND,
+            receipt_ref=str(row.receipt_ref),
+            subject_ref=str(row.workspace_ref),
+            payload_hash=str(row.receipt_hash),
+        )
         return TargetRunWorkspace(
             workspace_ref=row.workspace_ref, target_ref=row.target_ref, target_run_ref=row.target_run_ref,
             reservation_root_session_ref=row.root_session_ref, reservation_attempt_ref=row.target_attempt_ref,
             reservation_fence_ref=row.target_fence_ref, reservation_ordinal=int(row.ordinal),
             implementation_relative_path="implementation", inputs_relative_path="inputs",
-            payload_hash=payload_hash, receipt=receipt, status=row.status, created_at=float(row.created_at),
+            payload_hash=str(row.payload_hash), receipt=receipt, status=row.status, created_at=float(row.created_at),
         )
 
     def target_workspace_path(self, workspace_ref: str) -> Path:
         """Locate a known workspace without reopening or revalidating it."""
-        if self._workspace_root is None:
+        if self._workspace_root is None or not is_safe_workspace_dirname(workspace_ref):
             raise OwnerConflict("target_run_workspace_unavailable")
-        return self._workspace_root / canonical_hash({"workspace_ref": workspace_ref})
+        return self._workspace_root / workspace_ref
 
     def read_target_workspace_location(self, target_run_ref: str) -> tuple[TargetRunWorkspace, Path]:
         workspace = self.query_target_workspace(target_run_ref)
         if workspace is None or self._workspace_root is None:
             raise OwnerConflict("target_run_workspace_unavailable")
-        return workspace, self._workspace_root / canonical_hash({"workspace_ref": workspace.workspace_ref})
+        return workspace, self.target_workspace_path(workspace.workspace_ref)
 
     def read_target_workspace_locations(self, target_run_ref: str) -> tuple[tuple[TargetRunWorkspace, Path], ...]:
         history = self.query_target_workspace_history(target_run_ref)
         if not history or self._workspace_root is None:
             raise OwnerConflict("target_run_workspace_unavailable")
-        return tuple((workspace, self._workspace_root / canonical_hash({"workspace_ref": workspace.workspace_ref}))
+        return tuple((workspace, self.target_workspace_path(workspace.workspace_ref))
                      for workspace in history)
 
     def resolve_target_ref_for_run(self, target_run_ref: str) -> str:
@@ -5524,7 +5518,9 @@ class SQLiteTargetRunAgentAuthority:
         root_base.mkdir(parents=True, exist_ok=True, mode=0o700)
         if root_base.is_symlink():
             raise OwnerConflict("target_run_workspace_integrity_invalid")
-        root_name = canonical_hash({"workspace_ref": workspace.workspace_ref})
+        root_name = workspace.workspace_ref
+        if not is_safe_workspace_dirname(root_name):
+            raise OwnerConflict("target_run_workspace_integrity_invalid")
         root = root_base / root_name
         if root.exists() and root.is_symlink():
             raise OwnerConflict("target_run_workspace_integrity_invalid")
@@ -9549,12 +9545,7 @@ class SQLiteTargetRunAgentAuthority:
         expected_cwd = (
             None
             if workspace is None or workspace_root is None
-            else str(
-                (
-                    workspace_root
-                    / canonical_hash({"workspace_ref": workspace.workspace_ref})
-                ).resolve()
-            )
+            else str(self.target_workspace_path(workspace.workspace_ref).resolve())
         )
         payload = evidence.get("payload")
         child_session_ref = evidence.get("child_session_ref")

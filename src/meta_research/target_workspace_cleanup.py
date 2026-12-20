@@ -6,6 +6,7 @@ has its own eligibility checks; no research database transaction spans file IO.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+import json
 import logging
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import stat
 from sqlalchemy import text
 
 from meta_research.owners.advancement_engine import recent_workspace_cycles
-from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.owners.common import OwnerConflict, is_safe_workspace_dirname
 
 _SAFE_RMTREE = getattr(shutil.rmtree, 'avoids_symlink_attacks', False)
 LOGGER = logging.getLogger(__name__)
@@ -51,8 +52,13 @@ def _workspace_bytes(path: Path, protected=()) -> int:
             if child in protected:
                 continue
             info = child.lstat()
-            if (stat.S_ISLNK(info.st_mode) or info.st_dev != root_info.st_dev
-                    or child.is_mount() or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))):
+            is_dir = stat.S_ISDIR(info.st_mode)
+            is_reg = stat.S_ISREG(info.st_mode)
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or not (is_reg or is_dir)
+                or (is_dir and (info.st_dev != root_info.st_dev or child.is_mount()))
+            ):
                 raise OwnerConflict('workspace_cleanup_unsafe_boundary')
             # Necessary parents remain in place, so exclude their allocation.
             if not any(child in original.parents for original in protected):
@@ -67,6 +73,33 @@ def _paths_overlap(left: Path, right: Path) -> bool:
 def _linked_locators(connection):
     return tuple(connection.execute(text("SELECT source_locator FROM rm_asset_custodies "
         "WHERE custody_mode='linked_local' ORDER BY source_locator")).scalars())
+
+
+def _hc_mounted_locators(connection) -> tuple[str, ...]:
+    """Collect active HC mounted originals across ready/pending and acquired states.
+
+    Deliberately does NOT filter ``visible_to_agents = 1`` and does NOT recompute
+    ``selection_hash`` on DB reads.
+    """
+    locators: set[str] = set()
+    rows = connection.execute(
+        text(
+            "SELECT r.selection_json FROM hc_work_material_references r "
+            "JOIN hc_work_material_submissions s USING(submission_ref) "
+            "WHERE s.state IN ('ready','pending') "
+            "AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired')"
+        )
+    )
+    for row in rows:
+        try:
+            selection = json.loads(row.selection_json)
+        except (TypeError, ValueError) as error:
+            raise OwnerConflict('workspace_cleanup_material_reference_invalid') from error
+        absolute_path = selection.get('absolute_path') if isinstance(selection, dict) else None
+        if not isinstance(absolute_path, str) or not absolute_path or not Path(absolute_path).is_absolute():
+            raise OwnerConflict('workspace_cleanup_material_reference_invalid')
+        locators.add(absolute_path)
+    return tuple(sorted(locators))
 
 
 def _protected_originals(locators):
@@ -173,7 +206,15 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
         """), {'limit': limit, 'offset': offset}).mappings()]
         windows = {}
         reasons = [_window_reason(connection, candidate, windows) for candidate in candidates]
-        locators = _linked_locators(connection)
+        linked_locators = _linked_locators(connection)
+        try:
+            hc_locators = _hc_mounted_locators(connection)
+            hc_protection_error = None
+        except OwnerConflict as error:
+            hc_locators = ()
+            hc_protection_error = error.code
+        protection_scope = (linked_locators, hc_locators)
+        locators = (*linked_locators, *hc_locators)
     runtime._workspace_cleanup_offset = offset + len(candidates) if len(candidates) == limit else 0
     report = []
     native_report = []
@@ -183,6 +224,8 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
         from meta_research.native_session_cleanup import cleanup_cycle_sessions
         native_report = cleanup_cycle_sessions(runtime, candidates, dry_run=dry_run)
     try:
+        if hc_protection_error:
+            raise OwnerConflict(hc_protection_error)
         originals = _protected_originals(locators)
         storage = tuple(
             variant
@@ -203,10 +246,10 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
         try:
             if candidate['root_kind'] == 'target':
                 root = target_root
-                expected = canonical_hash({'workspace_ref': candidate['workspace_ref']})
-                if candidate['root_name'] != expected:
+                dirname = candidate['root_name']
+                if not is_safe_workspace_dirname(dirname):
                     raise OwnerConflict('workspace_cleanup_unsafe_boundary')
-                path = root / expected
+                path = root / dirname
             else:
                 if runtime._root_workspaces is None:
                     record['reason'] = 'workspace_root_kind_unavailable'
@@ -215,11 +258,13 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
                     candidate['work_ref'], candidate['cycle_ref'], candidate['root_kind'])
                 root = runtime._root_workspaces._bases.get(candidate['root_kind'])
                 path = location.directory
-                expected = canonical_hash({'work_ref': candidate['work_ref']})
+                dirname = path.name
                 record['workspace_ref'] = location.workspace_ref
+                if not is_safe_workspace_dirname(dirname):
+                    raise OwnerConflict('workspace_cleanup_unsafe_boundary')
             record['path'] = str(path)
-            if (root is None or not root.is_absolute() or root.resolve() != root
-                    or path != root / expected or path.is_symlink() or path.resolve(strict=False) != path):
+            if (root is None or not root.is_absolute() or root.is_symlink() or root.resolve() != root
+                    or path.parent != root or path.is_symlink() or path.resolve(strict=False) != path):
                 raise OwnerConflict('workspace_cleanup_unsafe_boundary')
             if reason or protection_error:
                 record['reason'] = reason or protection_error
@@ -239,13 +284,23 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
             record.update(action='candidate', reason='expired_cycle_workspace', bytes=amount)
             if dry_run:
                 continue
-            # A slow scan must not use a stale Cycle window or custody snapshot.
+            # A slow scan must not use a stale Cycle window or custody/material snapshot.
             # This recheck reads only database facts, and closes before any IO.
             with database.read_snapshot() as connection:
-                changed = _linked_locators(connection) != locators
+                try:
+                    current_scope = (_linked_locators(connection), _hc_mounted_locators(connection))
+                    recheck_error = None
+                except OwnerConflict as error:
+                    current_scope = None
+                    recheck_error = error.code
+                changed = recheck_error is None and current_scope != protection_scope
                 reason = _window_reason(connection, candidate, {})
-            if changed or reason:
-                record.update(action='skipped', reason=reason or 'linked_local_scope_changed', bytes=0)
+            if recheck_error or changed or reason:
+                record.update(
+                    action='skipped',
+                    reason=reason or recheck_error or 'linked_local_scope_changed',
+                    bytes=0,
+                )
                 continue
             with _directory_fd(root) as parent:
                 held = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)

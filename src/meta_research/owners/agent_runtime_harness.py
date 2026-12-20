@@ -160,6 +160,7 @@ class AgentRuntimeHarnessOperation:
     reconciliation_generation: int = 0
     model_ref: str | None = None
     frozen_prompt: str | None = None
+    delivered_scope_json: str | None = None
 
 
 @dataclass(frozen=True)
@@ -441,6 +442,10 @@ class AgentRuntimeHarnessInterface(Protocol):
 
     def prior_target_inputs(self, run_ref: str) -> tuple[str, ...]: ...
 
+    def latest_target_delivered_scope(
+        self, run_ref: str
+    ) -> tuple[dict[str, object] | None, bool]: ...
+
     def start_operation(
         self,
         *,
@@ -466,6 +471,7 @@ class AgentRuntimeHarnessInterface(Protocol):
         run_ref: str,
         native_session_ref: str,
         transport_receipt: dict[str, object] | None = None,
+        delivered_scope_json: str | None = None,
     ) -> AgentRuntimeHarnessRun | None: ...
 
     def target_root_human_request_continuation_generation(
@@ -534,6 +540,7 @@ class AgentRuntimeHarnessInterface(Protocol):
         native_session_ref: str,
         profile: dict[str, object],
         evidence_events: tuple[dict[str, object], ...],
+        delivered_scope_json: str | None = None,
     ) -> None: ...
 
     def query_profile(self, run_ref: str) -> dict[str, object] | None: ...
@@ -2578,6 +2585,36 @@ class SQLiteAgentRuntimeHarness:
             ), {"run_ref": run_ref}).all()
         return tuple(row.frozen_prompt for row in rows)
 
+    def latest_target_delivered_scope(
+        self, run_ref: str
+    ) -> tuple[dict[str, object] | None, bool]:
+        """Return ``(baseline_scope, is_dirty)`` from the latest durable Target turn."""
+        from meta_research.delivery_scope import parse_delivered_scope
+
+        with self._database.read() as connection:
+            unsettled = connection.execute(
+                text(
+                    "SELECT 1 FROM ar_harness_provider_operations "
+                    "WHERE run_ref = :run_ref AND status IN ('running', 'unknown_outcome') LIMIT 1"
+                ),
+                {"run_ref": run_ref},
+            ).first()
+            if unsettled is not None:
+                return None, True
+            latest = connection.execute(
+                text(
+                    "SELECT status, delivered_scope_json FROM ar_harness_provider_operations "
+                    "WHERE run_ref = :run_ref ORDER BY generation DESC LIMIT 1"
+                ),
+                {"run_ref": run_ref},
+            ).first()
+        if latest is None or str(latest.status) != "executed":
+            return None, True
+        parsed = parse_delivered_scope(latest.delivered_scope_json)
+        if parsed is None:
+            return None, True
+        return parsed, False
+
     def checkpoint_target_root_human_request_session(
         self,
         *,
@@ -2585,6 +2622,7 @@ class SQLiteAgentRuntimeHarness:
         run_ref: str,
         native_session_ref: str,
         transport_receipt: dict[str, object] | None = None,
+        delivered_scope_json: str | None = None,
     ) -> AgentRuntimeHarnessRun | None:
         """Seal one returned provider turn that explicitly yielded to a human.
 
@@ -2656,12 +2694,14 @@ class SQLiteAgentRuntimeHarness:
                 text(
                     "UPDATE ar_harness_provider_operations SET status = "
                     "'executed', outcome_code = :outcome_code, completed_at = "
-                    ":now WHERE operation_ref = :operation_ref AND run_ref = "
+                    ":now, delivered_scope_json = :delivered_scope_json "
+                    "WHERE operation_ref = :operation_ref AND run_ref = "
                     ":run_ref AND generation = :generation AND status = 'running'"
                 ),
                 {
                     "outcome_code": TARGET_ROOT_HUMAN_REQUEST_WAIT_CODE,
                     "now": now,
+                    "delivered_scope_json": delivered_scope_json,
                     "operation_ref": operation_ref,
                     "run_ref": run_ref,
                     "generation": generation,
@@ -4343,6 +4383,7 @@ class SQLiteAgentRuntimeHarness:
         native_session_ref: str,
         profile: dict[str, object],
         evidence_events: tuple[dict[str, object], ...],
+        delivered_scope_json: str | None = None,
     ) -> None:
         now = time.time()
         profile_json = canonical_json(profile)
@@ -4407,10 +4448,15 @@ class SQLiteAgentRuntimeHarness:
             operation_transition = connection.execute(
                 text(
                     "UPDATE ar_harness_provider_operations SET status = "
-                    "'executed', outcome_code = NULL, completed_at = :now WHERE "
+                    "'executed', outcome_code = NULL, completed_at = :now, "
+                    "delivered_scope_json = :delivered_scope_json WHERE "
                     "operation_ref = :operation_ref AND status = 'running'"
                 ),
-                {"now": now, "operation_ref": operation_ref},
+                {
+                    "now": now,
+                    "delivered_scope_json": delivered_scope_json,
+                    "operation_ref": operation_ref,
+                },
             )
             if operation_transition.rowcount != 1:
                 raise AgentRuntimeHarnessError(
@@ -5664,6 +5710,7 @@ def _operation_from_row(row) -> AgentRuntimeHarnessOperation:
         reconciliation_generation=int(row.reconciliation_generation),
         model_ref=row.model_ref,
         frozen_prompt=row.frozen_prompt,
+        delivered_scope_json=getattr(row, "delivered_scope_json", None),
     )
 
 
