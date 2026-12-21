@@ -223,6 +223,7 @@ def test_scientific_outcome_four_objective_rules_collected_in_one_pass() -> None
             frozen_research_context=ctx,
             stage_run_request_ref="req_1",
             foreground_epoch=1,
+            quest_question_refs={"question_src", "question_other"},
         )
     paths = {i.path for i in exc.value.issues}
     assert "outcome.key_findings[0].evidence_refs" in paths
@@ -466,3 +467,37 @@ def test_gate_c_reasoning_example_passes_wire_schema_and_validator() -> None:
         frozen_research_context=reasoning_req.context_pack["research_context"],
         evidence_ref_resolver=_always_valid_evidence,
     )
+
+
+def test_question_impacts_allows_valid_13th_question_beyond_active_preview() -> None:
+    """Regression for F1: active_question_refs is a LIMIT-12 preview, not a whitelist."""
+    preview_12 = [f"question_p{i:02d}" for i in range(1, 12)] + ["question_src"]
+    ctx = _frozen_context(active_questions=preview_12)
+    wire = _wire_output(
+        outcome_override={
+            "question_impacts": [
+                {
+                    "question_ref": "question_13_from_pagination",
+                    "statement": "Valid same-Quest question discovered via pagination.",
+                }
+            ]
+        }
+    )
+    assembled = assemble_reasoning_authoritative_metadata(
+        wire,
+        frozen_research_context=ctx,
+        stage_run_request_ref="req_13",
+        foreground_epoch=1,
+    )
+    validate_reasoning_stage_output(
+        assembled,
+        frozen_evidence_closure=["target_commit_abc123def456"],
+        frozen_research_context=ctx,
+        evidence_ref_resolver=_always_valid_evidence,
+    )
+    assert assembled["scientific_outcome"]["question_impacts"] == [
+        {
+            "question_ref": "question_13_from_pagination",
+            "statement": "Valid same-Quest question discovered via pagination.",
+        }
+    ]

@@ -9956,9 +9956,11 @@ class SQLiteAdvancementEngineReceiptVerifier:
                         "SELECT requests.* FROM ae_stage_run_requests requests "
                         "JOIN ae_cycles cycles ON cycles.cycle_ref = requests.cycle_ref "
                         "WHERE cycles.quest_ref = :quest_ref "
-                        "AND requests.stage = 'plan' ORDER BY requests.request_ref"
+                        "AND requests.stage = 'plan' "
+                        "AND json_extract(requests.context_pack_json, '$.accepted_idea_set_binding.outcome_ref') = :outcome_ref "
+                        "ORDER BY requests.request_ref"
                     ),
-                    {"quest_ref": cycle.quest_ref},
+                    {"quest_ref": cycle.quest_ref, "outcome_ref": idea_refs[0]},
                 ).all()
             )
         if cycle is None:

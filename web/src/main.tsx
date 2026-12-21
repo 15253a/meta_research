@@ -3649,8 +3649,16 @@ function autonomousCheckpoint(
   return objectValue(reasoningStage?.autonomous_creation_checkpoint);
 }
 
-function autonomousStatusCopy(current: AutonomousCreationView | null): string {
-  if (!current) return "等待 preliminary science 与自动创建范围完成 Owner 接纳";
+function autonomousStatusCopy(
+  current: AutonomousCreationView | null,
+  createdQuestionRef: string | null = null,
+): string {
+  if (!current) {
+    if (createdQuestionRef) {
+      return `已按直达路线（direct）创建新 Question（${createdQuestionRef}），跳过文献深检索`;
+    }
+    return "等待 preliminary science 与自动创建范围完成 Owner 接纳";
+  }
   if (current.human_request) return "自动路径已停止；类型化 HumanRequest 保持可见";
   if (current.status === "ready_for_reasoning_resume") {
     return "新 Question 与研究上下文已接纳；同一 Reasoning Run 可以恢复";
@@ -3700,10 +3708,13 @@ function ReasoningFollowupDock({
 }) {
   const checkpoint = autonomousCheckpoint(reasoningStage);
   const transition = reasoningStage?.transition;
+  const createdQuestionRef = typeof transition?.created_question_ref === "string"
+    ? transition.created_question_ref
+    : null;
   const completionCandidate = transition?.kind === "complete_quest"
     && typeof transition.ref === "string"
     && typeof reasoningStage?.reasoning_acceptance.outcome_ref === "string";
-  const showAutonomous = autonomousCreation !== null || checkpoint !== null;
+  const showAutonomous = autonomousCreation !== null || checkpoint !== null || createdQuestionRef !== null;
   const showCompletion = questCompletion !== null || completionCandidate;
   const [busy, setBusy] = useState<"start" | "confirmed" | "rejected" | null>(null);
   const [commandError, setCommandError] = useState<string | null>(null);
@@ -3764,13 +3775,15 @@ function ReasoningFollowupDock({
   const checkpointStatus = recordText(checkpoint ?? {}, "status") ?? "checkpoint";
   const autonomousQuestion = objectValue(autonomousCreation?.proposal?.question);
   const anchor = objectValue(autonomousCreation?.question_anchor);
-  const autonomousDirect = autonomousCreation?.acquisition_mode === "direct" || !autonomousCreation?.deepfetch;
+  const autonomousDirect = autonomousCreation?.acquisition_mode === "direct"
+    || (autonomousCreation === null && checkpoint === null && createdQuestionRef !== null);
+  const directPublished = autonomousDirect && createdQuestionRef !== null;
   const autonomousRequested = Boolean(autonomousCreation?.deepfetch?.request_ref);
   const autonomousFetched = Boolean(
     autonomousCreation?.deepfetch?.literature_snapshot_ref,
   );
   const autonomousContentAccepted =
-    autonomousCreation?.content_acceptance.status === "accepted";
+    autonomousCreation?.content_acceptance.status === "accepted" || directPublished;
   const completionConfirmed = decision?.decision === "confirmed";
   const completionDomainAccepted =
     questCompletion?.domain_acceptance.status === "accepted";
@@ -3797,7 +3810,7 @@ function ReasoningFollowupDock({
           <article
             className="lumen-followup-card autonomous"
             data-testid="autonomous-creation-card"
-            data-autonomous-creation-state={autonomousCreation?.status ?? checkpointStatus}
+            data-autonomous-creation-state={autonomousCreation?.status ?? (directPublished ? "created" : checkpointStatus)}
           >
             <header>
               <div>
@@ -3805,7 +3818,7 @@ function ReasoningFollowupDock({
                 <h2>自动形成下一问题</h2>
               </div>
             </header>
-            <p>{autonomousStatusCopy(autonomousCreation)}</p>
+            <p>{autonomousStatusCopy(autonomousCreation, createdQuestionRef)}</p>
             <div className="lumen-followup-rule">
               <span aria-hidden="true">✓</span>
               {autonomousDirect ? (
@@ -3817,7 +3830,7 @@ function ReasoningFollowupDock({
             <details>
               <summary>查看技术阶段与核验记录</summary>
               <ol className="lumen-boundary-beam" aria-label="自动创建的技术阶段">
-                <li data-state={checkpoint ? "done" : "current"}><b>HC</b><small>scope</small></li>
+                <li data-state={(checkpoint || directPublished) ? "done" : "current"}><b>{directPublished ? "RG" : "HC"}</b><small>{directPublished ? "direct" : "scope"}</small></li>
                 {!autonomousDirect ? (
                   <>
                     <li data-state={autonomousRequested ? "done" : "current"}><b>AE</b><small>request</small></li>
@@ -3825,12 +3838,12 @@ function ReasoningFollowupDock({
                   </>
                 ) : null}
                 <li data-state={autonomousContentAccepted ? "done" : (autonomousDirect || autonomousFetched) ? "current" : "pending"}><b>RM</b><small>content</small></li>
-                <li data-state={anchor ? "done" : autonomousContentAccepted ? "current" : "pending"}><b>RG</b><small>identity</small></li>
+                <li data-state={(anchor || createdQuestionRef) ? "done" : autonomousContentAccepted ? "current" : "pending"}><b>RG</b><small>identity</small></li>
               </ol>
               <dl>
-                <IdeaDetail label="Status" value={autonomousCreation?.status ?? checkpointStatus} />
+                <IdeaDetail label="Status" value={autonomousCreation?.status ?? (directPublished ? "created" : checkpointStatus)} />
                 <IdeaDetail label="Creation mode" value="AutonomousCreation" />
-                <IdeaDetail label="Acquisition mode" value={autonomousCreation?.acquisition_mode} />
+                <IdeaDetail label="Acquisition mode" value={autonomousCreation?.acquisition_mode ?? (autonomousDirect ? "direct" : "deepfetch")} />
                 <IdeaDetail label="Checkpoint" value={autonomousCreation?.checkpoint.ref ?? recordText(checkpoint ?? {}, "checkpoint_ref")} />
                 <IdeaDetail label="Checkpoint hash" value={autonomousCreation?.checkpoint.hash ?? recordText(checkpoint ?? {}, "checkpoint_hash")} />
                 <IdeaDetail label="Source outcome" value={recordText(autonomousCreation?.source ?? {}, "scientific_outcome_ref")} />
@@ -3840,7 +3853,7 @@ function ReasoningFollowupDock({
                 <IdeaDetail label="DeepFetch run" value={autonomousCreation?.deepfetch?.run_ref} />
                 <IdeaDetail label="Literature snapshot" value={autonomousCreation?.deepfetch?.literature_snapshot_ref} />
                 <IdeaDetail label="Content receipt" value={receiptRef(autonomousCreation?.content_acceptance.receipt)} />
-                <IdeaDetail label="Question anchor" value={recordText(anchor ?? {}, "ref", "question_ref")} />
+                <IdeaDetail label="Question anchor" value={recordText(anchor ?? {}, "ref", "question_ref") ?? createdQuestionRef} />
                 <IdeaDetail label="Literature revision" value={recordText(autonomousCreation?.literature_revision ?? {}, "revision_ref")} />
               </dl>
             </details>

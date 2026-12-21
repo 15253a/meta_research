@@ -1855,19 +1855,11 @@ def assemble_reasoning_authoritative_metadata(
         _raise_collected_violation(collector)
 
     current_question_ref = str(frozen_research_context.get("question_ref") or "")
-    allowed_questions: set[str] | None = quest_question_refs
-    if allowed_questions is None:
-        gb = frozen_research_context.get("graph_binding")
-        if isinstance(gb, dict) and isinstance(gb.get("active_question_refs"), list):
-            allowed_questions = {
-                str(q) for q in gb["active_question_refs"] if isinstance(q, str) and q
-            }
-
     outcome_content = _collect_wire_outcome_issues(
         output.get("outcome"),
         collector=collector,
         current_question_ref=current_question_ref,
-        quest_question_refs=allowed_questions,
+        quest_question_refs=quest_question_refs,
     )
     new_question = _collect_wire_new_question_issues(
         output.get("new_question"),
@@ -1981,19 +1973,13 @@ def validate_scientific_outcome(
         goal_revision_ref=cast(str, outcome["goal_revision_ref"]),
     )
 
-    gb = frozen_research_context.get("graph_binding")
-    allowed_questions: set[str] | None = None
-    if isinstance(gb, dict) and isinstance(gb.get("active_question_refs"), list):
-        allowed_questions = {
-            str(q) for q in gb["active_question_refs"] if isinstance(q, str) and q
-        }
     content_payload = {k: outcome.get(k) for k in SCIENTIFIC_OUTCOME_CONTENT_FIELDS}
     collector = ValidationIssueCollector()
     _collect_wire_outcome_issues(
         content_payload,
         collector=collector,
         current_question_ref=cast(str, outcome["question_ref"]),
-        quest_question_refs=allowed_questions,
+        quest_question_refs=None,
     )
     if evidence_ref_resolver is not None and isinstance(outcome.get("key_findings"), list):
         for f_idx, finding in enumerate(cast(list[object], outcome["key_findings"])):

@@ -241,3 +241,32 @@ test("ResearchOverview and main.tsx drop legacy Reasoning disposition and Candid
   assert.doesNotMatch(mainSource, /transition\?\.kind === "CandidateCompletion"/);
   assert.doesNotMatch(mainSource, /强制 DeepFetch/);
 });
+
+test("direct creation card renders from transition.created_question_ref and DeepFetch checkpoint wait stays non-direct", () => {
+  const { autonomousStatusCopy } = loadDeclarations(
+    "../src/main.tsx",
+    ["autonomousStatusCopy"],
+  );
+  const directCopy = autonomousStatusCopy(null, "question_direct_01");
+  assert.match(directCopy, /direct/);
+  assert.match(directCopy, /question_direct_01/);
+  assert.match(directCopy, /跳过文献深检索/);
+
+  const waitCopy = autonomousStatusCopy(null, null);
+  assert.match(waitCopy, /等待/);
+  assert.doesNotMatch(waitCopy, /direct/);
+
+  const mainSource = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.match(
+    mainSource,
+    /const createdQuestionRef = typeof transition\?\.created_question_ref === "string"/,
+  );
+  assert.match(
+    mainSource,
+    /const showAutonomous = autonomousCreation !== null \|\| checkpoint !== null \|\| createdQuestionRef !== null;/,
+  );
+  assert.match(
+    mainSource,
+    /const autonomousDirect = autonomousCreation\?\.acquisition_mode === "direct"\s*\|\|\s*\(autonomousCreation === null && checkpoint === null && createdQuestionRef !== null\);/,
+  );
+});
