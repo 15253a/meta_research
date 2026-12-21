@@ -30,7 +30,7 @@ def _reservation(ordinal=1, status="active"):
         "target_fence_ref": f"issue296-origin-fence-{ordinal}",
         "implementation_relative_path": "implementation", "inputs_relative_path": "inputs",
     }
-    root_name = canonical_hash({"workspace_ref": ref})
+    root_name = ref
     receipt_ref = f"issue296-reservation-receipt-{ordinal}"
     return {
         "workspace_ref": ref, **{key: payload[key] for key in (

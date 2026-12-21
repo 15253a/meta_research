@@ -10,7 +10,17 @@ import shutil
 import stat
 from dataclasses import dataclass
 
-from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
+from meta_research.delivery_scope import (
+    prompt_work_directory,
+    render_initial_scope_prompt,
+)
+from meta_research.owners.common import (
+    OwnerConflict,
+    canonical_hash,
+    canonical_json,
+    deterministic_short_ref,
+    is_safe_workspace_dirname,
+)
 from meta_research.semantic_mcp import SemanticCallContext, SemanticMcpError
 
 
@@ -184,12 +194,16 @@ class RootWorkspaces:
             if self._deepfetch_locator is None:
                 raise OwnerConflict("workspace_deepfetch_locator_unavailable")
             directory = self._deepfetch_locator(run.provider_operation_ref, run.runtime_binding_hash)
+            workspace_ref = deterministic_short_ref("deepfetch_ws", {"work_ref": run_ref})
         else:
             base = self._bases.get(kind)
             if base is None:
                 raise OwnerConflict("workspace_root_kind_unavailable")
-            directory = base / canonical_hash({"work_ref": run_ref})
-        return WorkspaceLocation("workspace:" + canonical_hash({"kind": kind, "work_ref": run_ref}),
+            if not is_safe_workspace_dirname(run_ref):
+                raise OwnerConflict("workspace_lineage_invalid")
+            directory = base / run_ref
+            workspace_ref = run_ref
+        return WorkspaceLocation(workspace_ref,
             kind, managed["root_session_ref"], run_ref, directory,
             quest_ref, cycle_ref, request_ref)
 
@@ -279,11 +293,18 @@ class RootWorkspaces:
             "initialization_id": initialization_id, "root_session_ref": root_session_ref}))
 
     def _initialization_location(self, initialization_id: str, root_session_ref: str) -> WorkspaceLocation:
-        return WorkspaceLocation("workspace:" + canonical_hash({"initialization_id": initialization_id,
-            "root_session_ref": root_session_ref}), "companion", root_session_ref,
-            root_session_ref, self._bases["companion"] / canonical_hash({
-                "initialization_id": initialization_id, "root_session_ref": root_session_ref}),
-            initialization_id=initialization_id)
+        ws_ref = deterministic_short_ref(
+            "init_ws",
+            {"initialization_id": initialization_id, "root_session_ref": root_session_ref},
+        )
+        return WorkspaceLocation(
+            ws_ref,
+            "companion",
+            root_session_ref,
+            root_session_ref,
+            self._bases["companion"] / ws_ref,
+            initialization_id=initialization_id,
+        )
 
     def initialization_workspace_metadata(self, initialization_id: str, root_session_ref: str) -> dict[str, str]:
         location = self._initialization_location(initialization_id, root_session_ref)
@@ -315,8 +336,9 @@ class RootWorkspaces:
             or require_open and session.get("status") != "open"):
             raise SemanticMcpError("workspace_manual_creation_scope_invalid")
         identity = {"creation_context_ref": context_ref, "root_session_ref": root_session_ref}
-        location = WorkspaceLocation("workspace:" + canonical_hash(identity), "companion",
-            root_session_ref, context_ref, self._bases["companion"] / canonical_hash(identity),
+        ws_ref = deterministic_short_ref("manual_ws", identity)
+        location = WorkspaceLocation(ws_ref, "companion",
+            root_session_ref, context_ref, self._bases["companion"] / ws_ref,
             quest_ref=creation["quest_ref"], request_ref=context_ref,
             initialization_id=creation["quest_initialization_id"],
             context_generation=context_generation)
@@ -388,8 +410,8 @@ class RootWorkspaces:
             or facts["scope_ref"] != scope_ref or require_open and facts["status"] != "open"):
             raise SemanticMcpError("workspace_companion_scope_invalid")
         identity = {"companion_session_ref": root_session_ref}
-        workspace_ref = "workspace:" + canonical_hash(identity)
-        directory = self._bases["companion"] / canonical_hash(identity)
+        workspace_ref = deterministic_short_ref("companion_ws", identity)
+        directory = self._bases["companion"] / workspace_ref
         initialization_id = None
         if facts["quest_ref"] is not None:
             initialization_id = facts["initialization_id"]
@@ -411,9 +433,10 @@ class RootWorkspaces:
         session = self._ar.query_acquisition_session(session_ref=session_ref)
         if session is None:
             raise SemanticMcpError("workspace_acquisition_session_missing")
-        location = WorkspaceLocation("workspace:" + canonical_hash({"acquisition_session_ref": session.session_ref}),
+        ws_ref = deterministic_short_ref("acq_ws", {"acquisition_session_ref": session.session_ref})
+        location = WorkspaceLocation(ws_ref,
             "acquisition", session.session_ref, session.session_ref,
-            self._bases["acquisition"] / canonical_hash({"acquisition_session_ref": session.session_ref}),
+            self._bases["acquisition"] / ws_ref,
             initialization_id=session.initialization_id)
         if create_directory:
             self._ensure_directory(location.directory)
@@ -503,79 +526,6 @@ class RootWorkspaces:
         """Resolve authorized directory roots only; never create or walk old work."""
         return self._native_directories(binding.location)
 
-    @staticmethod
-    def _first_sentence(text_value: str, *, max_chars: int = 120) -> str:
-        import re
-        cleaned = " ".join(str(text_value).split())
-        if not cleaned:
-            return ""
-        first = re.split(r"(?:\.(?=\s|$)|[。；]|;\s)", cleaned, maxsplit=1)[0].strip()
-        if len(first) <= max_chars:
-            return first
-        return first[: max_chars - 1].rstrip() + "…"
-
-    @staticmethod
-    def _workspace_kind(root_kind: str) -> str:
-        if root_kind == "target":
-            return "target_workspace"
-        if root_kind in {"idea", "plan", "bundle", "reasoning"}:
-            return "stage_workspace"
-        return "supporting_workspace"
-
-    def _workspace_purpose(self, source: WorkspaceLocation) -> str:
-        if source.root_kind == "target" and source.target_ref:
-            rg = getattr(self, "_rg", None)
-            db = getattr(rg, "_database", None) if rg is not None else None
-            if db is not None:
-                from sqlalchemy import text
-                try:
-                    with db.read() as connection:
-                        row = connection.execute(
-                            text("SELECT target_key, spec_json FROM rg_targets WHERE target_ref=:ref"),
-                            {"ref": source.target_ref},
-                        ).first()
-                    if row is not None:
-                        spec = json.loads(row.spec_json)
-                        inputs = spec.get("semantic_inputs") if isinstance(spec, dict) else None
-                        if isinstance(inputs, list):
-                            for item in inputs:
-                                if isinstance(item, dict) and isinstance(item.get("goal"), str) and item["goal"].strip():
-                                    sentence = self._first_sentence(item["goal"])
-                                    if sentence:
-                                        return sentence
-                        if isinstance(row.target_key, str) and row.target_key.strip():
-                            return f"Target execution: {row.target_key.strip()}"
-                except Exception:
-                    pass
-            return f"Target execution workspace ({source.target_ref})"
-        stage_labels = {
-            "idea": "Idea",
-            "plan": "Plan",
-            "bundle": "Bundle",
-            "reasoning": "Reasoning",
-        }
-        if source.root_kind in stage_labels:
-            label = stage_labels[source.root_kind]
-            ae = getattr(self, "_ae", None)
-            query_pos = getattr(ae, "query_cycle_position", None) if ae is not None else None
-            if source.cycle_ref and callable(query_pos):
-                try:
-                    position = query_pos(source.cycle_ref)
-                    focus = position.get("cycle_focus") if isinstance(position, dict) else None
-                    if isinstance(focus, str) and focus.strip():
-                        sentence = self._first_sentence(focus, max_chars=100)
-                        if sentence:
-                            return f"{label}: {sentence}"
-                except Exception:
-                    pass
-            return f"{label} stage workspace"
-        supporting_labels = {
-            "companion": "Companion creation and collaboration workspace",
-            "deepfetch": "DeepFetch literature discovery workspace",
-            "acquisition": "Literature acquisition workspace",
-        }
-        return supporting_labels.get(source.root_kind, f"{source.root_kind} workspace")
-
     def _native_directories(self, current: WorkspaceLocation) -> tuple[dict, ...]:
         result = []
         for source in self._visible_locations(current):
@@ -586,27 +536,27 @@ class RootWorkspaces:
             writable = source == current and os.access(directory, os.W_OK)
             result.append({
                 **source.source(),
-                "workspace_kind": self._workspace_kind(source.root_kind),
-                "purpose": self._workspace_purpose(source),
                 "directory": str(directory),
                 "access": "read_write" if writable else "read",
             })
         return tuple(result)
 
-    def target_directory_prompt(self, target_ref: str, workspace_ref: str, directory: Path) -> str:
+    def target_delivery_scope(self, target_ref: str, workspace_ref: str, directory: Path) -> dict[str, object]:
         # Harness has already resolved the Target's current handle and fence.
         current = self._target_location(target_ref)
         if (current.workspace_ref, current.directory) != (workspace_ref, directory):
             raise OwnerConflict("workspace_scope_stale")
-        return self.native_directory_prompt(current)
+        return self.current_delivery_scope(current)
 
-    def _mounted_material_page(
-        self, current: WorkspaceLocation, *, offset: int = 0, limit: int = 8
-    ) -> dict[str, object]:
-        if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
-            raise OwnerConflict("mounted_materials_page_invalid")
+    def target_directory_prompt(self, target_ref: str, workspace_ref: str, directory: Path) -> str:
+        return "\n\n" + render_initial_scope_prompt(
+            self.target_delivery_scope(target_ref, workspace_ref, directory),
+            is_cycle=True,
+        )
+
+    def mounted_materials_snapshot(self, current: WorkspaceLocation) -> dict[str, object]:
         if self._hc is None or getattr(self._hc, "_database", None) is None:
-            return {"items": (), "total_count": 0, "offset": offset, "limit": limit, "next_offset": None}
+            return {"items": (), "total_count": 0, "query_revision": None}
         quest_ref = current.quest_ref
         init_id = current.initialization_id
         from sqlalchemy import text
@@ -632,7 +582,7 @@ class RootWorkspaces:
             "))))"
             ")"
         )
-        with self._hc._database.read() as connection:
+        with self._hc._database.read_snapshot() as connection:
             if init_id is None and quest_ref is not None:
                 init_id = connection.execute(
                     text("SELECT initialization_id FROM rg_quests WHERE quest_ref=:q"),
@@ -644,34 +594,45 @@ class RootWorkspaces:
                     {"i": init_id},
                 ).scalar_one_or_none()
             if quest_ref is None and init_id is None:
-                return {"items": (), "total_count": 0, "offset": offset, "limit": limit, "next_offset": None}
-            from meta_research.work_materials import scope_material_alias_map
+                return {"items": (), "total_count": 0, "query_revision": None}
+            from meta_research.research_pagination import bind_page
+            from meta_research.work_materials import materials_page_revision, scope_material_alias_map
 
             alias_map = scope_material_alias_map(
                 connection, quest_ref=quest_ref, initialization_id=init_id
             )
-            params = {"quest": quest_ref, "init": init_id, "limit": limit + 1, "offset": offset}
-            total_count = int(
-                connection.execute(
-                    text("SELECT COUNT(DISTINCT r.reference_ref) " + where_clause),
-                    {"quest": quest_ref, "init": init_id},
-                ).scalar_one()
-            )
             rows = connection.execute(
                 text(
-                    "SELECT r.reference_ref, r.selection_json, s.command_json, s.anchor_kind "
+                    "SELECT r.reference_ref, r.submission_ref, r.selection_json, s.command_json, s.anchor_kind "
                     + where_clause
-                    + " ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC "
-                    "LIMIT :limit OFFSET :offset"
+                    + " ORDER BY s.created_at ASC, r.ordinal ASC, r.reference_ref ASC"
                 ),
-                params,
+                {"quest": quest_ref, "init": init_id},
             ).all()
+            deduped_rows = []
+            seen: set[str] = set()
+            for row in rows:
+                ref = str(row.reference_ref)
+                if ref in seen:
+                    continue
+                seen.add(ref)
+                deduped_rows.append(row)
+            if quest_ref:
+                qrev = materials_page_revision(
+                    connection,
+                    quest_ref=quest_ref,
+                    query="",
+                    rows=deduped_rows,
+                    offset=0,
+                )
+            else:
+                qrev = bind_page(
+                    {"entry": "work_materials", "quest_ref": None, "query": ""},
+                    [[str(r.reference_ref), str(r.submission_ref)] for r in deduped_rows],
+                    offset=0,
+                )
         mounted: list[dict[str, object]] = []
-        seen: set[str] = set()
-        for row in rows[:limit]:
-            if row.reference_ref in seen:
-                continue
-            seen.add(row.reference_ref)
+        for row in deduped_rows:
             selection = json.loads(row.selection_json)
             command = json.loads(row.command_json)
             public_ref = alias_map.get(str(row.reference_ref), str(row.reference_ref))
@@ -685,13 +646,29 @@ class RootWorkspaces:
             if isinstance(description, str) and description.strip():
                 entry["description"] = description
             mounted.append(entry)
-        next_offset = offset + limit if len(rows) > limit else None
         return {
             "items": tuple(mounted),
+            "total_count": len(mounted),
+            "query_revision": qrev,
+        }
+
+    def _mounted_material_page(
+        self, current: WorkspaceLocation, *, offset: int = 0, limit: int = 8
+    ) -> dict[str, object]:
+        if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
+            raise OwnerConflict("mounted_materials_page_invalid")
+        snapshot = self.mounted_materials_snapshot(current)
+        all_items = snapshot["items"]
+        page_items = all_items[offset : offset + limit]
+        total_count = int(snapshot["total_count"])
+        next_offset = offset + limit if offset + limit < total_count else None
+        return {
+            "items": tuple(page_items),
             "total_count": total_count,
             "offset": offset,
             "limit": limit,
             "next_offset": next_offset,
+            "query_revision": snapshot["query_revision"],
         }
 
     def _mounted_material_references(
@@ -699,53 +676,22 @@ class RootWorkspaces:
     ) -> tuple[dict[str, object], ...]:
         return tuple(self._mounted_material_page(current, offset=offset, limit=limit)["items"])
 
+    def current_delivery_scope(self, current: WorkspaceLocation) -> dict[str, object]:
+        snapshot = self.mounted_materials_snapshot(current)
+        return {
+            "work_directories": [
+                prompt_work_directory(entry) for entry in self._native_directories(current)
+            ],
+            "mounted_materials": list(snapshot["items"]),
+            "mounted_materials_query_revision": snapshot["query_revision"],
+            "is_cycle": current.cycle_ref is not None,
+        }
+
     def native_directory_prompt(self, current: WorkspaceLocation) -> str:
-        scope = (
-            "For Cycle work, the current and previous two Cycles follow the Quest research sequence; "
-            "listed paths are limited to this root's scope. "
-            "Stage workspaces (workspace_kind=stage_workspace) hold stage scratch and analysis files; "
-            "Target workspaces (workspace_kind=target_workspace) hold formal execution desks (inputs/ frozen read-only, implementation/, outputs/, research-note.md) and are cleaned up after the 3-Cycle window unless retained in RM. "
-            if current.cycle_ref is not None else
-            "This work follows its own workspace lifecycle, outside the three-Cycle window. "
+        return "\n\n" + render_initial_scope_prompt(
+            self.current_delivery_scope(current),
+            is_cycle=current.cycle_ref is not None,
         )
-        fields = ("workspace_ref", "work_ref", "workspace_kind", "root_kind", "purpose",
-                  "quest_ref", "cycle_ref", "target_ref", "context_generation", "directory", "access")
-        directories = [
-            {key: entry[key] for key in fields if entry.get(key) is not None}
-            for entry in self._native_directories(current)
-        ]
-        prompt = ("\n\nUse native file or shell tools in these work directories. "
-                  + scope
-                  + "Unlisted paths are not granted and do not imply absent research history; "
-                  "use authorized exact readers for relevant historical content. "
-                  "Write only in your own read_write directory; other listed work is read-only. "
-                  "Do not traverse parent directories, private spools or authority stores. "
-                  "Presence does not admit a formal asset. Work directories: "
-                  + canonical_json(directories))
-        mounted_page = self._mounted_material_page(current, offset=0, limit=8)
-        mounted = mounted_page["items"]
-        if mounted:
-            prompt += (
-                "\nMounted server materials (persistent read-only references, directly accessible on host "
-                "or via human_interaction.read with entry_kind=\"materials\"): "
-                + canonical_json(list(mounted))
-            )
-            if mounted_page["next_offset"] is not None:
-                prompt += (
-                    "\nMounted server materials page: "
-                    + canonical_json({
-                        "shown_count": len(mounted),
-                        "total_count": mounted_page["total_count"],
-                        "offset": mounted_page["offset"],
-                        "limit": mounted_page["limit"],
-                        "next_offset": mounted_page["next_offset"],
-                        "reader": {
-                            "operation_id": "human_interaction.read",
-                            "arguments": {"entry_kind": "materials", "limit": 50},
-                        },
-                    })
-                )
-        return prompt
 
     def list_companion_files(self, scope_ref: str, root_session_ref: str, *, offset=0, limit=50):
         """List the requested page for the human-facing Companion file panel."""

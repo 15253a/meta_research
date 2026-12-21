@@ -46,7 +46,7 @@ from meta_research.owners.agent_runtime_harness import (
     TargetRootObservationPage,
     target_provider_ceiling_recovery_ref,
 )
-from meta_research.owners.common import canonical_hash
+from meta_research.owners.common import canonical_hash, canonical_json
 from meta_research.error_contract import error_contract_from_legacy
 from meta_research.provider_supervisor import (
     PROVIDER_SUPERVISOR_MAX_TIMEOUT_SECONDS,
@@ -89,6 +89,12 @@ from meta_research.semantic_owner_gateway import (
 from meta_research.target_raw_output import (
     TargetRawOutputStore,
     TargetRawOutputUnavailable,
+)
+from meta_research.delivery_scope import (
+    build_delivered_scope_snapshot,
+    render_continuation_scope_prompt,
+    render_initial_scope_prompt,
+    strip_scope_lines,
 )
 from meta_research.runtime_conditions import (compose_runtime_prompt, render_runtime_conditions, selected_stage_model,
     resume_runtime_conditions, runtime_conditions_from_prompt)
@@ -2242,22 +2248,49 @@ class HarnessRuntime:
             raise HarnessAdmissionError("target_run_workspace_unavailable")
         return workspace_ref, path
 
-    def _target_work_prompt(self, prompt, admission, request, workspace_ref, directory, *, resume=False):
-        conditions = render_runtime_conditions(directory, run_ref=admission.run.run_ref, target_ref=request.target_ref)
-        if self._root_workspaces is not None:
-            try:
-                conditions += self._root_workspaces.target_directory_prompt(
-                    request.target_ref, workspace_ref, directory)
-            except Exception as error:
-                raise HarnessAdmissionError(str(getattr(error, "code", "target_run_workspace_unavailable"))) from error
+    def _target_work_prompt(
+        self, prompt, admission, request, workspace_ref, directory, *, resume=False
+    ) -> tuple[str, dict[str, object] | None]:
+        time_conditions = render_runtime_conditions(
+            directory, run_ref=admission.run.run_ref, target_ref=request.target_ref
+        )
         if resume:
             prior = self._owner.prior_target_inputs(admission.run.run_ref)
-            conditions = resume_runtime_conditions(
-                conditions,
-                tuple(value for text in reversed(prior) if (value := runtime_conditions_from_prompt(text))),
+            time_conditions = resume_runtime_conditions(
+                time_conditions,
+                tuple(
+                    cleaned
+                    for text in reversed(prior)
+                    if (cleaned := strip_scope_lines(runtime_conditions_from_prompt(text)))
+                ),
                 ordered=True,
             )
-        return compose_runtime_prompt(prompt, conditions)
+        scope_text = ""
+        delivered_scope: dict[str, object] | None = None
+        if self._root_workspaces is not None:
+            try:
+                current_scope = self._root_workspaces.target_delivery_scope(
+                    request.target_ref, workspace_ref, directory
+                )
+            except Exception as error:
+                raise HarnessAdmissionError(
+                    str(getattr(error, "code", "target_run_workspace_unavailable"))
+                ) from error
+            delivered_scope = build_delivered_scope_snapshot(current_scope)
+            if not resume:
+                scope_text = render_initial_scope_prompt(current_scope, is_cycle=True)
+            else:
+                latest_reader = getattr(self._owner, "latest_target_delivered_scope", None)
+                baseline_scope, is_dirty = (
+                    latest_reader(admission.run.run_ref)
+                    if callable(latest_reader)
+                    else (None, True)
+                )
+                scope_text = render_continuation_scope_prompt(
+                    current_scope, baseline_scope=baseline_scope, dirty=is_dirty
+                )
+        combined = "\n".join(part for part in (time_conditions, scope_text) if part)
+        return compose_runtime_prompt(prompt, combined), delivered_scope
 
     def _operation_requires_resume(self, request_ref: str) -> bool:
         try:
@@ -2353,6 +2386,7 @@ class HarnessRuntime:
         )
         recovery_model_binding = None
         target_adapter = self._adapters[request.harness_family]
+        delivered_scope: dict[str, object] | None = None
         if isinstance(request, TargetHarnessRequest) and working_directory is not None:
             # Only a new operation gets current conditions. Reconciliation below
             # verifies and replays the original sealed prompt, including its conditions.
@@ -2374,7 +2408,7 @@ class HarnessRuntime:
                 model_ref = selected_stage_model(working_directory, "target", run_ref=admission.run.run_ref,
                                                  target_ref=request.target_ref, default=request.model_ref)
             request = replace(request, model_ref=model_ref)
-            prompt = self._target_work_prompt(prompt, admission, request, workspace_ref, working_directory, resume=resume)
+            prompt, delivered_scope = self._target_work_prompt(prompt, admission, request, workspace_ref, working_directory, resume=resume)
         if isinstance(request, TargetHarnessRequest) and working_directory is not None and not resume:
             # These hints belong to a new operation's durable prompt snapshot.
             from meta_research.target_execution_contract import target_execution_reading_prompt
@@ -2421,6 +2455,7 @@ class HarnessRuntime:
             frozen_prompt=prompt,
             recovery_model_binding=recovery_model_binding,
             invocation_material=invocation_material if recovery_model_binding else None,
+            delivered_scope=delivered_scope,
         )
         if consume_recovery_channel:
             self._recovered_target_requests.pop(request_ref, None)
@@ -2439,6 +2474,7 @@ class HarnessRuntime:
             human_request_continuation=human_request_continuation,
             guidance_binding=guidance_binding,
             external_mcp_snapshot=external_snapshot,
+            delivered_scope=delivered_scope,
         )
 
     def reconcile_probe_turn(
@@ -2696,6 +2732,7 @@ class HarnessRuntime:
         terminal_replay_only: bool = False,
         guidance_binding: FrozenGuidanceBinding | None = None,
         external_mcp_snapshot: ExternalMcpOperationSnapshot | None = None,
+        delivered_scope: dict[str, object] | None = None,
     ) -> HarnessProbeRun:
         if adapter is None:
             adapter = self._adapters[request.harness_family]
@@ -2798,6 +2835,7 @@ class HarnessRuntime:
                     operation_ref=operation_ref,
                     native_session_ref=error.native_session_ref,
                     transport_receipt=error.transport_receipt,
+                    delivered_scope=delivered_scope,
                 )
                 if isinstance(request, TargetHarnessRequest)
                 and error.native_session_ref is not None
@@ -2932,6 +2970,7 @@ class HarnessRuntime:
                 operation_ref=operation_ref,
                 native_session_ref=result.native_session_ref,
                 transport_receipt=result.transport_receipt,
+                delivered_scope=delivered_scope,
             )
             if parked is not None:
                 if self._runtime_protection is not None:
@@ -3121,6 +3160,7 @@ class HarnessRuntime:
             native_session_ref=result.native_session_ref,
             profile=profile,
             evidence_events=result.evidence_events,
+            delivered_scope=delivered_scope,
         )
         if self._runtime_protection is not None:
             self._finish_runtime_effect(
@@ -3914,19 +3954,24 @@ class HarnessRuntime:
         frozen_prompt: str,
         recovery_model_binding: dict[str, object] | None = None,
         invocation_material: dict[str, object] | None = None,
+        delivered_scope: dict[str, object] | None = None,
     ) -> None:
         try:
-            self._owner.start_operation(
-                run_ref=run.run_ref,
-                operation_ref=operation_ref,
-                generation=generation,
-                invocation_hash=invocation_hash,
-                resume=resume,
-                model_ref=model_ref,
-                frozen_prompt=frozen_prompt,
-                **({"recovery_model_binding": recovery_model_binding, "invocation_material": invocation_material}
-                   if recovery_model_binding else {}),
-            )
+            kwargs: dict[str, object] = {
+                "run_ref": run.run_ref,
+                "operation_ref": operation_ref,
+                "generation": generation,
+                "invocation_hash": invocation_hash,
+                "resume": resume,
+                "model_ref": model_ref,
+                "frozen_prompt": frozen_prompt,
+            }
+            if recovery_model_binding:
+                kwargs["recovery_model_binding"] = recovery_model_binding
+                kwargs["invocation_material"] = invocation_material
+            if delivered_scope is not None:
+                kwargs["delivered_scope_json"] = canonical_json(delivered_scope)
+            self._owner.start_operation(**kwargs)
         except AgentRuntimeHarnessError as error:
             raise HarnessAdmissionError(error.code) from error
 
@@ -4055,15 +4100,19 @@ class HarnessRuntime:
         native_session_ref: str,
         profile: dict[str, object],
         evidence_events: tuple[dict[str, object], ...],
+        delivered_scope: dict[str, object] | None = None,
     ) -> None:
         try:
-            self._owner.complete_operation(
-                operation_ref=operation_ref,
-                run_ref=run_ref,
-                native_session_ref=native_session_ref,
-                profile=profile,
-                evidence_events=evidence_events,
-            )
+            kwargs: dict[str, object] = {
+                "operation_ref": operation_ref,
+                "run_ref": run_ref,
+                "native_session_ref": native_session_ref,
+                "profile": profile,
+                "evidence_events": evidence_events,
+            }
+            if delivered_scope is not None:
+                kwargs["delivered_scope_json"] = canonical_json(delivered_scope)
+            self._owner.complete_operation(**kwargs)
         except AgentRuntimeHarnessError as error:
             raise HarnessAdmissionError(error.code) from error
 
@@ -4074,6 +4123,7 @@ class HarnessRuntime:
         operation_ref: str,
         native_session_ref: str,
         transport_receipt: dict[str, object] | None = None,
+        delivered_scope: dict[str, object] | None = None,
     ) -> HarnessProbeRun | None:
         checkpoint = getattr(
             self._owner,
@@ -4083,12 +4133,15 @@ class HarnessRuntime:
         if not callable(checkpoint):
             return None
         try:
-            record = checkpoint(
-                operation_ref=operation_ref,
-                run_ref=admission.run.run_ref,
-                native_session_ref=native_session_ref,
-                transport_receipt=transport_receipt,
-            )
+            kwargs: dict[str, object] = {
+                "operation_ref": operation_ref,
+                "run_ref": admission.run.run_ref,
+                "native_session_ref": native_session_ref,
+                "transport_receipt": transport_receipt,
+            }
+            if delivered_scope is not None:
+                kwargs["delivered_scope_json"] = canonical_json(delivered_scope)
+            record = checkpoint(**kwargs)
         except AgentRuntimeHarnessError as error:
             self._owner.record_operation_failure(operation_ref, error.code,
                 durable_outcome="unknown", expected_running_run_ref=admission.run.run_ref)

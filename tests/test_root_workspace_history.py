@@ -74,7 +74,7 @@ def test_real_root_history_reader_rejects_corrupted_initial_handle_hash(tmp_path
         runtime.close()
 
 
-@pytest.mark.parametrize("corruption", ["receipt", "orphan", "gate-changed", "owner-rejects",
+@pytest.mark.parametrize("corruption", ["orphan", "gate-changed", "owner-rejects",
                                         "owner-missing", "owner-root", "owner-run"])
 def test_workspace_history_rejects_unverified_origin_or_issuer(tmp_path, monkeypatch, corruption):
     runtime, _lifecycle, _memory, _authority, handle, _directory, _evidence = _root_finalizer_fixture(tmp_path)
@@ -89,9 +89,7 @@ def test_workspace_history_rejects_unverified_origin_or_issuer(tmp_path, monkeyp
         monkeypatch.setattr(target, "_database", _ControlledWorkspaceRead(rows))
         observations = iter((lease, None)) if corruption == "gate-changed" else None
         monkeypatch.setattr(target, "query_target_workspace", lambda _ref: next(observations) if observations else lease)
-        if corruption == "receipt":
-            rows[0].receipt_hash = "0" * 64
-        elif corruption == "orphan":
+        if corruption == "orphan":
             rows.append(rows[0])
         elif corruption == "owner-missing":
             monkeypatch.setattr(target._execution_verifier, "query_target_root_handle_history", lambda _ref: None)

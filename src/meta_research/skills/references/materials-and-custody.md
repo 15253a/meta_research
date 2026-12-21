@@ -55,7 +55,7 @@ Target 沿[正式工作交接](../target-execution/references/formal-work.md)提
 
 ## 当前工作目录与回复材料
 
-宿主在 `Work directories` 中列出本根可达的工作目录及 `access`（仅在 `read_write` 目录内写入，`read` 目录只读；Target `inputs/` 冻结只读）。普通目录读取直接用原生文件/shell 能力，未列出目录不代表无历史或已读完。
+宿主在 `Work directories` 中列出本根可达的工作目录及 `access`（仅在 `read_write` 目录内写入，`read` 目录只读；Target `inputs/` 冻结只读）。普通目录读取直接用原生文件/shell 能力，未列出目录不代表无历史或已读完。同会话续轮按原子基线推送授权变更：`mode: "delta"` 仅含 `added`、`removed`（挂载材料另附 `added_total` 与超 8 项时的合规 `mounted_materials_page`），若上次调用未闭环或失败则发送 `mode: "replace_all"` 覆盖全集；`Mounted server materials` 分页统一使用 `limit=20` 与共享 `query_revision`。
 
 HumanRequest 回复交回后，原根用原 `effect_id` 调 `effects.reconcile(operation_id="human_request.open", effect_id=...)`，再按 `resolution.response_ref` 调 `human_interaction.read(entry_kind="responses", ...)` 读取正式回复；`delivery.reply_file` 与 `uploaded_files` 在对应工作区以原生工具读取，外部目录沿 `delivery.work_materials` 授权引用读取。提交回应不自动登记 RG 资产，是否入库由 Agent 判断。
 

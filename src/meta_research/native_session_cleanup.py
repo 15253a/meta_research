@@ -20,7 +20,7 @@ from meta_research.database import (
     is_sqlite_corrupt,
     is_sqlite_full,
 )
-from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.owners.common import OwnerConflict, canonical_hash, is_safe_workspace_dirname
 from meta_research.owners.advancement_engine import recent_workspace_cycles
 from meta_research.owners.agent_runtime import _bundle_inbox_checkpoint_from_row
 from meta_research.owners.agent_runtime_harness import AgentRuntimeHarnessError
@@ -629,8 +629,12 @@ def _blocked_session_runs(leases, target_root, pending_uploads, pending_intakes)
     blocked = {}
     for run, workspace, name in leases:
         try:
+            if not is_safe_workspace_dirname(name):
+                blocked[run] = 'workspace_cleanup_unsafe_boundary'
+                continue
             path = target_root / name
-            if name != canonical_hash({'workspace_ref': workspace}) or path.resolve(strict=False) != path:
+            if (path.parent != target_root or path.is_symlink()
+                    or path.resolve(strict=False) != path):
                 blocked[run] = 'workspace_cleanup_unsafe_boundary'
             elif reason := _path_dependency(workspace, path, pending_uploads, pending_intakes):
                 blocked[run] = reason
@@ -655,13 +659,13 @@ def _window_reason(connection, candidate, windows):
 
 def _pending_intake_paths(connection):
     paths = []
-    for row in connection.execute(text("SELECT request_json,request_hash FROM rm_asset_intakes "
+    for row in connection.execute(text("SELECT request_json FROM rm_asset_intakes "
                                        "WHERE status IN ('queued','processing')")):
         try:
             request = json.loads(row.request_json)
         except (TypeError, ValueError) as error:
             raise OwnerConflict('workspace_cleanup_pending_intake_invalid') from error
-        if not isinstance(request, dict) or canonical_hash(request) != row.request_hash:
+        if not isinstance(request, dict):
             raise OwnerConflict('workspace_cleanup_pending_intake_invalid')
         if isinstance(request.get('source_locator'), str):
             paths.append(Path(request['source_locator']))
@@ -670,6 +674,8 @@ def _pending_intake_paths(connection):
 
 def _original_locators(connection):
     """Stored custody and human selections protect physical originals, even retired ones."""
+    from meta_research.target_workspace_cleanup import _hc_mounted_locators
+
     paths = set()
     for row in connection.execute(text("SELECT source_locator FROM rm_asset_custodies "
                                        "WHERE custody_mode='linked_local'")):
@@ -679,28 +685,15 @@ def _original_locators(connection):
         if not original.is_absolute():
             raise OwnerConflict('linked_local_locator_unavailable')
         paths.add(original)
-    for row in connection.execute(text(
-            "SELECT r.selection_json,r.selection_hash FROM hc_work_material_references r "
-            "JOIN hc_work_material_submissions s USING(submission_ref) "
-            "WHERE s.state IN ('ready','pending') AND "
-            "s.anchor_kind IN ('creation','manual','guidance','input','request')")):
-        try:
-            selection = json.loads(row.selection_json)
-        except (TypeError, ValueError) as error:
-            raise OwnerConflict('workspace_cleanup_material_reference_invalid') from error
-        if (not isinstance(selection, dict) or canonical_hash(selection) != row.selection_hash
-                or not isinstance(selection.get('absolute_path'), str)
-                or not Path(selection['absolute_path']).is_absolute()):
-            raise OwnerConflict('workspace_cleanup_material_reference_invalid')
-        original = Path(selection['absolute_path'])
-        paths.add(original)
+    for locator in _hc_mounted_locators(connection):
+        paths.add(Path(locator))
     return tuple(paths)
 
 
 def _pending_human_uploads(connection):
     workspaces = set()
     for row in connection.execute(text(
-            "SELECT s.command_json,s.command_hash,s.receiver_json,w.workspace_ref "
+            "SELECT s.command_json,s.receiver_json,w.workspace_ref "
             "FROM hc_work_material_submissions s JOIN hc_work_material_roots w USING(submission_ref) "
             "WHERE s.state='pending'")):
         try:
@@ -708,8 +701,7 @@ def _pending_human_uploads(connection):
             receiver = json.loads(row.receiver_json)
         except (TypeError, ValueError) as error:
             raise OwnerConflict('workspace_cleanup_material_reference_invalid') from error
-        if (not isinstance(command, dict) or not isinstance(receiver, dict) or canonical_hash(command) != row.command_hash
-                or command.get('receiver') != receiver
+        if (not isinstance(command, dict) or not isinstance(receiver, dict)
                 or not any(root.get('workspace_ref') == row.workspace_ref for root in receiver.get('roots', []))):
             raise OwnerConflict('workspace_cleanup_material_reference_invalid')
         if command.get('uploads'):
@@ -748,19 +740,26 @@ def _verified_candidate_path(runtime, candidate):
         return None
     if candidate['root_kind'] == 'target':
         root = Path(runtime._target_agent._workspace_root)
-        path = root / candidate['root_name']
-        expected = canonical_hash({'workspace_ref': candidate['workspace_ref']})
+        dirname = candidate['root_name']
+        if not is_safe_workspace_dirname(dirname):
+            return None
+        path = root / dirname
     else:
         if runtime._root_workspaces is None:
             return None
         location = runtime._root_workspaces.read_stage_workspace_location(
             candidate['work_ref'], candidate['cycle_ref'], candidate['root_kind'])
         path = location.directory
-        root = path.parent
+        bases = getattr(runtime._root_workspaces, '_bases', None)
+        root = bases.get(candidate['root_kind']) if isinstance(bases, dict) else path.parent
+        if root is None:
+            root = path.parent
+        dirname = path.name
         candidate['workspace_ref'] = location.workspace_ref
-        expected = canonical_hash({'work_ref': candidate['work_ref']})
-    if (path.name != expected or root.is_symlink() or root.resolve() != root
-            or path.is_symlink() or path.resolve(strict=False) != path):
+        if not is_safe_workspace_dirname(dirname):
+            return None
+    if (not root.is_absolute() or root.is_symlink() or root.resolve() != root
+            or path.parent != root or path.is_symlink() or path.resolve(strict=False) != path):
         return None
     if failed:
         owner = runtime._agent_runtime

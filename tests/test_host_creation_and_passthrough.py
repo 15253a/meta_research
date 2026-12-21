@@ -237,8 +237,14 @@ def test_pillar2_mounted_materials_passthrough_and_resume_updates(tmp_path):
             assert '"reference_ref":"M1"' in prompt
             assert reference["reference_ref"] not in prompt
 
-            # Resume runtime conditions surfaces newly mounted material references.
-            before = prompt
+            # Continuation scope delta surfaces newly mounted material references atomically.
+            from meta_research.delivery_scope import (
+                build_delivered_scope_snapshot,
+                render_continuation_scope_prompt,
+            )
+            before_scope = build_delivered_scope_snapshot(
+                runtime.root_workspaces.current_delivery_scope(binding.location)
+            )
             second = tmp_path / "added-file.txt"
             second.write_text("extra", encoding="utf-8")
             from test_public_human_reply_delivery import _login
@@ -254,8 +260,9 @@ def test_pillar2_mounted_materials_passthrough_and_resume_updates(tmp_path):
                 },
             )
             assert resp.status_code == 201
-            after = runtime.root_workspaces.native_directory_prompt(binding.location)
-            delta = resume_runtime_conditions(after, (before,), ordered=True)
+            after_scope = runtime.root_workspaces.current_delivery_scope(binding.location)
+            delta = render_continuation_scope_prompt(after_scope, baseline_scope=before_scope, dirty=False)
+            assert '"mode":"delta"' in delta
             assert str(second) in delta
     finally:
         runtime.close()
@@ -772,45 +779,6 @@ def test_p2_hardening_guards(tmp_path):
     from meta_research.creation_basis import _resolve_host_reference_ref
     from meta_research.creation_failure_cleanup import close_failed_initialization_work
     from meta_research.idea_skill import IdeaSkillUnavailable
-    from meta_research.runtime_conditions import _MOUNTED_MATERIALS_MARKER
-
-    # P2-1: Mounted material description containing "Work directories: " does not trigger JSONDecodeError.
-    before = (
-        'Use native tools. Work directories: [{"workspace_ref":"ws:1","directory":"/tmp/w1","access":"read_write"}]\n'
-        + _MOUNTED_MATERIALS_MARKER
-        + json.dumps([{
-            "reference_ref": "material:1",
-            "absolute_path": "/data/a",
-            "kind": "directory",
-            "access": "read_only",
-            "description": "Contains Work directories: [not valid json",
-        }])
-    )
-    after = (
-        'Use native tools. Work directories: [{"workspace_ref":"ws:1","directory":"/tmp/w1","access":"read_write"}]\n'
-        + _MOUNTED_MATERIALS_MARKER
-        + json.dumps([
-            {
-                "reference_ref": "material:1",
-                "absolute_path": "/data/a",
-                "kind": "directory",
-                "access": "read_only",
-                "description": "Contains Work directories: [not valid json",
-            },
-            {
-                "reference_ref": "material:2",
-                "absolute_path": "/data/b",
-                "kind": "file",
-                "access": "read_only",
-                "description": "Another Work directories: broken",
-            },
-        ])
-    )
-    delta = resume_runtime_conditions(after, (before,), ordered=True)
-    assert "挂载材料授权更新=" in delta
-    assert "工作目录授权更新=" not in delta
-    # Re-parsing the delta line itself must also not crash.
-    assert resume_runtime_conditions(after, (delta, before), ordered=True) == ""
 
     # P2-4: _resolve_host_reference_ref handles ValueError (e.g. embedded NUL) gracefully.
     assert _resolve_host_reference_ref("/tmp/bad\x00path", {"material:1": {"source": {"absolute_path": str(tmp_path), "kind": "directory"}}}) is None
