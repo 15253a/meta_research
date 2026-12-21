@@ -98,9 +98,9 @@ def _checkpoint(
     assert isinstance(research_context, dict)
     graph = research_context["graph_binding"]
     assert isinstance(graph, dict)
-    outcome_ref = "scientific-outcome:" + canonical_hash(
+    outcome_ref = "reasoning_outcome_" + canonical_hash(
         {"request_ref": request.request_ref}
-    )[:24]
+    )[:12]
     outcome: dict[str, object] = {
         "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
         "kind": "ScientificOutcomeCandidate",
@@ -111,52 +111,23 @@ def _checkpoint(
         "quest_ref": request.accepted_question.quest_ref,
         "goal_revision_ref": research_context["goal_revision_ref"],
         "foreground_epoch": request.epoch,
-        "disposition": "insufficient_evidence",
-        "claim": None,
-        "evidence": [],
-        "missing_evidence": [
-            "A bounded literature comparison for the proposed follow-up is missing."
+        "essence": "A bounded literature comparison for the proposed follow-up is missing.",
+        "key_findings": [],
+        "cruxes": [
+            {
+                "problem": "Missing literature comparison for follow-up question.",
+                "why_critical": "Determines whether the follow-up should proceed.",
+            }
         ],
-        "uncertainty_basis": [],
-        "support_scope": ["The accepted Question within the frozen context."],
-        "limitations": ["No substantive evidence was frozen."],
-        "causal_interpretation": {
-            "statement": "No causal interpretation is made.",
-            "attribution_basis_refs": [],
-            "confounders": [],
-        },
-        "research_synthesis": {
-            "cycle": {"cycle_ref": request.cycle_ref, "impact": "Evidence remains missing."},
-            "current_question": {
-                "question_ref": request.accepted_question.question_ref,
-                "prior_accepted_outcome_refs": [
-                    item["outcome_ref"]
-                    for item in graph["prior_current_question_outcomes"]
-                ],
-                "progress": "The missing comparison is now explicit.",
-            },
-            "parent_questions": [
-                {
-                    "question_ref": item["question_ref"],
-                    "impact": "unknown",
-                    "statement": "No material parent impact is yet supported.",
-                }
-                for item in graph["parent_question_bindings"]
-            ],
-            "quest": {
-                "quest_ref": request.accepted_question.quest_ref,
-                "goal_revision_ref": research_context["goal_revision_ref"],
-                "graph_revision_ref": graph["graph_revision_ref"],
-                "impact": "The frozen Goal remains open.",
-            },
-        },
+        "big_picture": "The frozen Goal remains open pending the follow-up question.",
+        "reframing": None,
+        "question_impacts": [],
         "is_authoritative": False,
     }
     scope = {
         "schema_ref": AUTONOMOUS_QUESTION_SCOPE_SCHEMA_REF,
         "kind": "AutonomousQuestionScope",
         "creation_mode": "AutonomousCreation",
-        "mode": "new",
         "source_quest_ref": outcome["quest_ref"],
         "source_cycle_ref": outcome["cycle_ref"],
         "source_reasoning_stage_run_request_ref": outcome[
@@ -172,8 +143,8 @@ def _checkpoint(
             "background": "The current Question covers one domain.",
             "scope_and_constraints": "Two authorized public image domains. Preserve labels and report uncertainty.",
         },
-        "parent_question_ref": None,
-        "decomposition_basis_refs": [],
+        "why_separate": "Requires an independent literature and evaluation axis.",
+        "acquisition_mode": "deepfetch",
         "entry_stage": "idea",
         "typed_skip_basis_refs_by_stage": {},
         "is_authoritative": False,

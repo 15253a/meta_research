@@ -824,7 +824,7 @@ class PublicProjection:
             summarize_health_alerts,
         )
         submission_revision = None
-        db = getattr(self._feed, "_database", None) or getattr(self._owners.get("research_graph"), "_database", None)
+        db = getattr(self._feed, "_database", None) or getattr(self._research_graph, "_database", None)
         if db is not None and isinstance(current_foreground, dict):
             try:
                 with db.read() as conn:
@@ -1230,7 +1230,7 @@ def _furthest_accepted_stage_result(
                 "result_ref": result_ref,
             }
             disposition = result.get("disposition")
-            if isinstance(disposition, str):
+            if stage.lower() != "reasoning" and isinstance(disposition, str):
                 summary["disposition"] = disposition
             return summary
     return None
@@ -1273,8 +1273,6 @@ def _committed_stage_result(
     closure = commit.closure or {}
     if stage == "bundle" and isinstance(closure.get("bundle_report"), dict):
         result["disposition"] = closure["bundle_report"].get("disposition")
-    elif stage == "reasoning":
-        result["disposition"] = closure.get("scientific_disposition")
     return result
 
 

@@ -687,20 +687,17 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DE
             latest_outcome_one_line = None
             if latest_row is not None:
                 latest_outcome_ref = latest_row.outcome_ref
-                latest_outcome_disposition = latest_row.scientific_disposition
                 try:
                     scientific = graph.read_question_scientific_outcome(
                         quest_ref=quest_ref,
                         question_ref=q.question_ref,
                         outcome_ref=latest_row.outcome_ref,
                     )
-                    latest_outcome_disposition = scientific.get("disposition", latest_outcome_disposition)
                     latest_outcome_one_line = _scientific_outcome_one_line(
-                        scientific, fallback_disposition=latest_outcome_disposition
+                        scientific, max_chars=160
                     )
                 except OwnerConflict:
-                    if latest_outcome_disposition:
-                        latest_outcome_one_line = f"[{latest_outcome_disposition}]"
+                    latest_outcome_one_line = None
             title = body.get("title", q.question_ref)
             objective_summary = compact_one_line(body.get("objective", ""), max_chars=200)
             one_line = compact_one_line(

@@ -16,9 +16,9 @@ async function workspace(page: Page, finding = false) {
     cycle_ordinal: 1, foreground, findings: { quest: [], question: [], cycle: [] }, reason: null,
     cycles: [{ cycle_ref: foreground.cycle_ref, question_ref: foreground.question_ref, ordinal: 1, stages: {} }],
   };
-  if (finding) overview.findings.cycle.push({ text: "一组测试出现改善，尚待复测。", disposition: "uncertain",
+  if (finding) overview.findings.cycle.push({ text: "一组测试出现改善，尚待复测。",
     quest_ref: foreground.quest_ref, question_ref: foreground.question_ref, cycle_ref: foreground.cycle_ref,
-    cycle_ordinal: 1, stage: "reasoning", epoch: 1, source: { commit_ref: "accepted-reasoning-1", outcome_ref: "uncertain-outcome-1" } });
+    cycle_ordinal: 1, stage: "reasoning", epoch: 1, source: { commit_ref: "accepted-reasoning-1", outcome_ref: "outcome-1" } });
   const summaries: TimelineSummaries = {
     schema_ref: "meta-research/timeline-summaries/v1", quest_ref: foreground.quest_ref, revision: 1,
     observed_at: 1_790_000_000, nodes: [{
@@ -62,7 +62,7 @@ test("saved recorder prose is identified as a process summary with its sources",
   expect(errors).toEqual([]);
 });
 
-test("research brief keeps an uncertain finding separate from confirmed conclusions", async ({ page }) => {
+test("research brief displays accepted reasoning finding without disposition", async ({ page }) => {
   const { errors } = await workspace(page, true);
   const brief = page.getByRole("region", { name: "研究近况", exact: true });
   await brief.scrollIntoViewIfNeeded();
@@ -70,11 +70,10 @@ test("research brief keeps an uncertain finding separate from confirmed conclusi
   await expect(brief.locator(".research-brief-state")).toBeVisible();
   await expect(brief).toContainText("正在核对实验结果，还需要更多证据。");
   await expect(brief).toContainText("过程摘要");
-  await expect(brief.getByText("待确认发现", { exact: true })).toBeVisible();
+  await expect(brief.getByText("已接纳研究判断", { exact: true })).toBeVisible();
   await expect(brief).toContainText("一组测试出现改善，尚待复测。");
-  await expect(brief.getByText("已确认科研结论", { exact: true })).toHaveCount(0);
   await brief.getByRole("button", { name: "查看发现依据" }).click();
-  await expect(page.getByRole("dialog")).toContainText("尚无确定结论");
+  await expect(page.getByRole("dialog")).toContainText("已接纳研究判断");
   expect(errors).toEqual([]);
 });
 

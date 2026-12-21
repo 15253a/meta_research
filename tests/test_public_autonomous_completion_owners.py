@@ -66,25 +66,30 @@ def _autonomous_inputs(runtime, quest: dict[str, object]):
     outcome = {
         "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
         "kind": "ScientificOutcomeCandidate",
-        "outcome_ref": "scientific-outcome:autonomous-owner",
+        "outcome_ref": "reasoning_outcome_autoowner1",
         "stage_run_request_ref": "stage-run-request:reasoning-owner",
         "cycle_ref": quest["cycle_ref"],
         "question_ref": quest["question_ref"],
         "quest_ref": quest["quest_ref"],
         "goal_revision_ref": goal_revision["goal_revision_ref"],
         "foreground_epoch": foreground["epoch"],
-        "disposition": "insufficient_evidence",
-        "claim": None,
-        "evidence": [],
-        "missing_evidence": ["缺少跨设备、同标注口径的正式比较结果。"],
-        "uncertainty_basis": [],
+        "essence": "缺少跨设备、同标注口径的正式比较结果。",
+        "key_findings": [],
+        "cruxes": [
+            {
+                "problem": "缺少跨设备比较。",
+                "why_critical": "决定是否需要新建子问题。",
+            }
+        ],
+        "big_picture": "当前 Goal 仍开放，需进一步核实。",
+        "reframing": None,
+        "question_impacts": [],
         "is_authoritative": False,
     }
     scope = {
         "schema_ref": AUTONOMOUS_QUESTION_SCOPE_SCHEMA_REF,
         "kind": "AutonomousQuestionScope",
         "creation_mode": "AutonomousCreation",
-        "mode": "new",
         "source_quest_ref": outcome["quest_ref"],
         "source_cycle_ref": outcome["cycle_ref"],
         "source_reasoning_stage_run_request_ref": outcome[
@@ -94,8 +99,8 @@ def _autonomous_inputs(runtime, quest: dict[str, object]):
         "source_question_ref": outcome["question_ref"],
         "source_foreground_epoch": outcome["foreground_epoch"],
         "question_blueprint": dict(_AUTONOMOUS_QUESTION),
-        "parent_question_ref": None,
-        "decomposition_basis_refs": [],
+        "why_separate": "需独立追踪跨设备比较问题。",
+        "acquisition_mode": "deepfetch",
         "entry_stage": "idea",
         "typed_skip_basis_refs_by_stage": {},
         "is_authoritative": False,
@@ -153,7 +158,7 @@ def _completion_inputs(runtime, quest: dict[str, object]):
     }
     candidate = {
         "schema_ref": CANDIDATE_COMPLETION_SCHEMA_REF,
-        "kind": "CandidateCompletion",
+        "kind": "complete_quest",
         "source_quest_ref": source["quest_ref"],
         "source_cycle_ref": source["cycle_ref"],
         "source_reasoning_stage_run_request_ref": source[
@@ -168,6 +173,7 @@ def _completion_inputs(runtime, quest: dict[str, object]):
             "milestone:accepted:bounded-comparison"
         ],
         "rationale": "当前已接纳里程碑满足精确 Goal revision。",
+        "deliverables": [],
         "is_authoritative": False,
     }
     return {

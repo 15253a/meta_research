@@ -392,7 +392,7 @@ async function openTimeline(page: Page, { runningBundle = false, secondTargetFir
           bundle_disposition: "work_required",
         })],
         bundle: [timelineArtifact("bundle", 3, { disposition: "completed", realized_experiment_keys: ["E1", "E2"], remaining_experiment_keys: [] })],
-        reasoning: [timelineArtifact("reasoning", 4, { claim: "跨模态一致性约束带来稳定的零样本迁移增益，且增益主要来自该约束本身。", disposition: "affirmed", research_synthesis: { cycle: { impact: "为扩大验证范围提供直接依据。" } } })],
+        reasoning: [timelineArtifact("reasoning", 4, { essence: "跨模态一致性约束带来稳定的零样本迁移增益，且增益主要来自该约束本身。", big_picture: "为扩大验证范围提供直接依据。", key_findings: [{ statement: "跨模态一致性约束带来稳定增益。", evidence_refs: ["ev-1"] }], cruxes: [], reframing: null, question_impacts: [] })],
       } },
       { cycle_ref: "cycle-r2", question_ref: "question-r2", ordinal: 2, stages: {
         idea: [timelineArtifact("idea", 1, null, "skipped")],
@@ -403,7 +403,7 @@ async function openTimeline(page: Page, { runningBundle = false, secondTargetFir
           bundle_disposition: "work_required",
         })],
         bundle: [timelineArtifact("bundle", 3, { disposition: "partial", realized_experiment_keys: ["E3"], remaining_experiment_keys: ["E4"] })],
-        reasoning: [timelineArtifact("reasoning", 4, { claim: "多数基准增益为正，但小样本基准出现回落，证据尚不充分。", disposition: "insufficient_evidence" })],
+        reasoning: [timelineArtifact("reasoning", 4, { essence: "多数基准增益为正，但小样本基准出现回落，证据尚不充分。", big_picture: "需在异质基准上补足样本。", key_findings: [], cruxes: [{ problem: "小样本回落", why_critical: "影响泛化判断" }], reframing: null, question_impacts: [] })],
       } },
       { cycle_ref: CYCLE_REF, question_ref: QUESTION_REF, ordinal: 3, stages: {
         idea: [timelineArtifact("idea", 1, { kind: "IdeaSet", candidates: [

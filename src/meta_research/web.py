@@ -3584,8 +3584,7 @@ def create_app(
                             outcome_ref=stage["outcome_ref"]
                             source=graph.read_question_scientific_outcome(
                                 quest_ref=quest_ref,question_ref=question_ref,outcome_ref=outcome_ref)
-                            claim=source.get("claim")
-                            summary=claim.get("text") if isinstance(claim,dict) else claim
+                            summary=source.get("essence") or source.get("big_picture")
                             entry_item["ref"]=outcome_ref
                             entry_item["source_ref"]=outcome_ref
                             entry_item["summary"]=str(summary or "")

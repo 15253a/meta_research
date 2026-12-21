@@ -76,7 +76,7 @@ const server=createServer(async(req,res)=>{
         assert.equal(u.searchParams.get("version_ref"),"response-version-"+index);
         return send({text:"Preserved response original "+index+".",next_offset:null,complete:true});
       }
-      if(u.searchParams.get("source_ref").startsWith("outcome-")) return send({text:JSON.stringify({claim:"The accepted conclusion remains readable.",support_scope:"Only the retained measurements."}),next_offset:null,complete:true});
+      if(u.searchParams.get("source_ref").startsWith("outcome-")) return send({text:JSON.stringify({essence:"The accepted conclusion remains readable.",support_scope:"Only the retained measurements."}),next_offset:null,complete:true});
       if(u.searchParams.get("source_ref")==="environment-simulator") {
         const version=u.searchParams.get("version_ref");assert.ok(["asset-env-manual","asset-env-config"].includes(version));
         return send({text:version==="asset-env-manual"?"Exact simulator manual.":"Exact simulator configuration.",next_offset:null,complete:true});

@@ -109,9 +109,9 @@ def test_wave2c_all_five_skills_within_6kb(rel_path: str) -> None:
     assert size <= 6144, f"{rel_path} must be <= 6144 bytes, got {size} bytes"
 
 
-def test_wave2c_reasoning_skill_retains_direct_candidate_completion_rule() -> None:
+def test_wave2c_reasoning_skill_retains_direct_complete_quest_rule() -> None:
     body = (REPO_ROOT / "src/meta_research/skills/reasoning_stage/SKILL.md").read_text(encoding="utf-8")
-    assert "CandidateCompletion" in body
+    assert "complete_quest" in body
     assert "human_request.open" in body
 
 

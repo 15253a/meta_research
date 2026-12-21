@@ -19,8 +19,8 @@ _GOAL_REVISION_REF = "quest-goal-revision-completion-test"
 
 def _candidate() -> dict[str, object]:
     return {
-        "schema_ref": "meta-research/candidate-completion/v1",
-        "kind": "CandidateCompletion",
+        "schema_ref": "meta-research/complete-quest/v2",
+        "kind": "complete_quest",
         "source_quest_ref": _QUEST_REF,
         "source_cycle_ref": _CYCLE_REF,
         "source_reasoning_stage_run_request_ref": _REQUEST_REF,
@@ -31,6 +31,7 @@ def _candidate() -> dict[str, object]:
         "current_goal_revision_ref": _GOAL_REVISION_REF,
         "completion_milestone_basis_refs": ["stage-commit-idea"],
         "rationale": "The bounded milestone basis is terminal.",
+        "deliverables": [],
         "is_authoritative": False,
     }
 
@@ -336,7 +337,7 @@ def test_recovers_and_crosses_exactly_one_owner_effect_per_tick() -> None:
 
     advancement.commit = _Commit(
         {
-            "transition_kind": "candidate_completion",
+            "transition_kind": "complete_quest",
             "transition_ref": _CANDIDATE_REF,
             "transition_hash": canonical_hash(_candidate()),
             "transition": _candidate(),

@@ -1525,12 +1525,6 @@ export type ReasoningStageProjection = {
   run: IdeaStageProjection["run"];
   reasoning_acceptance: {
     status: string;
-    disposition?:
-      | "affirmed"
-      | "denied"
-      | "uncertain"
-      | "insufficient_evidence"
-      | string;
     outcome_ref?: string | null;
     content: IdeaAcceptanceFact;
     domain: IdeaAcceptanceFact;
@@ -1539,14 +1533,14 @@ export type ReasoningStageProjection = {
   transition: {
     status: string;
     schema_ref?: string;
-    kind?: "NextCycleProposal" | "CandidateCompletion" | string;
+    kind?: "next_cycle" | "complete_quest" | string;
+    created_question_ref?: string | null;
     ref?: string;
     hash?: string;
     is_authoritative?: boolean;
     [key: string]: unknown;
   };
   stage_commit: null | (NonNullable<IdeaStageProjection["stage_commit"]> & {
-    disposition?: string;
     transition_kind?: string;
     transition_ref?: string;
   });
@@ -1558,6 +1552,7 @@ export type AutonomousCreationView = {
   context_ref: string;
   generation: number;
   creation_mode: "AutonomousCreation";
+  acquisition_mode?: "direct" | "deepfetch";
   status: string;
   checkpoint: { ref: string; hash: string };
   source: {
@@ -1583,10 +1578,10 @@ export type AutonomousCreationView = {
     question?: Record<string, unknown>;
     [key: string]: unknown;
   };
-  deepfetch: {
-    required: true;
-    waiver_allowed: false;
-    human_authorization_required: false;
+  deepfetch: null | {
+    required: boolean;
+    waiver_allowed?: boolean;
+    human_authorization_required?: boolean;
     authorization_receipt_ref?: string | null;
     status: string;
     request_ref?: string | null;

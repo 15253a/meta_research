@@ -47,7 +47,6 @@ from meta_research.reasoning_contract import (
     AUTONOMOUS_QUESTION_PROPOSAL_SCHEMA_REF,
     REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF,
     REASONING_REVIEW_SCHEMA_REF,
-    SCIENTIFIC_OUTCOMES,
     ReasoningContractError,
     VerifiedReasoningCompletionLineage,
     autonomous_question_proposal_from_scope,
@@ -733,7 +732,6 @@ class AcceptedReasoningScientificCandidate:
     content_ref: str
     scientific_outcome_ref: str
     outcome_hash: str
-    scientific_disposition: str
     autonomous_scope_hash: str
     reviewed_draft_hash: str
     review_hash: str
@@ -748,23 +746,23 @@ class AcceptedReasoningScientificCandidate:
 
 @dataclass(frozen=True)
 class AcceptedAutonomousQuestionContent:
-    context_ref: str
-    reasoning_checkpoint_ref: str
-    reasoning_checkpoint_hash: str
+    context_ref: str | None
+    reasoning_checkpoint_ref: str | None
+    reasoning_checkpoint_hash: str | None
     source_scientific_outcome_ref: str
     source_stage_request_ref: str
     source_cycle_ref: str
     source_foreground_epoch: int
     source_quest_ref: str
     source_question_ref: str
-    source_candidate_content_ref: str
-    source_candidate_content_receipt: AcceptanceReceipt
-    source_scientific_domain_receipt: AcceptanceReceipt
+    source_candidate_content_ref: str | None
+    source_candidate_content_receipt: AcceptanceReceipt | None
+    source_scientific_domain_receipt: AcceptanceReceipt | None
     autonomous_scope_hash: str
-    autonomous_scope: dict[str, object]
-    literature_snapshot_ref: str
-    literature_snapshot_hash: str
-    literature_snapshot_receipt: AcceptanceReceipt
+    autonomous_scope: dict[str, object] | None
+    literature_snapshot_ref: str | None
+    literature_snapshot_hash: str | None
+    literature_snapshot_receipt: AcceptanceReceipt | None
     proposal_ref: str
     proposal_hash: str
     proposal: dict[str, object]
@@ -773,6 +771,7 @@ class AcceptedAutonomousQuestionContent:
     schema_ref: str
     question: dict[str, object]
     receipt: AcceptanceReceipt
+    acquisition_mode: str = "deepfetch"
 
 
 @dataclass(frozen=True)
@@ -2338,7 +2337,12 @@ class SQLiteResearchMemoryReceiptVerifier:
             or canonical_hash(scientific) != row.outcome_hash
             or canonical_json(transition) != row.transition_json
             or canonical_hash(transition) != row.transition_hash
-            or outcome.get(row.transition_kind) != transition
+            or outcome.get(
+                "next_cycle_proposal"
+                if row.transition_kind == "next_cycle"
+                else "candidate_completion"
+            )
+            != transition
             or scientific.get("outcome_ref") != row.scientific_outcome_ref
             or scientific.get("cycle_ref") != row.cycle_ref
             or scientific.get("stage_run_request_ref") != row.request_ref):
@@ -2418,7 +2422,7 @@ class SQLiteResearchMemoryReceiptVerifier:
                 {"content_ref": content_ref, "submission_ref": submission_ref},
             ).first()
         if row is None or (
-            row.transition_kind != "candidate_completion"
+            row.transition_kind != "complete_quest"
             or row.transition_ref != transition_ref
         ):
             raise OwnerConflict("reasoning_completion_lineage_invalid")
@@ -2567,7 +2571,7 @@ class SQLiteResearchMemoryReceiptVerifier:
     def verify_autonomous_question_content_receipt(
         self,
         *,
-        reasoning_checkpoint_ref: str,
+        reasoning_checkpoint_ref: str | None = None,
         content_ref: str,
         content_hash: str,
         receipt: AcceptanceReceipt,
@@ -2592,6 +2596,34 @@ class SQLiteResearchMemoryReceiptVerifier:
                 ),
                 {"content_ref": content_ref},
             ).first()
+            if row is not None and getattr(row, "acquisition_mode", "deepfetch") == "direct":
+                if (
+                    (
+                        source_scientific_outcome_ref is not None
+                        and row.source_scientific_outcome_ref
+                        != source_scientific_outcome_ref
+                    )
+                    or row.question_hash != content_hash
+                    or row.receipt_ref != receipt.receipt_ref
+                    or row.receipt_hash != receipt.payload_hash
+                    or row.receipt_hash
+                    != _autonomous_question_content_receipt_hash(row)
+                ):
+                    raise OwnerConflict("autonomous_question_content_receipt_invalid")
+                _verify_autonomous_question_content_object(self._object_store, row)
+                try:
+                    proposal = decoded_object(row.proposal_json)
+                    question = decoded_object(row.question_json)
+                except (TypeError, ValueError) as error:
+                    raise OwnerConflict("autonomous_question_content_invalid") from error
+                if (
+                    canonical_json(proposal) != row.proposal_json
+                    or canonical_json(question) != row.question_json
+                    or row.proposal_hash != canonical_hash(proposal)
+                    or row.question_hash != canonical_hash(question)
+                ):
+                    raise OwnerConflict("autonomous_question_content_invalid")
+                return
             candidate = (
                 None
                 if row is None
@@ -7775,12 +7807,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         ):
             raise OwnerConflict("scientific_outcome_binding_invalid")
         scientific_outcome_ref = scientific_outcome.get("outcome_ref")
-        scientific_disposition = scientific_outcome.get("disposition")
-        if (
-            not isinstance(scientific_outcome_ref, str)
-            or not scientific_outcome_ref
-            or scientific_disposition not in SCIENTIFIC_OUTCOMES
-        ):
+        if not isinstance(scientific_outcome_ref, str) or not scientific_outcome_ref:
             raise OwnerConflict("scientific_outcome_binding_invalid")
         checkpoint_verifier(
             request_ref=request_ref,
@@ -7828,7 +7855,6 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             "checkpoint_hash": checkpoint_hash,
             "scientific_outcome_ref": scientific_outcome_ref,
             "outcome_hash": outcome_hash,
-            "scientific_disposition": scientific_disposition,
             "autonomous_scope_hash": autonomous_scope_hash,
             "evidence_closure_hash": evidence_closure_hash,
             "reviewed_draft_hash": reviewed_draft_hash,
@@ -7878,7 +7904,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         "run_ref, attempt_ref, fence_ref, submission_ref, "
                         "checkpoint_ref, checkpoint_json, checkpoint_hash, "
                         "scientific_outcome_ref, scientific_outcome_json, "
-                        "outcome_hash, scientific_disposition, "
+                        "outcome_hash, "
                         "autonomous_scope_json, autonomous_scope_hash, "
                         "evidence_closure_json, evidence_closure_hash, review_json, "
                         "reviewed_draft_hash, review_hash, object_path, "
@@ -7892,7 +7918,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         ":fence_ref, :submission_ref, :checkpoint_ref, "
                         ":checkpoint_json, :checkpoint_hash, "
                         ":scientific_outcome_ref, :scientific_outcome_json, "
-                        ":outcome_hash, :scientific_disposition, "
+                        ":outcome_hash, "
                         ":autonomous_scope_json, :autonomous_scope_hash, "
                         ":evidence_closure_json, :evidence_closure_hash, "
                         ":review_json, :reviewed_draft_hash, :review_hash, "
@@ -8199,7 +8225,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             connection.execute(
                 text(
                     "INSERT INTO rm_autonomous_question_contents "
-                    "(content_ref, context_ref, reasoning_checkpoint_ref, "
+                    "(content_ref, acquisition_mode, context_ref, reasoning_checkpoint_ref, "
                     "reasoning_checkpoint_hash, source_scientific_outcome_ref, "
                     "source_candidate_content_ref, source_candidate_receipt_ref, "
                     "source_candidate_receipt_hash, source_scientific_receipt_ref, "
@@ -8211,7 +8237,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     "literature_snapshot_receipt_hash, proposal_json, "
                     "proposal_hash, question_json, question_hash, schema_ref, "
                     "object_path, idempotency_key, request_hash, receipt_ref, "
-                    "receipt_hash, accepted_at) VALUES (:content_ref, "
+                    "receipt_hash, accepted_at) VALUES (:content_ref, 'deepfetch', "
                     ":context_ref, :reasoning_checkpoint_ref, "
                     ":reasoning_checkpoint_hash, :source_scientific_outcome_ref, "
                     ":source_candidate_content_ref, :source_candidate_receipt_ref, "
@@ -8290,6 +8316,183 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
         return accepted
 
+    def prepare_direct_autonomous_question_object(
+        self,
+        *,
+        question: dict[str, object],
+        proposal: dict[str, object],
+    ) -> dict[str, object]:
+        """Write immutable content-addressed JSON BEFORE entering fenced_write()."""
+        normalized_question = _normalized_question_content(question)
+        question_json = canonical_json(normalized_question)
+        question_hash = canonical_hash(normalized_question)
+        proposal_json = canonical_json(proposal)
+        proposal_hash = canonical_hash(proposal)
+        object_path = self._store_content(question_hash, question_json)
+        return {
+            "object_path": object_path,
+            "payload_hash": question_hash,
+            "question_hash": question_hash,
+            "proposal_hash": proposal_hash,
+            "question_json": question_json,
+            "proposal_json": proposal_json,
+            "schema_ref": QUESTION_CONTENT_SCHEMA,
+        }
+
+    def insert_direct_autonomous_question_content_in_transaction(
+        self,
+        connection,
+        *,
+        prepared: dict[str, object],
+        source_scientific_outcome_ref: str,
+        source_stage_request_ref: str,
+        source_cycle_ref: str,
+        source_foreground_epoch: int,
+        source_quest_ref: str,
+        source_question_ref: str,
+        autonomous_scope_hash: str,
+        idempotency_key: str,
+        now: float,
+    ) -> dict[str, object]:
+        """Insert a direct autonomous question content row on caller's active connection.
+
+        NEVER opens a nested database write or fenced_write().
+        """
+        question_hash = str(prepared["question_hash"])
+        proposal_hash = str(prepared["proposal_hash"])
+        question_json = str(prepared["question_json"])
+        proposal_json = str(prepared["proposal_json"])
+        object_path = str(prepared["object_path"])
+        schema_ref = str(prepared["schema_ref"])
+        request_hash = canonical_hash(
+            {
+                "acquisition_mode": "direct",
+                "source_scientific_outcome_ref": source_scientific_outcome_ref,
+                "source_stage_request_ref": source_stage_request_ref,
+                "source_cycle_ref": source_cycle_ref,
+                "source_foreground_epoch": source_foreground_epoch,
+                "source_quest_ref": source_quest_ref,
+                "source_question_ref": source_question_ref,
+                "autonomous_scope_hash": autonomous_scope_hash,
+                "proposal_hash": proposal_hash,
+                "question_hash": question_hash,
+            }
+        )
+        bindings: dict[str, object] = {
+            "acquisition_mode": "direct",
+            "source_scientific_outcome_ref": source_scientific_outcome_ref,
+            "source_stage_request_ref": source_stage_request_ref,
+            "source_cycle_ref": source_cycle_ref,
+            "source_foreground_epoch": source_foreground_epoch,
+            "source_quest_ref": source_quest_ref,
+            "source_question_ref": source_question_ref,
+            "autonomous_scope_hash": autonomous_scope_hash,
+            "proposal_hash": proposal_hash,
+            "question_hash": question_hash,
+            "schema_ref": schema_ref,
+            "request_hash": request_hash,
+        }
+        content_ref = new_ref("autonomous_question_content")
+        receipt_ref = new_ref("rm_autonomous_question_content_receipt")
+        receipt_hash = _receipt_hash(
+            AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+            content_ref,
+            bindings,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO rm_autonomous_question_contents "
+                "(content_ref, acquisition_mode, context_ref, "
+                "reasoning_checkpoint_ref, reasoning_checkpoint_hash, "
+                "source_scientific_outcome_ref, source_candidate_content_ref, "
+                "source_candidate_receipt_ref, source_candidate_receipt_hash, "
+                "source_scientific_receipt_ref, source_scientific_receipt_hash, "
+                "source_stage_request_ref, source_cycle_ref, "
+                "source_foreground_epoch, source_quest_ref, source_question_ref, "
+                "autonomous_scope_hash, literature_snapshot_ref, "
+                "literature_snapshot_hash, literature_snapshot_receipt_ref, "
+                "literature_snapshot_receipt_hash, proposal_json, proposal_hash, "
+                "question_json, question_hash, schema_ref, object_path, "
+                "idempotency_key, request_hash, receipt_ref, receipt_hash, "
+                "accepted_at) VALUES (:content_ref, 'direct', NULL, NULL, NULL, "
+                ":source_scientific_outcome_ref, NULL, NULL, NULL, NULL, NULL, "
+                ":source_stage_request_ref, :source_cycle_ref, "
+                ":source_foreground_epoch, :source_quest_ref, "
+                ":source_question_ref, :autonomous_scope_hash, NULL, NULL, NULL, "
+                "NULL, :proposal_json, :proposal_hash, :question_json, "
+                ":question_hash, :schema_ref, :object_path, :idempotency_key, "
+                ":request_hash, :receipt_ref, :receipt_hash, :accepted_at)"
+            ),
+            {
+                **bindings,
+                "content_ref": content_ref,
+                "proposal_json": proposal_json,
+                "question_json": question_json,
+                "object_path": object_path,
+                "idempotency_key": idempotency_key,
+                "receipt_ref": receipt_ref,
+                "receipt_hash": receipt_hash,
+                "accepted_at": now,
+            },
+        )
+        _insert_managed_content_asset(
+            connection,
+            version_ref=content_ref,
+            source_kind="formal_question",
+            display_name="Accepted Autonomous Question content",
+            content_hash=question_hash,
+            content_json=question_json,
+            object_path=object_path,
+            provenance={
+                "source_table": "rm_autonomous_question_contents",
+                "acquisition_mode": "direct",
+                "source_scientific_outcome_ref": source_scientific_outcome_ref,
+            },
+            acceptance_kind=AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+            receipt_ref=receipt_ref,
+            receipt_hash=receipt_hash,
+            accepted_at=now,
+        )
+        connection.execute(
+            text(
+                "UPDATE research_memory_state SET revision = revision + 1, "
+                "asset_count = (SELECT COUNT(*) FROM rm_assets), "
+                "asset_version_count = (SELECT COUNT(*) FROM "
+                "rm_asset_versions), object_count = :object_count, "
+                "autonomous_question_content_count = "
+                "autonomous_question_content_count + 1 WHERE "
+                "singleton = 'owner'"
+            ),
+            {"object_count": _managed_object_count(connection)},
+        )
+        self._feed.record(
+            connection,
+            "research_memory.autonomous_question_content_accepted",
+            {
+                "acquisition_mode": "direct",
+                "source_scientific_outcome_ref": source_scientific_outcome_ref,
+                "content_ref": content_ref,
+                "content_hash": question_hash,
+                "receipt_ref": receipt_ref,
+            },
+        )
+        receipt = AcceptanceReceipt(
+            issuer=RM_OWNER,
+            kind=AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+            receipt_ref=receipt_ref,
+            subject_ref=content_ref,
+            payload_hash=receipt_hash,
+        )
+        return {
+            "content_ref": content_ref,
+            "content_hash": question_hash,
+            "proposal_hash": proposal_hash,
+            "schema_ref": schema_ref,
+            "receipt_ref": receipt_ref,
+            "receipt_hash": receipt_hash,
+            "receipt": receipt,
+        }
+
     def query_autonomous_question_content_by_checkpoint_ref(
         self, checkpoint_ref: str
     ) -> AcceptedAutonomousQuestionContent | None:
@@ -8330,6 +8533,66 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
         if row is None:
             return None
+        if getattr(row, "acquisition_mode", "deepfetch") == "direct":
+            try:
+                proposal = decoded_object(row.proposal_json)
+                question = decoded_object(row.question_json)
+            except (TypeError, ValueError) as error:
+                raise OwnerConflict("autonomous_question_content_invalid") from error
+            if (
+                canonical_json(proposal) != row.proposal_json
+                or canonical_json(question) != row.question_json
+                or row.proposal_hash != canonical_hash(proposal)
+                or row.question_hash != canonical_hash(question)
+                or row.schema_ref != QUESTION_CONTENT_SCHEMA
+            ):
+                raise OwnerConflict("autonomous_question_content_invalid")
+            _verify_autonomous_question_content_object_path_shape(row)
+            accepted = AcceptedAutonomousQuestionContent(
+                context_ref=None,
+                reasoning_checkpoint_ref=None,
+                reasoning_checkpoint_hash=None,
+                source_scientific_outcome_ref=row.source_scientific_outcome_ref,
+                source_stage_request_ref=row.source_stage_request_ref,
+                source_cycle_ref=row.source_cycle_ref,
+                source_foreground_epoch=int(row.source_foreground_epoch),
+                source_quest_ref=row.source_quest_ref,
+                source_question_ref=row.source_question_ref,
+                source_candidate_content_ref=None,
+                source_candidate_content_receipt=None,
+                source_scientific_domain_receipt=None,
+                autonomous_scope_hash=row.autonomous_scope_hash,
+                autonomous_scope=None,
+                literature_snapshot_ref=None,
+                literature_snapshot_hash=None,
+                literature_snapshot_receipt=None,
+                proposal_ref=short_ref_from_hash("autonomous_question_proposal", row.proposal_hash),
+                proposal_hash=row.proposal_hash,
+                proposal=proposal,
+                content_ref=row.content_ref,
+                content_hash=row.question_hash,
+                schema_ref=row.schema_ref,
+                question=question,
+                receipt=AcceptanceReceipt(
+                    issuer=RM_OWNER,
+                    kind=AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+                    receipt_ref=row.receipt_ref,
+                    subject_ref=row.content_ref,
+                    payload_hash=row.receipt_hash,
+                ),
+                acquisition_mode="direct",
+            )
+            self._receipt_verifier.verify_autonomous_question_content_receipt(
+                context_ref=None,
+                reasoning_checkpoint_ref=None,
+                reasoning_checkpoint_hash=None,
+                source_scientific_outcome_ref=row.source_scientific_outcome_ref,
+                content_ref=row.content_ref,
+                content_hash=row.question_hash,
+                literature_snapshot_ref=None,
+                receipt=accepted.receipt,
+            )
+            return accepted
         if candidate_row is None:
             raise OwnerConflict("autonomous_question_content_invalid")
         accepted = _accepted_autonomous_question_content(
@@ -8529,38 +8792,32 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         ):
             raise OwnerConflict("scientific_outcome_binding_invalid")
         scientific_outcome_ref = scientific_outcome.get("outcome_ref")
-        scientific_disposition = scientific_outcome.get("disposition")
-        if (
-            not isinstance(scientific_outcome_ref, str)
-            or not scientific_outcome_ref
-            or scientific_disposition not in SCIENTIFIC_OUTCOMES
-        ):
+        if not isinstance(scientific_outcome_ref, str) or not scientific_outcome_ref:
             raise OwnerConflict("scientific_outcome_binding_invalid")
-        with self._database.read() as connection:
-            staged_row = connection.execute(
-                text(
-                    "SELECT * FROM rm_reasoning_scientific_candidates WHERE "
-                    "scientific_outcome_ref = :outcome_ref"
-                ),
-                {"outcome_ref": scientific_outcome_ref},
-            ).first()
-        if staged_row is None:
-            if (
-                scientific_candidate_content_receipt is not None
-                or scientific_candidate_domain_receipt is not None
-            ):
-                raise OwnerConflict("reasoning_scientific_candidate_binding_invalid")
+        if (
+            scientific_candidate_content_receipt is None
+            and scientific_candidate_domain_receipt is None
+        ):
             scientific_candidate_content_ref = None
             scientific_candidate_content_receipt_ref = None
             scientific_candidate_content_receipt_hash = None
             scientific_candidate_domain_receipt_ref = None
             scientific_candidate_domain_receipt_hash = None
         else:
+            with self._database.read() as connection:
+                staged_row = connection.execute(
+                    text(
+                        "SELECT * FROM rm_reasoning_scientific_candidates WHERE "
+                        "scientific_outcome_ref = :outcome_ref"
+                    ),
+                    {"outcome_ref": scientific_outcome_ref},
+                ).first()
             if (
-                scientific_candidate_content_receipt is None
+                staged_row is None
+                or scientific_candidate_content_receipt is None
                 or scientific_candidate_domain_receipt is None
             ):
-                raise OwnerConflict("reasoning_scientific_candidate_required")
+                raise OwnerConflict("reasoning_scientific_candidate_binding_invalid")
             staged = _accepted_reasoning_scientific_candidate(
                 staged_row,
                 revision_reader=self.query_question_literature_revision_ref,
@@ -8623,10 +8880,10 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         next_cycle = outcome.get("next_cycle_proposal")
         candidate_completion = outcome.get("candidate_completion")
         if next_cycle is not None:
-            transition_kind = "next_cycle_proposal"
+            transition_kind = "next_cycle"
             transition = next_cycle
         else:
-            transition_kind = "candidate_completion"
+            transition_kind = "complete_quest"
             transition = candidate_completion
         if not isinstance(transition, dict):
             raise OwnerConflict("reasoning_transition_invalid")
@@ -8672,7 +8929,6 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             "payload_hash": payload_hash,
             "scientific_outcome_ref": scientific_outcome_ref,
             "outcome_hash": outcome_hash,
-            "scientific_disposition": scientific_disposition,
             "transition_kind": transition_kind,
             "transition_ref": transition_ref,
             "transition_hash": transition_hash,
@@ -8756,7 +9012,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         "run_ref, attempt_ref, fence_ref, submission_ref, "
                         "outcome_json, payload_json, payload_hash, "
                         "scientific_outcome_ref, scientific_outcome_json, "
-                        "outcome_hash, scientific_disposition, transition_kind, "
+                        "outcome_hash, transition_kind, "
                         "transition_ref, transition_json, transition_hash, "
                         "evidence_closure_json, evidence_closure_hash, "
                         "reviewed_draft_json, reviewed_draft_hash, review_json, "
@@ -8774,7 +9030,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         ":run_ref, :attempt_ref, :fence_ref, :submission_ref, "
                         ":outcome_json, :payload_json, :payload_hash, "
                         ":scientific_outcome_ref, :scientific_outcome_json, "
-                        ":outcome_hash, :scientific_disposition, :transition_kind, "
+                        ":outcome_hash, :transition_kind, "
                         ":transition_ref, :transition_json, :transition_hash, "
                         ":evidence_closure_json, :evidence_closure_hash, "
                         ":reviewed_draft_json, :reviewed_draft_hash, :review_json, "
@@ -13636,7 +13892,6 @@ def _verify_reasoning_scientific_candidate_payload(
         or canonical_hash(evidence_closure) != row.evidence_closure_hash
         or canonical_hash(review) != row.review_hash
         or scientific_outcome.get("outcome_ref") != row.scientific_outcome_ref
-        or scientific_outcome.get("disposition") != row.scientific_disposition
         or scientific_outcome.get("stage_run_request_ref") != row.request_ref
         or scientific_outcome.get("cycle_ref") != row.cycle_ref
         or scientific_outcome.get("foreground_epoch")
@@ -13742,7 +13997,7 @@ def _verify_reasoning_payload(
         raise OwnerConflict("reasoning_content_invalid")
     expected_transition = (
         outcome.get("next_cycle_proposal")
-        if row.transition_kind == "next_cycle_proposal"
+        if row.transition_kind == "next_cycle"
         else outcome.get("candidate_completion")
     )
     if (
@@ -13772,8 +14027,6 @@ def _verify_reasoning_payload(
         or expected_transition != transition
         or scientific_outcome.get("outcome_ref")
         != row.scientific_outcome_ref
-        or scientific_outcome.get("disposition")
-        != row.scientific_disposition
         or scientific_outcome.get("stage_run_request_ref") != row.request_ref
         or scientific_outcome.get("cycle_ref") != row.cycle_ref
         or scientific_outcome.get("foreground_epoch")
@@ -14234,7 +14487,6 @@ def _reasoning_scientific_candidate_bindings(row) -> dict[str, object]:
             "checkpoint_hash",
             "scientific_outcome_ref",
             "outcome_hash",
-            "scientific_disposition",
             "autonomous_scope_hash",
             "evidence_closure_hash",
             "reviewed_draft_hash",
@@ -14264,6 +14516,24 @@ def _autonomous_question_source_basis_hash(candidate: AcceptedReasoningScientifi
 
 
 def _autonomous_question_content_bindings(row) -> dict[str, object]:
+    if _stored_value(row, "acquisition_mode") == "direct":
+        return {
+            name: _stored_value(row, name)
+            for name in (
+                "acquisition_mode",
+                "source_scientific_outcome_ref",
+                "source_stage_request_ref",
+                "source_cycle_ref",
+                "source_foreground_epoch",
+                "source_quest_ref",
+                "source_question_ref",
+                "autonomous_scope_hash",
+                "proposal_hash",
+                "question_hash",
+                "schema_ref",
+                "request_hash",
+            )
+        }
     return {
         name: _stored_value(row, name)
         for name in (
@@ -14357,7 +14627,6 @@ def _reasoning_content_bindings(row) -> dict[str, object]:
             "payload_hash",
             "scientific_outcome_ref",
             "outcome_hash",
-            "scientific_disposition",
             "transition_kind",
             "transition_ref",
             "transition_hash",
@@ -14573,7 +14842,6 @@ def _accepted_reasoning_scientific_candidate(
         content_ref=row.content_ref,
         scientific_outcome_ref=row.scientific_outcome_ref,
         outcome_hash=row.outcome_hash,
-        scientific_disposition=row.scientific_disposition,
         autonomous_scope_hash=row.autonomous_scope_hash,
         reviewed_draft_hash=row.reviewed_draft_hash,
         review_hash=row.review_hash,

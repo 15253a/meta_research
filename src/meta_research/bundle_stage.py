@@ -3050,7 +3050,9 @@ class BundleStageWorker:
                 != idea_binding.outcome_ref
             ):
                 raise OwnerConflict("accepted_formal_plan_lineage_invalid")
-            self._research_graph.verify_accepted_idea_set_binding(idea_binding)
+            self._research_graph.verify_accepted_idea_set_binding(
+                idea_binding, quest_ref=current.question.quest_ref
+            )
             self._research_graph.verify_accepted_formal_plan_binding(binding)
             return _EligibleBundle(current, binding, idea_binding), None, "Bundle"
 

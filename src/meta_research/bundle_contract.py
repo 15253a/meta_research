@@ -288,8 +288,12 @@ def validate_bundle_context_pack(
         idea_set = idea_binding.get("idea_set")
         if (
             not isinstance(idea_set, dict)
-            or idea_set.get("question_ref")
-            != accepted_question_binding.get("question_ref")
+            or (
+                idea_set.get("quest_ref") is not None
+                and accepted_question_binding.get("quest_ref") is not None
+                and idea_set.get("quest_ref")
+                != accepted_question_binding.get("quest_ref")
+            )
             or plan.get("idea_set_ref")
             != idea_binding.get("outcome_ref")
         ):

@@ -44,15 +44,28 @@ class _SupervisedReasoning(CodexReasoningSkillAdapter):
 
     def generate_draft(self, request):
         self.requests.append(request)
-        result = _DeterministicReasoningSkill().generate_draft(request).draft
-        result["next_cycle_proposal"].setdefault(
-            "research_time_basis",
-            {
-                "decision": "continue",
-                "decision_rationale": "The remaining budget supports the next bounded comparison.",
+        internal = _DeterministicReasoningSkill().generate_draft(request).draft
+        outcome = internal["scientific_outcome"]
+        nc = internal["next_cycle_proposal"]
+        wire = {
+            "outcome": {
+                "essence": outcome["essence"],
+                "key_findings": outcome["key_findings"],
+                "cruxes": outcome["cruxes"],
+                "big_picture": outcome["big_picture"],
+                "reframing": outcome["reframing"],
+                "question_impacts": outcome["question_impacts"],
             },
-        )
-        (self.fixture_root / "next-output.json").write_text(json.dumps(result))
+            "new_question": None,
+            "transition": {
+                "kind": "next_cycle",
+                "cycle_focus": nc["cycle_focus"],
+                "entry_stage": nc["entry_stage"],
+                "target_question_ref": nc["target_question_ref"],
+                "reuse_idea_set_ref": None,
+            },
+        }
+        (self.fixture_root / "next-output.json").write_text(json.dumps(wire))
         return super().generate_draft(request)
 
 

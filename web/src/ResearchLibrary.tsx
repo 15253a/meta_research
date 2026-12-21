@@ -230,10 +230,10 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
             const judgments = Array.isArray(item.judgments) ? item.judgments as ResearchLibraryItem[] : [];
             return <article className="library-card" key={text(item.ref) || text(item.question_ref) || text(item.record_ref) || String(index)}>
               <h4>{name}</h4>
-              {entry === "questions" && item.stage ? <p className="library-muted">{humanLabel(text(item.stage), language)} · {humanLabel(text(item.disposition), language)}</p> : null}
+              {entry === "questions" && item.stage ? <p className="library-muted">{[humanLabel(text(item.stage), language), text(item.disposition) ? humanLabel(text(item.disposition), language) : ""].filter(Boolean).join(" · ")}</p> : null}
               {entry === "questions" && item.relation_kind ? <p className="library-muted">{humanLabel(text(item.relation_kind), language)} · {text(item.left_question_ref)} → {text(item.right_question_ref)}</p> : null}
               {text(item.summary) ? <p>{text(item.summary)}</p> : null}
-              {item.treatment_ref ? <p>{t("处理结果：", "Treatment: ")}{humanLabel(text(item.disposition), language)} · {humanLabel(text(item.goal_impact), language)}</p> : null}
+              {item.treatment_ref ? <p>{t("处理结果：", "Treatment: ")}{[text(item.disposition) ? humanLabel(text(item.disposition), language) : "", text(item.goal_impact) ? humanLabel(text(item.goal_impact), language) : ""].filter(Boolean).join(" · ")}</p> : null}
               {entry === "human" && item.request_ref && typeof item.response_count === "number" ? (
                 item.response_count > 0
                   ? <button type="button" onClick={() => expand(name, { request_ref: item.request_ref! })}>{t("查看全部回复", "View all responses")} ({item.response_count})</button>
@@ -331,6 +331,10 @@ function humanLabel(value: string, language: "zh" | "en"): string {
     related: ["相关", "Related"], overlaps: ["重叠", "Overlaps"], competes: ["竞争", "Competes"],
     depends_on: ["前置依赖", "Depends on"], subquestion_of: ["子问题", "Subquestion of"],
     refines: ["细化", "Refines"], supersedes: ["替代", "Supersedes"],
+    next_cycle: ["建议进入下一轮", "Propose next cycle"],
+    complete_quest: ["建议结题确认", "Propose quest completion"],
+    direct: ["直达路线", "Direct route"],
+    deepfetch: ["文献深检索", "DeepFetch"],
   };
   return labels[value]?.[language === "zh" ? 0 : 1] ?? value;
 }
@@ -356,12 +360,16 @@ function ReadableOriginal({ body, language, onTreatments }: { body: string; lang
     ["note","说明","Note"],["body","正文","Body"],["markdown","正文","Body"],
     ["objective","核心目标","Objective"],["completion_criteria","完成标准","Completion criteria"],
     ["background","背景","Background"],["scope_and_constraints","范围与约束","Scope and constraints"],
-    ["claim","研究结论","Research finding"],["support_scope","证据支持范围","Supported scope"],
+    ["essence","核心判断","Core judgment"],["big_picture","全局理解","Big picture"],["reframing","认知重构","Reframing"],
+    ["support_scope","证据支持范围","Supported scope"],
     ["obligation","求助事项","Request"],["business_purpose","研究背景","Research context"],
     ["understanding","对指导的理解","Understanding"],["reasons","处理理由","Reasons"],
     ["changes","研究变化","Research changes"],["continuing_work","后续工作","Continuing work"],
   ];
   const visible = fields.filter(([key]) => typeof record[key] === "string");
+  const keyFindings = Array.isArray(record.key_findings) ? record.key_findings.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item)) : [];
+  const cruxes = Array.isArray(record.cruxes) ? record.cruxes.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item)) : [];
+  const questionImpacts = Array.isArray(record.question_impacts) ? record.question_impacts.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item)) : [];
   return <div>
     {incomplete ? <p role="alert">{t("记录缺少必要内容，无法确认完整的处理与影响。请重新读取或查看完整原文。", "Required content is missing. The complete treatment and impact cannot be confirmed. Read again or inspect the complete original.")}</p> : null}
     {isGuidance && guidance ? <section><h5>{t("正式指导原文", "Confirmed guidance")}</h5><pre className="library-prose">{text(guidance.text)}</pre>
@@ -375,7 +383,10 @@ function ReadableOriginal({ body, language, onTreatments }: { body: string; lang
       {record.goal_impact === "requires_evolution" ? <p>{t("这是处理者提出的目标影响判断，不等于目标已修改。", "This is the handler’s assessment; it does not establish that the goal has changed.")}</p> : null}
     </section> : null}
     {visible.map(([key, zh, en]) => <section key={key}><h5>{language === "zh" ? zh : en}</h5><pre className="library-prose">{String(record[key])}</pre></section>)}
-    {!visible.length && !isGuidance ? <p>{language === "zh" ? "此来源保留了结构化研究记录，展开完整原文查看。" : "This source preserves a structured research record. Expand the complete original to inspect it."}</p> : null}
+    {keyFindings.length ? <section><h5>{t("关键发现", "Key findings")}</h5><ul>{keyFindings.map((item, idx) => <li key={idx}><p className="library-prose">{text(item.statement)}</p>{Array.isArray(item.evidence_refs) && item.evidence_refs.length > 0 ? <small>{t("依据：", "Evidence: ")}{item.evidence_refs.map(String).join(" · ")}</small> : null}</li>)}</ul></section> : null}
+    {cruxes.length ? <section><h5>{t("核心症结", "Cruxes")}</h5><ul>{cruxes.map((item, idx) => <li key={idx}>{text(item.problem) ? <b>{text(item.problem)}</b> : null}{text(item.why_critical) ? <p className="library-prose">{text(item.why_critical)}</p> : null}</li>)}</ul></section> : null}
+    {questionImpacts.length ? <section><h5>{t("问题影响", "Question impacts")}</h5><ul>{questionImpacts.map((item, idx) => <li key={idx}>{text(item.question_ref) ? <b>{text(item.question_ref)}</b> : null}{text(item.statement) ? <p className="library-prose">{text(item.statement)}</p> : null}</li>)}</ul></section> : null}
+    {!visible.length && !keyFindings.length && !cruxes.length && !questionImpacts.length && !isGuidance ? <p>{language === "zh" ? "此来源保留了结构化研究记录，展开完整原文查看。" : "This source preserves a structured research record. Expand the complete original to inspect it."}</p> : null}
     <details><summary>{language === "zh" ? "完整原文与技术字段" : "Complete original and technical fields"}</summary><pre>{body}</pre></details>
   </div>;
 }

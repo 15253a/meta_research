@@ -3856,6 +3856,8 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             self._research_memory.verify_reasoning_scientific_candidate_receipt(request_ref=candidate.request_ref, submission_ref=candidate.submission_ref, content_ref=candidate.content_ref, checkpoint_ref=candidate.checkpoint_ref, checkpoint_hash=candidate.checkpoint_hash, outcome_hash=candidate.outcome_hash, autonomous_scope_hash=candidate.autonomous_scope_hash, review_hash=candidate.review_hash, receipt=candidate.receipt)
             source_outcome = candidate.scientific_outcome
             scope = candidate.autonomous_scope
+            if scope.get("acquisition_mode") != "deepfetch":
+                raise OwnerConflict("autonomous_literature_snapshot_invalid")
             proposal = autonomous_question_proposal_from_scope(
                 scope,
                 source_outcome=source_outcome,
@@ -4061,6 +4063,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         _require_idempotency_key(idempotency_key)
         if (
             canonical_hash(candidate_completion) != candidate_completion_hash
+            or candidate_completion.get("kind") not in {None, "complete_quest"}
             or candidate_completion.get("current_quest_ref")
             != source.get("quest_ref")
             or candidate_completion.get("source_scientific_outcome_ref")

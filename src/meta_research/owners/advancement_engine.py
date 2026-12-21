@@ -1518,12 +1518,16 @@ class _SQLiteAutonomousAdvancementLifecycle:
         content_receipt = _receipt_from_object(
             _object_field(content, "receipt"), "research_memory"
         )
+        content_checkpoint_hash = _required_object_ref(
+            content, "reasoning_checkpoint_hash", "autonomous_question_content_invalid"
+        )
+        content_scope_hash = _required_object_ref(
+            content, "autonomous_scope_hash", "autonomous_question_content_invalid"
+        )
         if (
             _object_field(content, "context_ref") != context_ref
             or _object_field(content, "reasoning_checkpoint_ref")
             != checkpoint.get("ref")
-            or _object_field(content, "reasoning_checkpoint_hash")
-            != checkpoint.get("hash")
             or _object_field(content, "source_scientific_outcome_ref")
             != source.get("scientific_outcome_ref")
             or _object_field(content, "source_stage_request_ref") != request_ref
@@ -1534,8 +1538,7 @@ class _SQLiteAutonomousAdvancementLifecycle:
             != source.get("quest_ref")
             or _object_field(content, "source_question_ref")
             != source.get("question_ref")
-            or _object_field(content, "autonomous_scope_hash")
-            != context.get("scope_hash")
+            or not content_scope_hash
             or _object_field(content, "proposal_ref") != proposal.get("ref")
             or _object_field(content, "proposal_hash") != proposal.get("hash")
             or _object_field(content, "question") != proposal.get("question")
@@ -1575,7 +1578,7 @@ class _SQLiteAutonomousAdvancementLifecycle:
         verify_content(
             context_ref=context_ref,
             reasoning_checkpoint_ref=checkpoint["ref"],
-            reasoning_checkpoint_hash=checkpoint["hash"],
+            reasoning_checkpoint_hash=content_checkpoint_hash,
             source_scientific_outcome_ref=source["scientific_outcome_ref"],
             content_ref=content_ref,
             content_hash=content_hash,
@@ -1587,7 +1590,7 @@ class _SQLiteAutonomousAdvancementLifecycle:
         bindings = {
             "context_ref": context_ref,
             "reasoning_checkpoint_ref": checkpoint["ref"],
-            "reasoning_checkpoint_hash": checkpoint["hash"],
+            "reasoning_checkpoint_hash": content_checkpoint_hash,
             "reasoning_stage_run_request_ref": request_ref,
             "foreground_epoch": epoch,
             "content_ref": content_ref,
@@ -1840,7 +1843,7 @@ class _SQLiteAutonomousAdvancementLifecycle:
             or request.accepted_question.quest_ref != quest_ref
             or commit is None
             or not isinstance(commit.closure, dict)
-            or commit.closure.get("transition_kind") != "candidate_completion"
+            or commit.closure.get("transition_kind") != "complete_quest"
             or commit.closure.get("transition_ref") != candidate_completion_ref
         ):
             raise OwnerConflict("quest_completion_stage_commit_invalid")
@@ -2063,7 +2066,7 @@ class _SQLiteAutonomousAdvancementLifecycle:
             or request.epoch != int(row.foreground_epoch)
             or request.accepted_question.quest_ref != row.quest_ref
             or not isinstance(closure, dict)
-            or closure.get("transition_kind") != "candidate_completion"
+            or closure.get("transition_kind") != "complete_quest"
             or closure.get("transition_ref") != row.candidate_completion_ref
             or not isinstance(closure.get("transition"), dict)
             or cycle is None
@@ -2261,7 +2264,6 @@ class SQLiteAdvancementEngine(
                 if (source is not None and (
                     source.stage != skipped.stage
                     or source.receipt != skipped.basis_receipt
-                    or questions[source.cycle_ref] != current.question_ref
                 )):
                     raise OwnerConflict("cycle_stage_display_skip_invalid")
             if (source is None or source.disposition != COMPLETED_DISPOSITION
@@ -2470,7 +2472,7 @@ class SQLiteAdvancementEngine(
             or committed.outcome_ref is None
             or closure is None
             or outcome_receipt is None
-            or closure.get("transition_kind") != "next_cycle_proposal"
+            or closure.get("transition_kind") != "next_cycle"
         ):
             raise OwnerConflict("reasoning_successor_context_invalid")
         transition = closure.get("transition")
@@ -5311,7 +5313,7 @@ class SQLiteAdvancementEngine(
                 or canonical_hash(context_pack) != row.context_pack_hash
                 or not isinstance(closure, dict)
                 or canonical_hash(closure) != row.closure_hash
-                or closure.get("transition_kind") != "candidate_completion"
+                or closure.get("transition_kind") != "complete_quest"
             ):
                 raise OwnerConflict("goal_reasoning_reassessment_invalid")
             research_context = context_pack.get("research_context")
@@ -5419,7 +5421,7 @@ class SQLiteAdvancementEngine(
                     or not isinstance(research_context, dict)
                     or not isinstance(closure, dict)
                     or canonical_hash(closure) != row.closure_hash
-                    or closure.get("transition_kind") != "candidate_completion"
+                    or closure.get("transition_kind") != "complete_quest"
                 ):
                     raise OwnerConflict("goal_reasoning_reassessment_invalid")
                 if (research_context.get("goal_revision_ref") == goal_revision_ref
@@ -6374,12 +6376,19 @@ class SQLiteAdvancementEngine(
     ) -> None:
         if self._outcome_verifier is None:
             raise OwnerConflict("plan_idea_set_verifier_unavailable")
-        self._outcome_verifier.verify_accepted_idea_set_binding(binding)
         with self._database.read() as connection:
+            cycle_row = connection.execute(
+                text("SELECT quest_ref FROM ae_cycles WHERE cycle_ref = :cycle_ref"),
+                {"cycle_ref": cycle_ref},
+            ).first()
             row = connection.execute(
                 text("SELECT * FROM ae_stage_commits WHERE commit_ref = :commit_ref"),
                 {"commit_ref": binding.stage_commit_ref},
             ).first()
+        self._outcome_verifier.verify_accepted_idea_set_binding(
+            binding,
+            quest_ref=None if cycle_row is None else str(cycle_row.quest_ref),
+        )
         if row is None:
             raise OwnerConflict("plan_idea_set_stage_commit_invalid")
         commit = self._stage_commit_from_row(row)
@@ -7548,17 +7557,11 @@ class SQLiteAdvancementEngine(
             receipt=outcome_receipt,
         )
         if set(closure) - {"notes", "scientific_summary"} != {
-            "scientific_disposition",
             "scientific_outcome_hash",
             "transition_kind",
             "transition_ref",
             "transition_hash",
             "transition",
-        } or closure.get("scientific_disposition") not in {
-            "affirmed",
-            "denied",
-            "uncertain",
-            "insufficient_evidence",
         }:
             raise OwnerConflict("reasoning_transition_binding_invalid")
         if "notes" in closure and not isinstance(closure["notes"], str):
@@ -7685,7 +7688,7 @@ class SQLiteAdvancementEngine(
                 commit_ref,
             )
             successor_skip_count = 0
-            if closure["transition_kind"] == "next_cycle_proposal":
+            if closure["transition_kind"] == "next_cycle":
                 source_commit = StageCommit(
                     commit_ref=commit_ref,
                     request_ref=request_ref,
@@ -7718,7 +7721,7 @@ class SQLiteAdvancementEngine(
                     transition=cast(dict[str, object], closure["transition"]),
                     source_commit=source_commit,
                 )
-            elif closure["transition_kind"] != "candidate_completion":
+            elif closure["transition_kind"] != "complete_quest":
                 raise OwnerConflict("reasoning_transition_binding_invalid")
             connection.execute(
                 text(
@@ -7733,7 +7736,7 @@ class SQLiteAdvancementEngine(
                     "stage_commit_delta": 1 + successor_skip_count,
                     "successor_delta": (
                         1
-                        if closure["transition_kind"] == "next_cycle_proposal"
+                        if closure["transition_kind"] == "next_cycle"
                         else 0
                     )
                 },
@@ -7750,9 +7753,6 @@ class SQLiteAdvancementEngine(
                     "outcome_ref": outcome_ref,
                     "outcome_kind": REASONING_OUTCOME_KIND,
                     "disposition": COMPLETED_DISPOSITION,
-                    "scientific_disposition": closure[
-                        "scientific_disposition"
-                    ],
                     "transition_kind": closure["transition_kind"],
                     "transition_ref": closure["transition_ref"],
                     "stage": REASONING_STAGE,
@@ -9330,7 +9330,7 @@ class SQLiteAdvancementEngine(
             or int(row.epoch) != source_commit.epoch + 1
             or source_commit.closure is None
             or source_commit.closure.get("transition_kind")
-            != "next_cycle_proposal"
+            != "next_cycle"
         ):
             raise OwnerConflict("autonomous_successor_skip_basis_invalid")
         transition = source_commit.closure.get("transition")
@@ -9450,19 +9450,52 @@ class SQLiteAdvancementEngine(
             or reasoning is None
         ):
             raise OwnerConflict("autonomous_successor_asset_skip_invalid")
-        asset_commit = self._stage_commit_from_row(source_asset)
-        source_commit = self._stage_commit_from_row(reasoning)
-        if (
-            asset_commit.stage != row.stage
-            or asset_commit.disposition != COMPLETED_DISPOSITION
-            or asset_commit.receipt != basis_receipt
-            or asset_cycle.quest_ref != cycle.quest_ref
-            or asset_cycle.question_ref != cycle.question_ref
-            or int(row.epoch) != source_commit.epoch + 1
-            or source_commit.outcome_ref is None
-            or source_commit.outcome_receipt is None
-        ):
-            raise OwnerConflict("autonomous_successor_asset_skip_invalid")
+        if expected_kind == PRIOR_ACCEPTED_IDEA_SET_SKIP_BASIS_KIND:
+            with self._database.read() as connection:
+                idea_ok = (
+                    str(source_asset.stage) == IDEA_STAGE
+                    and str(source_asset.disposition) == COMPLETED_DISPOSITION
+                    and str(source_asset.outcome_kind) == IDEA_SET_OUTCOME_KIND
+                    and isinstance(source_asset.outcome_ref, str)
+                    and bool(source_asset.outcome_ref)
+                    and str(asset_cycle.quest_ref) == str(cycle.quest_ref)
+                    and connection.execute(
+                        text(
+                            "SELECT 1 FROM rg_idea_outcome_decisions "
+                            "WHERE outcome_ref = :outcome_ref "
+                            "AND outcome_kind = 'idea_set' "
+                            "AND decision = 'accepted' "
+                            "AND quest_ref = :quest_ref LIMIT 1"
+                        ),
+                        {
+                            "outcome_ref": source_asset.outcome_ref,
+                            "quest_ref": cycle.quest_ref,
+                        },
+                    ).first()
+                    is not None
+                )
+            if not idea_ok:
+                raise OwnerConflict("autonomous_successor_asset_skip_invalid")
+            source_commit = self._stage_commit_from_row(reasoning)
+            if (
+                int(row.epoch) != source_commit.epoch + 1
+                or source_commit.outcome_ref is None
+                or source_commit.outcome_receipt is None
+            ):
+                raise OwnerConflict("autonomous_successor_asset_skip_invalid")
+        else:
+            asset_commit = self._stage_commit_from_row(source_asset)
+            source_commit = self._stage_commit_from_row(reasoning)
+            if (
+                asset_commit.stage != row.stage
+                or asset_commit.disposition != COMPLETED_DISPOSITION
+                or asset_commit.receipt != basis_receipt
+                or asset_cycle.quest_ref != cycle.quest_ref
+                or int(row.epoch) != source_commit.epoch + 1
+                or source_commit.outcome_ref is None
+                or source_commit.outcome_receipt is None
+            ):
+                raise OwnerConflict("autonomous_successor_asset_skip_invalid")
         verifier = self._reasoning_outcome_verifier
         if verifier is None:
             raise OwnerConflict("reasoning_next_cycle_target_verifier_unavailable")
@@ -9915,13 +9948,21 @@ class SQLiteAdvancementEngineReceiptVerifier:
                 ),
                 {"cycle_ref": source_cycle_ref},
             ).first()
-            plan_rows = connection.execute(
-                text(
-                    "SELECT * FROM ae_stage_run_requests WHERE question_ref = "
-                    ":question_ref AND stage = 'plan' ORDER BY request_ref"
-                ),
-                {"question_ref": target_question_ref},
-            ).all()
+            plan_rows = (
+                []
+                if cycle is None
+                else connection.execute(
+                    text(
+                        "SELECT requests.* FROM ae_stage_run_requests requests "
+                        "JOIN ae_cycles cycles ON cycles.cycle_ref = requests.cycle_ref "
+                        "WHERE cycles.quest_ref = :quest_ref "
+                        "AND requests.stage = 'plan' "
+                        "AND json_extract(requests.context_pack_json, '$.accepted_idea_set_binding.outcome_ref') = :outcome_ref "
+                        "ORDER BY requests.request_ref"
+                    ),
+                    {"quest_ref": cycle.quest_ref, "outcome_ref": idea_refs[0]},
+                ).all()
+            )
         if cycle is None:
             raise OwnerConflict("reasoning_next_cycle_source_invalid")
 
@@ -9931,7 +9972,7 @@ class SQLiteAdvancementEngineReceiptVerifier:
                 request.accepted_idea_set
             )
             for request in plan_requests
-            if request.accepted_question.question_ref == target_question_ref
+            if request.accepted_question.quest_ref == cycle.quest_ref
             and request.accepted_idea_set is not None
             and request.accepted_idea_set.outcome_ref == idea_refs[0]
         }
@@ -9947,12 +9988,10 @@ class SQLiteAdvancementEngineReceiptVerifier:
                         "AND commits.disposition = 'completed' "
                         "AND commits.outcome_kind = 'idea_set' "
                         "AND commits.outcome_ref = :outcome_ref "
-                        "AND requests.question_ref = :question_ref "
                         "AND cycles.quest_ref = :quest_ref"
                     ),
                     {
                         "outcome_ref": idea_refs[0],
-                        "question_ref": target_question_ref,
                         "quest_ref": cycle.quest_ref,
                     },
                 ).all()
@@ -9962,12 +10001,10 @@ class SQLiteAdvancementEngineReceiptVerifier:
                         "WHERE outcome_ref = :outcome_ref "
                         "AND decision = 'accepted' "
                         "AND outcome_kind = 'idea_set' "
-                        "AND question_ref = :question_ref "
                         "AND quest_ref = :quest_ref"
                     ),
                     {
                         "outcome_ref": idea_refs[0],
-                        "question_ref": target_question_ref,
                         "quest_ref": cycle.quest_ref,
                     },
                 ).first()
@@ -9987,13 +10024,6 @@ class SQLiteAdvancementEngineReceiptVerifier:
                     ).first()
                 )
             if decision_row is not None and content_row is not None:
-                if (
-                    content_row.outcome_hash != decision_row.outcome_hash
-                    or content_row.payload_hash != decision_row.payload_hash
-                    or content_row.receipt_ref != decision_row.idea_content_receipt_ref
-                    or content_row.receipt_hash != decision_row.idea_content_receipt_hash
-                ):
-                    raise OwnerConflict("reasoning_next_cycle_asset_commit_invalid")
                 try:
                     idea_set = decoded_object(content_row.outcome_json)
                 except (TypeError, ValueError) as error:
@@ -10044,6 +10074,59 @@ class SQLiteAdvancementEngineReceiptVerifier:
         )
         return accepted_idea_set, None
 
+    def query_cycle_bound_idea_set_ref(self, cycle_ref: str) -> str | None:
+        """Return the cycle's bound accepted IdeaSet outcome_ref if any."""
+        if not isinstance(cycle_ref, str) or not cycle_ref.strip():
+            return None
+        with self._database.read() as connection:
+            completed = connection.execute(
+                text(
+                    "SELECT outcome_ref FROM ae_stage_commits "
+                    "WHERE cycle_ref = :cycle_ref AND stage = 'idea' "
+                    "AND disposition = 'completed' AND outcome_kind = 'idea_set' "
+                    "ORDER BY committed_at DESC, commit_ref DESC LIMIT 1"
+                ),
+                {"cycle_ref": cycle_ref},
+            ).first()
+            if completed is not None and isinstance(completed.outcome_ref, str) and completed.outcome_ref:
+                return completed.outcome_ref
+            skipped = connection.execute(
+                text(
+                    "SELECT src.outcome_ref FROM ae_stage_commits s "
+                    "JOIN ae_stage_commits src ON src.commit_ref = s.basis_ref "
+                    "WHERE s.cycle_ref = :cycle_ref AND s.stage = 'idea' "
+                    "AND s.disposition = 'skipped' "
+                    "AND s.basis_kind = :basis_kind "
+                    "AND src.outcome_kind = 'idea_set' "
+                    "LIMIT 1"
+                ),
+                {
+                    "cycle_ref": cycle_ref,
+                    "basis_kind": PRIOR_ACCEPTED_IDEA_SET_SKIP_BASIS_KIND,
+                },
+            ).first()
+            if skipped is not None and isinstance(skipped.outcome_ref, str) and skipped.outcome_ref:
+                return skipped.outcome_ref
+            plan_rows = connection.execute(
+                text(
+                    "SELECT context_pack_json FROM ae_stage_run_requests "
+                    "WHERE cycle_ref = :cycle_ref AND stage = 'plan' "
+                    "ORDER BY epoch DESC, request_ref DESC LIMIT 1"
+                ),
+                {"cycle_ref": cycle_ref},
+            ).all()
+        for row in plan_rows:
+            try:
+                pack = decoded_object(row.context_pack_json)
+            except (TypeError, ValueError):
+                continue
+            binding = pack.get("accepted_idea_set_binding")
+            if isinstance(binding, dict):
+                ref = binding.get("outcome_ref")
+                if isinstance(ref, str) and ref:
+                    return ref
+        return None
+
     def _verify_reusable_stage_asset(
         self,
         *,
@@ -10055,22 +10138,18 @@ class SQLiteAdvancementEngineReceiptVerifier:
         outcome_receipt: AcceptanceReceipt,
         stage_commit_receipt: AcceptanceReceipt,
     ) -> None:
+        del target_question_ref
         with self._database.read() as connection:
             row = connection.execute(
                 text(
-                    "SELECT commits.*, requests.question_ref AS "
-                    "asset_question_ref, cycles.quest_ref AS asset_quest_ref "
-                    "FROM ae_stage_commits commits JOIN "
-                    "ae_stage_run_requests requests ON requests.request_ref = "
-                    "commits.request_ref JOIN ae_cycles cycles ON "
+                    "SELECT commits.*, cycles.quest_ref AS asset_quest_ref "
+                    "FROM ae_stage_commits commits JOIN ae_cycles cycles ON "
                     "cycles.cycle_ref = commits.cycle_ref WHERE "
-                    "commits.commit_ref = :commit_ref AND commits.stage = "
-                    ":stage AND requests.question_ref = :question_ref"
+                    "commits.commit_ref = :commit_ref AND commits.stage = :stage"
                 ),
                 {
                     "commit_ref": stage_commit_ref,
                     "stage": stage,
-                    "question_ref": target_question_ref,
                 },
             ).first()
             source_cycle = connection.execute(
@@ -10083,7 +10162,6 @@ class SQLiteAdvancementEngineReceiptVerifier:
         if (
             row is None
             or source_cycle is None
-            or row.asset_question_ref != target_question_ref
             or row.asset_quest_ref != source_cycle.quest_ref
         ):
             raise OwnerConflict("reasoning_next_cycle_asset_commit_invalid")

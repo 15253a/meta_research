@@ -966,9 +966,9 @@ class PlanStageWorker:
             if not isinstance(raw_binding, dict):
                 raise OwnerConflict("accepted_idea_set_lineage_invalid")
             binding = accepted_idea_set_binding_from_public(raw_binding)
-            if binding.idea_set.get("question_ref") != current.question.question_ref:
-                raise OwnerConflict("accepted_idea_set_lineage_invalid")
-            self._research_graph.verify_accepted_idea_set_binding(binding)
+            self._research_graph.verify_accepted_idea_set_binding(
+                binding, quest_ref=current.question.quest_ref
+            )
             return _Qualification(_EligiblePlan(current, binding))
 
         basis_cycle_ref = current.cycle_ref

@@ -204,7 +204,7 @@ def _shrink_node_facts(facts: dict, level: int) -> dict:
         elif isinstance(facts.get("reasoning"), dict):
             minimal["reasoning"] = {
                 k: facts["reasoning"].get(k)
-                for k in ("disposition", "disposition_label", "transition_label")
+                for k in ("essence", "big_picture", "transition_label")
                 if facts["reasoning"].get(k) is not None
             }
         return minimal

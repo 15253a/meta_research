@@ -18,9 +18,13 @@ def summary_candidate_values(runtime, request, checkpoint, *, revised=False):
     output = deepcopy(checkpoint.checkpoint)
     if revised:
         output["scientific_outcome"].update(
-            disposition="denied", claim="The accepted summary does not justify the proposed direction.",
-            missing_evidence=[],
-            evidence=[{"kind": "LiteratureSnapshot", "ref": view["literature_snapshot_ref"], "finding": "negative"}],
+            essence="The accepted summary does not justify the proposed direction.",
+            key_findings=[
+                {
+                    "statement": "The accepted summary contradicts the proposed direction.",
+                    "evidence_refs": [view["literature_snapshot_ref"]],
+                }
+            ],
         )
     facts = {
         "request_ref": view["request_ref"], "run_ref": view["run_ref"],

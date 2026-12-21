@@ -657,7 +657,7 @@ class PlanContentReceiptVerifier(Protocol):
 
 class IdeaOutcomeDecisionVerifier(Protocol):
     def verify_accepted_idea_set_binding(
-        self, binding: AcceptedIdeaSetBinding
+        self, binding: AcceptedIdeaSetBinding, *, quest_ref: str | None = None
     ) -> None: ...
 
     def verify_idea_outcome_decision(

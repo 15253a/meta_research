@@ -15,22 +15,9 @@ from meta_research.target_result_summary import project_target_display_summary
 STAGES = ("idea", "plan", "bundle", "reasoning")
 SCHEMA = "meta-research/research-overview/v1"
 
-_REASONING_DISPOSITION_LABELS: dict[str, str] = {
-    "affirmed": "已证实",
-    "supported": "已证实",
-    "answered": "已形成回答",
-    "denied": "已否定",
-    "refuted": "已否定",
-    "uncertain": "不确定",
-    "inconclusive": "不确定",
-    "insufficient_evidence": "证据不足",
-    "insufficient": "证据不足",
-}
-
 _TRANSITION_KIND_LABELS: dict[str, str] = {
-    "next_cycle_proposal": "建议进入下一轮",
-    "candidate_completion": "达到结题候选条件",
-    "autonomous_scope": "建议衍生子问题",
+    "next_cycle": "建议进入下一轮",
+    "complete_quest": "建议结题确认",
     "replan_required": "需要调整方案",
 }
 
@@ -177,27 +164,26 @@ def _extract_reasoning_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, An
     )
     if latest is None:
         return {
-            "disposition": None,
-            "disposition_label": None,
-            "claim": None,
-            "cycle_impact": None,
+            "essence": None,
+            "big_picture": None,
+            "key_findings_count": 0,
+            "cruxes_count": 0,
+            "reframing": None,
             "transition_kind": None,
             "transition_label": None,
         }
     content = latest["content"]
-    disp = content.get("disposition") if isinstance(content.get("disposition"), str) else None
-    synthesis = content.get("research_synthesis")
-    cycle_block = synthesis.get("cycle") if isinstance(synthesis, dict) else None
-    cycle_impact = _trim_text(cycle_block.get("impact"), 320) if isinstance(cycle_block, dict) else None
-    claim = _trim_text(content.get("claim"), 320)
+    key_findings = content.get("key_findings")
+    cruxes = content.get("cruxes")
     transition = latest.get("transition") if isinstance(latest.get("transition"), dict) else {}
     t_kind = transition.get("transition_kind") or transition.get("kind")
     t_kind_str = str(t_kind) if isinstance(t_kind, str) and t_kind else None
     return {
-        "disposition": disp,
-        "disposition_label": _REASONING_DISPOSITION_LABELS.get(disp, disp) if disp else None,
-        "claim": claim,
-        "cycle_impact": cycle_impact,
+        "essence": _trim_text(content.get("essence"), 320),
+        "big_picture": _trim_text(content.get("big_picture"), 320),
+        "key_findings_count": len(key_findings) if isinstance(key_findings, list) else 0,
+        "cruxes_count": len(cruxes) if isinstance(cruxes, list) else 0,
+        "reframing": _trim_text(content.get("reframing"), 320),
         "transition_kind": t_kind_str,
         "transition_label": _TRANSITION_KIND_LABELS.get(t_kind_str, t_kind_str) if t_kind_str else None,
     }
@@ -290,8 +276,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
             "bundle": ("disposition", "formal_plan_ref", "brief_reports", "notes", "escalation",
                 "target_outcomes", "realized_experiment_keys", "blocker_refs",
                 "replan_synthesis", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
-            "reasoning": ("disposition", "claim", "support_scope", "limitations", "missing_evidence",
-                "uncertainty_basis", "causal_interpretation", "research_synthesis", "evidence"),
+            "reasoning": ("essence", "key_findings", "cruxes", "big_picture", "reframing", "question_impacts"),
         }[artifact["stage"]]
         result.update(scientific_fields={}, deferred_fields=[], content_delivery="selected_fields")
         # A display budget never rejects an accepted scientific record or cuts
@@ -719,14 +704,19 @@ class ResearchOverviewReader(AcceptedResearchReader):
         if not isinstance(transition, dict):
             return None
         summary: dict[str, Any] = {}
-        for key in ("kind", "transition_kind", "research_time_basis", "rationale", "summary", "deliverables"):
+        for key in (
+            "kind",
+            "transition_kind",
+            "rationale",
+            "deliverables",
+            "created_question_ref",
+            "cycle_focus",
+            "entry_stage",
+            "target_question_ref",
+            "reuse_idea_set_ref",
+        ):
             if key in transition and transition[key] is not None:
                 summary[key] = transition[key]
-        candidate = transition.get("candidate_completion")
-        if isinstance(candidate, dict):
-            for key in ("deliverables", "research_time_basis", "rationale", "summary"):
-                if key in candidate and candidate[key] is not None and key not in summary:
-                    summary[key] = candidate[key]
         db = getattr(self._research_graph, "_database", None)
         if db is not None:
             with db.read() as connection:
@@ -880,26 +870,24 @@ class ResearchOverviewReader(AcceptedResearchReader):
     @staticmethod
     def _finding(quest_ref: str, cycle: Any, ordinal: int, artifact: dict[str, Any], scope: str) -> dict[str, Any] | None:
         content = artifact["content"]
-        synthesis = content.get("research_synthesis")
-        section_name, field, identity_name, identity = {
-            "quest": ("quest", "impact", "quest_ref", quest_ref),
-            "question": ("current_question", "progress", "question_ref", cycle.question_ref),
-            "cycle": ("cycle", "impact", "cycle_ref", cycle.cycle_ref),
-        }[scope]
-        section = synthesis.get(section_name) if isinstance(synthesis, dict) else None
-        text_field = "claim"
-        text = content.get("claim")
-        if isinstance(section, dict):
-            if section.get(identity_name) != identity:
-                return None
-            if isinstance(section.get(field), str) and section[field].strip():
-                text = section[field]
-                text_field = f"research_synthesis.{section_name}.{field}"
+        if scope == "quest":
+            if isinstance(content.get("big_picture"), str) and content["big_picture"].strip():
+                text_field = "big_picture"
+                text = content["big_picture"]
+            else:
+                text_field = "essence"
+                text = content.get("essence")
+        else:
+            if isinstance(content.get("essence"), str) and content["essence"].strip():
+                text_field = "essence"
+                text = content["essence"]
+            else:
+                text_field = "big_picture"
+                text = content.get("big_picture")
         if not isinstance(text, str) or not text.strip():
             return None
         return {
             "text": text, "text_field": text_field,
-            "disposition": content["disposition"],
             "quest_ref": quest_ref, "question_ref": cycle.question_ref,
             "cycle_ref": cycle.cycle_ref, "cycle_ordinal": ordinal,
             "stage": "reasoning", "epoch": artifact["epoch"],

@@ -80,8 +80,11 @@ class _Reasoning(_MultiRunReasoningSkill):
         evidence=next((leaf for leaf in request.frozen_evidence_closure
                        if leaf['kind'] in {'MetricResult','ScientificOutcome','reasoning_outcome','metric_result'}),None)
         assert evidence is not None,request.frozen_evidence_closure
-        outcome['evidence'].append({'kind':evidence['kind'],'ref':evidence['ref'],'finding':'supporting'})
-        outcome['claim']='The literature and actual retained execution result jointly support a bounded observation.'
+        outcome['key_findings'].append({
+            'statement': 'The literature and actual retained execution result jointly support a bounded observation.',
+            'evidence_refs': [evidence['ref']],
+        })
+        outcome['essence']='The literature and actual retained execution result jointly support a bounded observation.'
         return outcome,next_cycle
 
 
@@ -216,7 +219,7 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
         assert item['summary'] and item['reader']['arguments']['version_ref']==item['source_ref']
         outcome_body=client.get('/api/v1/research-content',params={'quest_ref':quest['quest_ref'],**item['reader']['arguments']})
         assert outcome_body.status_code==200,outcome_body.text
-        assert 'claim' in outcome_body.json()['text']
+        assert 'essence' in outcome_body.json()['text']
         library=discover_literature(graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'])
         shared=next(item for item in library['items'] if {j['question_ref'] for j in item['judgments']} >= {quest['question_ref'],sibling.question_ref})
         for judgment in shared['judgments']:

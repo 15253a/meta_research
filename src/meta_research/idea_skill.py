@@ -2794,8 +2794,7 @@ class CodexIdeaSkillAdapter:
                             "operation_name": phase, "attempt_ref": attempt_ref})[:64]
                         if expected != unit_ref:
                             continue
-                    elif not (unit_kind.endswith("_" + phase)
-                              or phase == "autonomous-resume" and unit_kind == "reasoning_review"):
+                    elif not unit_kind.endswith("_" + phase):
                         continue
                     matches.append(index)
                 if len(matches) == 1:

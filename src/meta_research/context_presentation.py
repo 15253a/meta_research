@@ -72,12 +72,14 @@ def bounded_list(values: list | tuple, *, limit: int = CATALOG_LIMIT,
 def scientific_handoff(outcome: dict, *, source_ref: str,
                        next_action: object = None) -> dict[str, object]:
     """A small research excerpt, explicitly distinct from the exact outcome."""
-    return {"schema_ref": "meta-research/scientific-handoff-summary/v1",
+    return {"schema_ref": "meta-research/scientific-handoff-summary/v2",
             "summary_only": True, "source_ref": source_ref,
-            "disposition": outcome.get("disposition"),
-            "claim": bounded_text(outcome.get("claim"), 2048),
-            "support_scope": bounded_text(outcome.get("support_scope"), 2048),
-            "limitations": bounded_text(outcome.get("limitations", []), 2048),
+            "essence": bounded_text(outcome.get("essence"), 2048),
+            "big_picture": bounded_text(outcome.get("big_picture"), 2048),
+            "key_findings": bounded_text(outcome.get("key_findings", []), 2048),
+            "cruxes": bounded_text(outcome.get("cruxes", []), 2048),
+            "reframing": bounded_text(outcome.get("reframing"), 1024),
+            "question_impacts": bounded_text(outcome.get("question_impacts", []), 2048),
             "next_action": bounded_text(next_action, 2048)}
 
 

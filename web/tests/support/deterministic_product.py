@@ -100,62 +100,19 @@ from meta_research.semantic_owner_gateway import (
 from meta_research.web import create_app
 
 
-def _reasoning_research_synthesis(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    research_context = request.context_pack["research_context"]
-    assert isinstance(research_context, dict)
-    graph = research_context["graph_binding"]
-    assert isinstance(graph, dict)
-    parents = graph["parent_question_bindings"]
-    prior = graph["prior_current_question_outcomes"]
-    assert isinstance(parents, list) and isinstance(prior, list)
+def _t10_outcome_content(essence: str, big_picture: str) -> dict[str, object]:
     return {
-        "cycle": {
-            "cycle_ref": request.cycle_ref,
-            "impact": "The current Cycle closes one bounded evidence assessment.",
-        },
-        "current_question": {
-            "question_ref": request.question_ref,
-            "prior_accepted_outcome_refs": [item["outcome_ref"] for item in prior],
-            "progress": "The frozen evidence remains insufficient for a claim.",
-        },
-        "parent_questions": [
+        "essence": essence,
+        "key_findings": [],
+        "cruxes": [
             {
-                "question_ref": item["question_ref"],
-                "impact": "unknown",
-                "statement": "No additional parent-level claim is supported.",
+                "problem": essence,
+                "why_critical": big_picture,
             }
-            for item in parents
         ],
-        "quest": {
-            "quest_ref": request.quest_ref,
-            "goal_revision_ref": request.goal_revision_ref,
-            "graph_revision_ref": graph["graph_revision_ref"],
-            "impact": "The Quest records an explicit evidence gap.",
-        },
-    }
-
-
-def _insufficient_outcome_scope(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    research_context = request.context_pack["research_context"]
-    assert isinstance(research_context, dict)
-    causal_context = research_context["causal_context"]
-    assert isinstance(causal_context, dict)
-    return {
-        "support_scope": ["Only the exact frozen Question and Cycle context."],
-        "limitations": ["No substantive evidence supports a scientific claim."],
-        "causal_interpretation": {
-            **causal_context,
-            "attribution_basis_refs": [],
-            "claim_scope": "No causal claim is made.",
-            "statement": "The frozen closure is insufficient for attribution.",
-            "sufficiency_rationale": "No substantive cited basis is available.",
-            "confounders": ["The required intervention evidence is absent."],
-        },
-        "research_synthesis": _reasoning_research_synthesis(request),
+        "big_picture": big_picture,
+        "reframing": None,
+        "question_impacts": [],
     }
 
 
@@ -640,23 +597,20 @@ class ControlledDeterministicReasoningSkill(ReasoningGuidanceProvider):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "insufficient_evidence",
-            "claim": None,
-            "evidence": [],
-            "missing_evidence": [
-                "缺少可回答稀有形态保真的 substantive evidence。"
-            ],
-            "uncertainty_basis": [],
-            **_insufficient_outcome_scope(request),
+            **_t10_outcome_content(
+                "缺少可回答稀有形态保真的 substantive evidence。",
+                "The Quest records an explicit evidence gap.",
+            ),
             "is_authoritative": False,
         }
         return {
             "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
             "scientific_outcome": scientific_outcome,
+            "new_question": None,
             "next_cycle_proposal": None,
             "candidate_completion": {
                 "schema_ref": CANDIDATE_COMPLETION_SCHEMA_REF,
-                "kind": "CandidateCompletion",
+                "kind": "complete_quest",
                 "source_quest_ref": request.quest_ref,
                 "source_cycle_ref": request.cycle_ref,
                 "source_reasoning_stage_run_request_ref": (
@@ -674,6 +628,7 @@ class ControlledDeterministicReasoningSkill(ReasoningGuidanceProvider):
                     "当前冻结路线没有 substantive evidence；提交给用户主权下的"
                     " completion preview 决定是否结束。"
                 ),
+                "deliverables": [],
                 "is_authoritative": False,
             },
         }
@@ -755,21 +710,16 @@ class ControlledAutonomousReasoningSkill(ReasoningGuidanceProvider):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "insufficient_evidence",
-            "claim": None,
-            "evidence": [],
-            "missing_evidence": [
-                "需要针对跨域适用边界形成一个新的正式 Question。"
-            ],
-            "uncertainty_basis": [],
-            **_insufficient_outcome_scope(request),
+            **_t10_outcome_content(
+                "需要针对跨域适用边界形成一个新的正式 Question。",
+                "A separate question is warranted for cross-domain applicability.",
+            ),
             "is_authoritative": False,
         }
         scope = {
             "schema_ref": AUTONOMOUS_QUESTION_SCOPE_SCHEMA_REF,
             "kind": "AutonomousQuestionScope",
             "creation_mode": "AutonomousCreation",
-            "mode": "new",
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
             "source_reasoning_stage_run_request_ref": request.stage_request_ref,
@@ -777,8 +727,8 @@ class ControlledAutonomousReasoningSkill(ReasoningGuidanceProvider):
             "source_question_ref": request.question_ref,
             "source_foreground_epoch": request.foreground_epoch,
             "question_blueprint": dict(AUTONOMOUS_QUESTION),
-            "parent_question_ref": None,
-            "decomposition_basis_refs": [],
+            "why_separate": "跨域适用边界需要独立检索与验证。",
+            "acquisition_mode": "deepfetch",
             "entry_stage": "idea",
             "typed_skip_basis_refs_by_stage": {},
             "is_authoritative": False,
@@ -816,43 +766,25 @@ class ControlledAutonomousReasoningSkill(ReasoningGuidanceProvider):
             adapter_kind=draft.adapter_kind,
         )
 
-    def resume_after_autonomous_creation(
+    def decide_after_deepfetch(
         self,
         request: ReasoningSkillRequest,
         checkpoint: dict[str, object],
-        creation_result: dict[str, object],
-    ) -> ReasoningSkillResult:
-        self.freeze_guidance(request, "autonomous-resume")
-        outcome = checkpoint["scientific_outcome"]
-        anchor = creation_result["question_anchor"]
-        transition = {
-            "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-            "kind": "NextCycleProposal",
-            "source_quest_ref": outcome["quest_ref"],
-            "source_cycle_ref": outcome["cycle_ref"],
-            "source_reasoning_stage_run_request_ref": outcome[
-                "stage_run_request_ref"
-            ],
-            "source_scientific_outcome_ref": outcome["outcome_ref"],
-            "source_question_ref": outcome["question_ref"],
-            "source_foreground_epoch": outcome["foreground_epoch"],
-            "target_question_ref": anchor["question_ref"],
-            "target_question_anchor_ref": anchor["ref"],
-            "entry_stage": "idea",
-            "typed_skip_basis_refs_by_stage": {},
-            "is_authoritative": False,
+        facts: dict[str, object],
+        summary: object,
+    ) -> dict[str, object]:
+        del request, checkpoint, facts, summary
+        return {
+            "action": "create",
+            "revised_question": None,
+            "transition": {
+                "kind": "next_cycle",
+                "cycle_focus": "Explore cross-domain applicability of the new question.",
+                "entry_stage": "idea",
+                "target_question_ref": "$new_question",
+                "reuse_idea_set_ref": None,
+            },
         }
-        return ReasoningSkillResult(
-            reviewed_draft=checkpoint,
-            scientific_outcome=outcome,
-            next_cycle_proposal=transition,
-            candidate_completion=None,
-            primary_session_ref=request.native_session_ref
-            or "chrome-reasoning-autonomous-primary-session",
-            review_mode="advisory_unobserved",
-            reviewer_agent_ref=None,
-            adapter_kind="chrome_deterministic_reasoning",
-        )
 
     def execute(self, request: ReasoningSkillRequest) -> ReasoningSkillResult:
         raise AssertionError("autonomous Reasoning must preserve its checkpoint")
