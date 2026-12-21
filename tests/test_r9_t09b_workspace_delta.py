@@ -42,8 +42,11 @@ def test_migration_0102_relaxes_root_name_and_adds_delivered_scope_column(
     with sqlite3.connect(db_path) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         version = conn.execute("SELECT version_num FROM alembic_version").fetchall()
-        assert version == [(EXPECTED_HEAD,)]
-        assert schema_head() == EXPECTED_HEAD
+        assert version == [(schema_head(),)]
+        assert schema_head() in {
+            EXPECTED_HEAD,
+            "0103_r9_t10_reasoning_direct_question_and_s1",
+        }
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
         ws_cols = {

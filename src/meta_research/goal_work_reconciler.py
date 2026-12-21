@@ -219,7 +219,7 @@ class GoalWorkReconciler:
                     or canonical_hash(context_pack) != row.context_pack_hash
                     or not isinstance(closure, dict)
                     or canonical_hash(closure) != row.closure_hash
-                    or closure.get("transition_kind") != "candidate_completion"
+                    or closure.get("transition_kind") != "complete_quest"
                 ):
                     raise OwnerConflict("goal_reasoning_reassessment_invalid")
                 research_context = context_pack.get("research_context")

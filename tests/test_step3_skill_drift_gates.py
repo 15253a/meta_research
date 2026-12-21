@@ -540,24 +540,9 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         finally:
             fin_runtime.close()
 
-    # 5. Reasoning
+    # 5. Reasoning (r9 #10 flat {outcome, new_question, transition} contract)
     reasoning_raw = _extract_gate_c_example("reasoning")
-    budget_rev = "a" * 64
-    reasoning_req = replace(
-        reasoning_skill._schema_template_request(),
-        research_time_budget_revision=budget_rev,
-        research_time_snapshot={
-            "quest_ref": "__quest_ref__",
-            "budget_revision": budget_rev,
-            "observed_at": 120.0,
-            "status": "running",
-            "accuracy": "exact",
-            "used_seconds": 60.0,
-            "remaining_seconds": 540.0,
-            "overrun_seconds": None,
-            "unknown_intervals": [],
-        },
-    )
+    reasoning_req = reasoning_skill._schema_template_request()
     raw_reasoning_schema = reasoning_skill._reasoning_primary_output_schema(reasoning_req)
     reasoning_schema = reasoning_skill._compile_codex_output_schema(raw_reasoning_schema)
     Draft202012Validator(reasoning_schema).validate(reasoning_raw)
@@ -574,24 +559,6 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         frozen_research_context=reasoning_req.context_pack["research_context"],
     )
 
-    # P2-10 / P0-21: insufficient_evidence permits support_scope: [] through wire schema + contract.
-    reasoning_empty_scope = json.loads(json.dumps(reasoning_raw))
-    if "provider_output" in reasoning_empty_scope:
-        reasoning_empty_scope["provider_output"]["scientific_outcome"]["disposition"] = "insufficient_evidence"
-        reasoning_empty_scope["provider_output"]["scientific_outcome"]["support_scope"] = []
-    else:
-        reasoning_empty_scope["scientific_outcome"]["disposition"] = "insufficient_evidence"
-        reasoning_empty_scope["scientific_outcome"]["support_scope"] = []
-    Draft202012Validator(reasoning_schema).validate(reasoning_empty_scope)
-    r_unwrapped = idea_skill._unwrap_codex_root_output(reasoning_empty_scope, raw_reasoning_schema)
-    r_decoded = idea_skill._decode_codex_provider_output(r_unwrapped, raw_reasoning_schema)
-    r_assembled = reasoning_skill._assemble_reasoning_output(reasoning_req, r_decoded)
-    reasoning_contract.validate_reasoning_stage_output(
-        r_assembled,
-        frozen_evidence_closure=list(reasoning_req.frozen_evidence_closure),
-        frozen_research_context=reasoning_req.context_pack["research_context"],
-    )
-
     # 6. P2-10: First Creation Gate C examples (lightweight understanding, reassessment, lightweight revision).
     Draft202012Validator(
         creation_basis.understanding_schema(references=True, lightweight=True)
@@ -604,20 +571,12 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
     ).validate(_extract_gate_c_example("first_creation_revision"))
 
 
-def test_gate_c_reasoning_turn1_developer_instructions_include_d25_s11() -> None:
+def test_gate_c_reasoning_turn1_developer_instructions_include_r9_t10_contract() -> None:
     reasoning_skill_md = (SKILLS_ROOT / "reasoning_stage/SKILL.md").read_text(encoding="utf-8")
-    disposition_lines = [
-        line.strip()
-        for line in reasoning_skill_md.splitlines()
-        if line.strip().startswith(("- `affirmed`：", "- `denied`：", "- `uncertain`：", "- `insufficient_evidence`："))
-    ]
-    assert len(disposition_lines) == 4
-    assert {line.split("`")[1] for line in disposition_lines} == {
-        "affirmed",
-        "denied",
-        "uncertain",
-        "insufficient_evidence",
-    }
+    for token in ("outcome", "new_question", "transition", "complete_quest", "human_request.open"):
+        assert token in reasoning_skill_md, f"Reasoning SKILL.md missing {token!r}"
+    for legacy in ("CandidateCompletion", "scientific_disposition", "39 项"):
+        assert legacy not in reasoning_skill_md, f"Reasoning SKILL.md still contains legacy {legacy!r}"
     argv = root_capability_profile("reasoning").codex_arguments(
         entry_path="initial",
         output_language="zh",
@@ -627,5 +586,5 @@ def test_gate_c_reasoning_turn1_developer_instructions_include_d25_s11() -> None
         for arg in argv
         if arg.startswith("developer_instructions=")
     )
-    for line in disposition_lines:
-        assert line in developer, f"Reasoning turn-1 developer_instructions missing D2.5-S11 line {line!r}"
+    for token in ("complete_quest", "human_request.open", "new_question"):
+        assert token in developer, f"Reasoning turn-1 developer_instructions missing {token!r}"

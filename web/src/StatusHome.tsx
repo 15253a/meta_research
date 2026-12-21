@@ -459,6 +459,9 @@ export function StatusHome() {
                 </span>
               </div>
               <h2 id="delivery-confirmation-title">{cardCopy.title}</h2>
+              {typeof completionView.candidate_completion.rationale === "string" && completionView.candidate_completion.rationale.trim() ? (
+                <p>{completionView.candidate_completion.rationale}</p>
+              ) : null}
               {cardCopy.completionCriteria ? (
                 <p>完成标准：{cardCopy.completionCriteria}</p>
               ) : null}
@@ -471,7 +474,7 @@ export function StatusHome() {
                       const href = `/api/v1/research-assets/${encodeURIComponent(item.version_ref)}/content${query}`;
                       return (
                         <li key={`${item.version_ref}:${item.path ?? idx}`}>
-                          <a href={href} target="_blank" rel="noreferrer">{item.title}</a>
+                          <a href={href} target="_blank" rel="noreferrer">{item.title || item.path || item.version_ref}</a>
                         </li>
                       );
                     })}

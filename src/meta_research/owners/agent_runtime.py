@@ -156,8 +156,8 @@ from meta_research.reasoning_contract import (
     REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF,
     REASONING_REVIEW_SCHEMA_REF,
     REASONING_STAGE_OUTPUT_SCHEMA_REF,
+    SCIENTIFIC_OUTCOME_CONTENT_FIELDS,
     SCIENTIFIC_OUTCOME_SCHEMA_REF,
-    SCIENTIFIC_OUTCOMES,
     material_reasoning_outcome_hash,
     validate_autonomous_question_scope,
     validate_new_reasoning_successor_entry,
@@ -17490,7 +17490,9 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             autonomous_resume_pending = (
                 autonomous_resume
                 and attempt.submission_ref is None
-                and _reasoning_autonomous_checkpoint(run, attempt, session)
+                and _reasoning_autonomous_checkpoint_with_completion_lineage(
+                    connection, run, attempt, session
+                )
                 is not None
             )
             if (
@@ -23459,7 +23461,9 @@ class SQLiteAgentRuntimeReceiptVerifier:
             review = {"schema_ref": REASONING_REVIEW_SCHEMA_REF, "reviewed_draft_hash": record["checkpoint_hash"], "final_output_hash": canonical_hash(output)}
             if (receipt.issuer != AR_OWNER or receipt.subject_ref != checkpoint_ref or canonical_hash(binding) != receipt.payload_hash
                 or record["receipt"] != receipt.as_public_dict() or row.request_ref != request_ref
-                or record["run_ref"] != run_ref or record["attempt_ref"] != attempt_ref or record["fence_ref"] != fence_ref
+                or record["run_ref"] != run_ref
+                or not isinstance(record.get("attempt_ref"), str) or not record["attempt_ref"]
+                or not isinstance(record.get("fence_ref"), str) or not record["fence_ref"]
                 or record["decision"]["action"] != "create" or canonical_hash(output) != checkpoint_hash
                 or canonical_hash(review) != review_hash or record["facts"].get("snapshot_ref") is None):
                 raise OwnerConflict("reasoning_continuation_receipt_invalid")
@@ -24487,12 +24491,15 @@ def _stage_material_hash(stage: str, outcome: dict[str, object]) -> str:
     if stage == "bundle":
         return material_target_plan_hash(outcome)
     if stage == "reasoning":
-        if set(outcome) != {
+        allowed = {
             "schema_ref",
             "scientific_outcome",
+            "new_question",
             "next_cycle_proposal",
             "candidate_completion",
-        } or outcome.get("schema_ref") != REASONING_STAGE_OUTPUT_SCHEMA_REF:
+        }
+        required = allowed - {"new_question"}
+        if not (required <= set(outcome) <= allowed) or outcome.get("schema_ref") != REASONING_STAGE_OUTPUT_SCHEMA_REF:
             raise OwnerConflict("reasoning_stage_output_invalid")
         return material_reasoning_outcome_hash(outcome)
     raise OwnerConflict("stage_run_integrity_invalid")
@@ -24678,17 +24685,8 @@ def _validate_reasoning_autonomous_checkpoint_material(
         "quest_ref",
         "goal_revision_ref",
         "foreground_epoch",
-        "disposition",
-        "claim",
-        "evidence",
-        "missing_evidence",
-        "uncertainty_basis",
-        "support_scope",
-        "limitations",
-        "causal_interpretation",
-        "research_synthesis",
         "is_authoritative",
-    }
+    } | set(SCIENTIFIC_OUTCOME_CONTENT_FIELDS)
     if (
         set(checkpoint)
         != {"schema_ref", "scientific_outcome", "autonomous_scope"}
@@ -24696,19 +24694,10 @@ def _validate_reasoning_autonomous_checkpoint_material(
         != REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF
         or not isinstance(scientific_outcome, dict)
         or not isinstance(autonomous_scope, dict)
-        or not (
-            expected_outcome_fields
-            <= set(scientific_outcome)
-            <= expected_outcome_fields | {"notes"}
-        )
-        or (
-            "notes" in scientific_outcome
-            and not isinstance(scientific_outcome.get("notes"), str)
-        )
+        or set(scientific_outcome) != expected_outcome_fields
         or scientific_outcome.get("schema_ref")
         != SCIENTIFIC_OUTCOME_SCHEMA_REF
         or scientific_outcome.get("kind") != "ScientificOutcomeCandidate"
-        or scientific_outcome.get("disposition") not in SCIENTIFIC_OUTCOMES
         or scientific_outcome.get("is_authoritative") is not False
         or scientific_outcome.get("stage_run_request_ref") != run.request_ref
         or scientific_outcome.get("cycle_ref") != run.cycle_ref
@@ -24724,18 +24713,20 @@ def _validate_reasoning_autonomous_checkpoint_material(
                 "goal_revision_ref",
             )
         )
-        or not isinstance(scientific_outcome.get("evidence"), list)
-        or not isinstance(scientific_outcome.get("missing_evidence"), list)
-        or not isinstance(scientific_outcome.get("uncertainty_basis"), list)
-        or not isinstance(scientific_outcome.get("support_scope"), list)
-        or not isinstance(scientific_outcome.get("limitations"), list)
+        or not isinstance(scientific_outcome.get("essence"), str)
+        or not str(scientific_outcome.get("essence")).strip()
+        or not isinstance(scientific_outcome.get("big_picture"), str)
+        or not str(scientific_outcome.get("big_picture")).strip()
         or (
-            scientific_outcome.get("causal_interpretation") is not None
-            and not isinstance(
-                scientific_outcome.get("causal_interpretation"), dict
+            scientific_outcome.get("reframing") is not None
+            and (
+                not isinstance(scientific_outcome.get("reframing"), str)
+                or not str(scientific_outcome.get("reframing")).strip()
             )
         )
-        or not isinstance(scientific_outcome.get("research_synthesis"), dict)
+        or not isinstance(scientific_outcome.get("key_findings"), list)
+        or not isinstance(scientific_outcome.get("cruxes"), list)
+        or not isinstance(scientific_outcome.get("question_impacts"), list)
     ):
         raise OwnerConflict("reasoning_autonomous_checkpoint_binding_invalid")
     try:

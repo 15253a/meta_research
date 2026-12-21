@@ -3541,16 +3541,16 @@ function ReasoningStageCard({
           <code>{healthBlocker.code}</code>
         </div>
       ) : null}
-      {acceptance.disposition || transition.kind ? (
+      {acceptance.status === "accepted" || Boolean(acceptance.outcome_ref) || transition.kind ? (
         <div className="lumen-reasoning-summary">
           <span data-testid="reasoning-outcome">
             <small>当前研究判断</small>
-            <b>{acceptance.disposition ? "已经形成可审阅判断" : "等待研究判断"}</b>
+            <b>{acceptance.status === "accepted" || Boolean(acceptance.outcome_ref) ? "已经形成可审阅判断" : "等待研究判断"}</b>
           </span>
           <i aria-hidden="true">→</i>
           <span data-testid="reasoning-transition">
             <small>下一项研究动作</small>
-            <b>{transition.kind === "CandidateCompletion"
+            <b>{transition.kind === "complete_quest"
               ? "审阅是否结束当前研究"
               : transition.kind
                 ? "继续形成下一个研究问题"
@@ -3618,7 +3618,6 @@ function ReasoningStageCard({
           <IdeaDetail label="Attempt execution receipt" value={receiptRef(run?.attempt_execution_receipt)} />
           <IdeaDetail label="Run completion receipt" value={receiptRef(run?.completion_receipt)} />
           <IdeaDetail label="Child reviewer agent" value={run?.review?.reviewer_agent_ref} />
-          <IdeaDetail label="Scientific disposition" value={acceptance.disposition} />
           <IdeaDetail label="Reasoning content" value={recordText(acceptance.content, "content_ref")} />
           <IdeaDetail label="Content receipt" value={receiptRef(
             acceptance.content.receipt ?? acceptance.content,
@@ -3654,18 +3653,24 @@ function autonomousStatusCopy(current: AutonomousCreationView | null): string {
   if (!current) return "等待 preliminary science 与自动创建范围完成 Owner 接纳";
   if (current.human_request) return "自动路径已停止；类型化 HumanRequest 保持可见";
   if (current.status === "ready_for_reasoning_resume") {
-    return "新 Question 与文献 revision 已接纳；同一 Reasoning Run 可以恢复";
+    return "新 Question 与研究上下文已接纳；同一 Reasoning Run 可以恢复";
   }
   if (current.content_acceptance.status === "accepted") {
-    return "Question 内容已接纳；等待 RG identity 与 RM literature revision";
+    return "Question 内容已接纳；等待 RG identity 与研究上下文绑定";
+  }
+  if (current.acquisition_mode === "direct" || (current.deepfetch && !current.deepfetch.required)) {
+    return "已按直达路线（direct）创建新 Question，跳过文献深检索";
+  }
+  if (!current.deepfetch) {
+    return "已固定自动创建范围；等待研究上下文准备完成";
   }
   if (current.deepfetch.status === "succeeded") {
     return "DeepFetch 已形成快照；正在接纳自动生成的正式 Question";
   }
   if (["queued", "running"].includes(current.deepfetch.status)) {
-    return "强制 DeepFetch 正在运行；这条路径没有人工确认或 waiver";
+    return "DeepFetch 正在运行；完成后将自动接纳新 Question";
   }
-  return "已固定自动创建范围；等待强制 DeepFetch";
+  return "已固定自动创建范围；等待启动 DeepFetch";
 }
 
 function completionStatusCopy(current: QuestCompletionView | null): string {
@@ -3695,7 +3700,7 @@ function ReasoningFollowupDock({
 }) {
   const checkpoint = autonomousCheckpoint(reasoningStage);
   const transition = reasoningStage?.transition;
-  const completionCandidate = transition?.kind === "CandidateCompletion"
+  const completionCandidate = transition?.kind === "complete_quest"
     && typeof transition.ref === "string"
     && typeof reasoningStage?.reasoning_acceptance.outcome_ref === "string";
   const showAutonomous = autonomousCreation !== null || checkpoint !== null;
@@ -3759,9 +3764,10 @@ function ReasoningFollowupDock({
   const checkpointStatus = recordText(checkpoint ?? {}, "status") ?? "checkpoint";
   const autonomousQuestion = objectValue(autonomousCreation?.proposal?.question);
   const anchor = objectValue(autonomousCreation?.question_anchor);
-  const autonomousRequested = Boolean(autonomousCreation?.deepfetch.request_ref);
+  const autonomousDirect = autonomousCreation?.acquisition_mode === "direct" || !autonomousCreation?.deepfetch;
+  const autonomousRequested = Boolean(autonomousCreation?.deepfetch?.request_ref);
   const autonomousFetched = Boolean(
-    autonomousCreation?.deepfetch.literature_snapshot_ref,
+    autonomousCreation?.deepfetch?.literature_snapshot_ref,
   );
   const autonomousContentAccepted =
     autonomousCreation?.content_acceptance.status === "accepted";
@@ -3802,28 +3808,37 @@ function ReasoningFollowupDock({
             <p>{autonomousStatusCopy(autonomousCreation)}</p>
             <div className="lumen-followup-rule">
               <span aria-hidden="true">✓</span>
-              <p><b>会先检索新的研究材料</b><small>不需要额外人工确认</small></p>
+              {autonomousDirect ? (
+                <p><b>按直达路线创建新问题</b><small>无需额外文献深检索或人工确认</small></p>
+              ) : (
+                <p><b>会先检索新的研究材料</b><small>不需要额外人工确认</small></p>
+              )}
             </div>
             <details>
               <summary>查看技术阶段与核验记录</summary>
               <ol className="lumen-boundary-beam" aria-label="自动创建的技术阶段">
                 <li data-state={checkpoint ? "done" : "current"}><b>HC</b><small>scope</small></li>
-                <li data-state={autonomousRequested ? "done" : "current"}><b>AE</b><small>request</small></li>
-                <li data-state={autonomousFetched ? "done" : autonomousRequested ? "current" : "pending"}><b>AR</b><small>DeepFetch</small></li>
-                <li data-state={autonomousContentAccepted ? "done" : autonomousFetched ? "current" : "pending"}><b>RM</b><small>content</small></li>
+                {!autonomousDirect ? (
+                  <>
+                    <li data-state={autonomousRequested ? "done" : "current"}><b>AE</b><small>request</small></li>
+                    <li data-state={autonomousFetched ? "done" : autonomousRequested ? "current" : "pending"}><b>AR</b><small>DeepFetch</small></li>
+                  </>
+                ) : null}
+                <li data-state={autonomousContentAccepted ? "done" : (autonomousDirect || autonomousFetched) ? "current" : "pending"}><b>RM</b><small>content</small></li>
                 <li data-state={anchor ? "done" : autonomousContentAccepted ? "current" : "pending"}><b>RG</b><small>identity</small></li>
               </ol>
               <dl>
                 <IdeaDetail label="Status" value={autonomousCreation?.status ?? checkpointStatus} />
                 <IdeaDetail label="Creation mode" value="AutonomousCreation" />
+                <IdeaDetail label="Acquisition mode" value={autonomousCreation?.acquisition_mode} />
                 <IdeaDetail label="Checkpoint" value={autonomousCreation?.checkpoint.ref ?? recordText(checkpoint ?? {}, "checkpoint_ref")} />
                 <IdeaDetail label="Checkpoint hash" value={autonomousCreation?.checkpoint.hash ?? recordText(checkpoint ?? {}, "checkpoint_hash")} />
                 <IdeaDetail label="Source outcome" value={recordText(autonomousCreation?.source ?? {}, "scientific_outcome_ref")} />
                 <IdeaDetail label="Preliminary science receipt" value={recordText(autonomousCreation?.source ?? {}, "preliminary_scientific_acceptance_receipt_ref")} />
                 <IdeaDetail label="Question" value={recordText(autonomousQuestion ?? {}, "title", "objective")} />
-                <IdeaDetail label="DeepFetch request" value={autonomousCreation?.deepfetch.request_ref} />
-                <IdeaDetail label="DeepFetch run" value={autonomousCreation?.deepfetch.run_ref} />
-                <IdeaDetail label="Literature snapshot" value={autonomousCreation?.deepfetch.literature_snapshot_ref} />
+                <IdeaDetail label="DeepFetch request" value={autonomousCreation?.deepfetch?.request_ref} />
+                <IdeaDetail label="DeepFetch run" value={autonomousCreation?.deepfetch?.run_ref} />
+                <IdeaDetail label="Literature snapshot" value={autonomousCreation?.deepfetch?.literature_snapshot_ref} />
                 <IdeaDetail label="Content receipt" value={receiptRef(autonomousCreation?.content_acceptance.receipt)} />
                 <IdeaDetail label="Question anchor" value={recordText(anchor ?? {}, "ref", "question_ref")} />
                 <IdeaDetail label="Literature revision" value={recordText(autonomousCreation?.literature_revision ?? {}, "revision_ref")} />
@@ -3919,8 +3934,8 @@ function ReasoningFollowupDock({
                 <IdeaDetail label="Candidate hash" value={questCompletion?.candidate_completion_hash ?? transition?.hash} />
                 <IdeaDetail label="Source outcome" value={recordText(questCompletion?.source ?? {}, "scientific_outcome_ref") ?? reasoningStage?.reasoning_acceptance.outcome_ref} />
                 <IdeaDetail label="Goal revision" value={recordText(questCompletion?.goal_revision ?? {}, "goal_revision_ref")} />
-                <IdeaDetail label="Goal" value={recordText(questCompletion?.goal_revision ?? {}, "goal")} />
-                <IdeaDetail label="Completion criteria" value={recordText(questCompletion?.goal_revision ?? {}, "completion_criteria")} />
+                <IdeaDetail label="Goal" value={typeof questCompletion?.goal_revision?.goal === "string" ? questCompletion.goal_revision.goal : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "goal")} />
+                <IdeaDetail label="Completion criteria" value={typeof questCompletion?.goal_revision?.completion_criteria === "string" ? questCompletion.goal_revision.completion_criteria : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "completion_criteria")} />
                 <IdeaDetail label="Milestone basis" value={milestoneBasis.length ? milestoneBasis.join(" · ") : null} />
                 <IdeaDetail label="Preview" value={preview?.ref} />
                 <IdeaDetail label="Human receipt" value={receiptRef(decision?.receipt)} />

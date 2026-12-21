@@ -353,23 +353,27 @@ def test_reasoning_stage_crash_recovery_replays_sealed_spool_and_commits(tmp_pat
             stage_req, run_before, job_ref=run_before.primary_invocation.operation_ref
         )
         draft_doc = helper_skill.generate_draft(skill_req).draft
-        draft_doc["scientific_outcome"]["notes"] = "Bounded literature support; no new experiment was performed."
-        time_state = runtime.owners.advancement_engine.query_research_time(skill_req.quest_ref)
-        draft_doc["next_cycle_proposal"]["research_time_basis"] = {
-            "schema_ref": "meta-research/research-time-basis/v1",
-            "quest_ref": skill_req.quest_ref,
-            "budget_revision": skill_req.research_time_budget_revision or time_state["budget_revision"],
-            "observed_at": time_state["observed_at"],
-            "status": time_state["status"],
-            "accuracy": time_state["accuracy"],
-            "used_seconds": time_state["used_seconds"],
-            "remaining_seconds": time_state["remaining_seconds"],
-            "overrun_seconds": time_state["overrun_seconds"],
-            "unknown_intervals": list(time_state["unknown_intervals"]),
-            "decision": "continue",
-            "decision_rationale": "The remaining budget supports the next bounded comparison.",
+        sci = draft_doc["scientific_outcome"]
+        nc = draft_doc["next_cycle_proposal"]
+        wire_doc = {
+            "outcome": {
+                "essence": sci["essence"],
+                "key_findings": sci["key_findings"],
+                "cruxes": sci["cruxes"],
+                "big_picture": sci["big_picture"],
+                "reframing": sci["reframing"],
+                "question_impacts": sci["question_impacts"],
+            },
+            "new_question": None,
+            "transition": {
+                "kind": "next_cycle",
+                "cycle_focus": nc["cycle_focus"],
+                "entry_stage": nc["entry_stage"],
+                "target_question_ref": nc["target_question_ref"],
+                "reuse_idea_set_ref": None,
+            },
         }
-        output_box.append(draft_doc)
+        output_box.append(wire_doc)
         runner._outputs = iter(output_box)
 
         try:

@@ -8,76 +8,82 @@
 
 首轮**必保内联区**直接提供完整 `accepted_question` 六字段（见[新问题与后继 Cycle](../../references/cycle-work.md#新问题与后继-cycle)）、有效 Goal 与持续条件（`required_material.quest_goal_revision`）、`cycle_position`、`prior_accepted_bindings` 与 `plan_evidence_input`（完整 FormalPlan 含全部 `selected_evidence_bindings`、未安排 gap 的 `insufficiency` 及 `evidence_reuse_closure`）。
 
-以下内容位于 **64 KiB 预览区**（可能被标记为 `preview` 或 `omitted`，需要完整内容时沿对应 `reader` 补读）：`research_context`（被折叠时仍保留 `graph_binding` 指针）、受优先保护的 `rg_overview`（7 入口）、`upstream_stage_closure` / Bundle 策略 `notes` 与 `accepted_target_commit_closures`（及 `target_result_summaries`，直接包含全部多 Run 指标、定性评价、`research-note` 摘录与 `D1/E1/L1` 候选短号，不再把 `accepted_measurement_closures` 折叠成 `summary_only`）。
+以下内容位于 **64 KiB 预览区**（可能被标记为 `preview` 或 `omitted`，需要完整内容时沿对应 `reader` 补读）：`research_context`（被折叠时仍保留 `graph_binding` 指针）、受优先保护的 `rg_overview`、`upstream_stage_closure` / Bundle 策略 `notes` 与 `accepted_target_commit_closures`（含 `target_result_summaries`，直接提供全部多 Run 指标、定性评价、`research-note` 摘录与 `D1/E1/L1` 候选短号）。
 
-历史协作沿[Human Interact](../../references/research-navigation.md#human-interact理解人类协作及其研究影响)与 `human_interaction.read` 按需展开，保留各根反馈原版。Bundle 因 `experiment_briefs=[]` 跳过时，Reasoning 一并综合全部计划义务、不安排理由与已有工作，不把跳过当履行。续轮仅传增量变化与准确绑定；替换 epoch 使用新请求的完整绑定。
+历史协作沿[Human Interact](../../references/research-navigation.md#human-interact理解人类协作及其研究影响)与 `human_interaction.read` 按需展开，保留各根反馈原版。Bundle 因 `work_briefs=[]` 跳过时，Reasoning 一并综合全部计划义务、不安排理由与已有工作，不把跳过当履行。续轮仅传增量变化与准确绑定；替换 epoch 使用新请求的完整绑定。
 
-## 封闭输出与字段规则
+## 平铺输出协议与字段规则
 
-仅当对应 JSON Schema 的 `oneOf` 变体数 > 1 时外层包装 `{"provider_output": ...}`（如 `primary` 与含 2 变体的 `autonomous-resume`；单变体输出直接为顶层对象，不包装 `provider_output`）：
-- **常规闭合（`meta-research/reasoning-stage-output/v1`）**：顶层含 `schema_ref`、`scientific_outcome`、`next_cycle_proposal` 与 `candidate_completion`（后两项恰一项非 `null`）。
-- **自主建题检查点（`meta-research/reasoning-autonomous-checkpoint/v1`）**：含 `schema_ref`、`scientific_outcome` 与 `autonomous_scope`（`mode="new"|"decompose"`、`question_blueprint`、`entry_stage` 及已知预算时的 `research_time_basis`；`mode="decompose"` 时额外必填 `parent_question_ref` 与非空 `decomposition_basis_refs[]`）。
+Reasoning 统一返回顶层平铺三键对象 **`{outcome, new_question, transition}`**：
+- **严禁**外层包装 `provider_output`；
+- **严禁**提交 `schema_ref`；
+- **严禁**在 `outcome` 中提交 `outcome_ref` 或旧字段（`disposition`、`claim`、`missing_evidence`、`uncertainty_basis`、`support_scope`、`limitations`、`causal_interpretation`、`research_synthesis`、`research_time_basis`）；`outcome_ref` 由系统门后自动签发。
 
-`scientific_outcome` 关键规则：
-- `evidence[]`：每项恰含 `{kind, ref, finding}`（`finding = supporting | negative | partial | context`）；引用 `current_target_evidence_closure` 或 `plan_evidence_input.evidence_reuse_closure` 中的 `EvidenceReuseLeaf` 时，映射为 **`ref = evidence_item_ref`、`kind = role`**；技术阻塞不得伪装为 `insufficient_evidence`（四档 `disposition` 权威释义见[主 Skill](../SKILL.md)）。
-- `support_scope[]`：`affirmed | denied | uncertain` 必填非空唯一字符串数组；`insufficient_evidence` 允许 `support_scope: []`。
-- `causal_interpretation`：可为 `null`；非 `null` 时仅填 `attribution_basis_refs`（须全数出自 `evidence[].ref`）、`statement` 与 `confounders`。
-- `research_synthesis`：`cycle.impact`、`current_question.progress`、`quest.impact` 与稀疏 `parent_questions`（**仅填本轮有实质或值得记录更新的冻结 `graph_binding.parent_question_bindings` 父题**，每项固定 3 字段 `{question_ref, impact: "material"|"no_material"|"unknown", statement}`，无则填 `[]`）。历史 `outcome` 绑定由系统自动注入。
+### `outcome`（严格 6 字段）
 
-`candidate_completion` 含 `rationale`、`deliverables`（`[{version_ref, path, title}]`——**单文件 RM 资产填 `path: null`**，目录资产填有效相对 `path` 或 `null`）及已知预算时的 `research_time_basis`。已知预算时（`research_time_budget_revision != "unknown"`），`next_cycle_proposal` 与 `candidate_completion` 均须提交 `research_time_basis: {"decision": "continue" | "pause" | "redirect" | "ask_human" | "complete" | "undetermined", "decision_rationale": "..."}`（由装配层自动展开完整时间快照）。
+- `essence`：非空字符串，本轮核心认识概括；
+- `key_findings`：`[{statement, evidence_refs}]` 数组；每项 `statement` 非空、`evidence_refs` 为非空且项内去重的已接受证据引用列表；
+- `cruxes`：`[{problem, why_critical}]` 数组；最多 5 项，每项两字段均非空；**`key_findings` 与 `cruxes` 不可同时为空**；
+- `big_picture`：非空字符串，放回整棵 Quest 研究树后的全局判断；
+- `reframing`：`null` 或非空字符串，记录前提重审或研究视角转向；
+- `question_impacts`：`[{question_ref, statement}]` 数组；仅记录本轮产生实质影响的其他同 Quest 问题（须属于当前 Quest、不可重复、**排除当前 `question_ref`**）。
+
+### `new_question`（`null` 或并行建题对象）
+
+非 `null` 时固定三键 `{question, why_separate, acquisition_mode}`：
+- `question`：五字段正式问题 `{title, objective, completion_criteria, background, scope_and_constraints}`（前三项必填非空，后两项选填字符串）；
+- `why_separate`：非空字符串，说明为何独立建题而非留在当前题；
+- `acquisition_mode`：`"direct"` 或 `"deepfetch"`。
+
+### `transition`（`next_cycle` | `complete_quest`）
+
+- **`next_cycle`**：
+  - `kind`: `"next_cycle"`
+  - `cycle_focus`: 非空字符串（随 transition 参与哈希与公开投影，供下一 Cycle 各根同源继承）
+  - `entry_stage`: `"idea"` | `"plan"` | `"reasoning"`（绝不直接进 `"bundle"`；若 `target_question_ref == "$new_question"` 仅允许 `"idea"` 或 `"plan"`）
+  - `target_question_ref`: `null`（等价于当前题）、同 Quest 开放问题引用，或 `"$new_question"`（须同时提供非 `null` `new_question`）
+  - `reuse_idea_set_ref`: 仅 `entry_stage == "plan"` 时允许非 `null`。**续推当前题且本轮存在已接纳 `IdeaSet` 时可传 `null` 或省略，由系统自动回填**；跨题复用（S1）、指向 `"$new_question"` 或当前轮无已接纳 `IdeaSet` 时必须显式填入合法 `IdeaSet` 引用。`entry_stage` 为 `"idea"` 或 `"reasoning"` 时须为 `null`。
+- **`complete_quest`**：
+  - `kind`: `"complete_quest"`（要求 `new_question: null`）
+  - `rationale`: 非空字符串
+  - `deliverables`: `[{version_ref, title, path}]`（最多 64 项，`(version_ref, path)` 唯一；单文件 RM 资产填 `path: null`，目录资产填合法相对 POSIX `path` 或 `null`）。
 
 <!-- gate-c: reasoning -->
 ```json
 {
-  "provider_output": {
-    "schema_ref": "meta-research/reasoning-stage-output/v1",
-    "scientific_outcome": {
-      "outcome_ref": "reasoning_outcome_demo_1",
-      "disposition": "insufficient_evidence",
-      "claim": null,
-      "evidence": [],
-      "missing_evidence": ["No controlled run has been executed yet."],
-      "uncertainty_basis": ["Key parameter sensitivity remains untested."],
-      "support_scope": ["Initial cycle setup only."],
-      "limitations": ["No empirical measurements collected yet."],
-      "causal_interpretation": null,
-      "research_synthesis": {
-        "cycle": {"impact": "Established missing evidence scope for next cycle."},
-        "current_question": {"progress": "Question remains open pending first experiment."},
-        "parent_questions": [],
-        "quest": {"impact": "Quest stays on track; next cycle should test baseline."}
-      },
-      "notes": ""
-    },
-    "next_cycle_proposal": {
-      "cycle_focus": "Execute initial controlled baseline comparison.",
-      "target_question_ref": "__question_ref__",
-      "entry_stage": "idea",
-      "research_time_basis": {
-        "decision": "continue",
-        "decision_rationale": "Ample research time remains for an initial experimental cycle."
+  "outcome": {
+    "essence": "Initial cycle framed the baseline scope and identified the primary unmeasured bottleneck.",
+    "key_findings": [],
+    "cruxes": [
+      {
+        "problem": "No controlled baseline run has been executed yet.",
+        "why_critical": "Downstream comparisons require a reproducible reference measurement first."
       }
-    },
-    "candidate_completion": null
+    ],
+    "big_picture": "The Quest remains open on track; the next cycle should establish a reproducible baseline before optimizing.",
+    "reframing": null,
+    "question_impacts": []
+  },
+  "new_question": null,
+  "transition": {
+    "kind": "next_cycle",
+    "cycle_focus": "Execute initial controlled baseline comparison.",
+    "entry_stage": "idea",
+    "target_question_ref": "__question_ref__",
+    "reuse_idea_set_ref": null
   }
 }
 ```
 
-## NextCycleProposal
+## DeepFetch 1 轮收口（`new_question.acquisition_mode = "deepfetch"`）
 
-`entry_stage` 只能为 `idea | plan | reasoning`（绝不直接进入 `bundle`），且必填非空 `cycle_focus` 与开放的 `target_question_ref`：
-- 选 `plan` 时仅在 `next_cycle_proposal` 填 **`reuse_idea_set_ref`**（格式 `^idea_outcome_[A-Za-z0-9_-]+$`），由系统自动构造跳过依据；
-- 选 `idea` 或 `reasoning` 时不提交多余跳过映射字段，由系统按本轮 `ScientificOutcome` 绑定转换。
+提交 `acquisition_mode: "deepfetch"` 后，系统保存 checkpoint 并触发 DeepFetch；同一 native Session 读回 `summary.md` 后直接返回平铺 3 键对象 **`{action, revised_question, transition}`**（不再触发第三回合重问）：
+- **`action: "create"`**：须已有已接纳 DeepFetch 文献快照；`revised_question` 为修订后的五字段正式问题对象；`transition` 须为 `kind: "next_cycle"`（可指向 `"$new_question"`，且 `entry_stage` 为 `"idea"` 或 `"plan"`）。
+- **`action: "retry"`**：仅当 DeepFetch 失败或取消且无快照时可用；`revised_question: null`、`transition: null`，重新派发一次 DeepFetch。
+- **`action: "decline"`**：放弃建题；`revised_question: null`；`transition` 为合法 `next_cycle` 或 `complete_quest`（不可指向 `"$new_question"`）。
 
-`cycle_focus` 随 transition 参与哈希与公开投影，供下一 Cycle 各根同源继承；恢复仍沿原冻结绑定，不切换 `latest`。
-
-## AutonomousCreation 与恢复（D14）
-
-提出 `autonomous_scope` 后系统保存初始 AR checkpoint 并触发 DeepFetch；同一 native Session 读回 `summary.md` 后以平铺结构 `{"action": "create" | "decline" | "retry", "final_output": ...}` 返回决定（仅当存在 `create`/`retry` 与 `decline` 两个变体时外层包装 `provider_output`；若仅剩 `decline` 单变体则不包装）：
-- `create`：`final_output` 为修订后的 `meta-research/reasoning-autonomous-checkpoint/v1`；经 HC/RM/AE/RG 建题并挂接文献后，第三回合 `autonomous-resume` 仅返回后继选择（`next_cycle_proposal` 或 `candidate_completion`，不重抄 `ScientificOutcome`）；
-- `decline`：拒绝建题，将完整常规 `meta-research/reasoning-stage-output/v1`（含 `scientific_outcome` 与 `next_cycle_proposal` 或 `candidate_completion`）直接填入 `final_output`（无嵌套 `decline` 包装）；
-- **`retry`（D14）**：当 DeepFetch 失败、取消或无可用 `summary` 时，可提交 `{"action": "retry", "final_output": null}` 重新派发一次 DeepFetch（或选 `decline`）。
+当 `new_question.acquisition_mode == "direct"` 时，系统同步原子建题；若 `transition.target_question_ref == "$new_question"`，系统自动将其绑定至新建 `question_ref` 并写入 `created_question_ref`。
 
 ## 交付确认卡与完成锁
 
-提交 `CandidateCompletion` 后由系统在首页渲染独立交付确认卡（支持单文件下载）：若用户在待审批期提交新全局指导，系统提供「继续研究，重新评估」（按新指导重开）或「仍按当前候选确认结束」（传 `acknowledge_pending_guidance=True`）；一旦确认收口并写入 `completion_committed` 乐观锁，该 Cycle 不再被误重开。
+提交 `transition.kind = "complete_quest"` 后由系统在首页渲染独立交付确认卡（支持单文件下载）：若用户在待审批期提交新全局指导，系统提供「继续研究，重新评估」（按新指导重开）或「仍按当前候选确认结束」（传 `acknowledge_pending_guidance=True`）；一旦确认收口并写入 `completion_committed` 乐观锁，该 Cycle 不再被误重开。**切勿在提交 `complete_quest` 前调 `human_request.open` 询问结题审批。**

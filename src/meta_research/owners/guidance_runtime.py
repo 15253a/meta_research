@@ -104,8 +104,8 @@ class GuidanceRuntimeMixin:
                 or not isinstance(operation.job_ref, str) or not operation.job_ref
                 or not isinstance(name, str)
                 or not (name == "primary"
-                    or scope.root_kind == "bundle" and re.fullmatch(r"(?:dispatch|target-batch)-[1-9][0-9]*", name)
-                    or scope.root_kind == "reasoning" and name == "autonomous-resume")):
+                    or scope.root_kind == "reasoning" and name == "autonomous-resume"
+                    or scope.root_kind == "bundle" and re.fullmatch(r"(?:dispatch|target-batch)-[1-9][0-9]*", name))):
             raise OwnerConflict("guidance_operation_invalid")
         verified = self.verify_root_agent_runtime_scope(**scope.as_dict())
         with self._database.read() as connection:
@@ -128,15 +128,6 @@ class GuidanceRuntimeMixin:
                 "attempt_ref": scope.attempt_ref,
             })[:64]
             if units[0].unit_ref != expected:
-                raise OwnerConflict("guidance_provider_unit_unbound")
-        if name == "autonomous-resume":
-            stage_run = self.query_reasoning_stage_run(run.request_ref)
-            if (
-                stage_run is None
-                or stage_run.attempt_ref != scope.attempt_ref
-                or stage_run.fence_ref != scope.fence_ref
-                or stage_run.autonomous_checkpoint is None
-            ):
                 raise OwnerConflict("guidance_provider_unit_unbound")
         return VerifiedGuidanceWork(scope.root_kind, scope.run_ref,
             verified["quest_ref"], run.request_ref)

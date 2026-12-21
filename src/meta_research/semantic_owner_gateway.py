@@ -425,10 +425,10 @@ def _research_time_operation(advancement_engine, agent_runtime):
             "agents and cumulative across Cycles. Human pause and service downtime are excluded; HumanRequest "
             "waiting counts. Returns the planning budget, used, remaining/overrun, accuracy, observation time and budget "
             "revision. Unlimited or unknown amounts are null, never a false zero. An observation is not a new "
-            "scientific input or permission to replay effects. Budgets and Agent-planned stage times are advisory: "
-            "reaching, exceeding or being unable to measure them does not block scheduling, acceptance, handoff or "
-            "successor work and does not require an extension first. Record deviations and adjust work by research value "
-            "within actual resource and permission boundaries. research_time_extension is optional planning collaboration."
+            "Budgets and Agent-planned stage times are advisory: reaching, exceeding or being unable to measure them "
+            "never blocks handoff, scheduling, acceptance or successor work and does not require an extension first. "
+            "Record deviations and adjust work by research value within actual resource and permission boundaries. "
+            "research_time_extension is optional planning collaboration."
         ),
         input_schema={"type": "object", "properties": {}, "additionalProperties": False},
         output_schema=_research_time_schema(),
@@ -1272,6 +1272,7 @@ def _root_agent_human_request_operations(
             description=(
                 "自主完成 Agent 或系统可完成的工作；为确需人类判断、资源或行动的条件打开当前已认证根操作的 HumanRequest，"
                 "由 Agent 明确选择 request_kind，服务确定归属和 local waiter；持有该 operation bearer 的参与 Session 可调用。"
+                "严禁使用 human_request.open 请求结题确认（Quest 完成审批必须由 Reasoning 直接提交 transition.kind='complete_quest'，自动呈现首页交付确认卡）。"
                 "【高风险单工位授权（Q3-slim）】Bundle 根请求高风险 Target 授权时，仅需传 {request_kind: 'capability_authorization', target_ref, reason?, effect_id?}："
                 "系统自动从活跃 Bundle frontier 定位目标、冻结 target_spec_hash、缺省派生 effect_id='cap-auth:{target_ref}'，并按逻辑键 (quest_ref, target_ref, target_spec_hash) 跨换代承接已有授权。"
                 "通用请求中，capability_authorization 必须提供 required_authorization（capability/destination/duration/exclusions），"

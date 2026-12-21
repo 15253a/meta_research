@@ -92,7 +92,7 @@ _REJECTION_CODE_LABELS: dict[str, str] = {
     'bundle_target_contract_invalid': '实验派单参数未满足契约要求',
     'bundle_result_contract_invalid': '实验汇总输出未满足契约要求',
     'reasoning_citation_invalid': '研究判断引用了无效或跨项目证据',
-    'reasoning_insufficient_evidence_claim_forbidden': '证据不足时不应填写肯定性结论声明',
+    'reasoning_outcome_invalid': '研究总结输出未满足六字段契约要求',
     'provider_result_correction': '阶段输出格式校验未通过，正在自动修正',
 }
 
@@ -557,7 +557,7 @@ class RuntimeStatusReader:
                                     JOIN ae_stage_run_requests q ON q.request_ref = d.request_ref
                                     WHERE q.quest_ref = :quest_ref AND q.cycle_ref = :cycle_ref
                                       AND q.epoch = :epoch AND q.stage = 'reasoning'
-                                      AND d.transition_kind = 'candidate_completion'
+                                      AND d.transition_kind = 'complete_quest'
                                       AND d.decision = 'accepted'
                                     ORDER BY d.decided_at DESC, d.decision_ref DESC LIMIT 1
                                 '''),

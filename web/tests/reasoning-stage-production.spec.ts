@@ -398,7 +398,7 @@ test("Chrome observes the real Reasoning chain and keeps every Owner boundary se
     },
     reasoning_acceptance: {
       status: "accepted",
-      disposition: "insufficient_evidence",
+      outcome_ref: "outcome-1",
       content: {
         status: "accepted",
         receipt: {
@@ -418,15 +418,14 @@ test("Chrome observes the real Reasoning chain and keeps every Owner boundary se
     },
     transition: {
       status: "proposed",
-      kind: "CandidateCompletion",
+      kind: "complete_quest",
       is_authoritative: false,
     },
     stage_commit: {
       status: "Completed",
       stage: "Reasoning",
       outcome_kind: "ScientificOutcome",
-      disposition: "insufficient_evidence",
-      transition_kind: "CandidateCompletion",
+      transition_kind: "complete_quest",
       receipt: {
         status: "accepted",
         issuer: "advancement_engine",

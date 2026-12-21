@@ -436,35 +436,22 @@ def _stage_output(
         "quest_ref": "quest:reasoning",
         "goal_revision_ref": "goal-revision:reasoning",
         "foreground_epoch": 7,
-        "disposition": "affirmed",
-        "claim": "The accepted full text supports the bounded claim.",
-        "evidence": [
-            {"kind": "LiteratureRecord", "ref": evidence_ref, "finding": "supporting"}
+        "essence": "The accepted full text supports the bounded claim.",
+        "key_findings": [
+            {
+                "statement": "The accepted full text supports the bounded claim.",
+                "evidence_refs": [evidence_ref],
+            }
         ],
-        "missing_evidence": [],
-        "uncertainty_basis": [],
-        "support_scope": ["The accepted Question within the frozen context."],
-        "limitations": ["No inference outside the frozen applicability scope."],
-        "causal_interpretation": {
-            "statement": "The record supports association, not intervention.",
-            "attribution_basis_refs": [evidence_ref],
-            "confounders": ["No controlled intervention was frozen."],
-        },
-        "research_synthesis": {
-            "cycle": {"cycle_ref": "cycle:reasoning", "impact": "One bounded finding."},
-            "current_question": {
-                "question_ref": "question:reasoning",
-                "prior_accepted_outcome_refs": [],
-                "progress": "The Question gains bounded support.",
-            },
-            "parent_questions": [],
-            "quest": {
-                "quest_ref": "quest:reasoning",
-                "goal_revision_ref": "goal-revision:reasoning",
-                "graph_revision_ref": "graph-revision:reasoning",
-                "impact": "The frozen Goal gains bounded support.",
-            },
-        },
+        "cruxes": [
+            {
+                "problem": "No controlled intervention was frozen yet.",
+                "why_critical": "Bounds the interpretation to association.",
+            }
+        ],
+        "big_picture": "The frozen Goal gains bounded support.",
+        "reframing": None,
+        "question_impacts": [],
         "is_authoritative": False,
     }
     source = {
@@ -478,7 +465,7 @@ def _stage_output(
     if completion:
         transition = {
             "schema_ref": CANDIDATE_COMPLETION_SCHEMA_REF,
-            "kind": "CandidateCompletion",
+            "kind": "complete_quest",
             **source,
             "current_quest_ref": "quest:reasoning",
             "current_goal_revision_ref": "goal-revision:reasoning",
@@ -488,6 +475,7 @@ def _stage_output(
                 "stage-commit:bundle",
             ],
             "rationale": "The bounded goal is satisfied.",
+            "deliverables": [],
             "is_authoritative": False,
         }
         return {
@@ -498,7 +486,7 @@ def _stage_output(
         }
     transition = {
         "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-        "kind": "NextCycleProposal",
+        "kind": "next_cycle",
         "cycle_focus": "Reassess the next research direction using the accepted evidence",
         **source,
         "target_question_ref": "question:reasoning",
@@ -710,39 +698,17 @@ def _accept_real_root_next_cycle_content(
         "quest_ref": quest.quest_ref,
         "goal_revision_ref": goal_revision["goal_revision_ref"],
         "foreground_epoch": 7,
-        "disposition": "insufficient_evidence",
-        "claim": None,
-        "evidence": [],
-        "missing_evidence": ["The accepted root Question needs another Cycle."],
-        "uncertainty_basis": [],
-        "support_scope": ["The accepted Question within the frozen context."],
-        "limitations": ["No substantive evidence was frozen."],
-        "causal_interpretation": {
-            "statement": "No causal interpretation is made.",
-            "attribution_basis_refs": [],
-            "confounders": [],
-        },
-        "research_synthesis": {
-            "cycle": {"cycle_ref": cycle_ref, "impact": "Evidence remains missing."},
-            "current_question": {
-                "question_ref": question.question_ref,
-                "prior_accepted_outcome_refs": [
-                    item["outcome_ref"]
-                    for item in graph_binding["prior_current_question_outcomes"]
-                ],
-                "progress": "The missing evidence is now explicit.",
-            },
-            "parent_questions": [
-                {"question_ref": item["question_ref"], "impact": "unknown", "statement": "No parent impact is supported."}
-                for item in graph_binding["parent_question_bindings"]
-            ],
-            "quest": {
-                "quest_ref": quest.quest_ref,
-                "goal_revision_ref": goal_revision["goal_revision_ref"],
-                "graph_revision_ref": graph_binding["graph_revision_ref"],
-                "impact": "The frozen Goal remains open.",
-            },
-        },
+        "essence": "The accepted root Question needs another Cycle.",
+        "key_findings": [],
+        "cruxes": [
+            {
+                "problem": "No substantive evidence was frozen.",
+                "why_critical": "Requires another Cycle before settling.",
+            }
+        ],
+        "big_picture": "The frozen Goal remains open.",
+        "reframing": None,
+        "question_impacts": [],
         "is_authoritative": False,
     }
     source = {
@@ -758,8 +724,8 @@ def _accept_real_root_next_cycle_content(
         "scientific_outcome": scientific_outcome,
         "next_cycle_proposal": {
             "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-            "kind": "NextCycleProposal",
-        "cycle_focus": "Reassess the next research direction using the accepted evidence",
+            "kind": "next_cycle",
+            "cycle_focus": "Reassess the next research direction using the accepted evidence",
             **source,
             "target_question_ref": question.question_ref,
             "target_question_anchor_ref": question.question_ref,
@@ -1072,7 +1038,7 @@ def test_rm_binds_exact_reasoning_execution_and_exactly_one_transition(
         )
 
         assert accepted.scientific_outcome["kind"] == "ScientificOutcomeCandidate"
-        assert accepted.transition_kind == "next_cycle_proposal"
+        assert accepted.transition_kind == "next_cycle"
         assert accepted.transition == accepted.outcome["next_cycle_proposal"]
         assert accepted.receipt.kind == REASONING_CONTENT_RECEIPT_KIND
         assert memory.query_reasoning_content(accepted.submission_ref) == accepted
@@ -1175,7 +1141,7 @@ def test_rm_rejects_completion_outside_stage_request_frozen_milestone_basis(
 
         with pytest.raises(
             OwnerConflict,
-            match="candidate_completion_basis_invalid",
+            match="complete_quest_basis_invalid|candidate_completion_basis_invalid",
         ):
             memory.accept_reasoning_content(
                 request_ref="reasoning-request:1",
@@ -1316,9 +1282,6 @@ def test_rg_accepts_current_and_reads_historical_rejected_reasoning_decisions(
             accepted.receipt,
         )
         assert {key: value for key, value in transition.items() if key != "scientific_summary"} == {
-            "scientific_disposition": (
-                accepted_content.scientific_outcome["disposition"]
-            ),
             "scientific_outcome_hash": accepted_content.outcome_hash,
             "transition_kind": accepted_content.transition_kind,
             "transition_ref": accepted_content.transition_ref,

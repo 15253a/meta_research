@@ -263,7 +263,7 @@ def _build_question_tree(
         out_rows = conn.execute(
             text(
                 "SELECT json_extract(d.transition_json,'$.source_question_ref') AS q_ref, "
-                "d.scientific_disposition, c.scientific_outcome_json "
+                "c.scientific_outcome_json "
                 "FROM rg_reasoning_outcome_decisions d "
                 "LEFT JOIN rm_reasoning_contents c ON c.content_ref = d.reasoning_content_ref "
                 "WHERE d.decision = 'accepted' "
@@ -277,11 +277,7 @@ def _build_question_tree(
             if not isinstance(q_ref, str) or not q_ref or q_ref in outcome_by_q:
                 continue
             sci = _loads(row.scientific_outcome_json)
-            line = _scientific_outcome_one_line(
-                sci,
-                fallback_disposition=row.scientific_disposition,
-                max_chars=72,
-            )
+            line = _scientific_outcome_one_line(sci, max_chars=72)
             if line:
                 outcome_by_q[q_ref] = line
 

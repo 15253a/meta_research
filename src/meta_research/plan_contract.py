@@ -699,7 +699,7 @@ def _validate_idea_set_binding(
     try:
         validated_hash = validate_idea_outcome(
             idea_set,
-            question_ref=question_ref,
+            question_ref=cast(str, idea_set.get("question_ref")),
             context_pack_ref=cast(str, idea_set.get("context_pack_ref")),
             accepted_evidence_refs=None,
         )
@@ -733,7 +733,8 @@ def _validate_idea_set_binding(
 def _accepted_candidate_refs(
     idea_set: dict[str, object], *, question_ref: str
 ) -> tuple[str, ...]:
-    if idea_set.get("kind") != "IdeaSet" or idea_set.get("question_ref") != question_ref:
+    del question_ref
+    if idea_set.get("kind") != "IdeaSet":
         raise PlanContractError("plan_accepted_idea_set_invalid")
     candidates = idea_set.get("candidates")
     if not isinstance(candidates, list) or not candidates:

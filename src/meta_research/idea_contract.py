@@ -527,7 +527,7 @@ def _validate_prior_reasoning_bindings(value: object) -> None:
             )
             or not isinstance(closure, dict)
             or closure.get("transition_kind")
-            not in {"next_cycle_proposal", "candidate_completion"}
+            not in {"next_cycle", "complete_quest"}
         ):
             raise IdeaContractError("idea_context_pack_invalid")
         _validate_public_receipt(

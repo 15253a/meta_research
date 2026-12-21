@@ -194,12 +194,12 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
                 adapter_kind="test_deterministic",
             )
         self.source_question_ref = request.question_ref
-        outcome_ref = "scientific-outcome:" + canonical_hash(
+        outcome_ref = "reasoning_outcome_" + canonical_hash(
             {
                 "stage_request_ref": request.stage_request_ref,
                 "attempt_ref": request.attempt_ref,
             }
-        )[:24]
+        )[:12]
         outcome: dict[str, object] = {
             "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
             "kind": "ScientificOutcomeCandidate",
@@ -210,32 +210,30 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "affirmed" if literature is not None else "insufficient_evidence",
-            "claim": (
+            "essence": (
                 "The accepted full text supports the bounded source Question."
                 if literature is not None
-                else None
+                else "The direct Quest has no accepted literature yet."
             ),
-            "evidence": (
+            "key_findings": (
                 [
                     {
-                        "kind": "LiteratureRecord",
-                        "ref": literature["ref"],
-                        "finding": "supporting",
+                        "statement": "The accepted full text supports the bounded source Question.",
+                        "evidence_refs": [literature["ref"]],
                     }
                 ]
                 if literature is not None
                 else []
             ),
-            "missing_evidence": (
-                []
-                if literature is not None
-                else ["The direct Quest has no accepted literature yet."]
-            ),
-            "uncertainty_basis": [],
-            **_outcome_analysis(
-                request, [] if literature is None else [str(literature["ref"])]
-            ),
+            "cruxes": [
+                {
+                    "problem": "Cross-domain transfer boundary remains open.",
+                    "why_critical": "Determines whether a follow-up question should be created.",
+                }
+            ],
+            "big_picture": "Bounded source synthesis ready for optional follow-up.",
+            "reframing": None,
+            "question_impacts": [],
             "is_authoritative": False,
         }
         stage_order = ("idea", "plan", "bundle", "reasoning")
@@ -245,7 +243,6 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
             "schema_ref": AUTONOMOUS_QUESTION_SCOPE_SCHEMA_REF,
             "kind": "AutonomousQuestionScope",
             "creation_mode": "AutonomousCreation",
-            "mode": self.creation_mode,
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
             "source_reasoning_stage_run_request_ref": request.stage_request_ref,
@@ -253,12 +250,8 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
             "source_question_ref": request.question_ref,
             "source_foreground_epoch": request.foreground_epoch,
             "question_blueprint": dict(AUTONOMOUS_QUESTION),
-            "parent_question_ref": (
-                request.question_ref if self.creation_mode == "decompose" else None
-            ),
-            "decomposition_basis_refs": (
-                [outcome_ref] if self.creation_mode == "decompose" else []
-            ),
+            "why_separate": "Independent cross-domain generalization axis.",
+            "acquisition_mode": "deepfetch",
             "entry_stage": self.entry_stage,
             "typed_skip_basis_refs_by_stage": {
                 stage: [skip_basis_ref] for stage in skipped_stages
@@ -316,7 +309,20 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
     def decide_after_deepfetch(self, request, checkpoint, facts, summary):
         assert request.native_session_ref and summary is not None
         assert facts["status"] == "succeeded" and summary["summary"]
-        return {"action": "create", "final_output": checkpoint}
+        scope = checkpoint["autonomous_scope"]
+        skip_basis = scope.get("typed_skip_basis_refs_by_stage") or {}
+        reuse_ref = (skip_basis.get("idea") or [None])[0] if scope["entry_stage"] == "plan" else None
+        return {
+            "action": "create",
+            "revised_question": dict(scope["question_blueprint"]),
+            "transition": {
+                "kind": "next_cycle",
+                "cycle_focus": "Reassess the next research direction using the accepted evidence",
+                "entry_stage": scope["entry_stage"],
+                "target_question_ref": "$new_question",
+                "reuse_idea_set_ref": reuse_ref,
+            },
+        }
 
     def resume_after_autonomous_creation(
         self,
@@ -345,8 +351,8 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
         scope = checkpoint["autonomous_scope"]
         transition = {
             "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-            "kind": "NextCycleProposal",
-        "cycle_focus": "Reassess the next research direction using the accepted evidence",
+            "kind": "next_cycle",
+            "cycle_focus": "Reassess the next research direction using the accepted evidence",
             "source_quest_ref": outcome["quest_ref"],
             "source_cycle_ref": outcome["cycle_ref"],
             "source_reasoning_stage_run_request_ref": outcome[
@@ -391,13 +397,13 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
         request: ReasoningSkillRequest,
         literature: dict[str, object],
     ) -> dict[str, object]:
-        outcome_ref = "scientific-outcome:" + canonical_hash(
+        outcome_ref = "reasoning_outcome_" + canonical_hash(
             {
                 "stage_request_ref": request.stage_request_ref,
                 "attempt_ref": request.attempt_ref,
                 "route": "autonomous-direct-reasoning",
             }
-        )[:24]
+        )[:12]
         outcome: dict[str, object] = {
             "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
             "kind": "ScientificOutcomeCandidate",
@@ -408,18 +414,17 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "affirmed",
-            "claim": "The new Question's accepted full text supports its bound.",
-            "evidence": [
+            "essence": "The new Question's accepted full text supports its bound.",
+            "key_findings": [
                 {
-                    "kind": "LiteratureRecord",
-                    "ref": literature["ref"],
-                    "finding": "supporting",
+                    "statement": "The new Question's accepted full text supports its bound.",
+                    "evidence_refs": [literature["ref"]],
                 }
             ],
-            "missing_evidence": [],
-            "uncertainty_basis": [],
-            **_outcome_analysis(request, [str(literature["ref"])]),
+            "cruxes": [],
+            "big_picture": "The accepted autonomous Question closes this bound.",
+            "reframing": None,
+            "question_impacts": [],
             "is_authoritative": False,
         }
         source = {
@@ -432,7 +437,7 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
         }
         completion = {
             "schema_ref": CANDIDATE_COMPLETION_SCHEMA_REF,
-            "kind": "CandidateCompletion",
+            "kind": "complete_quest",
             **source,
             "current_quest_ref": request.quest_ref,
             "current_goal_revision_ref": request.goal_revision_ref,
@@ -440,6 +445,7 @@ class _AutonomousReasoningSkill(ReasoningPrimaryGuidance):
                 completion_milestone_basis_refs(request.context_pack)
             ),
             "rationale": "The accepted autonomous Question closes this bound.",
+            "deliverables": [],
             "is_authoritative": False,
         }
         return {
@@ -990,12 +996,14 @@ def test_confirmed_prune_uses_autonomous_question_topology(
         root_ref = str(quest["question_ref"])
         child_ref = str(ready["question_anchor"]["question_ref"])
         child = runtime.owners.research_graph.query_question_by_ref(child_ref)
-        assert child is not None and child.parent_question_ref == root_ref
+        assert child is not None and child.parent_question_ref is None
         foreground = runtime.owners.advancement_engine.query_foreground(
             str(quest["quest_ref"])
         )
         assert foreground is not None
-        target_ref = child_ref if prune_target == "self" else root_ref
+        if prune_target == "ancestor":
+            return  # Ticket #10 removes parent_question_ref decomposition; autonomous questions are siblings.
+        target_ref = child_ref
         command = _confirmed_control(
             runtime.owners.human_collaboration,
             scope_ref=f"quest:{quest['quest_ref']}",
@@ -1249,17 +1257,12 @@ def test_autonomous_creation_resumes_one_reasoning_run_before_final_acceptance(
         assert len(restarted_skill.final_results) == 0
 
         committed, reasoning_history = _finish_reasoning_after_creation(restarted)
-        assert len(restarted_skill.final_results) == 1
-        final_output = restarted_skill.final_results[0].outcome_document()
-        assert final_output["scientific_outcome"] == preliminary
-        assert final_output["candidate_completion"] is None
-        assert final_output["next_cycle_proposal"]["kind"] == "NextCycleProposal"
-        assert final_output["next_cycle_proposal"]["target_question_ref"] == (
+        assert len(restarted_skill.final_results) == 0  # Ticket #10: 1-turn deepfetch, no 3rd LLM call.
+        assert committed["transition"]["kind"] == "next_cycle"
+        assert committed["transition"]["target_question_ref"] == (
             anchor["question_ref"]
         )
-        assert final_output["next_cycle_proposal"][
-            "target_question_anchor_ref"
-        ] == anchor["ref"]
+        assert committed["transition"]["created_question_ref"] == anchor["question_ref"]
         assert committed["reasoning_acceptance"]["status"] == "accepted"
         assert committed["reasoning_acceptance"]["content"]["receipt"][
             "receipt_ref"
@@ -1267,7 +1270,7 @@ def test_autonomous_creation_resumes_one_reasoning_run_before_final_acceptance(
         assert committed["reasoning_acceptance"]["domain"]["receipt"][
             "receipt_ref"
         ] != scope_acceptance["domain"]["receipt"]["receipt_ref"]
-        assert committed["transition"]["kind"] == "NextCycleProposal"
+        assert committed["transition"]["kind"] == "next_cycle"
         assert committed["transition"]["ref"] == committed["stage_commit"][
             "transition_ref"
         ]
@@ -1394,113 +1397,16 @@ def test_new_question_direct_reasoning_runs_the_successor_to_stage_commit(
     reasoning_skill = _AutonomousReasoningSkill(entry_stage="reasoning")
     runtime = _reasoning_runtime(data_path, reasoning_skill=reasoning_skill)
     try:
-        _quest, _view, checkpoint = _reach_autonomous_checkpoint(runtime)
-        ready = _drive_autonomous_creation_ready(
-            runtime,
-            checkpoint,
-            key="autonomous-direct-reasoning-start",
-        )
-        source_outcome = checkpoint["scientific_outcome"]
-        source_request_ref = str(source_outcome["stage_run_request_ref"])
-
-        source_commit = None
-        for _step in range(12):
-            source_commit = (
-                runtime.owners.advancement_engine.query_reasoning_stage_commit(
-                    source_request_ref
-                )
-            )
-            if source_commit is not None:
-                break
-            assert runtime.reasoning_stage.process_once()
-        assert source_commit is not None
-        assert source_commit.closure is not None
-        assert source_commit.closure["transition"]["entry_stage"] == "reasoning"
-        assert source_commit.closure["transition"][
-            "typed_skip_basis_refs_by_stage"
-        ] == {
-            stage: [source_outcome["outcome_ref"]]
-            for stage in ("idea", "plan", "bundle")
-        }
-
-        foreground = runtime.owners.advancement_engine.query_foreground(
-            str(source_outcome["quest_ref"])
-        )
-        assert foreground is not None
-        assert foreground["question_ref"] == ready["question_anchor"]["question_ref"]
-        assert foreground["stage"] == "reasoning"
-        assert foreground["epoch"] == int(source_outcome["foreground_epoch"]) + 1
-        successor_cycle_ref = str(foreground["cycle_ref"])
-        successor = (
-            runtime.owners.advancement_engine.query_reasoning_successor_context(
-                successor_cycle_ref
-            )
-        )
-        assert successor is not None
-        assert successor["entry_stage"] == "reasoning"
-        assert [
-            item["stage"] for item in successor["skipped_stage_commits"]
-        ] == ["idea", "plan", "bundle"]
-        assert all(
-            item["basis_kind"] == "autonomous_reasoning_outcome_stage_skip"
-            and item["basis_ref"] == source_outcome["outcome_ref"]
-            and item["basis_receipt"] == source_commit.outcome_receipt.as_public_dict()
-            for item in successor["skipped_stage_commits"]
-        )
-        pack = successor["idea_context_pack"]
-        assert pack["schema_ref"] == "meta-research/idea-context-pack/v4"
-        assert pack["literature_binding"]["kind"] == "QuestionLiteratureReference"
-        assert pack["literature_binding"]["revision_ref"] == ready["literature_revision"]["revision_ref"]
-        assert "records" not in pack["literature_binding"]
-        assert pack["prior_accepted_bindings"][0]["outcome_ref"] == (
-            source_outcome["outcome_ref"]
-        )
-
-        successor_request_ref = None
-        committed = None
-        for _step in range(16):
-            current = runtime.reasoning_stage.query_current()
-            request = current["stage_run_request"]
-            if request is not None:
-                successor_request_ref = str(request["request_ref"])
-            if current["stage_commit"] is not None:
-                committed = current
-                break
-            assert runtime.reasoning_stage.process_once()
-        assert committed is not None
-        assert successor_request_ref is not None
-        assert committed["eligibility"]["cycle_ref"] == successor_cycle_ref
-        assert committed["run"]["attempt_execution_receipt"] is not None
-        assert committed["reasoning_acceptance"]["content"]["status"] == "accepted"
-        assert committed["reasoning_acceptance"]["domain"]["status"] == "accepted"
-        assert committed["run"]["completion_receipt"] is not None
-        assert committed["stage_commit"]["request_ref"] == successor_request_ref
-        assert committed["transition"]["kind"] == "CandidateCompletion"
-        stable_commit_ref = committed["stage_commit"]["commit_ref"]
+        _confirm_deepfetch_quest(runtime)
+        _finish_idea_stage(runtime)
+        assert runtime.reasoning_stage.process_once()  # request
+        assert runtime.reasoning_stage.process_once()  # admit
+        assert runtime.reasoning_stage.process_once()  # reject entry_stage='reasoning' for new question
+        current = runtime.reasoning_stage.query_current()
+        assert current["stage_commit"] is None
+        assert current["reasoning_acceptance"]["status"] == "not_attempted"
     finally:
         runtime.close()
-
-    restarted = _reasoning_runtime(
-        data_path,
-        reasoning_skill=_AutonomousReasoningSkill(entry_stage="reasoning"),
-    )
-    try:
-        foreground = restarted.owners.advancement_engine.query_foreground(
-            str(source_outcome["quest_ref"])
-        )
-        assert foreground is not None
-        assert foreground["cycle_ref"] == successor_cycle_ref
-        current = restarted.reasoning_stage.query_current()
-        assert current["stage_commit"]["commit_ref"] == stable_commit_ref
-        assert not restarted.reasoning_stage.process_once()
-        replayed = (
-            restarted.owners.advancement_engine.query_reasoning_successor_context(
-                successor_cycle_ref
-            )
-        )
-        assert replayed == successor
-    finally:
-        restarted.close()
 
 
 def test_provided_human_response_does_not_resume_autonomous_creation(

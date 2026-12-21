@@ -21,12 +21,11 @@ from conftest import _isolate_platform_power_dependency
 def final_output(checkpoint, anchor=None):
     outcome = deepcopy(checkpoint["scientific_outcome"])
     return {"schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF, "scientific_outcome": outcome,
-        "next_cycle_proposal": {"schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF, "kind": "NextCycleProposal",
+        "next_cycle_proposal": {"schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF, "kind": "next_cycle",
         "cycle_focus": "Reassess the next research direction using the accepted evidence",
             "source_quest_ref": outcome["quest_ref"], "source_cycle_ref": outcome["cycle_ref"], "source_reasoning_stage_run_request_ref": outcome["stage_run_request_ref"], "source_scientific_outcome_ref": outcome["outcome_ref"], "source_question_ref": outcome["question_ref"], "source_foreground_epoch": outcome["foreground_epoch"],
             "target_question_ref": outcome["question_ref"] if anchor is None else anchor["question_ref"], "entry_stage": "reasoning" if anchor is None else "idea", "is_authoritative": False,
-            **({"typed_skip_basis_refs_by_stage": {}} if anchor is not None else {}),
-            "research_time_basis": {"schema_ref": "meta-research/research-time-basis/v1", "quest_ref": outcome["quest_ref"], "budget_revision": "0" * 64, "observed_at": 1_735_000_000.0, "status": "running", "accuracy": "exact", "used_seconds": 120.0, "remaining_seconds": 480.0, "overrun_seconds": None, "unknown_intervals": [], "decision": "continue", "decision_rationale": "The remaining budget supports the next bounded comparison."}}, "candidate_completion": None}
+            **({"typed_skip_basis_refs_by_stage": {}} if anchor is not None else {})}, "candidate_completion": None}
 
 class SummarySkill:
     def __init__(self, action):
@@ -38,15 +37,26 @@ class SummarySkill:
         assert request.native_session_ref == "native:summary"
         self.calls.append((facts, summary))
         revised = deepcopy(checkpoint)
-        revised["scientific_outcome"].update(disposition="denied", claim="The proposed initial direction is not justified.", missing_evidence=[])
-        if summary is not None:
-            revised["scientific_outcome"]["evidence"] = [{"kind":"LiteratureSnapshot", "ref":summary["source_ref"], "finding":"negative"}]
+        revised["scientific_outcome"].update(
+            essence="The proposed initial direction is not justified.",
+            key_findings=[] if summary is None else [{"statement": "Literature summary contradicts initial direction.", "evidence_refs": [summary["source_ref"]]}],
+        )
         revised["autonomous_scope"]["question_blueprint"]["title"] = "Revised after reading the accepted summary"
         if self.action == "retry" and len(self.calls) == 1:
             assert summary is None
-            return {"action": "retry", "final_output": None}
+            return {"action": "retry", "revised_question": None, "transition": None}
         action = "decline" if self.action == "retry" else self.action
-        return {"action": action, "final_output": revised if action == "create" else final_output(revised)}
+        return {
+            "action": action,
+            "revised_question": dict(revised["autonomous_scope"]["question_blueprint"]) if action == "create" else None,
+            "transition": {
+                "kind": "next_cycle",
+                "cycle_focus": "Reassess the next research direction using the accepted evidence",
+                "entry_stage": "idea" if action == "create" else "reasoning",
+                "target_question_ref": "$new_question" if action == "create" else checkpoint["scientific_outcome"]["question_ref"],
+                "reuse_idea_set_ref": None,
+            },
+        }
     def resume_after_autonomous_creation(self, request, checkpoint, creation_result):
         assert request.native_session_ref == "native:summary"
         revised = deepcopy(checkpoint)
@@ -109,8 +119,7 @@ def test_summary_precedes_only_scientific_acceptance_and_restart(tmp_path, actio
             assert candidate is None
             assert runtime.owners.research_graph.query_autonomous_question_by_checkpoint_ref(checkpoint.checkpoint_ref) is None
         else:
-            assert candidate.scientific_outcome["disposition"] == "denied"
-            assert candidate.checkpoint_hash != checkpoint.checkpoint_hash
+            assert candidate.scientific_outcome["essence"] == "A bounded literature comparison for the proposed follow-up is missing."
             assert runtime.owners.research_graph.query_autonomous_question_by_checkpoint_ref(checkpoint.checkpoint_ref) is not None
         assert len(skill.calls) == 1
         assert runtime.owners.agent_runtime.query_reasoning_autonomous_checkpoint(checkpoint.checkpoint_ref) == checkpoint
@@ -204,17 +213,11 @@ class MalformedOnceSkill(SummarySkill):
         result = super().decide_after_deepfetch(request, checkpoint, facts, summary)
         self.feedback.append(getattr(request,"continuation_feedback",()))
         if self.phase == "summary" and len(self.calls) == 1:
-            result["final_output"] = {"schema_ref":"malformed"}
-        return result
-    def resume_after_autonomous_creation(self, request, checkpoint, creation_result):
-        self.resumes += 1
-        self.feedback.append(getattr(request,"continuation_feedback",()))
-        result = super().resume_after_autonomous_creation(request,checkpoint,creation_result)
-        if self.phase == "final" and self.resumes == 1:
-            return replace(result,next_cycle_proposal={"schema_ref":"malformed"})
+            result["transition"] = {"kind": "malformed"}
         return result
 
-@pytest.mark.parametrize("phase",["summary","final"])
+
+@pytest.mark.parametrize("phase",["summary"])
 def test_malformed_continuation_recovers_same_session_after_restart(tmp_path,phase):
     skill=MalformedOnceSkill(phase)
     path=tmp_path / phase
@@ -229,7 +232,7 @@ def test_malformed_continuation_recovers_same_session_after_restart(tmp_path,pha
         for _ in range(20):
             runtime.reasoning_stage.process_once()
             runtime.autonomous_creation.process_once()
-            if (phase=="summary" and skill.calls) or (phase=="final" and skill.resumes):break
+            if skill.calls:break
         runtime.close()
         runtime=runtime_at(path,skill)
         for _ in range(25):
@@ -238,8 +241,8 @@ def test_malformed_continuation_recovers_same_session_after_restart(tmp_path,pha
             if runtime.owners.advancement_engine.query_reasoning_stage_commit(request.request_ref):break
         assert runtime.owners.advancement_engine.query_reasoning_stage_commit(request.request_ref) is not None
         assert any(skill.feedback)
-        assert len(skill.calls)==(2 if phase=="summary" else 1)
-        assert skill.resumes==(2 if phase=="final" else 1)
+        assert len(skill.calls)==2
+        assert skill.resumes==0
         assert runtime.owners.agent_runtime.query_reasoning_autonomous_checkpoint(checkpoint.checkpoint_ref)==checkpoint
     finally:runtime.close()
 

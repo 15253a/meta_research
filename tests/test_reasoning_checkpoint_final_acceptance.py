@@ -124,7 +124,7 @@ def test_final_resume_keeps_science_scope_and_authenticated_receipt_guards(pendi
     values = _acceptance_arguments(request, run, candidate, decision)
     if mutation == 'science':
         values['outcome'] = deepcopy(values['outcome'])
-        values['outcome']['scientific_outcome']['limitations'].append('A changed scientific claim boundary.')
+        values['outcome']['scientific_outcome']['big_picture'] += ' A changed scientific claim boundary.'
         values['review'] = deepcopy(values['review'])
         values['review']['final_output_hash'] = canonical_hash(values['outcome'])
     elif mutation == 'checkpoint':

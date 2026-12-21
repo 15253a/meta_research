@@ -115,12 +115,12 @@ def test_cycle_and_question_findings_never_borrow_other_scopes(tmp_path: Path):
         assert actual['cycle_ref'] != quest['cycle_ref']
         assert actual['question_ref'] == quest['question_ref']
         assert actual['findings']['cycle'] == []
-        assert actual['findings']['quest'][0]['text'] == 'The frozen Goal gains bounded support.'
-        assert actual['findings']['question'][0]['text'] == 'The frozen evidence advances the current Question.'
+        assert actual['findings']['quest'][0]['text'] == 'The frozen Goal gains bounded support; continue iterating.'
+        assert actual['findings']['question'][0]['text'] == 'The accepted full-text record supports the bounded Question.'
         artifact = actual['cycles'][0]['stages']['reasoning'][0]
-        assert artifact['content']['research_synthesis']['cycle']['impact'] == 'One bounded finding.'
+        assert artifact['content']['essence'] == 'The accepted full-text record supports the bounded Question.'
         assert artifact['source']['commit_ref'] == view['stage_commit']['commit_ref']
-        assert actual['findings']['quest'][0]['text_field'] == 'research_synthesis.quest.impact'
+        assert actual['findings']['quest'][0]['text_field'] == 'big_picture'
         human = runtime.owners.human_collaboration
         _confirm_waived_manual_question(human, quest_ref=quest['quest_ref'],
             parent_question_ref=quest['question_ref'], key_prefix='overview-child')
