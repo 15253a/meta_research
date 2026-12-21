@@ -25,7 +25,7 @@ Do not append Node selection options to `npm test`; npm would place them after
 the file arguments, where Node does not apply this selection.
 
 The existing Playwright projects keep functional behavior separate from the
-two fixed raster suites. The default browser is installed Google Chrome,
+fixed raster suite. The default browser is installed Google Chrome,
 resolved by Playwright's `chrome` channel on Windows and Linux. Set
 `META_RESEARCH_CHROME` to a browser executable path to override it. No browser
 download is needed when Chrome is already installed.
@@ -54,8 +54,7 @@ opens the research workspace at `/?workspace=1`, opens Quest creation, performs
 the device probe, fills the draft and verifies the generated Proposal's source
 and six seed-field cards, then stops the product and removes its temporary data.
 The deterministic providers do not
-invoke a real research Agent or prove scientific outcomes. It does not use the
-8768 service or its research data.
+invoke a real research Agent or prove scientific outcomes.
 
 The deterministic product helper defaults to `uv run python`. To use an
 already prepared environment without `uv`, set `META_RESEARCH_TEST_PYTHON` to
@@ -70,7 +69,7 @@ This interpreter override applies to scenarios using `DeterministicProduct`.
 If a verification build uses an alternate output directory, point
 `META_RESEARCH_TEST_WEB_ROOT` at that built directory. Its basename must be
 `web_dist`, as required by the existing deterministic product helper.
-Older specs that invoke the CLI directly still require `uv`. Select tests based
+Select tests based
 on the behavior being changed; running every browser or raster test is not a
 prerequisite for every implementation ticket. Raster references are Linux
 captures and need their established rendering environment for comparison.
