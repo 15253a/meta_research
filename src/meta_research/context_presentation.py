@@ -491,8 +491,6 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
     view["human_guidance_reader"] = human_research_reader()
     if stage in {"idea", "plan", "bundle", "reasoning"}:
         view["formal_human_guidance_reader"] = {"operation_id": "human_guidance.read", "arguments": {}}
-    if rg_overview is not None:
-        view["rg_overview"] = rg_overview
     if summaries_by_commit:
         view["target_result_summaries"] = [
             deepcopy(item) for item in summaries_by_commit.values()
@@ -603,11 +601,18 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
             }
         return folded
 
+    rg_overview_bytes = (
+        len(_json(rg_overview).encode("utf-8")) + len(b',"rg_overview":')
+        if rg_overview is not None
+        else 0
+    )
+    optional_budget = max(0, CONTEXT_VIEW_MAX_BYTES - rg_overview_bytes)
+
     def optional_view_bytes():
         return len(_json({**view, "sections": {key: value for key, value in sections.items()
                                              if key not in scientific_inputs}}).encode())
 
-    while optional_view_bytes() > CONTEXT_VIEW_MAX_BYTES:
+    while optional_view_bytes() > optional_budget:
         candidates = [(len(_json(v).encode()), k) for k, v in sections.items()
                       if k not in scientific_inputs
                       and not (isinstance(v, dict) and v.get("omitted_from_preview"))
@@ -675,29 +680,18 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 else:
                     view.pop("target_result_summaries", None)
                 continue
-            if isinstance(handoff_notes, dict) and isinstance(view.get("rg_overview"), dict):
+            if isinstance(handoff_notes, dict):
                 view.pop("current_handoff_notes", None)
                 continue
-            overview = view.get("rg_overview")
-            if isinstance(overview, dict):
-                if not overview.get("omitted_from_preview"):
-                    view["rg_overview"] = {
-                        "schema_ref": overview.get("schema_ref"),
-                        **({"status": overview["status"]} if "status" in overview else {}),
-                        "omitted_from_preview": True,
-                        "counts": {
-                            k: overview[k].get("count")
-                            for k in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests", "materials")
-                            if isinstance(overview.get(k), dict)
-                        },
-                    }
-                    continue
-                view.pop("rg_overview", None)
-                continue
+            if rg_overview is not None and optional_view_bytes() <= CONTEXT_VIEW_MAX_BYTES:
+                break
             raise ValueError("context_presentation_identity_too_large")
         _, key = max(candidates)
         sections[key] = folded_section(key)
         view["section_delivery"][key] = "omitted"
+    # Mount rg_overview AFTER the eviction loop so it is never folded or dropped.
+    if rg_overview is not None:
+        view["rg_overview"] = rg_overview
     # The context budget covers optional reading views. Current contracts and
     # selected actual input manifests retain every byte even when individually
     # larger than that budget; their size depends on this task, not all Cycles.

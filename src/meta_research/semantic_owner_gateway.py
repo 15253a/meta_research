@@ -331,7 +331,7 @@ def create_semantic_owner_gateway(
         ),
         *_dataset_operations(research_graph, agent_runtime, human_collaboration),
         *environment_operations(research_graph, agent_runtime, human_collaboration),
-        *literature_operations(research_graph, agent_runtime, human_collaboration),
+        *literature_operations(research_graph, agent_runtime, human_collaboration, research_memory=research_memory),
         *candidate_promote_operations(research_graph, agent_runtime),
         *_baseline_operations(research_graph, agent_runtime, human_collaboration),
         *_root_agent_human_request_operations(
@@ -355,12 +355,7 @@ def create_semantic_owner_gateway(
         ))
         operations.extend(human_interaction_operations(
             agent_runtime=agent_runtime, human_collaboration=human_collaboration))
-    from meta_research.question_relations import (
-        question_history_operations,
-        question_relation_operations,
-    )
-    operations.extend(question_relation_operations(
-        research_graph=research_graph, agent_runtime=agent_runtime, human_collaboration=human_collaboration))
+    from meta_research.historical_research import question_history_operations
     operations.append(question_history_operations(
         research_graph=research_graph, agent_runtime=agent_runtime,
         human_collaboration=human_collaboration, research_memory=research_memory))
@@ -481,6 +476,8 @@ def _research_time_schema():
 
 
 def _baseline_operations(research_graph, agent_runtime, human_collaboration=None):
+    from meta_research.research_pagination import QUERY_REVISION_PATTERN, carry_source_quest_ref
+
     def read(context, arguments, *, page):
         arguments = dict(arguments)
         try:
@@ -489,39 +486,15 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 human_collaboration=human_collaboration)
             if page:
                 paged = research_graph.query_baselines(**arguments, quest_ref=quest_ref)
-                if selected_quest is not None:
-                    for item in paged["items"]:
-                        for record in (item, *item.get("matched_hits", [])):
-                            descriptor = record.get("reader")
-                            if isinstance(descriptor, dict):
-                                if isinstance(descriptor.get("arguments"), dict):
-                                    descriptor["arguments"] = {**descriptor["arguments"], "source_quest_ref": selected_quest}
-                                elif isinstance(descriptor.get("args"), dict):
-                                    descriptor["args"] = {**descriptor["args"], "source_quest_ref": selected_quest}
-                                else:
-                                    descriptor["source_quest_ref"] = selected_quest
-                return paged
-            if "relation" not in arguments and any(key in arguments for key in (
-                    "variant_run_ref", "evaluation_ref", "evaluation_attempt_ref")):
-                raise OwnerConflict("baseline_query_invalid", {"path": ["relation"],
-                    "message": "variant_run_ref/evaluation_ref/evaluation_attempt_ref filters require relation.",
-                    "correction": "Select the intended relation or remove its deeper filters."})
+                return carry_source_quest_ref(paged, selected_quest)
             result = research_graph.query_baseline(arguments["baseline_ref"], quest_ref=quest_ref)
             if result is not None:
-                reader = (research_graph.query_baseline_relations if "relation" in arguments
-                          else research_graph.query_baseline_variants)
-                result["reusable_entities"] = reader(**arguments, quest_ref=quest_ref)
-                if selected_quest is not None:
-                    for item in result["reusable_entities"]["items"]:
-                        for record in (item, *item.get("runs", [])):
-                            descriptor = record.get("reader")
-                            if descriptor is not None:
-                                if isinstance(descriptor.get("arguments"), dict):
-                                    descriptor["arguments"] = {**descriptor["arguments"], "source_quest_ref": selected_quest}
-                                elif isinstance(descriptor.get("args"), dict):
-                                    descriptor["args"] = {**descriptor["args"], "source_quest_ref": selected_quest}
-                                else:
-                                    descriptor["source_quest_ref"] = selected_quest
+                section_page = research_graph.query_baseline_relations(**arguments, quest_ref=quest_ref)
+                if section_page is None:
+                    result = None
+                else:
+                    result["reusable_entities"] = section_page
+                    result = carry_source_quest_ref(result, selected_quest)
             return {"status": "not_found" if result is None else "accepted", "result": result}
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
@@ -529,11 +502,17 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
     return (
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.page", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 在当前 Quest 发现可复用的 Baseline 方法版本（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。query 匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明及 Artifact 描述。返回的 reader 与 matched_hits[].reader 统一采用 {\"operation_id\", \"arguments\"} 结构。",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "在当前 Quest 发现可复用的 Baseline 方法版本（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision；可选 key 按精确 method_key 过滤）。"
+                "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语/标识符加 \"...\"，仅搜已接纳 accepted 记录，超 32 词取前 32 词），"
+                "跨 7 层匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明、源码 implementation_asset 及 Artifact/target_commit 描述。"
+                "返回 matched_hits（Top 3）、matched_hit_count 与 matched_sections[]；reader 统一采用 {\"operation_id\", \"arguments\"}。"
+            ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
-                "query": {"type": "string", "maxLength": 1024},
-                "method_contract_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"},
+                "key": _string(max_length=1024),
+                "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
                 "offset": {"type": "integer", "minimum": 0}}, "additionalProperties": False},
             output_schema={"type": "object", "properties": {
@@ -551,15 +530,21 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: read(context, arguments, page=True)),
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Baseline 方法版本，并用 variant_ref、relation、query、offset 和 limit（默认 20、上限 25，next_offset == null 判到底）按需筛选展开关联实体。relation 可独立选择 variants/runs/evaluations/attempts/metrics/artifacts；更深 ref 过滤须提供 relation；返回 reader 统一采用 {\"operation_id\", \"arguments\"}，可直接 tools.call；可选 query_revision（qrev_）检测变更，变更后从 0 重开。",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "读取当前 Quest 内一个精确 Baseline 方法版本，并用单轴 section（默认 variants；可选 variants/runs/evaluations/attempts/metrics/artifacts）与可选子过滤展开已接纳实体（offset/limit 默认 20、上限 25，next_offset == null 判到底）。"
+                "section='artifacts' 时，不传子过滤含 target_commit 级综合分析，传 Run/Eval 子过滤仅返该粒度直接产物。"
+                "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，仅搜已接纳记录，超 32 词取前 32 词）。"
+                "不存在或跨 Quest 的 baseline_ref／子过滤返回 {status:'not_found', result:null}；遇到 version_stale 请省略 query_revision 从 offset=0 重查。"
+            ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "baseline_ref": _string(max_length=1024),
+                "section": {"type": "string", "enum": ["variants", "runs", "evaluations", "attempts", "metrics", "artifacts"], "default": "variants"},
                 "variant_ref": _string(max_length=1024),
                 "variant_run_ref": _string(max_length=1024),
                 "evaluation_ref": _string(max_length=1024),
                 "evaluation_attempt_ref": _string(max_length=1024),
-                "relation": {"type":"string","enum":["variants","runs","evaluations","attempts","metrics","artifacts"]},
-                "query": {"type": "string", "maxLength": 1024},
-                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"},
+                "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25},
                 "offset": {"type": "integer", "minimum": 0}},
                 "required": ["baseline_ref"], "additionalProperties": False},
@@ -570,7 +555,11 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: read(context, arguments, page=False)),
         SemanticOperation(
             semantic_operation_id="research_graph.target_formal_results.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Target 的完整正式结果卡（items）与分页产物列表（artifacts，artifacts_offset/artifacts_limit 默认 20/上限 25）。每个 reader 采用 {\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}。",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "读取当前 Quest 内一个精确 Target 的完整正式结果卡（items）与分页产物列表（artifacts，artifacts_offset/artifacts_limit 默认 20/上限 25）。"
+                "不存在或跨 Quest 的 target_ref 返回 {status:'not_found', result:null}。每个 reader 采用 {\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}。"
+            ),
             input_schema={"type": "object", "properties": {
                 "source_quest_ref": _string(max_length=256),
                 "target_ref": _string(max_length=1024),
@@ -578,23 +567,37 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 "artifacts_limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
             },
                 "required": ["target_ref"], "additionalProperties": False},
-            output_schema={"type": "object", "properties": {
-                "items": {"type": "array", "items": {"type": "object"}},
-                "artifacts": {"type": "array", "items": {"type": "object"}},
-                "artifacts_total": {"type": "integer", "minimum": 0},
-                "artifacts_offset": {"type": "integer", "minimum": 0},
-                "artifacts_limit": {"type": "integer", "minimum": 1, "maximum": 25},
-                "next_artifacts_offset": {"type": ["integer", "null"], "minimum": 0},
-                "execution_registration": {"type": ["object", "null"]},
-                "resource_candidates": {"type": "object"},
-                "target_commit_ref": {"type": ["string", "null"]},
-                "research_notes_summary": {"type": ["object", "null"]},
-            }, "required": ["items", "execution_registration", "resource_candidates"],
-               "additionalProperties": False},
+            output_schema={
+                "type": "object",
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "status": {"type": "string", "const": "not_found"},
+                            "result": {"type": "null"},
+                        },
+                        "required": ["status", "result"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "items": {"type": "array", "items": {"type": "object"}},
+                        },
+                        "required": ["items"],
+                        "additionalProperties": True,
+                    },
+                ],
+            },
             handler=lambda context, arguments: _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration)),
         SemanticOperation(
             semantic_operation_id="research_graph.formal_results.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix), including Run-only executions, with paginated items[] and canonical {\"operation_id\", \"arguments\"} artifact readers carrying selection_path.",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix), including Run-only executions and full untruncated metric_result dictionaries, "
+                "with paginated items[] and canonical {\"operation_id\", \"arguments\"} artifact readers carrying selection_path. "
+                "Missing or cross-Quest ref returns {status:'not_found', result:null}."
+            ),
             input_schema={"type": "object", "properties": {
                 "source_quest_ref": _string(max_length=256),
                 "ref": _string(max_length=1024),
@@ -670,11 +673,73 @@ def _short_role(raw_role: object) -> str:
     return _SHORT_ARTIFACT_ROLES.get(str(raw_role), str(raw_role))
 
 
+_FORMAL_PRIVATE_KEYS = frozenset({
+    "asset_binding",
+    "content_hash",
+    "manifest_hash",
+    "receipt",
+    "receipt_hash",
+    "payload_hash",
+    "inputs_hash",
+    "metrics_hash",
+    "required_metrics_hash",
+    "tree_hash",
+    "implementation_tree_hash",
+    "target_spec_hash",
+    "completion_payload_hash",
+    "manifest_payload_hash",
+    "authority_hash",
+    "completion_receipt",
+    "manifest_receipt",
+    "accepted_input_asset_proofs",
+    "produced_selections",
+    "checkpoint_role_refs_hash",
+    "forward_contract_hash",
+    "method_contract_hash",
+    "recipe_hash",
+    "protocol_hash",
+    "execution_result_hash",
+    "execution_receipt_hash",
+})
+
+
+def _strip_formal_hex_noise(value: object, *, _in_metrics: bool = False) -> object:
+    """Recursively strip internal hashes/receipts from formal result MCP views without truncating metric_result.metrics."""
+    if _in_metrics:
+        return value
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for k, v in value.items():
+            if k in _FORMAL_PRIVATE_KEYS or (
+                isinstance(k, str)
+                and (
+                    k.endswith("_hash")
+                    or k.endswith("_receipt")
+                    or k.endswith("_sha256")
+                    or k == "sha256"
+                    or k.endswith("_digest")
+                )
+            ):
+                continue
+            cleaned[k] = _strip_formal_hex_noise(v, _in_metrics=(k == "metrics"))
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_formal_hex_noise(item, _in_metrics=False) for item in value]
+    return value
+
+
 def _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration=None):
+    from meta_research.research_pagination import carry_source_quest_ref
+
     try:
         quest_ref = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
             human_collaboration=human_collaboration)
-        result = research_graph.query_target_result_handoff(arguments["target_ref"], quest_ref=quest_ref)
+        try:
+            result = research_graph.query_target_result_handoff(arguments["target_ref"], quest_ref=quest_ref)
+        except OwnerConflict as error:
+            if error.code == "formal_result_quest_scope_invalid":
+                return {"status": "not_found", "result": None}
+            raise
         source_quest_ref = arguments.get("source_quest_ref")
         projected = _target_content_readers(result, source_quest_ref)
         artifacts_offset = int(arguments.get("artifacts_offset", 0))
@@ -736,7 +801,6 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
             if paged_artifacts and artifacts_offset + len(paged_artifacts) < artifacts_total
             else None
         )
-        # Strip internal receipt/binding noise from candidate cards (including nested selection.asset_binding).
         raw_rc = projected.get("resource_candidates")
         if isinstance(raw_rc, dict):
             clean_rc = {
@@ -751,19 +815,22 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
                         if isinstance(item, dict)
                     ]
             projected["resource_candidates"] = clean_rc
-        return {
+        response_payload = _strip_formal_hex_noise({
             **projected,
             "artifacts": paged_artifacts,
             "artifacts_total": artifacts_total,
             "artifacts_offset": artifacts_offset,
             "artifacts_limit": artifacts_limit,
             "next_artifacts_offset": next_artifacts_offset,
-        }
+        })
+        return carry_source_quest_ref(response_payload, source_quest_ref)
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
 
 
 def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments, human_collaboration=None):
+    from meta_research.research_pagination import carry_source_quest_ref
+
     try:
         quest_ref = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
             human_collaboration=human_collaboration)
@@ -785,6 +852,7 @@ def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments
                 _target_fact_readers(item, source_quest_ref)
                 for item in projected["items"]
             ]
+        projected = carry_source_quest_ref(_strip_formal_hex_noise(projected), source_quest_ref)
     return {"status": "not_found" if projected is None else "accepted",
             "result": projected}
 
@@ -915,14 +983,14 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
                 "分页发现当前 Quest 登记或使用的单层 Dataset 快照（被作用物；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。"
-                "支持 query 语义搜索（可与 question_ref 组合筛选）、semantic_key、dataset_ref（查看用途引用）或 question_ref（互斥）。"
-                "卡片主 reader 始终指向 research_graph.datasets.read；读取具体文件请沿详情中的 selection_readers 调用 content.read。"
+                "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词；可与 question_ref 组合筛选）。"
+                "卡片仅含拓扑 3 计数 {source_count, derived_count, reference_count}，主 reader 始终指向 research_graph.datasets.read(section='selections')。"
             ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
-                "query": {"type": "string", "maxLength": 1024}, "semantic_key": _string(max_length=1024),
+                "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"}, "semantic_key": _string(max_length=1024),
                 "dataset_ref": _string(max_length=1024),
                 "question_ref": _string(max_length=1024),
-                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "query_revision": {"type": "string", "pattern": "^qrev_[0-9a-z]{12}$"},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20}},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
@@ -941,13 +1009,18 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             semantic_operation_id="research_graph.datasets.read", owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "Read one exact single-layer Dataset snapshot or usage reference, including selections, meaning, notes, processing provenance, "
-                "source_count, Quest-visible sources[], 1-hop derived[], derived_count, and reference_count. "
-                "Supply exactly one of dataset_ref and dataset_reference_ref."
+                "Read one exact single-layer Dataset snapshot with 3 symmetric paginated drawers: "
+                "section='selections' (default) | 'references' | 'derived'. "
+                "Header carries source_count, Quest-authorized sources[], and counts={selections, references, derived}. "
+                "Missing or cross-Quest ref returns {status:'not_found', result:null}. On version_stale, omit query_revision and restart at offset=0."
             ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
                 "dataset_ref": _string(max_length=1024),
-                "dataset_reference_ref": _string(max_length=1024)},
+                "dataset_reference_ref": _string(max_length=1024),
+                "section": {"type": "string", "enum": ["selections", "references", "derived"], "default": "selections"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
+                "query_revision": {"type": "string", "pattern": "^qrev_[0-9a-z]{12}$"}},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
                     "status": {"type": "string", "enum": ["accepted", "not_found"]},
                     "result": {"type": ["object", "null"]},
@@ -1008,7 +1081,34 @@ def _dataset_effect(research_graph, agent_runtime, context, arguments, action, *
     return {"status": "accepted", "result": _dataset_content_readers(result, None)}
 
 
+def _slim_snapshot_page_card(item: dict[str, object], *, kind: str, source_quest_ref: str | None) -> dict[str, object]:
+    from meta_research.research_pagination import canonical_reader
+
+    ref_key = "dataset_ref" if kind == "dataset" else "environment_ref"
+    ref_op = "research_graph.datasets.read" if kind == "dataset" else "research_graph.environments.read"
+    ref_id = str(item.get("ref") or item.get(ref_key) or "")
+    card: dict[str, object] = {
+        "ref": ref_id,
+        "label": str(item.get("label") or item.get("name") or ref_id),
+        "kind": str(item.get("kind") or ("Dataset" if kind == "dataset" else "Environment")),
+        "summary": str(item.get("summary") or item.get("one_line") or item.get("meaning") or ""),
+        "semantic_key": str(item.get("semantic_key") or ""),
+        "name": str(item.get("name") or item.get("label") or ref_id),
+        "reader": canonical_reader(ref_op, {ref_key: ref_id}, source_quest_ref=source_quest_ref),
+        "source_count": int(item.get("source_count") or 0),
+        "derived_count": int(item.get("derived_count") or 0),
+        "reference_count": int(item.get("reference_count") or 0),
+    }
+    if ref_key in item:
+        card[ref_key] = item[ref_key]
+    if kind == "environment" and "source" in item:
+        card["source"] = item["source"]
+    return card
+
+
 def _dataset_read(research_graph, agent_runtime, context, arguments, *, page, human_collaboration=None):
+    from meta_research.owners.resource_snapshots import read_snapshot_drawer_view
+
     arguments = dict(arguments)
     source_quest_ref = arguments.pop("source_quest_ref", None)
     try:
@@ -1016,15 +1116,34 @@ def _dataset_read(research_graph, agent_runtime, context, arguments, *, page, hu
             human_collaboration=human_collaboration)
         if page:
             result = research_graph.query_datasets(**arguments, quest_ref=quest_ref)
-            return {**result, "items": [_dataset_content_readers(item, source_quest_ref) for item in result["items"]]}
+            if result.get("kind") == "register":
+                items = [_slim_snapshot_page_card(item, kind="dataset", source_quest_ref=source_quest_ref) for item in result["items"]]
+            else:
+                items = [_dataset_content_readers(item, source_quest_ref) for item in result["items"]]
+            return {**result, "items": items}
+        section = arguments.pop("section", "selections")
+        offset = arguments.pop("offset", 0)
+        limit = arguments.pop("limit", 20)
+        query_revision = arguments.pop("query_revision", None)
         if len(arguments) != 1:
             raise SemanticMcpError("dataset_read_ref_invalid", {
                 "message": "Provide exactly one of dataset_ref or dataset_reference_ref.",
                 "correction": "Use the single reference returned by the dataset directory."})
-        readers = {"dataset_ref": research_graph.query_dataset,
-                   "dataset_reference_ref": research_graph.query_dataset_reference}
         field, ref = next(iter(arguments.items()))
-        result = readers[field](ref, quest_ref=quest_ref)
+        if field == "dataset_ref":
+            result = read_snapshot_drawer_view(
+                research_graph,
+                kind="dataset",
+                ref=ref,
+                quest_ref=quest_ref,
+                section=section,
+                offset=offset,
+                limit=limit,
+                query_revision=query_revision,
+                source_quest_ref=source_quest_ref,
+            )
+            return {"status": "not_found" if result is None else "accepted", "result": result}
+        result = research_graph.query_dataset_reference(ref, quest_ref=quest_ref)
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
     return {"status": "not_found" if result is None else "accepted",
@@ -3602,11 +3721,6 @@ def _dispatch_effects_reconcile_raw(
         from meta_research.candidate_promote_operations import reconcile_candidate_promote_operation
         return reconcile_candidate_promote_operation(
             graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, effect_id=effect_id
-        )
-    if target_op == "research_graph.question_relations.record":
-        from meta_research.question_relations import reconcile_question_relation
-        return reconcile_question_relation(
-            research_graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, effect_id=effect_id
         )
     if target_op == "research_memory.assets.intake":
         if research_memory is None:

@@ -43,11 +43,18 @@ def test_environment_entry_reads_multiple_exact_bindings_and_rejects_foreign_que
         item, = page.json()["items"]
         assert item["environment_ref"] == environment["environment_ref"]
         assert item["source"] == "/mnt/research/simulator"
-        assert item["summary"] == environment["meaning"]
-        assert item["reader"] == item["readers"][0]
-        assert {reader["arguments"]["version_ref"] for reader in item["readers"]} == {material.version_ref, instructions.version_ref}
+        assert item["label"] == environment["name"]
+        assert item["reader"]["operation_id"] == "research_graph.environments.read"
+        detail = client.get(
+            "/api/v1/research-library/environments",
+            params={"quest_ref": quest.quest_ref, "environment_ref": environment["environment_ref"], "section": "selections"},
+        )
+        assert detail.status_code == 200, detail.text
+        sel_items = detail.json()["items"]
+        assert {entry["reader"]["arguments"]["version_ref"] for entry in sel_items} == {material.version_ref, instructions.version_ref}
         originals = {}
-        for reader in item["readers"]:
+        for entry in sel_items:
+            reader = entry["reader"]
             response = client.get("/api/v1/research-content", params={"quest_ref": quest.quest_ref, **reader["arguments"]})
             assert response.status_code == 200, response.text
             originals[reader["arguments"]["version_ref"]] = response.json()["text"]
@@ -81,11 +88,14 @@ def test_physical_resources_are_discoverable_without_a_fake_content_version_or_t
         assert response.status_code == 200, response.text
         item, = response.json()["items"]
         assert item["environment_ref"] == equipment["environment_ref"]
-        assert item["asset_bindings"] == []
-        assert item["readers"] == [] and "reader" not in item
         assert item["source"] == equipment["source"]
         assert item["metadata"]["conditions"] == "Book with the laboratory operator"
         assert "environment_version_ref" not in item
+        detail = client.get(
+            "/api/v1/research-library/environments",
+            params={"quest_ref": quest.quest_ref, "environment_ref": equipment["environment_ref"], "section": "selections"},
+        )
+        assert detail.status_code == 200 and detail.json()["items"] == []
         assert graph.query_environments(environment_ref=equipment["environment_ref"], quest_ref=quest.quest_ref)["items"] == []
         # A resource identity itself is not a pretend digital content version.
         assert client.get("/api/v1/research-content", params={"quest_ref": quest.quest_ref,
@@ -119,19 +129,17 @@ def test_environment_uses_expand_to_real_research_relationships_within_the_quest
             idempotency_key="foreign-room-use")
         client = _client(runtime)
         params = {"quest_ref": quest.quest_ref, "environment_ref": environment["environment_ref"],
-                  "query": "Observation room"}
+                  "section": "references"}
         response = client.get("/api/v1/research-library/environments", params=params)
         assert response.status_code == 200, response.text
         item, = response.json()["items"]
         assert item["environment_reference_ref"] == usage["environment_reference_ref"]
-        assert item["ref"] == usage["environment_reference_ref"]
         assert item["question_ref"] == quest.question_ref
         assert item["research_ref"] == "baseline_observation"
-        assert item["summary"] == usage["purpose"]
+        assert item["purpose"] == usage["purpose"]
         assert item["notes"] == usage["notes"]
-        assert "reader" not in item and "asset_bindings" not in item
         other_page = client.get("/api/v1/research-library/environments",
             params={**params, "quest_ref": foreign.quest_ref}).json()
-        assert [entry["ref"] for entry in other_page["items"]] == [foreign_usage["environment_reference_ref"]]
+        assert [entry["environment_reference_ref"] for entry in other_page["items"]] == [foreign_usage["environment_reference_ref"]]
     finally:
         runtime.close()

@@ -11,7 +11,6 @@ from meta_research.context_presentation import (
 )
 from meta_research.human_research_context import read_human_research_context
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
-from meta_research.question_relations import question_relation_operations, reconcile_question_relation
 from meta_research.semantic_mcp import SemanticMcpError
 
 
@@ -152,38 +151,6 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
         _finish_idea_stage(runtime)
         _tick_reasoning(runtime)
         current = _tick_reasoning(runtime)
-        run = current["run"]
-        graph = runtime.owners.research_graph
-        args = dict(quest_ref=quest["quest_ref"], source_run_ref=run["run_ref"], effect_id="related-1",
-            left_question_ref=quest["question_ref"], right_question_ref=child.question_ref,
-            notes="两个问题都依赖同一未决机制，先做局部调查。")
-        relation = graph.record_question_relation(**args)
-        assert relation["kind"] == "related"
-        assert graph.record_question_relation(**{**args, "left_question_ref": child.question_ref,
-            "right_question_ref": quest["question_ref"]}) == relation
-        with pytest.raises(OwnerConflict, match="question_relation_identity_conflict"):
-            graph.record_question_relation(**{**args, "notes": "silently changed"})
-        with pytest.raises(OwnerConflict, match="question_relation_question_unbound"):
-            graph.record_question_relation(**{**args, "effect_id": "missing-question", "right_question_ref": "foreign-question"})
-        assert graph.query_question_relations(quest_ref=quest["quest_ref"], question_ref=child.question_ref)["items"] == [relation]
-        with runtime._database.write() as connection:
-            idea_request = connection.execute(text("SELECT request_ref FROM ar_stage_runs WHERE stage='idea' LIMIT 1")).scalar_one()
-            connection.execute(text("UPDATE rg_question_relations SET source_request_ref=:ref WHERE relation_ref=:relation"),
-                {"ref": idea_request, "relation": relation["relation_ref"]})
-        with pytest.raises(OwnerConflict, match="question_relation_content_invalid"):
-            graph.query_question_relations(quest_ref=quest["quest_ref"])
-        with runtime._database.write() as connection:
-            connection.execute(text("UPDATE rg_question_relations SET source_request_ref=:ref WHERE relation_ref=:relation"),
-                {"ref": relation["source_request_ref"], "relation": relation["relation_ref"]})
-        context = NS(root_kind="reasoning", run_ref=run["run_ref"], attempt_ref=run["attempt_ref"],
-            root_session_ref=run["root_session_ref"], fence_ref=run["fence_ref"],
-            capability_binding_hash=run["runtime_binding_hash"])
-        ops = question_relation_operations(research_graph=graph, agent_runtime=runtime.owners.agent_runtime)
-        assert reconcile_question_relation(
-            research_graph=graph, agent_runtime=runtime.owners.agent_runtime, context=context, effect_id="related-1"
-        )["relation"] == relation
-        with pytest.raises(SemanticMcpError, match="question_relation_scope_invalid"):
-            ops[1].handler(_context("target"), {})
 
         for i in range(15):
             request = runtime.owners.agent_runtime.open_human_request(

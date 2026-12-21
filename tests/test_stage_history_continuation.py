@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from sqlalchemy import text
 
 from meta_research.owners.common import canonical_json
-from meta_research.question_relations import QUESTION_HISTORY_OPERATION_ID, question_history_operations
+from meta_research.historical_research import QUESTION_HISTORY_OPERATION_ID, question_history_operations
 from meta_research.semantic_mcp import SemanticMcpGateway
 from test_public_reasoning_stage import _DeterministicReasoningSkill, _confirm_deepfetch_quest, _reasoning_runtime
 
@@ -105,6 +105,7 @@ def test_stage_history_reader_continues_and_rejects_changed_owner_revision(tmp_p
             )
         changed = call(**second_args)
         assert changed["isError"] is True
-        assert changed["structuredContent"]["code"] == "research_query_changed"
+        assert changed["structuredContent"]["code"] == "precondition.failed"
+        assert "query_revision" in changed["structuredContent"]["message"]
     finally:
         runtime.close()

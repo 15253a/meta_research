@@ -876,6 +876,7 @@ def build_production_runtime(
         acquisition_provider=acquisition_provider,
         runtime_protection=runtime_protection,
     )
+    target_run_graph.bind_human_collaboration(human_collaboration)
     owners = OwnerInterfaces(
         research_graph=research_graph,
         advancement_engine=advancement_engine,

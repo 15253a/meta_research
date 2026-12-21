@@ -102,6 +102,25 @@ _READER_DRIVEN_EXACT_READERS: dict[str, str] = {
     "research_memory.assets.lifecycle": "research_memory.assets.page",
 }
 
+_MIGRATED_INPUT_INVALID_OPERATIONS: frozenset[str] = frozenset({
+    "research_graph.quest_goal.read",
+    "research_graph.questions.page",
+    "research_graph.question_history.read",
+    "research_graph.baselines.page",
+    "research_graph.baselines.read",
+    "research_graph.target_formal_results.read",
+    "research_graph.formal_results.read",
+    "research_graph.datasets.page",
+    "research_graph.datasets.read",
+    "research_graph.environments.page",
+    "research_graph.environments.read",
+    "research_graph.literature.page",
+    "research_graph.literature.read",
+    "research_memory.assets.page",
+    "research_memory.assets.lifecycle",
+    "human_interaction.read",
+})
+
 _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
     {
         # Harness conformance snapshot & host-probe tools (never granted to business roles)
@@ -636,7 +655,10 @@ class SemanticMcpGateway:
                          "result": _tool_error("capability_unavailable", {"reason": unavailable})}
         problem = _schema_problem(arguments, operation.input_schema)
         if problem is not None:
-            if operation_id == "research_graph.quest_goal.read":
+            if operation_id in _MIGRATED_INPUT_INVALID_OPERATIONS:
+                message = "Input violates this field constraint; this call did not run."
+                if problem.get("expected") == "exactly_one_matching_variant" or problem.get("constraint") in {"oneOf", "not"}:
+                    message = "Mutually exclusive or incomplete argument combination; check the allowed branch fields for this operation."
                 return 200, {
                     "jsonrpc": "2.0",
                     "id": request_id,
@@ -645,7 +667,7 @@ class SemanticMcpGateway:
                             "input.invalid",
                             path=problem.get("path"),
                             expected=problem.get("expected"),
-                            message="Input violates this field constraint; this call did not run.",
+                            message=message,
                             legacy_code="semantic_input_schema_mismatch",
                         ),
                         context=replace(context, operation_id=operation_id),

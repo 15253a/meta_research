@@ -129,20 +129,7 @@ def _material_alias_entries_from_rows(rows) -> tuple[MaterialAliasEntry, ...]:
     return tuple(entries)
 
 
-def quest_material_aliases(
-    connection, quest_ref: str, *, visible_only: bool = False
-) -> tuple[MaterialAliasEntry, ...]:
-    """Assign stable Quest-scoped M1/M2/... aliases in chronological `(created_at ASC, ordinal ASC)` order.
-
-    ALL persisted references for the Quest (including pending/aborted deliveries and
-    hidden materials) reserve their monotonic ordinal at registration time so neither
-    delayed delivery recovery nor toggling `visible_to_agents` ever shifts M2 -> M1.
-    """
-    if not isinstance(quest_ref, str) or not quest_ref:
-        return ()
-    tables = _sqlite_tables(connection)
-    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
-        return ()
+def _quest_material_where_clauses(tables: set[str]) -> list[str]:
     quest_clauses = [
         "json_extract(s.receiver_json,'$.quest_ref')=:quest",
         "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root WHERE json_extract(root.value,'$.quest_ref')=:quest)",
@@ -163,6 +150,50 @@ def quest_material_aliases(
                 "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root JOIN ar_deepfetch_runs dr ON dr.run_ref=json_extract(root.value,'$.work_ref') JOIN hc_deepfetch_requests d ON d.request_ref=dr.request_ref JOIN rg_quests q ON q.initialization_id=d.initialization_id WHERE q.quest_ref=:quest)"
             )
         quest_clauses.append(f"(s.anchor_kind IN ('request','acquired') AND ({' OR '.join(req_clauses)}))")
+    return quest_clauses
+
+
+def count_visible_quest_materials(connection, quest_ref: str) -> int:
+    """Pure SQL count of ready, agent-visible Quest work materials (zero JSON/object materialization)."""
+    if not isinstance(quest_ref, str) or not quest_ref:
+        return 0
+    tables = _sqlite_tables(connection)
+    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
+        return 0
+    quest_clauses = _quest_material_where_clauses(tables)
+    return int(
+        connection.execute(
+            text(
+                "SELECT COUNT(DISTINCT r.reference_ref) "
+                "FROM hc_work_material_references r "
+                "JOIN hc_work_material_submissions s USING(submission_ref) "
+                "WHERE s.state = 'ready' "
+                "AND r.visible_to_agents = 1 "
+                "AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+                "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') "
+                f"AND ({' OR '.join(quest_clauses)})"
+            ),
+            {"quest": quest_ref},
+        ).scalar_one()
+        or 0
+    )
+
+
+def quest_material_aliases(
+    connection, quest_ref: str, *, visible_only: bool = False
+) -> tuple[MaterialAliasEntry, ...]:
+    """Assign stable Quest-scoped M1/M2/... aliases in chronological `(created_at ASC, ordinal ASC)` order.
+
+    ALL persisted references for the Quest (including pending/aborted deliveries and
+    hidden materials) reserve their monotonic ordinal at registration time so neither
+    delayed delivery recovery nor toggling `visible_to_agents` ever shifts M2 -> M1.
+    """
+    if not isinstance(quest_ref, str) or not quest_ref:
+        return ()
+    tables = _sqlite_tables(connection)
+    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
+        return ()
+    quest_clauses = _quest_material_where_clauses(tables)
     rows = connection.execute(
         text(
             "SELECT r.reference_ref, r.submission_ref, r.ordinal, r.selection_json, "
@@ -268,10 +299,13 @@ def project_agent_guidance_materials(
     connection,
     quest_ref: str,
     guidance_record: dict[str, object],
+    *,
+    cross_quest: bool = False,
 ) -> dict[str, object]:
     """Filter hidden work materials and project internal material refs to M1/M2 on Agent guidance reads.
 
-    Preserves the underlying Owner records and human/Web views untouched.
+    When cross_quest=True, omits all target-Quest M1 paths/refs/readers and sets
+    external_materials_omitted_count ONLY when the target Quest has N > 0 ready visible materials.
     """
     entries = quest_material_aliases(connection, quest_ref, visible_only=False)
     visible_alias_by_ref = {
@@ -280,49 +314,57 @@ def project_agent_guidance_materials(
         if entry.ready and entry.visible_to_agents
     }
     projected = dict(guidance_record)
-    raw_submissions = projected.get("work_materials")
-    if isinstance(raw_submissions, list):
-        projected_submissions: list[dict[str, object]] = []
-        for sub in raw_submissions:
-            if not isinstance(sub, dict):
-                continue
-            raw_refs = sub.get("references")
-            if not isinstance(raw_refs, list):
-                continue
-            visible_refs: list[dict[str, object]] = []
-            for item in raw_refs:
-                if not isinstance(item, dict):
+    if cross_quest:
+        projected["work_materials"] = []
+        omitted_count = len(visible_alias_by_ref)
+        if omitted_count > 0:
+            projected["external_materials_omitted_count"] = omitted_count
+        else:
+            projected.pop("external_materials_omitted_count", None)
+    else:
+        raw_submissions = projected.get("work_materials")
+        if isinstance(raw_submissions, list):
+            projected_submissions: list[dict[str, object]] = []
+            for sub in raw_submissions:
+                if not isinstance(sub, dict):
                     continue
-                if not item.get("visible_to_agents", True):
+                raw_refs = sub.get("references")
+                if not isinstance(raw_refs, list):
                     continue
-                internal_ref = str(item.get("reference_ref") or "")
-                alias = visible_alias_by_ref.get(internal_ref)
-                if alias is None:
-                    continue
-                visible_refs.append(
-                    {
-                        "reference_ref": alias,
-                        "material_key": alias,
-                        "kind": item.get("kind"),
-                        "description": item.get("description"),
-                        "path": item.get("path"),
-                        "absolute_path": item.get("absolute_path"),
-                        "read_state": item.get("read_state"),
-                        "reader": {
-                            "operation_id": "human_interaction.read",
-                            "arguments": {"entry_kind": "materials", "reference_ref": alias},
-                        },
-                    }
-                )
-            if visible_refs or not raw_refs:
-                projected_submissions.append(
-                    {
-                        "description": sub.get("description"),
-                        "state": sub.get("state"),
-                        "references": visible_refs,
-                    }
-                )
-        projected["work_materials"] = projected_submissions
+                visible_refs: list[dict[str, object]] = []
+                for item in raw_refs:
+                    if not isinstance(item, dict):
+                        continue
+                    if not item.get("visible_to_agents", True):
+                        continue
+                    internal_ref = str(item.get("reference_ref") or "")
+                    alias = visible_alias_by_ref.get(internal_ref)
+                    if alias is None:
+                        continue
+                    visible_refs.append(
+                        {
+                            "reference_ref": alias,
+                            "material_key": alias,
+                            "kind": item.get("kind"),
+                            "description": item.get("description"),
+                            "path": item.get("path"),
+                            "absolute_path": item.get("absolute_path"),
+                            "read_state": item.get("read_state"),
+                            "reader": {
+                                "operation_id": "human_interaction.read",
+                                "arguments": {"entry_kind": "materials", "reference_ref": alias},
+                            },
+                        }
+                    )
+                if visible_refs or not raw_refs:
+                    projected_submissions.append(
+                        {
+                            "description": sub.get("description"),
+                            "state": sub.get("state"),
+                            "references": visible_refs,
+                        }
+                    )
+            projected["work_materials"] = projected_submissions
     raw_guidance = projected.get("guidance")
     if isinstance(raw_guidance, dict) and (
         "work_material_refs" in raw_guidance or "work_materials" in raw_guidance
@@ -954,7 +996,9 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                 or len(query) > 1024
             ):
                 raise OwnerConflict("material_page_invalid")
-            query_low = query.strip().casefold()
+            from meta_research.rg_semantic_search import extract_semantic_fields, parse_query, score_semantic_fields, search_sort_key
+
+            parsed_q = parse_query(query)
             if context is not None and context.phase == "creation_materials":
                 operation = self._creation_material_operation(context)
                 all_refs = [
@@ -964,20 +1008,22 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                     }
                     for idx, item in enumerate(operation.inputs.references)
                 ]
-                if query_low:
-                    filtered_refs = [
-                        item
-                        for item in all_refs
-                        if query_low
-                        in " ".join(
-                            (
-                                str(item.get("material_key") or ""),
-                                str(item.get("reference_ref") or ""),
-                                str(item.get("description") or ""),
-                                str((item.get("source") or {}).get("absolute_path") or ""),
-                            )
-                        ).casefold()
-                    ]
+                if not parsed_q.is_empty:
+                    scored_refs = []
+                    for item in all_refs:
+                        fields = extract_semantic_fields(
+                            {
+                                "material_key": item.get("material_key"),
+                                "reference_ref": item.get("reference_ref"),
+                                "description": item.get("description"),
+                                "path": (item.get("source") or {}).get("absolute_path"),
+                            }
+                        )
+                        match = score_semantic_fields(parsed_q, fields)
+                        if match is not None:
+                            scored_refs.append((search_sort_key(match, str(item.get("material_key") or item.get("reference_ref") or "")), item))
+                    scored_refs.sort(key=lambda pair: pair[0])
+                    filtered_refs = [item for _, item in scored_refs]
                 else:
                     filtered_refs = all_refs
                 revision = bind_page(
@@ -1046,23 +1092,30 @@ class WorkMaterialsMixin(MaterialProcessingMixin):
                     query_revision=query_revision,
                 )
             all_items = []
+            scored_items = []
             for row in all_rows:
                 item = self.query_work_material(row.reference_ref)
                 alias = alias_map.get(str(row.reference_ref))
                 if alias is not None:
                     item = {**item, "material_key": alias}
-                if query_low:
-                    haystack = " ".join(
-                        (
-                            str(item.get("material_key") or ""),
-                            str(item.get("reference_ref") or ""),
-                            str(item.get("description") or ""),
-                            str((item.get("source") or {}).get("absolute_path") or ""),
-                        )
-                    ).casefold()
-                    if query_low not in haystack:
+                if not parsed_q.is_empty:
+                    fields = extract_semantic_fields(
+                        {
+                            "material_key": item.get("material_key"),
+                            "reference_ref": item.get("reference_ref"),
+                            "description": item.get("description"),
+                            "path": (item.get("source") or {}).get("absolute_path"),
+                        }
+                    )
+                    match = score_semantic_fields(parsed_q, fields)
+                    if match is None:
                         continue
-                all_items.append(item)
+                    scored_items.append((search_sort_key(match, str(item.get("material_key") or item.get("reference_ref") or "")), item))
+                else:
+                    all_items.append(item)
+            if not parsed_q.is_empty:
+                scored_items.sort(key=lambda pair: pair[0])
+                all_items = [item for _, item in scored_items]
             total = len(all_items)
             references_out = all_items[offset : offset + limit]
             next_offset = offset + len(references_out) if references_out and offset + len(references_out) < total else None

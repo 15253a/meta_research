@@ -82,7 +82,7 @@ const server=createServer(async(req,res)=>{
         return send({text:version==="asset-env-manual"?"Exact simulator manual.":"Exact simulator configuration.",next_offset:null,complete:true});
       }
       if(u.searchParams.get("source_ref")==="literature-source"&&u.searchParams.get("offset")==="26"&&failContentOnce){failContentOnce=false;return send({detail:{code:"temporary_read_failure"}},503);}
-      if(u.searchParams.get("source_ref")==="dv1"&&!u.searchParams.has("entry_path")) return send({kind:"directory",entries:[{path:"measurements.txt",size:26}],next_offset:null});
+      if(u.searchParams.get("source_ref")==="dv1"&&!u.searchParams.has("entry_path")) return send({kind:"directory",items:[{path:"measurements.txt",kind:"file",size:26}],next_offset:null});
       if(u.searchParams.has("entry_path")) return send({text:scientificOriginal,next_offset:null,complete:true});
       return send({text:Number(u.searchParams.get("offset"))===0?"Exact original paragraph. ":"Continuation of the original.",next_offset:Number(u.searchParams.get("offset"))===0?26:null});
     }

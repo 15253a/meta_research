@@ -775,7 +775,7 @@ def test_non_owner_effect_and_reconcile_admission_returns_rejected_without_recon
     try:
         gateway = runtime.harnesses._gateway
         for root_kind, op_id in (
-            ("target", "research_graph.question_relations.record"),
+            ("target", "research_graph.datasets.register"),
             ("companion", "research_graph.literature.register"),
         ):
             default_conn, _ = gateway.issue_channel(
@@ -1082,14 +1082,13 @@ def test_schema_problem_enforces_oneof_anyof_pattern_const_minitems_with_field_d
             )
             return resp["result"]
 
-        # 1) pattern on research_graph.baselines.page
-        res_pattern = call_op(1, "research_graph.baselines.page", {"query_revision": "not-64-hex"})
+        # 1) pattern on research_graph.baselines.page (migrated to input.invalid + strict qrev_)
+        res_pattern = call_op(1, "research_graph.baselines.page", {"query_revision": "not-qrev"})
         assert res_pattern["isError"] is True
         p_payload = res_pattern["structuredContent"]
-        assert p_payload["code"] == "semantic_input_schema_mismatch"
-        assert p_payload["details"]["path"] == ["query_revision"]
-        assert p_payload["details"]["requirement"] == "pattern"
-        assert p_payload["details"]["expected"] == "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"
+        assert p_payload["code"] == "input.invalid"
+        assert p_payload["path"] == "query_revision"
+        assert p_payload["expected"] == "^qrev_[0-9a-z]{12}$"
 
         # 2) minItems on research_graph.quest_goal.evolve
         res_min = call_op(
@@ -1310,7 +1309,7 @@ def test_all_registered_production_mcp_schemas_pass_contract_validation(
     )
     try:
         operations = runtime.harnesses._gateway._operations
-        assert len(operations) >= 53
+        assert len(operations) >= 51
         for op_id, operation in operations.items():
             assert _valid_schema_contract(operation.input_schema), op_id
             assert _valid_schema_contract(operation.output_schema), op_id

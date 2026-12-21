@@ -476,13 +476,29 @@ def _resolve_rg_literature(research_graph, *, quest_ref: str, ref: str) -> Resol
         if ref.startswith("literature_reference_") or record.get("literature_reference_ref") == ref
         else "literature"
     )
+    canonical_pid = (
+        str(record.get("record_ref")).strip().lower()
+        if isinstance(record.get("record_ref"), str) and record.get("record_ref").strip()
+        else None
+    )
+    if canonical_pid is None and entity_kind == "literature_reference" and isinstance(record.get("literature_ref"), str):
+        with research_graph._database.read() as connection:
+            parent_row = connection.execute(
+                text("SELECT json_extract(payload_json, '$.record_ref') FROM rg_literature_facts WHERE ref = :ref AND quest_ref = :quest"),
+                {"ref": record["literature_ref"], "quest": quest_ref},
+            ).scalar_one_or_none()
+        if isinstance(parent_row, str) and parent_row.strip():
+            canonical_pid = parent_row.strip().lower()
     return ResolvedEvidenceRef(
         entity_kind=entity_kind,
         category="literature",
         canonical_ref=ref,
         internal_ref=ref,
         quest_ref=quest_ref,
-        reader=_canonical_reader("research_graph.literature.read", {"literature_ref": ref}),
+        reader=_canonical_reader(
+            "research_graph.literature.read",
+            {"paper_id": canonical_pid or ref},
+        ),
         metadata={
             **({"record_ref": record["record_ref"]} if isinstance(record.get("record_ref"), str) else {}),
         },
@@ -607,7 +623,7 @@ def _resolve_clean_paper_id(
                 quest_ref=quest_ref,
                 reader=_canonical_reader(
                     "research_graph.literature.read",
-                    {"literature_ref": lit_ref},
+                    {"paper_id": canonical.strip().lower()},
                 ),
                 metadata={"literature_ref": lit_ref},
             )

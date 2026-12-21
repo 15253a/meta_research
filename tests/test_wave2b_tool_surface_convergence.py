@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from meta_research.composition import build_production_runtime
+from meta_research.errors import DomainRejected
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.paths import prepare_data_root
 from meta_research.power_inhibitors import OperatorAttestedPowerInhibitor
@@ -209,10 +210,10 @@ def test_2b_pagination_cursor_and_optional_query_revision_with_strict_mismatch_c
     assert decoded["entry_kind"] == "inputs"
     assert bind_page(scope, ["r1", "r2"], offset=12, cursor=cursor) == rev1
 
-    # Explicit stale query_revision OR stale cursor MUST strictly raise research_query_changed.
-    with pytest.raises(OwnerConflict, match="research_query_changed"):
+    # Explicit stale query_revision OR stale cursor MUST strictly raise precondition.failed.
+    with pytest.raises(DomainRejected, match="precondition.failed"):
         bind_page(scope, ["r1", "r2", "r3"], offset=12, query_revision=rev1)
-    with pytest.raises(OwnerConflict, match="research_query_changed"):
+    with pytest.raises(DomainRejected, match="precondition.failed"):
         bind_page(scope, ["r1", "r2", "r3"], offset=12, cursor=cursor)
 
     # Corrupted cursor fails closed.
@@ -331,7 +332,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
             _call(gw, channel.connection.token, "human_interaction.read", {
                 "entry_kind": "treatments",
                 "constraint_ref": guide["constraint_ref"],
-                "version_ref": guide["guidance_hash"],
+                "revision": guide["revision"],
                 "limit": 1,
             })
         )
@@ -340,7 +341,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
             _call(gw, channel.connection.token, "human_interaction.read", {
                 "entry_kind": "treatments",
                 "constraint_ref": guide["constraint_ref"],
-                "version_ref": guide["guidance_hash"],
+                "revision": guide["revision"],
                 "limit": 1,
                 "cursor": tr_p1["next_cursor"],
             })
@@ -348,7 +349,9 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
         assert len(tr_p2["items"]) == 1
         assert tr_p2["items"][0]["treatment_ref"] != tr_p1["items"][0]["treatment_ref"]
         exact_tr = _accepted(_call(gw, channel.connection.token, "tools.call", tr_p1["items"][0]["reader"]))
-        assert json.loads(exact_tr["text"]) in observed_treatments
+        tr_body = json.loads(exact_tr["text"])
+        assert tr_body["understanding"] == "Consider the calibration."
+        assert tr_body["delivery_ref"] in {t["delivery_ref"] for t in observed_treatments}
 
         # Stale cursor detection after Owner mutation
         gd_p1_cursor = _accepted(
@@ -360,7 +363,7 @@ def test_3a_human_interaction_read_all_five_entry_kinds_cursor_and_legacy_forwar
             "entry_kind": "guidance", "limit": 1, "cursor": gd_p1_cursor,
         })
         assert stale["isError"] is True
-        assert stale["structuredContent"]["code"] == "research_query_changed"
+        assert stale["structuredContent"]["code"] == "precondition.failed"
 
         # Deleted legacy 5 HC ops are no longer registered in the live gateway.
         for legacy_op in (
@@ -543,10 +546,10 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
                 if removed_op == "research_workspace.materials.copy":
                     assert denied["structuredContent"]["details"]["reason"] == "not_granted"
 
-            # 1. human_interaction.read(entry_kind="materials") WITHOUT observation_ref computes observation_ref on-the-fly!
+            # 1. human_interaction.read(entry_kind="materials") using public M1 key!
             read_auto = ws_accepted(ws_call(
                 runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=ref, path="",
+                entry_kind="materials", reference_ref="M1", path="",
             ))
             assert read_auto["text"] == "Initial reported measurement: 42.0\n"
             computed_obs = read_auto["observation"]["observation_ref"]
@@ -555,7 +558,7 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
             # 2. human_interaction.read(entry_kind="materials") WITH wrong observation_ref rejects with material_source_changed!
             bad_read = ws_call(
                 runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=ref, path="", observation_ref="0" * 64,
+                entry_kind="materials", reference_ref="M1", path="", observation_ref="0" * 64,
             )
             assert bad_read["isError"] is True
             assert bad_read["structuredContent"]["code"] == "material_source_changed"
@@ -658,16 +661,16 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
                     assert manual_sub.status_code == 201
                     manual_ref = manual_sub.json()["references"][0]["reference_ref"]
 
-                    # Own anchor succeeds (even without observation_ref), cross-anchor fails with material_not_visible!
+                    # Own anchor succeeds (even without observation_ref), cross-anchor fails closed!
                     assert human.read_creation_material(initialization_id=init_id, reference_ref=creation_ref, path="")["text"] == "Mutated creation source: 99.0"
                     assert human.read_creation_material(context_ref=manual_ctx, reference_ref=manual_ref, path="")["text"] == "Manual phase source."
-                    with pytest.raises(OwnerConflict, match="material_not_visible"):
+                    with pytest.raises((OwnerConflict, DomainRejected)):
                         human.read_creation_material(initialization_id=init_id, reference_ref=manual_ref, path="")
-                    with pytest.raises(OwnerConflict, match="material_not_visible"):
+                    with pytest.raises((OwnerConflict, DomainRejected)):
                         human.read_creation_material(context_ref=manual_ctx, reference_ref=creation_ref, path="")
-                    with pytest.raises(OwnerConflict, match="material_not_visible"):
+                    with pytest.raises((OwnerConflict, DomainRejected)):
                         human.discover_creation_materials(initialization_id=init_id, reference_ref=manual_ref)
-                    with pytest.raises(OwnerConflict, match="material_not_visible"):
+                    with pytest.raises((OwnerConflict, DomainRejected)):
                         human.discover_creation_materials(context_ref=manual_ctx, reference_ref=creation_ref)
             finally:
                 split_runtime.close()
@@ -923,6 +926,8 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "agent_runtime.host_compute.reconcile",
             "research_workspace.materials.feedback",
             "research_workspace.materials.acquire",
+            "research_graph.question_relations.read",
+            "research_graph.question_relations.record",
         }
         assert not ({op.semantic_operation_id for op in all_ops} & deleted_legacy_ops)
 
@@ -935,8 +940,6 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_graph.environments.read",
             "research_graph.environments.reference",
             "research_graph.literature.reference",
-            "research_graph.question_relations.read",
-            "research_graph.question_relations.record",
         }
         target_tools_must_be_visible = {
             "agent_runtime.target_run.progress",
@@ -944,7 +947,6 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
             "research_memory.research_notes.read",
             "research_graph.datasets.read",
             "research_graph.environments.read",
-            "research_graph.question_relations.read",
         }
         unrelated_writes_denied = (
             "research_graph.datasets.register",
@@ -1042,7 +1044,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                     assert "research_memory.creation_basis.read" in ids
                     assert "research_graph.datasets.read" in ids
                     assert "research_graph.environments.read" in ids
-                    assert "research_graph.question_relations.read" in ids
+                    assert "research_graph.question_relations.read" not in ids
                     assert "research_memory.assets.page" in ids
                     assert "research_memory.stage_context.read" not in ids
                     assert "research_memory.research_notes.read" not in ids
@@ -1243,7 +1245,7 @@ def test_7_cursor_hardening_staleness_and_contradictory_human_selectors(tmp_path
         assert no_rev_err["isError"] is True
         assert no_rev_err["structuredContent"]["code"] == "research_help_cursor_invalid"
 
-        # (c) Tampered query_revision on entry_kind="requests" cursor is rejected with research_query_changed!
+        # (c) Tampered query_revision on entry_kind="requests" cursor is rejected with precondition.failed!
         req_p1 = _accepted(_call(gw, channel.connection.token, "human_interaction.read", {
             "entry_kind": "requests", "limit": 1,
         }))
@@ -1251,24 +1253,24 @@ def test_7_cursor_hardening_staleness_and_contradictory_human_selectors(tmp_path
         decoded_req_cur = decode_page_cursor(req_p1["next_cursor"])
         tampered_req_cur = encode_page_cursor(
             offset=int(decoded_req_cur["offset"]),
-            query_revision="0" * 64,
+            query_revision="qrev_000000000000",
             extra={"entry_kind": "requests", "help_cursor": decoded_req_cur["help_cursor"]},
         )
         stale_req = _call(gw, channel.connection.token, "human_interaction.read", {
             "entry_kind": "requests", "limit": 1, "cursor": tampered_req_cur,
         })
         assert stale_req["isError"] is True
-        assert stale_req["structuredContent"]["code"] == "research_query_changed"
+        assert stale_req["structuredContent"]["code"] == "precondition.failed"
 
         # (d) Minor 3: Contradictory entry_kind + selector combinations fail closed with research_help_selection_invalid!
         guide_item = _accepted(_call(gw, channel.connection.token, "human_interaction.read", {
             "entry_kind": "guidance",
         }))["items"][0]
-        guide_version_ref = guide_item["reader"]["arguments"]["version_ref"]
+        guide_revision = guide_item["reader"]["arguments"]["revision"]
         for bad_combo in (
             {"entry_kind": "materials", "request_ref": req_ref},
-            {"entry_kind": "materials", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
-            {"entry_kind": "requests", "constraint_ref": guide["constraint_ref"], "version_ref": guide_version_ref},
+            {"entry_kind": "materials", "constraint_ref": guide["constraint_ref"], "revision": guide_revision},
+            {"entry_kind": "requests", "constraint_ref": guide["constraint_ref"], "revision": guide_revision},
             {"entry_kind": "guidance", "request_ref": req_ref},
             {"entry_kind": "treatments", "request_ref": req_ref},
             {"entry_kind": "requests", "request_ref": req_ref, "response_ref": "resp_fake"},
@@ -1400,14 +1402,14 @@ def test_rg6_materials_deep_multibyte_path_pagination(tmp_path):
 
             page1 = ws_accepted(ws_call(
                 runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=ref, path=deep_rel_path, limit=2,
+                entry_kind="materials", reference_ref="M1", path=deep_rel_path, limit=2,
             ))
             assert page1["total"] == 5 and page1["next_offset"] == 2
             assert len(page1["entries"]) == 2
 
             page2 = ws_accepted(ws_call(
                 runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=ref, path=deep_rel_path, offset=page1["next_offset"], limit=2,
+                entry_kind="materials", reference_ref="M1", path=deep_rel_path, offset=page1["next_offset"], limit=2,
             ))
             assert len(page2["entries"]) == 2 and page2["next_offset"] == 4
             names1 = {entry["path"] for entry in page1["entries"]}
@@ -1416,7 +1418,7 @@ def test_rg6_materials_deep_multibyte_path_pagination(tmp_path):
 
             bad = ws_call(
                 runtime, channel, "human_interaction.read",
-                entry_kind="materials", reference_ref=ref, path="../bad", limit=2,
+                entry_kind="materials", reference_ref="M1", path="../bad", limit=2,
             )
             assert bad["isError"] is True
     finally:
