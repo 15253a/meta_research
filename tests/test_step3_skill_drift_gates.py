@@ -199,8 +199,6 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "research_graph.quest_goal.evolve",
             "research_graph.quest_goal.read",
             "research_graph.question_history.read",
-            "research_graph.question_relations.read",
-            "research_graph.question_relations.record",
             "research_graph.questions.page",
             "research_graph.target_formal_results.read",
             "research_memory.assets.intake",
@@ -216,7 +214,7 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "tools.catalog.page",
             "tools.contracts.read",
         })
-        assert len(expected_live_47) == 46
+        assert len(expected_live_47) == 44
         assert live_47 == expected_live_47, f"Unexpected live business ops diff: {live_47 ^ expected_live_47}"
 
         grants = _ten_role_grants(runtime)
@@ -227,7 +225,6 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "human_guidance.read",
             "human_guidance.feedback",
             "research_graph.quest_goal.evolve",
-            "research_graph.question_relations.record",
             "research_graph.candidates.promote",
             "research_memory.assets.intake",
             "research_workspace.materials.copy",
@@ -244,7 +241,6 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             *_RESEARCH_GRAPH_WRITE_OPERATION_IDS,
             "research_graph.candidates.promote",
             "research_memory.assets.intake",
-            "research_graph.question_relations.record",
             "research_memory.stage_context.read",
         }
         assert grants["target"].isdisjoint(target_forbidden)

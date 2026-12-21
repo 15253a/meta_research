@@ -567,7 +567,28 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 "artifacts_limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
             },
                 "required": ["target_ref"], "additionalProperties": False},
-            output_schema={"type": "object"},
+            output_schema={
+                "type": "object",
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "status": {"type": "string", "const": "not_found"},
+                            "result": {"type": "null"},
+                        },
+                        "required": ["status", "result"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "items": {"type": "array", "items": {"type": "object"}},
+                        },
+                        "required": ["items"],
+                        "additionalProperties": True,
+                    },
+                ],
+            },
             handler=lambda context, arguments: _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration)),
         SemanticOperation(
             semantic_operation_id="research_graph.formal_results.read", owning_module="research_graph",

@@ -3727,23 +3727,28 @@ def create_app(
                 if effective_section is not None:
                     page=graph.query_baseline_relations(baseline_ref,section=effective_section,variant_ref=variant_ref,
                         quest_ref=quest_ref,query=query,offset=offset,limit=limit,query_revision=query_revision)
+                    if page is None:
+                        return page_envelope(items=[],total=0,offset=offset,limit=limit,next_offset=None)
                     normalized=[]
                     for item in page["items"]:
                         row=_canonical_baseline_record(item)
-                        ref=(row.get("variant_run_ref") or row.get("evaluation_ref") or row.get("variant_ref")
-                             or row.get("evaluation_attempt_ref") or row.get("metric_result_ref") or row.get("role_ref"))
+                        ref=(row.get("ref") or row.get("metric_result_ref") or row.get("evaluation_attempt_ref")
+                             or row.get("role_ref") or row.get("variant_run_ref") or row.get("evaluation_ref")
+                             or row.get("variant_ref"))
                         normalized.append({**row,"ref":ref,"name":row.get("name") or row.get("label") or row.get("display_name") or row.get("role") or ref})
                     page["items"]=normalized
                     return page
                 if variant_ref is None:
                     page=graph.query_baseline_relations(baseline_ref,section="variants",
                         quest_ref=quest_ref,query=query,offset=offset,limit=limit,query_revision=query_revision)
+                    if page is None:
+                        return page_envelope(items=[],total=0,offset=offset,limit=limit,next_offset=None)
                     page["items"]=[{**_canonical_baseline_record(item),"ref":item["variant_ref"]} for item in page["items"]]
                     return page
                 variant_page=graph.query_baseline_relations(baseline_ref,section="variants",variant_ref=variant_ref,
                     quest_ref=quest_ref,offset=0,limit=1)
-                if not variant_page["items"]:
-                    raise OwnerConflict("variant_reference_invalid")
+                if variant_page is None or not variant_page["items"]:
+                    return page_envelope(items=[],total=0,offset=offset,limit=limit,next_offset=None)
                 runs_page=graph.query_baseline_relations(baseline_ref,section="runs",variant_ref=variant_ref,
                     quest_ref=quest_ref,offset=0,limit=limit)
                 evals_page=graph.query_baseline_relations(baseline_ref,section="evaluations",variant_ref=variant_ref,
@@ -3804,6 +3809,7 @@ def create_app(
                         row.setdefault("name", str(row.get("question_ref") or row["ref"]))
                     else:
                         row.setdefault("ref", row.get("dataset_ref") or row.get("ref") or f"{dataset_ref}:drv:{offset + idx}")
+                        row.setdefault("dataset_ref", row["ref"])
                         row.setdefault("name", str(row.get("name") or row.get("label") or row["ref"]))
                     drawer_items.append(row)
                 return page_envelope(
@@ -3858,6 +3864,7 @@ def create_app(
                         row.setdefault("name", str(row.get("question_ref") or row["ref"]))
                     else:
                         row.setdefault("ref", row.get("environment_ref") or row.get("ref") or f"{environment_ref}:drv:{offset + idx}")
+                        row.setdefault("environment_ref", row["ref"])
                         row.setdefault("name", str(row.get("name") or row.get("label") or row["ref"]))
                     drawer_items.append(row)
                 return page_envelope(

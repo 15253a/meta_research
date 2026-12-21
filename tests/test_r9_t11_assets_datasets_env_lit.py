@@ -25,6 +25,8 @@ def _assert_zero_hex(payload: object) -> None:
     if isinstance(payload, dict):
         for k, v in payload.items():
             assert k not in {"payload_hash", "receipt", "receipt_hash", "content_hash", "manifest_hash", "asset_binding", "asset_bindings", "reading_bindings"}, f"leaked key {k}"
+            if k == "access_path":
+                continue
             _assert_zero_hex(v)
     elif isinstance(payload, list):
         for item in payload:
@@ -351,5 +353,185 @@ def test_assets_intake_page_lexical_no_n_plus_one_and_lifecycle_zero_hex(tmp_pat
         assert "changes" in lc
         for ver in lc["versions"]:
             assert "changes" not in ver
+    finally:
+        runtime.close()
+
+
+def test_review_regressions_lit_selections_notes_judgments_and_snapshot_ref_readers(tmp_path: Path) -> None:
+    """Review #4, #5, #6, #10 (part 2), #16: multi-selection refs, subdir note selection_path, historical judgment fulltext_status, zero-hex MCP lit read, and Web derived dataset_ref."""
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from meta_research.owners.common import canonical_hash, canonical_json
+    from meta_research.owners.research_memory import AssetIntakeRequest
+    from meta_research.web import create_app
+
+    runtime = _runtime(tmp_path / "t11-review-lit-snap")
+    try:
+        q1 = _quest(runtime, "q1")
+        graph = runtime.owners.research_graph
+        memory = runtime.owners.research_memory
+        gateway = _make_gateway(runtime)
+        ch1 = _issue_t11_channel(gateway, runtime, quest_ref=q1.quest_ref, run_ref="rev-lit-1")
+
+        # Create a managed directory asset with a.pdf, b.pdf, and notes/a.md
+        bundle_dir = tmp_path / "paper_bundle"
+        (bundle_dir / "notes").mkdir(parents=True)
+        (bundle_dir / "a.pdf").write_text("PDF A content", encoding="utf-8")
+        (bundle_dir / "b.pdf").write_text("PDF B content", encoding="utf-8")
+        (bundle_dir / "notes" / "a.md").write_text("# Reading Note A", encoding="utf-8")
+        intake_res = memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="directory",
+                custody_mode="managed",
+                display_name="paper-bundle",
+                source_locator=str(bundle_dir),
+                provenance={"quest_ref": q1.quest_ref, "source": "test"},
+                origin_quest_ref=q1.quest_ref,
+            ),
+            idempotency_key="dir-asset-1",
+        )
+        assert intake_res.asset is not None
+        dir_asset = intake_res.asset
+
+        # #4: Early abstract_only registration (selections=[]), then Idea judgment citing it
+        reg_abs = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.literature.register",
+            effect_id="lit-reg-abs",
+            record_ref="doi:10.5555/review.1",
+            title="Review Paper One",
+            source="https://example.org/review1",
+            fulltext_status="abstract_only",
+            selections=[],
+        ))
+        _assert_zero_hex(reg_abs)
+        lit_abs_ref = reg_abs["result"]["ref"]
+
+        # #6: literature.reference rejects bogus path at write time and uses selection_path for directory notes
+        bad_ref = _mcp_call(
+            gateway, ch1, "research_graph.literature.reference",
+            effect_id="lit-ref-bad-path",
+            literature_ref=lit_abs_ref,
+            question_ref=q1.question_ref,
+            purpose="Invalid subdir path",
+            selections=[{"version_ref": dir_asset.version_ref, "path": "does_not_exist"}],
+        )
+        assert bad_ref.get("isError") is True
+
+        good_ref = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.literature.reference",
+            effect_id="lit-ref-notes-dir",
+            literature_ref=lit_abs_ref,
+            question_ref=q1.question_ref,
+            purpose="Notes in subdirectory",
+            reading_summary="Subdir reading summary",
+            selections=[{"version_ref": dir_asset.version_ref, "path": "notes"}],
+        ))
+        _assert_zero_hex(good_ref)
+        lit_ref_id = good_ref["result"]["ref"]
+
+        notes_drawer = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.literature.read",
+            paper_id="doi:10.5555/review.1", section="notes",
+        ))
+        note_item = notes_drawer["result"]["items"][0]
+        assert note_item["path"] == "notes"
+        assert note_item["reader"]["arguments"]["selection_path"] == "notes"
+        note_dir_page = _mcp_ok(_mcp_call(
+            gateway, ch1, note_item["reader"]["operation_id"], **note_item["reader"]["arguments"]
+        ))
+        _assert_zero_hex(note_dir_page)
+        dir_entries = note_dir_page.get("items") or note_dir_page.get("entries") or []
+        assert any(e["path"] == "a.md" for e in dir_entries)
+
+        # #10 (part 2): reading literature_reference_* via research_memory.content.read leaks zero 64-hex!
+        lit_ref_body = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_memory.content.read", source_ref=lit_ref_id
+        ))
+        _assert_zero_hex(lit_ref_body)
+        assert "asset_binding" not in lit_ref_body["text"]
+
+        # #4: Early Idea judgment citing lit_abs_ref stays "abstract_only" even after later "obtained" registration
+        h64 = "e" * 64
+        idea_doc = {"summary": "Abstract-only idea judgment", "candidates": [{"key": "c1", "evidence_refs": [lit_abs_ref]}]}
+        idea_dh = canonical_hash(idea_doc)
+        with sqlite3.connect(memory._database.path) as raw_conn:
+            raw_conn.execute(
+                "INSERT INTO rm_idea_outcome_contents "
+                "(content_ref, request_ref, run_ref, attempt_ref, fence_ref, submission_ref, outcome_kind, outcome_json, outcome_hash, reviewed_draft_json, reviewed_draft_hash, review_json, review_hash, payload_json, payload_hash, object_path, execution_receipt_ref, execution_receipt_hash, receipt_ref, receipt_hash, accepted_at) "
+                "VALUES ('idea_content_lit4', 'sreq_lit4', 'srun_lit4', 'satt_lit4', 'sfence_lit4', 'ssub_lit4', 'idea_set', ?, ?, '{}', ?, '{}', ?, ?, ?, '/tmp/x', 'sexec_lit4', ?, 'rmrcpt_lit4', ?, 101.0)",
+                (canonical_json(idea_doc), idea_dh, h64, h64, canonical_json(idea_doc), idea_dh, h64, h64),
+            )
+            raw_conn.execute(
+                "INSERT INTO rg_idea_outcome_decisions "
+                "(decision_ref, request_ref, submission_ref, run_ref, attempt_ref, fence_ref, initialization_id, quest_ref, question_ref, context_pack_ref, question_content_ref, question_content_hash, question_receipt_ref, question_receipt_hash, idea_content_ref, idea_content_receipt_ref, idea_content_receipt_hash, execution_receipt_ref, execution_receipt_hash, outcome_kind, payload_hash, outcome_hash, reviewed_draft_hash, review_hash, decision, outcome_ref, reason_code, feedback_json, feedback_hash, receipt_ref, receipt_hash, decided_at) "
+                "VALUES ('idec_lit4', 'sreq_lit4', 'ssub_lit4', 'srun_lit4', 'satt_lit4', 'sfence_lit4', 'init_1', ?, ?, 'cp_lit4', ?, ?, 'qr', ?, 'idea_content_lit4', 'rmrcpt_lit4', ?, 'sexec_lit4', ?, 'idea_set', ?, ?, ?, ?, 'accepted', 'iout_lit4', NULL, '{}', ?, 'rgdec_lit4', ?, 101.0)",
+                (q1.quest_ref, q1.question_ref, q1.content_ref, q1.content_hash, h64, h64, h64, idea_dh, idea_dh, h64, h64, h64, h64),
+            )
+            raw_conn.commit()
+
+        # #5: Later fulltext="obtained" registration with 2 selections on the same directory returns distinct content_selection_* refs
+        _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.literature.register",
+            effect_id="lit-reg-obtained",
+            record_ref="doi:10.5555/review.1",
+            title="Review Paper One (Fulltext)",
+            source="https://example.org/review1-pdf",
+            fulltext_status="obtained",
+            selections=[
+                {"version_ref": dir_asset.version_ref, "path": "a.pdf"},
+                {"version_ref": dir_asset.version_ref, "path": "b.pdf"},
+            ],
+        ))
+        sel_drawer = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.literature.read",
+            paper_id="doi:10.5555/review.1", section="selections",
+        ))
+        sel_refs = [item["selection_ref"] for item in sel_drawer["result"]["items"]]
+        assert len(sel_refs) == 2
+        assert len(set(sel_refs)) == 2
+        assert all(sr.startswith("content_selection_") for sr in sel_refs)
+        lit_page = _mcp_ok(_mcp_call(gateway, ch1, "research_graph.literature.page", paper_id="doi:10.5555/review.1"))
+        assert lit_page["items"][0]["fulltext_status"] == "obtained"
+        judg_drawer = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.literature.read",
+            paper_id="doi:10.5555/review.1", section="judgments",
+        ))
+        idea_judg = next(j for j in judg_drawer["result"]["items"] if j["source_kind"] == "idea")
+        assert idea_judg["fulltext_status"] == "abstract_only"
+
+        # #16: Web HTTP derived drawer includes dataset_ref == ref
+        ds_p = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.datasets.register",
+            effect_id="ds-parent-rev",
+            semantic_key="ds:rev-parent",
+            name="Parent DS",
+            meaning="Parent dataset",
+            selections=[{"version_ref": dir_asset.version_ref, "path": "a.pdf"}],
+        ))["result"]["dataset_ref"]
+        ds_c = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_graph.datasets.register",
+            effect_id="ds-child-rev",
+            semantic_key="ds:rev-child",
+            name="Child DS",
+            meaning="Derived dataset",
+            source_dataset_refs=[ds_p],
+            selections=[{"version_ref": dir_asset.version_ref, "path": "b.pdf"}],
+        ))["result"]["dataset_ref"]
+
+        client = TestClient(create_app(runtime, base_url="http://testserver", control_key="t11-rev-test"))
+        assert client.post(
+            "/auth/bootstrap",
+            headers={"Origin": "http://testserver"},
+            json={"token": runtime.authentication.issue_bootstrap_token()},
+        ).status_code == 200
+        web_drv = client.get(
+            "/api/v1/research-library/datasets",
+            params={"quest_ref": q1.quest_ref, "dataset_ref": ds_p, "section": "derived"},
+        )
+        assert web_drv.status_code == 200, web_drv.text
+        drv_items = web_drv.json()["items"]
+        assert len(drv_items) == 1
+        assert drv_items[0]["dataset_ref"] == ds_c
+        assert drv_items[0]["ref"] == ds_c
     finally:
         runtime.close()

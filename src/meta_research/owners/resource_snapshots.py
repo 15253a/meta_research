@@ -194,6 +194,91 @@ def batch_snapshot_topology_counts(
     return derived_map, reference_map
 
 
+def _resolve_snapshot_reference_reader(
+    connection: Any,
+    graph: Any,
+    *,
+    quest_ref: str,
+    research_ref: str,
+    fallback_reader: dict[str, object],
+    source_quest_ref: str | None = None,
+) -> dict[str, object]:
+    """Resolve every Quest-scoped research_ref legal in *.reference to its detail ReaderRef."""
+    from sqlalchemy import text
+    from meta_research.evidence_resolution import resolve_quest_evidence_ref
+    from meta_research.owners.common import OwnerConflict
+
+    if research_ref.startswith("target_"):
+        row = connection.execute(
+            text(
+                "SELECT t.target_ref FROM rg_targets t "
+                "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                "JOIN ae_cycles c ON c.cycle_ref = g.cycle_ref "
+                "WHERE t.target_ref = :ref AND c.quest_ref = :quest LIMIT 1"
+            ),
+            {"ref": research_ref, "quest": quest_ref},
+        ).first()
+        if row is not None:
+            return canonical_reader(
+                "research_graph.target_formal_results.read",
+                {"target_ref": research_ref},
+                source_quest_ref=source_quest_ref,
+            )
+    elif research_ref.startswith("variant_"):
+        row = connection.execute(
+            text(
+                "SELECT b.baseline_ref FROM rg_experiment_variants v "
+                "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
+                "WHERE v.variant_ref = :ref AND b.quest_ref = :quest LIMIT 1"
+            ),
+            {"ref": research_ref, "quest": quest_ref},
+        ).first()
+        if row is not None:
+            return canonical_reader(
+                "research_graph.baselines.read",
+                {
+                    "baseline_ref": str(row.baseline_ref),
+                    "section": "variants",
+                    "variant_ref": research_ref,
+                },
+                source_quest_ref=source_quest_ref,
+            )
+    elif research_ref.startswith("evaluation_"):
+        row = connection.execute(
+            text(
+                "SELECT b.baseline_ref FROM rg_evaluations e "
+                "JOIN rg_experiment_variants v ON v.variant_ref = e.variant_ref "
+                "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
+                "WHERE e.evaluation_ref = :ref AND b.quest_ref = :quest LIMIT 1"
+            ),
+            {"ref": research_ref, "quest": quest_ref},
+        ).first()
+        if row is not None:
+            return canonical_reader(
+                "research_graph.baselines.read",
+                {
+                    "baseline_ref": str(row.baseline_ref),
+                    "section": "evaluations",
+                    "evaluation_ref": research_ref,
+                },
+                source_quest_ref=source_quest_ref,
+            )
+    try:
+        resolved = resolve_quest_evidence_ref(
+            quest_ref,
+            research_ref,
+            research_graph=graph,
+        )
+        if resolved is not None:
+            reader = resolved.reader
+            if source_quest_ref is not None and isinstance(reader, dict):
+                return with_reader_quest(reader, source_quest_ref)
+            return reader
+    except (ContractViolation, OwnerConflict):
+        pass
+    return fallback_reader
+
+
 def read_snapshot_drawer_view(
     graph: Any,
     *,
@@ -294,15 +379,14 @@ def read_snapshot_drawer_view(
                     source_quest_ref=source_quest_ref,
                 )
                 if isinstance(res_ref, str) and res_ref.strip():
-                    try:
-                        resolved = resolve_quest_evidence_ref(
-                            quest_ref,
-                            res_ref.strip(),
-                            research_graph=graph,
-                        )
-                        pub["reader"] = resolved.reader if resolved is not None else fallback_reader
-                    except (ContractViolation, OwnerConflict):
-                        pub["reader"] = fallback_reader
+                    pub["reader"] = _resolve_snapshot_reference_reader(
+                        connection,
+                        graph,
+                        quest_ref=quest_ref,
+                        research_ref=res_ref.strip(),
+                        fallback_reader=fallback_reader,
+                        source_quest_ref=source_quest_ref,
+                    )
                 else:
                     pub["reader"] = fallback_reader
                 page_items.append(pub)

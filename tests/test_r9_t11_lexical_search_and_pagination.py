@@ -139,3 +139,15 @@ def test_carry_source_quest_ref_and_version_stale_message() -> None:
     assert err.code == "precondition.failed"
     assert err.detail_kind == "version_stale"
     assert err.message == VERSION_STALE_RETRY_MESSAGE
+
+
+def test_quoted_doi_and_number_enforce_tail_boundaries() -> None:
+    """Review #9: quoted DOI/numbers must still enforce tail boundary so \"0.5\" never matches 0.55."""
+    p_doi = parse_query('"10.1145/3580305"')
+    assert score_semantic_fields(p_doi, [("t", "Reference 10.1145/3580305 in table", 2)]) is not None
+    assert score_semantic_fields(p_doi, [("t", "Reference 10.1145/35803051 only", 2)]) is None
+    assert score_semantic_fields(p_doi, [("t", "Reference 10.1145/3580305.2 only", 2)]) is None
+
+    p_num = parse_query('"0.5"')
+    assert score_semantic_fields(p_num, [("t", "lr=0.5 baseline", 2)]) is not None
+    assert score_semantic_fields(p_num, [("t", "lr=0.55 baseline", 2)]) is None

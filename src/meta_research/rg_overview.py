@@ -7,8 +7,7 @@ from typing import Any
 from sqlalchemy import text
 
 from meta_research.owners.common import canonical_json
-from meta_research.owners.research_literature import _canonical_paper_id
-from meta_research.work_materials import quest_material_aliases
+from meta_research.work_materials import count_visible_quest_materials
 
 RG_OVERVIEW_SCHEMA_REF = "meta-research/rg-overview/v1"
 RG_OVERVIEW_MAX_BYTES = 3072
@@ -174,36 +173,31 @@ def _count_scalar(conn: Any, sql: str, params: dict[str, object]) -> int:
 
 
 def _count_literature_sql(conn: Any, tables: set[str], quest_ref: str) -> tuple[int, int]:
-    """Pure SQL canonical paper_count & snapshot_count (zero disk IO)."""
-    paper_ids: set[str] = set()
+    """Pure SQL canonical paper_count & snapshot_count (zero disk IO, single scalar COUNT)."""
+    union_parts: list[str] = []
     if "rg_literature_facts" in tables:
-        for row in conn.execute(
-            text(
-                "SELECT json_extract(payload_json, '$.record_ref') AS record_ref "
-                "FROM rg_literature_facts "
-                "WHERE quest_ref = :quest AND kind = 'register'"
-            ),
-            {"quest": quest_ref},
-        ).all():
-            raw_ref = str(row.record_ref or "").strip()
-            if raw_ref:
-                paper_ids.add(_canonical_paper_id(raw_ref))
+        union_parts.append(
+            "SELECT lower(trim(json_extract(payload_json, '$.record_ref'))) AS pid "
+            "FROM rg_literature_facts "
+            "WHERE quest_ref = :quest AND kind = 'register' "
+            "AND trim(COALESCE(json_extract(payload_json, '$.record_ref'), '')) != ''"
+        )
     if "rm_question_literature_revisions" in tables:
-        for row in conn.execute(
-            text(
-                "SELECT json_extract(e.value, '$.ref') AS record_ref "
-                "FROM rm_question_literature_revisions r, json_each(r.records_json) e "
-                "WHERE r.quest_ref = :quest "
-                "AND r.revision_number = ("
-                "  SELECT max(x.revision_number) FROM rm_question_literature_revisions x "
-                "  WHERE x.question_ref = r.question_ref"
-                ")"
-            ),
-            {"quest": quest_ref},
-        ).all():
-            raw_ref = str(row.record_ref or "").strip()
-            if raw_ref:
-                paper_ids.add(_canonical_paper_id(raw_ref))
+        union_parts.append(
+            "SELECT lower(trim(json_extract(e.value, '$.ref'))) AS pid "
+            "FROM rm_question_literature_revisions r, json_each(r.records_json) e "
+            "WHERE r.quest_ref = :quest "
+            "AND r.revision_number = ("
+            "  SELECT max(x.revision_number) FROM rm_question_literature_revisions x "
+            "  WHERE x.question_ref = r.question_ref"
+            ") "
+            "AND trim(COALESCE(json_extract(e.value, '$.ref'), '')) != ''"
+        )
+    paper_count = (
+        _count_scalar(conn, f"SELECT COUNT(*) FROM ({' UNION '.join(union_parts)})", {"quest": quest_ref})
+        if union_parts
+        else 0
+    )
     snapshot_count = 0
     if "rm_literature_snapshots" in tables:
         if "rm_question_literature_revisions" in tables:
@@ -222,7 +216,7 @@ def _count_literature_sql(conn: Any, tables: set[str], quest_ref: str) -> tuple[
                 "SELECT COUNT(*) FROM rm_literature_snapshots WHERE quest_ref = :quest",
                 {"quest": quest_ref},
             )
-    return len(paper_ids), snapshot_count
+    return paper_count, snapshot_count
 
 
 def _collect_counts_sql(conn: Any, tables: set[str], quest_ref: str) -> dict[str, int | None]:
@@ -333,7 +327,7 @@ def _collect_counts_sql(conn: Any, tables: set[str], quest_ref: str) -> dict[str
 
     materials_count = 0
     if {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
-        materials_count = len(quest_material_aliases(conn, quest_ref, visible_only=True))
+        materials_count = count_visible_quest_materials(conn, quest_ref)
 
     return {
         "questions_count": questions_count,

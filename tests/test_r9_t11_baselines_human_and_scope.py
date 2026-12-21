@@ -470,11 +470,34 @@ def test_all_eight_rg_detail_reads_not_found_and_human_cross_quest_guidance(tmp_
 
         assert error_contract_from_legacy("content_quest_not_authorized", {}).code == "access.denied"
 
-        # human_interaction.read lexical search & zero-hex on guidance/requests
+        # human_interaction.read lexical search & zero-hex on guidance/requests + #10 (part 3) HumanInput MCP read
         for entry_kind in ("guidance", "requests"):
             res = _mcp_ok(_mcp_call(gateway, ch1, "human_interaction.read", entry_kind=entry_kind, query="calibration"))
             _assert_zero_hex(res)
             assert res["total"] == 0
+
+        hr_req = runtime.owners.research_graph.open_human_request(
+            request_kind="offline_action",
+            obligation="Confirm calibration threshold.",
+            business_purpose="Review #10 zero-hex check on HumanInput MCP read.",
+            target_assertion={"topic": "calibration"},
+            acceptance_conditions=("Confirm threshold.",),
+            direct_waiter={"waiter_ref": "w_rev10", "generation": 1, "target_assertion": {"topic": "calibration"}, "wait_scope": "local", "other_blockers": []},
+            idempotency_key="rev10-hr-open",
+            quest_ref=q1.quest_ref,
+        )
+        hr_resp = runtime.owners.human_collaboration.respond_to_human_request(
+            hr_req["request_ref"],
+            decision="provided",
+            facts={"threshold": "0.05"},
+            note="Threshold confirmed.",
+            idempotency_key="rev10-hr-resp",
+        )
+        mcp_hr_read = _mcp_ok(_mcp_call(
+            gateway, ch1, "research_memory.content.read", source_ref=hr_resp["response_ref"]
+        ))
+        _assert_zero_hex(mcp_hr_read)
+        assert "version_ref" not in mcp_hr_read["selected_evidence_binding"]["reader"]["arguments"]
 
         # Verify rg_overview zero-hex sweep
         ov = build_rg_overview(runtime.owners.research_graph, quest_ref=q1.quest_ref, current_question_ref=q1.question_ref)
@@ -519,3 +542,261 @@ def test_all_eight_rg_detail_reads_not_found_and_human_cross_quest_guidance(tmp_
             assert "external_materials_omitted" not in cross_with_0
     finally:
         runtime.close()
+
+
+def test_review_regressions_reused_eval_attempt_filters_zero_manifest_query_and_web_refs(tmp_path: Path, monkeypatch) -> None:
+    """Review #1, #2, #7, #12, #15: reused evaluation_attempt keeps original summary/tokens, attempts accepts evaluation_ref filter, zero N+1 manifest_reader.query, datasets.reference resolves target/variant/evaluation readers, and Web keeps distinct refs & handles missing variant."""
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from meta_research.owners.research_memory import AssetIntakeRequest
+    from meta_research.web import create_app
+
+    _qual_plan_patch(monkeypatch)
+    rt, lc, mem, _auth, handle, ws, ev = _root_finalizer_fixture(tmp_path / "t11-review-baselines")
+    try:
+        (ws / "implementation/train.py").write_text("def train(): return 1\n", encoding="utf-8")
+        result_json_text = (
+            '{"baseline": {"key": "resnet-orig", "version": "v1", "description": "Orig method"}, '
+            '"runs": [{"run_key": "run_orig_a", "status": "executed", "implementation_paths": ["implementation/train.py"], '
+            '"evaluations": [{"status": "executed", "summary": "Original alpha evaluation conclusion", "verdict": "supported", '
+            '"metrics": {"AUR": 0.900}}]}], "notes": "Target A baseline review note"}'
+        )
+        (ws / "outputs/result.json").write_text(result_json_text, encoding="utf-8")
+        fin = target_run_finalizer.TargetRunFinalizer(
+            lifecycle=lc,
+            memory=mem,
+            workspace_resolver=rt.target_run_authorities.agent_runtime,
+            evidence_reader=_EvidenceReader(ev),
+            measurement_authority=rt.owners.research_graph,
+            graph_authority=rt.owners.research_graph,
+        ).finalize(handle=handle, evidence=ev)
+        assert fin.status == "completed", fin
+
+        graph = rt.owners.research_graph
+        with graph._database.read() as conn:
+            q_row = conn.execute(
+                text(
+                    "SELECT g.quest_ref, c.question_ref FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "JOIN ae_cycles c ON c.cycle_ref = g.cycle_ref "
+                    "WHERE t.target_ref = :t"
+                ),
+                {"t": handle.target_ref},
+            ).mappings().one()
+            quest_ref = str(q_row["quest_ref"])
+            question_ref = str(q_row["question_ref"])
+        gateway = _make_full_gateway(rt)
+        ch = _issue_full_read_channel(gateway, rt, quest_ref=quest_ref, run_ref="rev-b-run")
+
+        b_page = _mcp_ok(_mcp_call(gateway, ch, "research_graph.baselines.page"))
+        b_ref = b_page["items"][0]["baseline_ref"]
+        attempts_page = _mcp_ok(_mcp_call(gateway, ch, "research_graph.baselines.read", baseline_ref=b_ref, section="attempts"))
+        a_item = attempts_page["result"]["reusable_entities"]["items"][0]
+        a_ref = a_item["evaluation_attempt_ref"]
+        e_ref = a_item["evaluation_ref"]
+        r_ref = a_item["variant_run_ref"]
+        m_ref_id = a_item["metric_result_ref"]
+        variants_page = _mcp_ok(_mcp_call(gateway, ch, "research_graph.baselines.read", baseline_ref=b_ref, section="variants"))
+        v_ref = variants_page["result"]["reusable_entities"]["items"][0]["variant_ref"]
+
+        # Simulate Target B reusing Target A's evaluation_attempt_ref with a different manifest & misleading summary
+        reuse_doc = {
+            "runs": [
+                {
+                    "run_key": "run_reuse_b",
+                    "evaluations": [
+                        {
+                            "attempt_key": "eval_reuse_b",
+                            "metrics": {"AUR": 0.123456},
+                            "summary": "WRONG REUSE SUMMARY MUST NOT OVERWRITE",
+                            "verdict": "refuted",
+                        }
+                    ],
+                }
+            ],
+        }
+        with graph._database.read() as conn:
+            base_meas = dict(conn.execute(text("SELECT * FROM rg_target_root_measurements LIMIT 1")).mappings().first())
+            base_link = dict(
+                conn.execute(
+                    text("SELECT * FROM rg_target_root_formal_entities WHERE evaluation_attempt_ref=:a LIMIT 1"),
+                    {"a": a_ref},
+                ).mappings().first()
+            )
+            base_man = dict(
+                conn.execute(
+                    text("SELECT * FROM rm_target_root_completion_manifests WHERE manifest_ref=:m LIMIT 1"),
+                    {"m": base_meas["manifest_ref"]},
+                ).mappings().first()
+            )
+        with sqlite3.connect(graph._database.path) as raw_conn:
+            man_row = {
+                **base_man,
+                "manifest_ref": "manifest_reuse_b",
+                "completion_ref": "comp_reuse_b",
+                "target_ref": "target_reuse_b",
+                "target_run_ref": "trun_reuse_b",
+                "workspace_ref": "ws_reuse_b",
+                "implementation_revision_ref": "impl_reuse_b",
+                "result_document_json": canonical_json(reuse_doc),
+                "result_document_hash": canonical_hash(reuse_doc),
+                "artifact_snapshot_hash": canonical_hash({"reuse_snap": "b"}),
+                "payload_hash": canonical_hash({"reuse": "b", "doc": reuse_doc}),
+                "receipt_ref": "m_rcpt_reuse_b",
+                "idempotency_key": "m_idem_reuse_b",
+            }
+            raw_conn.execute(
+                "INSERT INTO rm_target_root_completion_manifests ("
+                + ", ".join(man_row.keys())
+                + ") VALUES ("
+                + ", ".join("?" for _ in man_row)
+                + ")",
+                tuple(man_row.values()),
+            )
+            meas_row = {
+                **base_meas,
+                "measurement_ref": "meas_reuse_b",
+                "completion_ref": "comp_reuse_b",
+                "target_ref": "target_reuse_b",
+                "target_run_ref": "trun_reuse_b",
+                "manifest_ref": "manifest_reuse_b",
+                "receipt_ref": "meas_rcpt_reuse_b",
+                "idempotency_key": "meas_idem_reuse_b",
+            }
+            raw_conn.execute(
+                "INSERT INTO rg_target_root_measurements ("
+                + ", ".join(meas_row.keys())
+                + ") VALUES ("
+                + ", ".join("?" for _ in meas_row)
+                + ")",
+                tuple(meas_row.values()),
+            )
+            link_row = {
+                **base_link,
+                "link_ref": "link_reuse_b",
+                "measurement_ref": "meas_reuse_b",
+                "ordinal": 99,
+                "run_key": "run_reuse_b",
+                "attempt_key": "eval_reuse_b",
+            }
+            raw_conn.execute(
+                "INSERT INTO rg_target_root_formal_entities ("
+                + ", ".join(link_row.keys())
+                + ") VALUES ("
+                + ", ".join("?" for _ in link_row)
+                + ")",
+                tuple(link_row.values()),
+            )
+            raw_conn.commit()
+
+        # #12: Ensure _batch_load_manifest_metadata does NOT call manifest_reader.query(mref)
+        mr = getattr(graph, "_target_root_manifest_reader", None)
+        if mr is not None:
+            def _forbid_manifest_query(*_a, **_kw):
+                raise AssertionError("baselines.read must not call manifest_reader.query per manifest")
+            monkeypatch.setattr(mr, "query", _forbid_manifest_query)
+
+        # #1 & #2: attempts with evaluation_ref / evaluation_attempt_ref filter & search recall
+        att_by_eval = _mcp_ok(_mcp_call(
+            gateway, ch, "research_graph.baselines.read",
+            baseline_ref=b_ref, section="attempts", evaluation_ref=e_ref,
+        ))
+        item_after = att_by_eval["result"]["reusable_entities"]["items"][0]
+        assert "Original alpha evaluation conclusion" in item_after["summary"]
+        assert "WRONG REUSE SUMMARY" not in item_after["summary"]
+        assert item_after["verdict"] == "supported"
+        assert item_after["metrics"]["AUR"] == "0.900"
+
+        att_by_aref = _mcp_ok(_mcp_call(
+            gateway, ch, "research_graph.baselines.read",
+            baseline_ref=b_ref, section="attempts", evaluation_attempt_ref=a_ref,
+        ))
+        assert att_by_aref["result"]["reusable_entities"]["total"] == 1
+
+        att_search = _mcp_ok(_mcp_call(
+            gateway, ch, "research_graph.baselines.read",
+            baseline_ref=b_ref, section="attempts", query="Original alpha conclusion",
+        ))
+        assert att_search["result"]["reusable_entities"]["total"] == 1
+        assert att_search["result"]["reusable_entities"]["items"][0]["evaluation_attempt_ref"] == a_ref
+
+        metrics_after = _mcp_ok(_mcp_call(
+            gateway, ch, "research_graph.baselines.read",
+            baseline_ref=b_ref, section="metrics",
+        ))
+        assert metrics_after["result"]["reusable_entities"]["items"][0]["metrics"]["AUR"] == "0.900"
+
+        # #7: datasets.reference resolves target_ref, variant_ref, and evaluation_ref to exact detail ReaderRefs
+        ds_asset = rt.owners.research_memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="text",
+                custody_mode="managed",
+                display_name="ds.csv",
+                content=b"x,y\n1,2\n",
+                media_type="text/csv",
+                origin_quest_ref=quest_ref,
+            ),
+            idempotency_key="rev-ds-asset",
+        ).asset
+        assert ds_asset is not None
+        ds_reg = _mcp_ok(_mcp_call(
+            gateway, ch, "research_graph.datasets.register",
+            effect_id="rev-ds-reg",
+            semantic_key="ds:rev-7",
+            name="DS7",
+            meaning="Dataset for #7",
+            selections=[{"version_ref": ds_asset.version_ref}],
+        ))["result"]["dataset_ref"]
+        for idx, (res_ref, expected_op) in enumerate([
+            (handle.target_ref, "research_graph.target_formal_results.read"),
+            (v_ref, "research_graph.baselines.read"),
+            (e_ref, "research_graph.baselines.read"),
+        ]):
+            _mcp_ok(_mcp_call(
+                gateway, ch, "research_graph.datasets.reference",
+                effect_id=f"rev-ds-ref-{idx}",
+                dataset_ref=ds_reg,
+                question_ref=question_ref,
+                research_ref=res_ref,
+                purpose=f"Used by {res_ref}",
+            ))
+        ds_refs_page = _mcp_ok(_mcp_call(
+            gateway, ch, "research_graph.datasets.read",
+            dataset_ref=ds_reg, section="references",
+        ))
+        ops_by_ref = {item["research_ref"]: item["reader"]["operation_id"] for item in ds_refs_page["result"]["items"]}
+        assert ops_by_ref[handle.target_ref] == "research_graph.target_formal_results.read"
+        assert ops_by_ref[v_ref] == "research_graph.baselines.read"
+        assert ops_by_ref[e_ref] == "research_graph.baselines.read"
+
+        # #15: Web HTTP preserves item-own ref (not overwritten by variant_run_ref) & returns empty page for missing variant
+        client = TestClient(create_app(rt, base_url="http://testserver", control_key="t11-rev-test"))
+        assert client.post(
+            "/auth/bootstrap",
+            headers={"Origin": "http://testserver"},
+            json={"token": rt.authentication.issue_bootstrap_token()},
+        ).status_code == 200
+        web_att = client.get(
+            "/api/v1/research-library/baselines",
+            params={"quest_ref": quest_ref, "baseline_ref": b_ref, "section": "attempts"},
+        )
+        assert web_att.status_code == 200, web_att.text
+        assert web_att.json()["items"][0]["ref"] == a_ref
+        assert web_att.json()["items"][0]["ref"] != r_ref
+
+        web_met = client.get(
+            "/api/v1/research-library/baselines",
+            params={"quest_ref": quest_ref, "baseline_ref": b_ref, "section": "metrics"},
+        )
+        assert web_met.status_code == 200, web_met.text
+        assert web_met.json()["items"][0]["ref"] == m_ref_id
+
+        web_missing_var = client.get(
+            "/api/v1/research-library/baselines",
+            params={"quest_ref": quest_ref, "baseline_ref": b_ref, "variant_ref": "variant_missing_404"},
+        )
+        assert web_missing_var.status_code == 200, web_missing_var.text
+        assert web_missing_var.json()["items"] == []
+        assert web_missing_var.json()["total"] == 0
+    finally:
+        rt.close()

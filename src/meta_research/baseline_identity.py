@@ -430,6 +430,118 @@ def _extract_manifest_eval_summaries_and_tokens(
     return summaries, tokens
 
 
+def _resolve_attempt_manifest_sources(
+    connection: Any,
+    attempt_inputs: dict[str, dict[str, object]],
+) -> dict[str, tuple[str, str, str]]:
+    """Resolve each evaluation_attempt_ref to its original `(manifest_ref, run_key, attempt_key)`.
+
+    Follows the authoritative rule in `formal_entities.py`: an attempt's frozen
+    `rg_experiment_input_bindings` pins the original `(manifest_ref, attempt_key)`
+    (without `run_key`). When a later Target reuses the same `evaluation_attempt_ref`,
+    `rg_target_root_formal_entities` holds multiple rows; matching on the frozen
+    `(manifest_ref, attempt_key)` (ordered by `l.ordinal ASC, l.link_ref ASC`) ensures
+    a reuse link never overwrites the original evaluation evidence source.
+    """
+    resolved: dict[str, tuple[str, str, str]] = {}
+    need_lookup: dict[str, tuple[str | None, str | None]] = {}
+    for aref, inp in attempt_inputs.items():
+        raw_mref = inp.get("manifest_ref")
+        raw_rk = inp.get("run_key")
+        raw_ak = inp.get("attempt_key")
+        mref = raw_mref.strip() if isinstance(raw_mref, str) and raw_mref.strip() else None
+        rk = raw_rk.strip() if isinstance(raw_rk, str) and raw_rk.strip() else None
+        ak = raw_ak.strip() if isinstance(raw_ak, str) and raw_ak.strip() else None
+        if mref and rk and ak:
+            resolved[aref] = (mref, rk, ak)
+        else:
+            need_lookup[aref] = (mref, ak)
+
+    if not need_lookup:
+        return resolved
+
+    link_rows = connection.execute(
+        text(
+            "SELECT l.evaluation_attempt_ref, l.run_key, l.attempt_key, tm.manifest_ref "
+            "FROM rg_target_root_formal_entities l "
+            "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
+            "WHERE l.evaluation_attempt_ref IN (SELECT value FROM json_each(:arefs)) "
+            "ORDER BY l.evaluation_attempt_ref ASC, l.ordinal ASC, l.link_ref ASC"
+        ),
+        {"arefs": canonical_json(sorted(need_lookup))},
+    ).all()
+    rows_by_aref: dict[str, list[tuple[str, str, str]]] = {}
+    for lr in link_rows:
+        rows_by_aref.setdefault(str(lr.evaluation_attempt_ref), []).append(
+            (str(lr.manifest_ref or ""), str(lr.run_key or ""), str(lr.attempt_key or ""))
+        )
+
+    for aref, (src_mref, src_ak) in need_lookup.items():
+        candidates = rows_by_aref.get(aref)
+        if not candidates:
+            continue
+        chosen = None
+        if src_mref:
+            if src_ak:
+                chosen = next((c for c in candidates if c[0] == src_mref and c[2] == src_ak), None)
+            if chosen is None:
+                chosen = next((c for c in candidates if c[0] == src_mref), None)
+        if chosen is None:
+            chosen = candidates[0]
+        resolved[aref] = chosen
+    return resolved
+
+
+def _read_result_asset_text_from_entries_json(
+    asset_memory: Any,
+    raw_entries_json: str | None,
+) -> str | None:
+    """Read raw UTF-8 text of the manifest's `role == 'result'` file asset directly via `entries_json`."""
+    from meta_research.target_result_summary import _MAX_RAW_RESULT_ASSET_BYTES
+
+    if asset_memory is None or not isinstance(raw_entries_json, str) or not raw_entries_json.strip():
+        return None
+    try:
+        entries = json.loads(raw_entries_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(entries, list):
+        return None
+    result_entry = next(
+        (
+            entry
+            for entry in entries
+            if isinstance(entry, dict)
+            and entry.get("role") == "result"
+            and entry.get("artifact_kind") == "file"
+        ),
+        None,
+    )
+    if result_entry is None:
+        return None
+    byte_count = result_entry.get("byte_count")
+    if isinstance(byte_count, int) and byte_count > _MAX_RAW_RESULT_ASSET_BYTES:
+        return None
+    binding = result_entry.get("binding")
+    version_ref = binding.get("version_ref") if isinstance(binding, dict) else None
+    if not isinstance(version_ref, str) or not version_ref:
+        return None
+    try:
+        read_text = getattr(asset_memory, "read_asset_entry_text", None)
+        if callable(read_text):
+            body = read_text(version_ref, entry_path=None)
+            if isinstance(body, str) and len(body.encode("utf-8")) <= _MAX_RAW_RESULT_ASSET_BYTES:
+                return body
+        materialize = getattr(asset_memory, "materialize_asset", None)
+        if callable(materialize):
+            raw = materialize(version_ref).content
+            if isinstance(raw, (bytes, bytearray)) and len(raw) <= _MAX_RAW_RESULT_ASSET_BYTES:
+                return raw.decode("utf-8")
+    except Exception:
+        return None
+    return None
+
+
 def _batch_load_manifest_metadata(
     connection: Any,
     manifest_refs: set[str],
@@ -437,36 +549,30 @@ def _batch_load_manifest_metadata(
     manifest_reader: Any = None,
 ) -> tuple[dict[str, dict[tuple[str, str], dict[str, str]]], dict[str, dict[tuple[str, str], dict[str, str]]]]:
     """Load Evaluation summaries and raw trailing-zero metric tokens for a set of manifest_refs in ONE SQL query."""
-    from meta_research.target_result_summary import (
-        _extract_raw_result_metric_tokens,
-        _read_immutable_result_asset_text,
-    )
+    from meta_research.target_result_summary import _extract_raw_result_metric_tokens
 
     if not manifest_refs:
         return {}, {}
     rows = connection.execute(
         text(
-            "SELECT manifest_ref, result_document_json "
+            "SELECT manifest_ref, result_document_json, entries_json "
             "FROM rm_target_root_completion_manifests "
             "WHERE manifest_ref IN (SELECT value FROM json_each(:mrefs))"
         ),
         {"mrefs": canonical_json(sorted(manifest_refs))},
     ).all()
+    asset_memory = getattr(manifest_reader, "_asset_memory", None) if manifest_reader is not None else None
     summaries_by_mref: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
     tokens_by_mref: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
     for row in rows:
         mref = str(row.manifest_ref)
         summaries, tokens = _extract_manifest_eval_summaries_and_tokens(row.result_document_json)
-        if manifest_reader is not None:
-            try:
-                manifest = manifest_reader.query(mref)
-                raw_asset_text = _read_immutable_result_asset_text(manifest_reader, manifest)
-                if raw_asset_text:
-                    asset_tokens = _extract_raw_result_metric_tokens(raw_asset_text)
-                    if asset_tokens:
-                        tokens = asset_tokens
-            except Exception:
-                pass
+        if asset_memory is not None:
+            raw_asset_text = _read_result_asset_text_from_entries_json(asset_memory, row.entries_json)
+            if raw_asset_text:
+                asset_tokens = _extract_raw_result_metric_tokens(raw_asset_text)
+                if asset_tokens:
+                    tokens = asset_tokens
         summaries_by_mref[mref] = summaries
         tokens_by_mref[mref] = tokens
     return summaries_by_mref, tokens_by_mref
@@ -483,7 +589,10 @@ def _stream_manifest_hit_states(
     dict[tuple[str, str, str], tuple[dict[str, tuple[int, int, str]], int]],
     dict[tuple[str, str], tuple[str, dict[str, tuple[int, int, str]], int]],
 ]:
-    """Stream rm_target_root_completion_manifests (incl. Run-only UNION) with strict sibling-Run isolation.
+    """Stream unique rm_target_root_completion_manifests (incl. Run-only UNION) with strict sibling-Run isolation.
+
+    The UNION carries only lightweight association keys (never `result_document_json`),
+    then each unique `manifest_ref` is streamed and JSON-parsed exactly once.
 
     Returns:
       - run_hits: {variant_run_ref: (term_hits, full_phrase)}
@@ -492,41 +601,49 @@ def _stream_manifest_hit_states(
     """
     where = "WHERE (:quest IS NULL OR b.quest_ref = :quest) AND (:baseline IS NULL OR b.baseline_ref = :baseline)"
     params = {"quest": quest_ref, "baseline": baseline_ref}
-    sql = text(
+    link_sql = text(
         "SELECT DISTINCT b.baseline_ref, l.target_commit_ref AS tc_ref, tm.target_ref, "
-        "m.manifest_ref, l.variant_run_ref, l.run_key, m.result_document_json "
+        "tm.manifest_ref, l.variant_run_ref, l.run_key "
         "FROM rg_target_root_formal_entities l "
         "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
-        "JOIN rm_target_root_completion_manifests m ON m.manifest_ref = tm.manifest_ref "
         "JOIN rg_variant_runs r ON r.variant_run_ref = l.variant_run_ref AND r.status IN ('executed', 'failed') "
         "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
         "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
         + where
         + " UNION "
-        "SELECT DISTINCT b.baseline_ref, COALESCE(tc.commit_ref, m.manifest_ref) AS tc_ref, u.target_ref, "
-        "m.manifest_ref, u.variant_run_ref, u.run_key, m.result_document_json "
+        "SELECT DISTINCT b.baseline_ref, COALESCE(tc.commit_ref, u.manifest_ref) AS tc_ref, u.target_ref, "
+        "u.manifest_ref, u.variant_run_ref, u.run_key "
         "FROM rg_target_root_unassessed_runs u "
-        "JOIN rm_target_root_completion_manifests m ON m.manifest_ref = u.manifest_ref "
         "LEFT JOIN rg_target_commits tc ON tc.target_ref = u.target_ref "
         "JOIN rg_variant_runs r ON r.variant_run_ref = u.variant_run_ref AND r.status IN ('executed', 'failed') "
         "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
         "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
         + where
     )
+    links_by_mref: dict[str, list[tuple[str, str, str, str, str]]] = {}
+    for row in connection.execute(link_sql, params).all():
+        links_by_mref.setdefault(str(row.manifest_ref), []).append(
+            (str(row.baseline_ref), str(row.tc_ref), str(row.target_ref), str(row.variant_run_ref), str(row.run_key))
+        )
+    if not links_by_mref:
+        return {}, {}, {}
 
+    manifest_sql = text(
+        "SELECT manifest_ref, result_document_json "
+        "FROM rm_target_root_completion_manifests "
+        "WHERE manifest_ref IN (SELECT value FROM json_each(:mrefs)) "
+        "ORDER BY manifest_ref"
+    )
     run_hits: dict[str, tuple[dict[str, tuple[int, int, str]], int]] = {}
     eval_hits: dict[tuple[str, str, str], tuple[dict[str, tuple[int, int, str]], int]] = {}
     tc_hits: dict[tuple[str, str], tuple[str, dict[str, tuple[int, int, str]], int]] = {}
-    seen_tc_manifests: set[tuple[str, str, str]] = set()
 
-    def _merge(
+    def _merge_hits(
         store: dict[Any, tuple[dict[str, tuple[int, int, str]], int]],
         key: Any,
-        fields: list[tuple[str, str, int]],
+        th: dict[str, tuple[int, int, str]],
+        fp: int,
     ) -> None:
-        if not fields:
-            return
-        th, fp = term_hits_for_fields(parsed, fields)
         if not th and not fp:
             return
         prev_hits, prev_fp = store.get(key, ({}, 0))
@@ -538,40 +655,57 @@ def _stream_manifest_hit_states(
                 prev_hits[term] = cand
         store[key] = (prev_hits, prev_fp)
 
-    for row, doc in iter_target_manifests_streaming(connection, sql, params):
-        b_ref = str(row.baseline_ref)
-        tc_ref = str(row.tc_ref)
-        t_ref = str(row.target_ref)
-        m_ref = str(row.manifest_ref)
-        r_ref = str(row.variant_run_ref)
-        r_key = str(row.run_key)
+    for mrow, doc in iter_target_manifests_streaming(
+        connection, manifest_sql, {"mrefs": canonical_json(sorted(links_by_mref))}
+    ):
+        m_ref = str(mrow.manifest_ref)
+        links = links_by_mref.get(m_ref, ())
+        if not links:
+            continue
 
         # Top-level target_commit fields: EXCLUDE both "runs" and "formal_runs" so sibling runs never mix!
-        tc_dedup = (b_ref, tc_ref, m_ref)
-        if tc_dedup not in seen_tc_manifests:
-            seen_tc_manifests.add(tc_dedup)
-            top_doc = {k: v for k, v in doc.items() if k not in {"runs", "formal_runs"}}
-            top_fields = extract_semantic_fields(top_doc)
-            if top_fields:
-                th, fp = term_hits_for_fields(parsed, top_fields)
-                if th or fp:
-                    prev_t, prev_hits, prev_fp = tc_hits.get((b_ref, tc_ref), (t_ref, {}, 0))
-                    if fp > prev_fp:
-                        prev_fp = fp
-                    for term, cand in th.items():
+        top_doc = {k: v for k, v in doc.items() if k not in {"runs", "formal_runs"}}
+        top_fields = extract_semantic_fields(top_doc)
+        if top_fields:
+            top_th, top_fp = term_hits_for_fields(parsed, top_fields)
+            if top_th or top_fp:
+                seen_tc: set[tuple[str, str]] = set()
+                for b_ref, tc_ref, t_ref, _, _ in links:
+                    tc_key = (b_ref, tc_ref)
+                    if tc_key in seen_tc:
+                        continue
+                    seen_tc.add(tc_key)
+                    prev_t, prev_hits, prev_fp = tc_hits.get(tc_key, (t_ref, {}, 0))
+                    if top_fp > prev_fp:
+                        prev_fp = top_fp
+                    for term, cand in top_th.items():
                         old = prev_hits.get(term)
                         if old is None or (cand[0], cand[1]) > (old[0], old[1]):
                             prev_hits[term] = cand
-                    tc_hits[(b_ref, tc_ref)] = (prev_t, prev_hits, prev_fp)
+                    tc_hits[tc_key] = (prev_t, prev_hits, prev_fp)
 
-        # Isolate this specific Run's fields strictly (NEVER mix sibling Runs!).
+        # Index Runs inside this manifest once, then isolate each requested Run strictly (NEVER mix sibling Runs!).
         raw_runs = doc.get("runs") if isinstance(doc.get("runs"), list) else doc.get("formal_runs")
-        if isinstance(raw_runs, list):
-            for work in raw_runs:
-                if not isinstance(work, dict) or work.get("run_key") != r_key:
-                    continue
+        if not isinstance(raw_runs, list):
+            continue
+        runs_by_key: dict[str, list[dict[str, object]]] = {}
+        for work in raw_runs:
+            if isinstance(work, dict) and isinstance(work.get("run_key"), str):
+                runs_by_key.setdefault(work["run_key"], []).append(work)
+
+        rrefs_by_key: dict[str, set[str]] = {}
+        for _, _, _, r_ref, r_key in links:
+            rrefs_by_key.setdefault(r_key, set()).add(r_ref)
+
+        for r_key, r_refs in rrefs_by_key.items():
+            for work in runs_by_key.get(r_key, ()):
                 run_only = {k: v for k, v in work.items() if k != "evaluations"}
-                _merge(run_hits, r_ref, extract_semantic_fields(run_only))
+                run_fields = extract_semantic_fields(run_only)
+                if run_fields:
+                    r_th, r_fp = term_hits_for_fields(parsed, run_fields)
+                    if r_th or r_fp:
+                        for r_ref in r_refs:
+                            _merge_hits(run_hits, r_ref, r_th, r_fp)
                 evals = work.get("evaluations")
                 if isinstance(evals, list):
                     for idx, ev in enumerate(evals):
@@ -580,9 +714,12 @@ def _stream_manifest_hit_states(
                         raw_ak = ev.get("attempt_key")
                         ak = raw_ak.strip() if isinstance(raw_ak, str) and raw_ak.strip() else f"eval_{idx}"
                         ev_fields = extract_semantic_fields(ev)
-                        _merge(eval_hits, (m_ref, r_key, ak), ev_fields)
-                        if f"eval_{idx}" != ak:
-                            _merge(eval_hits, (m_ref, r_key, f"eval_{idx}"), ev_fields)
+                        if ev_fields:
+                            ev_th, ev_fp = term_hits_for_fields(parsed, ev_fields)
+                            if ev_th or ev_fp:
+                                _merge_hits(eval_hits, (m_ref, r_key, ak), ev_th, ev_fp)
+                                if f"eval_{idx}" != ak:
+                                    _merge_hits(eval_hits, (m_ref, r_key, f"eval_{idx}"), ev_th, ev_fp)
 
     return run_hits, eval_hits, tc_hits
 
@@ -751,7 +888,7 @@ class BaselineIdentityQueries:
                 params,
             ).all()
             revision_data: list[object] = [list(row) for row in revision_rows]
-            if active_section in {"runs", "attempts"}:
+            if active_section == "runs":
                 m_rows = connection.execute(
                     text(
                         "SELECT DISTINCT l.variant_run_ref, m.manifest_ref, d.result_document_hash "
@@ -765,6 +902,21 @@ class BaselineIdentityQueries:
                         + _RUNS
                         + " JOIN rg_target_root_unassessed_runs u ON u.variant_run_ref=r.variant_run_ref "
                         "JOIN rm_target_root_completion_manifests d ON d.manifest_ref=u.manifest_ref "
+                        + where
+                        + " ORDER BY 1, 2"
+                    ),
+                    params,
+                ).all()
+                if m_rows:
+                    revision_data.append([list(row) for row in m_rows])
+            elif active_section == "attempts":
+                m_rows = connection.execute(
+                    text(
+                        "SELECT DISTINCT a.evaluation_attempt_ref, m.manifest_ref, d.result_document_hash "
+                        + _ATTEMPTS
+                        + " JOIN rg_target_root_formal_entities l ON l.evaluation_attempt_ref=a.evaluation_attempt_ref "
+                        "JOIN rg_target_root_measurements m ON m.measurement_ref=l.measurement_ref "
+                        "JOIN rm_target_root_completion_manifests d ON d.manifest_ref=m.manifest_ref "
                         + where
                         + " ORDER BY 1, 2"
                     ),
@@ -793,10 +945,16 @@ class BaselineIdentityQueries:
                 ).all()
                 run_hits_map: dict[str, tuple[dict[str, tuple[int, int, str]], int]] = {}
                 eval_hits_map: dict[tuple[str, str, str], tuple[dict[str, tuple[int, int, str]], int]] = {}
+                attempt_sources: dict[str, tuple[str, str, str]] = {}
                 if active_section in {"runs", "attempts"}:
                     run_hits_map, eval_hits_map, _ = _stream_manifest_hit_states(
                         connection, parsed=parsed, quest_ref=quest_ref, baseline_ref=baseline_ref
                     )
+                    if active_section == "attempts" and all_rows:
+                        attempt_sources = _resolve_attempt_manifest_sources(
+                            connection,
+                            {str(r.evaluation_attempt_ref): safe_json_dict(r.inputs_json) for r in all_rows},
+                        )
                 scored = []
                 ref_key = _SECTION_REF_KEY[active_section]
                 for row in all_rows:
@@ -806,12 +964,9 @@ class BaselineIdentityQueries:
                     if active_section == "runs" and ref_id in run_hits_map:
                         th, fp = _merge_term_hit_maps(th, fp, *run_hits_map[ref_id])
                     elif active_section == "attempts":
-                        inp = safe_json_dict(row.inputs_json)
-                        mref = str(inp.get("manifest_ref") or "")
-                        rkey = str(inp.get("run_key") or "")
-                        akey = str(inp.get("attempt_key") or "")
-                        if (mref, rkey, akey) in eval_hits_map:
-                            th, fp = _merge_term_hit_maps(th, fp, *eval_hits_map[(mref, rkey, akey)])
+                        src = attempt_sources.get(ref_id)
+                        if src is not None and src in eval_hits_map:
+                            th, fp = _merge_term_hit_maps(th, fp, *eval_hits_map[src])
                     match = score_from_term_hits(parsed, th, fp)
                     if match is None:
                         continue
@@ -991,8 +1146,10 @@ _BASELINE_SECTIONS = {
         "a.created_at,a.evaluation_attempt_ref",
     ),
     "metrics": (
-        _ATTEMPTS + " JOIN rg_metric_results m ON m.evaluation_attempt_ref=a.evaluation_attempt_ref",
-        "m.metric_result_ref,m.evaluation_attempt_ref,m.metrics_json,m.metrics_hash,m.receipt_hash,m.accepted_at,a.variant_run_ref,a.evaluation_ref",
+        _ATTEMPTS
+        + " JOIN rg_experiment_input_bindings i ON i.binding_ref=a.input_binding_ref"
+        + " JOIN rg_metric_results m ON m.evaluation_attempt_ref=a.evaluation_attempt_ref",
+        "m.metric_result_ref,m.evaluation_attempt_ref,m.metrics_json,m.metrics_hash,m.receipt_hash,m.accepted_at,a.variant_run_ref,a.evaluation_ref,i.inputs_json",
         "m.metric_result_ref,m.metrics_hash,m.receipt_hash,m.accepted_at",
         "m.accepted_at,m.metric_result_ref",
     ),
@@ -1311,8 +1468,6 @@ def _format_section_page_items(
     attempt_fallback_artifact: dict[str, tuple[str, dict[str, object]]] = {}
 
     if section == "attempts":
-        mrefs: set[str] = set()
-        missing_mref_attempts: list[str] = []
         parsed_inputs: dict[str, dict[str, object]] = {}
         for row in rows:
             aref = str(row.evaluation_attempt_ref)
@@ -1320,33 +1475,8 @@ def _format_section_page_items(
             if canonical_hash(inp) != row.inputs_hash:
                 raise OwnerConflict("target_formal_entity_integrity_invalid")
             parsed_inputs[aref] = inp
-            mref = inp.get("manifest_ref")
-            rk = inp.get("run_key")
-            ak = inp.get("attempt_key")
-            if (
-                isinstance(mref, str) and mref
-                and isinstance(rk, str) and rk
-                and isinstance(ak, str) and ak
-            ):
-                mrefs.add(mref)
-                attempt_mref_map[aref] = (mref, rk, ak)
-            else:
-                missing_mref_attempts.append(aref)
-        if missing_mref_attempts:
-            link_rows = connection.execute(
-                text(
-                    "SELECT l.evaluation_attempt_ref, l.run_key, l.attempt_key, tm.manifest_ref "
-                    "FROM rg_target_root_formal_entities l "
-                    "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
-                    "WHERE l.evaluation_attempt_ref IN (SELECT value FROM json_each(:arefs))"
-                ),
-                {"arefs": canonical_json(sorted(missing_mref_attempts))},
-            ).all()
-            for lr in link_rows:
-                aref = str(lr.evaluation_attempt_ref)
-                mref = str(lr.manifest_ref)
-                mrefs.add(mref)
-                attempt_mref_map[aref] = (mref, str(lr.run_key or ""), str(lr.attempt_key or ""))
+        attempt_mref_map = _resolve_attempt_manifest_sources(connection, parsed_inputs)
+        mrefs = {src[0] for src in attempt_mref_map.values() if src[0]}
         summaries_by_mref, tokens_by_mref = _batch_load_manifest_metadata(
             connection, mrefs, manifest_reader=manifest_reader
         )
@@ -1393,22 +1523,12 @@ def _format_section_page_items(
                 )
 
     elif section == "metrics":
-        arefs = sorted({str(row.evaluation_attempt_ref) for row in rows})
-        link_rows = connection.execute(
-            text(
-                "SELECT l.evaluation_attempt_ref, l.run_key, l.attempt_key, tm.manifest_ref "
-                "FROM rg_target_root_formal_entities l "
-                "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
-                "WHERE l.evaluation_attempt_ref IN (SELECT value FROM json_each(:arefs))"
-            ),
-            {"arefs": canonical_json(arefs)},
-        ).all()
-        mrefs_m: set[str] = set()
-        for lr in link_rows:
-            aref = str(lr.evaluation_attempt_ref)
-            mref = str(lr.manifest_ref)
-            mrefs_m.add(mref)
-            attempt_mref_map[aref] = (mref, str(lr.run_key or ""), str(lr.attempt_key or ""))
+        metric_attempt_inputs = {
+            str(row.evaluation_attempt_ref): safe_json_dict(getattr(row, "inputs_json", None))
+            for row in rows
+        }
+        attempt_mref_map = _resolve_attempt_manifest_sources(connection, metric_attempt_inputs)
+        mrefs_m = {src[0] for src in attempt_mref_map.values() if src[0]}
         _, tokens_by_mref = _batch_load_manifest_metadata(
             connection, mrefs_m, manifest_reader=manifest_reader
         )
@@ -1871,22 +1991,31 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
 
     attempts_by_r: dict[str, list[tuple[dict, str]]] = {}
     attempt_label: dict[str, str] = {}
-    for row in connection.execute(text(
-        "SELECT a.evaluation_attempt_ref, a.variant_run_ref, a.evaluation_ref, r.variant_ref, v.baseline_ref, "
-        "a.status, a.formal_rejection_code, i.inputs_json "
-        "FROM rg_evaluation_attempts a JOIN rg_experiment_input_bindings i ON i.binding_ref = a.input_binding_ref "
-        "JOIN rg_variant_runs r ON r.variant_run_ref = a.variant_run_ref AND r.status IN ('executed', 'failed') "
-        "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
-        "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
-        + child_where + " AND a.status IN ('measurement_accepted', 'failed') ORDER BY a.evaluation_attempt_ref"
-    ), params).all():
+    attempt_rows = [
+        row
+        for row in connection.execute(text(
+            "SELECT a.evaluation_attempt_ref, a.variant_run_ref, a.evaluation_ref, r.variant_ref, v.baseline_ref, "
+            "a.status, a.formal_rejection_code, i.inputs_json "
+            "FROM rg_evaluation_attempts a JOIN rg_experiment_input_bindings i ON i.binding_ref = a.input_binding_ref "
+            "JOIN rg_variant_runs r ON r.variant_run_ref = a.variant_run_ref AND r.status IN ('executed', 'failed') "
+            "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
+            "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
+            + child_where + " AND a.status IN ('measurement_accepted', 'failed') ORDER BY a.evaluation_attempt_ref"
+        ), params).all()
+        if str(row.baseline_ref) in baselines
+    ]
+    attempt_inputs_by_ref = {str(row.evaluation_attempt_ref): safe_json_dict(row.inputs_json) for row in attempt_rows}
+    attempt_sources_by_ref = (
+        _resolve_attempt_manifest_sources(connection, attempt_inputs_by_ref)
+        if attempt_inputs_by_ref
+        else {}
+    )
+    for row in attempt_rows:
         a_ref, r_ref, e_ref, v_ref, b_ref = (
             str(row.evaluation_attempt_ref), str(row.variant_run_ref), str(row.evaluation_ref),
             str(row.variant_ref), str(row.baseline_ref),
         )
-        if b_ref not in baselines:
-            continue
-        inputs = safe_json_dict(row.inputs_json)
+        inputs = attempt_inputs_by_ref[a_ref]
         ak = str(inputs.get("attempt_key") or a_ref)
         pub_status = _public_attempt_status(row.status)
         attempt_label[a_ref] = ak
@@ -1895,9 +2024,13 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         fields.append(("evaluation_attempt_ref", a_ref, 1))
         if row.formal_rejection_code:
             fields.append(("formal_rejection_code", str(row.formal_rejection_code), 2))
-        mref = str(inputs.get("manifest_ref") or "")
-        rk = str(inputs.get("run_key") or run_label.get(r_ref, ""))
-        extra_h, extra_fp = eval_hits_map.get((mref, rk, ak), ({}, 0))
+        src = attempt_sources_by_ref.get(a_ref)
+        if src is not None:
+            extra_h, extra_fp = eval_hits_map.get(src, ({}, 0))
+        else:
+            mref = str(inputs.get("manifest_ref") or "")
+            rk = str(inputs.get("run_key") or run_label.get(r_ref, ""))
+            extra_h, extra_fp = eval_hits_map.get((mref, rk, ak), ({}, 0))
         node = make_node(
             "evaluation_attempt", a_ref, v_ref, f"Attempt {ak} [{pub_status}] on run {run_label.get(r_ref, r_ref)}",
             canonical_reader("research_graph.formal_results.read", {"ref": a_ref}),

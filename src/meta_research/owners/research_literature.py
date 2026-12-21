@@ -138,6 +138,13 @@ class ResearchLiteratureOwnerMixin:
                 asset_bindings=payload["asset_bindings"],
                 current=current,
             )
+        elif kind == "reference" and current and payload.get("selections"):
+            verify_resource_selections(
+                self._asset_verifier,
+                payload["selections"],
+                asset_bindings=payload["reading_bindings"],
+                current=False,
+            )
         # A Target relationship must identify that Target's actual accepted note,
         # not merely an unrelated note in the same Quest.
         target = self.literature_reading_target(payload.get("research_ref")) if kind == "reference" else None

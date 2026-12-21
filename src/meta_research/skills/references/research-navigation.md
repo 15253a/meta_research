@@ -65,8 +65,8 @@ Target 承担有目的、有实际执行与反馈的科研工作，全部形态�
 
 通过统一入口 `human_interaction.read`（含 `entry_kind`：`requests`、`responses`、`guidance`、`treatments`、`materials`）发现并精读协作历史（纯只读，不产生已读/处理回执，不解除等待）：
 1. `entry_kind="requests"`（支持 `status="open"|"closed"` 与 `query`）列出请求；`responses_reader` 或 `entry_kind="responses"` 分页读取完整回复——仅精确 `entry_kind="responses"` 精读返回 `upload_readers`（交给 `research_memory.content.read` 读附件）。
-2. `entry_kind="guidance"` 列出指导；带 `constraint_ref` + `version_ref` 读完整原文、力度、范围、`treatment_count`、`treatment_state`、`treatments_reader` 及附带 `work_materials`（指导附件走 `entry_kind="materials"`，不返回 `upload_readers`）。
-3. `entry_kind="treatments"` 列表与精读均传成对的 `constraint_ref` + `version_ref`（列表支持 `query` 与 `offset + limit`；精读单条传 `treatment_ref` 并在唯一不可变时可省 `version_ref`），读取各根反馈详情（`understanding`、`changes`、`continuing_work`、`reasons`、`disposition`、`goal_impact`）。
+2. `entry_kind="guidance"` 列出指导；带 `constraint_ref` + `revision` 读完整原文、力度、范围、`treatment_count`、`treatment_state`、`treatments_reader` 及附带 `work_materials`（指导附件走 `entry_kind="materials"`，不返回 `upload_readers`）。
+3. `entry_kind="treatments"` 列表与精读均传成对的 `constraint_ref` + `revision`（列表支持 `query` 与 `offset + limit`；精读单条传 `treatment_ref` 并在唯一不可变时可省 `revision`），读取各根反馈详情（`understanding`、`changes`、`continuing_work`、`reasons`、`disposition`、`goal_impact`）。
 4. `entry_kind="materials"`（严限当前 Quest，自动过滤 `visible_to_agents=0` 项）用 `offset` + `limit` 列出，对外返回 `M1/M2` 等短号；传入 `reference_ref` 后系统按目标真实类型自动路由——目录按 `{items, total, offset, limit, next_offset}` 分页，文件按 UTF-8 字节 `offset` + `limit`（默认 `16384`、上限 `65536`）分页。
 
 列表模式统一使用 `offset + limit`（默认 `0 / 20`、上限 `25`），返回 `PageEnvelope` `{items, total, offset, limit, next_offset}`（`next_offset == null` 判到底，`total == 0` 为无匹配；可选 `qrev_` `query_revision` 不绑 `limit`）；精确记录与文件读口统一使用 `offset + limit`（默认 `16384`、上限 `65536`）。当前求助发起与指导处理见[人类协作](human-guidance.md)。

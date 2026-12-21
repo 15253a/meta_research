@@ -129,20 +129,7 @@ def _material_alias_entries_from_rows(rows) -> tuple[MaterialAliasEntry, ...]:
     return tuple(entries)
 
 
-def quest_material_aliases(
-    connection, quest_ref: str, *, visible_only: bool = False
-) -> tuple[MaterialAliasEntry, ...]:
-    """Assign stable Quest-scoped M1/M2/... aliases in chronological `(created_at ASC, ordinal ASC)` order.
-
-    ALL persisted references for the Quest (including pending/aborted deliveries and
-    hidden materials) reserve their monotonic ordinal at registration time so neither
-    delayed delivery recovery nor toggling `visible_to_agents` ever shifts M2 -> M1.
-    """
-    if not isinstance(quest_ref, str) or not quest_ref:
-        return ()
-    tables = _sqlite_tables(connection)
-    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
-        return ()
+def _quest_material_where_clauses(tables: set[str]) -> list[str]:
     quest_clauses = [
         "json_extract(s.receiver_json,'$.quest_ref')=:quest",
         "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root WHERE json_extract(root.value,'$.quest_ref')=:quest)",
@@ -163,6 +150,50 @@ def quest_material_aliases(
                 "EXISTS (SELECT 1 FROM json_each(s.receiver_json,'$.roots') root JOIN ar_deepfetch_runs dr ON dr.run_ref=json_extract(root.value,'$.work_ref') JOIN hc_deepfetch_requests d ON d.request_ref=dr.request_ref JOIN rg_quests q ON q.initialization_id=d.initialization_id WHERE q.quest_ref=:quest)"
             )
         quest_clauses.append(f"(s.anchor_kind IN ('request','acquired') AND ({' OR '.join(req_clauses)}))")
+    return quest_clauses
+
+
+def count_visible_quest_materials(connection, quest_ref: str) -> int:
+    """Pure SQL count of ready, agent-visible Quest work materials (zero JSON/object materialization)."""
+    if not isinstance(quest_ref, str) or not quest_ref:
+        return 0
+    tables = _sqlite_tables(connection)
+    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
+        return 0
+    quest_clauses = _quest_material_where_clauses(tables)
+    return int(
+        connection.execute(
+            text(
+                "SELECT COUNT(DISTINCT r.reference_ref) "
+                "FROM hc_work_material_references r "
+                "JOIN hc_work_material_submissions s USING(submission_ref) "
+                "WHERE s.state = 'ready' "
+                "AND r.visible_to_agents = 1 "
+                "AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+                "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') "
+                f"AND ({' OR '.join(quest_clauses)})"
+            ),
+            {"quest": quest_ref},
+        ).scalar_one()
+        or 0
+    )
+
+
+def quest_material_aliases(
+    connection, quest_ref: str, *, visible_only: bool = False
+) -> tuple[MaterialAliasEntry, ...]:
+    """Assign stable Quest-scoped M1/M2/... aliases in chronological `(created_at ASC, ordinal ASC)` order.
+
+    ALL persisted references for the Quest (including pending/aborted deliveries and
+    hidden materials) reserve their monotonic ordinal at registration time so neither
+    delayed delivery recovery nor toggling `visible_to_agents` ever shifts M2 -> M1.
+    """
+    if not isinstance(quest_ref, str) or not quest_ref:
+        return ()
+    tables = _sqlite_tables(connection)
+    if not {"hc_work_material_references", "hc_work_material_submissions"} <= tables:
+        return ()
+    quest_clauses = _quest_material_where_clauses(tables)
     rows = connection.execute(
         text(
             "SELECT r.reference_ref, r.submission_ref, r.ordinal, r.selection_json, "

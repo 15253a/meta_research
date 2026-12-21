@@ -62,10 +62,14 @@ def test_explain_query_plan_t11_hot_queries_use_indexes(tmp_path: Path) -> None:
             "ix_rg_environment_references_question",
         ),
         (
-            "hc_work_materials_visible_ready",
-            "SELECT COUNT(*) FROM hc_work_material_references r "
-            "JOIN hc_work_material_submissions s ON s.submission_ref = r.submission_ref "
-            "WHERE s.anchor_kind = 'quest' AND s.anchor_ref = 'q1' AND s.state = 'ready' AND r.visible_to_agents = 1",
+            "hc_work_materials_visible_ready_prod",
+            "SELECT COUNT(DISTINCT r.reference_ref) FROM hc_work_material_references r "
+            "JOIN hc_work_material_submissions s USING(submission_ref) "
+            "WHERE s.state = 'ready' AND r.visible_to_agents = 1 "
+            "AND s.anchor_kind IN ('creation','manual','guidance','input','request','acquired') "
+            "AND json_extract(r.selection_json,'$.kind') IN ('directory','file') "
+            "AND (json_extract(s.receiver_json,'$.quest_ref')='q1' "
+            "OR (s.anchor_kind='creation' AND EXISTS (SELECT 1 FROM rg_quests q WHERE q.initialization_id=s.anchor_ref AND q.quest_ref='q1')))",
             "hc_material_anchor",
         ),
     ]

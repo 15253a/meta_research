@@ -437,6 +437,10 @@ def _match_single_term(term: str, low: str, *, is_phrase: bool) -> tuple[bool, i
     """Return (matched, exact_flag, word_boundary_flag) for one term against lowered text."""
     if not term:
         return False, 0, 0
+    if _DOI_RE.fullmatch(term) or _NUM_RE.fullmatch(term):
+        if _is_boundary_match(term, low):
+            return True, 1, 1
+        return False, 0, 0
     if is_phrase:
         if term not in low:
             return False, 0, 0
@@ -464,10 +468,6 @@ def _match_single_term(term: str, low: str, *, is_phrase: bool) -> tuple[bool, i
             return True, 1, 1
         if len(term) >= 4 and _match_cjk_lis_bigrams(term, low):
             return True, 0, 0
-        return False, 0, 0
-    if _DOI_RE.fullmatch(term) or _NUM_RE.fullmatch(term):
-        if _is_boundary_match(term, low):
-            return True, 1, 1
         return False, 0, 0
     if _is_compound_identifier(term):
         matched, exact = _match_compound_identifier(term, low)

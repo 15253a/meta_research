@@ -65,25 +65,43 @@ def test_production_companion_reads_exact_other_quest_literature_but_cannot_writ
         assert denied_write["isError"] and denied_write["structuredContent"]["code"] == "capability_unavailable"
         assert denied_write["structuredContent"]["details"]["reason"] == "not_granted"
 
-        assert _accepted(_call(runtime, companion, "research_graph.literature.read", literature_ref=record["ref"]))["status"] == "not_found"
+        assert _accepted(_call(runtime, companion, "research_graph.literature.read", paper_id=record["record_ref"]))["status"] == "not_found"
         page = _accepted(_call(runtime, companion, "research_graph.literature.page", source_quest_ref=other))
         item, = page["items"]
-        for descriptor, expected in ((item["reader"], record), (item["judgments"][0]["reader"], usage)):
-            exact = _accepted(_call(runtime, companion, descriptor["operation_id"], **descriptor["arguments"]))
-            assert exact["result"] == expected
-        original = _accepted(_call(runtime, companion, item["readers"][0]["operation_id"], **item["readers"][0]["arguments"]))
+        assert item["paper_id"] == record["record_ref"]
+        judgments_detail = _accepted(_call(runtime, companion, item["reader"]["operation_id"], **item["reader"]["arguments"]))
+        assert judgments_detail["status"] == "accepted"
+        assert judgments_detail["result"]["paper_id"] == record["record_ref"]
+        assert judgments_detail["result"]["counts"]["judgments"] >= 1
+        usage_judgment = next(j for j in judgments_detail["result"]["items"] if j["source_kind"] == "literature_reference")
+        assert usage_judgment["reference_ref"] == usage["ref"]
+        usage_body = _accepted(_call(runtime, companion, usage_judgment["reader"]["operation_id"], **usage_judgment["reader"]["arguments"]))
+        assert usage["purpose"] in usage_body["text"]
+
+        selections_detail = _accepted(_call(
+            runtime, companion, "research_graph.literature.read",
+            paper_id=record["record_ref"], section="selections", source_quest_ref=other,
+        ))
+        sel_reader = selections_detail["result"]["items"][0]["reader"]
+        original = _accepted(_call(runtime, companion, sel_reader["operation_id"], **sel_reader["arguments"]))
         assert original["text"] == "External authors: selected first version."
         assert original["selected_evidence_binding"]["source_binding"]["version_ref"] == paper.version_ref
-        reading = _accepted(_call(runtime, companion, item["judgments"][0]["readers"][0]["operation_id"],
-            **item["judgments"][0]["readers"][0]["arguments"]))
+
+        notes_detail = _accepted(_call(
+            runtime, companion, "research_graph.literature.read",
+            paper_id=record["record_ref"], section="notes", source_quest_ref=other,
+        ))
+        note_reader = notes_detail["result"]["items"][0]["reader"]
+        reading = _accepted(_call(runtime, companion, note_reader["operation_id"], **note_reader["arguments"]))
         assert reading["text"] == "Our reading: the evidence has limits."
-        denied_idea = _call(runtime, idea, "research_graph.literature.read", source_quest_ref=other, literature_ref=record["ref"])
+
+        denied_idea = _call(runtime, idea, "research_graph.literature.read", source_quest_ref=other, paper_id=record["record_ref"])
         assert denied_idea["isError"] and denied_idea["structuredContent"]["code"] == "content_quest_not_authorized"
         revoke_quest_authority(runtime.owners.human_collaboration, other)
         for operation, args in (("research_graph.literature.page", {}),
-                ("research_graph.literature.read", {"literature_ref": record["ref"]}),
-                ("research_graph.literature.read", {"literature_ref": usage["ref"]}),
-                ("research_memory.content.read", {k: v for k, v in item["readers"][0]["arguments"].items() if k != "source_quest_ref"})):
+                ("research_graph.literature.read", {"paper_id": record["record_ref"]}),
+                ("research_graph.literature.read", {"paper_id": record["record_ref"], "section": "notes"}),
+                ("research_memory.content.read", {k: v for k, v in sel_reader["arguments"].items() if k != "source_quest_ref"})):
             denied = _call(runtime, companion, operation, source_quest_ref=other, **args)
             assert denied["isError"] and denied["structuredContent"]["code"] == "content_quest_not_authorized"
     finally:

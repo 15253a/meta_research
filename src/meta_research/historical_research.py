@@ -353,6 +353,127 @@ def _project_target_cards_for_history(
     return cards
 
 
+def _batch_resolve_target_statuses(
+    connection: Any,
+    tables: set[str],
+    target_refs: Sequence[str],
+) -> dict[str, str]:
+    """Batch-resolve canonical Target card status from authoritative status tables (zero manifest/disk IO)."""
+    from meta_research.target_outcome_card import _RUNNING_ALIASES
+
+    unique_refs = sorted({str(t) for t in target_refs if isinstance(t, str) and t})
+    if not unique_refs:
+        return {}
+    statuses: dict[str, str] = {}
+
+    if "rg_target_commits" in tables:
+        for row in connection.execute(
+            text(
+                "SELECT target_ref FROM rg_target_commits "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs))"
+            ),
+            {"trefs": json.dumps(unique_refs)},
+        ).all():
+            statuses[str(row.target_ref)] = "committed"
+
+    remaining = [t for t in unique_refs if t not in statuses]
+    if remaining and "ar_target_handoff_manifests" in tables:
+        latest_handoffs: dict[str, str] = {}
+        for row in connection.execute(
+            text(
+                "SELECT target_ref, handoff_json FROM ar_target_handoff_manifests "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs)) "
+                "ORDER BY rowid ASC"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            latest_handoffs[str(row.target_ref)] = str(row.handoff_json or "")
+        for tref, hjson in latest_handoffs.items():
+            handoff_obj = safe_json_dict(hjson)
+            term = handoff_obj.get("terminal") if isinstance(handoff_obj, dict) else None
+            if not isinstance(term, dict):
+                continue
+            tkind = str(term.get("kind") or "")
+            if tkind == "SemanticBarrier" or "route_dispositions" in term:
+                statuses[tref] = "semantic_barrier"
+            elif (
+                tkind in {"UnlaunchedTargetCancellation", "GoalWorkDisposition"}
+                or "goal_work_intent_ref" in term
+            ):
+                statuses[tref] = "cancelled"
+            elif tkind == "TechnicalBlocker" or "blocker_ref" in term:
+                statuses[tref] = "technical_blocker"
+
+    remaining = [t for t in unique_refs if t not in statuses]
+    if remaining and "ar_target_root_lifecycles" in tables:
+        for row in connection.execute(
+            text(
+                "SELECT target_ref, status FROM ar_target_root_lifecycles "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs))"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            tref = str(row.target_ref)
+            if row.status in _RUNNING_ALIASES:
+                statuses[tref] = "running"
+            elif row.status == "cancelled":
+                statuses[tref] = "cancelled"
+            elif row.status == "failed":
+                statuses[tref] = "technical_blocker"
+
+    remaining = [t for t in unique_refs if t not in statuses]
+    if remaining and "ar_target_frontier_entries" in tables:
+        for row in connection.execute(
+            text(
+                "SELECT target_ref, state FROM ar_target_frontier_entries "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs))"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            if str(row.state) == "running":
+                statuses[str(row.target_ref)] = "running"
+
+    remaining = [t for t in unique_refs if t not in statuses]
+    if remaining and {"owner_human_requests", "owner_human_request_dispositions", "owner_human_request_evaluations"} <= tables:
+        seen_auth: set[str] = set()
+        for row in connection.execute(
+            text(
+                "SELECT COALESCE("
+                "  json_extract(r.target_assertion_json, '$.condition.target_ref'), "
+                "  json_extract(r.target_assertion_json, '$.target_ref')"
+                ") AS target_ref, r.status, d.decision, e.reason_code "
+                "FROM owner_human_requests r "
+                "LEFT JOIN owner_human_request_dispositions d ON d.request_ref = r.request_ref "
+                "LEFT JOIN owner_human_request_evaluations e ON e.evaluation_ref = d.evaluation_ref "
+                "WHERE r.kind = 'capability_authorization' "
+                "AND ("
+                "  json_extract(r.target_assertion_json, '$.condition.target_ref') IN (SELECT value FROM json_each(:trefs)) "
+                "  OR json_extract(r.target_assertion_json, '$.target_ref') IN (SELECT value FROM json_each(:trefs))"
+                ") "
+                "ORDER BY r.is_current DESC, r.revision DESC, r.created_at DESC"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            tref = str(row.target_ref or "")
+            if not tref or tref in seen_auth:
+                continue
+            seen_auth.add(tref)
+            if (
+                str(row.status) == "declined"
+                or str(row.decision or "") == "declined"
+                or (
+                    str(row.status) == "unsatisfied"
+                    and str(row.reason_code or "")
+                    in {"human_declined_exact_obligation", "target_authorization_declined"}
+                )
+            ):
+                statuses[tref] = "cancelled"
+
+    for tref in unique_refs:
+        statuses.setdefault(tref, "pending")
+    return statuses
+
+
 def _empty_target_status_counts() -> dict[str, int]:
     return {status: 0 for status in _TARGET_STATUS_ENUM}
 
@@ -852,6 +973,25 @@ def discover_question_cycles(
         )
         cycle_rounds = {str(c["cycle_ref"]): int(c["round"]) for c in cycles}
         page_cycles = cycles[offset : offset + limit]
+        page_cycle_refs = {str(c["cycle_ref"]) for c in page_cycles}
+        targets_by_cycle: dict[str, list[dict[str, object]]] = {cref: [] for cref in page_cycle_refs}
+        if page_cycle_refs:
+            all_q_targets = _load_sorted_question_targets(
+                conn,
+                tables,
+                quest_ref=quest_ref,
+                question_ref=question_ref,
+                cycle_rounds=cycle_rounds,
+            )
+            page_target_refs: list[str] = []
+            for t in all_q_targets:
+                cref = str(t["cycle_ref"])
+                if cref in targets_by_cycle:
+                    targets_by_cycle[cref].append(t)
+                    page_target_refs.append(str(t["target_ref"]))
+            target_statuses = _batch_resolve_target_statuses(conn, tables, page_target_refs)
+        else:
+            target_statuses = {}
         items = []
         for cycle in page_cycles:
             c_ref = str(cycle["cycle_ref"])
@@ -863,17 +1003,8 @@ def discover_question_cycles(
                 conn, tables, cycle_ref=c_ref, status=c_status, stage=c_stage
             )
             status_counts = _empty_target_status_counts()
-            cycle_targets = _load_sorted_question_targets(
-                conn,
-                tables,
-                quest_ref=quest_ref,
-                question_ref=question_ref,
-                cycle_rounds=cycle_rounds,
-                cycle_ref=c_ref,
-            )
-            cycle_cards = _project_target_cards_for_history(graph, conn, cycle_targets)
-            for card in cycle_cards:
-                st = str(card.get("status") or "")
+            for t in targets_by_cycle.get(c_ref, ()):
+                st = target_statuses.get(str(t["target_ref"]), "pending")
                 if st in status_counts:
                     status_counts[st] += 1
             reader = canonical_reader(
@@ -1130,6 +1261,8 @@ def question_creation_basis_descriptor(
 def _public_question_dict(question) -> dict[str, object]:
     data = asdict(question)
     data.pop("content_hash", None)
+    data.pop("content_receipt", None)
+    data.pop("confirmation_hash", None)
     data.pop("receipt", None)
     data.pop("receipt_hash", None)
     return data
@@ -1316,13 +1449,21 @@ def question_history_operations(
                     all_targets = _load_sorted_question_targets(
                         conn, tables, quest_ref=quest_ref, question_ref=question_ref, cycle_rounds=cycle_rounds
                     )
-                    all_cards = _project_target_cards_for_history(research_graph, conn, all_targets)
                     if status_filter is not None:
-                        all_cards = [c for c in all_cards if c.get("status") == status_filter]
-                    page_cards = all_cards[offset : offset + limit]
+                        statuses_by_tref = _batch_resolve_target_statuses(
+                            conn, tables, [str(t["target_ref"]) for t in all_targets]
+                        )
+                        filtered_targets = [
+                            t for t in all_targets if statuses_by_tref.get(str(t["target_ref"])) == status_filter
+                        ]
+                    else:
+                        filtered_targets = all_targets
+                    total_targets = len(filtered_targets)
+                    page_targets = filtered_targets[offset : offset + limit]
+                    page_cards = _project_target_cards_for_history(research_graph, conn, page_targets)
                     next_offset = (
                         offset + len(page_cards)
-                        if page_cards and offset + len(page_cards) < len(all_cards)
+                        if page_cards and offset + len(page_cards) < total_targets
                         else None
                     )
                     extra: dict[str, object] = {"section": "targets"}
@@ -1334,7 +1475,7 @@ def question_history_operations(
                         "creation_basis": creation_basis,
                         **page_envelope(
                             items=page_cards,
-                            total=len(all_cards),
+                            total=total_targets,
                             offset=offset,
                             limit=limit,
                             next_offset=next_offset,

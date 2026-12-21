@@ -193,3 +193,55 @@ def test_context_presentation_mounts_rg_overview_after_eviction_loop(monkeypatch
     )
     assert view["rg_overview"] == ov
     assert "omitted_from_preview" not in view["rg_overview"]
+
+
+def test_rg_overview_counts_materials_and_papers_pure_sql_without_alias_hydration(tmp_path, monkeypatch) -> None:
+    """Review #11: rg_overview counts visible ready materials & distinct papers in pure SQL."""
+    import sqlite3
+    from types import SimpleNamespace
+    import meta_research.work_materials as wm
+
+    db_path = tmp_path / "ov_pure_sql.sqlite"
+    upgrade_database(db_path)
+    db = Database(db_path)
+    quest_ref = "quest_puresql00001"
+    h = "c" * 64
+    with sqlite3.connect(db_path) as raw_conn:
+        raw_conn.execute(
+            "INSERT INTO hc_work_material_submissions "
+            "(submission_ref, idempotency_key, command_hash, command_json, receiver_json, anchor_kind, anchor_ref, state, created_at) "
+            "VALUES "
+            "('sub_r', 'ik_r', ?, '{}', ?, 'guidance', ?, 'ready', 1.0), "
+            "('sub_p', 'ik_p', ?, '{}', ?, 'guidance', ?, 'pending', 2.0)",
+            (
+                h, json.dumps({"kind": "quest", "quest_ref": quest_ref}), quest_ref,
+                h, json.dumps({"kind": "quest", "quest_ref": quest_ref}), quest_ref,
+            ),
+        )
+        raw_conn.execute(
+            "INSERT INTO hc_work_material_references "
+            "(reference_ref, submission_ref, ordinal, selection_json, selection_hash, visible_to_agents) "
+            "VALUES "
+            "('m_vis', 'sub_r', 0, '{\"kind\":\"file\",\"absolute_path\":\"/tmp/a.txt\"}', ?, 1), "
+            "('m_hid', 'sub_r', 1, '{\"kind\":\"file\",\"absolute_path\":\"/tmp/b.txt\"}', ?, 0), "
+            "('m_pend', 'sub_p', 0, '{\"kind\":\"file\",\"absolute_path\":\"/tmp/c.txt\"}', ?, 1)",
+            (h, h, h),
+        )
+        raw_conn.execute(
+            "INSERT INTO rg_literature_facts "
+            "(ref, kind, quest_ref, payload_json, payload_hash, receipt_ref, receipt_hash, accepted_at) "
+            "VALUES "
+            "('lit_1', 'register', ?, '{\"record_ref\":\"doi:10.1000/ABC\"}', ?, 'rcpt_1', ?, 1.0), "
+            "('lit_2', 'register', ?, '{\"record_ref\":\"DOI:10.1000/abc\"}', ?, 'rcpt_2', ?, 2.0)",
+            (quest_ref, "c" * 64, "c" * 64, quest_ref, "d" * 64, "d" * 64),
+        )
+        raw_conn.commit()
+
+    def _forbid_alias_hydration(*_args, **_kwargs):
+        raise AssertionError("rg_overview must not call quest_material_aliases")
+
+    monkeypatch.setattr(wm, "quest_material_aliases", _forbid_alias_hydration)
+    overview = build_rg_overview(SimpleNamespace(_database=db), quest_ref=quest_ref)
+    assert overview["status"] == "ready"
+    assert overview["human_interaction"]["materials"] == 1
+    assert overview["literature"]["paper_count"] == 1
