@@ -952,9 +952,9 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
     if (!revisit) questionOrdinals.set(cycle.question_ref, questionOrdinals.size + 1);
     groups.push({ key: cycle.cycle_ref, questionRef: cycle.question_ref, ordinal: questionOrdinals.get(cycle.question_ref)!, revisit, cycles: [cycle] });
   }
-  const questionItems = new Map(history.questions.map(item => [String(item.question_ref), item]));
+  const questionItems = new Map(history.questions.map(item => [String(item.question_ref || item.ref), item]));
   for (const item of history.questions) {
-    const questionRef = String(item.question_ref);
+    const questionRef = String(item.question_ref || item.ref);
     if (questionOrdinals.has(questionRef)) continue;
     questionOrdinals.set(questionRef, questionOrdinals.size + 1);
     groups.push({ key: questionRef, questionRef, ordinal: questionOrdinals.get(questionRef)!, revisit: false, cycles: [] });
@@ -1015,7 +1015,7 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
         return <li key={group.key} className="research-timeline-question" data-question-ref={group.questionRef} data-current={active}>
           <BoundedDetails className="research-timeline-question-details" defaultOpen={active || groups.length === 1 || !isLiveQuest} summary={<>
             <span className="research-timeline-question-name">研究问题 {group.ordinal}<i className="research-timeline-chevron" aria-hidden="true">▸</i></span>
-            <span className="research-timeline-question-copy">{questionItem?.name ? <span className="research-timeline-question-title">{questionItem.name}{lifecycle && lifecycle !== "active" ? <small>{lifecycleLabel}</small> : null}{!group.cycles.length ? <small>尚未开始首轮研究</small> : null}</span> : null}<TimelineSummary className="research-timeline-question-summary" nodeKey={questionKey} node={summaries.nodes[questionKey]} unavailable={summaries.error} /></span>
+            <span className="research-timeline-question-copy">{(questionItem?.name || questionItem?.label) ? <span className="research-timeline-question-title">{String(questionItem.name || questionItem.label)}{lifecycle && lifecycle !== "active" ? <small>{lifecycleLabel}</small> : null}{!group.cycles.length ? <small>尚未开始首轮研究</small> : null}</span> : null}<TimelineSummary className="research-timeline-question-summary" nodeKey={questionKey} node={summaries.nodes[questionKey]} unavailable={summaries.error} /></span>
             {active || group.revisit ? <i className="research-timeline-badge">{active ? "当前问题" : "继续研究"}{active && group.revisit ? " · 再次进入" : ""}</i> : null}
           </>}>{() => group.cycles.length ? <ol className="research-timeline-cycles">{group.cycles.map(cycle => {
         const isCurrent = isLiveQuest && cycle.cycle_ref === foreground?.cycle_ref;

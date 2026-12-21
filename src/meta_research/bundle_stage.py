@@ -769,6 +769,11 @@ class BundleStageWorker:
                     ),
                     replayable_continuation_attempts=replayable_continuation_attempts,
                     replayable_inbox_checkpoints=replayable_inbox_checkpoints,
+                    rg_overview=(
+                        self._build_rg_overview(request)
+                        if run.native_session_ref is None
+                        else None
+                    ),
                 )
                 if not self._runtime_binding_is_current(run):
                     return False
@@ -1209,6 +1214,11 @@ class BundleStageWorker:
                 ),
                 replayable_continuation_attempts=replayable_continuation_attempts,
                 replayable_inbox_checkpoints=replayable_inbox_checkpoints,
+                rg_overview=(
+                    self._build_rg_overview(request)
+                    if run.native_session_ref is None
+                    else None
+                ),
             )
             try:
                 self._agent_runtime.begin_provider_unit(
@@ -2493,6 +2503,17 @@ class BundleStageWorker:
             )
         return value
 
+    def _build_rg_overview(self, request: BundleStageRequest) -> dict[str, object]:
+        from meta_research.rg_overview import build_rg_overview
+
+        return build_rg_overview(
+            self._research_graph,
+            self._research_memory,
+            quest_ref=request.accepted_question.quest_ref,
+            current_question_ref=request.accepted_question.question_ref,
+            human_collaboration=self._human_collaboration,
+        )
+
     def _rolling_replacement_context(self, request, run, graph, commits):
         del request
         if run.native_session_ref is not None:
@@ -3176,14 +3197,7 @@ class BundleStageWorker:
             else ()
         )
         from meta_research.idea_skill import enrich_replacement_context_with_rg_rejection
-        from meta_research.rg_overview import build_rg_overview
-        rg_overview = build_rg_overview(
-            self._research_graph,
-            self._research_memory,
-            quest_ref=request.accepted_question.quest_ref,
-            current_question_ref=request.accepted_question.question_ref,
-            human_collaboration=self._human_collaboration,
-        )
+        rg_overview = self._build_rg_overview(request)
         skill_request = BundleSkillRequest(
             native_replacement_context=enrich_replacement_context_with_rg_rejection(
                 self._agent_runtime.query_stage_native_replacement_context(

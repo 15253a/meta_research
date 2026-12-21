@@ -1688,6 +1688,7 @@ class SQLiteTargetRunGraphAuthority:
         memory: SQLiteTargetRunMemoryAuthority,
         domain_reader: ResearchGraphTargetReader,
         execution_verifier: AgentRuntimeTargetVerifier,
+        human_collaboration: object | None = None,
     ) -> None:
         self._database = database
         self._feed = feed
@@ -1695,10 +1696,14 @@ class SQLiteTargetRunGraphAuthority:
         self._memory = memory
         self._domain_reader = domain_reader
         self._execution_verifier = execution_verifier
+        self._human_collaboration = human_collaboration
         self._generic_admission_verifier: (
             SQLiteTargetExecutionAdmissionVerifier | None
         ) = None
         self._generic_execution_port: object | None = None
+
+    def bind_human_collaboration(self, human_collaboration: object) -> None:
+        self._human_collaboration = human_collaboration
 
     def accept_formal_plan_projection(
         self,
@@ -2821,10 +2826,10 @@ class SQLiteTargetRunGraphAuthority:
         if "organization_guidance" in spec and spec["organization_guidance"] is not None:
             result["organization_guidance"] = spec["organization_guidance"]
         if include_rg_overview:
-            from meta_research.rg_overview import RG_OVERVIEW_SCHEMA_REF, build_rg_overview
+            from meta_research.rg_overview import build_rg_overview, unavailable_rg_overview
             overview_graph = (
                 self._domain_reader
-                if hasattr(self._domain_reader, "query_environment") and hasattr(self._domain_reader, "_database")
+                if hasattr(self._domain_reader, "_database")
                 else self
             )
             try:
@@ -2833,21 +2838,20 @@ class SQLiteTargetRunGraphAuthority:
                     self._memory,
                     quest_ref=graph.quest_ref,
                     current_question_ref=question_binding["question_ref"],
+                    human_collaboration=getattr(self, "_human_collaboration", None),
                 )
             except Exception as error:
-                rg_overview = {
-                    "schema_ref": RG_OVERVIEW_SCHEMA_REF,
-                    "status": "unavailable",
-                    "reason": type(error).__name__,
-                    "quest_ref": graph.quest_ref,
-                }
+                rg_overview = unavailable_rg_overview(
+                    graph.quest_ref,
+                    f"overview_build_failed:{type(error).__name__}",
+                    current_question_ref=question_binding["question_ref"],
+                )
             if rg_overview is None:
-                rg_overview = {
-                    "schema_ref": RG_OVERVIEW_SCHEMA_REF,
-                    "status": "unavailable",
-                    "reason": "unavailable",
-                    "quest_ref": graph.quest_ref,
-                }
+                rg_overview = unavailable_rg_overview(
+                    graph.quest_ref,
+                    "overview_build_failed:NoneType",
+                    current_question_ref=question_binding["question_ref"],
+                )
             result["rg_overview"] = rg_overview
         if research_note_directory is not None:
             from meta_research.research_notes import materialize_note_body

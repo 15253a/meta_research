@@ -12,7 +12,6 @@ from meta_research.owners.candidate_promotion import (
     ResearchCandidatePromotionInterface,
     ResearchCandidatePromotionMixin,
 )
-from meta_research.question_relations import QuestionRelationOwnerMixin
 
 import hashlib
 import json
@@ -1428,13 +1427,18 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
         self, target_ref: str, *, quest_ref: str
     ) -> dict[str, object]: ...
 
-    def query_baseline(self, baseline_ref: str) -> dict[str, object] | None: ...
+    def query_baseline(self, baseline_ref: str, *, quest_ref: str | None = None) -> dict[str, object] | None: ...
 
-    def query_baselines(self, *, query: str = "", method_contract_hash: str | None = None,
-                        limit: int = 20, offset: int = 0) -> dict[str, object]: ...
+    def query_baselines(self, *, query: str = "", key: str | None = None,
+                        limit: int = 20, offset: int = 0, quest_ref: str | None = None,
+                        query_revision: str | None = None) -> dict[str, object]: ...
 
-    def query_baseline_variants(self, baseline_ref: str, *, variant_ref: str | None = None,
-                               limit: int = 20, offset: int = 0) -> dict[str, object]: ...
+    def query_baseline_relations(self, baseline_ref: str, *, section: str = "variants",
+                                 relation: str | None = None, quest_ref: str | None = None,
+                                 variant_ref: str | None = None, variant_run_ref: str | None = None,
+                                 evaluation_ref: str | None = None, evaluation_attempt_ref: str | None = None,
+                                 query: str = "", offset: int = 0, limit: int = 20,
+                                 query_revision: str | None = None) -> dict[str, object] | None: ...
 
     """Whole public Interface for authoritative research semantics."""
 
@@ -7225,7 +7229,7 @@ def _scientific_outcome_one_line(
     return first[: max_chars - 1].rstrip() + "…"
 
 
-class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, BaselineIdentityQueries, ResearchEnvironmentOwnerMixin, ResearchDatasetOwnerMixin, QuestionRelationOwnerMixin, HumanRequestOwnerMixin):
+class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, BaselineIdentityQueries, ResearchEnvironmentOwnerMixin, ResearchDatasetOwnerMixin, HumanRequestOwnerMixin):
     def __init__(
         self,
         database: Database,

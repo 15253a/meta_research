@@ -1212,7 +1212,7 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             "要求 `new_question` 为 `null`；结题必须直接提交 `complete_quest`，严禁再调用 `human_request.open` 重复请示结题。\n"
             "注意 `provider_context_view.sections.research_context` 位于 64 KiB 预览区（可能为 preview 或 omitted）；"
             "需要完整 `graph_binding.active_question_refs`、竞争/父子路线或历史综合时，沿其 `reader`（或 `graph_binding.reader`）"
-            "及 `research_graph.questions.page` / `question_relations.read` / `question_history.read` 补读，再决定是否建题与下一轮入口。\n"
+            "及 `research_graph.questions.page` / `question_history.read` 补读，再决定是否建题与下一轮入口。\n"
             f"{QUESTION_CONTENT_GUIDANCE}"
             f"{reuse_hint_text}"
             "不得自称接纳内容或领域语义、自建 Question/Cycle、关闭 Quest 或签发 StageCommit。"

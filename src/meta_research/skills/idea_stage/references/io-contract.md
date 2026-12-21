@@ -11,7 +11,7 @@
 ## 判断条件与材料发现
 
 沿 `rg_overview`（若裁剪或不可用则直接沿 RG 六入口）按需读取：
-- **Question / 历史研究**：`research_graph.questions.page`、`research_graph.question_history.read`、`research_graph.question_relations.read`、`research_graph.baselines.page`、`research_graph.datasets.page`、`research_graph.environments.page`、`research_graph.literature.page`。
+- **Question / 历史研究**：`research_graph.questions.page`、`research_graph.question_history.read`、`research_graph.baselines.page`、`research_graph.datasets.page`、`research_graph.environments.page`、`research_graph.literature.page`。
 - **资产与工具发现**：`research_memory.assets.page`、`research_memory.assets.lifecycle`、`advancement_engine.research_time.read`、`tools.catalog.page`、`tools.contracts.read`。
 - **人类协作与挂载材料**：`human_interaction.read`（`requests` / `guidance` / 当前 Quest `materials`）与[人类协作](../../references/human-guidance.md)。
 - **Goal 与预算**：当前 Quest 目标与持续条件尚未完整提供时调 `research_graph.quest_goal.read`（参数 `{}`）；投入与预算见[研究预算与上下文](../../references/research-guidance.md#研究预算与上下文)。

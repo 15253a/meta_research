@@ -14,7 +14,7 @@ from meta_research.migration import upgrade_database
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.paths import prepare_data_root
-from meta_research.research_content import discover_literature
+from meta_research.research_content import discover_literature, read_literature_paper
 from meta_research.semantic_mcp import (
     ROOT_AGENT_DATASET_OPERATION_IDS,
     ROOT_AGENT_LITERATURE_OPERATION_IDS,
@@ -770,7 +770,7 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         )
         assert hit["total"] == 1 and hit["next_offset"] is None
         assert hit["next_offset"] is None
-        assert [item["record_ref"] for item in hit["items"]] == ["arxiv:2601.1000"]
+        assert [item["paper_id"] for item in hit["items"]] == ["arxiv:2601.1000"]
 
         miss = discover_literature(
             graph, rm, quest_ref=quest_ref, query="totally-nonexistent-clue", limit=2
@@ -836,18 +836,23 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         )
 
         merged = discover_literature(
-            graph, rm, quest_ref=quest_ref, record_ref="doi:10.1000/Example.One"
+            graph, rm, quest_ref=quest_ref, paper_id="doi:10.1000/Example.One"
         )
         assert len(merged["items"]) == 1
         card = merged["items"][0]
-        assert set(card["question_refs"]) == {q1_ref, q2_ref}
-        assert card["deepfetch_reader"]["arguments"]["source_ref"] == "doi:10.1000/example.one"
-        assert len(card["readers"]) == 2
-        assert any(r["arguments"]["version_ref"] == pdf.version_ref for r in card["readers"])
+        assert card["paper_id"] == "doi:10.1000/example.one"
+        assert card["question_count"] == 2
+        j_detail = read_literature_paper(
+            graph, rm, quest_ref=quest_ref, paper_id="doi:10.1000/Example.One", section="judgments"
+        )["result"]
         assert any(
             j.get("reference_ref") and "Manual judgment" in j["summary"]
-            for j in card["judgments"]
+            for j in j_detail["items"]
         )
+        s_detail = read_literature_paper(
+            graph, rm, quest_ref=quest_ref, paper_id="doi:10.1000/Example.One", section="selections"
+        )["result"]
+        assert any(r["reader"]["arguments"]["version_ref"] == pdf.version_ref for r in s_detail["items"])
 
         # Verify research_graph.literature.* naming, owning_module, and RG -> Literature routing.
         expected_ids = {
@@ -867,16 +872,14 @@ def test_literature_pre_pagination_filtering_canonical_merge_and_rg_naming(
         runtime.close()
 
 
-def test_question_history_stages_creation_basis_and_multistage_typed_relations(
+def test_question_history_stages_creation_basis_and_retired_relations(
     tmp_path: Path,
 ) -> None:
-    from test_public_manual_question_lifecycle import _confirm_waived_manual_question
     from test_public_plan_stage import _finish_idea_stage
     from test_public_reasoning_stage import (
         _DeterministicReasoningSkill,
         _confirm_deepfetch_quest,
         _reasoning_runtime,
-        _tick_reasoning,
     )
 
     runtime = _reasoning_runtime(
@@ -888,77 +891,6 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
         quest_ref = str(quest["quest_ref"])
         q1_ref = str(quest["question_ref"])
         human = runtime.owners.human_collaboration
-        graph = runtime.owners.research_graph
-
-        # Spawn a second Question in the same Quest.
-        seeded = _confirm_waived_manual_question(
-            human,
-            quest_ref=quest_ref,
-            parent_question_ref=q1_ref,
-            key_prefix="q2-relation",
-        )
-        for _ in range(10):
-            manual = human.query_manual_question_creation(seeded["context_ref"])
-            if manual["status"] == "completed":
-                break
-            assert human.reconcile_once()
-        assert manual["status"] == "completed"
-        q2_ref = next(
-            item.question_ref
-            for item in graph.query_question_tree(quest_ref=quest_ref)
-            if item.question_ref != q1_ref
-        )
-
-        # Admit Idea run, record directed & symmetric relations from Idea, then finish Idea.
-        idea_run = _admit_idea_run(runtime, str(quest["cycle_ref"]))
-        idea_chan = runtime.harnesses.issue_resident_mcp_channel(
-            run_ref=idea_run.run_ref,
-            attempt_ref=idea_run.attempt_ref,
-            root_session_ref=idea_run.root_session_ref,
-            fence_ref=idea_run.fence_ref,
-            capability_binding_hash=idea_run.runtime_binding_hash,
-            root_kind="idea",
-            phase="primary",
-            subject_policy="operation_tree",
-            operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"],
-        )
-
-        high_q, low_q = sorted((q1_ref, q2_ref), reverse=True)
-        directed = _mcp_call(
-            runtime,
-            idea_chan,
-            "research_graph.question_relations.record",
-            effect_id="idea-directed-rel",
-            left_question_ref=high_q,
-            right_question_ref=low_q,
-            kind="depends_on",
-            notes="Directed prerequisite recorded during Idea.",
-        )
-        assert not directed.get("isError"), directed
-        dir_rel = directed["structuredContent"]
-        assert dir_rel["kind"] == "depends_on"
-        assert (dir_rel["left_question_ref"], dir_rel["right_question_ref"]) == (
-            high_q,
-            low_q,
-        )
-
-        sym = _mcp_call(
-            runtime,
-            idea_chan,
-            "research_graph.question_relations.record",
-            effect_id="idea-sym-rel",
-            left_question_ref=high_q,
-            right_question_ref=low_q,
-            kind="overlaps",
-            notes="Symmetric overlap recorded during Idea.",
-        )
-        assert not sym.get("isError"), sym
-        sym_rel = sym["structuredContent"]
-        assert sym_rel["kind"] == "overlaps"
-        assert (sym_rel["left_question_ref"], sym_rel["right_question_ref"]) == (
-            low_q,
-            high_q,
-        )
 
         # Finish Idea stage (NoViableCandidate), BEFORE Reasoning runs.
         _finish_idea_stage(runtime)
@@ -971,22 +903,7 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
         comp_other, _ = _companion_channel(
             runtime, quest_ref=other_quest_ref, run_ref="comp-cross-cb"
         )
-        denied_comp = _mcp_call(
-            runtime,
-            comp_other,
-            "research_graph.question_relations.record",
-            effect_id="comp-try",
-            left_question_ref=q1_ref,
-            right_question_ref=q2_ref,
-            notes="Should fail",
-        )
-        assert denied_comp.get("isError")
-        assert (
-            denied_comp["structuredContent"]["details"]["reason"]
-            == "not_granted"
-        )
-
-        # Companion cross-Quest reads: questions.page, question_history.read, creation_basis.read.
+        # Companion cross-Quest reads: questions.page, question_history.read (L2/L3), creation_basis.read.
         q_page = _mcp_call(
             runtime,
             comp_other,
@@ -1001,7 +918,7 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
         expected_cb = creation_bases.reference(
             creation_bases.for_question(q1_ref, quest_ref)
         )
-        assert q1_card["relation_count"] == 2
+        assert "relation_count" not in q1_card
         assert q1_card["creation_basis"]["basis_ref"] == expected_cb["basis_ref"]
 
         hist = _mcp_call(
@@ -1024,7 +941,7 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
         )
         assert not cb_op_read.get("isError"), cb_op_read
 
-        # Web UI /api/v1/research-library/questions shows Idea stage BEFORE Reasoning + creation_basis + relations.
+        # Web UI /api/v1/research-library/questions shows L2 cycles + creation_basis; view=relations is retired.
         client = _web_client(runtime)
         web_hist = client.get(
             "/api/v1/research-library/questions",
@@ -1032,16 +949,13 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
         )
         assert web_hist.status_code == 200, web_hist.text
         wh = web_hist.json()
-        assert any(
-            item["stage"] == "idea" and item["disposition"] == "completed"
-            for item in wh["items"]
-        )
         assert wh["creation_basis_reader"]["arguments"]["source_ref"] == expected_cb["basis_ref"]
-        idea_item = next(item for item in wh["items"] if item["stage"] == "idea")
+        assert any(s["stage"] == "idea" and s["disposition"] == "completed" for s in wh["items"])
+        idea_stage = next(s for s in wh["items"] if s["stage"] == "idea")
         assert (
             client.get(
                 "/api/v1/research-content",
-                params={"quest_ref": quest_ref, **idea_item["reader"]["arguments"]},
+                params={"quest_ref": quest_ref, **idea_stage["reader"]["arguments"]},
             ).status_code
             == 200
         )
@@ -1050,198 +964,15 @@ def test_question_history_stages_creation_basis_and_multistage_typed_relations(
             params={"quest_ref": quest_ref, **wh["creation_basis_reader"]["arguments"]},
         )
         assert cb_web.status_code == 200, cb_web.text
-
-        # Advance Reasoning into an admitted run and confirm Reasoning can also record relations.
-        _tick_reasoning(runtime)
-        cur_reason = _tick_reasoning(runtime)
-        reason_run = runtime.owners.agent_runtime.query_reasoning_stage_run(
-            cur_reason["stage_run_request"]["request_ref"]
-        )
-        assert reason_run is not None
-        reason_chan = runtime.harnesses.issue_resident_mcp_channel(
-            run_ref=reason_run.run_ref,
-            attempt_ref=reason_run.attempt_ref,
-            root_session_ref=reason_run.root_session_ref,
-            fence_ref=reason_run.fence_ref,
-            capability_binding_hash=reason_run.runtime_binding_hash,
-            root_kind="reasoning",
-            phase="primary",
-            subject_policy="operation_tree",
-            operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS["reasoning"],
-        )
-        reason_rel = _mcp_call(
-            runtime,
-            reason_chan,
-            "research_graph.question_relations.record",
-            effect_id="reasoning-rel",
-            left_question_ref=q1_ref,
-            right_question_ref=q2_ref,
-            kind="supersedes",
-            notes="Reasoning stage supersedes relation.",
-        )
-        assert not reason_rel.get("isError"), reason_rel
-
-        web_rels = client.get(
-            "/api/v1/research-library/questions",
-            params={"quest_ref": quest_ref, "question_ref": q1_ref, "view": "relations"},
-        )
-        assert web_rels.status_code == 200, web_rels.text
-        assert {item["relation_kind"] for item in web_rels.json()["items"]} == {
-            "depends_on",
-            "overlaps",
-            "supersedes",
-        }
-
-        # Direct SQL tampering of relation_kind on non-related row triggers integrity error.
-        with runtime._database.write() as connection:
-            connection.execute(
-                text(
-                    "UPDATE rg_question_relations SET relation_kind='refines' WHERE relation_ref=:ref"
-                ),
-                {"ref": dir_rel["relation_ref"]},
-            )
-        with pytest.raises(OwnerConflict, match="question_relation_content_invalid"):
-            graph.query_question_relations(quest_ref=quest_ref)
     finally:
         runtime.close()
 
 
-def test_question_relation_writers_include_plan_bundle_and_reasoning_not_target(
-    tmp_path: Path,
-) -> None:
-    from test_public_bundle_stage import _bundle_runtime, _finish_idea_stage
-    from test_public_manual_question_lifecycle import _confirm_waived_manual_question
-    from test_public_plan_stage import _confirm_direct_quest
-    from test_root_workspace import _bundle_context
-
-    runtime = _bundle_runtime(tmp_path / "rel-stages")
-    try:
-        quest = _confirm_direct_quest(runtime)
-        quest_ref = str(quest["quest_ref"])
-        q1_ref = str(quest["question_ref"])
-        human = runtime.owners.human_collaboration
-        graph = runtime.owners.research_graph
-
-        seeded = _confirm_waived_manual_question(
-            human, quest_ref=quest_ref, parent_question_ref=q1_ref, key_prefix="q2-stages"
-        )
-        for _ in range(10):
-            m = human.query_manual_question_creation(seeded["context_ref"])
-            if m["status"] == "completed":
-                break
-            assert human.reconcile_once()
-        q2_ref = next(
-            item.question_ref
-            for item in graph.query_question_tree(quest_ref=quest_ref)
-            if item.question_ref != q1_ref
-        )
-
-        # Finish Idea -> enter Plan -> admit Plan run.
-        _finish_idea_stage(runtime)
-        assert runtime.plan_stage.process_once()
-        assert runtime.plan_stage.process_once()
-        plan_cur = runtime.plan_stage.query_current()
-        plan_run = runtime.owners.agent_runtime.query_plan_stage_run(
-            plan_cur["stage_run_request"]["request_ref"]
-        )
-        assert plan_run is not None
-        plan_chan = runtime.harnesses.issue_resident_mcp_channel(
-            run_ref=plan_run.run_ref,
-            attempt_ref=plan_run.attempt_ref,
-            root_session_ref=plan_run.root_session_ref,
-            fence_ref=plan_run.fence_ref,
-            capability_binding_hash=plan_run.runtime_binding_hash,
-            root_kind="plan",
-            phase="primary",
-            subject_policy="operation_tree",
-            operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS["plan"],
-        )
-        plan_rel = _mcp_call(
-            runtime,
-            plan_chan,
-            "research_graph.question_relations.record",
-            effect_id="plan-rel",
-            left_question_ref=q2_ref,
-            right_question_ref=q1_ref,
-            kind="subquestion_of",
-            notes="Plan subquestion relation.",
-        )
-        assert not plan_rel.get("isError"), plan_rel
-        assert plan_rel["structuredContent"]["kind"] == "subquestion_of"
-
-        # Complete Plan -> enter Bundle -> admit Bundle run.
-        for _ in range(12):
-            if runtime.plan_stage.query_current()["stage_commit"] is not None:
-                break
-            assert runtime.plan_stage.process_once()
-        assert runtime.plan_stage.query_current()["stage_commit"] is not None
-        assert runtime.bundle_stage.process_once()
-        assert runtime.bundle_stage.process_once()
-        bundle_ctx = _bundle_context(runtime)
-        bundle_chan = runtime.harnesses.issue_resident_mcp_channel(
-            run_ref=bundle_ctx.run_ref,
-            attempt_ref=bundle_ctx.attempt_ref,
-            root_session_ref=bundle_ctx.root_session_ref,
-            fence_ref=bundle_ctx.fence_ref,
-            capability_binding_hash=bundle_ctx.capability_binding_hash,
-            root_kind="bundle",
-            phase="dispatch",
-            subject_policy="operation_tree",
-            operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS["bundle"],
-        )
-        bundle_rel = _mcp_call(
-            runtime,
-            bundle_chan,
-            "research_graph.question_relations.record",
-            effect_id="bundle-rel",
-            left_question_ref=q1_ref,
-            right_question_ref=q2_ref,
-            kind="refines",
-            notes="Bundle relation.",
-        )
-        assert not bundle_rel.get("isError"), bundle_rel
-        assert bundle_rel["structuredContent"]["kind"] == "refines"
-
-        assert _ROLE_ONLY_OPERATION_OWNERS["research_graph.question_relations.record"] == frozenset(
-            {"idea", "plan", "bundle", "reasoning"}
-        )
-        target_chan, _ = runtime.harnesses._gateway.issue_channel(
-            run_ref="target-rel-denied",
-            attempt_ref="a1",
-            root_session_ref="s1",
-            fence_ref="f1",
-            capability_binding_hash="t" * 64,
-            root_kind="target",
-            phase="execution",
-            operation_ids=ROOT_AGENT_SEMANTIC_OPERATION_IDS["target"],
-        )
-        denied_target = _gateway_call(
-            runtime.harnesses._gateway,
-            target_chan,
-            "research_graph.question_relations.record",
-            effect_id="target-rel",
-            left_question_ref=q1_ref,
-            right_question_ref=q2_ref,
-            notes="Target must not write question relations",
-        )
-        assert denied_target.get("isError")
-        assert (
-            denied_target["structuredContent"]["details"]["reason"]
-            == "not_granted"
-        )
-        with pytest.raises(OwnerConflict, match="question_relation_source_invalid"):
-            graph.record_question_relation(
-                quest_ref=quest_ref,
-                source_run_ref=bundle_ctx.run_ref,
-                effect_id="wrong-stage",
-                left_question_ref=q1_ref,
-                right_question_ref=q2_ref,
-                notes="Source stage mismatch",
-                kind="related",
-                source_stage="target",
-            )
-    finally:
-        runtime.close()
+def test_question_relations_are_retired_across_all_roles() -> None:
+    assert "research_graph.question_relations.record" not in _ROLE_ONLY_OPERATION_OWNERS
+    for role, ops in ROOT_AGENT_SEMANTIC_OPERATION_IDS.items():
+        assert "research_graph.question_relations.read" not in ops, role
+        assert "research_graph.question_relations.record" not in ops, role
 
 
 def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
@@ -1362,7 +1093,7 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
             "human_interaction.read",
             entry_kind="treatments",
             constraint_ref=guide["constraint_ref"],
-            version_ref=canonical_hash(guide["guidance"]),
+            revision=guide["revision"],
             limit=1,
         )
         assert not tr_p1.get("isError"), tr_p1
@@ -1387,17 +1118,22 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
             for item in _completion_handoff(workspace, evidence).artifacts
             if item.role == "checkpoint"
         ]
-        doc["formal_runs"] = [
+        base_metrics = doc["runs"][0]["evaluations"][0]["metrics"]
+        doc["runs"] = [
             {
                 "run_key": "web-run-1",
+                "status": "executed",
+                "summary": "Web run 1",
                 "checkpoint_paths": checkpoints,
                 "artifact_paths": ["logs/train.log"],
                 "evaluations": [
-                    {"attempt_key": "eval-a1", "metrics": doc["metrics"]}
+                    {"status": "executed", "summary": "eval-a1", "metrics": base_metrics}
                 ],
             },
             {
                 "run_key": "web-run-2",
+                "status": "executed",
+                "summary": "Web run 2",
                 "checkpoint_paths": checkpoints,
                 "artifact_paths": ["logs/train.log"],
                 "evaluations": [],
@@ -1431,15 +1167,12 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
                 "quest_ref": quest_ref,
                 "baseline_ref": baseline_ref,
                 "variant_ref": variant_ref,
+                "section": "variants",
                 "limit": 1,
             },
         )
         assert variant_page.status_code == 200, variant_page.text
-        v_item = variant_page.json()["items"][0]
-        assert len(v_item["runs"]) == 1
-        assert v_item["runs_next_offset"] == 1
-        assert len(v_item["evaluations"]) == 1
-        assert v_item["evaluations_next_offset"] == 1
+        assert variant_page.json()["items"][0]["variant_ref"] == variant_ref
 
         run_p1 = client.get(
             "/api/v1/research-library/baselines",
@@ -1447,7 +1180,7 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
                 "quest_ref": quest_ref,
                 "baseline_ref": baseline_ref,
                 "variant_ref": variant_ref,
-                "relation": "runs",
+                "section": "runs",
                 "limit": 1,
                 "offset": 0,
             },
@@ -1458,7 +1191,7 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
                 "quest_ref": quest_ref,
                 "baseline_ref": baseline_ref,
                 "variant_ref": variant_ref,
-                "relation": "runs",
+                "section": "runs",
                 "limit": 1,
                 "offset": run_p1["next_offset"],
                 "query_revision": run_p1["query_revision"],
@@ -1473,7 +1206,7 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
                 "quest_ref": quest_ref,
                 "baseline_ref": baseline_ref,
                 "variant_ref": variant_ref,
-                "relation": "evaluations",
+                "section": "evaluations",
                 "limit": 1,
                 "offset": 0,
             },
@@ -1484,7 +1217,7 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
                 "quest_ref": quest_ref,
                 "baseline_ref": baseline_ref,
                 "variant_ref": variant_ref,
-                "relation": "evaluations",
+                "section": "evaluations",
                 "limit": 1,
                 "offset": ev_p1["next_offset"],
                 "query_revision": ev_p1["query_revision"],
@@ -1495,7 +1228,7 @@ def test_human_response_search_focused_paging_tools_and_baseline_web_fixes(
 
         formal = client.get(
             "/api/v1/research-formal",
-            params={"quest_ref": quest_ref, "ref": v_item["runs"][0]["variant_run_ref"]},
+            params={"quest_ref": quest_ref, "ref": run_p1["items"][0]["variant_run_ref"]},
         )
         assert formal.status_code == 200, formal.text
         f_data = formal.json()

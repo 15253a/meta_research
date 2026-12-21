@@ -18,7 +18,7 @@ def test_question_entry_paginates_and_keeps_pruned_questions_readable(tmp_path):
  from test_public_manual_question_lifecycle import _confirm_waived_manual_question
  from test_public_advancement_runtime_control import _confirmed_control,_execute_control
  from test_dataset_effect_scope_recovery import _scope
- from meta_research.question_relations import question_history_operations
+ from meta_research.historical_research import question_history_operations
  from meta_research.semantic_mcp import SemanticMcpGateway
  r=_runtime(tmp_path/"pruned")
  try:

@@ -385,30 +385,23 @@ def test_f5a_rg_overview_and_literature_page_expose_snapshot_short_cards_without
         assert "literature_snapshot_summary" not in plan_view
         assert "target_result_summaries" not in plan_view
 
-        # rg_overview.literature carries bounded snapshot short pointer + exact reader.
+        # rg_overview.literature carries pure-SQL snapshot_count & paper_count (no embedded pointers).
         overview = build_rg_overview(
             rg, rm, quest_ref=quest["quest_ref"], current_question_ref=quest["question_ref"]
         )
         assert overview is not None
         assert len(canonical_json(overview).encode("utf-8")) <= RG_OVERVIEW_MAX_BYTES
         lit_overview = overview["literature"]
-        assert "snapshots" in lit_overview and len(lit_overview["snapshots"]) >= 1
-        snap_ptr = lit_overview["snapshots"][0]
-        snap_ref = snap_ptr["snapshot_ref"]
-        assert snap_ref.startswith("literature_snapshot_")
-        assert snap_ptr["paper_count"] >= 1
-        assert snap_ptr["reader"] == {
-            "operation_id": "research_memory.content.read",
-            "arguments": {"source_ref": snap_ref, "version_ref": snap_ref},
-        }
-        assert len(snap_ptr["one_line"]) <= 120
+        assert lit_overview["snapshot_count"] >= 1
+        assert lit_overview["paper_count"] >= 1
 
-        # research_graph.literature.page(query="") exposes BOTH paginated items AND bounded snapshot short cards.
-        page = discover_literature(rg, rm, quest_ref=quest["quest_ref"], query="", limit=2)
-        assert len(page["items"]) <= 2
-        assert "snapshots" in page and len(page["snapshots"]) >= 1
-        snap_card = page["snapshots"][0]
-        assert snap_card["snapshot_ref"] == snap_ref
+        # research_graph.literature.page(entry_kind="snapshots") exposes paginated LiteratureSnapshot cards.
+        snap_page = discover_literature(rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="", limit=2)
+        assert len(snap_page["items"]) >= 1
+        snap_card = snap_page["items"][0]
+        snap_ref = snap_card["snapshot_ref"]
+        assert snap_ref.startswith("literature_snapshot_")
+        assert snap_card["paper_count"] >= 1
         assert snap_card["kind"] == "LiteratureSnapshot"
         assert snap_card["reader"] == {
             "operation_id": "research_memory.content.read",
@@ -429,20 +422,19 @@ def test_f5a_rg_overview_and_literature_page_expose_snapshot_short_cards_without
         assert read_res["selected_evidence_binding"]["source_kind"] == "LiteratureSnapshot"
         assert read_res["selected_evidence_binding"]["evidence_ref"] == snap_ref
 
-        # Non-matching keyword query filters both items and snapshots cleanly.
+        # Non-matching keyword query filters cleanly.
         empty_page = discover_literature(
-            rg, rm, quest_ref=quest["quest_ref"], query="definitely_nonexistent_xyz_999"
+            rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="definitely_nonexistent_xyz_999"
         )
         assert empty_page["items"] == []
-        assert empty_page["snapshots"] == []
         assert empty_page["total"] == 0 and "result_state" not in empty_page
 
         # Foreign Quest cannot see this Quest's LiteratureSnapshot on either shelf.
         foreign_overview = build_rg_overview(rg, rm, quest_ref="quest_foreign_isolated")
         assert foreign_overview is not None
-        assert not foreign_overview["literature"].get("snapshots")
-        foreign_page = discover_literature(rg, rm, quest_ref="quest_foreign_isolated", query="")
-        assert foreign_page["snapshots"] == []
+        assert foreign_overview["literature"]["snapshot_count"] == 0
+        foreign_page = discover_literature(rg, rm, quest_ref="quest_foreign_isolated", entry_kind="snapshots", query="")
+        assert foreign_page["items"] == []
     finally:
         runtime.close()
 
@@ -469,8 +461,8 @@ def test_f5b_plan_discovers_and_binds_snapshot_from_literature_page_with_empty_c
             rg = self.runtime.owners.research_graph
             rm = self.runtime.owners.research_memory
             quest_ref = request.context_pack["accepted_question_binding"]["quest_ref"]
-            page = discover_literature(rg, rm, quest_ref=quest_ref, query="")
-            snap_card = page["snapshots"][0]
+            page = discover_literature(rg, rm, quest_ref=quest_ref, entry_kind="snapshots", query="")
+            snap_card = page["items"][0]
             read_res = read_content(rg, rm, quest_ref=quest_ref, **snap_card["reader"]["arguments"])
             self.selected_evidence_bindings = [read_res["selected_evidence_binding"]]
             doc = super()._document(request)
@@ -1155,28 +1147,26 @@ def test_p0_3_p1_11_literature_shelf_tampered_revision_blocked_and_snapshot_pagi
         rg = runtime.owners.research_graph
         rm = runtime.owners.research_memory
 
-        # P1-11: Snapshot-only match yields result_state='matches' even when items==[],
-        # and snapshot_offset paginates cleanly with query_revision.
-        page0 = discover_literature(rg, rm, quest_ref=quest["quest_ref"], query="", limit=5)
-        assert len(page0["snapshots"]) >= 1
-        snap_only = discover_literature(rg, rm, quest_ref=quest["quest_ref"], query="LiteratureSnapshot", limit=5)
-        assert snap_only["items"] == []
-        assert len(snap_only["snapshots"]) == 1
+        # P1-11: entry_kind="snapshots" paginates cleanly with offset + query_revision.
+        page0 = discover_literature(rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="", limit=5)
+        assert len(page0["items"]) >= 1
+        snap_only = discover_literature(rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="LiteratureSnapshot", limit=5)
+        assert len(snap_only["items"]) == 1
         assert "result_state" not in snap_only
         page_after = discover_literature(
             rg,
             rm,
             quest_ref=quest["quest_ref"],
+            entry_kind="snapshots",
             query="",
             limit=5,
-            snapshot_offset=len(page0["snapshots"]),
+            offset=len(page0["items"]),
             query_revision=page0["query_revision"],
         )
-        assert page_after["snapshots"] == []
-        assert page_after["snapshots_next_offset"] is None
+        assert page_after["items"] == []
+        assert page_after["next_offset"] is None
 
         # P0-3: Tampering rm_question_literature_revisions.receipt_hash MUST hide quest_ref IS NULL snapshot
-        # (overview hides it, query_quest_literature_snapshot_cards returns [], discover_literature rejects tamper).
         from meta_research.owners.common import OwnerConflict
         from meta_research.research_content import query_quest_literature_snapshot_cards
 
@@ -1186,11 +1176,6 @@ def test_p0_3_p1_11_literature_shelf_tampered_revision_blocked_and_snapshot_pagi
                 {"bad": "0" * 64},
             )
             conn.execute(text("UPDATE rm_literature_snapshots SET quest_ref = NULL"))
-        tampered_overview = build_rg_overview(
-            rg, rm, quest_ref=quest["quest_ref"], current_question_ref=quest["question_ref"]
-        )
-        assert tampered_overview is not None
-        assert not tampered_overview["literature"].get("snapshots")
         with runtime._database.read() as conn:
             cards, total, next_off, _revs = query_quest_literature_snapshot_cards(
                 conn, rm, quest_ref=quest["quest_ref"], limit=5

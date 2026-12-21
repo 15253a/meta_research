@@ -21,8 +21,8 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 
 | 边界 | 精确范围（以实时工具目录为准，与 Plan 对称；Bundle/Reasoning 另含候选转正） |
 | :--- | :--- |
-| **可读** | RG 六入口：`research_graph.{questions.page,question_history.read,question_relations.read,baselines.page,baselines.read,target_formal_results.read,formal_results.read,datasets.page,datasets.read,environments.page,environments.read,literature.page,literature.read,quest_goal.read}`、`human_interaction.read`、`research_memory.{stage_context.read,research_notes.read,creation_basis.read,content.read,assets.page,assets.lifecycle}`、`human_guidance.read`、`advancement_engine.research_time.read`、`tools.{catalog.page,contracts.read}`、`effects.reconcile`、挂载只读目录与 3 轮窗口工作区。 |
-| **可写** | RG 资源写口（`research_graph.{datasets,environments,literature}.{register,reference}`）、`research_graph.{question_relations.record,quest_goal.evolve}`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
+| **可读** | RG 六入口：`research_graph.{questions.page,question_history.read,baselines.page,baselines.read,target_formal_results.read,formal_results.read,datasets.page,datasets.read,environments.page,environments.read,literature.page,literature.read,quest_goal.read}`、`human_interaction.read`、`research_memory.{stage_context.read,research_notes.read,creation_basis.read,content.read,assets.page,assets.lifecycle}`、`human_guidance.read`、`advancement_engine.research_time.read`、`tools.{catalog.page,contracts.read}`、`effects.reconcile`、挂载只读目录与 3 轮窗口工作区。 |
+| **可写** | RG 资源写口（`research_graph.{datasets,environments,literature}.{register,reference}`）、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁创建 Question、Plan、Run、正式 selected Idea 或 StageCommit；严禁调外部写作模型/立项复制接口；严禁改写挂载原件、读写内部库，或以故障冒充 `NoViableCandidate`。 |
 
 除 MCP 业务工具外，可按需使用 Codex 原生 Shell、脚本/文件工具与联网（`web_search`），同时遵守只读原件不可修改与本角色写权边界。

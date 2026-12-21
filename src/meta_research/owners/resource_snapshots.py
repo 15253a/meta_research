@@ -128,3 +128,220 @@ def public_reference_record(
             source_quest_ref,
         )
     return out
+
+
+def batch_snapshot_topology_counts(
+    connection: Any,
+    *,
+    kind: str,
+    refs: list[str],
+    quest_ref: str | None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Compute Quest-scoped (derived_count_by_ref, reference_count_by_ref) in exactly 2 batch GROUP BY SQL queries."""
+    from sqlalchemy import text
+    from meta_research.owners.common import canonical_json
+
+    if not refs:
+        return {}, {}
+    if kind == "dataset":
+        entity_table, ref_table, lineage_table = "rg_datasets", "rg_dataset_references", "rg_dataset_lineage"
+        ref_col, src_col, drv_col = "dataset_ref", "source_dataset_ref", "derived_dataset_ref"
+    else:
+        entity_table, ref_table, lineage_table = "rg_environments", "rg_environment_references", "rg_environment_lineage"
+        ref_col, src_col, drv_col = "environment_ref", "source_environment_ref", "derived_environment_ref"
+    refs_json = canonical_json(sorted(set(refs)))
+    if quest_ref is not None:
+        derived_rows = connection.execute(
+            text(
+                f"SELECT l.{src_col} AS src_ref, COUNT(*) AS cnt "
+                f"FROM {lineage_table} l "
+                f"JOIN {entity_table} e ON e.{ref_col} = l.{drv_col} "
+                f"WHERE l.{src_col} IN (SELECT value FROM json_each(:refs)) "
+                f"AND (e.origin_quest_ref = :quest OR EXISTS ("
+                f"  SELECT 1 FROM {ref_table} r JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
+                f"  WHERE r.{ref_col} = e.{ref_col} AND q.quest_ref = :quest"
+                f")) GROUP BY l.{src_col}"
+            ),
+            {"refs": refs_json, "quest": quest_ref},
+        ).all()
+        reference_rows = connection.execute(
+            text(
+                f"SELECT r.{ref_col} AS ent_ref, COUNT(*) AS cnt "
+                f"FROM {ref_table} r "
+                f"JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
+                f"WHERE r.{ref_col} IN (SELECT value FROM json_each(:refs)) "
+                f"AND q.quest_ref = :quest GROUP BY r.{ref_col}"
+            ),
+            {"refs": refs_json, "quest": quest_ref},
+        ).all()
+    else:
+        derived_rows = connection.execute(
+            text(
+                f"SELECT {src_col} AS src_ref, COUNT(*) AS cnt FROM {lineage_table} "
+                f"WHERE {src_col} IN (SELECT value FROM json_each(:refs)) GROUP BY {src_col}"
+            ),
+            {"refs": refs_json},
+        ).all()
+        reference_rows = connection.execute(
+            text(
+                f"SELECT {ref_col} AS ent_ref, COUNT(*) AS cnt FROM {ref_table} "
+                f"WHERE {ref_col} IN (SELECT value FROM json_each(:refs)) GROUP BY {ref_col}"
+            ),
+            {"refs": refs_json},
+        ).all()
+    derived_map = {str(r.src_ref): int(r.cnt or 0) for r in derived_rows}
+    reference_map = {str(r.ent_ref): int(r.cnt or 0) for r in reference_rows}
+    return derived_map, reference_map
+
+
+def read_snapshot_drawer_view(
+    graph: Any,
+    *,
+    kind: str,
+    ref: str,
+    quest_ref: str,
+    section: str = "selections",
+    offset: int = 0,
+    limit: int = 20,
+    query_revision: str | None = None,
+    source_quest_ref: str | None = None,
+) -> dict[str, object] | None:
+    """Shared symmetric 3-drawer .read projection (selections | references | derived) for Dataset & Environment."""
+    from sqlalchemy import text
+    from meta_research.evidence_resolution import resolve_quest_evidence_ref
+    from meta_research.owners.common import OwnerConflict
+    from meta_research.research_pagination import bind_page, carry_source_quest_ref, page_envelope
+
+    if section not in {"selections", "references", "derived"}:
+        raise OwnerConflict("research_library_page_invalid")
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
+        raise OwnerConflict("research_library_page_invalid")
+
+    if kind == "dataset":
+        ref_key, source_refs_key, read_op = "dataset_ref", "source_dataset_refs", "research_graph.datasets.read"
+        entity_table, ref_table, lineage_table = "rg_datasets", "rg_dataset_references", "rg_dataset_lineage"
+        ref_pk, src_col, drv_col = "dataset_reference_ref", "source_dataset_ref", "derived_dataset_ref"
+        query_fn = graph.query_dataset
+        record_fn = graph._dataset_record
+    else:
+        ref_key, source_refs_key, read_op = "environment_ref", "source_environment_refs", "research_graph.environments.read"
+        entity_table, ref_table, lineage_table = "rg_environments", "rg_environment_references", "rg_environment_lineage"
+        ref_pk, src_col, drv_col = "environment_reference_ref", "source_environment_ref", "derived_environment_ref"
+        query_fn = graph.query_environment
+        record_fn = graph._environment_record
+
+    with graph._database.read_snapshot() as connection:
+        record = query_fn(ref, quest_ref=quest_ref)
+        if record is None:
+            return None
+        # Count raw declared parent refs BEFORE visibility filtering (honest source_count).
+        raw_parent_count = int(record.get("source_count") or 0)
+        visible_sources = _carry_lineage_list(record.get("sources") or [], source_quest_ref)
+
+        sel_items = public_selection_readers(record, source_quest_ref=source_quest_ref)
+        ref_rows = connection.execute(
+            text(
+                f"SELECT r.* FROM {ref_table} r "
+                f"JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
+                f"WHERE r.{ref_key} = :ref AND q.quest_ref = :quest "
+                f"ORDER BY r.accepted_at ASC, r.{ref_pk} ASC"
+            ),
+            {"ref": ref, "quest": quest_ref},
+        ).all()
+        drv_rows = connection.execute(
+            text(
+                f"SELECT e.* FROM {lineage_table} l "
+                f"JOIN {entity_table} e ON e.{ref_key} = l.{drv_col} "
+                f"WHERE l.{src_col} = :ref "
+                f"AND (e.origin_quest_ref = :quest OR EXISTS ("
+                f"  SELECT 1 FROM {ref_table} r JOIN rg_question_lifecycle q ON q.question_ref = r.question_ref "
+                f"  WHERE r.{ref_key} = e.{ref_key} AND q.quest_ref = :quest"
+                f")) ORDER BY e.accepted_at ASC, e.{ref_key} ASC"
+            ),
+            {"ref": ref, "quest": quest_ref},
+        ).all()
+
+        rev_parts: list[object] = [
+            ["sel", len(sel_items)],
+            *[["ref", str(r._mapping[ref_pk]), str(r.payload_hash)] for r in ref_rows],
+            *[["drv", str(r._mapping[ref_key]), str(r.payload_hash)] for r in drv_rows],
+        ]
+        token = bind_page(
+            {"entry": f"{kind}_read", "quest_ref": quest_ref, ref_key: ref, "section": section},
+            rev_parts,
+            offset=offset,
+            query_revision=query_revision,
+        )
+
+        counts = {
+            "selections": len(sel_items),
+            "references": len(ref_rows),
+            "derived": len(drv_rows),
+        }
+        if section == "selections":
+            total = len(sel_items)
+            page_items = sel_items[offset : offset + limit]
+        elif section == "references":
+            total = len(ref_rows)
+            page_items = []
+            for r in ref_rows[offset : offset + limit]:
+                rec = record_fn("reference", r)
+                pub = public_reference_record(rec, kind=kind, source_quest_ref=source_quest_ref)
+                res_ref = pub.get("research_ref")
+                fallback_reader = canonical_reader(
+                    "research_graph.question_history.read",
+                    {"question_ref": str(pub.get("question_ref") or "")},
+                    source_quest_ref=source_quest_ref,
+                )
+                if isinstance(res_ref, str) and res_ref.strip():
+                    try:
+                        resolved = resolve_quest_evidence_ref(
+                            quest_ref,
+                            res_ref.strip(),
+                            research_graph=graph,
+                        )
+                        pub["reader"] = resolved.reader if resolved is not None else fallback_reader
+                    except (ContractViolation, OwnerConflict):
+                        pub["reader"] = fallback_reader
+                else:
+                    pub["reader"] = fallback_reader
+                page_items.append(pub)
+        else:
+            total = len(drv_rows)
+            page_items = []
+            for r in drv_rows[offset : offset + limit]:
+                rec = record_fn("register", r)
+                page_items.append(
+                    lineage_summary(rec, ref_key=ref_key, read_operation_id=read_op)
+                )
+
+        next_offset = offset + len(page_items) if page_items and offset + len(page_items) < total else None
+        header_skip = _PRIVATE_FIELDS | {
+            "selections",
+            "selection_readers",
+            "derived",
+            "derived_count",
+            "reference_count",
+            source_refs_key,
+            "sources",
+            "source_count",
+        }
+        header = {k: v for k, v in record.items() if k not in header_skip}
+        header[source_refs_key] = [str(s["ref"]) for s in visible_sources]
+        header["source_count"] = raw_parent_count
+        header["sources"] = visible_sources
+        header["counts"] = counts
+        header["section"] = section
+        header["reader"] = canonical_reader(read_op, {ref_key: ref}, source_quest_ref=source_quest_ref)
+        result = {
+            **header,
+            **page_envelope(
+                items=page_items,
+                total=total,
+                offset=offset,
+                limit=limit,
+                next_offset=next_offset,
+                query_revision=token,
+            ),
+        }
+        return carry_source_quest_ref(result, source_quest_ref)

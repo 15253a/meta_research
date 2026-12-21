@@ -811,20 +811,15 @@ def test_a5_mounted_materials_stable_m1_m2_chronological_and_hidden_stability(tm
             m3 = resolve_quest_material_ref(conn, quest_ref, "M3", require_visible=True)
             assert m3 is not None and m3.reference_ref == ref3
 
-            # rg_overview materials pointers expose M2/M3 (NOT raw material:<64hex>!)
+            # rg_overview human_interaction counts ONLY visible ready materials (M2/M3 = 2, hidden M1 excluded)
             ov = build_rg_overview(
                 research_graph=runtime.owners.research_graph,
                 research_memory=runtime.owners.research_memory,
                 human_collaboration=runtime.owners.human_collaboration,
                 quest_ref=quest_ref,
             )
-        pointers = ov["materials"]["pointers"]
-        assert pointers
-        for ptr in pointers:
-            assert re.fullmatch(r"M[1-9]\d*", str(ptr["ref"])), ptr
-            assert not str(ptr["ref"]).startswith("material:")
-            assert ptr["reader"]["operation_id"] == "human_interaction.read"
-            assert ptr["reader"]["arguments"]["reference_ref"] == ptr["ref"]
+        assert ov["human_interaction"]["materials"] == 2
+        assert ov["human_interaction"]["next_reader"]["operation_id"] == "human_interaction.read"
     finally:
         client.close()
         runtime.close()
@@ -963,7 +958,7 @@ def test_b1_resolve_quest_evidence_ref_all_categories_and_anti_oracle(tmp_path: 
             quest_a, lit_reg["ref"], research_graph=graph, research_memory=memory, human_collaboration=human
         )
         assert res_lit.entity_kind == "literature"
-        assert res_lit.reader == {"operation_id": "research_graph.literature.read", "arguments": {"literature_ref": lit_reg["ref"]}}
+        assert res_lit.reader == {"operation_id": "research_graph.literature.read", "arguments": {"paper_id": "doi:10.1000/test-paper"}}
 
         res_lit_ref = resolve_quest_evidence_ref(
             quest_a, lit_ref_rec["ref"], research_graph=graph, research_memory=memory, human_collaboration=human
@@ -971,7 +966,7 @@ def test_b1_resolve_quest_evidence_ref_all_categories_and_anti_oracle(tmp_path: 
         assert res_lit_ref.entity_kind == "literature_reference"
         assert res_lit_ref.reader == {
             "operation_id": "research_graph.literature.read",
-            "arguments": {"literature_ref": lit_ref_rec["ref"]},
+            "arguments": {"paper_id": "doi:10.1000/test-paper"},
         }
 
         # Clean paper_id (case-insensitive DOI)

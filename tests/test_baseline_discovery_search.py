@@ -82,10 +82,13 @@ def test_method_recipe_and_bound_evaluation_text_find_the_parent_baseline(runtim
         assert page["next_offset"] is None
         assert page["selection_required"] is True
         assert page["automatic_merge"] is False
-    selected = graph.query_baseline_variants(baseline, variant_ref=variant, quest_ref=quest.quest_ref)
+    selected = graph.query_baseline_relations(baseline, section="variants", variant_ref=variant, quest_ref=quest.quest_ref)
     assert selected["items"][0]["recipe"]["description"] == "Recipe-only-token"
-    assert selected["items"][0]["evaluations"][0]["protocol"] == {
-        "description": "Evaluation-only-token"}
+    evals = graph.query_baseline_relations(baseline, section="evaluations", variant_ref=variant, quest_ref=quest.quest_ref)
+    eval_detail = graph.query_baseline_relations(
+        baseline, section="evaluations", evaluation_ref=evals["items"][0]["evaluation_ref"], quest_ref=quest.quest_ref
+    )
+    assert eval_detail["items"][0]["protocol"] == {"description": "Evaluation-only-token"}
     assert _refs(graph.query_baselines(query="recipe-only-token evaluation-only-token",
                                       quest_ref=quest.quest_ref)) == [baseline]
     assert _refs(graph.query_baselines(query='"recipe-only-token evaluation-only-token"',
@@ -130,10 +133,5 @@ def test_child_matches_do_not_duplicate_pagination_or_bypass_method_hash(runtime
     assert _refs(second) == [expected_order[1]]
     assert second["next_offset"] is None
     assert _refs(graph.query_baselines(quest_ref=quest.quest_ref)) == [newer, older]
-    method_hash = graph.query_baseline(older)["method_contract_hash"]
-    exact = graph.query_baselines(query="shared-needle", method_contract_hash=method_hash,
-                                 quest_ref=quest.quest_ref)
-    assert _refs(exact) == [older]
-    assert exact["items"][0]["match_kind"] == "exact_content_candidate"
-    assert _refs(graph.query_baselines(query="absent", method_contract_hash=method_hash,
-                                      quest_ref=quest.quest_ref)) == []
+    assert "method_contract_hash" not in graph.query_baseline(older)
+    assert _refs(graph.query_baselines(query="absent", quest_ref=quest.quest_ref)) == []

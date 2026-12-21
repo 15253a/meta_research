@@ -12,6 +12,7 @@ import json
 from pathlib import PurePosixPath
 import re
 
+from meta_research.errors import DomainRejected
 from meta_research.owners.common import (
     OwnerConflict,
     canonical_json,
@@ -22,7 +23,8 @@ DEFAULT_LIST_PAGE_LIMIT = 20
 MAX_LIST_PAGE_LIMIT = 25
 DEFAULT_BYTE_PAGE_LIMIT = 16384
 MAX_BYTE_PAGE_LIMIT = 65536
-QUERY_REVISION_PATTERN = r"^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"
+QUERY_REVISION_PATTERN = r"^qrev_[0-9a-z]{12}$"
+VERSION_STALE_RETRY_MESSAGE = "数据已更新，请省略 query_revision 从 offset=0 重查"
 BINARY_READ_HINT = (
     "Read-only path. Read directly in place (do not copy large files); "
     "write derived outputs to your workspace."
@@ -180,14 +182,12 @@ def bind_page(
         cursor_revision = decoded.get("query_revision")
         if cursor_revision is not None:
             if effective_revision is not None and effective_revision != cursor_revision:
-                raise OwnerConflict(
-                    "research_query_changed",
-                    {
-                        "recovery_owner": "agent",
-                        "path": ["cursor"],
-                        "message": "The cursor revision conflicts with query_revision.",
-                        "correction": "Restart pagination from offset=0 with matching query_revision and cursor.",
-                    },
+                raise DomainRejected(
+                    "precondition.failed",
+                    detail_kind="version_stale",
+                    path="cursor",
+                    message=VERSION_STALE_RETRY_MESSAGE,
+                    legacy_code="research_query_changed",
                 )
             effective_revision = cursor_revision
     if require_revision and offset and effective_revision is None:
@@ -200,16 +200,37 @@ def bind_page(
             },
         )
     if effective_revision is not None and effective_revision != current:
-        raise OwnerConflict(
-            "research_query_changed",
-            {
-                "recovery_owner": "agent",
-                "path": ["query_revision"],
-                "message": "The query or source revision no longer matches.",
-                "correction": "Restart pagination from offset=0 with no stale query_revision or cursor.",
-            },
+        raise DomainRejected(
+            "precondition.failed",
+            detail_kind="version_stale",
+            path="query_revision",
+            message=VERSION_STALE_RETRY_MESSAGE,
+            legacy_code="research_query_changed",
         )
     return current
+
+
+def carry_source_quest_ref(value: object, source_quest_ref: str | None):
+    """Recursively inject source_quest_ref into every canonical ReaderRef inside value."""
+    if not source_quest_ref:
+        return value
+    if isinstance(value, Mapping):
+        if isinstance(value.get("operation_id"), str) and isinstance(value.get("arguments"), Mapping):
+            rebuilt = canonical_reader(
+                str(value["operation_id"]),
+                {k: carry_source_quest_ref(v, source_quest_ref) for k, v in value["arguments"].items()},
+                source_quest_ref=source_quest_ref,
+            )
+            for k, v in value.items():
+                if k not in {"operation_id", "arguments"}:
+                    rebuilt[k] = carry_source_quest_ref(v, source_quest_ref)
+            return rebuilt
+        return {k: carry_source_quest_ref(v, source_quest_ref) for k, v in value.items()}
+    if isinstance(value, list):
+        return [carry_source_quest_ref(item, source_quest_ref) for item in value]
+    if isinstance(value, tuple):
+        return tuple(carry_source_quest_ref(item, source_quest_ref) for item in value)
+    return value
 
 
 def canonical_reader(

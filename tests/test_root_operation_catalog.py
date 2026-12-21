@@ -56,7 +56,7 @@ def test_upstream_and_companion_roots_can_discover_and_read_exact_materials(root
 
 def test_companion_is_strictly_read_only_with_exact_count():
     catalog = set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
-    assert len(catalog) == 21
+    assert len(catalog) == 20
     assert "assistant.content.generate" in catalog
     assert "effects.reconcile" not in catalog
     assert "human_request.open" not in catalog
@@ -75,11 +75,11 @@ def test_role_catalogs_strictly_match_single_source_of_truth_deltas():
 def test_upstream_four_stages_are_strictly_symmetric(root_kind):
     catalog = set(ROOT_AGENT_SEMANTIC_OPERATION_IDS[root_kind])
     if root_kind in {"idea", "plan"}:
-        assert len(catalog) == 38
+        assert len(catalog) == 36
         assert catalog == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"])
         assert "research_graph.candidates.promote" not in catalog
     else:
-        assert len(catalog) == 39
+        assert len(catalog) == 37
         assert catalog == set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["idea"]) | {
             "research_graph.candidates.promote"
         }
@@ -88,7 +88,7 @@ def test_upstream_four_stages_are_strictly_symmetric(root_kind):
 
 def test_target_role_revokes_upstream_writes_and_keeps_runtime_tools():
     catalog = set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["target"])
-    assert len(catalog) == 31
+    assert len(catalog) == 30
     assert "agent_runtime.target_run.progress" in catalog
     assert "assistant.content.generate" in catalog
     assert "effects.reconcile" in catalog
@@ -146,7 +146,7 @@ def test_role_only_effect_is_visible_but_owner_gated(root_kind):
         handler=lambda _context, _arguments: {"status": "unexpected"},
     )
     effect = SemanticOperation(
-        semantic_operation_id="research_graph.question_relations.record",
+        semantic_operation_id="research_graph.datasets.register",
         owning_module="research_graph",
         description="test",
         input_schema={"type": "object", "additionalProperties": False},

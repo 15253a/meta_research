@@ -560,8 +560,8 @@ def test_cross_quest_child_only_adoption_anti_leakage_and_readers(tmp_path: Path
         _assert_zero_hashes_and_banned_fields(ds_page)
         assert [item["dataset_ref"] for item in ds_page["items"]] == [c_ds["dataset_ref"]]
         assert ds_page["items"][0]["reader"]["operation_id"] == "research_graph.datasets.read"
-        assert ds_page["items"][0]["source_dataset_refs"] == []
         assert ds_page["items"][0]["source_count"] == 1
+        assert p_ds["dataset_ref"] not in json.dumps(ds_page)
         ds_search = _mcp_ok(_mcp_call(
             gateway, q2_channel, "research_graph.datasets.page", query=p_ds["dataset_ref"]
         ))
@@ -571,21 +571,21 @@ def test_cross_quest_child_only_adoption_anti_leakage_and_readers(tmp_path: Path
         _assert_zero_hashes_and_banned_fields(env_page)
         assert [item["environment_ref"] for item in env_page["items"]] == [c_env["environment_ref"]]
         assert env_page["items"][0]["reader"]["operation_id"] == "research_graph.environments.read"
-        assert env_page["items"][0]["source_environment_refs"] == []
         assert env_page["items"][0]["source_count"] == 1
+        assert p_env["environment_ref"] not in json.dumps(env_page)
         env_search = _mcp_ok(_mcp_call(
             gateway, q2_channel, "research_graph.environments.page", query=p_env["environment_ref"]
         ))
         assert env_search["items"] == []
 
-        # Q1 sees 1-hop derived/derived_count/reference_count symmetrically.
+        # Q1 sees 1-hop derived via counts["derived"] and section="derived" drawer symmetrically.
         q1_channel = _issue_channel(gateway, runtime, quest_ref=q1.quest_ref, run_ref="q1-reader")
-        p_ds_read = _mcp_ok(_mcp_call(gateway, q1_channel, "research_graph.datasets.read", dataset_ref=p_ds["dataset_ref"]))["result"]
-        assert p_ds_read["derived_count"] == 1
-        assert [d["ref"] for d in p_ds_read["derived"]] == [c_ds["dataset_ref"]]
-        p_env_read = _mcp_ok(_mcp_call(gateway, q1_channel, "research_graph.environments.read", environment_ref=p_env["environment_ref"]))["result"]
-        assert p_env_read["derived_count"] == 1
-        assert [d["ref"] for d in p_env_read["derived"]] == [c_env["environment_ref"]]
+        p_ds_read = _mcp_ok(_mcp_call(gateway, q1_channel, "research_graph.datasets.read", dataset_ref=p_ds["dataset_ref"], section="derived"))["result"]
+        assert p_ds_read["counts"]["derived"] == 1
+        assert [d["ref"] for d in p_ds_read["items"]] == [c_ds["dataset_ref"]]
+        p_env_read = _mcp_ok(_mcp_call(gateway, q1_channel, "research_graph.environments.read", environment_ref=p_env["environment_ref"], section="derived"))["result"]
+        assert p_env_read["counts"]["derived"] == 1
+        assert [d["ref"] for d in p_env_read["items"]] == [c_env["environment_ref"]]
     finally:
         runtime.close()
 
@@ -638,8 +638,8 @@ def test_evidence_content_overview_and_web_endpoints_single_layer(tmp_path: Path
 
         overview = build_rg_overview(graph, memory, quest_ref=quest.quest_ref, current_question_ref=quest.question_ref)
         assert overview is not None
-        assert overview["datasets"]["pointers"][0]["ref"] == ds["dataset_ref"]
-        assert overview["datasets"]["pointers"][0]["reader"]["operation_id"] == "research_graph.datasets.read"
+        assert overview["datasets"]["count"] == 1
+        assert overview["datasets"]["next_reader"]["operation_id"] == "research_graph.datasets.page"
 
         client = _auth_client(runtime)
         resp = client.get("/api/v1/research-library/datasets", params={"quest_ref": quest.quest_ref})

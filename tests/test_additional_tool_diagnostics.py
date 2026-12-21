@@ -53,8 +53,12 @@ def test_environment_reference_diagnostic_corrects_in_original_grant(tmp_path, i
                           environment_ref=original["environment_ref"])
         assert not continued["isError"], continued
         read_back = continued["structuredContent"]["result"]
-        assert read_back["derived"] == [] and read_back["derived_count"] == 0 and read_back["reference_count"] == 0
-        assert {k: v for k, v in read_back.items() if k not in {"derived", "derived_count", "reference_count"}} == original
+        assert read_back["counts"] == {"selections": 0, "references": 0, "derived": 0}
+        assert read_back["section"] == "selections"
+        assert read_back["items"] == []
+        assert read_back["environment_ref"] == original["environment_ref"]
+        assert read_back["name"] == original["name"]
+        assert read_back["meaning"] == original["meaning"]
         reconciled = _call(runtime, channel, "effects.reconcile",
                            operation_id="research_graph.environments.register",
                            effect_id="retained-environment")
@@ -102,25 +106,23 @@ def test_recorder_offset_diagnostic_corrects_in_same_frozen_job(tmp_path):
         runtime.close()
 
 
-@pytest.mark.parametrize("reader", ["history", "relations", "questions", "datasets"])
+@pytest.mark.parametrize("reader", ["history", "questions", "datasets"])
 def test_owner_pagination_details_survive_actual_reader_and_grant(tmp_path, reader):
     runtime = _make(tmp_path)
     try:
         quest, request, channel = _idea_channel(runtime)
         operation, arguments = {
             "history": ("research_graph.question_history.read", {"question_ref": quest["question_ref"]}),
-            "relations": ("research_graph.question_relations.read", {"question_ref": quest["question_ref"]}),
             "questions": ("research_graph.questions.page", {}),
             "datasets": ("research_graph.datasets.page", {}),
         }[reader]
         before = _owner_revisions(runtime)
-        rejected = _call(runtime, channel, operation, **arguments, query_revision="0" * 64)
+        rejected = _call(runtime, channel, operation, **arguments, query_revision="qrev_000000000000")
         failure = rejected["structuredContent"]
-        assert rejected["isError"] and failure["code"] == "research_query_changed"
-        assert failure["details"]["path"] == ["query_revision"]
-        assert failure["details"]["owner"] == "agent"
-        assert failure["details"]["effect_status"] == "not_applied"
-        assert failure["details"]["message"] and failure["details"]["correction"]
+        assert rejected["isError"] and failure["code"] == "precondition.failed"
+        assert failure["owner"] == "agent"
+        assert failure["effect_status"] == "not_applied"
+        assert failure["message"]
         assert json.loads(rejected["content"][0]["text"]) == failure
         continued = _call(runtime, channel, operation, **arguments)
         assert not continued["isError"], continued
@@ -207,47 +209,19 @@ def test_creation_source_missing_selector_is_argument_error_and_original_basis_s
         runtime.close()
 
 
-def test_self_relation_rejected_then_original_effect_can_be_corrected(tmp_path):
-    from test_public_reasoning_stage import (_reasoning_runtime, _DeterministicReasoningSkill,
-        _confirm_deepfetch_quest, _finish_idea_stage, _tick_reasoning)
-    from test_public_manual_question_lifecycle import _confirm_waived_manual_question
-    from test_public_first_question_deepfetch import RecordingAcquisitionProvider
-    runtime = _reasoning_runtime(tmp_path, reasoning_skill=_DeterministicReasoningSkill(),
-                                 acquisition_provider=RecordingAcquisitionProvider())
+def test_question_relations_operation_is_retired_and_unavailable(tmp_path):
+    runtime = _make(tmp_path)
     try:
-        quest = _confirm_deepfetch_quest(runtime)
-        human = runtime.owners.human_collaboration
-        seeded = _confirm_waived_manual_question(human, quest_ref=quest["quest_ref"],
-            parent_question_ref=quest["question_ref"], key_prefix="existing-related-question")
-        for _ in range(10):
-            manual = human.query_manual_question_creation(seeded["context_ref"])
-            if manual["status"] == "completed":
-                break
-            assert human.reconcile_once()
-        assert manual["status"] == "completed"
-        other = next(item.question_ref for item in runtime.owners.research_graph.query_question_tree(
-            quest_ref=quest["quest_ref"]) if item.question_ref != quest["question_ref"])
-        _finish_idea_stage(runtime)
-        _tick_reasoning(runtime)
-        current = _tick_reasoning(runtime)
-        run = runtime.owners.agent_runtime.query_reasoning_stage_run(current["stage_run_request"]["request_ref"])
-        channel = _channel(runtime, SimpleNamespace(run_ref=run.run_ref, attempt_ref=run.attempt_ref,
-            root_session_ref=run.root_session_ref, fence_ref=run.fence_ref,
-            capability_binding_hash=run.runtime_binding_hash, root_kind="reasoning", phase="primary"))
-        operation = "research_graph.question_relations.record"
-        arguments = {"effect_id": "original-relation", "left_question_ref": quest["question_ref"],
-            "right_question_ref": quest["question_ref"], "notes": "Existing questions share the same unresolved mechanism."}
-        rejected = _call(runtime, channel, operation, **arguments)
-        failure = rejected["structuredContent"]
-        assert rejected["isError"] and failure["code"] == "question_relation_invalid"
-        assert failure["details"]["fields"] == ["left_question_ref", "right_question_ref"]
-        assert "different" in failure["details"]["message"]
-        assert json.loads(rejected["content"][0]["text"]) == failure
-        absent = _call(runtime, channel, "effects.reconcile", operation_id=operation, effect_id=arguments["effect_id"])
-        assert absent["structuredContent"]["status"] == "not_applied"
-        corrected = _call(runtime, channel, operation, **{**arguments, "right_question_ref": other})
-        assert not corrected["isError"], corrected
-        original = corrected["structuredContent"]
-        assert _call(runtime, channel, "effects.reconcile", operation_id=operation, effect_id=arguments["effect_id"])["structuredContent"]["relation"] == original
+        quest, _request, channel = _idea_channel(runtime)
+        rejected = _call(
+            runtime,
+            channel,
+            "research_graph.question_relations.record",
+            effect_id="retired-relation",
+            left_question_ref=quest["question_ref"],
+            right_question_ref=quest["question_ref"],
+            notes="Retired in r9 Ticket #11.",
+        )
+        assert rejected["isError"] and rejected["structuredContent"]["code"] == "capability_unavailable"
     finally:
         runtime.close()

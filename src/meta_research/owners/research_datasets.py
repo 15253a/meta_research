@@ -672,9 +672,7 @@ class ResearchDatasetOwnerMixin:
                     searchable_payload = safe_json_dict(row.payload_json)
                     if operation == "register":
                         searchable_payload.pop("source_dataset_refs", None)
-                    fields = extract_semantic_fields(
-                        searchable_payload, allow_hex64=parsed.allow_hex64
-                    )
+                    fields = extract_semantic_fields(searchable_payload)
                     fields.append((key, ref_id, 1))
                     if operation == "reference":
                         drow = ds_map.get(str(row.dataset_ref))
@@ -683,10 +681,7 @@ class ResearchDatasetOwnerMixin:
                             ds_searchable = safe_json_dict(drow.payload_json)
                             ds_searchable.pop("source_dataset_refs", None)
                             fields.extend(
-                                extract_semantic_fields(
-                                    ds_searchable,
-                                    allow_hex64=parsed.allow_hex64,
-                                )
+                                extract_semantic_fields(ds_searchable)
                             )
                     match = score_semantic_fields(parsed, fields)
                     if match is not None:
@@ -711,13 +706,45 @@ class ResearchDatasetOwnerMixin:
                     self._dataset_record(operation, entry[2])
                     for entry in scored[offset : offset + limit]
                 ]
-            if operation == "register":
+            if operation == "register" and items:
+                from meta_research.owners.resource_snapshots import batch_snapshot_topology_counts
+
+                derived_map, reference_map = batch_snapshot_topology_counts(
+                    connection,
+                    kind="dataset",
+                    refs=[str(it["dataset_ref"]) for it in items],
+                    quest_ref=quest_ref,
+                )
+                visible_parents: set[str] | None = None
+                if quest_ref is not None:
+                    all_parent_refs = sorted({
+                        str(p)
+                        for it in items
+                        for p in (it.get("source_dataset_refs") or ())
+                        if isinstance(p, str) and p
+                    })
+                    if all_parent_refs:
+                        visible_parents = {
+                            str(r[0])
+                            for r in connection.execute(
+                                text(
+                                    "SELECT dataset_ref FROM rg_datasets "
+                                    "WHERE dataset_ref IN (SELECT value FROM json_each(:refs)) "
+                                    "AND " + self._dataset_scope_clause("register", "rg_datasets")
+                                ),
+                                {"refs": canonical_json(all_parent_refs), "quest_scope": quest_ref},
+                            ).all()
+                        }
+                    else:
+                        visible_parents = set()
                 for item in items:
-                    if quest_ref is not None:
-                        self._verify_dataset_visibility(item, quest_ref=quest_ref)
-                    self._attach_dataset_lineage_views(
-                        connection, item, quest_ref=quest_ref, include_derived_and_counts=False
-                    )
+                    ref_id = str(item["dataset_ref"])
+                    raw_sources = list(item.get("source_dataset_refs") or ())
+                    item["source_count"] = len(raw_sources)
+                    if visible_parents is not None:
+                        item["source_dataset_refs"] = [s for s in raw_sources if s in visible_parents]
+                    item["derived_count"] = derived_map.get(ref_id, 0)
+                    item["reference_count"] = reference_map.get(ref_id, 0)
         kind_name = "Dataset" if operation == "register" else "DatasetReference"
         headed = []
         for item in items:

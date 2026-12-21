@@ -16,7 +16,7 @@ _STATUS_MAP: dict[str, str] = {
     "accepted": "obtained",
     "retrieved": "obtained",
     "unavailable": "missing",
-    "not_attempted": "waiting_user",
+    "not_attempted": "missing",
 }
 
 
@@ -118,8 +118,6 @@ def _reading_summary_for_paper(ledger_entry: dict[str, Any], snapshot_ref: str) 
         else ""
     )
     parts: list[str] = []
-    if reading_status:
-        parts.append(f"reading_status={reading_status}")
     if understanding:
         parts.append(understanding)
     elif pre_summary:

@@ -7,6 +7,7 @@ import re
 from sqlalchemy import text
 
 from meta_research.context_presentation import ExactContextPages, context_read_page
+from meta_research.errors import DomainRejected
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.plan_contract import adoption_binding_with_reader_quest
 from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
@@ -15,8 +16,11 @@ from meta_research.research_pagination import (
     DEFAULT_LIST_PAGE_LIMIT,
     MAX_LIST_PAGE_LIMIT,
     QUERY_REVISION_PATTERN,
+    VERSION_STALE_RETRY_MESSAGE,
     bind_page,
     canonical_reader,
+    carry_source_quest_ref,
+    compact_summary,
     page_envelope,
     summary_head,
     with_reader_quest,
@@ -26,7 +30,9 @@ from meta_research.rg_semantic_search import (
     compact_one_line,
     extract_semantic_fields,
     parse_query,
+    safe_json_dict,
     score_semantic_fields,
+    search_sort_key,
     summarize_structured_dict,
 )
 
@@ -156,7 +162,13 @@ def adopted_source_binding(graph, *, quest_ref, source_ref, leaf=None):
                 "source_ref": source_ref, "version_ref": version_ref})}
 
 
-def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True):
+def _strip_page_hex_noise(page: dict[str, object]) -> dict[str, object]:
+    out = dict(page)
+    out.pop("content_hash", None)
+    return out
+
+
+def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True, caller_quest_ref: str | None = None):
     byte_limit = DEFAULT_BYTE_PAGE_LIMIT if limit is None else limit
     if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_", "literature_", "asset_version_")):
         raise OwnerConflict("content_selection_unbound")
@@ -208,26 +220,22 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 "source_ref": source_ref, "version_ref": resolved_version,
                 "source_binding": leaf}
     if source_ref.startswith(("literature_", "literature_reference_")):
-        if version_ref is None:
-            raise OwnerConflict("content_version_unbound")
         lit = graph.query_literature(source_ref, quest_ref=quest_ref)
         if lit is None:
             raise OwnerConflict("content_source_unbound")
-        if (
-            selection_path is not _UNSELECTED
-            or (
-                version_ref != lit["payload_hash"]
-                and any(
-                    isinstance(s, dict)
-                    and s.get("asset_binding", {}).get("version_ref") == version_ref
-                    for s in (lit.get("selections") or ())
-                )
+        if selection_path is not _UNSELECTED or (
+            version_ref is not None
+            and version_ref != lit.get("payload_hash")
+            and any(
+                isinstance(s, dict)
+                and (s.get("version_ref") == version_ref or s.get("asset_binding", {}).get("version_ref") == version_ref)
+                for s in (lit.get("selections") or ())
             )
         ):
             sel_list = lit.get("selections") or ()
             if not any(
                 isinstance(s, dict)
-                and s.get("asset_binding", {}).get("version_ref") == version_ref
+                and (s.get("version_ref") == version_ref or s.get("asset_binding", {}).get("version_ref") == version_ref)
                 for s in sel_list
             ):
                 raise OwnerConflict("content_version_unbound")
@@ -235,9 +243,14 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             return _read_resource_selection(memory, lit, source_ref=source_ref, version_ref=version_ref,
                 selection_path=selection_path, entry_path=entry_path, offset=offset, limit=limit,
                 source_quest_ref=reader_source_quest_ref)
-        if version_ref != lit["payload_hash"]:
+        if version_ref is not None and version_ref != lit.get("payload_hash") and version_ref != source_ref:
             raise OwnerConflict("content_version_unbound")
-        return {**exact_page(lit), "source_ref": source_ref, "version_ref": version_ref}
+        clean_lit = {
+            k: v
+            for k, v in lit.items()
+            if k not in {"payload_hash", "receipt", "receipt_hash", "asset_bindings", "reading_bindings"}
+        }
+        return {**_strip_page_hex_noise(exact_page(clean_lit, version_token=source_ref)), "source_ref": source_ref}
     if source_ref.startswith("creation_basis_"):
         with memory._database.read_snapshot() as connection:
             visible = connection.execute(text(
@@ -266,7 +279,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             "applicability": memory.creation_bases.public_applicability(basis.get("applicability")),
             "inherited_literature": memory.creation_bases.public_inherited_literature(basis.get("inherited_literature", [])),
         }
-        return {**exact_page(value, version_token=resolved_version), "source_ref": source_ref, "version_ref": resolved_version}
+        return {**_strip_page_hex_noise(exact_page(value, version_token=resolved_version)), "source_ref": source_ref, "version_ref": resolved_version}
     if human_collaboration is not None:
         if source_ref.startswith("soft_constraint_"):
             value = dict(
@@ -276,8 +289,17 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             )
             from meta_research.work_materials import project_agent_guidance_materials
 
+            is_cross_quest = bool(
+                reader_source_quest_ref is not None
+                and caller_quest_ref is not None
+                and reader_source_quest_ref != caller_quest_ref
+            ) or bool(
+                reader_source_quest_ref is not None and caller_quest_ref is None
+            )
             with human_collaboration._database.read() as connection:
-                value = project_agent_guidance_materials(connection, quest_ref, value)
+                value = project_agent_guidance_materials(
+                    connection, quest_ref, value, cross_quest=is_cross_quest
+                )
             value.pop("guidance_hash", None)
             value.pop("receipt_hash", None)
             value.pop("receipt", None)
@@ -338,7 +360,9 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                     public_value["delivery"] = filtered_delivery
                 else:
                     public_value.pop("delivery", None)
-            return {**exact_page(public_value, version_token=resolved_version),"source_ref":source_ref,
+            from meta_research.human_interaction_operations import _strip_public_hex64
+            clean_resp = _strip_public_hex64(public_value)
+            return {**_strip_page_hex_noise(exact_page(clean_resp, version_token=resolved_version)), "source_ref": source_ref,
                     "upload_readers": human_upload_readers(human_collaboration, quest_ref=quest_ref,
                         source_ref=source_ref, version_ref=resolved_version,
                         source_quest_ref=reader_source_quest_ref,
@@ -411,7 +435,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         if resolved_version != question.content_ref:
             raise OwnerConflict("content_version_unbound")
         value=memory.read_question_content(question.content_ref,question.content_hash)
-        return {**exact_page(value, version_token=resolved_version),
+        return {**_strip_page_hex_noise(exact_page(value, version_token=resolved_version)),
                 "source_ref":source_ref,"version_ref":resolved_version}
     with memory._database.read_snapshot() as connection:
         outcome=connection.execute(text("SELECT outcome_ref,transition_json FROM rg_reasoning_outcome_decisions WHERE (outcome_ref=:ref OR scientific_outcome_ref=:ref) AND decision='accepted'"),{"ref":source_ref}).first()
@@ -422,7 +446,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             if resolved_version != source_ref or transition.get("source_quest_ref") != quest_ref:
                 raise OwnerConflict("content_version_unbound")
             value=graph.read_question_scientific_outcome(quest_ref=quest_ref,question_ref=transition["source_question_ref"],outcome_ref=source_ref)
-            return {**exact_page(value, version_token=resolved_version),"source_ref":source_ref,"version_ref":resolved_version}
+            return {**_strip_page_hex_noise(exact_page(value, version_token=resolved_version)),"source_ref":source_ref,"version_ref":resolved_version}
         if version_ref is None:
             revision = None
         else:
@@ -467,20 +491,18 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         with memory._database.read_snapshot() as connection:
             commit_row = connection.execute(
                 text(
-                    "SELECT c.receipt_hash FROM ae_stage_commits c "
+                    "SELECT c.commit_ref FROM ae_stage_commits c "
                     "JOIN ae_cycles cy ON cy.cycle_ref=c.cycle_ref "
                     "WHERE c.commit_ref=:ref AND cy.quest_ref=:quest"
                 ),
                 {"ref": source_ref, "quest": quest_ref},
             ).first()
-            if commit_row is not None:
-                version_ref = str(commit_row.receipt_hash)
-    if version_ref is None:
-        raise OwnerConflict("content_version_unbound")
+            if commit_row is None:
+                raise OwnerConflict("content_version_unbound")
     value = read_stage_content(memory, quest_ref=quest_ref, source_ref=source_ref, version_ref=version_ref,
         reader_source_quest_ref=reader_source_quest_ref)
     if value is not None:
-        return {**exact_page(value, version_token=version_ref),"source_ref":source_ref,"version_ref":version_ref}
+        return {**_strip_page_hex_noise(exact_page(value, version_token=version_ref or source_ref)), "source_ref": source_ref}
     if re.fullmatch(r"(?:bundle_report|formal_plan)_(?:[0-9a-z]{12}|[0-9a-f]{32})", source_ref):
         raise OwnerConflict("content_source_unbound", {
             "recovery_owner": "agent",
@@ -525,7 +547,7 @@ def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0
     from meta_research.owners.quest_goals import query_goal_revision_in_transaction
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_LIST_PAGE_LIMIT:
         raise OwnerConflict("research_library_page_invalid")
-    normalized_query = query.lower()
+    parsed_q = parse_query(query)
     with graph._database.read_snapshot() as connection:
         all_rows = connection.execute(text(
             "SELECT a.quest_ref,a.authorization_ref,a.revision,a.decision,q.goal_json, "
@@ -539,6 +561,7 @@ def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0
             "AND COALESCE(o.decision,a.decision)='granted' "
             "ORDER BY a.quest_ref")).all()
         matched = []
+        scored_quests = []
         for row in all_rows:
             goal_revision = query_goal_revision_in_transaction(connection, quest_ref=row.quest_ref)
             goal_doc = (
@@ -551,8 +574,16 @@ def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0
                 if isinstance(goal_revision, dict)
                 else None
             )
-            if not normalized_query or normalized_query in json.dumps(goal_doc, ensure_ascii=False).lower():
+            if parsed_q.is_empty:
                 matched.append((row, goal_doc, goal_revision_ref))
+            else:
+                fields = extract_semantic_fields(goal_doc) + [("quest_ref", str(row.quest_ref), 1)]
+                score = score_semantic_fields(parsed_q, fields)
+                if score is not None:
+                    scored_quests.append((search_sort_key(score, str(row.quest_ref)), row, goal_doc, goal_revision_ref))
+        if not parsed_q.is_empty:
+            scored_quests.sort(key=lambda item: item[0])
+            matched = [(r, g, grev) for _, r, g, grev in scored_quests]
         revision = bind_page({"entry": "authorized_quests", "query": query},
             [[row.quest_ref, row.authorization_ref, row.revision, row.override_ref, row.override_revision, goal_revision_ref]
              for row, _goal_doc, goal_revision_ref in matched],
@@ -562,7 +593,13 @@ def discover_authorized_quests(graph, human_collaboration, *, query="", offset=0
             authority = human_collaboration.query_broad_research_authorization(row.quest_ref)
             if (authority is None or authority["authorization_ref"] != row.authorization_ref or not authority["is_current"]
                     or authority.get("effective_decision") != "granted"):
-                raise OwnerConflict("research_query_changed")
+                raise DomainRejected(
+                    "precondition.failed",
+                    detail_kind="version_stale",
+                    path="query_revision",
+                    message=VERSION_STALE_RETRY_MESSAGE,
+                    legacy_code="research_query_changed",
+                )
             goal_text = str(goal_doc.get("goal", ""))
             reader = _canonical_reader("research_graph.questions.page", {"source_quest_ref": row.quest_ref})
             items.append({
@@ -601,66 +638,70 @@ def _canonical_reader(operation_id: str, arguments: dict[str, object], source_qu
     return {"operation_id": operation_id, "arguments": args}
 
 
-def _compile_record_ref_pattern(rec_low: str) -> re.Pattern[str]:
-    """Match a canonical record_ref with ASCII boundaries without splitting on CJK prose."""
-    return re.compile(
-        r"(?<![A-Za-z0-9_./:-])"
-        + re.escape(rec_low)
-        + r"(?![A-Za-z0-9_/\-:~%#?=&+])(?!\.[A-Za-z0-9_])"
-    )
-
-
 def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DEFAULT_LIST_PAGE_LIMIT, query_revision=None, source_quest_ref=None):
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_LIST_PAGE_LIMIT:
         raise OwnerConflict("research_library_page_invalid")
     parsed = parse_query(query)
     with graph._database.read_snapshot() as c:
-        revision_rows = c.execute(text("SELECT question_ref,status,updated_at FROM rg_question_lifecycle "
-            "WHERE quest_ref=:quest ORDER BY question_ref"), {"quest": quest_ref}).all()
-        revision = bind_page({"entry": "questions", "quest_ref": quest_ref, "query": query},
-            [list(row) for row in revision_rows], offset=offset, query_revision=query_revision)
-        if parsed.is_empty:
-            total = len(revision_rows)
-            rows=c.execute(text("""SELECT l.question_ref,l.status FROM rg_question_lifecycle l
-                WHERE l.quest_ref=:quest
-                ORDER BY l.updated_at DESC,l.question_ref LIMIT :limit OFFSET :offset"""),
-                {"quest":quest_ref,"limit":limit+1,"offset":offset}).all()
-            page_rows = rows[:limit]
-            has_more = len(rows) > limit
-        else:
-            all_rows = c.execute(text("""SELECT l.question_ref,l.status,
-                COALESCE(ac.content_json,bc.content_json,dc.question_json) AS body_json
-                FROM rg_question_lifecycle l
-                LEFT JOIN rg_questions a ON a.question_ref=l.question_ref
-                LEFT JOIN rg_manual_questions b ON b.question_ref=l.question_ref
-                LEFT JOIN rg_autonomous_questions d ON d.question_ref=l.question_ref
-                LEFT JOIN rm_formal_question_contents ac ON ac.content_ref=a.content_ref
-                LEFT JOIN rm_manual_question_contents bc ON bc.content_ref=b.content_ref
-                LEFT JOIN rm_autonomous_question_contents dc ON dc.content_ref=d.content_ref
-                WHERE l.quest_ref=:quest ORDER BY l.question_ref"""),
-                {"quest": quest_ref}).all()
-            scored = []
-            for row in all_rows:
-                try:
-                    raw_body = json.loads(row.body_json) if row.body_json else {}
-                except (TypeError, ValueError):
-                    raw_body = {}
-                fields = extract_semantic_fields(raw_body, allow_hex64=parsed.allow_hex64)
-                fields.append(("question_ref", str(row.question_ref), 1))
-                match = score_semantic_fields(parsed, fields)
-                if match is not None:
-                    scored.append((match.sort_key, str(row.question_ref), row))
-            # Time-neutral relevance ranking: score DESC, question_ref ASC
-            scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
-            total = len(scored)
-            page_rows = [entry[2] for entry in scored[offset:offset + limit]]
-            has_more = offset + limit < total
-        items=[]
+        from meta_research.historical_research import (
+            QUESTION_HISTORY_OPERATION_ID,
+            _cross_owner_question_revision,
+            _existing_tables,
+            question_creation_basis_descriptor,
+            search_question_seven_layers_scored,
+        )
         from meta_research.owners.research_graph import (
             _latest_accepted_outcomes_by_question,
             _scientific_outcome_one_line,
         )
-        from meta_research.question_relations import question_creation_basis_descriptor
+
+        tables = _existing_tables(c)
+        all_meta_rows = c.execute(text(
+            """SELECT l.question_ref, l.status, l.updated_at,
+               COALESCE(a.accepted_at, b.accepted_at, d.accepted_at, l.updated_at) AS accepted_at
+               FROM rg_question_lifecycle l
+               LEFT JOIN rg_questions a ON a.question_ref = l.question_ref
+               LEFT JOIN rg_manual_questions b ON b.question_ref = l.question_ref
+               LEFT JOIN rg_autonomous_questions d ON d.question_ref = l.question_ref
+               WHERE l.quest_ref = :quest
+               ORDER BY CASE l.status WHEN 'active' THEN 0 ELSE 1 END ASC,
+                        accepted_at DESC,
+                        l.question_ref ASC"""
+        ), {"quest": quest_ref}).all()
+        revision = bind_page(
+            {"entry": "questions", "quest_ref": quest_ref, "query": query},
+            [[str(r.question_ref), str(r.status), r.updated_at, r.accepted_at] for r in all_meta_rows],
+            offset=offset,
+            query_revision=query_revision,
+        )
+        hits_by_q: dict[str, list[dict[str, object]]] = {}
+        if parsed.is_empty:
+            total = len(all_meta_rows)
+            page_rows = all_meta_rows[offset : offset + limit]
+            has_more = offset + limit < total
+        else:
+            all_q_refs = [str(r.question_ref) for r in all_meta_rows]
+            row_by_q = {str(r.question_ref): r for r in all_meta_rows}
+            hits_by_q, best_sort_key_by_q = search_question_seven_layers_scored(
+                c,
+                quest_ref=quest_ref,
+                question_refs=all_q_refs,
+                query=query,
+                source_quest_ref=source_quest_ref,
+            )
+            ranked = []
+            for q_ref, hits in hits_by_q.items():
+                if not hits:
+                    continue
+                # Time-neutral relevance sort: score DESC, top-hit level priority ASC, question_ref ASC.
+                best_key = best_sort_key_by_q[q_ref][:-1]
+                ranked.append((*best_key, q_ref, row_by_q[q_ref]))
+            ranked.sort(key=lambda item: item[:-1])
+            total = len(ranked)
+            page_rows = [item[-1] for item in ranked[offset : offset + limit]]
+            has_more = offset + limit < total
+
+        items = []
         latest_outcomes = (
             _latest_accepted_outcomes_by_question(
                 c,
@@ -671,42 +712,36 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DE
             else {}
         )
         for row in page_rows:
-            q=graph.query_question_history_by_ref(row.question_ref)
-            if q is None or q.quest_ref!=quest_ref:raise OwnerConflict("question_source_invalid")
-            body=memory.read_question_content(q.content_ref,q.content_hash)
-            relation_count=c.execute(text(
-                "SELECT count(*) FROM rg_question_relations WHERE quest_ref=:quest "
-                "AND (left_question_ref=:question OR right_question_ref=:question)"),
-                {"quest":quest_ref,"question":q.question_ref}).scalar_one()
-            creation_basis=question_creation_basis_descriptor(
+            q = graph.query_question_history_by_ref(row.question_ref)
+            if q is None or q.quest_ref != quest_ref:
+                raise OwnerConflict("question_source_invalid")
+            body = memory.read_question_content(q.content_ref, q.content_hash)
+            creation_basis = question_creation_basis_descriptor(
                 graph, memory, quest_ref=quest_ref, question_ref=q.question_ref,
-                source_quest_ref=source_quest_ref)
+                source_quest_ref=source_quest_ref,
+            )
             latest_row = latest_outcomes.get(q.question_ref)
-            latest_outcome_ref = None
-            latest_outcome_disposition = None
             latest_outcome_one_line = None
             if latest_row is not None:
-                latest_outcome_ref = latest_row.outcome_ref
                 try:
                     scientific = graph.read_question_scientific_outcome(
                         quest_ref=quest_ref,
                         question_ref=q.question_ref,
                         outcome_ref=latest_row.outcome_ref,
                     )
-                    latest_outcome_one_line = _scientific_outcome_one_line(
-                        scientific, max_chars=160
-                    )
+                    latest_outcome_one_line = _scientific_outcome_one_line(scientific, max_chars=160)
                 except OwnerConflict:
                     latest_outcome_one_line = None
             title = body.get("title", q.question_ref)
             objective_summary = compact_one_line(body.get("objective", ""), max_chars=200)
+            summary_source = "reasoning" if latest_outcome_one_line else "objective"
             one_line = compact_one_line(
                 f"[{row.status}] {title}",
                 latest_outcome_one_line or objective_summary,
                 max_chars=200,
             ) or str(q.question_ref)
-            q_reader = _canonical_reader("research_memory.content.read", {"source_ref": q.question_ref, "version_ref": q.content_ref}, source_quest_ref)
-            items.append({
+            q_reader = _canonical_reader("research_memory.content.read", {"source_ref": q.question_ref}, source_quest_ref)
+            card: dict[str, object] = {
                 **summary_head(
                     ref=q.question_ref,
                     label=str(title),
@@ -720,15 +755,48 @@ def discover_questions(graph, memory, *, quest_ref, query="", offset=0, limit=DE
                 "parent_question_ref": q.parent_question_ref,
                 "one_line": one_line,
                 "summary": objective_summary,
+                "summary_source": summary_source,
                 "status": row.status,
-                "latest_outcome_ref": latest_outcome_ref,
-                "latest_outcome_disposition": latest_outcome_disposition,
                 "latest_outcome_one_line": latest_outcome_one_line,
-                "relation_count": relation_count,
                 "creation_basis": creation_basis,
                 "reader": q_reader,
-                "history_reader": _canonical_reader("research_graph.question_history.read", {"question_ref": q.question_ref, "offset": 0, "limit": DEFAULT_LIST_PAGE_LIMIT}, source_quest_ref),
-            })
+                "history_reader": _canonical_reader(
+                    QUESTION_HISTORY_OPERATION_ID,
+                    {"question_ref": q.question_ref, "offset": 0, "limit": DEFAULT_LIST_PAGE_LIMIT},
+                    source_quest_ref,
+                ),
+            }
+            if not parsed.is_empty:
+                q_hits = hits_by_q.get(q.question_ref, [])
+                card["matched_hits"] = q_hits[:3]
+                card["matched_hit_count"] = len(q_hits)
+                if len(q_hits) > 3:
+                    single_rev_parts = _cross_owner_question_revision(
+                        c, tables, quest_ref=quest_ref, question_ref=q.question_ref
+                    )
+                    single_qrev = bind_page(
+                        {
+                            "operation": "question_hits",
+                            "quest_ref": quest_ref,
+                            "question_ref": q.question_ref,
+                            "query": query,
+                        },
+                        single_rev_parts,
+                        offset=0,
+                    )
+                    card["more_hits_reader"] = _canonical_reader(
+                        QUESTION_HISTORY_OPERATION_ID,
+                        {
+                            "question_ref": q.question_ref,
+                            "section": "hits",
+                            "query": query,
+                            "offset": 0,
+                            "limit": DEFAULT_LIST_PAGE_LIMIT,
+                            "query_revision": single_qrev,
+                        },
+                        source_quest_ref,
+                    )
+            items.append(card)
     next_offset = offset + len(items) if items and has_more and offset + len(items) < total else None
     return page_envelope(
         items=items,
@@ -991,292 +1059,474 @@ def query_quest_literature_snapshot_cards(
     return page_cards, total_reported, next_snap_offset, revision_pairs
 
 
-def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=DEFAULT_LIST_PAGE_LIMIT, record_ref=None, query_revision=None, source_quest_ref=None, snapshot_offset=0):
-    if type(snapshot_offset) is not int or snapshot_offset < 0 or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_LIST_PAGE_LIMIT:
+_FULLTEXT_RANK = {"missing": 0, "abstract_only": 1, "obtained": 2}
+
+
+def _monotonic_fulltext_status(values: list[str | None]) -> str:
+    best = "missing"
+    best_rank = 0
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        norm = val.strip().lower()
+        rank = _FULLTEXT_RANK.get(norm, 0)
+        if rank > best_rank:
+            best = norm
+            best_rank = rank
+    return best
+
+
+def _extract_structured_evidence_refs(stage: str, doc: object) -> set[str]:
+    """Extract only structured evidence_refs from accepted Idea / Plan / Reasoning docs (NO regex prose guessing)."""
+    refs: set[str] = set()
+    if not isinstance(doc, dict):
+        return refs
+
+    def _add(val: object) -> None:
+        if isinstance(val, str) and val.strip():
+            refs.add(val.strip())
+
+    def _add_list(items: object) -> None:
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, str):
+                    _add(entry)
+                elif isinstance(entry, dict):
+                    _add(entry.get("evidence_ref"))
+                    _add(entry.get("ref"))
+
+    if stage == "idea":
+        for cand in doc.get("candidates") or ():
+            if isinstance(cand, dict):
+                _add_list(cand.get("evidence_refs"))
+        no_viable = doc.get("no_viable")
+        if isinstance(no_viable, dict):
+            _add_list(no_viable.get("evidence_refs"))
+    elif stage == "plan":
+        for obl in doc.get("obligations") or ():
+            if isinstance(obl, dict):
+                _add_list(obl.get("evidence_uses"))
+                _add_list(obl.get("selected_evidence_bindings"))
+                _add_list(obl.get("evidence_refs"))
+        _add_list(doc.get("selected_evidence_bindings"))
+    elif stage == "reasoning":
+        for finding in doc.get("key_findings") or ():
+            if isinstance(finding, dict):
+                _add_list(finding.get("evidence_refs"))
+        _add_list(doc.get("evidence_uses"))
+    return refs
+
+
+def _collect_literature_groups(
+    c,
+    graph,
+    memory,
+    *,
+    quest_ref: str,
+    paper_id_filter: str | None = None,
+    source_quest_ref: str | None = None,
+) -> tuple[dict[str, dict[str, object]], list[object]]:
+    """Shared Quest-scoped canonical paper aggregator used by BOTH literature.page(papers) and literature.read(paper_id)."""
+    normalized_filter = None if paper_id_filter is None else _normalize_literature_record_ref(paper_id_filter)
+    tables = {
+        str(name)
+        for name in c.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).scalars().all()
+    }
+    rev_parts: list[object] = []
+
+    df_rows = []
+    if "rm_question_literature_revisions" in tables:
+        revisions = c.execute(
+            text(
+                "SELECT revision_ref, revision_number FROM rm_question_literature_revisions "
+                "WHERE quest_ref = :quest ORDER BY revision_ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
+        rev_parts.extend([["df", str(r.revision_ref), int(r.revision_number or 0)] for r in revisions])
+        df_rows = c.execute(
+            text(
+                "SELECT r.revision_ref, r.question_ref, "
+                "json_extract(e.value, '$.ref') AS record_ref, r.accepted_at "
+                "FROM rm_question_literature_revisions r, json_each(r.records_json) e "
+                "WHERE r.quest_ref = :quest "
+                "AND r.revision_number = ("
+                "  SELECT max(x.revision_number) FROM rm_question_literature_revisions x "
+                "  WHERE x.question_ref = r.question_ref"
+                ") ORDER BY r.accepted_at DESC, r.revision_ref, record_ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
+
+    manual_reg_rows = []
+    manual_ref_rows = []
+    if "rg_literature_facts" in tables:
+        ordinary_revisions = c.execute(
+            text(
+                "SELECT ref, payload_hash FROM rg_literature_facts "
+                "WHERE quest_ref = :quest ORDER BY ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
+        rev_parts.extend([["lit", str(r.ref), str(r.payload_hash)] for r in ordinary_revisions])
+        manual_reg_rows = c.execute(
+            text(
+                "SELECT ref, json_extract(payload_json, '$.record_ref') AS record_ref, payload_json, accepted_at "
+                "FROM rg_literature_facts "
+                "WHERE quest_ref = :quest AND kind = 'register' ORDER BY accepted_at DESC, ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
+        manual_ref_rows = c.execute(
+            text(
+                "SELECT ref, json_extract(payload_json, '$.literature_ref') AS literature_ref, "
+                "payload_json, accepted_at FROM rg_literature_facts "
+                "WHERE quest_ref = :quest AND kind = 'reference' ORDER BY accepted_at, ref"
+            ),
+            {"quest": quest_ref},
+        ).all()
+
+    refs_by_lit: dict[str, list[object]] = {}
+    for row in manual_ref_rows:
+        refs_by_lit.setdefault(str(row.literature_ref or ""), []).append(row)
+
+    snapshots_cache: dict[str, dict[str, object]] = {}
+
+    def _get_snapshot(snapshot_ref: str) -> dict[str, object]:
+        if snapshot_ref not in snapshots_cache:
+            snapshots_cache[snapshot_ref] = memory.read_literature_snapshot_metadata(snapshot_ref)
+        return snapshots_cache[snapshot_ref]
+
+    groups: dict[str, dict[str, object]] = {}
+    ref_to_canonical: dict[str, str] = {}
+
+    def _get_group(canonical: str, display_id: str) -> dict[str, object]:
+        grp = groups.get(canonical)
+        if grp is None:
+            grp = {
+                "paper_id": canonical,
+                "display_paper_id": display_id or canonical,
+                "title": display_id or canonical,
+                "source": "",
+                "fulltext_statuses": [],
+                "question_refs": [],
+                "manual_regs": [],
+                "df_papers": [],
+                "judgments": [],
+                "selections": [],
+                "notes": [],
+                "max_accepted_at": 0.0,
+                "search_fields": [("paper_id", canonical, 3)],
+            }
+            groups[canonical] = grp
+        return grp
+
+    def _add_question_ref(grp: dict[str, object], q_ref: object) -> None:
+        if isinstance(q_ref, str) and q_ref.strip() and q_ref not in grp["question_refs"]:
+            grp["question_refs"].append(q_ref)
+
+    for row in df_rows:
+        raw_rec = str(row.record_ref or "").strip()
+        if not raw_rec:
+            continue
+        canonical = _normalize_literature_record_ref(raw_rec)
+        if normalized_filter is not None and canonical != normalized_filter:
+            continue
+        grp = _get_group(canonical, raw_rec)
+        ref_to_canonical[canonical] = canonical
+        revision = memory.query_question_literature_revision_ref(
+            question_ref=row.question_ref, revision_ref=row.revision_ref
+        )
+        if revision is None:
+            raise OwnerConflict("literature_revision_invalid")
+        snapshot = _get_snapshot(revision["literature_snapshot_ref"])
+        paper = _deepfetch_paper_for_record(snapshot, row.record_ref)
+        grp["df_papers"].append((row, paper))
+        grp["max_accepted_at"] = max(float(grp["max_accepted_at"]), float(row.accepted_at))
+        if grp["title"] == grp["display_paper_id"] and paper.get("title"):
+            grp["title"] = str(paper["title"])
+        if not grp["source"] and (paper.get("doi") or paper.get("url") or paper.get("source")):
+            grp["source"] = str(paper.get("doi") or paper.get("url") or paper.get("source") or "")
+        ft_status = paper.get("fulltext_status")
+        if isinstance(ft_status, str):
+            grp["fulltext_statuses"].append(ft_status)
+        _add_question_ref(grp, row.question_ref)
+        grp["judgments"].append({
+            "question_ref": str(row.question_ref),
+            "source_kind": "deepfetch_revision",
+            "fulltext_status": ft_status if isinstance(ft_status, str) else "missing",
+            **({"reading_status": paper["reading_status"]} if isinstance(paper.get("reading_status"), str) else {}),
+            "summary": compact_one_line(paper.get("abstract") or paper.get("summary") or "", max_chars=200),
+            "reader": _canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": str(row.record_ref), "version_ref": str(row.revision_ref)},
+                source_quest_ref,
+            ),
+        })
+        grp["search_fields"].append(("paper_id", raw_rec, 3))
+        grp["search_fields"].extend(extract_semantic_fields(paper))
+
+    seen_selections_by_paper: dict[str, set[tuple[str, str | None]]] = {}
+    for row in manual_reg_rows:
+        reg_payload = safe_json_dict(row.payload_json)
+        raw_rec = str(row.record_ref or reg_payload.get("record_ref") or "").strip()
+        if not raw_rec:
+            continue
+        canonical = _normalize_literature_record_ref(raw_rec)
+        if normalized_filter is not None and canonical != normalized_filter:
+            continue
+        grp = _get_group(canonical, raw_rec)
+        ref_to_canonical[str(row.ref).casefold()] = canonical
+        verified_reg = graph.query_literature(row.ref, quest_ref=quest_ref)
+        if verified_reg is None:
+            continue
+        grp["manual_regs"].append(verified_reg)
+        grp["max_accepted_at"] = max(float(grp["max_accepted_at"]), float(row.accepted_at))
+        if verified_reg.get("title"):
+            grp["title"] = str(verified_reg["title"])
+        if verified_reg.get("source"):
+            grp["source"] = str(verified_reg["source"])[:1200]
+        grp["fulltext_statuses"].append(str(verified_reg.get("fulltext_status") or "missing"))
+        grp["search_fields"].extend(extract_semantic_fields(reg_payload))
+        grp["search_fields"].append(("literature_ref", str(row.ref), 1))
+
+        s_set = seen_selections_by_paper.setdefault(canonical, set())
+        sels = verified_reg.get("selections") or (
+            {"asset_binding": b, "path": None} for b in (verified_reg.get("asset_bindings") or ())
+        )
+        for sel in sels:
+            vref = sel.get("version_ref") or (sel.get("asset_binding") or {}).get("version_ref")
+            if not isinstance(vref, str) or not vref:
+                continue
+            norm_entry = sel.get("path")
+            if isinstance(norm_entry, str):
+                norm_entry = norm_entry.strip().lstrip("/") or None
+            skey = (vref, norm_entry)
+            if skey in s_set:
+                continue
+            s_set.add(skey)
+            r_args: dict[str, object] = {"source_ref": verified_reg["ref"] if norm_entry else vref, "version_ref": vref}
+            if norm_entry:
+                r_args["selection_path"] = norm_entry
+            grp["selections"].append({
+                "selection_ref": sel.get("selection_ref") or vref,
+                "version_ref": vref,
+                "path": norm_entry,
+                "reader": _canonical_reader("research_memory.content.read", r_args, source_quest_ref),
+            })
+
+        for ref_row in refs_by_lit.get(str(verified_reg["ref"]), ()):
+            usage = graph.query_literature(ref_row.ref, quest_ref=quest_ref)
+            if usage is None:
+                continue
+            ref_to_canonical[str(ref_row.ref).casefold()] = canonical
+            _add_question_ref(grp, usage.get("question_ref"))
+            grp["search_fields"].extend(extract_semantic_fields(safe_json_dict(ref_row.payload_json)))
+            j_readers = []
+            raw_note_sels = usage.get("selections") or usage.get("reading_bindings") or ()
+            for ns in raw_note_sels:
+                nvref = ns.get("version_ref") or (ns.get("asset_binding") or {}).get("version_ref")
+                if not isinstance(nvref, str) or not nvref:
+                    continue
+                npath = ns.get("path")
+                if isinstance(npath, str):
+                    npath = npath.strip().lstrip("/") or None
+                reader = _canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": nvref, "version_ref": nvref, **({"entry_path": npath} if npath else {})},
+                    source_quest_ref,
+                )
+                target = graph.literature_reading_target(usage.get("research_ref"))
+                if target is not None and "entry_path" not in reader["arguments"]:
+                    from meta_research.research_notes import query_target_research_notes
+                    notes_meta = query_target_research_notes(memory._database, memory, target, version_ref=nvref)
+                    if notes_meta and notes_meta[0]["entry_path"] is not None:
+                        reader["arguments"]["entry_path"] = notes_meta[0]["entry_path"]
+                j_readers.append(reader)
+                grp["notes"].append({
+                    "reference_ref": str(ref_row.ref),
+                    "question_ref": usage.get("question_ref"),
+                    "version_ref": nvref,
+                    "path": reader["arguments"].get("entry_path"),
+                    "summary": compact_one_line(usage.get("reading_summary") or "", max_chars=200),
+                    "reader": reader,
+                })
+            grp["judgments"].append({
+                "reference_ref": str(ref_row.ref),
+                "question_ref": usage.get("question_ref"),
+                "research_ref": usage.get("research_ref"),
+                "source_kind": "literature_reference",
+                "fulltext_status": str(verified_reg.get("fulltext_status") or "missing"),
+                "purpose": str(usage.get("purpose") or "")[:1200],
+                "summary": compact_one_line(usage.get("reading_summary") or "", max_chars=200),
+                "reader": _canonical_reader(
+                    "research_memory.content.read", {"source_ref": str(ref_row.ref)}, source_quest_ref
+                ),
+            })
+
+    # Third primary structured source: accepted stage records referencing paper_id / literature_* via structured evidence_refs.
+    stage_specs = (
+        ("idea", "rg_idea_outcome_decisions", "idea_content_ref", "rm_idea_outcome_contents", "outcome_json", "idea_content_ref"),
+        ("plan", "rg_formal_plan_decisions", "plan_content_ref", "rm_plan_documents", "plan_document_json", "plan_content_ref"),
+        ("reasoning", "rg_reasoning_outcome_decisions", "reasoning_content_ref", "rm_reasoning_contents", "scientific_outcome_json", "scientific_outcome_ref"),
+    )
+    for stage, d_table, c_col, m_table, doc_col, reader_col in stage_specs:
+        if not ({d_table, m_table} <= tables):
+            continue
+        if stage == "reasoning":
+            if "ae_stage_run_requests" not in tables:
+                continue
+            rows = c.execute(
+                text(
+                    "SELECT rr.question_ref, d.scientific_outcome_ref AS reader_ref, m.scientific_outcome_json AS doc_json "
+                    "FROM rg_reasoning_outcome_decisions d "
+                    "JOIN ae_stage_run_requests rr ON rr.request_ref = d.request_ref "
+                    "JOIN rm_reasoning_contents m ON m.content_ref = d.reasoning_content_ref "
+                    "WHERE rr.quest_ref = :quest AND d.decision = 'accepted'"
+                ),
+                {"quest": quest_ref},
+            ).all()
+        else:
+            rows = c.execute(
+                text(
+                    f"SELECT d.question_ref, d.{reader_col} AS reader_ref, m.{doc_col} AS doc_json "
+                    f"FROM {d_table} d JOIN {m_table} m ON m.content_ref = d.{c_col} "
+                    "WHERE d.quest_ref = :quest AND d.decision = 'accepted'"
+                ),
+                {"quest": quest_ref},
+            ).all()
+        for row in rows:
+            doc = safe_json_dict(row.doc_json)
+            ev_refs = _extract_structured_evidence_refs(stage, doc)
+            if not ev_refs:
+                continue
+            matched_papers: set[str] = set()
+            for ev in ev_refs:
+                ev_low = ev.casefold()
+                if ev_low in ref_to_canonical:
+                    matched_papers.add(ref_to_canonical[ev_low])
+                elif ev_low in groups:
+                    matched_papers.add(ev_low)
+                else:
+                    norm_ev = _normalize_literature_record_ref(ev)
+                    if norm_ev in groups:
+                        matched_papers.add(norm_ev)
+            for canonical in matched_papers:
+                grp = groups[canonical]
+                _add_question_ref(grp, row.question_ref)
+                ft_now = _monotonic_fulltext_status(grp["fulltext_statuses"])
+                reader_ref = str(row.reader_ref)
+                grp["judgments"].append({
+                    "question_ref": str(row.question_ref),
+                    "source_kind": stage,
+                    "fulltext_status": ft_now,
+                    "summary": summarize_structured_dict(doc, max_chars=200),
+                    "reader": _canonical_reader(
+                        "research_memory.content.read", {"source_ref": reader_ref}, source_quest_ref
+                    ),
+                })
+                rev_parts.append([stage, reader_ref])
+
+    # Finalize monotonic fulltext_status per paper without concatenating reading_status.
+    for grp in groups.values():
+        grp["fulltext_status"] = _monotonic_fulltext_status(grp["fulltext_statuses"])
+    return groups, rev_parts
+
+
+def discover_literature(
+    graph,
+    memory,
+    *,
+    quest_ref,
+    query="",
+    offset=0,
+    limit=DEFAULT_LIST_PAGE_LIMIT,
+    entry_kind: str = "papers",
+    paper_id: str | None = None,
+    query_revision=None,
+    source_quest_ref=None,
+):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_LIST_PAGE_LIMIT:
         raise OwnerConflict("research_library_page_invalid")
-    normalized_filter = None if record_ref is None else _normalize_literature_record_ref(record_ref)
+    if entry_kind not in {"papers", "snapshots"}:
+        raise OwnerConflict("research_library_page_invalid")
     parsed = parse_query(query)
     with memory._database.read_snapshot() as c:
-        revisions = c.execute(text("SELECT revision_ref,revision_number FROM rm_question_literature_revisions "
-            "WHERE quest_ref=:quest ORDER BY revision_ref"), {"quest": quest_ref}).all()
-        ordinary_revisions = c.execute(text("SELECT ref,payload_hash FROM rg_literature_facts WHERE quest_ref=:quest ORDER BY ref"), {"quest": quest_ref}).all()
+        if entry_kind == "snapshots":
+            snapshot_cards, snapshots_total, snapshots_next_offset, snapshot_revisions = (
+                query_quest_literature_snapshot_cards(
+                    c,
+                    memory,
+                    quest_ref=quest_ref,
+                    source_quest_ref=source_quest_ref,
+                    parsed_query=parsed,
+                    offset=offset,
+                    limit=limit,
+                )
+            )
+            token = bind_page(
+                {"entry": "literature_snapshots", "quest_ref": quest_ref, "query": query},
+                snapshot_revisions,
+                offset=offset,
+                query_revision=query_revision,
+            )
+            return page_envelope(
+                items=snapshot_cards,
+                total=snapshots_total,
+                offset=offset,
+                limit=limit,
+                next_offset=snapshots_next_offset,
+                query_revision=token,
+                entry_kind="snapshots",
+            )
 
-        df_rows = c.execute(text("""
-            SELECT r.revision_ref, r.question_ref,
-                   json_extract(e.value,'$.ref') AS record_ref, r.accepted_at
-            FROM rm_question_literature_revisions r, json_each(r.records_json) e
-            WHERE r.quest_ref=:quest
-              AND r.revision_number=(SELECT max(x.revision_number) FROM rm_question_literature_revisions x WHERE x.question_ref=r.question_ref)
-            ORDER BY r.accepted_at DESC, r.revision_ref, record_ref"""),
-            {"quest": quest_ref}).all()
-        # Decouple query_revision from unrelated stage commits in at most 3 SQL queries
-        # (one per _STAGE_CONTENT table, instead of O(R x S) per-record SQL scans).
-        df_record_set = sorted({
-            str(row.record_ref)
-            for row in df_rows
-            if row.record_ref
-            and (normalized_filter is None or _normalize_literature_record_ref(row.record_ref) == normalized_filter)
-        })
-        target_records_low = [(rec, rec.casefold(), _compile_record_ref_pattern(rec.casefold())) for rec in df_record_set]
-        judgment_revisions_set: set[tuple[str, str]] = set()
-        stage_sources_by_rec: dict[str, list[tuple[str, str, str, str, str, str]]] = {}
-        if target_records_low:
-            for table, method, field in _STAGE_CONTENT:
-                document_column = "plan_document_json" if table == "rm_plan_documents" else "payload_json"
-                stage_rows = c.execute(text(
-                    f"SELECT a.content_ref,a.payload_hash,a.submission_ref,r.question_ref,a.{document_column} AS doc_json "
-                    f"FROM {table} a JOIN ae_stage_run_requests r ON r.request_ref=a.request_ref "
-                    "WHERE r.quest_ref=:quest ORDER BY a.accepted_at DESC, a.content_ref"),
-                    {"quest": quest_ref},
-                ).all()
-                for row in stage_rows:
-                    doc_low = str(row.doc_json or "").casefold()
-                    if not doc_low:
-                        continue
-                    matched_any = False
-                    for rec, rec_low, rec_pattern in target_records_low:
-                        if rec_low in doc_low and rec_pattern.search(doc_low):
-                            matched_any = True
-                            bucket = stage_sources_by_rec.setdefault(rec, [])
-                            bucket.append((
-                                method, field,
-                                str(row.content_ref), str(row.payload_hash),
-                                str(row.submission_ref), str(row.question_ref),
-                            ))
-                    if matched_any:
-                        judgment_revisions_set.add((str(row.content_ref), str(row.payload_hash)))
-        judgment_revisions = [list(pair) for pair in sorted(judgment_revisions_set)]
-        snap_limit = 5 if (record_ref is None and (offset == 0 or snapshot_offset > 0)) else 0
-        snapshot_cards, snapshots_total, snapshots_next_offset, snapshot_revisions = query_quest_literature_snapshot_cards(
+        groups, rev_parts = _collect_literature_groups(
             c,
+            graph,
             memory,
             quest_ref=quest_ref,
+            paper_id_filter=paper_id,
             source_quest_ref=source_quest_ref,
-            parsed_query=parsed,
-            offset=snapshot_offset,
-            limit=snap_limit,
         )
-        query_revision_token = bind_page(
-            {"entry": "literature", "quest_ref": quest_ref, "query": query, "record_ref": record_ref},
-            [list(row) for row in revisions] + judgment_revisions + [list(row) for row in ordinary_revisions] + snapshot_revisions,
-            offset=offset or snapshot_offset,
+        token = bind_page(
+            {"entry": "literature_papers", "quest_ref": quest_ref, "query": query, "paper_id": paper_id},
+            rev_parts,
+            offset=offset,
             query_revision=query_revision,
         )
-
-        manual_reg_rows = c.execute(text(
-            "SELECT ref, payload_json, accepted_at FROM rg_literature_facts "
-            "WHERE quest_ref=:quest AND kind='register' ORDER BY accepted_at DESC, ref"),
-            {"quest": quest_ref}).all()
-        manual_ref_rows = c.execute(text(
-            "SELECT ref, json_extract(payload_json,'$.literature_ref') AS literature_ref, payload_json, accepted_at "
-            "FROM rg_literature_facts WHERE quest_ref=:quest AND kind='reference' ORDER BY accepted_at, ref"),
-            {"quest": quest_ref}).all()
-
-        refs_by_lit = {}
-        for row in manual_ref_rows:
-            refs_by_lit.setdefault(row.literature_ref, []).append(row)
-
-        snapshots = {}
-        def get_snapshot(snapshot_ref):
-            if snapshot_ref not in snapshots:
-                snapshots[snapshot_ref] = memory.read_literature_snapshot_metadata(snapshot_ref)
-            return snapshots[snapshot_ref]
-
-        groups = {}
-        def get_group(canonical):
-            group = groups.get(canonical)
-            if group is None:
-                group = {"canonical": canonical, "deepfetch": [], "manual": [], "max_accepted_at": 0.0}
-                groups[canonical] = group
-            return group
-
-        for row in df_rows:
-            canonical = _normalize_literature_record_ref(row.record_ref)
-            if normalized_filter is not None and canonical != normalized_filter:
-                continue
-            group = get_group(canonical)
-            group["deepfetch"].append(row)
-            group["max_accepted_at"] = max(group["max_accepted_at"], float(row.accepted_at))
-
-        for row in manual_reg_rows:
-            try:
-                raw_payload = json.loads(row.payload_json)
-            except (TypeError, ValueError):
-                raw_payload = {}
-            rec = raw_payload.get("record_ref") or ""
-            canonical = _normalize_literature_record_ref(rec)
-            if normalized_filter is not None and canonical != normalized_filter:
-                continue
-            group = get_group(canonical)
-            group["manual"].append(row)
-            group["max_accepted_at"] = max(group["max_accepted_at"], float(row.accepted_at))
-
-        filtered = []
-        scored_groups = []
-        for group in sorted(groups.values(), key=lambda g: (-g["max_accepted_at"], g["canonical"])):
-            df_papers = []
-            for row in group["deepfetch"]:
-                revision = memory.query_question_literature_revision_ref(question_ref=row.question_ref, revision_ref=row.revision_ref)
-                if revision is None:
-                    raise OwnerConflict("literature_revision_invalid")
-                snapshot = get_snapshot(revision["literature_snapshot_ref"])
-                df_papers.append((row, _deepfetch_paper_for_record(snapshot, row.record_ref)))
-            group["df_papers"] = df_papers
-            if not parsed.is_empty:
-                fields = [("record_ref", group["canonical"], 3)]
-                for reg in group["manual"]:
-                    try:
-                        reg_payload = json.loads(reg.payload_json)
-                    except (TypeError, ValueError):
-                        reg_payload = {}
-                    fields.extend(extract_semantic_fields(reg_payload, allow_hex64=parsed.allow_hex64))
-                    fields.append(("literature_ref", str(reg.ref), 1))
-                    for ref_row in refs_by_lit.get(reg.ref, ()):
-                        try:
-                            ref_payload = json.loads(ref_row.payload_json)
-                        except (TypeError, ValueError):
-                            ref_payload = {}
-                        fields.extend(extract_semantic_fields(ref_payload, allow_hex64=parsed.allow_hex64))
-                for row, paper in df_papers:
-                    fields.append(("record_ref", str(row.record_ref), 3))
-                    fields.extend(extract_semantic_fields(paper, allow_hex64=parsed.allow_hex64))
-                match = score_semantic_fields(parsed, fields)
-                if match is None:
-                    continue
-                scored_groups.append((match.sort_key, group["canonical"], group))
-            else:
-                filtered.append(group)
+        ordered = sorted(groups.values(), key=lambda g: (-float(g["max_accepted_at"]), str(g["paper_id"])))
         if not parsed.is_empty:
-            # Time-neutral relevance ranking: score DESC, canonical ref ASC
-            scored_groups.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
-            filtered = [entry[2] for entry in scored_groups]
+            scored = []
+            for grp in ordered:
+                match = score_semantic_fields(parsed, grp["search_fields"])
+                if match is not None:
+                    scored.append((search_sort_key(match, str(grp["paper_id"])), grp))
+            scored.sort(key=lambda pair: pair[0])
+            ordered = [pair[1] for pair in scored]
 
+        page_groups = ordered[offset : offset + limit]
         items = []
-        for group in filtered[offset:offset + limit]:
-            judgments = []
-            if group["manual"]:
-                verified_regs = [graph.query_literature(row.ref, quest_ref=quest_ref) for row in group["manual"]]
-                preferred = next((reg for reg in verified_regs if reg["fulltext_status"] == "obtained"), verified_regs[0])
-                readers = []
-                seen_selections: set[tuple[str, str | None]] = set()
-                for reg in verified_regs:
-                    sels = reg.get("selections") or (
-                        {"asset_binding": b, "path": None} for b in reg["asset_bindings"]
-                    )
-                    for sel in sels:
-                        vref = sel["asset_binding"]["version_ref"]
-                        norm_entry = sel.get("path")
-                        if isinstance(norm_entry, str):
-                            norm_entry = norm_entry.strip().lstrip("/") or None
-                        skey = (vref, norm_entry)
-                        if skey not in seen_selections:
-                            seen_selections.add(skey)
-                            r_args = {"source_ref": reg["ref"] if norm_entry else vref, "version_ref": vref}
-                            if norm_entry:
-                                r_args["selection_path"] = norm_entry
-                            readers.append(_canonical_reader("research_memory.content.read", r_args, source_quest_ref))
-                for reg in verified_regs:
-                    for ref_row in refs_by_lit.get(reg["ref"], ()):
-                        usage = graph.query_literature(ref_row.ref, quest_ref=quest_ref)
-                        j_readers = [_canonical_reader("research_memory.content.read", {"source_ref": b["version_ref"], "version_ref": b["version_ref"]}, source_quest_ref) for b in usage["reading_bindings"]]
-                        target = graph.literature_reading_target(usage["research_ref"])
-                        if j_readers and target is not None:
-                            from meta_research.research_notes import query_target_research_notes
-                            for reader in j_readers:
-                                notes = query_target_research_notes(memory._database, memory, target, version_ref=reader["arguments"]["version_ref"])
-                                if notes and notes[0]["entry_path"] is not None:
-                                    reader["arguments"]["entry_path"] = notes[0]["entry_path"]
-                        judgments.append({
-                            "reference_ref": ref_row.ref,
-                            "payload_hash": usage["payload_hash"],
-                            "question_ref": usage["question_ref"],
-                            "research_ref": usage["research_ref"],
-                            "purpose": usage["purpose"][:1200],
-                            "summary": compact_one_line(usage["reading_summary"], max_chars=200),
-                            "reader": _canonical_reader("research_graph.literature.read", {"literature_ref": ref_row.ref}, source_quest_ref),
-                            "readers": j_readers,
-                        })
-                item = {
-                    "record_ref": preferred["record_ref"],
-                    "literature_ref": preferred["ref"],
-                    "literature_payload_hash": preferred["payload_hash"],
-                    "name": preferred["title"],
-                    "source": preferred["source"][:1200],
-                    "fulltext_status": preferred["fulltext_status"],
-                    "reader": _canonical_reader("research_graph.literature.read", {"literature_ref": preferred["ref"]}, source_quest_ref),
-                    "readers": readers,
-                    "judgments": judgments,
-                }
-            else:
-                item = None
-
-            if group["df_papers"]:
-                primary_df, primary_paper = group["df_papers"][0]
-                question_refs = list(dict.fromkeys(row.question_ref for row, _ in group["df_papers"]))
-                seen_stage = set()
-                df_records = list(dict.fromkeys(row.record_ref for row, _ in group["df_papers"]))
-                for rec in df_records:
-                    for method, field, content_ref, payload_hash, submission_ref, question_ref in stage_sources_by_rec.get(rec, ()):
-                        key = (content_ref, payload_hash)
-                        if key in seen_stage:
-                            continue
-                        seen_stage.add(key)
-                        accepted = getattr(memory, method)(submission_ref)
-                        if accepted is None:
-                            raise OwnerConflict("literature_judgment_source_invalid")
-                        value = getattr(accepted, field)
-                        stage_reader_args = {"source_ref": content_ref}
-                        if not content_ref.startswith(("idea_content_", "plan_content_")):
-                            stage_reader_args["version_ref"] = payload_hash
-                        judgments.append({
-                            "question_ref": question_ref,
-                            "summary": summarize_structured_dict(value, max_chars=200),
-                            "reader": _canonical_reader("research_memory.content.read", stage_reader_args, source_quest_ref),
-                        })
-                df_abstract = compact_one_line(
-                    primary_paper.get("abstract")
-                    or primary_paper.get("summary")
-                    or ((preferred.get("metadata") or {}).get("abstract") if item is not None else None)
-                    or "",
-                    max_chars=200,
-                )
-                df_reader = _canonical_reader("research_memory.content.read", {"source_ref": primary_df.record_ref, "version_ref": primary_df.revision_ref}, source_quest_ref)
-                if item is None:
-                    item = {
-                        "record_ref": primary_df.record_ref,
-                        "question_ref": primary_df.question_ref,
-                        "question_refs": question_refs,
-                        "name": primary_paper.get("title", primary_df.record_ref),
-                        "summary": df_abstract,
-                        "reader": df_reader,
-                        "judgments": judgments,
-                    }
-                else:
-                    item["question_ref"] = primary_df.question_ref
-                    item["question_refs"] = question_refs
-                    item["deepfetch_reader"] = df_reader
-                    if df_abstract:
-                        item["summary"] = df_abstract
-            first_judgment = next((j.get("summary") or j.get("purpose") for j in item["judgments"] if j.get("summary") or j.get("purpose")), None)
-            one_line = compact_one_line(
-                item.get("name") or item.get("record_ref"),
-                f"[{item['fulltext_status']}]" if item.get("fulltext_status") else None,
-                first_judgment or item.get("summary") or item.get("source"),
-                max_chars=200,
-            ) or str(item.get("record_ref") or "")
-            item["one_line"] = one_line
-            head_ref = str(item.get("record_ref") or item.get("literature_ref") or "")
+        for grp in page_groups:
+            pid = str(grp["paper_id"])
+            title = str(grp["title"] or pid)
+            ft = str(grp["fulltext_status"])
+            q_count = len(grp["question_refs"])
+            j_count = len(grp["judgments"])
+            main_reader = _canonical_reader(
+                "research_graph.literature.read", {"paper_id": pid}, source_quest_ref
+            )
+            one_line = compact_one_line(title, f"[{ft}]", f"{q_count} questions, {j_count} judgments", max_chars=200)
             items.append({
-                **summary_head(
-                    ref=head_ref,
-                    label=str(item.get("name") or head_ref),
-                    kind="Literature",
-                    summary=one_line,
-                    reader=item["reader"],
-                ),
-                **item,
+                **summary_head(ref=pid, label=title, kind="Literature", summary=one_line, reader=main_reader),
+                "paper_id": pid,
+                "title": title,
+                "source": str(grp["source"] or ""),
+                "fulltext_status": ft,
+                "question_count": q_count,
+                "judgment_count": j_count,
+                "reader": main_reader,
             })
-    total = len(filtered)
+    total = len(ordered)
     next_offset = offset + len(items) if items and offset + len(items) < total else None
     return page_envelope(
         items=items,
@@ -1284,12 +1534,75 @@ def discover_literature(graph, memory, *, quest_ref, query="", offset=0, limit=D
         offset=offset,
         limit=limit,
         next_offset=next_offset,
-        query_revision=query_revision_token,
-        snapshots=snapshot_cards,
-        snapshots_total=snapshots_total,
-        snapshots_next_offset=snapshots_next_offset,
-        offset_unit="items",
+        query_revision=token,
+        entry_kind="papers",
     )
+
+
+def read_literature_paper(
+    graph,
+    memory,
+    *,
+    quest_ref: str,
+    paper_id: str,
+    section: str = "judgments",
+    offset: int = 0,
+    limit: int = DEFAULT_LIST_PAGE_LIMIT,
+    query_revision: str | None = None,
+    source_quest_ref: str | None = None,
+) -> dict[str, object]:
+    """Read one canonical paper_id with 3 symmetric paginated drawers: judgments | selections | notes."""
+    if section not in {"judgments", "selections", "notes"}:
+        raise OwnerConflict("research_library_page_invalid")
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_LIST_PAGE_LIMIT:
+        raise OwnerConflict("research_library_page_invalid")
+    canonical = _normalize_literature_record_ref(paper_id)
+    with memory._database.read_snapshot() as c:
+        groups, rev_parts = _collect_literature_groups(
+            c,
+            graph,
+            memory,
+            quest_ref=quest_ref,
+            paper_id_filter=canonical,
+            source_quest_ref=source_quest_ref,
+        )
+        grp = groups.get(canonical)
+        if grp is None:
+            return {"status": "not_found", "result": None}
+        token = bind_page(
+            {"entry": "literature_read", "quest_ref": quest_ref, "paper_id": canonical, "section": section},
+            rev_parts,
+            offset=offset,
+            query_revision=query_revision,
+        )
+        drawer_items = list(grp[section])
+        page_items = drawer_items[offset : offset + limit]
+        next_offset = offset + len(page_items) if page_items and offset + len(page_items) < len(drawer_items) else None
+        payload: dict[str, object] = {
+            "status": "accepted",
+            "result": {
+                "paper_id": canonical,
+                "title": str(grp["title"] or canonical),
+                "source": str(grp["source"] or ""),
+                "fulltext_status": str(grp["fulltext_status"]),
+                "question_count": len(grp["question_refs"]),
+                "counts": {
+                    "judgments": len(grp["judgments"]),
+                    "selections": len(grp["selections"]),
+                    "notes": len(grp["notes"]),
+                },
+                "section": section,
+                **page_envelope(
+                    items=page_items,
+                    total=len(drawer_items),
+                    offset=offset,
+                    limit=limit,
+                    next_offset=next_offset,
+                    query_revision=token,
+                ),
+            },
+        }
+        return carry_source_quest_ref(payload, source_quest_ref)
 
 
 def research_content_operations(*, research_graph, research_memory, agent_runtime, human_collaboration=None,
@@ -1341,8 +1654,22 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                 manual_page = initialization_materials.try_read_manual_material(context, arguments)
                 if manual_page is not None:
                     return manual_page
-            result = read_content(research_graph,research_memory,quest_ref=quest_ref,human_collaboration=human_collaboration,page_cache=page_cache,
-                reader_source_quest_ref=selected_quest, **arguments)
+            caller_quest_ref = None
+            if selected_quest is not None:
+                try:
+                    caller_quest_ref = _quest(agent_runtime, context)
+                except OwnerConflict:
+                    caller_quest_ref = None
+            result = read_content(
+                research_graph,
+                research_memory,
+                quest_ref=quest_ref,
+                human_collaboration=human_collaboration,
+                page_cache=page_cache,
+                reader_source_quest_ref=selected_quest,
+                caller_quest_ref=caller_quest_ref,
+                **arguments,
+            )
             if selected_quest is not None:
                 binding = result.get("selected_evidence_binding")
                 if binding is not None:
@@ -1381,32 +1708,106 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
             "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":65536}},
             "required":["source_ref"],"additionalProperties":False},
         output_schema={"type":"object"},handler=invoke)]
-    for name,reader in (("research_graph.questions.page",discover_questions),("research_graph.literature.page",discover_literature)):
-        def discover(context,arguments,reader=reader):
-            try:
-                arguments = dict(arguments)
-                entry_kind = arguments.pop("entry_kind", "questions")
-                if entry_kind == "quests":
-                    _quest(agent_runtime, context)
-                    if context.root_kind != "companion" or human_collaboration is None or "source_quest_ref" in arguments:
-                        raise OwnerConflict("content_quest_not_authorized")
-                    return discover_authorized_quests(research_graph, human_collaboration, **arguments)
-                selected_quest = arguments.pop("source_quest_ref", None)
-                quest_ref = _reading_quest(agent_runtime, context,
-                    source_quest_ref=selected_quest, human_collaboration=human_collaboration)
-                return reader(research_graph, research_memory, quest_ref=quest_ref,
-                    source_quest_ref=selected_quest, **arguments)
-            except OwnerConflict as error:raise SemanticMcpError(error.code, error.details) from error
-        properties={"source_quest_ref":{"type":"string","minLength":1,"maxLength":256}, "query":{"type":"string","maxLength":1024},"offset":{"type":"integer","minimum":0},
-                    "limit":{"type":"integer","minimum":1,"maximum":MAX_LIST_PAGE_LIMIT,"default":DEFAULT_LIST_PAGE_LIMIT},
-                    "query_revision":{"type":"string","pattern":QUERY_REVISION_PATTERN}}
-        if reader is discover_questions:properties["entry_kind"]={"type":"string","enum":["questions","quests"]}
-        if reader is discover_literature:
-            properties["record_ref"] = {"type": "string", "minLength": 1, "maxLength": 1024}
-            properties["snapshot_offset"] = {"type": "integer", "minimum": 0}
-        operations.append(SemanticOperation(semantic_operation_id=name,owning_module=name.split('.')[0],
-            description="Discover accepted sources by research clues (offset/limit, default 20, max 25, next_offset == null ends, total == 0 means no match). For questions.page, Companion can first select entry_kind=quests to page current HC-authorized Quest identities. Companion may set source_quest_ref for another currently HC-authorized Quest; other roots retain the current Quest. Follow each canonical {\"operation_id\", \"arguments\"} reader. Optional query_revision (qrev_) detects source changes without binding limit; research_query_changed requires restarting at offset=0. Literature also links accepted Question-specific judgments to their exact content.",
-            input_schema={"type":"object","properties":properties,"additionalProperties":False},output_schema={"type":"object"},handler=discover))
+    def discover_questions_handler(context, arguments):
+        try:
+            arguments = dict(arguments)
+            entry_kind = arguments.pop("entry_kind", "questions")
+            if entry_kind == "quests":
+                _quest(agent_runtime, context)
+                if context.root_kind != "companion" or human_collaboration is None or "source_quest_ref" in arguments:
+                    raise OwnerConflict("content_quest_not_authorized")
+                return discover_authorized_quests(research_graph, human_collaboration, **arguments)
+            selected_quest = arguments.pop("source_quest_ref", None)
+            quest_ref = _reading_quest(
+                agent_runtime,
+                context,
+                source_quest_ref=selected_quest,
+                human_collaboration=human_collaboration,
+            )
+            return discover_questions(
+                research_graph,
+                research_memory,
+                quest_ref=quest_ref,
+                source_quest_ref=selected_quest,
+                **arguments,
+            )
+        except OwnerConflict as error:
+            raise SemanticMcpError(error.code, error.details) from error
+
+    def discover_literature_handler(context, arguments):
+        try:
+            arguments = dict(arguments)
+            selected_quest = arguments.pop("source_quest_ref", None)
+            quest_ref = _reading_quest(
+                agent_runtime,
+                context,
+                source_quest_ref=selected_quest,
+                human_collaboration=human_collaboration,
+            )
+            return discover_literature(
+                research_graph,
+                research_memory,
+                quest_ref=quest_ref,
+                source_quest_ref=selected_quest,
+                **arguments,
+            )
+        except OwnerConflict as error:
+            raise SemanticMcpError(error.code, error.details) from error
+
+    common_page_props = {
+        "source_quest_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+        "query": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "词法关键词检索（非语义向量）。建议 2-5 核心词（支持中英混杂无空格）；精确短语或标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。",
+        },
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_PAGE_LIMIT, "default": DEFAULT_LIST_PAGE_LIMIT},
+        "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
+    }
+    operations.append(
+        SemanticOperation(
+            semantic_operation_id="research_graph.questions.page",
+            owning_module="research_graph",
+            description=(
+                "分页列出当前 Quest 已接纳的 Question 顶层卡片（默认按 active→pruned 与接纳时间排序；offset/limit 默认 20、上限 25，next_offset==null 判到底）。"
+                "卡片含 summary_source ('reasoning'|'objective')；传入 query 时对 7 层已接纳内容做词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词）并返回 Top 3 matched_hits 及 more_hits_reader。"
+                "Companion 可传 entry_kind='quests' 发现获授权 Quest。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    **common_page_props,
+                    "entry_kind": {"type": "string", "enum": ["questions", "quests"]},
+                },
+                "additionalProperties": False,
+            },
+            output_schema={"type": "object"},
+            handler=discover_questions_handler,
+        )
+    )
+    operations.append(
+        SemanticOperation(
+            semantic_operation_id="research_graph.literature.page",
+            owning_module="research_graph",
+            description=(
+                "分页列出当前 Quest 文献（entry_kind='papers' 默认 | 'snapshots'）。"
+                "papers 按 canonical paper_id 聚合单调 fulltext_status (obtained>abstract_only>missing)、question_count 与 judgment_count，主 reader 永指 research_graph.literature.read(paper_id)。"
+                "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词）。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    **common_page_props,
+                    "entry_kind": {"type": "string", "enum": ["papers", "snapshots"]},
+                    "paper_id": {"type": "string", "minLength": 1, "maxLength": 1024},
+                },
+                "additionalProperties": False,
+            },
+            output_schema={"type": "object"},
+            handler=discover_literature_handler,
+        )
+    )
     return (*operations, *asset_lifecycle_operations(
         research_graph, research_memory, agent_runtime, target_run_agent, human_collaboration
     ))

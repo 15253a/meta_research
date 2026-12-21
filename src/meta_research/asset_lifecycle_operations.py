@@ -28,43 +28,59 @@ _TARGET_NOTE_RESERVED_PROVENANCE = frozenset(
 )
 
 
-_BINDING_STRING = {"type": "string", "minLength": 1, "maxLength": 16000}
-ASSET_BINDING_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "asset_ref": _BINDING_STRING,
-        "version_ref": _BINDING_STRING,
-        "content_hash": _BINDING_STRING,
-        "manifest_hash": _BINDING_STRING,
-        "receipt": {
-            "type": "object",
-            "properties": {
-                name: _BINDING_STRING
-                for name in (
-                    "issuer",
-                    "kind",
-                    "receipt_ref",
-                    "subject_ref",
-                    "payload_hash",
-                )
-            },
-            "required": [
-                "issuer",
-                "kind",
-                "receipt_ref",
-                "subject_ref",
-                "payload_hash",
-            ],
-        },
-    },
-    "required": [
-        "asset_ref",
-        "version_ref",
-        "content_hash",
-        "manifest_hash",
-        "receipt",
-    ],
-}
+_PRIVATE_ASSET_FIELDS = frozenset({"content_hash", "manifest_hash", "receipt", "receipt_hash"})
+
+
+def _public_asset_dict(raw: dict[str, object] | None) -> dict[str, object] | None:
+    if raw is None:
+        return None
+    out = {k: v for k, v in raw.items() if k not in _PRIVATE_ASSET_FIELDS}
+    if "provenance" in out:
+        prov = out["provenance"]
+        if isinstance(prov, dict):
+            clean_prov = {
+                k: v
+                for k, v in prov.items()
+                if k not in {"original_source", "source_locator", "source_content_hash"}
+                and not k.endswith("_hash")
+            }
+            if isinstance(clean_prov.get("source"), dict):
+                src = dict(clean_prov["source"])
+                ref_val = src.get("reference_ref")
+                if isinstance(ref_val, str) and ref_val.startswith("material:"):
+                    src.pop("reference_ref", None)
+                clean_prov["source"] = src
+            out["provenance"] = clean_prov
+    return out
+
+
+def _public_intake_result(raw: dict[str, object] | None) -> dict[str, object] | None:
+    if raw is None:
+        return None
+    out = {k: v for k, v in raw.items() if k not in _PRIVATE_ASSET_FIELDS}
+    if isinstance(out.get("asset"), dict):
+        out["asset"] = _public_asset_dict(out["asset"])
+    return out
+
+
+def _public_lifecycle_changes(changes: object) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    if not isinstance(changes, list):
+        return out
+    for ch in changes:
+        if not isinstance(ch, dict):
+            continue
+        item = {k: v for k, v in ch.items() if k not in _PRIVATE_ASSET_FIELDS}
+        if "evidence_bindings" in item:
+            bindings = item.pop("evidence_bindings")
+            if isinstance(bindings, list):
+                item["evidence_version_refs"] = [
+                    str(b["version_ref"])
+                    for b in bindings
+                    if isinstance(b, dict) and isinstance(b.get("version_ref"), str)
+                ]
+        out.append(item)
+    return out
 
 
 def _compact_target_note_result(raw: dict[str, object]) -> dict[str, object]:
@@ -136,7 +152,7 @@ def reconcile_asset_intake(memory, agent_runtime, *, context, effect_id: str) ->
         result = memory.reconcile_asset_intake_by_idempotency_key(effect_key)
         return {
             "status": "not_found" if result is None else result.status,
-            "result": None if result is None else result.as_public_dict(),
+            "result": _public_intake_result(None if result is None else result.as_public_dict()),
         }
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
@@ -191,8 +207,15 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     MAX_LIST_PAGE_LIMIT,
                     bind_page,
                     canonical_reader,
+                    carry_source_quest_ref,
                     page_envelope,
                     summary_head,
+                )
+                from meta_research.rg_semantic_search import (
+                    extract_semantic_fields,
+                    parse_query,
+                    score_semantic_fields,
+                    search_sort_key,
                 )
                 offset = arguments.get("offset", 0)
                 limit = arguments.get("limit", DEFAULT_LIST_PAGE_LIMIT)
@@ -200,8 +223,9 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     raise OwnerConflict("content_page_invalid")
                 query = str(arguments.get("query", ""))
                 query_revision = arguments.get("query_revision")
+                parsed = parse_query(query)
                 with memory._database.read() as connection:
-                    all_refs = (
+                    raw_rows = (
                         connection.execute(
                             text(
                                 "WITH family_scope AS ("
@@ -210,7 +234,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                                 "OR EXISTS (SELECT 1 FROM rm_asset_changes c WHERE c.asset_ref=a.asset_ref "
                                 "AND c.kind='initial' AND json_extract(c.payload_json,'$.origin_quest_ref')=:quest)), "
                                 "manifest_versions AS ("
-                                "SELECT DISTINCT v.asset_ref,v.version_ref,v.version_number "
+                                "SELECT DISTINCT v.asset_ref,v.version_ref,v.version_number,v.display_name,v.media_type,v.source_kind "
                                 "FROM rm_target_root_completion_manifests m "
                                 "JOIN rg_targets t ON t.target_ref=m.target_ref "
                                 "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
@@ -219,47 +243,67 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                                 "AND accepted.manifest_ref=m.manifest_ref "
                                 "JOIN json_each(m.entries_json) e "
                                 "JOIN rm_asset_versions v ON v.version_ref=json_extract(e.value,'$.binding.version_ref') "
-                                "WHERE g.quest_ref=:quest AND instr(lower(v.display_name),lower(:query))>0), "
+                                "WHERE g.quest_ref=:quest), "
                                 "candidates AS ("
-                                "SELECT f.asset_ref,NULL AS exact_version_ref FROM family_scope f "
-                                "WHERE EXISTS (SELECT 1 FROM rm_asset_versions v WHERE v.asset_ref=f.asset_ref "
-                                "AND instr(lower(v.display_name),lower(:query))>0) "
-                                "UNION ALL SELECT asset_ref,version_ref FROM ("
+                                "SELECT f.asset_ref,NULL AS exact_version_ref,v.display_name,v.media_type,v.source_kind "
+                                "FROM family_scope f "
+                                "JOIN rm_asset_versions v ON v.version_ref=("
+                                "  SELECT v2.version_ref FROM rm_asset_versions v2 "
+                                "  WHERE v2.asset_ref=f.asset_ref ORDER BY v2.version_number DESC LIMIT 1) "
+                                "UNION ALL SELECT asset_ref,version_ref,display_name,media_type,source_kind FROM ("
                                 "SELECT m.*,ROW_NUMBER() OVER (PARTITION BY m.asset_ref ORDER BY m.version_number DESC) AS selected "
                                 "FROM manifest_versions m WHERE NOT EXISTS "
                                 "(SELECT 1 FROM family_scope f WHERE f.asset_ref=m.asset_ref)) WHERE selected=1) "
-                                "SELECT c.asset_ref,c.exact_version_ref FROM candidates c "
+                                "SELECT c.asset_ref,c.exact_version_ref,c.display_name,c.media_type,c.source_kind "
+                                "FROM candidates c "
                                 "JOIN rm_assets a ON a.asset_ref=c.asset_ref "
                                 "ORDER BY a.created_at DESC,a.asset_ref"
                             ),
-                            {
-                                "quest": quest,
-                                "query": query,
-                            },
+                            {"quest": quest},
                         )
                         .all()
                     )
+                if parsed.is_empty:
+                    all_refs = [(str(r.asset_ref), r.exact_version_ref) for r in raw_rows]
+                else:
+                    scored = []
+                    for r in raw_rows:
+                        fields = extract_semantic_fields(
+                            {
+                                "asset_ref": str(r.asset_ref),
+                                "version_ref": str(r.exact_version_ref or ""),
+                                "display_name": str(r.display_name or ""),
+                                "media_type": str(r.media_type or ""),
+                                "source_kind": str(r.source_kind or ""),
+                            }
+                        )
+                        match = score_semantic_fields(parsed, fields)
+                        if match is not None:
+                            scored.append((search_sort_key(match, str(r.asset_ref)), (str(r.asset_ref), r.exact_version_ref)))
+                    scored.sort(key=lambda pair: pair[0])
+                    all_refs = [pair[1] for pair in scored]
                 qrev = bind_page(
                     {"entry": "assets", "quest_ref": quest, "query": query},
-                    [[str(row[0]), str(row[1] or "")] for row in all_refs],
+                    [[a, str(v or "")] for a, v in all_refs],
                     offset=offset,
                     query_revision=query_revision,
                 )
                 total = len(all_refs)
                 items = []
+                source_quest_ref = arguments.get("source_quest_ref")
                 for asset_ref, exact_version_ref in all_refs[offset : offset + limit]:
-                    # A Target manifest grants its exact version, not every
-                    # later version in the same asset family.
+                    # Main SQL already enforces quest_ref scope; no redundant N+1 verify_asset_quest_scope here.
                     lifecycle = status(asset_ref, exact_version_ref)
                     version_ref = lifecycle['version_ref']
-                    graph.verify_asset_quest_scope(version_ref, quest_ref=quest)
                     asset = memory.query_asset_version(version_ref)
                     lifecycle_state = lifecycle['state']
                     reader = canonical_reader(
                         "research_memory.content.read",
                         {"source_ref": version_ref, "version_ref": version_ref},
-                        source_quest_ref=arguments.get("source_quest_ref"),
+                        source_quest_ref=source_quest_ref,
                     )
+                    pub_asset = _public_asset_dict(asset.as_public_dict()) or {}
+                    pub_asset["lifecycle_state"] = lifecycle_state
                     items.append(
                         {
                             **summary_head(
@@ -269,35 +313,35 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                                 summary=f"[{lifecycle_state}] {asset.media_type} ({asset.source_kind})",
                                 reader=reader,
                             ),
-                            "asset": {
-                                **asset.as_public_dict(),
-                                "lifecycle_state": lifecycle_state,
-                            },
+                            "asset": pub_asset,
                             "lifecycle": lifecycle,
                             "reader": reader,
                         }
                     )
                 next_offset = offset + len(items) if items and offset + len(items) < total else None
-                return page_envelope(
-                    items=items,
-                    total=total,
-                    offset=offset,
-                    limit=limit,
-                    next_offset=next_offset,
-                    query_revision=qrev,
+                return carry_source_quest_ref(
+                    page_envelope(
+                        items=items,
+                        total=total,
+                        offset=offset,
+                        limit=limit,
+                        next_offset=next_offset,
+                        query_revision=qrev,
+                    ),
+                    source_quest_ref,
                 )
             version_ref = arguments["version_ref"]
             graph.verify_asset_quest_scope(version_ref, quest_ref=quest)
             asset = memory.query_asset_version(version_ref)
             if action == "lifecycle":
-                from meta_research.research_pagination import with_reader_quest
+                from meta_research.research_pagination import carry_source_quest_ref, with_reader_quest
                 lifecycle = dict(memory.query_asset_lifecycle(asset.asset_ref))
                 lifecycle["reference_revision"] = graph.query_asset_reference_revision()
                 source_quest_ref = arguments.get("source_quest_ref")
+                lifecycle["changes"] = _public_lifecycle_changes(lifecycle.get("changes"))
                 versions = []
                 for item in lifecycle.get("versions", []):
-                    entry = dict(item)
-                    entry.pop("changes", None)
+                    entry = {k: v for k, v in item.items() if k not in _PRIVATE_ASSET_FIELDS and k != "changes"}
                     entry_reader = entry.get("reader")
                     if isinstance(entry_reader, dict):
                         entry["reader"] = with_reader_quest(entry_reader, source_quest_ref)
@@ -321,7 +365,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                         },
                         source_quest_ref,
                     )
-                return lifecycle
+                return carry_source_quest_ref(lifecycle, source_quest_ref)
             lifecycle = status(asset.asset_ref)
             current = memory.query_current_asset(asset.asset_ref)
             return {
@@ -409,6 +453,15 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                     if not isinstance(text_value, str):
                         raise OwnerConflict("asset_content_required")
                     values["content"] = text_value.encode("utf-8")
+                # Resolve minimal change.evidence_version_refs gate-behind into full AcceptedAssetBinding dicts.
+                if isinstance(values.get("change"), dict) and "evidence_version_refs" in values["change"]:
+                    raw_change = dict(values["change"])
+                    ev_refs = raw_change.pop("evidence_version_refs")
+                    raw_change["evidence_bindings"] = [
+                        graph.verify_asset_quest_scope(vref, quest_ref=quest).as_dict()
+                        for vref in ev_refs
+                    ]
+                    values["change"] = raw_change
                 values["origin_quest_ref"] = quest
                 values["effect_scope_required"] = True
                 request = AssetIntakeRequest(**values)
@@ -438,7 +491,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                 if selected_source is not None:
                     replay = memory.query_asset_intake_by_idempotency_key(effect_key, request)
                     if replay is not None and replay.status in {"accepted", "failed"}:
-                        return replay.as_public_dict()
+                        return _public_intake_result(replay.as_public_dict())
                     observed_source = selected_source.inspect()
 
                 def effect_scope():
@@ -491,15 +544,17 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                         idempotency_key=effect_key,
                         effect_scope=effect_scope,
                     )
-                return result.as_public_dict()
+                return _public_intake_result(result.as_public_dict())
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
 
     read_descriptions = {
         "page": (
             "Page accepted asset families in the current Quest with canonical {\"operation_id\", \"arguments\"} readers (offset/limit, default 20, max 25, next_offset == null ends, total == 0 means no match; optional qrev_ query_revision). "
+            "query is lexical keyword search (not vector search; 2-5 keywords CN/EN mixed ok; \"...\" for exact phrases; >32 terms truncated to first 32). "
             "Family-authorized assets use lifecycle selection while manifest-only assets use the newest matching accepted version. "
-            "Companion may select source_quest_ref for another currently HC-authorized Quest and carry it in returned readers."
+            "Companion may select source_quest_ref for another currently HC-authorized Quest and carry it in returned readers. "
+            "On version_stale, omit query_revision and restart at offset=0."
         ),
         "lifecycle": (
             "Read the lifecycle history (single top-level changes[]), supersession chain, correction explanations, and per-version canonical {\"operation_id\", \"arguments\"} readers for one exact asset version_ref. "
@@ -516,7 +571,11 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
     for action in ("page", "lifecycle"):
         properties = (
             {
-                "query": {"type": "string", "maxLength": 1024},
+                "query": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。",
+                },
                 "offset": integer,
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_PAGE_LIMIT, "default": DEFAULT_LIST_PAGE_LIMIT},
                 "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
@@ -593,7 +652,6 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
              "allOf": [{"not": {"required": ["text"]}}, {"not": {"required": ["target_workspace_note"]}}]},
         ],
     }
-    binding_schema = ASSET_BINDING_SCHEMA
     intake_schema["properties"]["change"] = {
         "type": "object",
         "properties": {
@@ -612,12 +670,12 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
                 **string,
                 "description": "Required for correction. State the affected scientific scope.",
             },
-            "evidence_bindings": {
+            "evidence_version_refs": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 32,
-                "items": binding_schema,
-                "description": "Required for correction. Use exact accepted RM bindings.",
+                "items": {"type": "string", "minLength": 1, "maxLength": 1024},
+                "description": "Required for correction. Supply accepted asset_version_* refs (resolved gate-behind).",
             },
             "impact": {
                 "type": "array",
@@ -652,7 +710,7 @@ def asset_lifecycle_operations(graph, memory, agent_runtime, target_run_agent=No
             {
                 "if": {"properties": {"kind": {"const": "correction"}}},
                 "then": {
-                    "required": ["error", "scope", "evidence_bindings"],
+                    "required": ["error", "scope", "evidence_version_refs"],
                     "anyOf": [
                         {
                             "required": ["impact"],

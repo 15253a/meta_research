@@ -428,13 +428,9 @@ class AssetLifecycleOwnerMixin:
                 ),
                 {"ref": asset_ref},
             ).all()
-            by_version = {v.version_ref: [] for v in versions}
             predecessors, successors = {}, {}
             for change in changes:
-                by_version[change['version_ref']].append(change)
                 predecessor = change['predecessor_version_ref']
-                if predecessor is not None and predecessor != change['version_ref']:
-                    by_version[predecessor].append(change)
                 if change['kind'] != 'retirement':
                     predecessors.setdefault(change['version_ref'], predecessor)
                     if predecessor is not None:

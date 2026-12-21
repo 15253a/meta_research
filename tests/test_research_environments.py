@@ -94,7 +94,7 @@ def _public_env(record, *, ref_key="environment_ref"):
 
 
 def _strip_summary_head(items):
-    return [{k: v for k, v in item.items() if k not in {"ref", "label", "kind", "summary", "reader"}} for item in items]
+    return [{k: v for k, v in item.items() if k not in {"ref", "label", "kind", "summary", "reader", "derived_count", "reference_count"}} for item in items]
 
 
 def test_environment_pages_preserve_metadata_and_do_not_discover_other_quests(runtime):
@@ -112,7 +112,9 @@ def test_environment_pages_preserve_metadata_and_do_not_discover_other_quests(ru
     assert {item["environment_ref"] for item in items} == expected
     assert all(item["metadata"]["conditions"] == "Booking required" for item in items)
     assert graph.query_environment(foreign["environment_ref"], quest_ref=one.quest_ref) is None
-    assert _strip_summary_head(graph.query_environments(query="EEG-7", quest_ref=two.quest_ref)["items"]) == [foreign]
+    found_two = graph.query_environments(query="EEG-7", quest_ref=two.quest_ref)["items"]
+    assert [it["environment_ref"] for it in found_two] == [foreign["environment_ref"]]
+    assert found_two[0]["metadata"] == foreign["metadata"] and found_two[0]["source"] == foreign["source"]
     for arguments in ({"limit": 101}, {"offset": -1}, {"environment_ref": "e", "question_ref": "q"}):
         with pytest.raises(OwnerConflict, match="environment_page"):
             graph.query_environments(**arguments)
@@ -222,8 +224,10 @@ def test_real_root_mcp_blocks_foreign_resources_content_and_question_writes(runt
     ))
     channel = _channel(gateway, _scope(runtime, quest_ref=one.quest_ref, root_kind="idea"))
     own_read = _accepted(_call(gateway, channel, "read", environment_ref=own["environment_ref"]))
-    assert own_read["derived"] == [] and own_read["derived_count"] == 0 and own_read["reference_count"] == 0
-    assert {k: v for k, v in own_read.items() if k not in {"derived", "derived_count", "reference_count"}} == _public_env(own)
+    assert own_read["counts"] == {"selections": 0, "references": 0, "derived": 0}
+    assert own_read["section"] == "selections" and own_read["items"] == []
+    assert own_read["environment_ref"] == own["environment_ref"]
+    assert own_read["name"] == own["name"] and own_read["meaning"] == own["meaning"]
     assert _call(gateway, channel, "read", environment_ref=foreign["environment_ref"])["structuredContent"]["status"] == "not_found"
     page_items = _call(gateway, channel, "page")["structuredContent"]["items"]
     assert [item["environment_ref"] for item in page_items] == [own["environment_ref"]]

@@ -323,8 +323,11 @@ def read_human_interaction(
             )
             from meta_research.work_materials import project_agent_guidance_materials
 
+            is_cross_quest = bool(selected_quest is not None and selected_quest != scope.get("quest_ref"))
             with human_collaboration._database.read() as connection:
-                value = project_agent_guidance_materials(connection, quest_ref, value)
+                value = project_agent_guidance_materials(
+                    connection, quest_ref, value, cross_quest=is_cross_quest
+                )
             value.pop("guidance_hash", None)
             value.pop("receipt_hash", None)
             value.pop("receipt", None)
@@ -575,6 +578,7 @@ def read_human_interaction(
             page = human_collaboration.query_research_response_page(
                 quest_ref=quest_ref,
                 request_ref=request_ref,
+                query=query,
                 offset=effective_offset,
                 limit=list_limit,
                 query_revision=effective_revision,
@@ -959,13 +963,11 @@ def read_human_interaction(
             }
 
         raise OwnerConflict("research_help_selection_invalid")
+    except DomainRejected:
+        raise
     except (OwnerConflict, ValueError) as error:
         code = getattr(error, "code", str(error))
         details = getattr(error, "details", None)
-        if code == "research_query_changed":
-            details = dict(details or {})
-            details["path"] = ["cursor"]
-            details["correction"] = "Owner records changed; restart from the first page without cursor."
         raise SemanticMcpError(code, details) from error
 
 
@@ -987,10 +989,9 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                 "Binary material files return {source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint}."
             ),
             error_descriptions={
-                "research_query_changed": "Underlying human collaboration records changed; restart from offset=0.",
+                "research_query_changed": "数据已更新，请省略 query_revision 从 offset=0 重查。",
                 "research_cursor_invalid": "Legacy cursor is malformed or belongs to a different entry_kind; prefer offset + limit.",
                 "research_help_selection_invalid": "Invalid combination of entry_kind and exact selectors.",
-                "content_version_unbound": "version_ref does not match the exact stored record hash.",
                 "content_quest_not_authorized": "Materials are strictly restricted to the current Quest.",
             },
             input_schema={
@@ -1021,7 +1022,7 @@ def human_interaction_operations(*, agent_runtime, human_collaboration) -> tuple
                     "query": {
                         "type": "string",
                         "maxLength": 1024,
-                        "description": "Search text for listings across requests, guidance, treatments, or materials.",
+                        "description": "词法关键词检索（非语义向量）；覆盖 requests/responses/guidance/treatments/materials；建议 2-5 核心词支持中英混杂；精确短语加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。",
                     },
                     "limit": {
                         "type": "integer",

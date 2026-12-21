@@ -40,7 +40,8 @@ def test_0100_migration_clean_db_single_head_and_fk_check(tmp_path: Path) -> Non
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         version = conn.execute("SELECT version_num FROM alembic_version").fetchall()
         assert len(version) == 1
-        assert version[0][0] == "0101_r9_t09_bundle_dispatch_and_closure"
+        from migration_support import schema_head
+        assert version[0][0] == schema_head()
 
         role_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(rg_experiment_asset_roles)").fetchall()
@@ -215,18 +216,20 @@ def test_end_to_end_target_commit_roles_forbid_reattribution_and_agent_blocker(
             assert len(promoted["literature_refs"]) == 2
             assert promoted["literature_refs"][0] != promoted["literature_refs"][1]
 
-            # Verify literature.page emits distinct selection_path ReaderRefs (no entry_path)
-            # and resolve_resource_selection handles resource_kind="literature".
+            # Verify literature.page emits canonical paper_id cards and literature.read(section="selections")
+            # emits distinct selection_path ReaderRefs (no entry_path), and resolve_resource_selection handles resource_kind="literature".
             from fastapi.testclient import TestClient
-            from meta_research.research_content import _read_content, discover_literature
+            from meta_research.research_content import _read_content, discover_literature, read_literature_paper
             from meta_research.resource_selections import content_selection_ref
             from meta_research.web import create_app
 
             lit_page = discover_literature(rt.owners.research_graph, rt.owners.research_memory, quest_ref=quest_ref)
-            by_paper = {item["record_ref"]: item for item in lit_page["items"]}
+            by_paper = {item["paper_id"]: item for item in lit_page["items"]}
             assert "arxiv:2501.10001" in by_paper and "arxiv:2501.10002" in by_paper
-            r1 = by_paper["arxiv:2501.10001"]["readers"][0]
-            r2 = by_paper["arxiv:2501.10002"]["readers"][0]
+            p1_sel = read_literature_paper(rt.owners.research_graph, rt.owners.research_memory, quest_ref=quest_ref, paper_id="arxiv:2501.10001", section="selections")
+            p2_sel = read_literature_paper(rt.owners.research_graph, rt.owners.research_memory, quest_ref=quest_ref, paper_id="arxiv:2501.10002", section="selections")
+            r1 = p1_sel["result"]["items"][0]["reader"]
+            r2 = p2_sel["result"]["items"][0]["reader"]
             assert r1["arguments"]["selection_path"] != r2["arguments"]["selection_path"]
             assert "entry_path" not in r1["arguments"] and "entry_path" not in r2["arguments"]
             p1_read = _read_content(rt.owners.research_graph, rt.owners.research_memory, quest_ref=quest_ref, **r1["arguments"])

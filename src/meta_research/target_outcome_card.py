@@ -713,11 +713,22 @@ def project_target_outcome_card(
                     elif lc.status == "failed":
                         db_inferred_status = "technical_blocker"
             if db_inferred_status is None:
+                fe = conn.execute(
+                    text(
+                        "SELECT state FROM ar_target_frontier_entries "
+                        "WHERE target_ref = :target_ref"
+                    ),
+                    {"target_ref": target_ref},
+                ).first()
+                if fe is not None and str(fe.state) == "running":
+                    db_inferred_status = "running"
+            if db_inferred_status is None:
                 declined_auth = conn.execute(
                     text(
-                        "SELECT r.request_ref, r.status, d.decision, d.reason_code, r.obligation, r.business_purpose "
+                        "SELECT r.request_ref, r.status, d.decision, e.reason_code, r.obligation, r.business_purpose "
                         "FROM owner_human_requests r "
                         "LEFT JOIN owner_human_request_dispositions d ON d.request_ref = r.request_ref "
+                        "LEFT JOIN owner_human_request_evaluations e ON e.evaluation_ref = d.evaluation_ref "
                         "WHERE r.kind = 'capability_authorization' "
                         "AND ("
                         "  json_extract(r.target_assertion_json, '$.condition.target_ref') = :target_ref "

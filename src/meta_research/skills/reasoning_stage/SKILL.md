@@ -9,8 +9,8 @@ description: 分析本轮工作，经 RG 六入口审视整体路线与关键关
 
 ## 1. 输入与平铺输出契约
 
-- **首轮必保区**：`cycle_position`（Question、Goal 与条件）、`prior_accepted_bindings`、`plan_evidence_input`（完整 FormalPlan 含 `selected_evidence_bindings` 与未安排 gap）。
-- **64 KiB 预览区（超限可折叠，按 `reader` 补读）**：`research_context`（留 `graph_binding` 指针）、`rg_overview`、`upstream_stage_closure`/Bundle `notes` 与含多 Run 指标、笔记摘录及 `D1/E1/L1` 短号的 Target 摘要。
+- **首轮必保区**：`cycle_position`（Question、Goal 与条件）、`prior_accepted_bindings`、`plan_evidence_input`（完整 FormalPlan 含 `selected_evidence_bindings` 与未安排 gap）、`rg_overview`（<= 3 KiB 永不折叠/淘汰的 RG 13 计数地图）。
+- **64 KiB 预览区（超限可折叠，按 `reader` 补读）**：`research_context`（留 `graph_binding` 指针）、`upstream_stage_closure`/Bundle `notes` 与含多 Run 指标、笔记摘录及 `D1/E1/L1` 短号的 Target 摘要。
 
 统一返回顶层平铺三键对象（**严禁** `provider_output`、`schema_ref` 或自填 `outcome_ref`，详规见[语义契约](references/contract.md)）：
 `{"outcome": {...}, "new_question": null | {...}, "transition": {...}}`
@@ -27,15 +27,15 @@ description: 分析本轮工作，经 RG 六入口审视整体路线与关键关
 
 | 边界 | 精确范围（与 Bundle 对称，见[Owner 操作](references/owner-operations.md)） |
 | :--- | :--- |
-| **可读** | `tools.catalog.page`/`tools.contracts.read`/`effects.reconcile`/`advancement_engine.research_time.read`/`human_interaction.read`/`human_guidance.read`；RG 只读（`questions.page`/`question_history.read`/`question_relations.read`、`baselines.*`、`formal_results.read`/`target_formal_results.read`、`datasets.*`/`environments.*`/`literature.*`、`quest_goal.read`）；RM 与工作区（`stage_context.read` 5 切面、`research_notes.read`、`creation_basis.read`、`assets.page`/`.lifecycle`、`content.read`、挂载与 3 轮工作区）。 |
-| **可写** | `research_graph.candidates.promote`、RG 6 写口（`datasets.*`/`environments.*`/`literature.*` 的 `register`/`reference`）、`question_relations.record`、`quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
+| **可读** | `tools.catalog.page`/`tools.contracts.read`/`effects.reconcile`/`advancement_engine.research_time.read`/`human_interaction.read`/`human_guidance.read`；RG 只读（`questions.page`/`question_history.read`、`baselines.*`、`formal_results.read`/`target_formal_results.read`、`datasets.*`/`environments.*`/`literature.*`、`quest_goal.read`）；RM 与工作区（`stage_context.read` 5 切面、`research_notes.read`、`creation_basis.read`、`assets.page`/`.lifecycle`、`content.read`、挂载与 3 轮工作区）。 |
+| **可写** | `research_graph.candidates.promote`、RG 6 写口（`datasets.*`/`environments.*`/`literature.*` 的 `register`/`reference`）、`quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁签发 Owner receipt、自建 Question/Cycle 或关闭 Quest；严禁调外部写作工具、立项复制接口或读写内部库；严禁将技术阻塞伪装成科研发现。 |
 
 除 MCP 外，可按需使用 Codex 原生 Shell、文件工具与联网（`web_search`），遵守只读原件不可改与本角色写权边界。
 
 ## 3. 核心科研判断（Agent vs 系统）
 
-- **Agent 判断**：放回 RG 树比较竞争路线与矛盾；反复碰壁时用 `reframing` 重审前提。若最后 Target 后 Bundle 未再运行，按短号调 `research_graph.candidates.promote` 转正高价值候选（未选留 RM）并维护 `question_relations.record`。读 Bundle `notes` 决定 0–1 个 `new_question`（`direct`/`deepfetch`），建题与选题分别判断。时间预算仅作软估计（Appetite），不得机械截断高价值研究。可派原生子智能体只读核验；**子智能体无写隔离，严禁调任何 MCP 写口**。
+- **Agent 判断**：放回 RG 树比较竞争路线与矛盾；反复碰壁时用 `reframing` 重审前提。若最后 Target 后 Bundle 未再运行，按短号调 `research_graph.candidates.promote` 转正高价值候选（未选留 RM）。读 Bundle `notes` 决定 0–1 个 `new_question`（`direct`/`deepfetch`），建题与选题分别判断。时间预算仅作软估计（Appetite），不得机械截断高价值研究。可派原生子智能体只读核验；**子智能体无写隔离，严禁调任何 MCP 写口**。
 - **系统判断**：自动签发 `outcome_ref` 与历史绑定；校验 6 字段、`key_findings`/`cruxes` 非全空、引用与 `question_impacts` 归属、S1 `reuse_idea_set_ref` 自动回填及 `complete_quest` 交付卡/`completion_committed` 互斥锁；执行 3 轮清理。
 
 ## 4. 死锁红线与共享参考

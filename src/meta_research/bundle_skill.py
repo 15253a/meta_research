@@ -408,6 +408,7 @@ class BundleDispatchRequest:
     quest_goal_revision: dict[str, object] | None = None
     replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_inbox_checkpoints: tuple[dict[str, object], ...] = ()
+    rg_overview: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -448,6 +449,7 @@ class BundleTargetBatchRequest:
     quest_goal_revision: dict[str, object] | None = None
     replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_inbox_checkpoints: tuple[dict[str, object], ...] = ()
+    rg_overview: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -1708,6 +1710,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             position +
             stage_replacement_prompt(request) +
             (f"{_bundle_skill_instructions()}\n\n" if request.native_session_ref is None else "") +
+            (f"rg_overview={canonical_json(request.rg_overview)}\n" if request.native_session_ref is None and request.rg_overview is not None else "") +
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
             "根据本次 durable frontier 与 state 作完整调度决定。已交付的候选正文沿用原会话。"
             "selected_target_refs 可选择多个当前有权限且无 launch_input_errors 的 Target。"
@@ -1866,6 +1869,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             position +
             stage_replacement_prompt(request) +
             (f"{_bundle_skill_instructions()}\n\n" if request.native_session_ref is None else "") +
+            (f"rg_overview={canonical_json(request.rg_overview)}\n" if request.native_session_ref is None and request.rg_overview is not None else "") +
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
             "继续当前 Bundle 根，根据本次新结果与反馈三选一：继续派单（action='propose_targets'）、"
             "已收齐结果准备封口（action='complete_bundle'，可令 strategy_update=null 并在 rationale 写清总结与后续线索，门后自动收口）、"

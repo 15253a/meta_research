@@ -2232,7 +2232,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                         ta = json.loads(row.target_assertion_json) if row.target_assertion_json else {}
                     except (TypeError, ValueError):
                         ta = {}
-                    fields.extend(extract_semantic_fields(ta, allow_hex64=parsed.allow_hex64))
+                    fields.extend(extract_semantic_fields(ta))
                     for rrow in resps_by_req.get(req_ref, ()):
                         if rrow.decision:
                             fields.append(("decision", str(rrow.decision), 3))
@@ -2242,7 +2242,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                             facts = json.loads(rrow.facts_json) if rrow.facts_json else {}
                         except (TypeError, ValueError):
                             facts = {}
-                        fields.extend(extract_semantic_fields(facts, allow_hex64=parsed.allow_hex64))
+                        fields.extend(extract_semantic_fields(facts))
                     match = score_semantic_fields(parsed, fields)
                     if match is not None:
                         scored.append((match.sort_key, req_ref, row))
@@ -2351,12 +2351,20 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             response = _public_human_response(response_row)
             return {"response": response, "evaluation": request["evaluation"], "disposition": request["disposition"]}
 
-    def query_research_response_page(self, *, quest_ref, request_ref, offset=0, limit=20,
+    def query_research_response_page(self, *, quest_ref, request_ref, query="", offset=0, limit=20,
                                     query_revision=None):
-        """Read only the selected request's bounded replies, with exact HC receipts."""
+        """Read only the selected request's bounded replies (unified lexical search, zero 64-hex)."""
         from meta_research.research_pagination import bind_page, page_envelope, summary_head
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
+        from meta_research.rg_semantic_search import (
+            extract_semantic_fields,
+            parse_query,
+            score_semantic_fields,
+            search_sort_key,
+        )
+        if (type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25
+                or not isinstance(query, str) or len(query) > 1024):
             raise OwnerConflict("research_help_page_invalid")
+        parsed = parse_query(query)
         with self._database.read_snapshot() as connection:
             request = connection.execute(text(
                 "SELECT * FROM owner_human_requests WHERE request_ref=:ref"
@@ -2370,21 +2378,46 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "LEFT JOIN hc_reply_deliveries d ON d.response_ref=s.response_ref "
                 "WHERE s.request_ref=:ref ORDER BY s.response_ref"
             ), {"ref": request_ref}).all()
-            total = len(revisions)
             revision = bind_page({"entry": "human_responses", "quest_ref": quest_ref,
-                "request_ref": request_ref}, [list(row) for row in revisions],
+                "request_ref": request_ref, "query": query}, [list(row) for row in revisions],
                 offset=offset, query_revision=query_revision)
-            rows = connection.execute(text(
-                "SELECT responses.*, deliveries.receipt_json AS delivery_json, approvals.receipt_json AS time_budget_approval_json FROM hc_human_request_responses responses "
-                "LEFT JOIN ae_quest_time_budget_approvals approvals ON approvals.response_ref=responses.response_ref "
-                "LEFT JOIN hc_reply_deliveries deliveries ON deliveries.response_ref=responses.response_ref "
-                "AND deliveries.state='ready' WHERE responses.request_ref=:ref "
-                "ORDER BY responses.created_at DESC,responses.rowid DESC LIMIT :limit OFFSET :offset"
-            ), {"ref": request_ref, "limit": limit + 1, "offset": offset}).all()
-            raw_items = [_public_human_response(row) for row in rows[:limit]]
+            if parsed.is_empty:
+                total = len(revisions)
+                rows = connection.execute(text(
+                    "SELECT responses.*, deliveries.receipt_json AS delivery_json, approvals.receipt_json AS time_budget_approval_json FROM hc_human_request_responses responses "
+                    "LEFT JOIN ae_quest_time_budget_approvals approvals ON approvals.response_ref=responses.response_ref "
+                    "LEFT JOIN hc_reply_deliveries deliveries ON deliveries.response_ref=responses.response_ref "
+                    "AND deliveries.state='ready' WHERE responses.request_ref=:ref "
+                    "ORDER BY responses.created_at DESC,responses.rowid DESC LIMIT :limit OFFSET :offset"
+                ), {"ref": request_ref, "limit": limit + 1, "offset": offset}).all()
+                raw_items = [_public_human_response(row) for row in rows[:limit]]
+                has_more = len(rows) > limit
+            else:
+                all_rows = connection.execute(text(
+                    "SELECT responses.*, deliveries.receipt_json AS delivery_json, approvals.receipt_json AS time_budget_approval_json FROM hc_human_request_responses responses "
+                    "LEFT JOIN ae_quest_time_budget_approvals approvals ON approvals.response_ref=responses.response_ref "
+                    "LEFT JOIN hc_reply_deliveries deliveries ON deliveries.response_ref=responses.response_ref "
+                    "AND deliveries.state='ready' WHERE responses.request_ref=:ref "
+                    "ORDER BY responses.response_ref ASC"
+                ), {"ref": request_ref}).all()
+                scored = []
+                for row in all_rows:
+                    resp = _public_human_response(row)
+                    fields = [
+                        ("response_ref", str(resp.get("response_ref") or ""), 1),
+                        ("decision", str(resp.get("decision") or ""), 3),
+                        ("note", str(resp.get("note") or ""), 2),
+                        *extract_semantic_fields(resp.get("facts") or {}),
+                    ]
+                    match = score_semantic_fields(parsed, fields)
+                    if match is not None:
+                        scored.append((search_sort_key(match, str(resp["response_ref"])), resp))
+                scored.sort(key=lambda entry: entry[0])
+                total = len(scored)
+                raw_items = [entry[1] for entry in scored[offset : offset + limit]]
+                has_more = offset + len(raw_items) < total
             items = []
             for resp in raw_items:
-                resp_hash = canonical_hash(resp)
                 items.append(
                     {
                         **summary_head(
@@ -2394,14 +2427,13 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                             summary=str(resp.get("note") or resp.get("decision") or resp["response_ref"]),
                             reader={"operation_id": "human_interaction.read", "arguments": {
                                 "entry_kind": "responses", "request_ref": request_ref,
-                                "response_ref": resp["response_ref"], "version_ref": resp_hash,
+                                "response_ref": resp["response_ref"],
                             }},
                         ),
                         **resp,
-                        "response_content_hash": resp_hash,
                     }
                 )
-            next_offset = offset + len(items) if items and len(rows) > limit and offset + len(items) < total else None
+            next_offset = offset + len(items) if items and has_more and offset + len(items) < total else None
             return page_envelope(
                 items=items,
                 total=total,

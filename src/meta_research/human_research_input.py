@@ -52,9 +52,16 @@ class HumanResearchInputMixin:
             summary_head,
         )
         from meta_research.owners.human_collaboration_ladder import guidance_binding_from_row
+        from meta_research.rg_semantic_search import (
+            extract_semantic_fields,
+            parse_query,
+            score_semantic_fields,
+            search_sort_key,
+        )
         if (type(offset) is not int or offset < 0 or type(limit) is not int
                 or not 1 <= limit <= 25 or not isinstance(query, str) or len(query) > 1024):
             raise OwnerConflict("human_input_page_invalid")
+        parsed = parse_query(query)
         with self._database.read_snapshot() as connection:
             revisions = connection.execute(text(
                 "SELECT constraint_ref,revision,guidance_hash,status,receipt_hash FROM hc_soft_constraints "
@@ -68,17 +75,38 @@ class HumanResearchInputMixin:
             ), {"scope": "quest:" + quest_ref}).all()
             revision = bind_page({"entry": "guidance", "quest_ref": quest_ref, "query": query},
                 [list(row) for row in (*revisions, *treatments)], offset=offset, query_revision=query_revision)
-            total = int(connection.execute(text(
-                "SELECT count(*) FROM hc_soft_constraints WHERE scope_ref=:scope "
-                "AND (:query='' OR instr(lower(guidance_json),lower(:query))>0)"
-            ), {"scope": "quest:" + quest_ref, "query": query}).scalar_one())
-            rows = connection.execute(text(
-                "SELECT * FROM hc_soft_constraints WHERE scope_ref=:scope "
-                "AND (:query='' OR instr(lower(guidance_json),lower(:query))>0) "
-                "ORDER BY created_at DESC,constraint_ref LIMIT :limit OFFSET :offset"
-            ), {"scope": "quest:" + quest_ref, "query": query, "limit": limit + 1, "offset": offset}).all()
+            if parsed.is_empty:
+                total = int(connection.execute(text(
+                    "SELECT count(*) FROM hc_soft_constraints WHERE scope_ref=:scope"
+                ), {"scope": "quest:" + quest_ref}).scalar_one())
+                rows = connection.execute(text(
+                    "SELECT * FROM hc_soft_constraints WHERE scope_ref=:scope "
+                    "ORDER BY created_at DESC,constraint_ref LIMIT :limit OFFSET :offset"
+                ), {"scope": "quest:" + quest_ref, "limit": limit + 1, "offset": offset}).all()
+                selected_rows = rows[:limit]
+                has_more = len(rows) > limit
+            else:
+                all_rows = connection.execute(text(
+                    "SELECT * FROM hc_soft_constraints WHERE scope_ref=:scope ORDER BY constraint_ref"
+                ), {"scope": "quest:" + quest_ref}).all()
+                scored = []
+                for row in all_rows:
+                    binding = guidance_binding_from_row(row)
+                    guide = binding["guidance"]
+                    fields = [
+                        ("constraint_ref", str(row.constraint_ref), 1),
+                        ("status", str(row.status or ""), 1),
+                        *extract_semantic_fields(guide),
+                    ]
+                    match = score_semantic_fields(parsed, fields)
+                    if match is not None:
+                        scored.append((search_sort_key(match, str(row.constraint_ref)), row))
+                scored.sort(key=lambda entry: entry[0])
+                total = len(scored)
+                selected_rows = [entry[1] for entry in scored[offset : offset + limit]]
+                has_more = offset + len(selected_rows) < total
             items = []
-            for row in rows[:limit]:
+            for row in selected_rows:
                 binding = guidance_binding_from_row(row)
                 guide = binding["guidance"]
                 reader = canonical_reader(
@@ -107,7 +135,7 @@ class HumanResearchInputMixin:
                     "content_reader": content_reader,
                     "reader": reader,
                 })
-            next_offset = offset + len(items) if items and len(rows) > limit and offset + len(items) < total else None
+            next_offset = offset + len(items) if items and has_more and offset + len(items) < total else None
         return page_envelope(
             items=items,
             total=total,
@@ -192,7 +220,7 @@ class HumanResearchInputMixin:
                         ("treatment_ref", str(row.effect_key), 1),
                         ("root_kind", str(row.root_kind), 1),
                         ("run_ref", str(row.run_ref), 1),
-                        *extract_semantic_fields(receipt, allow_hex64=parsed.allow_hex64),
+                        *extract_semantic_fields(receipt),
                     ]
                     match = score_semantic_fields(parsed, fields)
                     if match is not None:

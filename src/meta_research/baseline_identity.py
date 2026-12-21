@@ -7,13 +7,18 @@ consistency and is only a discovery hint between independently named methods.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from sqlalchemy import text
 
+from meta_research.errors import ContractViolation
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json, new_ref
 from meta_research.research_pagination import (
+    DEFAULT_LIST_PAGE_LIMIT,
+    MAX_LIST_PAGE_LIMIT,
     bind_page,
     canonical_reader,
+    compact_summary,
     page_envelope,
     summary_head,
 )
@@ -21,9 +26,12 @@ from meta_research.rg_semantic_search import (
     compact_one_line,
     extract_semantic_fields,
     extract_snippet,
+    iter_target_manifests_streaming,
     parse_query,
+    safe_json_dict,
     score_from_term_hits,
     score_semantic_fields,
+    search_sort_key,
     summarize_structured_dict,
     term_hits_for_fields,
 )
@@ -31,6 +39,30 @@ from meta_research.rg_semantic_search import (
 METHOD_SCHEMA = "meta-research/baseline-method-version/v1"
 _IDENTITY_KEYS = {"baseline_ref", "method_key", "method_version", "method_contract"}
 _ENVELOPE_KEYS = _IDENTITY_KEYS | {"schema_ref", "run_bindings", "notes", "research_note_ref"}
+
+_ATTEMPT_METRICS_CAP = 12
+_METRICS_SECTION_CAP = 64
+
+_SHORT_ARTIFACT_ROLES = {
+    "implementation_asset": "implementation",
+    "checkpoint_artifact": "checkpoint",
+    "log_asset": "log",
+    "analysis_asset": "analysis",
+    "data_asset": "data",
+    "environment_asset": "environment",
+    "literature_asset": "literature",
+    "result_content": "result",
+    "implementation": "implementation",
+    "checkpoint": "checkpoint",
+    "log": "log",
+    "analysis": "analysis",
+    "data": "data",
+    "environment": "environment",
+    "literature": "literature",
+    "result": "result",
+}
+
+_SECTION_ORDER = ("variants", "runs", "evaluations", "attempts", "metrics", "artifacts")
 
 # Domain corrections only: integrity, receipt and execution-scope faults must
 # continue to fail closed instead of becoming a revisable research proposal.
@@ -47,6 +79,15 @@ BASELINE_METHOD_REJECTION_FEEDBACK = {
 }
 
 
+def _short_role(raw_role: object) -> str:
+    return _SHORT_ARTIFACT_ROLES.get(str(raw_role), str(raw_role))
+
+
+def _public_attempt_status(raw_status: object) -> str:
+    val = str(raw_status or "")
+    return "executed" if val == "measurement_accepted" else val
+
+
 def _ref(value, code, *, path=None):
     if (not isinstance(value, str) or not value.strip() or value != value.strip()
             or len(value) > 1024 or any(char in value for char in ("\x00", "\r", "\n"))):
@@ -55,8 +96,6 @@ def _ref(value, code, *, path=None):
 
 
 def _method_envelope(forward, *, allow_extra_keys: bool = False):
-    # Historical free-form contracts already used method_key without an explicit
-    # version envelope. Preserve that original byte-addressed meaning on replay.
     if not {"baseline_ref", "method_version", "method_contract"}.intersection(forward):
         return None
     extra = sorted(set(forward) - _ENVELOPE_KEYS)
@@ -133,7 +172,6 @@ def verify_baseline_method_identity(forward, baseline_row, method_row=None, *, d
         return
     envelope = _method_envelope(forward, allow_extra_keys=draft)
     if envelope is None:
-        # The exact original contract remains authoritative for historical rows.
         if canonical_json(stored) != canonical_json(forward):
             raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
         return
@@ -180,14 +218,7 @@ def normalize_baseline_declaration(
     run_key: str | None = None,
     field_path: str = "baseline",
 ) -> dict[str, object]:
-    """Normalize r9 Baseline declaration into internal method envelope (no schema change).
-
-    Accepted forms:
-      - ``None``: lightweight Target-scoped anchor ``(target_label, run_key)`` scoped by ``target_ref``
-      - ``"baseline_..."`` or ``{"baseline_ref": "baseline_..."}``
-      - ``{"key": str, "version": str = "v1", "description": str}`` (new or reuse)
-      - ``{"key": str, "version": str = "v1"}`` (reuse existing)
-    """
+    """Normalize r9 Baseline declaration into internal method envelope (no schema change)."""
     if raw is None:
         if not target_label or not run_key:
             raise OwnerConflict(
@@ -263,8 +294,6 @@ def resolve_baseline_method_identity(connection, *, forward, quest_ref, accepted
         return exact.baseline_ref, False
     envelope = _method_envelope(forward, allow_extra_keys=draft)
     if envelope is None:
-        # Only an already registered, byte-identical historical contract may use
-        # legacy identity. Every new method must declare its identity explicitly.
         raise OwnerConflict(
             "baseline_method_identity_required",
             {
@@ -327,18 +356,266 @@ def resolve_baseline_method_identity(connection, *, forward, quest_ref, accepted
     return baseline_ref, True
 
 
+def _bounded_exact_metrics(
+    raw_metrics_json: str | None,
+    *,
+    raw_result_tokens: dict[str, str] | None = None,
+    cap: int,
+) -> tuple[dict[str, str], int]:
+    """Return `(bounded_exact_metrics_dict, total_keys)` preserving trailing zeros."""
+    from meta_research.target_result_summary import (
+        _extract_exact_metric_pairs,
+        _extract_raw_json_object_entries,
+    )
+
+    if not isinstance(raw_metrics_json, str) or not raw_metrics_json.strip():
+        return {}, 0
+    total_keys = 0
+    fallback_dict: dict[str, object] | None = None
+    try:
+        raw_entries, _ = _extract_raw_json_object_entries(raw_metrics_json)
+        total_keys = len(raw_entries)
+    except ValueError:
+        parsed = safe_json_dict(raw_metrics_json)
+        total_keys = len(parsed)
+        fallback_dict = parsed
+    if total_keys == 0:
+        return {}, 0
+    pairs = _extract_exact_metric_pairs(
+        raw_metrics_json,
+        fallback_dict=fallback_dict,
+        raw_result_tokens=raw_result_tokens,
+        max_keys=cap,
+    )
+    return {p["key"]: p["value_text"] for p in pairs}, total_keys
+
+
+def _extract_manifest_eval_summaries_and_tokens(
+    raw_result_document_json: str | None,
+) -> tuple[dict[tuple[str, str], dict[str, str]], dict[tuple[str, str], dict[str, str]]]:
+    """Extract per-(run_key, attempt_key) qualitative summary/verdict and exact metric tokens."""
+    from meta_research.target_result_summary import _extract_raw_result_metric_tokens
+
+    if not isinstance(raw_result_document_json, str) or not raw_result_document_json.strip():
+        return {}, {}
+    tokens = _extract_raw_result_metric_tokens(raw_result_document_json)
+    doc = safe_json_dict(raw_result_document_json)
+    summaries: dict[tuple[str, str], dict[str, str]] = {}
+    raw_runs = doc.get("runs") if isinstance(doc.get("runs"), list) else doc.get("formal_runs")
+    if isinstance(raw_runs, list):
+        for run in raw_runs:
+            if not isinstance(run, dict):
+                continue
+            rk = run.get("run_key")
+            if not isinstance(rk, str) or not rk.strip():
+                continue
+            rk = rk.strip()
+            evals = run.get("evaluations")
+            if not isinstance(evals, list):
+                continue
+            for idx, ev in enumerate(evals):
+                if not isinstance(ev, dict):
+                    continue
+                raw_ak = ev.get("attempt_key")
+                ak = raw_ak.strip() if isinstance(raw_ak, str) and raw_ak.strip() else f"eval_{idx}"
+                entry: dict[str, str] = {}
+                if isinstance(ev.get("summary"), str) and ev["summary"].strip():
+                    entry["summary"] = ev["summary"].strip()
+                if isinstance(ev.get("verdict"), str) and ev["verdict"].strip():
+                    entry["verdict"] = ev["verdict"].strip()
+                if entry:
+                    summaries[(rk, ak)] = entry
+                    if f"eval_{idx}" != ak:
+                        summaries.setdefault((rk, f"eval_{idx}"), entry)
+    return summaries, tokens
+
+
+def _batch_load_manifest_metadata(
+    connection: Any,
+    manifest_refs: set[str],
+    *,
+    manifest_reader: Any = None,
+) -> tuple[dict[str, dict[tuple[str, str], dict[str, str]]], dict[str, dict[tuple[str, str], dict[str, str]]]]:
+    """Load Evaluation summaries and raw trailing-zero metric tokens for a set of manifest_refs in ONE SQL query."""
+    from meta_research.target_result_summary import (
+        _extract_raw_result_metric_tokens,
+        _read_immutable_result_asset_text,
+    )
+
+    if not manifest_refs:
+        return {}, {}
+    rows = connection.execute(
+        text(
+            "SELECT manifest_ref, result_document_json "
+            "FROM rm_target_root_completion_manifests "
+            "WHERE manifest_ref IN (SELECT value FROM json_each(:mrefs))"
+        ),
+        {"mrefs": canonical_json(sorted(manifest_refs))},
+    ).all()
+    summaries_by_mref: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
+    tokens_by_mref: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
+    for row in rows:
+        mref = str(row.manifest_ref)
+        summaries, tokens = _extract_manifest_eval_summaries_and_tokens(row.result_document_json)
+        if manifest_reader is not None:
+            try:
+                manifest = manifest_reader.query(mref)
+                raw_asset_text = _read_immutable_result_asset_text(manifest_reader, manifest)
+                if raw_asset_text:
+                    asset_tokens = _extract_raw_result_metric_tokens(raw_asset_text)
+                    if asset_tokens:
+                        tokens = asset_tokens
+            except Exception:
+                pass
+        summaries_by_mref[mref] = summaries
+        tokens_by_mref[mref] = tokens
+    return summaries_by_mref, tokens_by_mref
+
+
+def _stream_manifest_hit_states(
+    connection: Any,
+    *,
+    parsed: Any,
+    quest_ref: str | None = None,
+    baseline_ref: str | None = None,
+) -> tuple[
+    dict[str, tuple[dict[str, tuple[int, int, str]], int]],
+    dict[tuple[str, str, str], tuple[dict[str, tuple[int, int, str]], int]],
+    dict[tuple[str, str], tuple[str, dict[str, tuple[int, int, str]], int]],
+]:
+    """Stream rm_target_root_completion_manifests (incl. Run-only UNION) with strict sibling-Run isolation.
+
+    Returns:
+      - run_hits: {variant_run_ref: (term_hits, full_phrase)}
+      - eval_hits: {(manifest_ref, run_key, attempt_key): (term_hits, full_phrase)}
+      - tc_hits: {(baseline_ref, target_commit_or_manifest_ref): (target_ref, term_hits, full_phrase)}
+    """
+    where = "WHERE (:quest IS NULL OR b.quest_ref = :quest) AND (:baseline IS NULL OR b.baseline_ref = :baseline)"
+    params = {"quest": quest_ref, "baseline": baseline_ref}
+    sql = text(
+        "SELECT DISTINCT b.baseline_ref, l.target_commit_ref AS tc_ref, tm.target_ref, "
+        "m.manifest_ref, l.variant_run_ref, l.run_key, m.result_document_json "
+        "FROM rg_target_root_formal_entities l "
+        "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
+        "JOIN rm_target_root_completion_manifests m ON m.manifest_ref = tm.manifest_ref "
+        "JOIN rg_variant_runs r ON r.variant_run_ref = l.variant_run_ref AND r.status IN ('executed', 'failed') "
+        "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
+        "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
+        + where
+        + " UNION "
+        "SELECT DISTINCT b.baseline_ref, COALESCE(tc.commit_ref, m.manifest_ref) AS tc_ref, u.target_ref, "
+        "m.manifest_ref, u.variant_run_ref, u.run_key, m.result_document_json "
+        "FROM rg_target_root_unassessed_runs u "
+        "JOIN rm_target_root_completion_manifests m ON m.manifest_ref = u.manifest_ref "
+        "LEFT JOIN rg_target_commits tc ON tc.target_ref = u.target_ref "
+        "JOIN rg_variant_runs r ON r.variant_run_ref = u.variant_run_ref AND r.status IN ('executed', 'failed') "
+        "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
+        "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
+        + where
+    )
+
+    run_hits: dict[str, tuple[dict[str, tuple[int, int, str]], int]] = {}
+    eval_hits: dict[tuple[str, str, str], tuple[dict[str, tuple[int, int, str]], int]] = {}
+    tc_hits: dict[tuple[str, str], tuple[str, dict[str, tuple[int, int, str]], int]] = {}
+    seen_tc_manifests: set[tuple[str, str, str]] = set()
+
+    def _merge(
+        store: dict[Any, tuple[dict[str, tuple[int, int, str]], int]],
+        key: Any,
+        fields: list[tuple[str, str, int]],
+    ) -> None:
+        if not fields:
+            return
+        th, fp = term_hits_for_fields(parsed, fields)
+        if not th and not fp:
+            return
+        prev_hits, prev_fp = store.get(key, ({}, 0))
+        if fp > prev_fp:
+            prev_fp = fp
+        for term, cand in th.items():
+            old = prev_hits.get(term)
+            if old is None or (cand[0], cand[1]) > (old[0], old[1]):
+                prev_hits[term] = cand
+        store[key] = (prev_hits, prev_fp)
+
+    for row, doc in iter_target_manifests_streaming(connection, sql, params):
+        b_ref = str(row.baseline_ref)
+        tc_ref = str(row.tc_ref)
+        t_ref = str(row.target_ref)
+        m_ref = str(row.manifest_ref)
+        r_ref = str(row.variant_run_ref)
+        r_key = str(row.run_key)
+
+        # Top-level target_commit fields: EXCLUDE both "runs" and "formal_runs" so sibling runs never mix!
+        tc_dedup = (b_ref, tc_ref, m_ref)
+        if tc_dedup not in seen_tc_manifests:
+            seen_tc_manifests.add(tc_dedup)
+            top_doc = {k: v for k, v in doc.items() if k not in {"runs", "formal_runs"}}
+            top_fields = extract_semantic_fields(top_doc)
+            if top_fields:
+                th, fp = term_hits_for_fields(parsed, top_fields)
+                if th or fp:
+                    prev_t, prev_hits, prev_fp = tc_hits.get((b_ref, tc_ref), (t_ref, {}, 0))
+                    if fp > prev_fp:
+                        prev_fp = fp
+                    for term, cand in th.items():
+                        old = prev_hits.get(term)
+                        if old is None or (cand[0], cand[1]) > (old[0], old[1]):
+                            prev_hits[term] = cand
+                    tc_hits[(b_ref, tc_ref)] = (prev_t, prev_hits, prev_fp)
+
+        # Isolate this specific Run's fields strictly (NEVER mix sibling Runs!).
+        raw_runs = doc.get("runs") if isinstance(doc.get("runs"), list) else doc.get("formal_runs")
+        if isinstance(raw_runs, list):
+            for work in raw_runs:
+                if not isinstance(work, dict) or work.get("run_key") != r_key:
+                    continue
+                run_only = {k: v for k, v in work.items() if k != "evaluations"}
+                _merge(run_hits, r_ref, extract_semantic_fields(run_only))
+                evals = work.get("evaluations")
+                if isinstance(evals, list):
+                    for idx, ev in enumerate(evals):
+                        if not isinstance(ev, dict):
+                            continue
+                        raw_ak = ev.get("attempt_key")
+                        ak = raw_ak.strip() if isinstance(raw_ak, str) and raw_ak.strip() else f"eval_{idx}"
+                        ev_fields = extract_semantic_fields(ev)
+                        _merge(eval_hits, (m_ref, r_key, ak), ev_fields)
+                        if f"eval_{idx}" != ak:
+                            _merge(eval_hits, (m_ref, r_key, f"eval_{idx}"), ev_fields)
+
+    return run_hits, eval_hits, tc_hits
+
+
+def _merge_term_hit_maps(
+    base_hits: dict[str, tuple[int, int, str]],
+    base_fp: int,
+    extra_hits: dict[str, tuple[int, int, str]],
+    extra_fp: int,
+) -> tuple[dict[str, tuple[int, int, str]], int]:
+    out = dict(base_hits)
+    fp = max(base_fp, extra_fp)
+    for term, cand in extra_hits.items():
+        old = out.get(term)
+        if old is None or (cand[0], cand[1]) > (old[0], old[1]):
+            out[term] = cand
+    return out, fp
+
+
 class BaselineIdentityQueries:
     """Read-only discovery; selected refs still undergo graph admission checks."""
 
     def query_baseline(self, baseline_ref, *, quest_ref=None):
         _ref(baseline_ref, "baseline_reference_invalid")
         with self._database.read_snapshot() as connection:
-            row = connection.execute(text("SELECT * FROM rg_experiment_baselines WHERE baseline_ref = :ref"),
-                {"ref": baseline_ref}).first()
+            row = connection.execute(text(
+                "SELECT * FROM rg_experiment_baselines WHERE baseline_ref = :ref"
+            ), {"ref": baseline_ref}).first()
             if row is None or (quest_ref is not None and row.quest_ref != quest_ref):
                 return None
-            method = connection.execute(text("SELECT * FROM rg_baseline_method_versions WHERE baseline_ref = :ref"),
-                {"ref": baseline_ref}).first()
+            method = connection.execute(text(
+                "SELECT * FROM rg_baseline_method_versions WHERE baseline_ref = :ref"
+            ), {"ref": baseline_ref}).first()
         verify_baseline_method_identity({"baseline_ref": baseline_ref}, row, method)
         contract = json.loads(row.forward_contract_json if method is None else method.method_contract_json)
         description = (
@@ -352,102 +629,215 @@ class BaselineIdentityQueries:
             **({"description": description} if description is not None else {}),
             "method_version": None if method is None else method.method_version,
             "method_contract": contract,
-            "method_contract_hash": row.forward_contract_hash if method is None else method.method_contract_hash,
             "identity_kind": "legacy_exact_contract" if method is None else "explicit_method_version",
             "selection": {"baseline_ref": baseline_ref},
         }
 
-    def query_baseline_relations(self, baseline_ref, *, relation, quest_ref=None,
-            variant_ref=None, variant_run_ref=None, evaluation_ref=None,
-            evaluation_attempt_ref=None, query="", offset=0, limit=20, query_revision=None):
-        """Page one relationship independently; exact readers retain Owner custody."""
-        if (relation not in _BASELINE_RELATIONS or not isinstance(query, str) or len(query) > 1024
-                or type(offset) is not int or offset < 0
-                or type(limit) is not int or not 1 <= limit <= 25):
-            raise OwnerConflict("baseline_query_invalid")
+    def query_baseline_relations(
+        self,
+        baseline_ref,
+        *,
+        section="variants",
+        relation=None,
+        quest_ref=None,
+        variant_ref=None,
+        variant_run_ref=None,
+        evaluation_ref=None,
+        evaluation_attempt_ref=None,
+        query="",
+        offset=0,
+        limit=DEFAULT_LIST_PAGE_LIMIT,
+        query_revision=None,
+    ):
+        """Page one single-axis section under an accepted Baseline (returns None if missing/out-of-Quest)."""
+        active_section = relation if relation is not None else section
+        if active_section not in _BASELINE_SECTIONS:
+            raise ContractViolation(
+                "input.invalid",
+                path="section",
+                expected="|".join(_SECTION_ORDER),
+                message=f"Unsupported baseline section: {active_section!r}.",
+            )
+        if (
+            not isinstance(query, str)
+            or len(query) > 1024
+            or type(offset) is not int
+            or offset < 0
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_LIST_PAGE_LIMIT
+        ):
+            raise ContractViolation(
+                "input.invalid",
+                message="Invalid query, offset, or limit for baselines.read.",
+            )
         _ref(baseline_ref, "baseline_reference_invalid")
-        selected = {"variant_ref": variant_ref, "variant_run_ref": variant_run_ref,
-                    "evaluation_ref": evaluation_ref, "evaluation_attempt_ref": evaluation_attempt_ref}
-        allowed = {"variants": {"variant_ref"}, "runs": {"variant_ref", "variant_run_ref"},
-                   "evaluations": {"variant_ref", "evaluation_ref"},
-                   "attempts": set(selected), "metrics": set(selected), "artifacts": set(selected)}
+        selected = {
+            "variant_ref": variant_ref,
+            "variant_run_ref": variant_run_ref,
+            "evaluation_ref": evaluation_ref,
+            "evaluation_attempt_ref": evaluation_attempt_ref,
+        }
+        allowed = {
+            "variants": {"variant_ref"},
+            "runs": {"variant_ref", "variant_run_ref"},
+            "evaluations": {"variant_ref", "evaluation_ref"},
+            "attempts": set(selected),
+            "metrics": set(selected),
+            "artifacts": set(selected),
+        }
         for key, value in selected.items():
             if value is not None:
-                _ref(value, "baseline_relation_unbound")
-                if key not in allowed[relation]:
-                    raise OwnerConflict("baseline_query_invalid")
+                if not isinstance(value, str) or not value.strip() or len(value) > 1024:
+                    raise ContractViolation("input.invalid", path=key, message=f"Invalid {key}.")
+                if key not in allowed[active_section]:
+                    raise ContractViolation(
+                        "input.invalid",
+                        path=key,
+                        message=f"{key} is not valid for section={active_section!r}.",
+                    )
         parsed = parse_query(query)
-        scope = {"operation": "baseline_relations", "baseline_ref": baseline_ref,
-                 "quest_ref": quest_ref, "relation": relation, **selected, "query": query}
+        has_subfilter = any(v is not None for v in selected.values())
+        scope = {
+            "operation": "baseline_section",
+            "baseline_ref": baseline_ref,
+            "quest_ref": quest_ref,
+            "section": active_section,
+            **selected,
+            "query": query,
+        }
+        manifest_reader = getattr(self, "_target_root_manifest_reader", None)
+
         with self._database.read_snapshot() as connection:
             if self.query_baseline(baseline_ref, quest_ref=quest_ref) is None:
-                raise OwnerConflict("baseline_reference_not_found")
-            _verify_relation_selection(connection, baseline_ref, selected)
-            source, fields, metadata, order = _BASELINE_RELATIONS[relation]
+                return None
+            if not _verify_relation_selection(connection, baseline_ref, selected, quest_ref=quest_ref):
+                return None
+
+            if active_section == "artifacts":
+                return _query_baseline_artifacts_section(
+                    connection,
+                    baseline_ref=baseline_ref,
+                    quest_ref=quest_ref,
+                    selected=selected,
+                    has_subfilter=has_subfilter,
+                    parsed=parsed,
+                    scope=scope,
+                    offset=offset,
+                    limit=limit,
+                    query_revision=query_revision,
+                )
+
+            source, fields, metadata, order = _BASELINE_SECTIONS[active_section]
             where = " WHERE b.baseline_ref=:baseline AND (:quest IS NULL OR b.quest_ref=:quest)"
-            aliases = {"variant_ref": "v.variant_ref", "variant_run_ref": "r.variant_run_ref",
-                       "evaluation_ref": "e.evaluation_ref", "evaluation_attempt_ref": "a.evaluation_attempt_ref"}
-            params = {"baseline": baseline_ref, "quest": quest_ref, **selected,
-                      "offset": offset, "limit": limit + 1}
+            aliases = {
+                "variant_ref": "v.variant_ref",
+                "variant_run_ref": "r.variant_run_ref",
+                "evaluation_ref": "e.evaluation_ref",
+                "evaluation_attempt_ref": "a.evaluation_attempt_ref",
+            }
+            params = {
+                "baseline": baseline_ref,
+                "quest": quest_ref,
+                **selected,
+                "offset": offset,
+                "limit": limit + 1,
+            }
             for key, value in selected.items():
                 if value is not None:
                     where += " AND " + aliases[key] + "=:" + key
-            if relation == "artifacts" and (evaluation_ref is not None or evaluation_attempt_ref is not None):
-                where += " AND x.subject_kind='evaluation_attempt'"
-            revision_rows = connection.execute(text("SELECT DISTINCT " + metadata + source + where
-                + " ORDER BY 1"), params).all()
+
+            revision_rows = connection.execute(
+                text("SELECT DISTINCT " + metadata + source + where + " ORDER BY 1"),
+                params,
+            ).all()
             revision_data: list[object] = [list(row) for row in revision_rows]
-            if relation == "runs":
-                manifest_rows = connection.execute(
+            if active_section in {"runs", "attempts"}:
+                m_rows = connection.execute(
                     text(
-                        "SELECT DISTINCT l.link_ref, l.variant_run_ref, m.manifest_ref, "
-                        "d.result_document_hash, d.payload_hash"
+                        "SELECT DISTINCT l.variant_run_ref, m.manifest_ref, d.result_document_hash "
                         + _RUNS
-                        + " JOIN rg_target_root_formal_entities l ON l.variant_run_ref=r.variant_run_ref"
-                        " JOIN rg_target_root_measurements m ON m.measurement_ref=l.measurement_ref"
-                        " JOIN rm_target_root_completion_manifests d ON d.manifest_ref=m.manifest_ref"
+                        + " JOIN rg_target_root_formal_entities l ON l.variant_run_ref=r.variant_run_ref "
+                        "JOIN rg_target_root_measurements m ON m.measurement_ref=l.measurement_ref "
+                        "JOIN rm_target_root_completion_manifests d ON d.manifest_ref=m.manifest_ref "
                         + where
-                        + " ORDER BY l.link_ref, m.manifest_ref"
+                        + " UNION "
+                        "SELECT DISTINCT u.variant_run_ref, u.manifest_ref, d.result_document_hash "
+                        + _RUNS
+                        + " JOIN rg_target_root_unassessed_runs u ON u.variant_run_ref=r.variant_run_ref "
+                        "JOIN rm_target_root_completion_manifests d ON d.manifest_ref=u.manifest_ref "
+                        + where
+                        + " ORDER BY 1, 2"
                     ),
                     params,
                 ).all()
-                if manifest_rows:
-                    revision_data.append([list(row) for row in manifest_rows])
+                if m_rows:
+                    revision_data.append([list(row) for row in m_rows])
             revision = bind_page(scope, revision_data, offset=offset, query_revision=query_revision)
+
+            snippets_by_ref: dict[str, str] = {}
             if parsed.is_empty:
                 total = int(connection.execute(
                     text("SELECT count(*) FROM (SELECT DISTINCT " + metadata + source + where + ")"),
                     params,
                 ).scalar_one())
-                rows = connection.execute(text("SELECT DISTINCT " + fields + source + where
-                    + " ORDER BY " + order + " LIMIT :limit OFFSET :offset"), params).all()
-                items = [_baseline_relation_item(connection, relation, row, baseline_ref,
-                                                 exact_evaluation=evaluation_ref is not None)
-                         for row in rows[:limit]]
-                next_offset = offset + len(items) if items and len(rows) > limit and offset + len(items) < total else None
+                rows = connection.execute(
+                    text("SELECT DISTINCT " + fields + source + where + " ORDER BY " + order + " LIMIT :limit OFFSET :offset"),
+                    params,
+                ).all()
+                page_rows = rows[:limit]
+                has_more = len(rows) > limit
             else:
-                all_rows = connection.execute(text("SELECT DISTINCT " + fields + source + where
-                    + " ORDER BY " + order), params).all()
-                run_manifests = _run_manifest_fields(connection, baseline_ref=baseline_ref, quest_ref=quest_ref, allow_hex64=parsed.allow_hex64) if relation == "runs" else {}
+                all_rows = connection.execute(
+                    text("SELECT DISTINCT " + fields + source + where + " ORDER BY " + order),
+                    params,
+                ).all()
+                run_hits_map: dict[str, tuple[dict[str, tuple[int, int, str]], int]] = {}
+                eval_hits_map: dict[tuple[str, str, str], tuple[dict[str, tuple[int, int, str]], int]] = {}
+                if active_section in {"runs", "attempts"}:
+                    run_hits_map, eval_hits_map, _ = _stream_manifest_hit_states(
+                        connection, parsed=parsed, quest_ref=quest_ref, baseline_ref=baseline_ref
+                    )
                 scored = []
-                ref_key = _RELATION_REF_KEY[relation]
+                ref_key = _SECTION_REF_KEY[active_section]
                 for row in all_rows:
-                    sem_fields = _relation_row_semantic_fields(relation, row, allow_hex64=parsed.allow_hex64, run_manifests=run_manifests)
-                    match = score_semantic_fields(parsed, sem_fields)
+                    ref_id = str(getattr(row, ref_key, ""))
+                    sem_fields = _section_row_semantic_fields(active_section, row)
+                    th, fp = term_hits_for_fields(parsed, sem_fields)
+                    if active_section == "runs" and ref_id in run_hits_map:
+                        th, fp = _merge_term_hit_maps(th, fp, *run_hits_map[ref_id])
+                    elif active_section == "attempts":
+                        inp = safe_json_dict(row.inputs_json)
+                        mref = str(inp.get("manifest_ref") or "")
+                        rkey = str(inp.get("run_key") or "")
+                        akey = str(inp.get("attempt_key") or "")
+                        if (mref, rkey, akey) in eval_hits_map:
+                            th, fp = _merge_term_hit_maps(th, fp, *eval_hits_map[(mref, rkey, akey)])
+                    match = score_from_term_hits(parsed, th, fp)
                     if match is None:
                         continue
-                    ref_id = str(getattr(row, ref_key, ""))
-                    scored.append((match.sort_key, ref_id, match.best_text, row))
-                scored.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+                    scored.append((search_sort_key(match, ref_id), ref_id, match.best_text, row))
+                scored.sort(key=lambda entry: entry[0])
                 total = len(scored)
-                page_entries = scored[offset:offset + limit]
-                items = []
-                for _sort_key, _ref_id, best_text, row in page_entries:
-                    item = _baseline_relation_item(connection, relation, row, baseline_ref,
-                                                   exact_evaluation=evaluation_ref is not None)
-                    item["snippet"] = extract_snippet(best_text, parsed.terms, max_chars=140)
-                    items.append(item)
-                next_offset = offset + len(items) if offset + len(items) < total else None
+                page_entries = scored[offset : offset + limit]
+                page_rows = [entry[3] for entry in page_entries]
+                snippets_by_ref = {
+                    entry[1]: extract_snippet(entry[2], parsed.terms, max_chars=140)
+                    for entry in page_entries
+                }
+                has_more = offset + len(page_rows) < total
+
+            items = _format_section_page_items(
+                connection,
+                section=active_section,
+                rows=page_rows,
+                baseline_ref=baseline_ref,
+                exact_variant=variant_ref is not None,
+                exact_evaluation=evaluation_ref is not None,
+                snippets_by_ref=snippets_by_ref,
+                manifest_reader=manifest_reader,
+            )
+            next_offset = offset + len(items) if items and has_more and offset + len(items) < total else None
+
         return page_envelope(
             items=items,
             total=total,
@@ -455,219 +845,83 @@ class BaselineIdentityQueries:
             limit=limit,
             next_offset=next_offset,
             query_revision=revision,
-            relation=relation,
+            section=active_section,
         )
 
-    def query_baseline_variants(self, baseline_ref, *, variant_ref=None, query="", limit=20, offset=0, quest_ref=None, query_revision=None):
-        """Page recipes, or read one selected recipe with a page of evaluations."""
-        if (not isinstance(query, str) or len(query) > 1024
-                or type(limit) is not int or not 1 <= limit <= 25 or type(offset) is not int or offset < 0):
-            raise OwnerConflict("baseline_query_invalid")
-        if variant_ref is not None:
-            _ref(variant_ref, "variant_reference_invalid")
-        parsed = parse_query(query)
-        with self._database.read_snapshot() as connection:
-            if self.query_baseline(baseline_ref, quest_ref=quest_ref) is None:
-                raise OwnerConflict("baseline_reference_not_found")
-            revision = bind_page({"operation": "baseline_variants", "baseline_ref": baseline_ref,
-                "variant_ref": variant_ref, "query": query, "quest_ref": quest_ref},
-                _baseline_metadata(connection, quest_ref=quest_ref, baseline_ref=baseline_ref),
-                offset=offset, query_revision=query_revision)
-            if parsed.is_empty or variant_ref is not None:
-                total = int(connection.execute(text(
-                    "SELECT count(*) FROM rg_experiment_variants WHERE baseline_ref = :baseline "
-                    "AND (:variant IS NULL OR variant_ref = :variant)"),
-                    {"baseline": baseline_ref, "variant": variant_ref}).scalar_one())
-                rows = connection.execute(text(
-                    "SELECT * FROM rg_experiment_variants WHERE baseline_ref = :baseline "
-                    "AND (:variant IS NULL OR variant_ref = :variant) "
-                    "ORDER BY accepted_at, variant_ref LIMIT :limit OFFSET :offset"),
-                    {"baseline": baseline_ref, "variant": variant_ref,
-                     "limit": limit + 1, "offset": offset if variant_ref is None else 0}).all()
-                if variant_ref is not None and not rows:
-                    raise OwnerConflict("variant_reference_invalid")
-                selected_rows = rows[:limit]
-                has_more_variants = variant_ref is None and len(rows) > limit
-                snippets_by_variant = {}
-            else:
-                all_rows = connection.execute(text(
-                    "SELECT * FROM rg_experiment_variants WHERE baseline_ref = :baseline "
-                    "ORDER BY accepted_at, variant_ref"),
-                    {"baseline": baseline_ref}).all()
-                variant_scores = _score_variants_for_baseline(connection, baseline_ref=baseline_ref, quest_ref=quest_ref, parsed=parsed)
-                by_ref = {row.variant_ref: row for row in all_rows}
-                ranked_variants = sorted(
-                    [(score, v_ref, snippet) for v_ref, (score, snippet) in variant_scores.items() if v_ref in by_ref],
-                    key=lambda entry: (tuple(-x for x in entry[0]), entry[1]),
-                )
-                total = len(ranked_variants)
-                page_slice = ranked_variants[offset:offset + limit]
-                selected_rows = [by_ref[entry[1]] for entry in page_slice]
-                snippets_by_variant = {entry[1]: entry[2] for entry in page_slice}
-                has_more_variants = offset + limit < len(ranked_variants)
-            variants = []
-            for row in selected_rows:
-                recipe = json.loads(row.recipe_json)
-                if row.recipe_hash != canonical_hash(recipe) or row.recipe_json != canonical_json(recipe):
-                    raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
-                recipe_one_line = summarize_structured_dict(recipe, max_chars=200) or row.variant_ref
-                item = {
-                    **summary_head(
-                        ref=row.variant_ref,
-                        label=str(recipe.get("name") or row.variant_ref),
-                        kind="Variant",
-                        summary=recipe_one_line,
-                        reader=canonical_reader(
-                            "research_graph.baselines.read",
-                            {"baseline_ref": baseline_ref, "variant_ref": row.variant_ref},
-                        ),
-                    ),
-                    "variant_ref": row.variant_ref, "baseline_ref": baseline_ref,
-                    "recipe_hash": row.recipe_hash, "one_line": recipe_one_line, "recipe_summary": recipe_one_line}
-                if row.variant_ref in snippets_by_variant:
-                    item["snippet"] = snippets_by_variant[row.variant_ref]
-                if variant_ref is not None:
-                    item["recipe"] = recipe
-                    if parsed.is_empty:
-                        runs = connection.execute(text(
-                            "SELECT variant_run_ref FROM rg_variant_runs WHERE variant_ref=:variant "
-                            "ORDER BY created_at DESC,variant_run_ref LIMIT :limit OFFSET :offset"),
-                            {"variant":variant_ref,"limit":limit+1,"offset":offset}).scalars().all()
-                        item["runs"] = [
-                            {
-                                "variant_run_ref": ref,
-                                "reader": canonical_reader("research_graph.formal_results.read", {"ref": ref}),
-                            }
-                            for ref in runs[:limit]
-                        ]
-                        item["next_run_offset"] = offset+limit if len(runs)>limit else None
-                        evaluations = connection.execute(text(
-                            "SELECT e.evaluation_ref, p.* FROM rg_evaluations e "
-                            "JOIN rg_protocol_versions p ON p.protocol_version_ref = e.protocol_version_ref "
-                            "WHERE e.variant_ref = :variant ORDER BY e.accepted_at, e.evaluation_ref "
-                            "LIMIT :limit OFFSET :offset"),
-                            {"variant": variant_ref, "limit": limit + 1, "offset": offset}).all()
-                        has_more_evals = len(evaluations) > limit
-                        eval_slice = evaluations[:limit]
-                    else:
-                        run_rows = connection.execute(text(
-                            "SELECT r.variant_run_ref, r.status, i.inputs_json FROM rg_variant_runs r "
-                            "JOIN rg_experiment_input_bindings i ON i.binding_ref=r.input_binding_ref "
-                            "WHERE r.variant_ref=:variant ORDER BY r.variant_run_ref"),
-                            {"variant": variant_ref}).all()
-                        run_manifests = _run_manifest_fields(connection, baseline_ref=baseline_ref, quest_ref=quest_ref, allow_hex64=parsed.allow_hex64)
-                        matched_runs = []
-                        for rrow in run_rows:
-                            rfields = extract_semantic_fields(json.loads(rrow.inputs_json), allow_hex64=parsed.allow_hex64)
-                            rfields.append(("status", str(rrow.status), 1))
-                            rfields.append(("variant_run_ref", str(rrow.variant_run_ref), 1))
-                            rfields.extend(run_manifests.get(rrow.variant_run_ref, ()))
-                            rmatch = score_semantic_fields(parsed, rfields)
-                            if rmatch is not None:
-                                matched_runs.append((rmatch.sort_key, rrow.variant_run_ref, extract_snippet(rmatch.best_text, parsed.terms, max_chars=140)))
-                        matched_runs.sort(key=lambda e: (tuple(-x for x in e[0]), e[1]))
-                        item["runs"] = [
-                            {
-                                "variant_run_ref": ref,
-                                "snippet": snip,
-                                "reader": canonical_reader("research_graph.formal_results.read", {"ref": ref}),
-                            }
-                            for _, ref, snip in matched_runs[offset:offset + limit]
-                        ]
-                        item["next_run_offset"] = offset + limit if offset + limit < len(matched_runs) else None
-                        eval_rows = connection.execute(text(
-                            "SELECT e.evaluation_ref, p.* FROM rg_evaluations e "
-                            "JOIN rg_protocol_versions p ON p.protocol_version_ref = e.protocol_version_ref "
-                            "WHERE e.variant_ref = :variant ORDER BY e.evaluation_ref"),
-                            {"variant": variant_ref}).all()
-                        matched_evals = []
-                        for erow in eval_rows:
-                            efields = extract_semantic_fields(json.loads(erow.protocol_json), allow_hex64=parsed.allow_hex64)
-                            efields.append(("evaluation_ref", str(erow.evaluation_ref), 1))
-                            ematch = score_semantic_fields(parsed, efields)
-                            if ematch is not None:
-                                matched_evals.append((ematch.sort_key, erow.evaluation_ref, erow))
-                        matched_evals.sort(key=lambda e: (tuple(-x for x in e[0]), e[1]))
-                        eval_slice = [e[2] for e in matched_evals[offset:offset + limit]]
-                        has_more_evals = offset + limit < len(matched_evals)
-                    evaluated = []
-                    for evaluation in eval_slice:
-                        protocol = json.loads(evaluation.protocol_json)
-                        metrics = json.loads(evaluation.required_metrics_json)
-                        if (evaluation.protocol_hash != canonical_hash(protocol)
-                                or evaluation.protocol_json != canonical_json(protocol)
-                                or evaluation.required_metrics_hash != canonical_hash(metrics)):
-                            raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
-                        evaluated.append({"evaluation_ref": evaluation.evaluation_ref,
-                            "protocol_version_ref": evaluation.protocol_version_ref,
-                            "evaluation_protocol_ref": evaluation.evaluation_protocol_ref,
-                            "protocol_hash": evaluation.protocol_hash, "protocol": protocol,
-                            "required_metric_keys": metrics})
-                    item["evaluations"] = evaluated
-                    item["next_evaluation_offset"] = offset + limit if has_more_evals else None
-                variants.append(item)
-        next_offset = offset + limit if has_more_variants else None
-        return page_envelope(
-            items=variants,
-            total=total,
-            offset=offset,
-            limit=limit,
-            next_offset=next_offset,
-            query_revision=revision,
-        )
-
-    def query_baselines(self, *, query="", method_contract_hash=None, limit=20, offset=0, quest_ref=None, query_revision=None):
-        if (not isinstance(query, str) or len(query) > 1024 or type(limit) is not int
-                or not 1 <= limit <= 25 or type(offset) is not int or offset < 0):
-            raise OwnerConflict("baseline_query_invalid")
-        if method_contract_hash is not None and (not isinstance(method_contract_hash, str)
-                or len(method_contract_hash) != 64 or any(c not in "0123456789abcdef" for c in method_contract_hash)):
-            raise OwnerConflict("baseline_query_invalid")
+    def query_baselines(
+        self,
+        *,
+        query="",
+        key=None,
+        limit=DEFAULT_LIST_PAGE_LIMIT,
+        offset=0,
+        quest_ref=None,
+        query_revision=None,
+    ):
+        if (
+            not isinstance(query, str)
+            or len(query) > 1024
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_LIST_PAGE_LIMIT
+            or type(offset) is not int
+            or offset < 0
+        ):
+            raise ContractViolation("input.invalid", message="Invalid query, offset, or limit for baselines.page.")
+        if key is not None:
+            if not isinstance(key, str) or not key.strip() or len(key) > 1024:
+                raise ContractViolation("input.invalid", path="key", message="key must be a non-empty string.")
+            key = key.strip()
         parsed = parse_query(query)
         base_where = "WHERE (:quest IS NULL OR b.quest_ref = :quest) "
-        if method_contract_hash is not None:
-            base_where += "AND COALESCE(m.method_contract_hash, b.forward_contract_hash) = :hash "
+        if key is not None:
+            base_where += "AND COALESCE(m.method_key, json_extract(b.forward_contract_json, '$.method_key')) = :key "
         with self._database.read_snapshot() as connection:
-            revision = bind_page({"operation": "baselines", "quest_ref": quest_ref,
-                "query": query, "method_contract_hash": method_contract_hash},
+            revision = bind_page(
+                {"operation": "baselines", "quest_ref": quest_ref, "query": query, "key": key},
                 _baseline_metadata(connection, quest_ref=quest_ref),
-                offset=offset, query_revision=query_revision)
-            hits_by_baseline: dict[str, list[dict[str, object]]] = {}
+                offset=offset,
+                query_revision=query_revision,
+            )
+            hits_meta_by_baseline: dict[str, tuple[list[dict[str, object]], int, list[str]]] = {}
             if parsed.is_empty:
-                # Fast path for unfiltered / method_contract_hash lookup: no child-table scan.
                 total = int(connection.execute(text(
                     "SELECT count(*) FROM rg_experiment_baselines b LEFT JOIN rg_baseline_method_versions m "
                     "ON m.baseline_ref = b.baseline_ref " + base_where),
-                    {"quest": quest_ref, "hash": method_contract_hash}).scalar_one())
+                    {"quest": quest_ref, "key": key}).scalar_one())
                 refs = connection.execute(text(
                     "SELECT b.baseline_ref FROM rg_experiment_baselines b LEFT JOIN rg_baseline_method_versions m "
                     "ON m.baseline_ref = b.baseline_ref " + base_where +
                     "ORDER BY b.accepted_at DESC, b.baseline_ref LIMIT :limit OFFSET :offset"),
-                    {"quest": quest_ref, "hash": method_contract_hash, "limit": limit + 1, "offset": offset}).scalars().all()
+                    {"quest": quest_ref, "key": key, "limit": limit + 1, "offset": offset}).scalars().all()
                 selected_refs = refs[:limit]
                 next_offset = offset + limit if len(refs) > limit else None
             else:
                 ranked = _search_baselines_seven_layers(
                     connection,
                     quest_ref=quest_ref,
-                    method_contract_hash=method_contract_hash,
+                    method_key=key,
                     parsed=parsed,
                 )
                 total = len(ranked)
-                page_entries = ranked[offset:offset + limit]
+                page_entries = ranked[offset : offset + limit]
                 selected_refs = [entry[1] for entry in page_entries]
-                hits_by_baseline = {entry[1]: entry[2] for entry in page_entries}
+                hits_meta_by_baseline = {
+                    entry[1]: (entry[2], entry[3], entry[4]) for entry in page_entries
+                }
                 next_offset = offset + limit if offset + limit < len(ranked) else None
+
             items = []
             for ref in selected_refs:
                 item = self.query_baseline(ref)
+                if item is None:
+                    continue
                 contract = item.pop("method_contract")
                 one_line = _baseline_one_line(item, contract)
                 reader = canonical_reader("research_graph.baselines.read", {"baseline_ref": ref})
                 label = str(item.get("method_key") or ref)
                 if item.get("method_version"):
                     label = f"{label}@{item['method_version']}"
-                headed = {
+                headed: dict[str, object] = {
                     **summary_head(
                         ref=ref,
                         label=label,
@@ -677,10 +931,12 @@ class BaselineIdentityQueries:
                     ),
                     **item,
                     "one_line": one_line,
-                    "match_kind": "exact_content_candidate" if method_contract_hash else "text_candidate",
                 }
-                if ref in hits_by_baseline:
-                    headed["matched_hits"] = hits_by_baseline[ref]
+                if ref in hits_meta_by_baseline:
+                    top_hits, hit_count, matched_sections = hits_meta_by_baseline[ref]
+                    headed["matched_hits"] = top_hits
+                    headed["matched_hit_count"] = hit_count
+                    headed["matched_sections"] = matched_sections
                 items.append(headed)
         return page_envelope(
             items=items,
@@ -696,31 +952,58 @@ class BaselineIdentityQueries:
 
 
 _VARIANTS = " FROM rg_experiment_baselines b JOIN rg_experiment_variants v ON v.baseline_ref=b.baseline_ref"
-_RUNS = _VARIANTS + " JOIN rg_variant_runs r ON r.variant_ref=v.variant_ref"
-_EVALUATIONS = _VARIANTS + " JOIN rg_evaluations e ON e.variant_ref=v.variant_ref JOIN rg_protocol_versions p ON p.protocol_version_ref=e.protocol_version_ref"
-_ATTEMPTS = _RUNS + " JOIN rg_evaluation_attempts a ON a.variant_run_ref=r.variant_run_ref JOIN rg_evaluations e ON e.evaluation_ref=a.evaluation_ref AND e.variant_ref=v.variant_ref"
-_ARTIFACTS = (_RUNS + " LEFT JOIN rg_evaluation_attempts a ON a.variant_run_ref=r.variant_run_ref"
-    " LEFT JOIN rg_evaluations e ON e.evaluation_ref=a.evaluation_ref AND e.variant_ref=v.variant_ref"
-    " JOIN rg_experiment_asset_roles x ON (x.subject_kind='variant_run' AND x.subject_ref=r.variant_run_ref)"
-    " OR (x.subject_kind='evaluation_attempt' AND x.subject_ref=a.evaluation_attempt_ref)"
-    " JOIN rm_asset_versions av ON av.version_ref=x.version_ref")
-_BASELINE_RELATIONS = {
-    "variants": (_VARIANTS, "v.*", "v.variant_ref,v.recipe_hash,v.accepted_at", "v.accepted_at,v.variant_ref"),
-    "runs": (_RUNS + " JOIN rg_experiment_input_bindings i ON i.binding_ref=r.input_binding_ref",
-        "r.*,i.inputs_json,i.inputs_hash", "r.variant_run_ref,r.status,r.updated_at,r.implementation_revision_ref,i.inputs_hash",
-        "r.created_at,r.variant_run_ref"),
-    "evaluations": (_EVALUATIONS, "e.evaluation_ref,e.variant_ref,p.*",
-        "e.evaluation_ref,p.protocol_hash,p.required_metrics_hash,e.accepted_at", "e.accepted_at,e.evaluation_ref"),
-    "attempts": (_ATTEMPTS + " JOIN rg_experiment_input_bindings i ON i.binding_ref=a.input_binding_ref",
-        "a.*,i.inputs_json,i.inputs_hash", "a.evaluation_attempt_ref,a.status,a.updated_at,a.formal_rejection_code,i.inputs_hash,a.checkpoint_role_refs_hash",
-        "a.created_at,a.evaluation_attempt_ref"),
-    "metrics": (_ATTEMPTS + " JOIN rg_metric_results m ON m.evaluation_attempt_ref=a.evaluation_attempt_ref",
-        "m.metric_result_ref,m.evaluation_attempt_ref,m.metrics_json,m.metrics_hash,m.receipt_hash,m.accepted_at",
-        "m.metric_result_ref,m.metrics_hash,m.receipt_hash,m.accepted_at", "m.accepted_at,m.metric_result_ref"),
-    "artifacts": (_ARTIFACTS, "x.*,av.display_name,av.provenance_json", "x.role_ref,x.subject_kind,x.subject_ref,x.receipt_hash,av.content_hash,av.manifest_hash,av.provenance_hash,av.display_name",
-        "x.accepted_at,x.role_ref"),
+_RUNS = _VARIANTS + " JOIN rg_variant_runs r ON r.variant_ref=v.variant_ref AND r.status IN ('executed','failed')"
+_EVALUATIONS = (
+    _VARIANTS
+    + " JOIN rg_evaluations e ON e.variant_ref=v.variant_ref"
+    + " JOIN rg_protocol_versions p ON p.protocol_version_ref=e.protocol_version_ref"
+)
+_ATTEMPTS = (
+    _RUNS
+    + " JOIN rg_evaluation_attempts a ON a.variant_run_ref=r.variant_run_ref AND a.status IN ('measurement_accepted','failed')"
+    + " JOIN rg_evaluations e ON e.evaluation_ref=a.evaluation_ref AND e.variant_ref=v.variant_ref"
+)
+_BASELINE_SECTIONS = {
+    "variants": (
+        _VARIANTS,
+        "v.variant_ref,v.baseline_ref,v.recipe_json,v.recipe_hash,v.accepted_at",
+        "v.variant_ref,v.recipe_hash,v.accepted_at",
+        "v.accepted_at,v.variant_ref",
+    ),
+    "runs": (
+        _RUNS + " JOIN rg_experiment_input_bindings i ON i.binding_ref=r.input_binding_ref",
+        "r.variant_run_ref,r.variant_ref,r.status,r.input_binding_ref,r.created_at,r.updated_at,i.inputs_json,i.inputs_hash",
+        "r.variant_run_ref,r.status,r.updated_at,i.inputs_hash",
+        "r.created_at,r.variant_run_ref",
+    ),
+    "evaluations": (
+        _EVALUATIONS,
+        "e.evaluation_ref,e.variant_ref,e.accepted_at,p.protocol_version_ref,p.evaluation_protocol_ref,p.protocol_json,p.protocol_hash,p.required_metrics_json,p.required_metrics_hash",
+        "e.evaluation_ref,p.protocol_hash,p.required_metrics_hash,e.accepted_at",
+        "e.accepted_at,e.evaluation_ref",
+    ),
+    "attempts": (
+        _ATTEMPTS
+        + " JOIN rg_experiment_input_bindings i ON i.binding_ref=a.input_binding_ref"
+        + " LEFT JOIN rg_metric_results m ON m.evaluation_attempt_ref=a.evaluation_attempt_ref",
+        "a.evaluation_attempt_ref,a.evaluation_ref,a.variant_run_ref,a.status,a.input_binding_ref,a.formal_rejection_code,a.created_at,a.updated_at,i.inputs_json,i.inputs_hash,m.metric_result_ref,m.metrics_json",
+        "a.evaluation_attempt_ref,a.status,a.updated_at,a.formal_rejection_code,i.inputs_hash,a.checkpoint_role_refs_hash,m.metric_result_ref",
+        "a.created_at,a.evaluation_attempt_ref",
+    ),
+    "metrics": (
+        _ATTEMPTS + " JOIN rg_metric_results m ON m.evaluation_attempt_ref=a.evaluation_attempt_ref",
+        "m.metric_result_ref,m.evaluation_attempt_ref,m.metrics_json,m.metrics_hash,m.receipt_hash,m.accepted_at,a.variant_run_ref,a.evaluation_ref",
+        "m.metric_result_ref,m.metrics_hash,m.receipt_hash,m.accepted_at",
+        "m.accepted_at,m.metric_result_ref",
+    ),
+    "artifacts": (
+        "",
+        "",
+        "",
+        "accepted_at,role_ref",
+    ),
 }
-_RELATION_REF_KEY = {
+_SECTION_REF_KEY = {
     "variants": "variant_ref",
     "runs": "variant_run_ref",
     "evaluations": "evaluation_ref",
@@ -730,145 +1013,605 @@ _RELATION_REF_KEY = {
 }
 
 
-def _baseline_metadata(connection, *, quest_ref, baseline_ref=None):
-    """Read only the existing Owner identities in this research scope.
+def _artifacts_union_sql(*, selected: dict[str, str | None], has_subfilter: bool) -> str:
+    """Build 3-part UNION deduplicated by role_ref (includes target_commit iff no sub-filter)."""
+    base_cond = "b.baseline_ref=:baseline AND (:quest IS NULL OR b.quest_ref=:quest)"
+    cols = (
+        "x.role_ref, x.subject_kind, x.subject_ref, x.role, x.ordinal, "
+        "x.asset_ref, x.version_ref, x.selection_path, x.content_hash, x.manifest_hash, "
+        "x.asset_receipt_ref, x.asset_receipt_hash, x.receipt_ref, x.receipt_hash, x.accepted_at, "
+        "av.display_name, av.provenance_json"
+    )
+    parts: list[str] = []
 
-    Child insertions/deletions change this cut, including changes that alter a
-    text match. No global Owner counter or unrelated Quest is consulted and no
-    result or asset body is assembled to validate continuation.
-    """
+    # Part 1: variant_run artifacts (omitted if evaluation_ref or evaluation_attempt_ref filter is active)
+    if selected["evaluation_ref"] is None and selected["evaluation_attempt_ref"] is None:
+        w1 = base_cond
+        if selected["variant_ref"] is not None:
+            w1 += " AND v.variant_ref=:variant_ref"
+        if selected["variant_run_ref"] is not None:
+            w1 += " AND r.variant_run_ref=:variant_run_ref"
+        parts.append(
+            f"SELECT {cols} FROM rg_experiment_asset_roles x "
+            "JOIN rm_asset_versions av ON av.version_ref=x.version_ref "
+            "JOIN rg_variant_runs r ON x.subject_kind='variant_run' AND r.variant_run_ref=x.subject_ref AND r.status IN ('executed','failed') "
+            "JOIN rg_experiment_variants v ON v.variant_ref=r.variant_ref "
+            "JOIN rg_experiment_baselines b ON b.baseline_ref=v.baseline_ref "
+            f"WHERE {w1}"
+        )
+
+    # Part 2: evaluation_attempt artifacts
+    w2 = base_cond
+    if selected["variant_ref"] is not None:
+        w2 += " AND v.variant_ref=:variant_ref"
+    if selected["variant_run_ref"] is not None:
+        w2 += " AND r.variant_run_ref=:variant_run_ref"
+    if selected["evaluation_ref"] is not None:
+        w2 += " AND e.evaluation_ref=:evaluation_ref"
+    if selected["evaluation_attempt_ref"] is not None:
+        w2 += " AND a.evaluation_attempt_ref=:evaluation_attempt_ref"
+    parts.append(
+        f"SELECT {cols} FROM rg_experiment_asset_roles x "
+        "JOIN rm_asset_versions av ON av.version_ref=x.version_ref "
+        "JOIN rg_evaluation_attempts a ON x.subject_kind='evaluation_attempt' AND a.evaluation_attempt_ref=x.subject_ref AND a.status IN ('measurement_accepted','failed') "
+        "JOIN rg_evaluations e ON e.evaluation_ref=a.evaluation_ref "
+        "JOIN rg_variant_runs r ON r.variant_run_ref=a.variant_run_ref AND r.status IN ('executed','failed') "
+        "JOIN rg_experiment_variants v ON v.variant_ref=r.variant_ref "
+        "JOIN rg_experiment_baselines b ON b.baseline_ref=v.baseline_ref "
+        f"WHERE {w2}"
+    )
+
+    # Part 3: target_commit artifacts (ONLY when no sub-filter is passed; includes Run-only UNION)
+    if not has_subfilter:
+        parts.append(
+            f"SELECT {cols} FROM rg_experiment_asset_roles x "
+            "JOIN rm_asset_versions av ON av.version_ref=x.version_ref "
+            "WHERE x.subject_kind='target_commit' AND x.subject_ref IN ("
+            "  SELECT DISTINCT l.target_commit_ref FROM rg_target_root_formal_entities l "
+            "  JOIN rg_variant_runs r ON r.variant_run_ref=l.variant_run_ref AND r.status IN ('executed','failed') "
+            "  JOIN rg_experiment_variants v ON v.variant_ref=r.variant_ref "
+            "  JOIN rg_experiment_baselines b ON b.baseline_ref=v.baseline_ref "
+            f"  WHERE {base_cond} "
+            "  UNION "
+            "  SELECT DISTINCT c.commit_ref FROM rg_target_root_unassessed_runs u "
+            "  JOIN rg_target_commits c ON c.target_ref=u.target_ref "
+            "  JOIN rg_variant_runs r ON r.variant_run_ref=u.variant_run_ref AND r.status IN ('executed','failed') "
+            "  JOIN rg_experiment_variants v ON v.variant_ref=r.variant_ref "
+            "  JOIN rg_experiment_baselines b ON b.baseline_ref=v.baseline_ref "
+            f"  WHERE {base_cond}"
+            ")"
+        )
+
+    return " UNION ".join(parts)
+
+
+def _query_baseline_artifacts_section(
+    connection: Any,
+    *,
+    baseline_ref: str,
+    quest_ref: str | None,
+    selected: dict[str, str | None],
+    has_subfilter: bool,
+    parsed: Any,
+    scope: dict[str, object],
+    offset: int,
+    limit: int,
+    query_revision: str | None,
+) -> dict[str, object]:
+    from meta_research.owners.research_graph import (
+        _accepted_experiment_asset_role_tolerant,
+        _verify_resource_candidate_adjustments,
+    )
+
+    union_sql = _artifacts_union_sql(selected=selected, has_subfilter=has_subfilter)
+    params = {"baseline": baseline_ref, "quest": quest_ref, **selected}
+    all_rows = connection.execute(
+        text(f"SELECT * FROM ({union_sql}) AS art ORDER BY accepted_at ASC, role_ref ASC"),
+        params,
+    ).all()
+    # Deduplicate by role_ref deterministically preserving order
+    dedup_rows = []
+    seen_role_refs: set[str] = set()
+    for row in all_rows:
+        rref = str(row.role_ref)
+        if rref in seen_role_refs:
+            continue
+        seen_role_refs.add(rref)
+        dedup_rows.append(row)
+
+    rev_data = [
+        [str(r.role_ref), str(r.subject_kind), str(r.subject_ref), str(r.receipt_hash), str(r.display_name or "")]
+        for r in dedup_rows
+    ]
+    revision = bind_page(scope, rev_data, offset=offset, query_revision=query_revision)
+
+    snippets_by_ref: dict[str, str] = {}
+    if parsed.is_empty:
+        selected_rows = dedup_rows[offset : offset + limit]
+        total = len(dedup_rows)
+    else:
+        scored = []
+        for row in dedup_rows:
+            role_short = _short_role(row.role)
+            fields = [
+                ("role", role_short, 3),
+                ("raw_role", str(row.role), 2),
+                ("display_name", str(row.display_name or ""), 3),
+                ("role_ref", str(row.role_ref), 1),
+            ]
+            if row.selection_path:
+                fields.append(("selection_path", str(row.selection_path), 2))
+            fields.extend(extract_semantic_fields(safe_json_dict(row.provenance_json)))
+            match = score_semantic_fields(parsed, fields)
+            if match is not None:
+                scored.append((search_sort_key(match, str(row.role_ref)), str(row.role_ref), match.best_text, row))
+        scored.sort(key=lambda entry: entry[0])
+        total = len(scored)
+        page_entries = scored[offset : offset + limit]
+        selected_rows = [entry[3] for entry in page_entries]
+        snippets_by_ref = {
+            entry[1]: extract_snippet(entry[2], parsed.terms, max_chars=140)
+            for entry in page_entries
+        }
+
+    # Batch-load role adjustments for current page in ONE SQL query (zero N+1)
+    page_role_refs = [str(r.role_ref) for r in selected_rows]
+    adjustments_by_role: dict[str, list[Any]] = {}
+    if page_role_refs:
+        adj_rows = connection.execute(
+            text(
+                "SELECT * FROM rg_experiment_asset_role_adjustments "
+                "WHERE role_ref IN (SELECT value FROM json_each(:rrefs)) "
+                "ORDER BY role_ref, accepted_at, rowid"
+            ),
+            {"rrefs": canonical_json(sorted(page_role_refs))},
+        ).mappings().all()
+        for adj in adj_rows:
+            adjustments_by_role.setdefault(str(adj["role_ref"]), []).append(adj)
+
+    items = []
+    for row in selected_rows:
+        _accepted_experiment_asset_role_tolerant(connection, row)
+        adjs = adjustments_by_role.get(str(row.role_ref), [])
+        original = (
+            (str(adjs[0]["from_subject_kind"]), str(adjs[0]["from_subject_ref"]))
+            if adjs
+            else (str(row.subject_kind), str(row.subject_ref))
+        )
+        _verify_resource_candidate_adjustments(row, adjs, original_subject=original)
+        role_short = _short_role(row.role)
+        sel_path = str(row.selection_path) if row.selection_path else None
+        one_line = compact_one_line(
+            row.display_name,
+            f"role={role_short}",
+            sel_path,
+            f"{row.subject_kind}:{row.subject_ref}",
+            max_chars=200,
+        )
+        reader_args: dict[str, object] = {
+            "source_ref": str(row.version_ref),
+            "version_ref": str(row.version_ref),
+        }
+        if sel_path:
+            reader_args["selection_path"] = sel_path
+        reader = canonical_reader("research_memory.content.read", reader_args)
+        entry: dict[str, object] = {
+            **summary_head(
+                ref=str(row.role_ref),
+                label=str(row.display_name or row.role_ref),
+                kind="Artifact",
+                summary=one_line,
+                reader=reader,
+            ),
+            "role_ref": str(row.role_ref),
+            "role": role_short,
+            "subject_kind": str(row.subject_kind),
+            "subject_ref": str(row.subject_ref),
+            "asset_ref": str(row.asset_ref),
+            "version_ref": str(row.version_ref),
+            "display_name": str(row.display_name or ""),
+            "one_line": one_line,
+        }
+        if sel_path is not None:
+            entry["selection_path"] = sel_path
+        if str(row.role_ref) in snippets_by_ref:
+            entry["snippet"] = snippets_by_ref[str(row.role_ref)]
+        items.append(entry)
+
+    next_offset = offset + len(items) if items and offset + len(items) < total else None
+    return page_envelope(
+        items=items,
+        total=total,
+        offset=offset,
+        limit=limit,
+        next_offset=next_offset,
+        query_revision=revision,
+        section="artifacts",
+    )
+
+
+def _baseline_metadata(connection, *, quest_ref, baseline_ref=None):
+    """Read only Owner identities in this scope for deterministic qrev_."""
     where = " WHERE (:quest IS NULL OR b.quest_ref=:quest) AND (:baseline IS NULL OR b.baseline_ref=:baseline)"
     params = {"quest": quest_ref, "baseline": baseline_ref}
-    rows = connection.execute(text("SELECT b.baseline_ref,b.forward_contract_hash,b.accepted_at,"
-        "m.method_contract_hash FROM rg_experiment_baselines b LEFT JOIN rg_baseline_method_versions m "
-        "ON m.baseline_ref=b.baseline_ref" + where + " ORDER BY b.baseline_ref"), params).all()
-    revision = [[list(row) for row in rows]]
-    for source, _, fields, _ in _BASELINE_RELATIONS.values():
-        rows = connection.execute(text("SELECT DISTINCT " + fields + source + where + " ORDER BY 1"), params).all()
-        revision.append([list(row) for row in rows])
-    rows = connection.execute(text("SELECT DISTINCT l.link_ref,d.result_document_hash,d.payload_hash" + _RUNS
+    rows = connection.execute(text(
+        "SELECT b.baseline_ref,b.forward_contract_hash,b.accepted_at,m.method_contract_hash "
+        "FROM rg_experiment_baselines b LEFT JOIN rg_baseline_method_versions m "
+        "ON m.baseline_ref=b.baseline_ref" + where + " ORDER BY b.baseline_ref"
+    ), params).all()
+    revision: list[object] = [[list(row) for row in rows]]
+    for sec in ("variants", "runs", "evaluations", "attempts", "metrics"):
+        source, _, fields, _ = _BASELINE_SECTIONS[sec]
+        r_rows = connection.execute(
+            text("SELECT DISTINCT " + fields + source + where + " ORDER BY 1"),
+            params,
+        ).all()
+        revision.append([list(row) for row in r_rows])
+    m_rows = connection.execute(text(
+        "SELECT DISTINCT l.link_ref,d.result_document_hash,d.payload_hash" + _RUNS
         + " JOIN rg_target_root_formal_entities l ON l.variant_run_ref=r.variant_run_ref"
         " JOIN rg_target_root_measurements m ON m.measurement_ref=l.measurement_ref"
         " JOIN rm_target_root_completion_manifests d ON d.manifest_ref=m.manifest_ref"
-        + where + " ORDER BY l.link_ref"), params).all()
-    revision.append([list(row) for row in rows])
+        + where + " ORDER BY l.link_ref"
+    ), params).all()
+    revision.append([list(row) for row in m_rows])
+    u_rows = connection.execute(text(
+        "SELECT DISTINCT u.association_ref,d.result_document_hash,d.payload_hash" + _RUNS
+        + " JOIN rg_target_root_unassessed_runs u ON u.variant_run_ref=r.variant_run_ref"
+        " JOIN rm_target_root_completion_manifests d ON d.manifest_ref=u.manifest_ref"
+        + where + " ORDER BY u.association_ref"
+    ), params).all()
+    revision.append([list(row) for row in u_rows])
     return revision
 
 
-def _verify_relation_selection(connection, baseline_ref, selected):
-    sources = {"variant_ref": (_VARIANTS, "v.variant_ref"),
-               "variant_run_ref": (_RUNS, "r.variant_run_ref"),
-               "evaluation_ref": (_EVALUATIONS, "e.evaluation_ref"),
-               "evaluation_attempt_ref": (_ATTEMPTS, "a.evaluation_attempt_ref")}
+def _verify_relation_selection(connection, baseline_ref, selected, *, quest_ref=None) -> bool:
+    """Verify every supplied sub-filter exists under (baseline_ref, quest_ref) with accepted status."""
+    sources = {
+        "variant_ref": (_VARIANTS, "v.variant_ref"),
+        "variant_run_ref": (_RUNS, "r.variant_run_ref"),
+        "evaluation_ref": (_EVALUATIONS, "e.evaluation_ref"),
+        "evaluation_attempt_ref": (_ATTEMPTS, "a.evaluation_attempt_ref"),
+    }
     for key, value in selected.items():
         if value is None:
             continue
         source, column = sources[key]
-        row = connection.execute(text("SELECT 1" + source
-            + " WHERE b.baseline_ref=:baseline AND " + column + "=:ref"),
-            {"baseline": baseline_ref, "ref": value}).first()
+        row = connection.execute(
+            text(
+                "SELECT 1" + source
+                + " WHERE b.baseline_ref=:baseline AND (:quest IS NULL OR b.quest_ref=:quest)"
+                + " AND " + column + "=:ref"
+            ),
+            {"baseline": baseline_ref, "quest": quest_ref, "ref": value},
+        ).first()
         if row is None:
-            raise OwnerConflict("baseline_relation_unbound")
+            return False
+    return True
 
 
-def _baseline_relation_item(connection, relation, row, baseline_ref, *, exact_evaluation=False):
-    if relation == "variants":
-        recipe = json.loads(row.recipe_json)
-        if canonical_hash(recipe) != row.recipe_hash:
-            raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
-        one_line = summarize_structured_dict(recipe, max_chars=200) or row.variant_ref
-        reader = canonical_reader(
-            "research_graph.baselines.read",
-            {"baseline_ref": baseline_ref, "variant_ref": row.variant_ref},
-        )
-        return {
-            **summary_head(ref=row.variant_ref, label=str(recipe.get("name") or row.variant_ref), kind="Variant", summary=one_line, reader=reader),
-            "variant_ref": row.variant_ref, "baseline_ref": baseline_ref,
-            "recipe_hash": row.recipe_hash, "one_line": one_line,
-        }
-    if relation == "evaluations":
-        protocol, metrics = json.loads(row.protocol_json), json.loads(row.required_metrics_json)
-        if canonical_hash(protocol) != row.protocol_hash or canonical_hash(metrics) != row.required_metrics_hash:
-            raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
-        one_line = compact_one_line(
-            summarize_structured_dict(protocol, max_chars=150),
-            f"metrics={','.join(str(k) for k in metrics[:4])}" if metrics else None,
-            max_chars=200,
-        ) or row.evaluation_ref
-        reader = canonical_reader(
-            "research_graph.baselines.read",
-            {"baseline_ref": baseline_ref, "relation": "evaluations", "evaluation_ref": row.evaluation_ref},
-        )
-        return {
-            **summary_head(ref=row.evaluation_ref, label=row.evaluation_ref, kind="Evaluation", summary=one_line, reader=reader),
-            "evaluation_ref": row.evaluation_ref, "variant_ref": row.variant_ref,
-            "protocol_version_ref": row.protocol_version_ref, "protocol_hash": row.protocol_hash,
-            "one_line": one_line,
-            **({"protocol": protocol, "required_metric_keys": metrics} if exact_evaluation else {}),
-        }
-    if relation == "artifacts":
-        from meta_research.owners.research_graph import (
-            _accepted_experiment_asset_role_tolerant, _role_adjustment_original_subject,
-            _verify_resource_candidate_adjustments,
-        )
-        _accepted_experiment_asset_role_tolerant(connection, row)
-        adjustments = connection.execute(text("SELECT * FROM rg_experiment_asset_role_adjustments "
-            "WHERE role_ref=:ref ORDER BY accepted_at,rowid"), {"ref": row.role_ref}).mappings().all()
-        original = _role_adjustment_original_subject(connection, row.role_ref) or (row.subject_kind, row.subject_ref)
-        _verify_resource_candidate_adjustments(row, adjustments, original_subject=original)
-        one_line = compact_one_line(row.display_name, f"role={row.role}", f"{row.subject_kind}:{row.subject_ref}", max_chars=200)
-        reader = canonical_reader(
-            "research_memory.content.read",
-            {"source_ref": row.version_ref, "version_ref": row.version_ref},
-        )
-        return {
-            **summary_head(ref=row.role_ref, label=str(row.display_name or row.role_ref), kind="Artifact", summary=one_line, reader=reader),
-            "role_ref": row.role_ref, "role": row.role, "subject_kind": row.subject_kind,
-            "subject_ref": row.subject_ref, "asset_ref": row.asset_ref, "version_ref": row.version_ref,
-            "content_hash": row.content_hash, "display_name": row.display_name, "one_line": one_line,
-        }
-    key = {"runs": "variant_run_ref", "attempts": "evaluation_attempt_ref", "metrics": "metric_result_ref"}[relation]
-    ref_val = getattr(row, key)
-    # Native measurement readers resolve their one exact MetricResult
-    # through its accepted EvaluationAttempt, just like root results.
-    reader = canonical_reader(
-        "research_graph.formal_results.read",
-        {"ref": row.evaluation_attempt_ref if relation == "metrics" else ref_val},
-    )
-    kind_label = {"runs": "VariantRun", "attempts": "EvaluationAttempt", "metrics": "MetricResult"}[relation]
-    result = {key: ref_val, "reader": reader}
-    one_line = ref_val
-    label = ref_val
-    if relation in {"runs", "attempts"}:
-        inputs = json.loads(row.inputs_json)
-        if canonical_hash(inputs) != row.inputs_hash:
-            raise OwnerConflict("target_formal_entity_integrity_invalid")
-        run_or_attempt = inputs.get("run_key") or inputs.get("attempt_key") or ref_val
-        label = str(run_or_attempt)
-        one_line = compact_one_line(f"[{row.status}] {run_or_attempt}", summarize_structured_dict(inputs, max_chars=120), max_chars=200)
-        result.update(status=row.status, input_binding_ref=row.input_binding_ref,
-                      one_line=one_line,
-                      summary=str(inputs.get("run_key") or inputs.get("attempt_key") or row.status)[:600])
-    if relation == "metrics":
-        metrics_obj = _safe_json(getattr(row, "metrics_json", None))
-        metric_summary = ", ".join(f"{k}={v}" for k, v in list(metrics_obj.items())[:5]) if isinstance(metrics_obj, dict) else ""
-        one_line = compact_one_line(row.metric_result_ref, metric_summary, max_chars=200)
-        result["one_line"] = one_line
-    if relation == "runs":
-        result["variant_ref"] = row.variant_ref
-    if relation in {"attempts", "metrics"}:
-        result["evaluation_attempt_ref" if relation == "metrics" else "variant_run_ref"] = (
-            row.evaluation_attempt_ref if relation == "metrics" else row.variant_run_ref)
-    return {**summary_head(ref=ref_val, label=label, kind=kind_label, summary=one_line, reader=reader), **result}
+def _format_section_page_items(
+    connection: Any,
+    *,
+    section: str,
+    rows: list[Any],
+    baseline_ref: str,
+    exact_variant: bool,
+    exact_evaluation: bool,
+    snippets_by_ref: dict[str, str],
+    manifest_reader: Any = None,
+) -> list[dict[str, object]]:
+    if not rows:
+        return []
 
+    # Preload batch metadata for attempts & metrics (zero N+1!)
+    summaries_by_mref: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
+    tokens_by_mref: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
+    attempt_mref_map: dict[str, tuple[str, str, str]] = {}
+    attempt_fallback_artifact: dict[str, tuple[str, dict[str, object]]] = {}
 
-def _safe_json(raw):
-    if not isinstance(raw, str) or not raw:
-        return {}
-    try:
-        return json.loads(raw)
-    except (TypeError, ValueError):
-        return {}
+    if section == "attempts":
+        mrefs: set[str] = set()
+        missing_mref_attempts: list[str] = []
+        parsed_inputs: dict[str, dict[str, object]] = {}
+        for row in rows:
+            aref = str(row.evaluation_attempt_ref)
+            inp = json.loads(row.inputs_json)
+            if canonical_hash(inp) != row.inputs_hash:
+                raise OwnerConflict("target_formal_entity_integrity_invalid")
+            parsed_inputs[aref] = inp
+            mref = inp.get("manifest_ref")
+            rk = inp.get("run_key")
+            ak = inp.get("attempt_key")
+            if (
+                isinstance(mref, str) and mref
+                and isinstance(rk, str) and rk
+                and isinstance(ak, str) and ak
+            ):
+                mrefs.add(mref)
+                attempt_mref_map[aref] = (mref, rk, ak)
+            else:
+                missing_mref_attempts.append(aref)
+        if missing_mref_attempts:
+            link_rows = connection.execute(
+                text(
+                    "SELECT l.evaluation_attempt_ref, l.run_key, l.attempt_key, tm.manifest_ref "
+                    "FROM rg_target_root_formal_entities l "
+                    "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
+                    "WHERE l.evaluation_attempt_ref IN (SELECT value FROM json_each(:arefs))"
+                ),
+                {"arefs": canonical_json(sorted(missing_mref_attempts))},
+            ).all()
+            for lr in link_rows:
+                aref = str(lr.evaluation_attempt_ref)
+                mref = str(lr.manifest_ref)
+                mrefs.add(mref)
+                attempt_mref_map[aref] = (mref, str(lr.run_key or ""), str(lr.attempt_key or ""))
+        summaries_by_mref, tokens_by_mref = _batch_load_manifest_metadata(
+            connection, mrefs, manifest_reader=manifest_reader
+        )
+        # Find attempts lacking Evaluation.summary and batch-load their evaluation artifacts once
+        need_art = []
+        for row in rows:
+            aref = str(row.evaluation_attempt_ref)
+            m_info = attempt_mref_map.get(aref)
+            qual = summaries_by_mref.get(m_info[0], {}).get((m_info[1], m_info[2])) if m_info else None
+            if not (qual and qual.get("summary")):
+                need_art.append(aref)
+        if need_art:
+            art_rows = connection.execute(
+                text(
+                    "SELECT x.subject_ref, x.version_ref, x.selection_path, av.display_name, av.provenance_json "
+                    "FROM rg_experiment_asset_roles x "
+                    "JOIN rm_asset_versions av ON av.version_ref = x.version_ref "
+                    "WHERE x.subject_kind = 'evaluation_attempt' "
+                    "AND x.role != 'result_content' "
+                    "AND x.subject_ref IN (SELECT value FROM json_each(:arefs)) "
+                    "ORDER BY x.subject_ref, x.accepted_at ASC, x.role_ref ASC"
+                ),
+                {"arefs": canonical_json(sorted(need_art))},
+            ).all()
+            for ar in art_rows:
+                sref = str(ar.subject_ref)
+                if sref in attempt_fallback_artifact:
+                    continue
+                sel_path = str(ar.selection_path) if ar.selection_path else None
+                prov = safe_json_dict(ar.provenance_json)
+                declared_path = prov.get("declared_relative_path")
+                declared_str = (
+                    declared_path.strip()
+                    if isinstance(declared_path, str) and declared_path.strip()
+                    else None
+                )
+                path_label = sel_path or declared_str or str(ar.display_name or ar.version_ref)
+                r_args: dict[str, object] = {"source_ref": str(ar.version_ref), "version_ref": str(ar.version_ref)}
+                if sel_path:
+                    r_args["selection_path"] = sel_path
+                attempt_fallback_artifact[sref] = (
+                    path_label,
+                    canonical_reader("research_memory.content.read", r_args),
+                )
+
+    elif section == "metrics":
+        arefs = sorted({str(row.evaluation_attempt_ref) for row in rows})
+        link_rows = connection.execute(
+            text(
+                "SELECT l.evaluation_attempt_ref, l.run_key, l.attempt_key, tm.manifest_ref "
+                "FROM rg_target_root_formal_entities l "
+                "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
+                "WHERE l.evaluation_attempt_ref IN (SELECT value FROM json_each(:arefs))"
+            ),
+            {"arefs": canonical_json(arefs)},
+        ).all()
+        mrefs_m: set[str] = set()
+        for lr in link_rows:
+            aref = str(lr.evaluation_attempt_ref)
+            mref = str(lr.manifest_ref)
+            mrefs_m.add(mref)
+            attempt_mref_map[aref] = (mref, str(lr.run_key or ""), str(lr.attempt_key or ""))
+        _, tokens_by_mref = _batch_load_manifest_metadata(
+            connection, mrefs_m, manifest_reader=manifest_reader
+        )
+
+    items: list[dict[str, object]] = []
+    for row in rows:
+        if section == "variants":
+            recipe = json.loads(row.recipe_json)
+            if canonical_hash(recipe) != row.recipe_hash:
+                raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
+            one_line = summarize_structured_dict(recipe, max_chars=200) or str(row.variant_ref)
+            reader = canonical_reader(
+                "research_graph.baselines.read",
+                {"baseline_ref": baseline_ref, "section": "variants", "variant_ref": str(row.variant_ref)},
+            )
+            entry: dict[str, object] = {
+                **summary_head(
+                    ref=str(row.variant_ref),
+                    label=str(recipe.get("name") or row.variant_ref),
+                    kind="Variant",
+                    summary=one_line,
+                    reader=reader,
+                ),
+                "variant_ref": str(row.variant_ref),
+                "baseline_ref": baseline_ref,
+                "one_line": one_line,
+                "recipe_summary": one_line,
+                **({"recipe": recipe} if exact_variant else {}),
+            }
+            if str(row.variant_ref) in snippets_by_ref:
+                entry["snippet"] = snippets_by_ref[str(row.variant_ref)]
+            items.append(entry)
+
+        elif section == "evaluations":
+            protocol = json.loads(row.protocol_json)
+            req_metrics = json.loads(row.required_metrics_json)
+            if canonical_hash(protocol) != row.protocol_hash or canonical_hash(req_metrics) != row.required_metrics_hash:
+                raise OwnerConflict("target_measurement_native_identity_integrity_invalid")
+            one_line = compact_one_line(
+                summarize_structured_dict(protocol, max_chars=150),
+                f"metrics={','.join(str(k) for k in req_metrics[:4])}" if req_metrics else None,
+                max_chars=200,
+            ) or str(row.evaluation_ref)
+            reader = canonical_reader(
+                "research_graph.baselines.read",
+                {"baseline_ref": baseline_ref, "section": "evaluations", "evaluation_ref": str(row.evaluation_ref)},
+            )
+            entry = {
+                **summary_head(
+                    ref=str(row.evaluation_ref),
+                    label=str(row.evaluation_ref),
+                    kind="Evaluation",
+                    summary=one_line,
+                    reader=reader,
+                ),
+                "evaluation_ref": str(row.evaluation_ref),
+                "variant_ref": str(row.variant_ref),
+                "protocol_version_ref": str(row.protocol_version_ref),
+                "evaluation_protocol_ref": str(row.evaluation_protocol_ref),
+                "required_metric_keys": req_metrics,
+                "one_line": one_line,
+                **({"protocol": protocol} if exact_evaluation else {}),
+            }
+            if str(row.evaluation_ref) in snippets_by_ref:
+                entry["snippet"] = snippets_by_ref[str(row.evaluation_ref)]
+            items.append(entry)
+
+        elif section == "runs":
+            inputs = json.loads(row.inputs_json)
+            if canonical_hash(inputs) != row.inputs_hash:
+                raise OwnerConflict("target_formal_entity_integrity_invalid")
+            run_key = str(inputs.get("run_key") or row.variant_run_ref)
+            target_ref = inputs.get("target_ref") if isinstance(inputs.get("target_ref"), str) else None
+            reader = canonical_reader(
+                "research_graph.formal_results.read",
+                {"ref": str(row.variant_run_ref)},
+            )
+            one_line = compact_one_line(
+                f"[{row.status}] {run_key}",
+                f"target={target_ref}" if target_ref else None,
+                max_chars=200,
+            )
+            entry = {
+                **summary_head(
+                    ref=str(row.variant_run_ref),
+                    label=run_key,
+                    kind="VariantRun",
+                    summary=one_line,
+                    reader=reader,
+                ),
+                "variant_run_ref": str(row.variant_run_ref),
+                "variant_ref": str(row.variant_ref),
+                "run_key": run_key,
+                "status": str(row.status),
+                "target_ref": target_ref,
+                "input_binding_ref": str(row.input_binding_ref),
+                "one_line": one_line,
+            }
+            if str(row.variant_run_ref) in snippets_by_ref:
+                entry["snippet"] = snippets_by_ref[str(row.variant_run_ref)]
+            items.append(entry)
+
+        elif section == "attempts":
+            aref = str(row.evaluation_attempt_ref)
+            inputs = parsed_inputs[aref]
+            ak = str(inputs.get("attempt_key") or aref)
+            pub_status = _public_attempt_status(row.status)
+            m_info = attempt_mref_map.get(aref)
+            qual = summaries_by_mref.get(m_info[0], {}).get((m_info[1], m_info[2])) if m_info else None
+            raw_tokens = tokens_by_mref.get(m_info[0], {}).get((m_info[1], m_info[2])) if m_info else None
+
+            eval_summary = qual.get("summary") if isinstance(qual, dict) else None
+            eval_verdict = qual.get("verdict") if isinstance(qual, dict) else None
+            fallback_art = attempt_fallback_artifact.get(aref)
+
+            if eval_summary:
+                summary_text = compact_summary(eval_summary, max_chars=600)
+            elif fallback_art is not None:
+                summary_text = compact_summary(f"[{pub_status}] {ak} (artifact: {fallback_art[0]})", max_chars=200)
+            else:
+                summary_text = f"[{pub_status}] {ak}"
+
+            if pub_status == "failed":
+                metrics_val: dict[str, str] | None = None
+                total_metrics = 0
+            else:
+                metrics_map, total_metrics = _bounded_exact_metrics(
+                    getattr(row, "metrics_json", None),
+                    raw_result_tokens=raw_tokens,
+                    cap=_ATTEMPT_METRICS_CAP,
+                )
+                metrics_val = metrics_map
+
+            reader = canonical_reader("research_graph.formal_results.read", {"ref": aref})
+            one_line = compact_one_line(f"[{pub_status}] {ak}", summary_text, max_chars=200)
+            entry = {
+                **summary_head(
+                    ref=aref,
+                    label=ak,
+                    kind="EvaluationAttempt",
+                    summary=one_line,
+                    reader=reader,
+                ),
+                "evaluation_attempt_ref": aref,
+                "variant_run_ref": str(row.variant_run_ref),
+                "evaluation_ref": str(row.evaluation_ref),
+                "attempt_key": ak,
+                "status": pub_status,
+                "input_binding_ref": str(row.input_binding_ref),
+                "summary": summary_text,
+                "one_line": one_line,
+                "metrics": metrics_val,
+            }
+            if eval_verdict:
+                entry["verdict"] = eval_verdict
+            if getattr(row, "metric_result_ref", None):
+                entry["metric_result_ref"] = str(row.metric_result_ref)
+            if pub_status == "executed" and total_metrics > _ATTEMPT_METRICS_CAP:
+                entry["metrics_truncated"] = True
+                entry["metrics_total"] = total_metrics
+            if not eval_summary and fallback_art is not None:
+                entry["artifact_path"] = fallback_art[0]
+                entry["artifact_reader"] = fallback_art[1]
+            if aref in snippets_by_ref:
+                entry["snippet"] = snippets_by_ref[aref]
+            items.append(entry)
+
+        elif section == "metrics":
+            mref_id = str(row.metric_result_ref)
+            aref = str(row.evaluation_attempt_ref)
+            m_info = attempt_mref_map.get(aref)
+            raw_tokens = tokens_by_mref.get(m_info[0], {}).get((m_info[1], m_info[2])) if m_info else None
+            metrics_map, total_metrics = _bounded_exact_metrics(
+                getattr(row, "metrics_json", None),
+                raw_result_tokens=raw_tokens,
+                cap=_METRICS_SECTION_CAP,
+            )
+            preview = ", ".join(f"{k}={v}" for k, v in list(metrics_map.items())[:5])
+            one_line = compact_one_line(mref_id, preview, max_chars=200)
+            reader = canonical_reader("research_graph.formal_results.read", {"ref": mref_id})
+            entry = {
+                **summary_head(
+                    ref=mref_id,
+                    label=mref_id,
+                    kind="MetricResult",
+                    summary=one_line,
+                    reader=reader,
+                ),
+                "metric_result_ref": mref_id,
+                "evaluation_attempt_ref": aref,
+                "variant_run_ref": str(row.variant_run_ref),
+                "evaluation_ref": str(row.evaluation_ref),
+                "metrics": metrics_map,
+                "one_line": one_line,
+            }
+            if total_metrics > _METRICS_SECTION_CAP:
+                entry["metrics_truncated"] = True
+                entry["metrics_total"] = total_metrics
+            if mref_id in snippets_by_ref:
+                entry["snippet"] = snippets_by_ref[mref_id]
+            items.append(entry)
+
+    return items
 
 
 def _baseline_one_line(item: dict, contract: dict) -> str:
@@ -879,74 +1622,63 @@ def _baseline_one_line(item: dict, contract: dict) -> str:
     return compact_one_line(label, body, max_chars=200) or str(item["baseline_ref"])
 
 
-def _run_manifest_fields(connection, *, baseline_ref=None, quest_ref=None, allow_hex64=False):
-    rows = connection.execute(text(
-        "SELECT DISTINCT l.variant_run_ref, l.run_key, d.result_document_json "
-        "FROM rg_target_root_formal_entities l "
-        "JOIN rg_target_root_measurements tm ON tm.measurement_ref = l.measurement_ref "
-        "JOIN rm_target_root_completion_manifests d ON d.manifest_ref = tm.manifest_ref "
-        "JOIN rg_variant_runs r ON r.variant_run_ref = l.variant_run_ref "
-        "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
-        "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref "
-        "WHERE (:quest IS NULL OR b.quest_ref = :quest) "
-        "AND (:baseline IS NULL OR b.baseline_ref = :baseline)"
-    ), {"quest": quest_ref, "baseline": baseline_ref}).all()
-    by_run: dict[str, list[tuple[str, str, int]]] = {}
-    for row in rows:
-        doc = _safe_json(row.result_document_json)
-        if not isinstance(doc, dict):
-            continue
-        fields = by_run.setdefault(str(row.variant_run_ref), [])
-        top = {k: v for k, v in doc.items() if k != "formal_runs"}
-        fields.extend(extract_semantic_fields(top, allow_hex64=allow_hex64))
-        formal_runs = doc.get("formal_runs")
-        if isinstance(formal_runs, list):
-            for work in formal_runs:
-                if isinstance(work, dict) and work.get("run_key") == row.run_key:
-                    fields.extend(extract_semantic_fields(work, allow_hex64=allow_hex64))
-    return by_run
-
-
-def _relation_row_semantic_fields(relation, row, *, allow_hex64=False, run_manifests=None):
-    if relation == "variants":
-        return extract_semantic_fields(_safe_json(row.recipe_json), allow_hex64=allow_hex64) + [("variant_ref", str(row.variant_ref), 1)]
-    if relation == "evaluations":
-        return extract_semantic_fields(_safe_json(row.protocol_json), allow_hex64=allow_hex64) + [("evaluation_ref", str(row.evaluation_ref), 1)]
-    if relation == "runs":
-        fields = extract_semantic_fields(_safe_json(row.inputs_json), allow_hex64=allow_hex64)
+def _section_row_semantic_fields(section: str, row: Any) -> list[tuple[str, str, int]]:
+    if section == "variants":
+        return extract_semantic_fields(safe_json_dict(row.recipe_json)) + [("variant_ref", str(row.variant_ref), 1)]
+    if section == "evaluations":
+        req_metrics = []
+        try:
+            parsed_req = json.loads(row.required_metrics_json) if row.required_metrics_json else []
+            if isinstance(parsed_req, list):
+                req_metrics = [(f"required_metric_{idx}", str(k), 2) for idx, k in enumerate(parsed_req)]
+        except (TypeError, ValueError):
+            req_metrics = []
+        return (
+            extract_semantic_fields(safe_json_dict(row.protocol_json))
+            + req_metrics
+            + [("evaluation_ref", str(row.evaluation_ref), 1)]
+        )
+    if section == "runs":
+        fields = extract_semantic_fields(safe_json_dict(row.inputs_json))
         fields.append(("status", str(row.status), 1))
         fields.append(("variant_run_ref", str(row.variant_run_ref), 1))
-        if run_manifests and row.variant_run_ref in run_manifests:
-            fields.extend(run_manifests[row.variant_run_ref])
         return fields
-    if relation == "attempts":
-        fields = extract_semantic_fields(_safe_json(row.inputs_json), allow_hex64=allow_hex64)
-        fields.append(("status", str(row.status), 1))
+    if section == "attempts":
+        fields = extract_semantic_fields(safe_json_dict(row.inputs_json))
+        fields.append(("status", _public_attempt_status(row.status), 1))
         fields.append(("evaluation_attempt_ref", str(row.evaluation_attempt_ref), 1))
         if getattr(row, "formal_rejection_code", None):
             fields.append(("formal_rejection_code", str(row.formal_rejection_code), 2))
+        if getattr(row, "metrics_json", None):
+            fields.extend(extract_semantic_fields(safe_json_dict(row.metrics_json), metric_map=True))
         return fields
-    if relation == "metrics":
-        return extract_semantic_fields(_safe_json(row.metrics_json), allow_hex64=allow_hex64, metric_map=True) + [("metric_result_ref", str(row.metric_result_ref), 1)]
-    if relation == "artifacts":
-        fields = [
-            ("role", str(row.role), 3),
-            ("display_name", str(row.display_name), 3),
-            ("role_ref", str(row.role_ref), 1),
-        ]
-        fields.extend(extract_semantic_fields(_safe_json(getattr(row, "provenance_json", None)), allow_hex64=allow_hex64))
-        return fields
+    if section == "metrics":
+        return (
+            extract_semantic_fields(safe_json_dict(row.metrics_json), metric_map=True)
+            + [("metric_result_ref", str(row.metric_result_ref), 1)]
+        )
     return []
 
 
 _LEVEL_SPECIFICITY = {
     "baseline": 1,
+    "target_commit": 2,
     "variant": 2,
     "evaluation": 3,
     "variant_run": 4,
     "evaluation_attempt": 5,
     "metric_result": 6,
     "artifact": 6,
+}
+
+_LEVEL_TO_SECTION = {
+    "variant": "variants",
+    "variant_run": "runs",
+    "evaluation": "evaluations",
+    "evaluation_attempt": "attempts",
+    "metric_result": "metrics",
+    "artifact": "artifacts",
+    "target_commit": "artifacts",
 }
 
 
@@ -963,17 +1695,24 @@ def _merge_branch_hits(nodes):
     return merged, full_phrase
 
 
-def _select_matched_hits(nodes, parsed):
+def _select_matched_hits(nodes, parsed) -> tuple[list[dict[str, object]], int, list[str]]:
     contributing = [n for n in nodes if n["hits"]]
     if not contributing:
-        return []
-    # Deduplicate by (level, ref)
-    unique = {}
+        return [], 0, []
+    unique: dict[tuple[str, str], dict[str, Any]] = {}
     for n in contributing:
         key = (n["level"], n["ref"])
         if key not in unique:
             unique[key] = n
     pool = list(unique.values())
+    total_unique = len(pool)
+    matched_sec_set = {
+        _LEVEL_TO_SECTION[n["level"]]
+        for n in pool
+        if n["level"] in _LEVEL_TO_SECTION
+    }
+    matched_sections = [s for s in _SECTION_ORDER if s in matched_sec_set]
+
     selected = []
     covered: set[str] = set()
     while pool and len(selected) < 3:
@@ -996,16 +1735,16 @@ def _select_matched_hits(nodes, parsed):
             "snippet": extract_snippet(best_val, list(best["hits"]), max_chars=140),
             "reader": best["reader"],
         })
-    return selected
+    return selected, total_unique, matched_sections
 
 
-def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, method_contract_hash=None, parsed):
+def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, method_key=None, parsed):
     where = " WHERE (:quest IS NULL OR b.quest_ref = :quest)"
-    params = {"quest": quest_ref, "baseline": baseline_ref, "hash": method_contract_hash}
+    params = {"quest": quest_ref, "baseline": baseline_ref, "key": method_key}
     if baseline_ref is not None:
         where += " AND b.baseline_ref = :baseline"
-    if method_contract_hash is not None:
-        where += " AND COALESCE(m.method_contract_hash, b.forward_contract_hash) = :hash"
+    if method_key is not None:
+        where += " AND COALESCE(m.method_key, json_extract(b.forward_contract_json, '$.method_key')) = :key"
 
     b_rows = connection.execute(text(
         "SELECT b.baseline_ref, b.forward_contract_json, m.method_key, m.method_version, m.method_contract_json "
@@ -1013,10 +1752,12 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         + where + " ORDER BY b.baseline_ref"
     ), params).all()
     if not b_rows:
-        return {}, {}, {}, {}, {}, {}, {}
+        return {}, {}, {}, {}, {}, {}, {}, {}
 
-    def make_node(level, ref, parent_variant_ref, granularity_note, reader, fields):
+    def make_node(level, ref, parent_variant_ref, granularity_note, reader, fields, *, extra_hits=None, extra_fp=0):
         hits, full_phrase = term_hits_for_fields(parsed, fields)
+        if extra_hits:
+            hits, full_phrase = _merge_term_hit_maps(hits, full_phrase, extra_hits, extra_fp)
         return {
             "level": level,
             "ref": ref,
@@ -1030,8 +1771,8 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
     baselines = {}
     for row in b_rows:
         b_ref = str(row.baseline_ref)
-        contract = _safe_json(row.method_contract_json or row.forward_contract_json)
-        fields = extract_semantic_fields(contract, allow_hex64=parsed.allow_hex64)
+        contract = safe_json_dict(row.method_contract_json or row.forward_contract_json)
+        fields = extract_semantic_fields(contract)
         fields.append(("baseline_ref", b_ref, 1))
         m_key = row.method_key or (contract.get("method_key") if isinstance(contract, dict) else None)
         if m_key:
@@ -1041,18 +1782,22 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         label = f"{m_key}@{row.method_version}" if (m_key and row.method_version) else str(m_key or b_ref)
         baselines[b_ref] = make_node(
             "baseline", b_ref, None, f"Baseline {label}",
-            {"operation_id": "research_graph.baselines.read", "arguments": {"baseline_ref": b_ref}},
+            canonical_reader("research_graph.baselines.read", {"baseline_ref": b_ref}),
             fields,
         )
 
     child_where = " WHERE (:quest IS NULL OR b.quest_ref = :quest)"
     if baseline_ref is not None:
         child_where += " AND b.baseline_ref = :baseline"
-    if method_contract_hash is not None:
-        child_where += " AND EXISTS (SELECT 1 FROM rg_experiment_baselines b2 LEFT JOIN rg_baseline_method_versions m2 ON m2.baseline_ref = b2.baseline_ref WHERE b2.baseline_ref = b.baseline_ref AND COALESCE(m2.method_contract_hash, b2.forward_contract_hash) = :hash)"
+    if method_key is not None:
+        child_where += (
+            " AND EXISTS (SELECT 1 FROM rg_experiment_baselines b2 "
+            "LEFT JOIN rg_baseline_method_versions m2 ON m2.baseline_ref = b2.baseline_ref "
+            "WHERE b2.baseline_ref = b.baseline_ref "
+            "AND COALESCE(m2.method_key, json_extract(b2.forward_contract_json, '$.method_key')) = :key)"
+        )
 
     variants_by_b: dict[str, list[dict]] = {}
-    variant_brief: dict[str, str] = {}
     for row in connection.execute(text(
         "SELECT v.variant_ref, v.baseline_ref, v.recipe_json "
         "FROM rg_experiment_variants v JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
@@ -1061,20 +1806,19 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         v_ref, b_ref = str(row.variant_ref), str(row.baseline_ref)
         if b_ref not in baselines:
             continue
-        recipe = _safe_json(row.recipe_json)
+        recipe = safe_json_dict(row.recipe_json)
         brief = summarize_structured_dict(recipe, max_chars=80) or v_ref
-        variant_brief[v_ref] = brief
-        fields = extract_semantic_fields(recipe, allow_hex64=parsed.allow_hex64) + [("variant_ref", v_ref, 1)]
+        fields = extract_semantic_fields(recipe) + [("variant_ref", v_ref, 1)]
         node = make_node(
             "variant", v_ref, v_ref, f"Variant {v_ref}: {brief}",
-            {"operation_id": "research_graph.baselines.read", "arguments": {"baseline_ref": b_ref, "variant_ref": v_ref}},
+            canonical_reader("research_graph.baselines.read", {"baseline_ref": b_ref, "section": "variants", "variant_ref": v_ref}),
             fields,
         )
         variants_by_b.setdefault(b_ref, []).append(node)
 
     evals_by_v: dict[str, dict[str, dict]] = {}
     for row in connection.execute(text(
-        "SELECT e.evaluation_ref, e.variant_ref, v.baseline_ref, p.protocol_json "
+        "SELECT e.evaluation_ref, e.variant_ref, v.baseline_ref, p.protocol_json, p.required_metrics_json "
         "FROM rg_evaluations e JOIN rg_protocol_versions p ON p.protocol_version_ref = e.protocol_version_ref "
         "JOIN rg_experiment_variants v ON v.variant_ref = e.variant_ref "
         "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
@@ -1083,16 +1827,20 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         e_ref, v_ref, b_ref = str(row.evaluation_ref), str(row.variant_ref), str(row.baseline_ref)
         if b_ref not in baselines:
             continue
-        protocol = _safe_json(row.protocol_json)
-        fields = extract_semantic_fields(protocol, allow_hex64=parsed.allow_hex64) + [("evaluation_ref", e_ref, 1)]
+        protocol = safe_json_dict(row.protocol_json)
+        fields = extract_semantic_fields(protocol) + [("evaluation_ref", e_ref, 1)]
         node = make_node(
             "evaluation", e_ref, v_ref, f"Evaluation {e_ref} on variant {v_ref}",
-            {"operation_id": "research_graph.baselines.read", "arguments": {"baseline_ref": b_ref, "relation": "evaluations", "evaluation_ref": e_ref}},
+            canonical_reader("research_graph.baselines.read", {"baseline_ref": b_ref, "section": "evaluations", "evaluation_ref": e_ref}),
             fields,
         )
         evals_by_v.setdefault(v_ref, {})[e_ref] = node
 
-    run_manifests = _run_manifest_fields(connection, baseline_ref=baseline_ref, quest_ref=quest_ref, allow_hex64=parsed.allow_hex64)
+    # Stream manifests once (incl. Run-only UNION), keeping sibling Runs strictly isolated!
+    run_hits_map, eval_hits_map, tc_hits_map = _stream_manifest_hit_states(
+        connection, parsed=parsed, quest_ref=quest_ref, baseline_ref=baseline_ref
+    )
+
     runs_by_v: dict[str, list[dict]] = {}
     run_label: dict[str, str] = {}
     for row in connection.execute(text(
@@ -1100,23 +1848,24 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         "FROM rg_variant_runs r JOIN rg_experiment_input_bindings i ON i.binding_ref = r.input_binding_ref "
         "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
         "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
-        + child_where + " ORDER BY r.variant_run_ref"
+        + child_where + " AND r.status IN ('executed', 'failed') ORDER BY r.variant_run_ref"
     ), params).all():
         r_ref, v_ref, b_ref = str(row.variant_run_ref), str(row.variant_ref), str(row.baseline_ref)
         if b_ref not in baselines:
             continue
-        inputs = _safe_json(row.inputs_json)
-        rk = str(inputs.get("run_key") or r_ref) if isinstance(inputs, dict) else r_ref
+        inputs = safe_json_dict(row.inputs_json)
+        rk = str(inputs.get("run_key") or r_ref)
         run_label[r_ref] = rk
-        fields = extract_semantic_fields(inputs, allow_hex64=parsed.allow_hex64)
+        fields = extract_semantic_fields(inputs)
         fields.append(("status", str(row.status), 1))
         fields.append(("variant_run_ref", r_ref, 1))
-        if r_ref in run_manifests:
-            fields.extend(run_manifests[r_ref])
+        extra_h, extra_fp = run_hits_map.get(r_ref, ({}, 0))
         node = make_node(
             "variant_run", r_ref, v_ref, f"Run {rk} [{row.status}] on variant {v_ref}",
-            {"operation_id": "research_graph.formal_results.read", "arguments": {"ref": r_ref}},
+            canonical_reader("research_graph.formal_results.read", {"ref": r_ref}),
             fields,
+            extra_hits=extra_h,
+            extra_fp=extra_fp,
         )
         runs_by_v.setdefault(v_ref, []).append(node)
 
@@ -1126,10 +1875,10 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         "SELECT a.evaluation_attempt_ref, a.variant_run_ref, a.evaluation_ref, r.variant_ref, v.baseline_ref, "
         "a.status, a.formal_rejection_code, i.inputs_json "
         "FROM rg_evaluation_attempts a JOIN rg_experiment_input_bindings i ON i.binding_ref = a.input_binding_ref "
-        "JOIN rg_variant_runs r ON r.variant_run_ref = a.variant_run_ref "
+        "JOIN rg_variant_runs r ON r.variant_run_ref = a.variant_run_ref AND r.status IN ('executed', 'failed') "
         "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
         "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
-        + child_where + " ORDER BY a.evaluation_attempt_ref"
+        + child_where + " AND a.status IN ('measurement_accepted', 'failed') ORDER BY a.evaluation_attempt_ref"
     ), params).all():
         a_ref, r_ref, e_ref, v_ref, b_ref = (
             str(row.evaluation_attempt_ref), str(row.variant_run_ref), str(row.evaluation_ref),
@@ -1137,26 +1886,33 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         )
         if b_ref not in baselines:
             continue
-        inputs = _safe_json(row.inputs_json)
-        ak = str(inputs.get("attempt_key") or a_ref) if isinstance(inputs, dict) else a_ref
+        inputs = safe_json_dict(row.inputs_json)
+        ak = str(inputs.get("attempt_key") or a_ref)
+        pub_status = _public_attempt_status(row.status)
         attempt_label[a_ref] = ak
-        fields = extract_semantic_fields(inputs, allow_hex64=parsed.allow_hex64)
-        fields.append(("status", str(row.status), 1))
+        fields = extract_semantic_fields(inputs)
+        fields.append(("status", pub_status, 1))
         fields.append(("evaluation_attempt_ref", a_ref, 1))
         if row.formal_rejection_code:
             fields.append(("formal_rejection_code", str(row.formal_rejection_code), 2))
+        mref = str(inputs.get("manifest_ref") or "")
+        rk = str(inputs.get("run_key") or run_label.get(r_ref, ""))
+        extra_h, extra_fp = eval_hits_map.get((mref, rk, ak), ({}, 0))
         node = make_node(
-            "evaluation_attempt", a_ref, v_ref, f"Attempt {ak} [{row.status}] on run {run_label.get(r_ref, r_ref)}",
-            {"operation_id": "research_graph.formal_results.read", "arguments": {"ref": a_ref}},
+            "evaluation_attempt", a_ref, v_ref, f"Attempt {ak} [{pub_status}] on run {run_label.get(r_ref, r_ref)}",
+            canonical_reader("research_graph.formal_results.read", {"ref": a_ref}),
             fields,
+            extra_hits=extra_h,
+            extra_fp=extra_fp,
         )
         attempts_by_r.setdefault(r_ref, []).append((node, e_ref))
 
     metrics_by_a: dict[str, list[dict]] = {}
     for row in connection.execute(text(
         "SELECT mr.metric_result_ref, mr.evaluation_attempt_ref, r.variant_ref, v.baseline_ref, mr.metrics_json "
-        "FROM rg_metric_results mr JOIN rg_evaluation_attempts a ON a.evaluation_attempt_ref = mr.evaluation_attempt_ref "
-        "JOIN rg_variant_runs r ON r.variant_run_ref = a.variant_run_ref "
+        "FROM rg_metric_results mr "
+        "JOIN rg_evaluation_attempts a ON a.evaluation_attempt_ref = mr.evaluation_attempt_ref AND a.status IN ('measurement_accepted', 'failed') "
+        "JOIN rg_variant_runs r ON r.variant_run_ref = a.variant_run_ref AND r.status IN ('executed', 'failed') "
         "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
         "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
         + child_where + " ORDER BY mr.metric_result_ref"
@@ -1164,24 +1920,27 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         m_ref, a_ref, v_ref, b_ref = str(row.metric_result_ref), str(row.evaluation_attempt_ref), str(row.variant_ref), str(row.baseline_ref)
         if b_ref not in baselines:
             continue
-        metrics_obj = _safe_json(row.metrics_json)
-        fields = extract_semantic_fields(metrics_obj, allow_hex64=parsed.allow_hex64, metric_map=True)
+        metrics_obj = safe_json_dict(row.metrics_json)
+        fields = extract_semantic_fields(metrics_obj, metric_map=True)
         fields.append(("metric_result_ref", m_ref, 1))
         node = make_node(
             "metric_result", m_ref, v_ref, f"Metrics on attempt {attempt_label.get(a_ref, a_ref)}",
-            {"operation_id": "research_graph.formal_results.read", "arguments": {"ref": a_ref}},
+            canonical_reader("research_graph.formal_results.read", {"ref": m_ref}),
             fields,
         )
         metrics_by_a.setdefault(a_ref, []).append(node)
 
+    # VariantRun + EvaluationAttempt artifacts (incl. implementation_asset!)
     artifacts_by_subject: dict[tuple[str, str], list[dict]] = {}
     for row in connection.execute(text(
-        "SELECT DISTINCT x.role_ref, x.role, x.subject_kind, x.subject_ref, x.version_ref, "
+        "SELECT DISTINCT x.role_ref, x.role, x.subject_kind, x.subject_ref, x.version_ref, x.selection_path, "
         "av.display_name, av.provenance_json, r.variant_ref, v.baseline_ref "
         "FROM rg_experiment_asset_roles x JOIN rm_asset_versions av ON av.version_ref = x.version_ref "
-        "LEFT JOIN rg_evaluation_attempts a ON x.subject_kind = 'evaluation_attempt' AND a.evaluation_attempt_ref = x.subject_ref "
-        "JOIN rg_variant_runs r ON (x.subject_kind = 'variant_run' AND r.variant_run_ref = x.subject_ref) "
-        "OR (x.subject_kind = 'evaluation_attempt' AND r.variant_run_ref = a.variant_run_ref) "
+        "LEFT JOIN rg_evaluation_attempts a ON x.subject_kind = 'evaluation_attempt' AND a.evaluation_attempt_ref = x.subject_ref AND a.status IN ('measurement_accepted', 'failed') "
+        "JOIN rg_variant_runs r ON ("
+        "  (x.subject_kind = 'variant_run' AND r.variant_run_ref = x.subject_ref) "
+        "  OR (x.subject_kind = 'evaluation_attempt' AND r.variant_run_ref = a.variant_run_ref)"
+        ") AND r.status IN ('executed', 'failed') "
         "JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
         "JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
         + child_where + " ORDER BY x.role_ref"
@@ -1189,21 +1948,103 @@ def _build_seven_layer_nodes(connection, *, quest_ref=None, baseline_ref=None, m
         role_ref, v_ref, b_ref = str(row.role_ref), str(row.variant_ref), str(row.baseline_ref)
         if b_ref not in baselines:
             continue
+        role_short = _short_role(row.role)
+        sel_path = str(row.selection_path) if row.selection_path else None
         fields = [
-            ("role", str(row.role), 3),
-            ("display_name", str(row.display_name), 3),
+            ("role", role_short, 3),
+            ("raw_role", str(row.role), 2),
+            ("display_name", str(row.display_name or ""), 3),
             ("role_ref", role_ref, 1),
         ]
-        fields.extend(extract_semantic_fields(_safe_json(row.provenance_json), allow_hex64=parsed.allow_hex64))
+        if sel_path:
+            fields.append(("selection_path", sel_path, 2))
+        fields.extend(extract_semantic_fields(safe_json_dict(row.provenance_json)))
+        r_args: dict[str, object] = {"source_ref": str(row.version_ref), "version_ref": str(row.version_ref)}
+        if sel_path:
+            r_args["selection_path"] = sel_path
         node = make_node(
             "artifact", role_ref, v_ref,
-            f"Artifact {row.display_name} (role={row.role}) on {row.subject_kind} {row.subject_ref}",
-            {"operation_id": "research_memory.content.read", "arguments": {"source_ref": str(row.version_ref), "version_ref": str(row.version_ref)}},
+            f"Artifact {row.display_name} (role={role_short}) on {row.subject_kind} {row.subject_ref}",
+            canonical_reader("research_memory.content.read", r_args),
             fields,
         )
         artifacts_by_subject.setdefault((str(row.subject_kind), str(row.subject_ref)), []).append(node)
 
-    return baselines, variants_by_b, evals_by_v, runs_by_v, attempts_by_r, metrics_by_a, artifacts_by_subject
+    # Top-level target_commit nodes & target_commit artifacts attached directly to Baseline (never mixed across sibling Runs!)
+    top_level_by_b: dict[str, list[dict]] = {}
+    for (b_ref, tc_ref), (t_ref, th, fp) in tc_hits_map.items():
+        if b_ref not in baselines or (not th and not fp):
+            continue
+        top_level_by_b.setdefault(b_ref, []).append({
+            "level": "target_commit",
+            "ref": tc_ref,
+            "parent_variant_ref": None,
+            "granularity_note": f"Target commit {tc_ref} on target {t_ref}",
+            "reader": canonical_reader("research_graph.target_formal_results.read", {"target_ref": t_ref}),
+            "hits": th,
+            "full_phrase": fp,
+        })
+
+    for row in connection.execute(text(
+        "SELECT DISTINCT x.role_ref, x.role, x.subject_ref, x.version_ref, x.selection_path, "
+        "av.display_name, av.provenance_json, tc_link.baseline_ref "
+        "FROM rg_experiment_asset_roles x "
+        "JOIN rm_asset_versions av ON av.version_ref = x.version_ref "
+        "JOIN ("
+        "  SELECT DISTINCT l.target_commit_ref AS commit_ref, b.baseline_ref "
+        "  FROM rg_target_root_formal_entities l "
+        "  JOIN rg_variant_runs r ON r.variant_run_ref = l.variant_run_ref AND r.status IN ('executed', 'failed') "
+        "  JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
+        "  JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
+        + child_where
+        + "  UNION "
+        "  SELECT DISTINCT c.commit_ref AS commit_ref, b.baseline_ref "
+        "  FROM rg_target_root_unassessed_runs u "
+        "  JOIN rg_target_commits c ON c.target_ref = u.target_ref "
+        "  JOIN rg_variant_runs r ON r.variant_run_ref = u.variant_run_ref AND r.status IN ('executed', 'failed') "
+        "  JOIN rg_experiment_variants v ON v.variant_ref = r.variant_ref "
+        "  JOIN rg_experiment_baselines b ON b.baseline_ref = v.baseline_ref"
+        + child_where
+        + ") tc_link ON tc_link.commit_ref = x.subject_ref "
+        "WHERE x.subject_kind = 'target_commit' ORDER BY x.role_ref"
+    ), params).all():
+        b_ref = str(row.baseline_ref)
+        if b_ref not in baselines:
+            continue
+        role_ref = str(row.role_ref)
+        role_short = _short_role(row.role)
+        sel_path = str(row.selection_path) if row.selection_path else None
+        fields = [
+            ("role", role_short, 3),
+            ("raw_role", str(row.role), 2),
+            ("display_name", str(row.display_name or ""), 3),
+            ("role_ref", role_ref, 1),
+        ]
+        if sel_path:
+            fields.append(("selection_path", sel_path, 2))
+        fields.extend(extract_semantic_fields(safe_json_dict(row.provenance_json)))
+        r_args = {"source_ref": str(row.version_ref), "version_ref": str(row.version_ref)}
+        if sel_path:
+            r_args["selection_path"] = sel_path
+        node = make_node(
+            "artifact", role_ref, None,
+            f"Artifact {row.display_name} (role={role_short}) on target_commit {row.subject_ref}",
+            canonical_reader("research_memory.content.read", r_args),
+            fields,
+        )
+        if node["hits"]:
+            top_level_by_b.setdefault(b_ref, []).append(node)
+
+    return (
+        baselines,
+        variants_by_b,
+        evals_by_v,
+        runs_by_v,
+        attempts_by_r,
+        metrics_by_a,
+        artifacts_by_subject,
+        top_level_by_b,
+    )
 
 
 def _iter_variant_branches(b_node, v_node, evals_by_v, runs_by_v, attempts_by_r, metrics_by_a, artifacts_by_subject):
@@ -1239,9 +2080,18 @@ def _iter_variant_branches(b_node, v_node, evals_by_v, runs_by_v, attempts_by_r,
         yield [b_node, v_node]
 
 
-def _search_baselines_seven_layers(connection, *, quest_ref=None, method_contract_hash=None, parsed):
-    baselines, variants_by_b, evals_by_v, runs_by_v, attempts_by_r, metrics_by_a, artifacts_by_subject = _build_seven_layer_nodes(
-        connection, quest_ref=quest_ref, method_contract_hash=method_contract_hash, parsed=parsed
+def _search_baselines_seven_layers(connection, *, quest_ref=None, method_key=None, parsed):
+    (
+        baselines,
+        variants_by_b,
+        evals_by_v,
+        runs_by_v,
+        attempts_by_r,
+        metrics_by_a,
+        artifacts_by_subject,
+        top_level_by_b,
+    ) = _build_seven_layer_nodes(
+        connection, quest_ref=quest_ref, method_key=method_key, parsed=parsed
     )
     ranked = []
     for b_ref, b_node in baselines.items():
@@ -1254,45 +2104,21 @@ def _search_baselines_seven_layers(connection, *, quest_ref=None, method_contrac
                 branches.extend(_iter_variant_branches(
                     b_node, v_node, evals_by_v, runs_by_v, attempts_by_r, metrics_by_a, artifacts_by_subject
                 ))
+        for tc_node in top_level_by_b.get(b_ref, ()):
+            branches.append([b_node, tc_node])
+
         best_score = None
-        best_branch = None
+        qualifying_nodes: list[dict[str, Any]] = []
         for branch in branches:
             hits, full_phrase = _merge_branch_hits(branch)
             score = score_from_term_hits(parsed, hits, full_phrase)
             if score is None:
                 continue
+            qualifying_nodes.extend(branch)
             if best_score is None or score.sort_key > best_score.sort_key:
                 best_score = score
-                best_branch = branch
-        if best_score is not None and best_branch is not None:
-            ranked.append((best_score.sort_key, b_ref, _select_matched_hits(best_branch, parsed)))
-    # Strictly time-neutral ranking: relevance score DESC, deterministic baseline_ref ASC
-    ranked.sort(key=lambda entry: (tuple(-x for x in entry[0]), entry[1]))
+        if best_score is not None:
+            top_hits, hit_count, matched_sections = _select_matched_hits(qualifying_nodes, parsed)
+            ranked.append((search_sort_key(best_score, b_ref), b_ref, top_hits, hit_count, matched_sections))
+    ranked.sort(key=lambda entry: entry[0])
     return ranked
-
-
-def _score_variants_for_baseline(connection, *, baseline_ref, quest_ref=None, parsed):
-    baselines, variants_by_b, evals_by_v, runs_by_v, attempts_by_r, metrics_by_a, artifacts_by_subject = _build_seven_layer_nodes(
-        connection, quest_ref=quest_ref, baseline_ref=baseline_ref, parsed=parsed
-    )
-    b_node = baselines.get(baseline_ref)
-    if b_node is None:
-        return {}
-    # For variant-level search under a chosen baseline, match terms within each variant's own subtree (V + children)
-    results = {}
-    for v_node in variants_by_b.get(baseline_ref, []):
-        v_ref = v_node["ref"]
-        best = None
-        for branch in _iter_variant_branches(
-            b_node, v_node, evals_by_v, runs_by_v, attempts_by_r, metrics_by_a, artifacts_by_subject
-        ):
-            sub_branch = branch[1:]  # exclude baseline node so we only match variants actually matching query
-            hits, full_phrase = _merge_branch_hits(sub_branch)
-            score = score_from_term_hits(parsed, hits, full_phrase)
-            if score is None:
-                continue
-            if best is None or score.sort_key > best[0]:
-                best = (score.sort_key, extract_snippet(score.best_text, parsed.terms, max_chars=140))
-        if best is not None:
-            results[v_ref] = best
-    return results
