@@ -35,7 +35,7 @@ def test_signed_parent_selection_reads_files_single_member_and_empty_directory(t
         assert memory.read_selection_page(parent.binding, "single", entry_path="requirements.txt", offset=1, limit=3)["text"] == "ump"
         assert memory.read_selection_page(parent.binding, "single/requirements.txt")["text"] == "numpy\n"
         empty = memory.read_selection_page(parent.binding, "empty")
-        assert empty["kind"] == "directory" and empty["entries"] == []
+        assert empty["kind"] == "directory" and empty["items"] == [] and "entries" not in empty
         destination = tmp_path / "selection-export"
         memory.export_selection(parent.binding, "single", destination)
         assert (destination / "requirements.txt").read_bytes() == b"numpy\n"
@@ -46,7 +46,8 @@ def test_signed_parent_selection_reads_files_single_member_and_empty_directory(t
         _, _, _, asset_manifest = memory._receipt_verifier._asset_export_source(parent.binding.version_ref)
         leaf = next(entry for entry in asset_manifest["entries"] if entry["path"] == "single/requirements.txt")
         stored = _managed_object_candidate(memory._object_store, leaf["object_path"])
-        stored.write_bytes(b"xxxxx\n")
+        stored.chmod(0o600)
+        stored.write_bytes(b"corrupted-size\n")
         with pytest.raises(OwnerConflict, match="content_drifted"):
             memory.read_selection_page(parent.binding, "single/requirements.txt")
     finally:

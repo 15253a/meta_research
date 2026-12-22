@@ -54,9 +54,11 @@ def _read_resource_selection(memory, record, *, source_ref, version_ref, selecti
     if len(selections) > 1:
         if entry_path is not None:
             raise OwnerConflict("content_selection_required")
-        list_limit = DEFAULT_LIST_PAGE_LIMIT if limit is None else limit
-        if type(offset) is not int or offset < 0 or type(list_limit) is not int or not 1 <= list_limit <= MAX_LIST_PAGE_LIMIT:
+        if type(offset) is not int or offset < 0 or (
+            limit is not None and (type(limit) is not int or not 1 <= limit <= 65536)
+        ):
             raise OwnerConflict("research_content_page_invalid")
+        list_limit = DEFAULT_LIST_PAGE_LIMIT if limit is None else min(limit, MAX_LIST_PAGE_LIMIT)
         items = []
         page_selections = selections[offset:offset + list_limit]
         for selection, description in zip(page_selections, memory.describe_selections(page_selections)):
@@ -76,7 +78,7 @@ def _read_resource_selection(memory, record, *, source_ref, version_ref, selecti
                     reader=reader,
                 ),
                 "selection_ref": sel_ref,
-                "selection": selection.as_dict(),
+                "selection": {"version_ref": selection.asset_binding.version_ref, "path": selection.path},
                 "kind": description.kind,
                 "reader": reader,
             })
@@ -90,14 +92,24 @@ def _read_resource_selection(memory, record, *, source_ref, version_ref, selecti
             kind="selections",
             source_ref=source_ref,
             version_ref=version_ref,
-            offset_unit="selection",
         )
     selection = selections[0]
-    page = memory.read_selection_page(selection.asset_binding, selection.path,
-                                     entry_path=entry_path, offset=offset, limit=limit)
-    return {**page, "source_ref": source_ref, "version_ref": version_ref,
-        "selection": selection.as_dict(), "selection_ref": content_selection_ref(selection),
-        "selection_path": selection.path}
+    page = memory.read_selection_page(
+        selection.asset_binding,
+        selection.path,
+        entry_path=entry_path,
+        offset=offset,
+        limit=limit,
+        source_ref=source_ref,
+    )
+    return {
+        **page,
+        "source_ref": source_ref,
+        "version_ref": version_ref,
+        "selection": {"version_ref": selection.asset_binding.version_ref, "path": selection.path},
+        "selection_ref": content_selection_ref(selection),
+        "selection_path": selection.path,
+    }
 
 
 def _quest(agent_runtime, context):
@@ -165,6 +177,7 @@ def adopted_source_binding(graph, *, quest_ref, source_ref, leaf=None):
 def _strip_page_hex_noise(page: dict[str, object]) -> dict[str, object]:
     out = dict(page)
     out.pop("content_hash", None)
+    out.pop("offset_unit", None)
     return out
 
 
@@ -173,7 +186,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
     if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_", "literature_", "asset_version_")):
         raise OwnerConflict("content_selection_unbound")
     def exact_page(value, *, version_token: str | None = version_ref):
-        return context_read_page(
+        page = context_read_page(
             value,
             path=[],
             offset=offset,
@@ -182,6 +195,8 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             identity=(quest_ref, source_ref, version_token, 'canonical-json', reader_source_quest_ref),
             source_ref=source_ref,
         )
+        page.pop("offset_unit", None)
+        return page
     if isinstance(source_ref, str) and source_ref.startswith("target_handoff_manifest_"):
         projected = _load_target_handoff_manifest_projection(
             memory,
@@ -310,6 +325,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             # immutable guidance version. Do not cache that live projection by it.
             page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
             page.pop("content_hash", None)
+            page.pop("offset_unit", None)
             return {**page, "source_ref": source_ref}
         if source_ref.startswith("guidance_effect_"):
             value = dict(
@@ -328,6 +344,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 }
             page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
             page.pop("content_hash", None)
+            page.pop("offset_unit", None)
             return {**page, "source_ref": source_ref}
         with memory._database.read_snapshot() as c:
             response=c.execute(text("SELECT request_ref FROM hc_human_request_responses WHERE response_ref=:ref"),{"ref":source_ref}).first()
@@ -377,6 +394,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 value["responses_reader"] = with_reader_quest(value["responses_reader"], reader_source_quest_ref)
             page = context_read_page(value, path=[], offset=offset, limit=byte_limit, source_ref=source_ref)
             page.pop("content_hash", None)
+            page.pop("offset_unit", None)
             return {**page, "source_ref": source_ref}
     if source_ref.startswith(("idea_content_", "plan_content_")):
         table, method, field = (
@@ -473,7 +491,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 "doi": paper.get("doi"),
                 "url": paper.get("url"),
                 "location": {
-                    "unit": page.get("offset_unit", "serialized_source_character"),
+                    "unit": page.pop("offset_unit", "utf8_bytes"),
                     "offset": offset,
                     "note": "For article sections or page numbers, use locators present in the retrieved source; do not invent them.",
                 },
@@ -1734,15 +1752,11 @@ def _sanitize_mcp_content_result(result: dict[str, object]) -> dict[str, object]
     out = {
         k: v
         for k, v in result.items()
-        if not (k.endswith("_hash") or k in {"receipt", "asset_binding"})
+        if not (
+            k.endswith("_hash")
+            or k in {"receipt", "asset_binding", "entries", "offset_unit", "materialize_limit_bytes"}
+        )
     }
-    if isinstance(out.get("entries"), list):
-        out["entries"] = [
-            {k: v for k, v in e.items() if not (k.endswith("_hash") or k in {"receipt", "asset_binding"})}
-            if isinstance(e, dict)
-            else e
-            for e in out["entries"]
-        ]
     sb = out.get("selected_evidence_binding")
     if isinstance(sb, dict):
         clean_sb = dict(sb)
@@ -1808,11 +1822,14 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                 if accepted_snapshot is not None:
                     if research_memory.query_literature_snapshot(version).snapshot_hash != accepted_snapshot["snapshot_hash"]:
                         raise SemanticMcpError("creation_literature_unbound")
-                    return {**research_memory.read_literature_content_page(version, **page_arguments),
-                        "source_ref": version, "version_ref": version}
+                    return _sanitize_mcp_content_result({
+                        **research_memory.read_literature_content_page(version, **page_arguments),
+                        "source_ref": version,
+                        "version_ref": version,
+                    })
                 if version not in {item["binding"]["version_ref"] for item in basis["sources"] if item["binding"] is not None}:
                     raise SemanticMcpError("content_source_unbound")
-                return research_memory.read_asset_content_page(version, **page_arguments)
+                return _sanitize_mcp_content_result(research_memory.read_asset_content_page(version, **page_arguments))
             arguments = dict(arguments)
             selected_quest = arguments.pop("source_quest_ref", None)
             try:
@@ -1823,11 +1840,11 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                     raise
                 if selected_quest is not None:
                     arguments["source_quest_ref"] = selected_quest
-                return initialization_materials.read(context, arguments)
+                return _sanitize_mcp_content_result(initialization_materials.read(context, arguments))
             if context.root_kind == "deepfetch" and selected_quest is None:
                 manual_page = initialization_materials.try_read_manual_material(context, arguments)
                 if manual_page is not None:
-                    return manual_page
+                    return _sanitize_mcp_content_result(manual_page)
             caller_quest_ref = None
             if selected_quest is not None:
                 try:
@@ -1862,8 +1879,8 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
             raise SemanticMcpError(error.code, error.details) from error
     operations=[SemanticOperation(semantic_operation_id="research_memory.content.read",owning_module="research_memory",
         description="Read an exact authorized source using its returned ReaderRef arguments ({"
-                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, Question, ScientificOutcome, idea_content_*, plan_content_*, treatment, human response/upload, creation_basis) allow omitting version_ref (Question auto-binds the latest accepted content version; idea_content_*/plan_content_* bind their exact immutable document without 64-hex version hashes); multi-version sources (TargetCommit, Dataset, Environment, Guidance, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; list/dir max 25).",
-        return_description="Text and JSON sources return the canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}; UTF-8 byte offsets, UTF-8 char boundary safe, complete=true and next_offset=null at EOF or empty). Binary files/uploads return {source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint} with a read-only in-place path and no base64. Directory pages return PageEnvelope ({items, total, offset, limit, next_offset}) with {path, size, access_path, reader} entries.",
+                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, Question, ScientificOutcome, idea_content_*, plan_content_*, treatment, human response/upload, creation_basis) allow omitting version_ref (Question auto-binds the latest accepted content version; idea_content_*/plan_content_* bind their exact immutable document without 64-hex version hashes); multi-version sources (TargetCommit, Dataset, Environment, Guidance, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; directory list limit > 25 is clamped to 25). Directory reads list single-layer direct children (subdirectories first with recursive size, then files); reuse entry_path to drill down. Managed directory subtrees within 256 MiB and 20,000 files return a read-only access_path for local search; if access_path is null with access_path_omitted_reason='subtree_exceeds_limit', narrow entry_path (e.g. 'src'). Single binary files are exempt from the 256 MiB directory cap and return a direct read-only access_path; unmaterialized managed plain-text single files return access_path=null; linked_local assets return custody='linked_local' with real host access_path directly and zero caching. Single-file assets accept entry_path omitted or matching the file's logical name.",
+        return_description="Text and JSON sources return the canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}; UTF-8 byte offsets, UTF-8 char boundary safe, complete=true and next_offset=null at EOF or empty). Binary files/uploads return {source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint} with a read-only in-place path and no base64. Directory pages return {source_ref, entry_path, kind: 'directory', subtree_bytes, access_path, access_path_omitted_reason?, custody?, items: [{kind: 'directory'|'file', path, size, access_path, reader}], total, offset, limit, next_offset}.",
         error_descriptions={
             "content_version_unbound": "This source requires an exact version_ref or the supplied version_ref does not match. Reopen the discovery/history ReaderRef and copy its exact arguments.",
             "content_source_unbound": "The source_ref has no readable binding here. Copy the exact ReaderRef arguments instead of substituting logical refs or unaccepted paths.",

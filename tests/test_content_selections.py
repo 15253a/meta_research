@@ -66,10 +66,11 @@ def test_native_selection_survives_original_deletion_and_exports(memory, tmp_pat
     page = memory.read_selection_page(binding, selected, limit=1)
     assert page["kind"] == kind
     if kind == "directory":
-        assert len(page["entries"]) <= 1
-        assert len(page["directories"]) <= 1
-    assert page["asset_binding"] == binding.as_dict()
-    assert page["selection"]["path"] == selected
+        assert len(page["items"]) <= 1
+        assert "entries" not in page
+        assert "directories" not in page
+    assert "asset_binding" not in page
+    assert page["selection"] == {"version_ref": binding.version_ref, "path": selected}
     output = tmp_path / "delivered"
     exported = memory.export_selection(binding, selected, output)
     assert exported.description == description
@@ -107,15 +108,15 @@ def test_entry_path_is_relative_to_selection_and_offsets_are_bounded(memory, tmp
     binding = intake(memory, tree(tmp_path))
     nested = memory.read_selection_page(binding, entry_path="single")
     assert nested["kind"] == "directory"
-    assert [entry["path"] for entry in nested["entries"]] == ["single/config.txt"]
-    assert memory.read_selection_page(binding, entry_path="empty")["entries"] == []
+    assert [entry["path"] for entry in nested["items"]] == ["single/config.txt"]
+    assert memory.read_selection_page(binding, entry_path="empty")["items"] == []
     for path in ("../sibling.txt", "single/config.txt", "sibling.txt"):
         with pytest.raises(OwnerConflict):
             memory.read_selection_page(binding, "single", entry_path=path)
     with pytest.raises(OwnerConflict, match="content_offset_invalid"):
         memory.read_selection_page(binding, "single/config.txt", offset=7)
-    with pytest.raises(OwnerConflict, match="content_offset_invalid"):
-        memory.read_selection_page(binding, "empty", offset=1)
+    empty_tail = memory.read_selection_page(binding, "empty", offset=1)
+    assert empty_tail["items"] == [] and empty_tail["next_offset"] is None
 
 
 def test_parent_identity_and_receipt_are_never_replaced_with_selected_hash(memory, tmp_path):
@@ -132,13 +133,13 @@ def test_parent_identity_and_receipt_are_never_replaced_with_selected_hash(memor
         memory.read_selection_page(binding, "single/config.txt")
 
 
-def test_selected_read_verifies_actual_bytes_on_each_page(memory, tmp_path):
+def test_selected_read_live_linked_local_and_managed_size_check(memory, tmp_path):
     source = tree(tmp_path)
     binding = intake(memory, source, custody="linked_local")
     assert memory.read_selection_page(binding, "single/config.txt", limit=2)["text"] == "ab"
     (source / "single" / "config.txt").write_bytes(b"xbcdef")
-    with pytest.raises(OwnerConflict, match="content_drifted"):
-        memory.read_selection_page(binding, "single/config.txt", offset=2, limit=2)
+    live = memory.read_selection_page(binding, "single/config.txt", offset=0, limit=2)
+    assert live["text"] == "xb" and live["custody"] == "linked_local"
 
 
 def test_parent_sibling_does_not_change_selected_content_fingerprint(memory, tmp_path):

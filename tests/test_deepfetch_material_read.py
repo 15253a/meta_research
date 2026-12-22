@@ -80,7 +80,9 @@ def test_current_initialization_reads_and_delivers_only_frozen_materials(tmp_pat
                 assert value["text"] is None and value["complete"] is True and value["next_offset"] is None
                 assert Path(value["access_path"]).read_bytes() == original
                 assert "encoding" not in value and "base64" not in value
-                assert value["asset_binding"] == selected.as_binding().as_dict()
+                assert value["version_ref"] == selected.version_ref
+                assert value["asset_ref"] == selected.asset_ref
+                assert "asset_binding" not in value and "content_hash" not in value
                 for source, version in [(selected.asset_ref, selected.version_ref),
                         (foreign.version_ref, foreign.version_ref), (newer.version_ref, newer.version_ref)]:
                     denied = _call(runtime, channel, "research_memory.content.read",

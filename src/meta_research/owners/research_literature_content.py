@@ -114,7 +114,6 @@ class LiteratureContentPageReader:
             complete=complete,
             access_path=str(path),
             entry_hash=body["sha256"],
-            offset_unit="utf8_bytes",
         )
 
     def read_all(self, body):

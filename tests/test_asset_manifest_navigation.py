@@ -74,7 +74,7 @@ def test_asset_directory_finds_exact_accepted_target_implementation(tmp_path):
         binding = implementation.binding
         content = read_content(graph, runtime.owners.research_memory, quest_ref=quest,
                                source_ref=binding.version_ref, version_ref=binding.version_ref)
-        assert content["content_hash"] == binding.content_hash
+        assert content["version_ref"] == binding.version_ref and "content_hash" not in content
         response = call("research_memory.assets.page", query="target-root-artifact-0000", limit=25)
         assert not response.get("isError"), response
         page = response["structuredContent"]
@@ -86,7 +86,8 @@ def test_asset_directory_finds_exact_accepted_target_implementation(tmp_path):
         reader = selected["reader"]
         exact = call(reader["operation_id"], **reader["arguments"])
         assert not exact.get("isError"), exact
-        assert exact["structuredContent"]["content_hash"] == binding.content_hash
+        assert exact["structuredContent"]["version_ref"] == binding.version_ref
+        assert "content_hash" not in exact["structuredContent"]
 
         # Only the original version belongs to this accepted Target. A newer
         # version in the same RM family must not replace it in discovery.

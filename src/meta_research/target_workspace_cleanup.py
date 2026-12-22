@@ -6,12 +6,16 @@ has its own eligibility checks; no research database transaction spans file IO.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+import errno
+import fcntl
 import json
 import logging
 import os
 from pathlib import Path
+import secrets
 import shutil
 import stat
+import time
 
 from sqlalchemy import text
 
@@ -319,4 +323,126 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
         except (OwnerConflict, OSError, RuntimeError, ValueError) as error:
             record.update(action='skipped', bytes=0,
                 reason=error.code if isinstance(error, OwnerConflict) else type(error).__name__)
+    if not dry_run:
+        _cleanup_target_input_asset_cache(target_root)
     return tuple([*report, *native_report])
+
+
+_TARGET_INPUT_EMPTY_DIR_GRACE_SECONDS = 30 * 60
+
+
+def _rmtree_ar_input_cache_dir(path: Path) -> None:
+    """Remove a detached AR target-input-assets dir (0o500 dirs only; never chmod leaves)."""
+    try:
+        path.chmod(0o700)
+    except OSError:
+        pass
+    for root, dirnames, _filenames in os.walk(path, topdown=True, followlinks=False):
+        root_path = Path(root)
+        for name in dirnames:
+            sub = root_path / name
+            try:
+                if not sub.is_symlink():
+                    sub.chmod(0o700)
+            except OSError:
+                continue
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _target_input_cache_entry_is_unlinked(entry: Path) -> bool:
+    """Return True when all regular files under entry/content have st_nlink == 1."""
+    content = entry / "content"
+    try:
+        content_info = content.lstat()
+    except OSError:
+        return True
+    if stat.S_ISLNK(content_info.st_mode):
+        return False
+    if stat.S_ISREG(content_info.st_mode):
+        return content_info.st_nlink == 1
+    if not stat.S_ISDIR(content_info.st_mode):
+        return False
+    has_regular = False
+    for root, dirnames, filenames in os.walk(content, topdown=True, followlinks=False):
+        root_path = Path(root)
+        for name in filenames:
+            try:
+                info = (root_path / name).lstat()
+            except OSError:
+                return False
+            if stat.S_ISLNK(info.st_mode):
+                return False
+            if stat.S_ISREG(info.st_mode):
+                has_regular = True
+                if info.st_nlink > 1:
+                    return False
+        for name in dirnames:
+            try:
+                if (root_path / name).is_symlink():
+                    return False
+            except OSError:
+                return False
+    if has_regular:
+        return True
+    try:
+        return (time.time() - entry.lstat().st_mtime) >= _TARGET_INPUT_EMPTY_DIR_GRACE_SECONDS
+    except OSError:
+        return False
+
+
+def _cleanup_target_input_asset_cache(target_root: Path) -> None:
+    """Opportunistically sweep unlinked (st_nlink == 1) unlocked AR input-asset cache dirs."""
+    try:
+        parent = target_root.resolve()
+        base = target_root.parent / "target-input-assets"
+        if not base.is_dir() or base.is_symlink() or base.resolve().parent != parent.parent:
+            return
+    except OSError:
+        return
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or name.startswith("lock-"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        lock_path = base / f"lock-{name}"
+        try:
+            fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError:
+            continue
+        evicting: Path | None = None
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+                    continue
+                continue
+            entry_path = Path(entry.path)
+            if not entry_path.exists() or entry_path.is_symlink():
+                continue
+            if not _target_input_cache_entry_is_unlinked(entry_path):
+                continue
+            candidate_evicting = base / f".evicting-{name}-{secrets.token_hex(4)}"
+            try:
+                os.rename(entry_path, candidate_evicting)
+            except OSError:
+                continue
+            evicting = candidate_evicting
+        finally:
+            os.close(fd)
+        if evicting is not None:
+            _rmtree_ar_input_cache_dir(evicting)
