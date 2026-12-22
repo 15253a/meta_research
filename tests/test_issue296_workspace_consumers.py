@@ -294,9 +294,11 @@ class _LinkedOriginalRunner(_SignedCeilingRunner):
                 analysis = read(self.accepted[1])
                 assert not analysis["isError"], analysis
                 assert analysis["structuredContent"]["text"] == selected.read_text()
-                self.original.write_text("Unauthorized overwrite of the formal original.\n")
-                drift = read(self.accepted[0])
-                assert drift["isError"] and drift["structuredContent"]["code"] == "content_drifted"
+                self.original.write_text("Live host update to linked original.\n")
+                live = read(self.accepted[0])
+                assert not live["isError"]
+                assert live["structuredContent"]["text"] == "Live host update to linked original.\n"
+                assert live["structuredContent"]["custody"] == "linked_local"
                 assert not read(self.accepted[1])["isError"]
         return super().__call__(argv, prompt, timeout, environment)
 

@@ -18,7 +18,7 @@ def test_owner_question_asset_page_without_lifecycle_history_stays_readable(tmp_
         expected = memory.read_question_content(question.content_ref, question.content_hash)
         page = memory.read_asset_content_page(question.content_ref)
         assert json.loads(page['text']) == expected
-        assert page['asset_binding']['version_ref'] == question.content_ref
+        assert page['version_ref'] == question.content_ref and 'asset_binding' not in page
         assert page['lifecycle']['revision'] == 0
         assert page['lifecycle']['state'] == 'unselected'
         assert page['lifecycle']['current_version_ref'] is None

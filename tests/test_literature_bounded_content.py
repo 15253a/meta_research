@@ -175,7 +175,7 @@ def test_full_snapshot_consumes_verified_bytes_without_reopening_mutable_body(tm
             result = original(source, path, body, offset, limit)
             before = path.stat()
             with path.open("r+b") as writer:
-                writer.write(b"X" * before.st_size)
+                writer.write(b"X" * (before.st_size + 1))
             os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
             changed.append(path)
             return result

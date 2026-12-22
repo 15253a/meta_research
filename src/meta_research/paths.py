@@ -151,6 +151,10 @@ class DataRoot:
         return self.root / "run"
 
     @property
+    def content_views(self) -> Path:
+        return self.run / "content-views"
+
+    @property
     def runtime_state(self) -> Path:
         return self.run / "runtime.json"
 

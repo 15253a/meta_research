@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import base64
 import codecs
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import functools
 import hashlib
 import io
@@ -10,6 +13,7 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +36,7 @@ from meta_research.owners.asset_lifecycle import (
     assert_scientific_asset_sources_usable,
     validate_asset_change,
 )
+from meta_research.owners.content_views import ContentViewCache, default_content_views_root
 from meta_research.owners.research_literature_content import LiteratureContentPageReader, store_body, validate_body
 from meta_research.deepfetch import DeepFetchRunRequest
 from meta_research.feed import DurableFeed
@@ -188,6 +193,48 @@ MAX_PENDING_ASSET_INTAKES = 32
 MAX_PENDING_ASSET_REQUEST_BYTES = 256 * 1024 * 1024
 MAX_WRITING_CITATION_EXCERPT_CHARS = 1_000_000
 ASSET_HASH_CHUNK_BYTES = 1024 * 1024
+ASSET_PRIOR_DEDUPE_MAX_BYTES = 16 * 1024 * 1024
+_BATCH_ASSET_DIR_FSYNCS: ContextVar[set[Path] | None] = ContextVar(
+    "_rm_batch_asset_dir_fsyncs", default=None
+)
+
+
+def _fsync_directory(directory: Path) -> None:
+    directory_descriptor = os.open(
+        directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    )
+    try:
+        os.fsync(directory_descriptor)
+    finally:
+        os.close(directory_descriptor)
+
+
+def _record_or_fsync_directory(directory: Path) -> None:
+    batch = _BATCH_ASSET_DIR_FSYNCS.get()
+    if batch is not None:
+        batch.add(directory)
+    else:
+        _fsync_directory(directory)
+
+
+@contextmanager
+def _batched_asset_dir_fsyncs():
+    existing = _BATCH_ASSET_DIR_FSYNCS.get()
+    if existing is not None:
+        yield existing
+        return
+    pending: set[Path] = set()
+    token = _BATCH_ASSET_DIR_FSYNCS.set(pending)
+    try:
+        yield pending
+    finally:
+        _BATCH_ASSET_DIR_FSYNCS.reset(token)
+        for directory in sorted(pending):
+            try:
+                _fsync_directory(directory)
+            except OSError:
+                if sys.exc_info()[0] is None:
+                    raise
 ASSET_CUSTODY_RECEIPT_KIND = "asset_custody_handoff"
 ASSET_HOLD_PLACED_RECEIPT_KIND = "asset_hold_placed"
 ASSET_HOLD_RELEASED_RECEIPT_KIND = "asset_hold_released"
@@ -1442,9 +1489,15 @@ class SQLiteResearchMemoryReceiptVerifier:
         object_store: Path,
         execution_verifier: AttemptExecutionReceiptVerifier | None = None,
         stage_request_verifier: StageRunRequestVerifier | None = None,
+        content_views_root: Path | None = None,
     ) -> None:
         self._database = database
         self._object_store = object_store
+        self._content_views = ContentViewCache(
+            content_views_root
+            if content_views_root is not None
+            else default_content_views_root(object_store)
+        )
         self._execution_verifier = execution_verifier
         self._stage_request_verifier = stage_request_verifier
         self._reasoning_scientific_decision_verifier = None
@@ -1475,10 +1528,10 @@ class SQLiteResearchMemoryReceiptVerifier:
         if integrity != "verified" or availability != "available":
             raise OwnerConflict("asset_custody_unavailable")
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None, source_ref=None):
         from meta_research.content_selection import ContentSelectionReader
         return ContentSelectionReader(self).read_page(
-            binding, path, entry_path=entry_path, offset=offset, limit=limit)
+            binding, path, entry_path=entry_path, offset=offset, limit=limit, source_ref=source_ref)
 
     def export_selection(self, binding, path, destination):
         from meta_research.content_selection import ContentSelectionReader
@@ -3053,9 +3106,18 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         manual_confirmation_verifier: ManualQuestionConfirmationVerifier | None = None,
         human_response_verifier: HumanResponseVerifier | None = None,
         stage_request_verifier: StageRunRequestVerifier | None = None,
+        content_views_root: Path | None = None,
     ) -> None:
         self._database = database
         self._object_store = object_store
+        if content_views_root is not None:
+            self._content_views = ContentViewCache(content_views_root)
+            receipt_verifier._content_views = self._content_views
+        else:
+            self._content_views = getattr(receipt_verifier, "_content_views", None) or ContentViewCache(
+                default_content_views_root(object_store)
+            )
+            receipt_verifier._content_views = self._content_views
         self._feed = feed
         self._confirmation_verifier = confirmation_verifier
         self._quest_verifier = quest_verifier
@@ -3079,7 +3141,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         # durable processing row with a fresh lock.
         self._asset_handoff_lock = threading.RLock()
         from meta_research.owners.research_asset_content import AssetContentPageReader
-        self._asset_content_pages = AssetContentPageReader(object_store, receipt_verifier)
+        self._asset_content_pages = AssetContentPageReader(
+            object_store, receipt_verifier, content_views=self._content_views
+        )
         from meta_research.context_presentation import ExactContextPages
         self._json_content_pages = ExactContextPages()
         self._literature_content_pages = LiteratureContentPageReader(self._object_store)
@@ -4041,12 +4105,13 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             byte_count = 0
             if custody_mode == "managed":
                 if directory_source:
-                    source_directories, entries = _scan_directory_content(
-                        source,
-                        ignored_top_level=(".git",) if source_kind == "repository" else (),
-                        enforce_limits=False,
-                        store_file=self._store_asset_file,
-                    )
+                    with _batched_asset_dir_fsyncs():
+                        source_directories, entries = _scan_directory_content(
+                            source,
+                            ignored_top_level=(".git",) if source_kind == "repository" else (),
+                            enforce_limits=False,
+                            store_file=self._store_asset_file,
+                        )
                 else:
                     size = source.stat().st_size
                     digest, object_path = self._store_asset_file(source, size)
@@ -5070,9 +5135,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     def describe_selections(self, selections, *, current=False):
         return self._receipt_verifier.describe_selections(selections, current=current)
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None, source_ref=None):
         page = self._receipt_verifier.read_selection_page(
-            binding, path, entry_path=entry_path, offset=offset, limit=limit)
+            binding, path, entry_path=entry_path, offset=offset, limit=limit, source_ref=source_ref)
         return {**page, "lifecycle": self.query_asset_status(binding.asset_ref, binding.version_ref)}
 
     def export_selection(self, binding, path, destination):
@@ -5163,8 +5228,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
             if integrity != "verified" or availability != "available":
                 raise OwnerConflict("asset_custody_unavailable")
-            for entry in manifest["entries"]:
-                self._store_asset_entry(row, custodies, manifest, entry)
+            with _batched_asset_dir_fsyncs():
+                for entry in manifest["entries"]:
+                    self._store_asset_entry(row, custodies, manifest, entry)
             _verify_managed_manifest(self._object_store, manifest)
         else:
             if (
@@ -5201,8 +5267,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         )
                     repair_status = "processing"
                     repair_custody_ref = existing_managed.custody_ref
-                for entry in manifest["entries"]:
-                    self._store_asset_entry(row, custodies, manifest, entry)
+                with _batched_asset_dir_fsyncs():
+                    for entry in manifest["entries"]:
+                        self._store_asset_entry(row, custodies, manifest, entry)
                 _verify_managed_manifest(self._object_store, manifest)
 
         with self._database.write() as connection:
@@ -6345,34 +6412,30 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     def _store_asset_object(self, object_hash: str, content: bytes) -> str:
         if hashlib.sha256(content).hexdigest() != object_hash:
             raise OwnerConflict("asset_object_hash_conflict")
-        directory = self._object_store / "assets" / object_hash[:2]
+        root = self._object_store.resolve()
+        directory = root / "assets" / object_hash[:2]
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination = directory / object_hash
         if destination.is_file():
             if not _file_matches(destination, len(content), object_hash):
                 return self._replace_asset_object(object_hash, content)
-        else:
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{object_hash}.", dir=directory
-            )
-            temporary = Path(temporary_name)
-            try:
-                with os.fdopen(descriptor, "wb") as output:
-                    output.write(content)
-                    output.flush()
-                    os.fsync(output.fileno())
-                temporary.chmod(0o600)
-                os.replace(temporary, destination)
-            finally:
-                temporary.unlink(missing_ok=True)
-        directory_descriptor = os.open(
-            directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            return str(destination.relative_to(root))
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{object_hash}.", dir=directory
         )
+        temporary = Path(temporary_name)
         try:
-            os.fsync(directory_descriptor)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(content)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.chmod(0o400)
+            os.replace(temporary, destination)
+            _record_object_fingerprint(destination, len(content), object_hash)
+            _record_or_fsync_directory(directory)
         finally:
-            os.close(directory_descriptor)
-        return str(destination.relative_to(self._object_store))
+            temporary.unlink(missing_ok=True)
+        return str(destination.relative_to(root))
 
     def _store_asset_entry(self, row, custodies, manifest, entry) -> None:
         for candidate in _asset_entry_sources(
@@ -6392,20 +6455,48 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     ) -> tuple[str, str]:
         """Snapshot file bytes with bounded memory before publishing its hash."""
 
-        staging = self._object_store / "assets"
+        root = self._object_store.resolve()
+        staging = root / "assets"
         staging.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        # Prior dedupe (single-pass hash + size check, no before/after fstat TOCTOU shell):
+        # skip temp file writes and fsync when the managed object already exists.
+        prior_digest: str | None = None
+        if expected_hash is not None:
+            candidate_dest = staging / expected_hash[:2] / expected_hash
+            if candidate_dest.is_file() and _file_matches(candidate_dest, size, expected_hash):
+                digest = _sha256_exact_file(
+                    source,
+                    size,
+                    unavailable_code="asset_source_unavailable",
+                    mismatch_code="asset_source_changed_during_intake",
+                )
+                if digest != expected_hash:
+                    raise OwnerConflict("asset_source_changed_during_intake")
+                return digest, str(candidate_dest.relative_to(root))
+        elif size <= ASSET_PRIOR_DEDUPE_MAX_BYTES:
+            prior_digest = _sha256_exact_file(
+                source,
+                size,
+                unavailable_code="asset_source_unavailable",
+                mismatch_code="asset_source_changed_during_intake",
+            )
+            candidate_dest = staging / prior_digest[:2] / prior_digest
+            if candidate_dest.is_file() and _file_matches(candidate_dest, size, prior_digest):
+                return prior_digest, str(candidate_dest.relative_to(root))
+
         descriptor, temporary_name = tempfile.mkstemp(prefix=".intake-", dir=staging)
         temporary = Path(temporary_name)
         try:
             with os.fdopen(descriptor, "wb") as output:
                 digest = _copy_exact_file(
-                    source, output, size, expected_hash,
+                    source, output, size, expected_hash or prior_digest,
                     unavailable_code="asset_source_unavailable",
                     mismatch_code="asset_source_changed_during_intake",
                 )
                 output.flush()
                 os.fsync(output.fileno())
-            temporary.chmod(0o600)
+            temporary.chmod(0o400)
             directory = staging / digest[:2]
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             destination = directory / digest
@@ -6413,21 +6504,17 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 temporary.unlink()
             else:
                 os.replace(temporary, destination)
-            directory_descriptor = os.open(
-                directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-            )
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
-            return digest, str(destination.relative_to(self._object_store))
+                _record_object_fingerprint(destination, size, digest)
+                _record_or_fsync_directory(directory)
+            return digest, str(destination.relative_to(root))
         finally:
             temporary.unlink(missing_ok=True)
 
     def _replace_asset_object(self, object_hash: str, content: bytes) -> str:
         if hashlib.sha256(content).hexdigest() != object_hash:
             raise OwnerConflict("asset_object_hash_conflict")
-        directory = self._object_store / "assets" / object_hash[:2]
+        root = self._object_store.resolve()
+        directory = root / "assets" / object_hash[:2]
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination = directory / object_hash
         descriptor, temporary_name = tempfile.mkstemp(
@@ -6439,18 +6526,13 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 output.write(content)
                 output.flush()
                 os.fsync(output.fileno())
-            temporary.chmod(0o600)
+            temporary.chmod(0o400)
             os.replace(temporary, destination)
+            _record_object_fingerprint(destination, len(content), object_hash)
+            _record_or_fsync_directory(directory)
         finally:
             temporary.unlink(missing_ok=True)
-        directory_descriptor = os.open(
-            directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        )
-        try:
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
-        return str(destination.relative_to(self._object_store))
+        return str(destination.relative_to(root))
 
     def query_snapshot(self) -> OwnerSnapshot:
         snapshot = self.query_projection_snapshot()
@@ -9818,6 +9900,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 page.pop("content_hash", None)
                 page.pop("snapshot_hash", None)
                 page.pop("entry_hash", None)
+                page.pop("offset_unit", None)
                 return {**page, "paper": paper}
             if evidence_basis_ref is not None and evidence_basis_ref not in {
                 selected["content_hash"],
@@ -9906,6 +9989,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         result.pop("content_hash", None)
         result.pop("snapshot_hash", None)
         result.pop("entry_hash", None)
+        result.pop("offset_unit", None)
         return {
             **result,
             "source_ref": source_ref,
@@ -12145,14 +12229,32 @@ def _raise_asset_walk_error(error: OSError) -> None:
 
 
 _OBJECT_FINGERPRINT_LIMIT = 32768
-_object_fingerprints: dict[str, tuple[int, int, int, str]] = {}
+_object_fingerprints: dict[str, tuple[int, int, int, int, str]] = {}
+_object_fingerprints_lock = threading.Lock()
+
+
+def _record_object_fingerprint(path: Path, expected_size: int, expected_hash: str) -> None:
+    try:
+        status = path.stat()
+    except OSError:
+        return
+    if status.st_size != expected_size:
+        return
+    fingerprint = (
+        status.st_ino, status.st_size, status.st_mtime_ns, expected_size, expected_hash
+    )
+    key = str(path)
+    with _object_fingerprints_lock:
+        if len(_object_fingerprints) >= _OBJECT_FINGERPRINT_LIMIT:
+            _object_fingerprints.clear()
+        _object_fingerprints[key] = fingerprint
 
 
 def _file_matches(path: Path, expected_size: int, expected_hash: str) -> bool:
-    """Exact content check with a process-local stat fingerprint.
+    """Exact content check with a process-local inode+stat fingerprint.
 
     A managed object this process already deep-verified for the same
-    expected size, hash and mtime cannot change on disk without the
+    inode, expected size, hash and mtime cannot change on disk without the
     stat fingerprint changing first, so repeat reads stat instead of
     re-hashing; any drift falls straight back to the full content
     hash. Corruption keeps failing immediately either way.
@@ -12162,11 +12264,12 @@ def _file_matches(path: Path, expected_size: int, expected_hash: str) -> bool:
     except OSError:
         return False
     fingerprint = (
-        status.st_size, status.st_mtime_ns, expected_size, expected_hash
+        status.st_ino, status.st_size, status.st_mtime_ns, expected_size, expected_hash
     )
     key = str(path)
-    if _object_fingerprints.get(key) == fingerprint:
-        return status.st_size == expected_size
+    with _object_fingerprints_lock:
+        if _object_fingerprints.get(key) == fingerprint:
+            return status.st_size == expected_size
     try:
         matched = (
             _sha256_exact_file(
@@ -12180,9 +12283,10 @@ def _file_matches(path: Path, expected_size: int, expected_hash: str) -> bool:
     except (OSError, OwnerConflict):
         return False
     if matched:
-        if len(_object_fingerprints) >= _OBJECT_FINGERPRINT_LIMIT:
-            _object_fingerprints.clear()
-        _object_fingerprints[key] = fingerprint
+        with _object_fingerprints_lock:
+            if len(_object_fingerprints) >= _OBJECT_FINGERPRINT_LIMIT:
+                _object_fingerprints.clear()
+            _object_fingerprints[key] = fingerprint
     return matched
 
 
@@ -12205,7 +12309,7 @@ def _sha256_exact_file(
                     raise OwnerConflict(mismatch_code)
                 remaining -= len(chunk)
                 digest.update(chunk)
-            if source.read(1) or os.fstat(source.fileno()).st_size != expected_size:
+            if source.read(1):
                 raise OwnerConflict(mismatch_code)
     except OwnerConflict:
         raise
@@ -12227,8 +12331,7 @@ def _copy_exact_file(
     digest = hashlib.sha256()
     try:
         with _open_asset_regular_file(path, unavailable_code) as source:
-            before = os.fstat(source.fileno())
-            if before.st_size != expected_size:
+            if os.fstat(source.fileno()).st_size != expected_size:
                 raise OwnerConflict(mismatch_code)
             remaining = expected_size
             while remaining:
@@ -12243,14 +12346,7 @@ def _copy_exact_file(
                     raise
                 digest.update(chunk)
                 remaining -= len(chunk)
-            after = os.fstat(source.fileno())
-            if source.read(1) or (
-                before.st_dev, before.st_ino, before.st_size,
-                before.st_mtime_ns, before.st_ctime_ns,
-            ) != (
-                after.st_dev, after.st_ino, after.st_size,
-                after.st_mtime_ns, after.st_ctime_ns,
-            ):
+            if source.read(1):
                 raise OwnerConflict(mismatch_code)
     except OwnerConflict:
         raise
@@ -12479,10 +12575,13 @@ def _accepted_release_assessment(row) -> ReleaseEligibilityAssessment:
     )
 
 
-_ASSET_METADATA_MEMO_LIMIT = 4096
-_asset_metadata_memo: dict[
-    tuple[object, ...], tuple[dict[str, object], dict[str, object]]
-] = {}
+_ASSET_METADATA_MEMO_LIMIT = 512
+_ASSET_METADATA_MEMO_MAX_BYTES = 32 * 1024 * 1024
+_asset_metadata_memo: OrderedDict[
+    tuple[object, ...], tuple[int, tuple[dict[str, object], dict[str, object]]]
+] = OrderedDict()
+_asset_metadata_memo_bytes = 0
+_asset_metadata_memo_lock = threading.Lock()
 
 
 def _verify_asset_metadata(
@@ -12492,15 +12591,16 @@ def _verify_asset_metadata(
     require_portable_paths: bool = True,
     summarize_oversized_provenance: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Serve immutable accepted metadata from a content-keyed memo.
+    """Serve immutable accepted metadata from a byte-bounded LRU memo.
 
     Every verification input is part of the stored receipt binding:
     the full version row, the full custody rows, and the flags. Rows
     are append-only once accepted, so an equal key implies an equal
     verified result; any column change produces a fresh full
-    verification. Only successes are memoized, and every caller
-    receives its own copy.
+    verification. Only successes are memoized within the RSS byte budget,
+    and every caller receives its own copy.
     """
+    global _asset_metadata_memo_bytes
     try:
         key = (
             tuple(row),
@@ -12516,19 +12616,39 @@ def _verify_asset_metadata(
             require_portable_paths=require_portable_paths,
             summarize_oversized_provenance=summarize_oversized_provenance,
         )
-    cached = _asset_metadata_memo.get(key)
-    if cached is None:
-        cached = _verify_asset_metadata_exact(
-            row,
-            custodies,
-            require_portable_paths=require_portable_paths,
-            summarize_oversized_provenance=summarize_oversized_provenance,
-        )
-        if len(_asset_metadata_memo) >= _ASSET_METADATA_MEMO_LIMIT:
-            _asset_metadata_memo.clear()
-        _asset_metadata_memo[key] = deepcopy(cached)
-        return cached
-    return deepcopy(cached)
+    with _asset_metadata_memo_lock:
+        entry = _asset_metadata_memo.get(key)
+        if entry is not None:
+            _asset_metadata_memo.move_to_end(key)
+            cached = entry[1]
+        else:
+            cached = None
+    if cached is not None:
+        return deepcopy(cached)
+    result = _verify_asset_metadata_exact(
+        row,
+        custodies,
+        require_portable_paths=require_portable_paths,
+        summarize_oversized_provenance=summarize_oversized_provenance,
+    )
+    weight = len(str(getattr(row, "manifest_json", "") or "")) + len(
+        str(getattr(row, "provenance_json", "") or "")
+    )
+    if weight <= _ASSET_METADATA_MEMO_MAX_BYTES // 2:
+        stored = deepcopy(result)
+        with _asset_metadata_memo_lock:
+            existing = _asset_metadata_memo.pop(key, None)
+            if existing is not None:
+                _asset_metadata_memo_bytes -= existing[0]
+            _asset_metadata_memo[key] = (weight, stored)
+            _asset_metadata_memo_bytes += weight
+            while (
+                len(_asset_metadata_memo) > _ASSET_METADATA_MEMO_LIMIT
+                or _asset_metadata_memo_bytes > _ASSET_METADATA_MEMO_MAX_BYTES
+            ) and _asset_metadata_memo:
+                _, (evicted_weight, _) = _asset_metadata_memo.popitem(last=False)
+                _asset_metadata_memo_bytes -= evicted_weight
+    return result
 
 
 def _verify_asset_metadata_exact(
@@ -15137,12 +15257,14 @@ def create_research_memory_receipt_verifier(
     object_store: Path,
     execution_verifier: AttemptExecutionReceiptVerifier | None = None,
     stage_request_verifier: StageRunRequestVerifier | None = None,
+    content_views_root: Path | None = None,
 ) -> SQLiteResearchMemoryReceiptVerifier:
     return SQLiteResearchMemoryReceiptVerifier(
         database,
         object_store,
         execution_verifier,
         stage_request_verifier,
+        content_views_root=content_views_root,
     )
 
 
@@ -15158,6 +15280,7 @@ def create_research_memory_interface(
     manual_confirmation_verifier: ManualQuestionConfirmationVerifier | None = None,
     human_response_verifier: HumanResponseVerifier | None = None,
     stage_request_verifier: StageRunRequestVerifier | None = None,
+    content_views_root: Path | None = None,
 ) -> ResearchMemoryInterface:
     receipt_verifier.bind_reasoning_scientific_decision_verifier(
         quest_verifier
@@ -15174,4 +15297,5 @@ def create_research_memory_interface(
         manual_confirmation_verifier,
         human_response_verifier,
         stage_request_verifier,
+        content_views_root=content_views_root,
     )

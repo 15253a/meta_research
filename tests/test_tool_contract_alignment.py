@@ -143,7 +143,7 @@ def test_public_content_keeps_three_distinct_pagination_endings_and_exact_errors
                 break
             offset = page["next_offset"]
         assert offset > 0 and page["complete"] is True
-        assert hashlib.sha256(b"".join(chunks)).hexdigest() == page["content_hash"]
+        assert "content_hash" not in page and "offset_unit" not in page
         assert json.loads(b"".join(chunks)) == memory.read_question_content(
             question.content_ref, question.content_hash)
 
@@ -169,10 +169,10 @@ def test_public_content_keeps_three_distinct_pagination_endings_and_exact_errors
         directory_args = {"source_ref": binding.version_ref, "version_ref": binding.version_ref,
             "offset": 0, "limit": 1}
         first = _call(gateway, channel, operation, directory_args)["structuredContent"]
-        assert first["offset_unit"] == "entries" and first["next_offset"] == 1
+        assert first["kind"] == "directory" and "offset_unit" not in first and first["next_offset"] == 1
         last = _call(gateway, channel, operation,
             {**directory_args, "offset": first["next_offset"]})["structuredContent"]
-        assert last["offset_unit"] == "entries" and last["next_offset"] is None
+        assert last["kind"] == "directory" and "offset_unit" not in last and last["next_offset"] is None
 
         bad_version = _call(gateway, channel, operation, {**source, "version_ref": "wrong-version"})
         assert bad_version["isError"] is True
