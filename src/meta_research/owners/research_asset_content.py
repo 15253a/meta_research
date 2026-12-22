@@ -13,7 +13,6 @@ from collections.abc import Sequence
 import mimetypes
 from pathlib import Path, PurePosixPath
 
-from meta_research.content_selection import selection_path as normalize_selection_path
 from meta_research.errors import ContractViolation
 from meta_research.owners import content_views as _content_views_module
 from meta_research.owners.common import OwnerConflict
@@ -123,7 +122,8 @@ class AssetContentPageReader:
             _managed_object_candidate,
         )
 
-        managed_candidate: Path | None = None
+        # Managed custody reads and view materialization strictly use RM managed
+        # objects and never fall back to mutable host source_locator paths.
         if _has_managed_custody(custodies):
             object_path = entry.get("object_path")
             if not isinstance(object_path, str):
@@ -131,15 +131,17 @@ class AssetContentPageReader:
             try:
                 managed_candidate = _managed_object_candidate(self._object_store, object_path)
             except (OSError, OwnerConflict):
-                managed_candidate = None
+                return []
+            if managed_candidate.is_symlink() or not managed_candidate.is_file():
+                return []
+            return [(managed_candidate, True)]
         candidates: list[tuple[Path, bool]] = []
         seen: set[Path] = set()
         for candidate in _asset_entry_sources(self._object_store, row, custodies, manifest, entry):
             if candidate in seen:
                 continue
             seen.add(candidate)
-            is_managed = managed_candidate is not None and candidate == managed_candidate
-            candidates.append((candidate, is_managed))
+            candidates.append((candidate, False))
         return candidates
 
     def _read_entry_window(
@@ -301,26 +303,27 @@ class AssetContentPageReader:
                 access_path = None
                 omitted_reason = "subtree_exceeds_limit"
             else:
-                manifest_by_path = {str(item["path"]): item for item in manifest["entries"]}
-                mat_files: list[tuple[str, Path, bool]] = []
-                for rel_path, scope_path, _size in subtree_files:
-                    parent_path = (
-                        join_logical_relative_path(selection_path, scope_path).as_posix()
-                        if selection_path is not None
-                        else scope_path
-                    )
-                    manifest_entry = manifest_by_path.get(parent_path)
-                    if manifest_entry is None:
-                        raise OwnerConflict("content_unavailable")
-                    candidates = self._entry_candidates(row, custodies, manifest, manifest_entry)
-                    if not candidates:
-                        raise OwnerConflict("content_unavailable")
-                    src_path, is_managed_src = candidates[0]
-                    mat_files.append((rel_path, src_path, is_managed_src))
+                def _iter_files():
+                    manifest_by_path = {str(item["path"]): item for item in manifest["entries"]}
+                    for rel_path, scope_path, _size in subtree_files:
+                        parent_path = (
+                            join_logical_relative_path(selection_path, scope_path).as_posix()
+                            if selection_path is not None
+                            else scope_path
+                        )
+                        manifest_entry = manifest_by_path.get(parent_path)
+                        if manifest_entry is None:
+                            raise OwnerConflict("content_unavailable")
+                        candidates = self._entry_candidates(row, custodies, manifest, manifest_entry)
+                        if not candidates:
+                            raise OwnerConflict("content_unavailable")
+                        src_path, is_managed_src = candidates[0]
+                        yield (rel_path, src_path, is_managed_src)
+
                 view_key = view_key_for_directory(view_base_ref, entry_path)
                 view_dir = self._content_views.materialize_directory(
                     view_key=view_key,
-                    files=mat_files,
+                    files=_iter_files(),
                     directories=sorted(subtree_dirs),
                     subtree_bytes=subtree_bytes,
                 )
@@ -497,14 +500,10 @@ class AssetContentPageReader:
         entries = manifest["entries"]
 
         if description.kind == "directory":
-            normalized_entry_path: str | None = None
-            if entry_path is not None:
-                try:
-                    normalized_entry_path = normalize_selection_path(entry_path)
-                except OwnerConflict as error:
-                    raise OwnerConflict("content_entry_invalid") from error
+            if entry_path is not None and type(entry_path) is not str:
+                raise OwnerConflict("content_entry_invalid")
             dir_set = _directory_set(description.entries, description.directories)
-            if normalized_entry_path is None or normalized_entry_path in dir_set:
+            if entry_path is None or entry_path in dir_set:
                 return self._build_single_layer_directory_page(
                     row=row,
                     custodies=custodies,
@@ -516,11 +515,11 @@ class AssetContentPageReader:
                     view_base_ref=memory_ref,
                     selection_path=None,
                     include_selection_path_in_reader=False,
-                    entry_path=normalized_entry_path,
+                    entry_path=entry_path,
                     offset=offset,
                     limit=limit,
                 )
-            entry = self._select_manifest_entry(entries, normalized_entry_path)
+            entry = self._select_manifest_entry(entries, entry_path)
             return self._read_file_page(
                 row=row,
                 custodies=custodies,
@@ -530,7 +529,7 @@ class AssetContentPageReader:
                 source_ref=memory_ref,
                 version_ref=memory_ref,
                 view_base_ref=memory_ref,
-                file_view_entry_key=normalized_entry_path,
+                file_view_entry_key=entry_path,
                 response_entry_path=entry["path"],
                 offset=offset,
                 limit=limit,

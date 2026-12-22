@@ -918,6 +918,20 @@ def test_11b_web_api_directory_drilldown_pagination_and_binary_download(tmp_path
         assert [item["path"] for item in p1["items"][:2]] == ["bin", "src"]
         assert [item["kind"] for item in p1["items"][:2]] == ["directory", "directory"]
         assert "entries" not in p1 and "asset_binding" not in p1 and "offset_unit" not in p1
+        # Verify HTTP /api/v1/research-content strips nested internal hashes (e.g. selected_evidence_binding.source_binding).
+        def _assert_no_nested_hashes(obj):
+            if isinstance(obj, dict):
+                for key, val in obj.items():
+                    assert not (isinstance(key, str) and key.endswith("_hash")), f"Leaked key {key}"
+                    assert key not in {"entries", "asset_binding", "offset_unit", "materialize_limit_bytes"}
+                    _assert_no_nested_hashes(val)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _assert_no_nested_hashes(item)
+            elif isinstance(obj, str):
+                assert not re.fullmatch(r"[0-9a-f]{64}", obj), f"Leaked 64-hex value {obj}"
+
+        _assert_no_nested_hashes(p1)
 
         r2 = client.get(
             "/api/v1/research-content",
@@ -980,4 +994,187 @@ def test_11b_web_api_directory_drilldown_pagination_and_binary_download(tmp_path
         assert dl.status_code == 200 and dl.content == bin_bytes
     finally:
         runtime.close()
+
+
+def test_11b_review_batch_dir_fsync_propagates_oserror_and_retries_pending_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_dir = tmp_path / "fsync_repo"
+    src_dir.mkdir()
+    (src_dir / "a.txt").write_text("durable payload alpha", encoding="utf-8")
+
+    runtime = build_production_runtime(prepare_data_root(tmp_path / "data"))
+    memory = runtime.owners.research_memory
+    try:
+        orig_fsync_dir = rm_module._fsync_directory
+        fsync_calls: list[Path] = []
+        fail_once = {"fail": True}
+
+        def flaky_fsync_dir(directory: Path) -> None:
+            fsync_calls.append(directory)
+            if fail_once["fail"]:
+                fail_once["fail"] = False
+                raise OSError(errno.EIO, "simulated shard dir fsync failure")
+            return orig_fsync_dir(directory)
+
+        monkeypatch.setattr(rm_module, "_fsync_directory", flaky_fsync_dir)
+
+        # 1. First intake fails during batch dir_fd fsync -> must NOT accept into DB!
+        first = memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="directory",
+                custody_mode="managed",
+                display_name="fsync_repo",
+                source_locator=str(src_dir),
+                asynchronous=True,
+            ),
+            idempotency_key="fsync-fail-job",
+        )
+        assert first.status == "queued"
+        with pytest.raises(OSError, match="simulated shard dir fsync failure"):
+            memory.process_asset_intake_once()
+        after_fail = memory.query_asset_intake(first.job_ref)
+        assert after_fail.status != "accepted" and after_fail.asset is None
+        assert len(fsync_calls) >= 1
+
+        # 2. Retry (which hits prior dedupe on the already-replaced object!) MUST flush the pending shard dir!
+        fsync_calls.clear()
+        second = memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="directory",
+                custody_mode="managed",
+                display_name="fsync_repo",
+                source_locator=str(src_dir),
+                asynchronous=True,
+            ),
+            idempotency_key="fsync-retry-job",
+        )
+        assert second.status == "queued"
+        assert memory.process_asset_intake_once()
+        after_retry = memory.query_asset_intake(second.job_ref)
+        assert after_retry.status == "accepted" and after_retry.asset is not None
+        assert len(fsync_calls) == 1
+
+        # 3. Steady-state repeat intake hits dedupe with ZERO extra shard dir_fd fsync!
+        fsync_calls.clear()
+        third = memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="directory",
+                custody_mode="managed",
+                display_name="fsync_repo",
+                source_locator=str(src_dir),
+                asynchronous=True,
+            ),
+            idempotency_key="fsync-steady-job",
+        )
+        assert third.status == "queued"
+        assert memory.process_asset_intake_once()
+        after_steady = memory.query_asset_intake(third.job_ref)
+        assert after_steady.status == "accepted" and after_steady.asset is not None
+        assert fsync_calls == []
+    finally:
+        runtime.close()
+
+
+def test_11b_review_managed_never_falls_back_to_mutated_source_locator(tmp_path: Path) -> None:
+    repo = tmp_path / "managed_hist"
+    repo.mkdir()
+    orig_file = repo / "model.py"
+    orig_file.write_text("VERSION = 'A'\n", encoding="utf-8")
+
+    runtime = build_production_runtime(prepare_data_root(tmp_path / "data"))
+    memory = runtime.owners.research_memory
+    try:
+        asset = memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="directory",
+                custody_mode="managed",
+                display_name="managed_hist",
+                source_locator=str(repo),
+            ),
+            idempotency_key="hist-vA",
+        ).asset
+        assert asset is not None
+
+        # User continues editing the host directory (same size as version A!).
+        orig_file.write_text("VERSION = 'B'\n", encoding="utf-8")
+
+        # Simulate missing managed object on disk -> MUST NOT fall back to host version B
+        # for either direct file read or directory view materialization!
+        desc = memory.describe_asset_export(asset.version_ref)
+        rm_obj = memory._object_store / rm_module._managed_asset_object_path(desc.entries[0].sha256)
+        rm_obj.unlink()
+
+        with pytest.raises(OwnerConflict, match="content_unavailable"):
+            memory.read_asset_content_page(asset.version_ref, entry_path="model.py")
+        with pytest.raises(OwnerConflict, match="content_unavailable"):
+            memory.read_asset_content_page(asset.version_ref)
+        assert not (runtime.data_root.run / "content-views" / asset.version_ref).exists()
+    finally:
+        runtime.close()
+
+
+def test_11b_review_directory_cache_hit_is_lazy_and_special_manifest_paths_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "lazy_and_special"
+    repo.mkdir()
+    # Leading-space filename + deeply nested >1024-byte relative path accepted by RM.
+    (repo / " leading.txt").write_text("leading-space-ok", encoding="utf-8")
+    deep_dir = repo
+    for idx in range(18):
+        deep_dir = deep_dir / (f"segment_{idx:02d}_" + ("x" * 52))
+    deep_dir.mkdir(parents=True)
+    deep_file = deep_dir / "deep.txt"
+    deep_file.write_text("deep-path-ok", encoding="utf-8")
+    deep_rel = deep_file.relative_to(repo).as_posix()
+    assert len(deep_rel.encode("utf-8")) > 1024
+    for idx in range(28):
+        (repo / f"p_{idx:02d}.txt").write_text(f"p{idx}", encoding="utf-8")
+
+    runtime = build_production_runtime(prepare_data_root(tmp_path / "data"))
+    memory = runtime.owners.research_memory
+    try:
+        asset = memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="directory",
+                custody_mode="managed",
+                display_name="lazy_and_special",
+                source_locator=str(repo),
+            ),
+            idempotency_key="lazy-special",
+        ).asset
+        assert asset is not None
+
+        # First read materializes the view into run/content-views/.
+        p1 = memory.read_asset_content_page(asset.version_ref, offset=0, limit=25)
+        assert p1["access_path"] is not None and p1["next_offset"] == 25
+
+        # Cache hit on page 2 (and repeated page 1) must NOT call _entry_candidates!
+        candidate_calls = 0
+        orig_candidates = memory._asset_content_pages._entry_candidates
+
+        def spy_candidates(*args, **kwargs):
+            nonlocal candidate_calls
+            candidate_calls += 1
+            return orig_candidates(*args, **kwargs)
+
+        monkeypatch.setattr(memory._asset_content_pages, "_entry_candidates", spy_candidates)
+        p2 = memory.read_asset_content_page(asset.version_ref, offset=25, limit=25)
+        p1_again = memory.read_asset_content_page(asset.version_ref, offset=0, limit=25)
+        assert p2["access_path"] == p1["access_path"] == p1_again["access_path"]
+        assert candidate_calls == 0
+
+        # Leading-space filename and >1024-byte nested path emitted by directory ReaderRefs round-trip cleanly!
+        leading_item = next(item for item in p1["items"] + p2["items"] if item["path"] == " leading.txt")
+        lead_page = memory.read_asset_content_page(
+            asset.version_ref, entry_path=leading_item["reader"]["arguments"]["entry_path"]
+        )
+        assert lead_page["text"] == "leading-space-ok"
+
+        deep_page = memory.read_asset_content_page(asset.version_ref, entry_path=deep_rel)
+        assert deep_page["text"] == "deep-path-ok"
+    finally:
+        runtime.close()
+
 

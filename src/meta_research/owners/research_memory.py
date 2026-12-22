@@ -209,12 +209,40 @@ def _fsync_directory(directory: Path) -> None:
         os.close(directory_descriptor)
 
 
+_UNSYNCED_ASSET_DIR_LOCK = threading.Lock()
+_UNSYNCED_ASSET_DIR_GENERATIONS: dict[Path, int] = {}
+
+
+def _mark_asset_dir_unsynced(directory: Path) -> None:
+    with _UNSYNCED_ASSET_DIR_LOCK:
+        _UNSYNCED_ASSET_DIR_GENERATIONS[directory] = (
+            _UNSYNCED_ASSET_DIR_GENERATIONS.get(directory, 0) + 1
+        )
+
+
+def _flush_asset_dir_fsync(directory: Path) -> None:
+    with _UNSYNCED_ASSET_DIR_LOCK:
+        generation = _UNSYNCED_ASSET_DIR_GENERATIONS.get(directory)
+    _fsync_directory(directory)
+    if generation is not None:
+        with _UNSYNCED_ASSET_DIR_LOCK:
+            if _UNSYNCED_ASSET_DIR_GENERATIONS.get(directory) == generation:
+                _UNSYNCED_ASSET_DIR_GENERATIONS.pop(directory, None)
+
+
 def _record_or_fsync_directory(directory: Path) -> None:
     batch = _BATCH_ASSET_DIR_FSYNCS.get()
     if batch is not None:
         batch.add(directory)
     else:
-        _fsync_directory(directory)
+        _flush_asset_dir_fsync(directory)
+
+
+def _ensure_synced_if_pending(directory: Path) -> None:
+    with _UNSYNCED_ASSET_DIR_LOCK:
+        pending = directory in _UNSYNCED_ASSET_DIR_GENERATIONS
+    if pending:
+        _record_or_fsync_directory(directory)
 
 
 @contextmanager
@@ -225,16 +253,23 @@ def _batched_asset_dir_fsyncs():
         return
     pending: set[Path] = set()
     token = _BATCH_ASSET_DIR_FSYNCS.set(pending)
+    body_failed = False
     try:
         yield pending
+    except BaseException:
+        body_failed = True
+        raise
     finally:
         _BATCH_ASSET_DIR_FSYNCS.reset(token)
+        first_error: OSError | None = None
         for directory in sorted(pending):
             try:
-                _fsync_directory(directory)
-            except OSError:
-                if sys.exc_info()[0] is None:
-                    raise
+                _flush_asset_dir_fsync(directory)
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
+        if not body_failed and first_error is not None:
+            raise first_error
 ASSET_CUSTODY_RECEIPT_KIND = "asset_custody_handoff"
 ASSET_HOLD_PLACED_RECEIPT_KIND = "asset_hold_placed"
 ASSET_HOLD_RELEASED_RECEIPT_KIND = "asset_hold_released"
@@ -6419,6 +6454,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         if destination.is_file():
             if not _file_matches(destination, len(content), object_hash):
                 return self._replace_asset_object(object_hash, content)
+            _ensure_synced_if_pending(directory)
             return str(destination.relative_to(root))
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{object_hash}.", dir=directory
@@ -6431,6 +6467,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 os.fsync(output.fileno())
             temporary.chmod(0o400)
             os.replace(temporary, destination)
+            _mark_asset_dir_unsynced(directory)
             _record_object_fingerprint(destination, len(content), object_hash)
             _record_or_fsync_directory(directory)
         finally:
@@ -6473,6 +6510,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 )
                 if digest != expected_hash:
                     raise OwnerConflict("asset_source_changed_during_intake")
+                _ensure_synced_if_pending(candidate_dest.parent)
                 return digest, str(candidate_dest.relative_to(root))
         elif size <= ASSET_PRIOR_DEDUPE_MAX_BYTES:
             prior_digest = _sha256_exact_file(
@@ -6483,6 +6521,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
             candidate_dest = staging / prior_digest[:2] / prior_digest
             if candidate_dest.is_file() and _file_matches(candidate_dest, size, prior_digest):
+                _ensure_synced_if_pending(candidate_dest.parent)
                 return prior_digest, str(candidate_dest.relative_to(root))
 
         descriptor, temporary_name = tempfile.mkstemp(prefix=".intake-", dir=staging)
@@ -6502,8 +6541,10 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             destination = directory / digest
             if destination.is_file() and _file_matches(destination, size, digest):
                 temporary.unlink()
+                _ensure_synced_if_pending(directory)
             else:
                 os.replace(temporary, destination)
+                _mark_asset_dir_unsynced(directory)
                 _record_object_fingerprint(destination, size, digest)
                 _record_or_fsync_directory(directory)
             return digest, str(destination.relative_to(root))
@@ -6528,6 +6569,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 os.fsync(output.fileno())
             temporary.chmod(0o400)
             os.replace(temporary, destination)
+            _mark_asset_dir_unsynced(directory)
             _record_object_fingerprint(destination, len(content), object_hash)
             _record_or_fsync_directory(directory)
         finally:

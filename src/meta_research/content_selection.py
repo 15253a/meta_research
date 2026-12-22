@@ -226,14 +226,10 @@ class ContentSelectionReader:
             "selection": {"version_ref": binding.version_ref, "path": path},
         }
         if description.kind == "directory":
-            normalized_entry_path: str | None = None
-            if entry_path is not None:
-                try:
-                    normalized_entry_path = selection_path(entry_path)
-                except OwnerConflict as error:
-                    raise OwnerConflict("content_entry_invalid") from error
+            if entry_path is not None and type(entry_path) is not str:
+                raise OwnerConflict("content_entry_invalid")
             dir_set = _directory_set(description.entries, description.directories)
-            if normalized_entry_path is None or normalized_entry_path in dir_set:
+            if entry_path is None or entry_path in dir_set:
                 page = reader._build_single_layer_directory_page(
                     row=row,
                     custodies=custodies,
@@ -245,15 +241,15 @@ class ContentSelectionReader:
                     view_base_ref=sel_ref,
                     selection_path=path,
                     include_selection_path_in_reader=True,
-                    entry_path=normalized_entry_path,
+                    entry_path=entry_path,
                     offset=offset,
                     limit=limit,
                 )
                 return {**page, **selection_meta}
-            matched = next((item for item in description.entries if item.path == normalized_entry_path), None)
+            matched = next((item for item in description.entries if item.path == entry_path), None)
             if matched is None:
                 raise OwnerConflict("content_entry_invalid")
-            parent_path = join_logical_relative_path(path, normalized_entry_path).as_posix()
+            parent_path = join_logical_relative_path(path, entry_path).as_posix()
             manifest_by_path = {str(item["path"]): item for item in manifest["entries"]}
             parent_entry = manifest_by_path.get(parent_path)
             if parent_entry is None:
@@ -267,8 +263,8 @@ class ContentSelectionReader:
                 source_ref=effective_source_ref,
                 version_ref=binding.version_ref,
                 view_base_ref=sel_ref,
-                file_view_entry_key=normalized_entry_path,
-                response_entry_path=normalized_entry_path,
+                file_view_entry_key=entry_path,
+                response_entry_path=entry_path,
                 offset=offset,
                 limit=limit,
             )

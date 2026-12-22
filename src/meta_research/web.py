@@ -3386,13 +3386,17 @@ def create_app(
     def read_research_content(request: Request,quest_ref: str,source_ref: str,version_ref: str | None = None,
             offset: int=Query(default=0,ge=0),limit: int | None=Query(default=None,ge=1,le=65536),
             entry_path: str|None=None,selection_path: str|None=None) -> dict[str, object]:
-        from meta_research.research_content import _UNSELECTED, read_content
+        from meta_research.research_content import (
+            _UNSELECTED,
+            _sanitize_mcp_content_result,
+            read_content,
+        )
         selected=((None if selection_path in {None,""} else selection_path)
                   if "selection_path" in request.query_params else _UNSELECTED)
-        return read_content(runtime.owners.research_graph,runtime.owners.research_memory,
+        return _sanitize_mcp_content_result(read_content(runtime.owners.research_graph,runtime.owners.research_memory,
             quest_ref=quest_ref,source_ref=source_ref,version_ref=version_ref,offset=offset,limit=limit,
             entry_path=entry_path,selection_path=selected,human_collaboration=runtime.owners.human_collaboration,
-            respect_visibility=False)
+            respect_visibility=False))
 
     @app.get("/api/v1/research-content/download")
     async def download_research_content(

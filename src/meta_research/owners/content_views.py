@@ -10,7 +10,7 @@ expired entries with `os.rename` -> `shutil.rmtree` without touching leaf modes.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 import errno
 import fcntl
 import os
@@ -150,7 +150,7 @@ class ContentViewCache:
         self,
         *,
         view_key: str,
-        files: Sequence[tuple[str, Path, bool]],
+        files: Iterable[tuple[str, Path, bool]],
         directories: Sequence[str],
         subtree_bytes: int,
     ) -> Path:

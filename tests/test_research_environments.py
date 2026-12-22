@@ -314,7 +314,9 @@ def test_cross_quest_digital_adoption_needs_every_binding_and_keeps_exact_shared
     for binding, expected in zip(bindings, ("Original simulator", "Original configuration")):
         page = read_content(graph, memory, quest_ref=destination.quest_ref,
             source_ref=environment["environment_ref"], version_ref=binding.version_ref)
-        assert page["asset_binding"] == binding.as_dict()
+        assert page["version_ref"] == binding.version_ref
+        assert page["asset_ref"] == binding.asset_ref
+        assert "asset_binding" not in page
         assert page["text"] == expected
     assert [item["environment_ref"] for item in graph.query_environments()["items"]] == [environment["environment_ref"]]
     assert {item.version_ref for item in memory.query_asset_inventory()} == assets_before
@@ -398,7 +400,9 @@ def test_accepted_target_environment_and_dataset_share_content_and_actual_run(ac
     assert environment["asset_bindings"] == dataset["asset_bindings"] == [binding.as_dict()]
     page = read_content(graph, memory, quest_ref=own.quest_ref,
         source_ref=environment["environment_ref"], version_ref=binding.version_ref)
-    assert page["asset_binding"] == binding.as_dict()
+    assert page["version_ref"] == binding.version_ref
+    assert page["asset_ref"] == binding.asset_ref
+    assert "asset_binding" not in page
     assert page["text"] in {"36\n", "169\n"}
     assert graph.query_target_formal_results(refs["target"]) == facts
     with runtime._database.read() as connection:
