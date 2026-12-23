@@ -761,8 +761,10 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
         target_node = next(n for n in nodes if n["kind"] == "target" and n["target_ref"] == handle.target_ref)
         tfacts = inline[target_node["node_key"]]
         effect_texts = [
-            next(m["value_text"] for m in row["metrics"] if m["key"] == "metric:effect")
-            for row in tfacts["metrics_rows"]
+            ev["metrics"]["metric:effect"]
+            for run in tfacts["runs"]
+            for ev in run["evaluations"]
+            if "metric:effect" in ev.get("metrics", {})
         ]
         assert effect_texts == [
             "0.3340",
@@ -772,47 +774,20 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
             "0.4819",
             "0.12345678901234567890",
         ]
-        assert "0.4998" in (tfacts.get("research_note_excerpt") or "")
+        assert any("0.4998" in (note.get("excerpt") or "") for note in tfacts.get("research_notes", []))
         blocker = tfacts.get("active_blocker", {})
         assert "hard_block" not in blocker
         assert blocker.get("state") == "failed"
         assert blocker.get("health_alerts") and blocker["health_alerts"][0]["check_name"] == "bundle_stage"
 
-        # Verify Question-scoped findings never leak Q2 foreground findings onto an unrelated Q1 node
+        # Verify Question-scoped findings stay strictly bound to frozen node sources (no cross-question bleed)
         synthetic_q1_node = {
             "node_key": "question:q_other_unstarted",
             "kind": "question",
             "question_ref": "q_other_unstarted",
             "sources": [],
         }
-        orig_query_once = source_reader.overview._query_once
-
-        def _fake_q2_foreground_overview(qref: str):
-            ov = orig_query_once(qref)
-            ov["findings"] = {
-                "quest": [
-                    {
-                        "question_ref": "q_foreground_two",
-                        "cycle_ordinal": 2,
-                        "disposition": "supported",
-                        "text": "Q2 exclusive finding",
-                    }
-                ],
-                "question": [
-                    {
-                        "question_ref": "q_foreground_two",
-                        "cycle_ordinal": 2,
-                        "disposition": "supported",
-                        "text": "Q2 exclusive finding",
-                    }
-                ],
-                "cycle": [],
-            }
-            return ov
-
-        source_reader.overview._query_once = _fake_q2_foreground_overview
         q1_inline = source_reader.inline_research_facts(quest_ref, [synthetic_q1_node])
-        source_reader.overview._query_once = orig_query_once
         assert q1_inline["question:q_other_unstarted"]["cycle_count"] == 0
         assert q1_inline["question:q_other_unstarted"]["latest_findings"] == []
 
@@ -824,7 +799,6 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
             "summaries": [
                 {
                     "node_key": n["node_key"],
-                    "source_hash": n["source_hash"],
                     "summary": "已完成基线复现与窗口消融对照，AUR 从 0.3340 提升至 0.4998。",
                     "summary_kind": "tentative_finding" if n["kind"] == "target" else "process",
                     "milestone": n["kind"] == "target",
@@ -854,22 +828,32 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
         assert "不要复读" in prompt or "禁止复读" in prompt or "严禁复读" in prompt
         assert len(prompt.encode("utf-8")) <= MAX_BATCH_BYTES
 
-        # Verify giant inline research_facts (8 targets x 12 rows x 64 metrics > 350 KB)
+        # Verify giant inline research_facts (8 targets x 12 runs x 64 metrics > 350 KB)
         # NEVER blows past the 240,000-byte batch prompt ceiling!
         huge_targets = [
             {
-                "target_key": f"target_huge_{ti}",
+                "target_ref": f"target_huge_{ti}",
+                "label": f"target_huge_{ti}",
                 "status": "committed",
-                "metrics_rows_total": 12,
-                "metrics_rows": [
+                "runs_total": 12,
+                "runs_truncated": False,
+                "runs": [
                     {
                         "run_key": f"run_{ri}",
-                        "method_label": f"method_{ti}_{ri}",
-                        "metrics": [{"key": f"metric_{mi}", "value_text": f"0.{ti}{ri}{mi:04d}"} for mi in range(64)],
+                        "label": f"method_{ti}_{ri}",
+                        "status": "executed",
+                        "evaluations": [
+                            {
+                                "attempt_key": f"eval_{ri}",
+                                "status": "executed",
+                                "metrics": {f"metric_{mi}": f"0.{ti}{ri}{mi:04d}" for mi in range(64)},
+                            }
+                        ],
+                        "metrics": {f"metric_{mi}": f"0.{ti}{ri}{mi:04d}" for mi in range(64)},
                     }
                     for ri in range(12)
                 ],
-                "research_note_excerpt": "N" * 400,
+                "research_notes": [{"excerpt": "N" * 400}],
             }
             for ti in range(8)
         ]

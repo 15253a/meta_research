@@ -10,7 +10,9 @@ from meta_research.owners.common import OwnerConflict, canonical_hash, canonical
 from meta_research.semantic_mcp import McpConnection, SemanticMcpError, SemanticOperation
 
 READ_SOURCE = "recorder_sources.read"
-PAGE_BYTES = 4096
+DEFAULT_PAGE_BYTES = 16 * 1024
+MAX_PAGE_BYTES = 64 * 1024
+PAGE_BYTES = DEFAULT_PAGE_BYTES
 
 
 @dataclass
@@ -31,7 +33,7 @@ class RecorderChannels:
         return SemanticOperation(
             READ_SOURCE,
             "research_recorder",
-            "Read a UTF-8 byte page of the requested node's original JSON source at its observed version. "
+            "Read a UTF-8 byte page (default 16 KiB, max 64 KiB) of the requested node's original JSON source at its observed version. "
             "Continue with next_offset until null. A missing or changed source is not an empty stage.",
             self._read,
             {
@@ -41,7 +43,7 @@ class RecorderChannels:
                     "node_key": {"type": "string", "minLength": 1},
                     "source_ref": {"type": "string", "minLength": 1},
                     "offset": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 4, "maximum": PAGE_BYTES},
+                    "limit": {"type": "integer", "minimum": 4, "maximum": MAX_PAGE_BYTES},
                 },
                 "required": ["node_key", "source_ref"],
             },
@@ -51,19 +53,15 @@ class RecorderChannels:
                 "properties": {
                     "node_key": {"type": "string"},
                     "source_ref": {"type": "string"},
-                    "source_hash": {"type": "string"},
                     "text": {"type": "string"},
                     "offset": {"type": "integer"},
-                    "offset_unit": {"type": "string", "const": "utf8_bytes"},
                     "next_offset": {"type": ["integer", "null"]},
                 },
                 "required": [
                     "node_key",
                     "source_ref",
-                    "source_hash",
                     "text",
                     "offset",
-                    "offset_unit",
                     "next_offset",
                 ],
             },
@@ -127,28 +125,24 @@ class RecorderChannels:
         if offset >= total:
             raise SemanticMcpError("content_offset_invalid", {
                 "path": ["offset"], "maximum": total - 1,
-                "offset_unit": "utf8_bytes",
                 "message": "offset is beyond this source.",
                 "correction": "Use 0 or the previous page's next_offset.",
             })
         if offset > 0 and (serialized[offset] & 0xC0) == 0x80:
             raise SemanticMcpError("content_offset_invalid", {
                 "path": ["offset"],
-                "offset_unit": "utf8_bytes",
                 "message": "offset splits a UTF-8 character.",
                 "correction": "Use 0 or the previous page's next_offset.",
             })
-        page_limit = arguments.get("limit", PAGE_BYTES)
+        page_limit = arguments.get("limit", DEFAULT_PAGE_BYTES)
         end = min(offset + page_limit, total)
         while end > offset and end < total and (serialized[end] & 0xC0) == 0x80:
             end -= 1
         chunk = serialized[offset:end].decode("utf-8")
         return {
             "node_key": node["node_key"],
-            "source_hash": node["source_hash"],
             "source_ref": ref,
             "text": chunk,
             "offset": offset,
-            "offset_unit": "utf8_bytes",
             "next_offset": None if end == total else end,
         }

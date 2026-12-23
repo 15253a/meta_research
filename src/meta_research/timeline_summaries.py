@@ -36,6 +36,18 @@ _EMPTY_SENTENCE = {
 }
 
 
+_WORK_SOURCE_KINDS = frozenset({
+    "artifact",
+    "target",
+    "result",
+    "barrier",
+    "goal_disposition",
+    "cancelled",
+    "public",
+    "session",
+})
+
+
 def _is_truly_empty_stage(node: dict) -> bool:
     if node.get("kind") != "stage":
         return False
@@ -54,18 +66,35 @@ def _is_truly_empty_stage(node: dict) -> bool:
     ):
         return False
     return not any(
-        (s.get("binding") or {}).get("kind")
-        in {"artifact", "target", "result", "barrier", "goal_disposition", "public", "session"}
+        (s.get("binding") or {}).get("kind") in _WORK_SOURCE_KINDS
         for s in sources
     )
 
 
 def _empty_stage_sources(node: dict) -> list[dict]:
-    sources = node.get("sources") or []
+    sources = [
+        s for s in (node.get("sources") or [])
+        if (s.get("binding") or {}).get("kind") != "gap"
+    ]
     cycle_ref = node.get("cycle_ref")
     preferred = [s for s in sources if s.get("ref") == cycle_ref]
     chosen = preferred or [s for s in sources if s.get("ref") == node.get("node_key")]
     return [{k: s[k] for k in ("ref", "label") if k in s} for s in chosen[:1]]
+
+
+def _empty_stage_source_refs(node: dict) -> list[str]:
+    return [s["ref"] for s in _empty_stage_sources(node) if isinstance(s.get("ref"), str) and s["ref"]]
+
+
+def _empty_stage_summary(node: dict, language: str) -> dict:
+    return {
+        "node_key": node["node_key"],
+        "source_hash": node["source_hash"],
+        "summary": _EMPTY_SENTENCE.get(language, _EMPTY_SENTENCE["zh"]),
+        "summary_kind": "insufficient_evidence",
+        "milestone": False,
+        "source_refs": _empty_stage_source_refs(node),
+    }
 
 
 def _json(value: Any) -> str:
@@ -309,8 +338,8 @@ class TimelineSummaryStore:
             db.execute('UPDATE quests SET next_scan_at=? WHERE quest_ref=?', (deadline, quest_ref))
             return deadline
 
-    def publish(self, job: dict, summaries: list[dict], native_session_ref: str, now: float,
-                *, failures: dict | None = None):
+    def publish(self, job: dict, summaries: list[dict], native_session_ref: str | None, now: float,
+                *, failures: dict | None = None, consumed_model_call: bool = True):
         with self._write() as db:
             state = db.execute("SELECT status FROM jobs WHERE job_ref=?", (job['job_ref'],)).fetchone()
             if state is None or state['status'] != 'active':
@@ -346,16 +375,18 @@ class TimelineSummaryStore:
             existing_deadline = quest['next_scan_at'] if quest['next_scan_at'] > 0 else fallback
             deadline = min(existing_deadline, fallback) if existing_deadline > now else fallback
             decision_cut = observation if same_cut else quest['scan_decision_observed_at']
-            self._record_call(db, job['quest_ref'], native_session_ref)
+            if consumed_model_call:
+                self._record_call(db, job['quest_ref'], native_session_ref)
             db.execute('''UPDATE quests SET scan_interval_seconds=?,next_scan_at=?,
                 scan_decision_observed_at=? WHERE quest_ref=?''',
                 (DEFAULT_SCAN_SECONDS, deadline, decision_cut, job['quest_ref']))
             # Settle the original provider operation before scheduling corrections.
             # Distinct operation IDs keep its durable spool recoverable until this
             # transaction commits, even if the process stops before spool cleanup.
+            recorded_native = native_session_ref if consumed_model_call else None
             db.execute("UPDATE jobs SET status=?,error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
                        ('failed' if failures else 'completed',
-                        'timeline_summary_output_invalid' if failures else None, native_session_ref, job['job_ref']))
+                        'timeline_summary_output_invalid' if failures else None, recorded_native, job['job_ref']))
             retry_nodes = []
             retry_codes = []
             min_retry_at = None
@@ -566,57 +597,69 @@ class TimelineSummaryService:
             job = self.store.claim(now, self._language())
             if job is None or self._stopped:
                 return False
+            all_empty_batch = bool(job.get('nodes')) and all(
+                _is_truly_empty_stage(n) for n in job['nodes']
+            )
             failures = None
-            try:
-                if self._provider is None:
-                    self._provider = self._provider_factory()
-                state = self._provider.reconcile_job(job['job_ref'])
-                if state not in {'absent', 'terminal'}:
-                    if now - job['created_at'] > GENERATION_TIMEOUT_SECONDS + 60 and self._provider.cancel_job(job['job_ref']):
-                        state = self._provider.reconcile_job(job['job_ref'])
-                        if state not in {'absent', 'terminal'}:
+            consumed_model_call = True
+            if all_empty_batch:
+                summaries = [
+                    _empty_stage_summary(n, job['output_language'])
+                    for n in job['nodes']
+                ]
+                native = None
+                consumed_model_call = False
+            else:
+                try:
+                    if self._provider is None:
+                        self._provider = self._provider_factory()
+                    state = self._provider.reconcile_job(job['job_ref'])
+                    if state not in {'absent', 'terminal'}:
+                        if now - job['created_at'] > GENERATION_TIMEOUT_SECONDS + 60 and self._provider.cancel_job(job['job_ref']):
+                            state = self._provider.reconcile_job(job['job_ref'])
+                            if state not in {'absent', 'terminal'}:
+                                self.store.defer(job, now + 30)
+                                return False
+                            terminal = state == 'terminal'
+                            self.store.fail(job, 'timeline_summary_generation_interrupted', now, terminal=terminal)
+                            self._finish(job)
+                        else:
                             self.store.defer(job, now + 30)
-                            return False
-                        terminal = state == 'terminal'
-                        self.store.fail(job, 'timeline_summary_generation_interrupted', now, terminal=terminal)
-                        self._finish(job)
+                        return False
+                    if state == 'terminal':
+                        summaries, native = self._provider.recover_summaries(job)
                     else:
-                        self.store.defer(job, now + 30)
-                    return False
-                if state == 'terminal':
-                    summaries, native = self._provider.recover_summaries(job)
-                else:
-                    job = self.store.prepare_invocation(job)
-                    summaries, native = self._provider.summarize(
-                        quest_ref=job['quest_ref'], nodes=job['nodes'], native_session_ref=job['native_session_ref'],
-                        job_ref=job['job_ref'], output_language=job['output_language'], observed_at=job['observed_at'])
-                if self._stopped:
-                    return False  # Durable provider result will be recovered on the next startup.
-            except TimelineSummaryBatchError as error:
-                if self._stopped:
-                    return False
-                summaries, native = error.summaries, error.native_session_ref
-                failures = error.failures
-            except Exception as error:
-                code = getattr(error, 'code', 'timeline_summary_generation_unavailable')
-                self.last_error = code
-                # A lost response is not proof that the durable provider has
-                # stopped. Retain its exact job until verified terminal/absent;
-                # otherwise retry could overlap the same native Session.
-                terminal = False
-                if self._provider is not None:
-                    try:
-                        state = self._provider.reconcile_job(job['job_ref'])
-                        if state not in {'absent', 'terminal'}:
+                        job = self.store.prepare_invocation(job)
+                        summaries, native = self._provider.summarize(
+                            quest_ref=job['quest_ref'], nodes=job['nodes'], native_session_ref=job['native_session_ref'],
+                            job_ref=job['job_ref'], output_language=job['output_language'], observed_at=job['observed_at'])
+                    if self._stopped:
+                        return False  # Durable provider result will be recovered on the next startup.
+                except TimelineSummaryBatchError as error:
+                    if self._stopped:
+                        return False
+                    summaries, native = error.summaries, error.native_session_ref
+                    failures = error.failures
+                except Exception as error:
+                    code = getattr(error, 'code', 'timeline_summary_generation_unavailable')
+                    self.last_error = code
+                    # A lost response is not proof that the durable provider has
+                    # stopped. Retain its exact job until verified terminal/absent;
+                    # otherwise retry could overlap the same native Session.
+                    terminal = False
+                    if self._provider is not None:
+                        try:
+                            state = self._provider.reconcile_job(job['job_ref'])
+                            if state not in {'absent', 'terminal'}:
+                                self.store.defer(job, self._clock() + 30)
+                                return False
+                            terminal = state == 'terminal'
+                        except Exception:
                             self.store.defer(job, self._clock() + 30)
                             return False
-                        terminal = state == 'terminal'
-                    except Exception:
-                        self.store.defer(job, self._clock() + 30)
-                        return False
-                self.store.fail(job, code, self._clock(), getattr(error, 'native_session_ref', None), terminal=terminal)
-                self._finish(job)
-                return False
+                    self.store.fail(job, code, self._clock(), getattr(error, 'native_session_ref', None), terminal=terminal)
+                    self._finish(job)
+                    return False
             try:
                 # Observe only when due, including across restarts and batches.
                 # Every sentence retains the exact snapshot it summarizes.
@@ -626,7 +669,14 @@ class TimelineSummaryService:
                     due_at = self._next_scan.get(job['quest_ref'], 0)
                 if due_at <= self._clock():
                     self._observe(job['quest_ref'], self._clock())
-                self.store.publish(job, summaries, native, self._clock(), failures=failures)
+                self.store.publish(
+                    job,
+                    summaries,
+                    native,
+                    self._clock(),
+                    failures=failures,
+                    consumed_model_call=consumed_model_call,
+                )
                 scheduled = self.store.scan_schedule(job['quest_ref'])[0]
                 with self._scan_lock:
                     existing = self._next_scan.get(job['quest_ref'])
@@ -636,7 +686,8 @@ class TimelineSummaryService:
                 self.store.defer(job, self._clock() + 30)
                 return False
             self.last_error = 'timeline_summary_output_invalid' if failures else None
-            self._finish(job)
+            if consumed_model_call:
+                self._finish(job)
             return bool(summaries)
         finally:
             self._operation_lock.release()

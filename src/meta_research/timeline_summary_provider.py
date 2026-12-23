@@ -18,16 +18,17 @@ from meta_research.quest_drafting import (
     _read_durable_job,
 )
 from meta_research.recorder_sources import READ_SOURCE, RecorderChannels
+from meta_research.timeline_summaries import (
+    _EMPTY_SENTENCE,
+    _empty_stage_summary,
+    _is_truly_empty_stage,
+)
 
 _SKILL_PATH = Path(__file__).with_name("skills") / "research-recorder" / "SKILL.md"
 _MAX_PROMPT_BATCH_BYTES = 240_000
 _SUMMARY_LIMITS = {"zh": 600, "en": 1800}
 _SUMMARY_KINDS = ("process", "tentative_finding", "accepted_conclusion", "insufficient_evidence")
-_OUTPUT_KEYS = {"node_key", "source_hash", "summary", "summary_kind", "source_refs", "milestone"}
-_EMPTY_SENTENCE = {
-    "zh": "暂时没有这个阶段的工作记录。",
-    "en": "No work has been recorded for this stage yet.",
-}
+_OUTPUT_KEYS = {"node_key", "summary", "summary_kind", "source_refs", "milestone"}
 
 
 class TimelineSummaryBatchError(DraftingUnavailable):
@@ -136,43 +137,117 @@ def _json_utf8_bytes(value: object) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def _trim_compact_text(value: object, max_chars: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) <= max_chars:
+        return stripped
+    return stripped[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _shrink_metrics_dict(raw_metrics: dict, *, max_metrics: int) -> tuple[dict, int]:
+    """Preserve exact dict including empty qualitative `metrics: {}` (never drop `{}`)."""
+    items = list(raw_metrics.items())
+    shown = dict(items[:max_metrics])
+    overflow = max(0, len(items) - len(shown))
+    return shown, overflow
+
+
 def _shrink_target_fact(target: dict, *, max_rows: int, max_metrics: int, include_text: bool) -> dict:
-    rows = target.get("metrics_rows") if isinstance(target.get("metrics_rows"), list) else []
-    trimmed_rows = []
-    for row in rows[:max_rows]:
-        if not isinstance(row, dict):
+    raw_runs = target.get("runs") if isinstance(target.get("runs"), list) else []
+    max_evals = max(4, max_rows)
+    eval_summary_cap = 200 if include_text else 120
+    trimmed_runs: list[dict] = []
+    for run in raw_runs[:max_rows]:
+        if not isinstance(run, dict):
             continue
-        metrics = row.get("metrics") if isinstance(row.get("metrics"), list) else []
-        r: dict = {
-            "run_key": row.get("run_key"),
-            "method_label": row.get("method_label"),
-            "metrics": metrics[:max_metrics],
-        }
-        if row.get("verdict") is not None:
-            r["verdict"] = row["verdict"]
-        if len(metrics) > max_metrics:
-            r["metrics_truncated_count"] = len(metrics) - max_metrics
-        trimmed_rows.append({k: v for k, v in r.items() if v is not None})
-    out: dict = {
-        "target_key": target.get("target_key"),
-        "status": target.get("status"),
-        "metrics_rows_total": target.get("metrics_rows_total", len(rows)),
-    }
-    if trimmed_rows:
-        out["metrics_rows"] = trimmed_rows
-    if len(rows) > len(trimmed_rows) or target.get("metrics_rows_truncated"):
-        out["metrics_rows_truncated"] = True
+        r: dict = {}
+        for field in ("run_key", "label", "status", "variant_run_ref"):
+            if run.get(field) is not None:
+                r[field] = run[field]
+        raw_evals = run.get("evaluations")
+        if isinstance(raw_evals, list):
+            trimmed_evals: list[dict] = []
+            for ev in raw_evals[:max_evals]:
+                if not isinstance(ev, dict):
+                    continue
+                e_out: dict = {}
+                for field in ("attempt_key", "status", "verdict"):
+                    if ev.get(field) is not None:
+                        e_out[field] = ev[field]
+                ev_metrics = ev.get("metrics")
+                if isinstance(ev_metrics, dict):
+                    shown_m, overflow_m = _shrink_metrics_dict(ev_metrics, max_metrics=max_metrics)
+                    e_out["metrics"] = shown_m
+                    if overflow_m > 0:
+                        e_out["metrics_truncated_count"] = overflow_m
+                ev_summary = _trim_compact_text(ev.get("summary"), eval_summary_cap)
+                if ev_summary is not None:
+                    e_out["summary"] = ev_summary
+                trimmed_evals.append(e_out)
+            r["evaluations"] = trimmed_evals
+            if len(raw_evals) > len(trimmed_evals):
+                r["evaluations_truncated_count"] = len(raw_evals) - len(trimmed_evals)
+        run_metrics = run.get("metrics")
+        if isinstance(run_metrics, dict):
+            shown_rm, overflow_rm = _shrink_metrics_dict(run_metrics, max_metrics=max_metrics)
+            r["metrics"] = shown_rm
+            if overflow_rm > 0:
+                r["metrics_truncated_count"] = overflow_rm
+        if include_text:
+            run_summary = _trim_compact_text(run.get("summary"), 200)
+            if run_summary is not None:
+                r["summary"] = run_summary
+        trimmed_runs.append(r)
+
+    out: dict = {}
+    for field in ("target_ref", "label", "brief_keys", "status", "commit_ref"):
+        if target.get(field) is not None:
+            out[field] = target[field]
+    out["runs"] = trimmed_runs
+    out["runs_total"] = target.get("runs_total", len(raw_runs))
+    out["runs_truncated"] = bool(target.get("runs_truncated")) or len(raw_runs) > len(trimmed_runs)
+    if isinstance(target.get("barrier"), dict):
+        barrier = dict(target["barrier"])
+        for bfield in ("reason", "attempted_work", "diagnostics_summary"):
+            if isinstance(barrier.get(bfield), str):
+                barrier[bfield] = _trim_compact_text(barrier[bfield], 240 if include_text else 140) or barrier[bfield]
+        out["barrier"] = barrier
     if include_text:
-        excerpt = target.get("research_note_excerpt")
-        if isinstance(excerpt, str) and excerpt:
-            out["research_note_excerpt"] = excerpt[:160].rstrip() + ("…" if len(excerpt) > 160 else "")
-    if target.get("blocker"):
-        out["blocker"] = target["blocker"]
+        for tfield in ("notes", "summary"):
+            trimmed = _trim_compact_text(target.get(tfield), 240)
+            if trimmed is not None:
+                out[tfield] = trimmed
+        raw_notes = target.get("research_notes")
+        if isinstance(raw_notes, list) and raw_notes:
+            compact_notes = []
+            for note in raw_notes[:2]:
+                if not isinstance(note, dict):
+                    continue
+                cn: dict = {}
+                if note.get("declared_relative_path"):
+                    cn["declared_relative_path"] = note["declared_relative_path"]
+                excerpt = _trim_compact_text(note.get("excerpt"), 160)
+                if excerpt is not None:
+                    cn["excerpt"] = excerpt
+                if note.get("truncated") is not None:
+                    cn["truncated"] = bool(note["truncated"])
+                if isinstance(note.get("reader"), dict) and note["reader"].get("operation_id") == READ_SOURCE:
+                    cn["reader"] = note["reader"]
+                if cn:
+                    compact_notes.append(cn)
+            if compact_notes:
+                out["research_notes"] = compact_notes
+    if isinstance(target.get("detail_reader"), dict) and target["detail_reader"].get("operation_id") == READ_SOURCE:
+        out["detail_reader"] = target["detail_reader"]
     if target.get("submission_revision"):
         out["submission_revision"] = target["submission_revision"]
     if target.get("active_blocker"):
         out["active_blocker"] = target["active_blocker"]
-    return {k: v for k, v in out.items() if v is not None}
+    return out
 
 
 def _shrink_node_facts(facts: dict, level: int) -> dict:
@@ -187,27 +262,59 @@ def _shrink_node_facts(facts: dict, level: int) -> dict:
         minimal: dict = {"truncated": True, "overflow_reader": READ_SOURCE}
         if isinstance(facts.get("active_blocker"), dict):
             minimal["active_blocker"] = facts["active_blocker"]
-        if isinstance(facts.get("target_key"), str):
-            minimal["target_key"] = facts["target_key"]
+        if isinstance(facts.get("target_ref"), str):
+            minimal["target_ref"] = facts["target_ref"]
+            if facts.get("label") is not None:
+                minimal["label"] = facts["label"]
             minimal["status"] = facts.get("status")
-            minimal["metrics_rows_total"] = facts.get("metrics_rows_total", 0)
+            minimal["runs_total"] = facts.get("runs_total", 0)
+            if isinstance(facts.get("barrier"), dict):
+                minimal["barrier"] = {
+                    k: facts["barrier"].get(k)
+                    for k in ("kind", "origin", "reason")
+                    if facts["barrier"].get(k) is not None
+                }
         elif isinstance(facts.get("targets"), list):
             minimal["targets"] = [
                 {
-                    "target_key": t.get("target_key"),
+                    **({"target_ref": t["target_ref"]} if t.get("target_ref") is not None else {}),
+                    **({"label": t["label"]} if t.get("label") is not None else {}),
                     "status": t.get("status"),
-                    "metrics_rows_total": t.get("metrics_rows_total", 0),
+                    "runs_total": t.get("runs_total", 0),
+                    **(
+                        {"barrier_kind": t["barrier"].get("kind")}
+                        if isinstance(t.get("barrier"), dict) and t["barrier"].get("kind")
+                        else {}
+                    ),
                 }
                 for t in facts["targets"][:8]
                 if isinstance(t, dict)
             ]
-        elif isinstance(facts.get("reasoning"), dict):
+        if isinstance(facts.get("bundle"), dict):
+            b = facts["bundle"]
+            minimal["bundle"] = {
+                k: b.get(k)
+                for k in ("disposition", "status", "escalation")
+                if b.get(k) is not None
+            }
+        if isinstance(facts.get("reasoning"), dict):
             minimal["reasoning"] = {
                 k: facts["reasoning"].get(k)
                 for k in ("essence", "big_picture", "transition_label")
                 if facts["reasoning"].get(k) is not None
             }
         return minimal
+
+    if isinstance(facts.get("runs"), list) and "target_ref" in facts:
+        shrunk = _shrink_target_fact(
+            facts,
+            max_rows=max_rows,
+            max_metrics=max_metrics,
+            include_text=include_text,
+        )
+        shrunk["truncated"] = True
+        shrunk["overflow_reader"] = READ_SOURCE
+        return shrunk
 
     compacted: dict = {"truncated": True, "overflow_reader": READ_SOURCE}
     for key, value in facts.items():
@@ -225,18 +332,7 @@ def _shrink_node_facts(facts: dict, level: int) -> dict:
             if len(value) > max_targets:
                 compacted["targets_total"] = facts.get("targets_total", len(value))
                 compacted["targets_truncated"] = True
-        elif key == "metrics_rows" and isinstance(value, list):
-            shrunk = _shrink_target_fact(
-                facts,
-                max_rows=max_rows,
-                max_metrics=max_metrics,
-                include_text=include_text,
-            )
-            compacted.update(shrunk)
-            compacted["truncated"] = True
-            compacted["overflow_reader"] = READ_SOURCE
-            return compacted
-        elif key in ("notes", "summary", "research_note_excerpt") and not include_text:
+        elif key in ("notes", "summary", "research_notes") and not include_text:
             continue
         elif isinstance(value, str) and len(value) > 240:
             compacted[key] = value[:239].rstrip() + "…"
@@ -318,13 +414,13 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             "model_instructions_file=" + json.dumps(str(_SKILL_PATH.resolve())),
             "developer_instructions=" + json.dumps(
                 "当前角色是独立的只读研究记录员（Research Recorder），严格按已加载的 research-recorder/SKILL.md 合同"
-                f"与唯一获授的只读工具 {READ_SOURCE}（按 node_key、source_ref 与 utf8_bytes 分页读取）归纳研究脉络，"
+                f"与唯一获授的只读工具 {READ_SOURCE}（按 node_key、source_ref 与 UTF-8 字节分页读取，默认 16 KiB，上限 64 KiB）归纳研究脉络，"
                 "不具备本地文件或 Shell 工具。\n"
-                "严禁复读建题 Prompt 或重复抄写研究背景；优先直接使用首包内联的确定性研究事实 research_facts（候选方向、实验清单、精确实验指标、研究笔记摘要与受阻/修正状态），"
-                "只用 1–2 句高质量人话完成跨阶段/跨轮次科研脉络串珠与科学含义解读；需要核对更多原文时在同一回合并行发起多次只读工具调用以减少轮次。\n"
-                "理解研究进展时区分过程、暂定发现、正式接纳结论与证据不足；重要否定/证伪结果与关键转折同样标记 milestone=true；"
-                "当阶段或工作器处于受阻/硬阻塞时必须如实写明卡点，不可伪装成正常推进。"
-                "按 output_language 使用连贯自然语言输出，严格匹配输入节点与 6 字段输出 schema。",
+                "严禁复读建题 Prompt 或重复抄写研究背景；优先直接使用首包内联的冻结研究事实 research_facts（Idea、3 块 Plan、4+2 态 Target 成果卡与多评价指标、Bundle 报告与非失败 escalation、6 字段 Reasoning 结论与受阻状态），"
+                "通常用 1–3 句精炼人话完成跨阶段/跨轮次科研脉络串珠与科学含义解读（复杂关键转折可适当补充，保持单行紧凑）；需要核对更多原文时在同一回合并行发起多次只读调用。\n"
+                "区分过程、暂定发现、正式接纳结论与证据不足；重要否定/证伪结果、转向与基建验收同样可标记 milestone=true；"
+                "受阻/硬阻塞如实说明卡点，Bundle 的 escalation 非空表示报请协调、绝不等于失败。"
+                "按 output_language 使用自然语言输出，严格匹配输入节点与 5 字段输出 schema（无需回传哈希）。",
                 ensure_ascii=False,
             ),
             "mcp_servers.meta_research.url=" + json.dumps(self.channels.url),
@@ -343,22 +439,31 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             raise DraftingUnavailable("timeline_summary_request_invalid")
         if self._durable_job_directory(job_ref).exists():
             return self.recover_summaries(dict(basis, native_session_ref=native_session_ref, job_ref=job_ref))
+        empty_by_key = {
+            n["node_key"]: _empty_stage_summary(n, output_language)
+            for n in nodes
+            if _is_truly_empty_stage(n)
+        }
+        model_nodes = [n for n in nodes if n["node_key"] not in empty_by_key]
+        if not model_nodes:
+            return [empty_by_key[n["node_key"]] for n in nodes], native_session_ref
         if not _SKILL_PATH.is_file():
             raise DraftingUnavailable("timeline_summary_skill_unavailable")
         inline_facts_by_key: dict[str, dict] = {}
         reader = getattr(self.channels, "reader", None)
         inline_builder = getattr(reader, "inline_research_facts", None)
         if callable(inline_builder):
-            try:
-                built = inline_builder(quest_ref, nodes)
-                if isinstance(built, dict):
-                    inline_facts_by_key = built
-            except Exception:
-                inline_facts_by_key = {}
+            built = inline_builder(quest_ref, model_nodes)
+            if isinstance(built, dict):
+                inline_facts_by_key = built
         visible = []
-        for n in nodes:
+        for n in model_nodes:
             entry = {
-                **{k: v for k, v in n.items() if k != "sources"},
+                **{
+                    k: v
+                    for k, v in n.items()
+                    if k not in {"sources", "source_hash"} and not str(k).startswith("_")
+                },
                 "sources": [
                     {"ref": s["ref"], "label": s.get("label", s["ref"])}
                     for s in n["sources"]
@@ -385,27 +490,33 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
                         }
                         break
             visible.append(entry)
-        intro = "你是本 Quest 的研究记录员，为本批每个节点说明它做了什么。" if native_session_ref is None else "按当前记录员说明，更新本批节点的工作介绍。"
-        prompt_prefix = (
-            intro + f" 可按需要调用 {READ_SOURCE}（按 utf8_bytes 分页），用 node_key、source_ref 阅读资料正文；"
-            "需要读取多个源时请在同一个回合并行发起多次只读调用，避免逐条串行拖慢；"
-            "节点已内联 cycle_focus、stage_status 与确定性研究事实 research_facts（含 Idea 候选方向、Plan 对照清单、Target 全部精确指标与笔记开头、Reasoning 结论与当前阻塞/修正状态），可直接使用。"
-            "严禁复读建题 Prompt 或反复抄写问题背景；聚焦 1–2 句跨阶段/跨轮次科研脉络串珠与科学解读；"
-            "若 research_facts 已提供实验指标与笔记，必须准确体现关键对比数字，严禁说“未提供具体实验数值”；"
-            "若存在受阻或硬阻塞，必须如实说明卡点。"
-            "若节点有 retry_feedback，按其中的原因修正结构或引用；只返回本次请求的节点。"
-            "非空 next_offset 表示仍有后文，可继续读取。按已加载 Skill 的“先总后分、说人话”要求，"
-            "每个 Cycle 的第一句先说明当前 cycle_focus，再讲工作和结果。"
-            "允许将重要否定/证伪发现或关键过程转折标为 milestone=true。"
-            "按 output_language 用自然连贯的人话讲清楚，让非专业读者一遍读懂；"
-            "篇幅随内容需要调整，不固定句数，保留必要解释，避免重复和无关展开。\n"
-        )
+        if native_session_ref is None:
+            prompt_prefix = (
+                f"你是本 Quest 的研究记录员，为本批每个节点用 1–3 句精炼人话说明做了什么与科学含义（复杂关键转折可适当补充，保持单行紧凑）。"
+                f"可按需要调用 {READ_SOURCE}（UTF-8 字节分页，默认 16 KiB，上限 64 KiB），并行补读原文；非空 next_offset 表示仍有后文。"
+                "节点已内联 cycle_focus、stage_status 与冻结研究事实 research_facts（含 Idea、3 块 Plan、4+2 态 Target 成果卡与多评价指标、Bundle 报告与非失败 escalation、6 字段 Reasoning 结论与受阻状态），可直接消费。"
+                "严禁复读建题 Prompt 或抄写问题背景；若 research_facts 已提供指标、定性评价或笔记摘录，必须准确体现关键结果，严禁说“未提供具体实验数值”；"
+                "存在受阻或阻塞时如实写明卡点；Bundle 的 escalation 非空仅代表报请协调，绝不等于失败。"
+                "按已加载 Skill 的“先总后分、说人话”要求，每个 Cycle 的第一句先说明当前 cycle_focus，再讲工作和结果；"
+                "重要否定/证伪发现、关键转向与基建验收同样可标为 milestone=true；有 retry_feedback 的节点按原因修正。"
+                "按 output_language 输出让非专业读者一遍读懂的自然语言，仅返回本批请求的 5 字段摘要 JSON（不含哈希）。\n"
+            )
+        else:
+            prompt_prefix = (
+                "按当前记录员说明更新本批变更节点；有 retry_feedback 的节点按原因修正，只返回本批请求的 5 字段摘要 JSON。\n"
+            )
+        prompt_envelope = {
+            "quest_ref": quest_ref,
+            "output_language": output_language,
+            "observed_at": observed_at,
+            "nodes": visible,
+        }
         base_payload_bytes = len(
-            (prompt_prefix + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")
+            (prompt_prefix + json.dumps(prompt_envelope, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")
         )
         facts_budget = max(0, _MAX_PROMPT_BATCH_BYTES - base_payload_bytes)
         _attach_bounded_research_facts(visible, inline_facts_by_key, max_facts_bytes=facts_budget)
-        payload_json = json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
+        payload_json = json.dumps(prompt_envelope, ensure_ascii=False, separators=(",", ":"))
         prompt = prompt_prefix + payload_json
         if base_payload_bytes <= _MAX_PROMPT_BATCH_BYTES and len(prompt.encode("utf-8")) > _MAX_PROMPT_BATCH_BYTES:
             # Final hard guard: shed largest inline facts until strictly within MAX_BATCH_BYTES.
@@ -418,11 +529,12 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
                 if len(prompt.encode("utf-8")) <= _MAX_PROMPT_BATCH_BYTES:
                     break
                 entry.pop("research_facts", None)
-                prompt = prompt_prefix + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
-        with self.channels.grant(job_ref, basis, native_session_ref) as grant:
+                prompt = prompt_prefix + json.dumps(prompt_envelope, ensure_ascii=False, separators=(",", ":"))
+        model_basis = {**basis, "nodes": model_nodes}
+        with self.channels.grant(job_ref, model_basis, native_session_ref) as grant:
             raw, native = self._invoke(
                 prompt,
-                _output_schema(len(nodes), _SUMMARY_LIMITS[output_language]),
+                _output_schema(len(model_nodes), _SUMMARY_LIMITS[output_language]),
                 native_session_ref=native_session_ref,
                 ephemeral=False,
                 job_ref=job_ref,
@@ -445,6 +557,14 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
         return self._result(raw, native, basis, job["native_session_ref"])
 
     def _result(self, raw, native, basis, expected_native):
+        empty_by_key = {
+            n["node_key"]: _empty_stage_summary(n, basis["output_language"])
+            for n in basis["nodes"]
+            if _is_truly_empty_stage(n)
+        }
+        model_nodes = [n for n in basis["nodes"] if n["node_key"] not in empty_by_key]
+        if not model_nodes:
+            return [empty_by_key[n["node_key"]] for n in basis["nodes"]], expected_native
         if (
             not isinstance(native, str)
             or not native.strip()
@@ -452,8 +572,26 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             and native != expected_native
         ):
             raise DraftingUnavailable("timeline_summary_session_invalid")
-        rows = _validate(raw, basis, native)
-        return rows, native
+        model_basis = {**basis, "nodes": model_nodes}
+        try:
+            model_rows = _validate(raw, model_basis, native)
+        except TimelineSummaryBatchError as error:
+            if not empty_by_key:
+                raise
+            by_key = {**empty_by_key, **{row["node_key"]: row for row in error.summaries}}
+            merged_summaries = [
+                by_key[n["node_key"]]
+                for n in basis["nodes"]
+                if n["node_key"] in by_key
+            ]
+            raise TimelineSummaryBatchError(
+                summaries=merged_summaries,
+                failures=error.failures,
+                native_session_ref=error.native_session_ref,
+                code=error.code,
+            ) from None
+        by_key = {**empty_by_key, **{row["node_key"]: row for row in model_rows}}
+        return [by_key[n["node_key"]] for n in basis["nodes"]], native
 
 
 def _basis(quest_ref, nodes, observed_at, output_language):
@@ -491,7 +629,6 @@ def _basis(quest_ref, nodes, observed_at, output_language):
 def _output_schema(count, maximum_length):
     fields = {
         "node_key": {"type": "string", "minLength": 1},
-        "source_hash": {"type": "string", "minLength": 1},
         "summary": {"type": "string", "minLength": 1, "maxLength": maximum_length},
         "summary_kind": {"type": "string", "enum": list(_SUMMARY_KINDS)},
         "milestone": {"type": "boolean"},
@@ -554,16 +691,15 @@ def _validate_node(row, node, language):
     if set(row) != _OUTPUT_KEYS:
         raise _NodeValidationError(
             "invalid_node",
-            "Return exact required keys without extras: node_key, source_hash, summary, summary_kind, source_refs, milestone.",
+            "Return exact 5 required keys without extras: node_key, summary, summary_kind, source_refs, milestone.",
         )
     key = node["node_key"]
     kind, refs, sentence = row["summary_kind"], row["source_refs"], row["summary"]
-    allowed = {s["ref"]: s["binding"] for s in node["sources"]}
-    if row["source_hash"] != node["source_hash"]:
-        raise _NodeValidationError(
-            "source_hash_mismatch",
-            f"source_hash mismatch for {key}: expected {node['source_hash']!r}.",
-        )
+    allowed = {
+        s["ref"]: s["binding"]
+        for s in node["sources"]
+        if s.get("binding", {}).get("kind") != "gap"
+    }
     if kind not in _SUMMARY_KINDS:
         raise _NodeValidationError(
             "invalid_summary_kind",
@@ -578,7 +714,7 @@ def _validate_node(row, node, language):
     if foreign:
         raise _NodeValidationError(
             "unallowed_source_refs",
-            "Cite only source_refs listed for this requested node.",
+            "Cite only visible source_refs listed for this requested node.",
             foreign,
         )
     if len(refs) != len(set(refs)):
@@ -618,18 +754,8 @@ def _validate_node(row, node, language):
             "summary_too_long",
             f"summary exceeds {_SUMMARY_LIMITS[language]} chars for language={language} (got {len(normalized_sentence)}).",
         )
-    # The source reader freezes these identities independently of model tool use.
-    stage = allowed.get(key)
-    has_work_sources = any(
-        b.get("kind") in {"target", "result", "barrier", "goal_disposition", "public", "session"}
-        for b in allowed.values()
-    )
-    if (node["kind"] == "stage" and stage and stage.get("kind") == "stage"
-            and stage.get("stage") == node["stage"] and stage.get("artifacts") == []
-            and stage.get("target_count", 0) == 0 and not has_work_sources
-            and "current" in stage and stage["current"] is None):
-        return dict(row, summary=_EMPTY_SENTENCE[language], summary_kind="insufficient_evidence",
-                    milestone=False, source_refs=[node["cycle_ref"]] if node["cycle_ref"] in allowed else [key])
+    if _is_truly_empty_stage(node):
+        return _empty_stage_summary(node, language)
     if normalized_sentence in _EMPTY_SENTENCE.values():
         raise _NodeValidationError("invalid_node", "The frozen stage metadata does not identify an empty stage.")
     if kind == "accepted_conclusion":
@@ -641,7 +767,7 @@ def _validate_node(row, node, language):
             allowed[ref].get("kind") == "artifact" and allowed[ref].get("stage") == "reasoning"
             and allowed[ref].get("cycle_ref") == node["cycle_ref"]
             and allowed[ref].get("disposition") == "completed"
-            and allowed[ref].get("is_latest_epoch", True) is True
+            and allowed[ref].get("is_latest_epoch", False) is True
             and not allowed[ref].get("reassessment_pending", False)
             and isinstance(allowed[ref].get("commit_ref"), str) and allowed[ref]["commit_ref"].strip()
             and isinstance(allowed[ref].get("outcome_ref"), str) and allowed[ref]["outcome_ref"] in refs
@@ -649,4 +775,4 @@ def _validate_node(row, node, language):
         ):
             raise _NodeValidationError("unsupported_conclusion",
                 "Use accepted_conclusion only for this Cycle or Reasoning (not reassessment_pending), citing its completed latest-epoch Reasoning outcome_ref with a committed commit_ref.", refs)
-    return dict(row, summary=normalized_sentence)
+    return {**row, "source_hash": node["source_hash"], "summary": normalized_sentence}
