@@ -7,10 +7,12 @@ from secrets import compare_digest
 from threading import Lock
 
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
+from meta_research.research_pagination import DEFAULT_BYTE_PAGE_LIMIT, MAX_BYTE_PAGE_LIMIT
 from meta_research.semantic_mcp import McpConnection, SemanticMcpError, SemanticOperation
 
 READ_SOURCE = "recorder_sources.read"
-PAGE_BYTES = 4096
+PAGE_BYTES = DEFAULT_BYTE_PAGE_LIMIT
+MAX_PAGE_BYTES = MAX_BYTE_PAGE_LIMIT
 
 
 @dataclass
@@ -31,7 +33,8 @@ class RecorderChannels:
         return SemanticOperation(
             READ_SOURCE,
             "research_recorder",
-            "Read a UTF-8 byte page of the requested node's original JSON source at its observed version. "
+            "Read a UTF-8 byte page of the requested node's original JSON source at its observed version "
+            f"(default {PAGE_BYTES} bytes, max {MAX_PAGE_BYTES} bytes). "
             "Continue with next_offset until null. A missing or changed source is not an empty stage.",
             self._read,
             {
@@ -41,7 +44,7 @@ class RecorderChannels:
                     "node_key": {"type": "string", "minLength": 1},
                     "source_ref": {"type": "string", "minLength": 1},
                     "offset": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 4, "maximum": PAGE_BYTES},
+                    "limit": {"type": "integer", "minimum": 4, "maximum": MAX_PAGE_BYTES},
                 },
                 "required": ["node_key", "source_ref"],
             },
@@ -51,19 +54,15 @@ class RecorderChannels:
                 "properties": {
                     "node_key": {"type": "string"},
                     "source_ref": {"type": "string"},
-                    "source_hash": {"type": "string"},
                     "text": {"type": "string"},
                     "offset": {"type": "integer"},
-                    "offset_unit": {"type": "string", "const": "utf8_bytes"},
                     "next_offset": {"type": ["integer", "null"]},
                 },
                 "required": [
                     "node_key",
                     "source_ref",
-                    "source_hash",
                     "text",
                     "offset",
-                    "offset_unit",
                     "next_offset",
                 ],
             },
@@ -109,7 +108,18 @@ class RecorderChannels:
         basis = active.basis
         ref = arguments["source_ref"]
         node = next((node for node in basis["nodes"] if node["node_key"] == arguments["node_key"]), None)
-        source = next((s for s in node["sources"] if s["ref"] == ref), None) if node else None
+        source = (
+            next(
+                (
+                    s
+                    for s in node["sources"]
+                    if s["ref"] == ref and s.get("binding", {}).get("kind") != "gap"
+                ),
+                None,
+            )
+            if node
+            else None
+        )
         if source is None:
             raise SemanticMcpError("capability_unavailable")
         # Keep the validated JSON in this grant so every page slices the same text.
@@ -127,14 +137,12 @@ class RecorderChannels:
         if offset >= total:
             raise SemanticMcpError("content_offset_invalid", {
                 "path": ["offset"], "maximum": total - 1,
-                "offset_unit": "utf8_bytes",
                 "message": "offset is beyond this source.",
                 "correction": "Use 0 or the previous page's next_offset.",
             })
         if offset > 0 and (serialized[offset] & 0xC0) == 0x80:
             raise SemanticMcpError("content_offset_invalid", {
                 "path": ["offset"],
-                "offset_unit": "utf8_bytes",
                 "message": "offset splits a UTF-8 character.",
                 "correction": "Use 0 or the previous page's next_offset.",
             })
@@ -145,10 +153,8 @@ class RecorderChannels:
         chunk = serialized[offset:end].decode("utf-8")
         return {
             "node_key": node["node_key"],
-            "source_hash": node["source_hash"],
             "source_ref": ref,
             "text": chunk,
             "offset": offset,
-            "offset_unit": "utf8_bytes",
             "next_offset": None if end == total else end,
         }

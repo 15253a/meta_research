@@ -95,8 +95,8 @@ def test_recorder_offset_diagnostic_corrects_in_same_frozen_job(tmp_path):
                 continued = gateway_call(channels.gateway, connection, READ_SOURCE, **arguments, offset=offset)
                 assert not continued["isError"], continued
                 page = continued["structuredContent"]
-                assert page["source_hash"] == node["source_hash"]
-                assert page["offset_unit"] == "utf8_bytes"
+                assert "source_hash" not in page
+                assert "offset_unit" not in page
                 parts.append(page["text"])
                 offset = page["next_offset"]
             assert "".join(parts) == serialized

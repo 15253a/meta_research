@@ -2607,9 +2607,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 )
                 current_question = {
                     "question_ref": question.question_ref,
-                    "parent_question_ref": question.parent_question_ref,
                     "content_ref": question.content_ref,
-                    "content_hash": question.content_hash,
                     "lifecycle_status": lifecycle["status"],
                     "lifecycle_revision": lifecycle["revision"],
                     "title": content.get("title"),
@@ -2653,6 +2651,12 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             if current_goal_body is not None and isinstance(current_goal_revision, dict)
             else None
         )
+        if isinstance(current_goal_revision, dict) and "background" in current_goal_revision:
+            current_background = str(current_goal_revision.get("background") or "")
+        elif isinstance(goal_source, dict) and "background" in goal_source:
+            current_background = str(goal_source.get("background") or "")
+        else:
+            current_background = str(quest.draft.get("background_and_initial_direction") or "")
         return {
             "schema_ref": "meta-research/companion-context/v1",
             "scope_ref": scope_ref,
@@ -2662,14 +2666,10 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "initialization_id": quest.initialization_id,
                 "quest_ref": quest.quest_ref,
                 "draft_revision": quest.draft_revision,
-                "draft_hash": quest.draft_hash,
                 "goal_revision_ref": goal_revision_ref,
                 "goal": goal_source.get("goal"),
                 "completion_criteria": goal_source.get("completion_criteria"),
-                "background_and_initial_direction": quest.draft.get(
-                    "background_and_initial_direction"
-                ),
-                "receipt_ref": quest.receipt.receipt_ref,
+                "background": current_background,
             },
             "current_question": current_question,
             "observed_at": time.time(),
@@ -13512,12 +13512,8 @@ def _companion_question_context(
         "question": {
             "question_ref": question.question_ref,
             "quest_ref": question.quest_ref,
-            "parent_question_ref": question.parent_question_ref,
             "content_ref": question.content_ref,
-            "content_hash": question.content_hash,
             "schema_ref": question.schema_ref,
-            "question_receipt_ref": question.receipt.receipt_ref,
-            "content_receipt_ref": question.content_receipt.receipt_ref,
             "lifecycle_status": lifecycle["status"],
             "lifecycle_revision": lifecycle["revision"],
             "title": content.get("title"),

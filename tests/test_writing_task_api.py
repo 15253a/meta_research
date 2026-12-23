@@ -148,27 +148,28 @@ def test_task_http_failure_is_distinguishable_safe_and_not_retried(tmp_path, sta
     assert "private-evidence" not in str(caught.value) + json.dumps(details)
 
 
-@pytest.mark.parametrize("protocol, response", [
-    ("openai_chat_completions", b"not-json private-test-key"),
-    ("openai_chat_completions", {"choices": []}),
-    ("openai_chat_completions", {"choices": [{"finish_reason": "length", "message": {"content": "Truncated evidence"}}]}),
-    ("openai_chat_completions", {"choices": [{"message": {"content": "Refused", "refusal": "private-evidence"}}]}),
-    ("openai_responses", {"status": "incomplete", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Partial"}]}]}),
-    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "private-evidence"}]}]}),
-    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": " "}]}]}),
-    ("anthropic_messages", {"stop_reason": "max_tokens", "content": [{"type": "text", "text": "Partial"}]}),
-    ("anthropic_messages", {"stop_reason": "end_turn", "content": [{"type": "tool_use", "name": "unrequested-tool"}]}),
-    ("anthropic_messages", {"stop_reason": "end_turn", "content": []}),
-    ("anthropic_messages", {"stop_reason": "end_turn", "content": [None]}),
+@pytest.mark.parametrize("protocol, response, expected_reason, expected_category", [
+    ("openai_chat_completions", b"not-json private-test-key", "invalid_response", "tool_contract"),
+    ("openai_chat_completions", {"choices": []}, "invalid_response", "tool_contract"),
+    ("openai_chat_completions", {"choices": [{"finish_reason": "length", "message": {"content": "Truncated evidence"}}]}, "output_truncated", "output_limit"),
+    ("openai_chat_completions", {"choices": [{"message": {"content": "Refused", "refusal": "private-evidence"}}]}, "invalid_response", "tool_contract"),
+    ("openai_responses", {"status": "incomplete", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Partial"}]}]}, "invalid_response", "tool_contract"),
+    ("openai_responses", {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [{"type": "message", "content": [{"type": "output_text", "text": "Partial"}]}]}, "output_truncated", "output_limit"),
+    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "private-evidence"}]}]}, "invalid_response", "tool_contract"),
+    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": " "}]}]}, "invalid_response", "tool_contract"),
+    ("anthropic_messages", {"stop_reason": "max_tokens", "content": [{"type": "text", "text": "Partial"}]}, "output_truncated", "output_limit"),
+    ("anthropic_messages", {"stop_reason": "end_turn", "content": [{"type": "tool_use", "name": "unrequested-tool"}]}, "invalid_response", "tool_contract"),
+    ("anthropic_messages", {"stop_reason": "end_turn", "content": []}, "invalid_response", "tool_contract"),
+    ("anthropic_messages", {"stop_reason": "end_turn", "content": [None]}, "invalid_response", "tool_contract"),
 ])
-def test_task_refusal_partial_and_bad_protocol_response_never_becomes_delivered_text(tmp_path, protocol, response):
+def test_task_refusal_partial_and_bad_protocol_response_never_becomes_delivered_text(tmp_path, protocol, response, expected_reason, expected_category):
     with observed_endpoint(response) as (url, calls):
         with pytest.raises(ValueError, match="content_model_call_failed") as caught:
             generate(task_selection(url, protocol), {"messages": [{"role": "user", "content": "private-evidence"}]},
                 environment=restricted_environment(tmp_path, url))
     assert len(calls) == 1
-    assert caught.value.details["reason_code"] == "invalid_response"
-    assert caught.value.details["category"] == "tool_contract"
+    assert caught.value.details["reason_code"] == expected_reason
+    assert caught.value.details["category"] == expected_category
     assert "private-test-key" not in json.dumps(caught.value.details)
     assert "private-evidence" not in json.dumps(caught.value.details)
 

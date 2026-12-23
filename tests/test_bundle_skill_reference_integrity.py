@@ -39,7 +39,7 @@ def test_packaged_skill_routes_target_execution_to_its_actual_contract() -> None
     for authority in ("TargetRun", "TargetCommit", "Owner"):
         assert authority in skill
     for contract in (
-        "target-execution", "measurement_contract", "result_schema"
+        "target-execution", "evaluation_protocol", "close_bundle"
     ):
         assert contract in skill
 
@@ -50,8 +50,8 @@ def test_packaged_references_keep_root_ownership_and_owner_boundaries() -> None:
     # The prose may be reorganized; retain the current execution and acceptance
     # concepts rather than obsolete section names or root-exclusive child rules.
     for concept in (
-        "TargetRun", "formal_runs", "TargetCommit", "MetricResult",
-        "StageCommit", "checkpoint_policy", "VariantRun", "EvaluationAttempt",
+        "TargetRun", "TargetCommit", "StageCommit", "BundleReport",
+        "brief_reports", "escalation", "propose_targets", "close_bundle",
     ):
         assert concept in contract
     assert len(owner_operations.strip()) > 0

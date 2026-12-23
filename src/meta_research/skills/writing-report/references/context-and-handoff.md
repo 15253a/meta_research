@@ -4,7 +4,7 @@ Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件�
 
 ## 调用方提供什么
 
-直接提供完整要求、输出类型和阶段、受众与用途、语言、选定研究范围、模板和输出位置。与本稿相关的关键结论、结果、反证和限制直接给；完整历史及来源保留准确、可读的入口，按需展开。模板给原件与依赖；修订任务给准确稿件、可编辑源和反馈原文。
+直接提供完整要求、输出类型和阶段、受众与用途、语言、选定研究范围、模板和输出位置。写作上下文按 **3 层全可达**组织：**L1 全量地图**覆盖当前 Quest 所有 Question 五字段与各题 `history_reader`/`research_notes_reader`、Cycle 目录及当前 Goal `background`；**L2 全请求 96 KiB 精选区**按相关性与新近度排序内联多题多轮的 Idea/Plan/Bundle/Reasoning 摘录及共享 `TargetOutcomeCard`（保留精确尾零指标，不含未转正候选）；**L3 零 64 位哈希 `ReaderRef`** 供随时下钻原文或通过 `research_memory.research_notes.read` 补读全量研究笔记。模板给原件与依赖；修订任务给准确稿件、可编辑源和反馈原文。
 
 按写作要求从全部获授权研究材料中自主取材，沿研究目录查找相关问题、计划、实验、数据、环境、研究结论、文献和人类输入，再按论点读取原件。用户手选材料用于指定前稿、模板或重点来源；未手选也照常开展取材，页面和首包只是起点。按需查找，实际采用的材料保留准确版本与来源。
 
@@ -24,9 +24,14 @@ Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件�
 
 人类独立入口默认由当前 Codex 助手写作。人选用自带 API 时，同一助手依据传入的地址、模型、协议和调用说明取得模型内容，再核对、修订和生成文件；任务携带凭据引用，实际凭据由普通会话可用的环境或配置提供。模型调用错误如实返回给人，不悄悄换成另一模型后声称按指定模型完成。
 
-外部内容通过 `assistant.content.generate` 调用（仅面向绑定了外部写作模型的 Companion 会话，以及已配置凭据文件或内容模型环境变量的 Target 开放；未配置或 Companion 处于默认对话/`kind="current"` 时由目录自动隐藏并返回 `writing_model_unconfigured`，上游研究阶段不持有该操作）；按当前用途目录发现操作并取得合同。界面 Writing 的模型选择已绑定普通会话，Companion 调用只传本次需要的 `messages:[{role,content}]`，同根修订沿原选择继续。Target 任务合同没有结构化 `model` 槽位；当 Target 显式获授且已配置时，直接传入非密钥 `config_ref`，或完整 `task_api` `model` 对象（`kind:task_api`、完整 `endpoint`、`model` 名、`protocol`、`api_key_ref` 与可选 `instructions`）。支持 `openai_chat_completions`、`openai_responses`、`anthropic_messages` 三种非流式文本协议；调用说明是非秘密内容要求，不是任意 HTTP 参数、代码或新协议。密钥通过界面独立保存（`writing-*.json`）或受限环境变量（`META_RESEARCH_CONTENT_MODELS` / `META_RESEARCH_CONTENT_CREDENTIALS`）提供，不能读取密钥文件、在原生 shell 重建请求或把密钥放进消息与文件。主文和修订内容均由所选内容模型承担，助手保留核对、排版和文件制作职责。
+外部内容通过 `assistant.content.generate` 调用（仅面向绑定了外部写作模型的 Companion 会话，以及已配置凭据文件或内容模型环境变量的 Target 开放；未配置或 Companion 处于默认对话/`kind="current"` 时由目录自动隐藏并返回 `writing_model_unconfigured`，上游研究阶段不持有该操作）；按当前用途目录发现操作并取得合同。界面 Writing 的模型选择已绑定普通会话，Companion 调用只传本次需要的 `messages:[{role,content}]`，同根修订沿原选择继续。Target 任务合同没有结构化 `model` 槽位；当 Target 显式获授且已配置时，直接传入非密钥 `config_ref`，或完整 `task_api` `model` 对象（`kind:task_api`、完整 `endpoint`、`model` 名、`protocol`、`api_key_ref` 与可选 `instructions`）。支持 `openai_chat_completions`、`openai_responses`、`anthropic_messages` 三种非流式文本协议（自动跳过 Anthropic `thinking` 块，三协议对称识别 `output_truncated`）；调用说明是非秘密内容要求，不是任意 HTTP 参数、代码或新协议。密钥通过界面独立保存（`writing-*.json`）或受限环境变量（`META_RESEARCH_CONTENT_MODELS` / `META_RESEARCH_CONTENT_CREDENTIALS`）提供，不能读取密钥文件、在原生 shell 重建请求或把密钥放进消息与文件。主文和修订内容均由所选内容模型承担，助手保留核对、排版和文件制作职责。
 
-失败读取工具的 `details.reason_code` 和 `correction`（包括远端 HTTP/响应失败以及 7 类前置配置、凭据与请求校验错误，均结构化返回 `reason_code` 与 `correction`）：凭据或权限拒绝需要修正凭据/授权；限流要先查额度或等待条件；服务故障查服务；超时或结果未知先查服务记录和已有产物，不盲重试；协议不符、拒绝或不完整正文不能当作成功稿件。保留原稿、准确材料、任务和模型选择，简短向用户说明实际影响及下一步。界面的“保存密钥”可更新原引用后继续同根任务；更改模型属于人的新选择，不自行代换。配置缺失不表示材料错误，也不要求用户重填所有写作要求。
+失败读取工具返回的结构化错误 `code`、`message`、`hint` 与 `details`（含 `http_status`、`outcome`、`call_ref`、`protocol` 等安全诊断字段；系统为所有外部计费调用维护调用前持久台账）：
+- **上下文超限（`context_overflow`）或输出截断（`output_truncated`）**：系统**永不做自动裁剪重发循环**，也不把半截文本当作成功返回；由助手自主决定浓缩上下文、分章节多次调用或续写，再安全重调。
+- **确定性失败（如凭据/权限拒绝、`request_rejected` 400、限流 429、服务故障 503）**：修正凭据/请求或等待后可安全重调；协议不符或空正文不能当作成功稿件。
+- **超时或结果未知（`outcome="unknown"`）**：台账锁定本次 `call_ref` 阻止盲目重发避免重复扣费，须先核查远端记录与已有产物，明确后再由人决定下一步。
+
+保留原稿、准确材料、任务和模型选择，简短向用户说明实际影响及下一步。界面的“保存密钥”可更新原引用后继续同根任务；更改模型属于人的新选择，不自行代换。配置缺失不表示材料错误，也不要求用户重填所有写作要求。
 
 使用用户所选模型时只传写作需要的相关要求、稿件、模板说明和来源。普通助手仍负责工具调用、准确事实与文件交付；外部 API 的文本回复不代表来源已核对或文件已生成。
 

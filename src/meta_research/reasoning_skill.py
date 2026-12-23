@@ -836,7 +836,7 @@ def _predecessor_completion_rejection_prompt(request: ReasoningSkillRequest) -> 
     if not rejection:
         return ""
     return (
-        "\n注意：同一 Cycle 前一轮提出的目标完成（CandidateCompletion）已被人类驳回；"
+        "\n注意：同一 Cycle 前一轮提出的结题请求（complete_quest）已被人类驳回；"
         "请结合以下驳回原因与最新人类指导重新评估研究进展并决定后续方案：\n"
         f"predecessor_completion_rejection={canonical_json(rejection)}\n"
     )

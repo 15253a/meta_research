@@ -56,7 +56,8 @@ def test_upstream_and_companion_roots_can_discover_and_read_exact_materials(root
 
 def test_companion_is_strictly_read_only_with_exact_count():
     catalog = set(ROOT_AGENT_SEMANTIC_OPERATION_IDS["companion"])
-    assert len(catalog) == 20
+    assert len(catalog) == 21
+    assert "research_memory.research_notes.read" in catalog
     assert "assistant.content.generate" in catalog
     assert "effects.reconcile" not in catalog
     assert "human_request.open" not in catalog

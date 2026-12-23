@@ -9,7 +9,7 @@
   - `materials[]`: `{material_key, summary, read_status ("read"|"partial"|"unread"), unread_scope}` (using short aliases `M1`, `M2`, ...).
   - `key_findings[]` (may be `[]`): `{text, kind ("observed"|"inferred"), sources: [{material_key, location}]}` with relaxed natural `location`.
   - `gaps_and_conflicts[]` (may be `[]`): `{text, sources: [{material_key, location}]}`.
-- Never invent unregistered IDs or pass 64-hex hashes (`basis_hash`, `snapshot_hash`, `expected_basis_hash`).
+- Never invent unregistered IDs or pass 64-hex hashes (`basis_hash`, `snapshot_hash`, or any expected hash parameter).
 
 ## Diff-less reassessment
 

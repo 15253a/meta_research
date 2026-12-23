@@ -220,8 +220,9 @@ def test_selected_binary_materials_are_readable_exact_versions_and_replay_preser
             assert path.is_relative_to(workspace)
             assert path.read_bytes() == expected
             assert item["version_ref"] == asset.version_ref
-            assert item["manifest_hash"] == asset.manifest_hash
-            assert item["source_receipt"] == asset.receipt.as_public_dict()
+            assert "content_hash" not in item
+            assert "manifest_hash" not in item
+            assert "source_receipt" not in item
         assert [p.text for p in Document(paths[0]).paragraphs] == ["Selected draft with the negative result."]
         assert Presentation(paths[1]).slides[0].shapes.title.text == "Selected slide template"
         assert paths[2].read_text() == "condition,value\ncontrol,2\n"

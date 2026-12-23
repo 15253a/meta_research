@@ -155,7 +155,7 @@ def companion_reference_instructions(
             "解释系统运行、阶段成果或时间线摘要时，先从 Companion role source 读取当前主指导，"
             "再按其中入口核对相关流程规则和研究事实。"
             "续轮或压缩后缺少适用规则时从这些准确入口恢复；始终使用本次实际提供的响应 schema，"
-            "manual 窗口可生成或重写完整六字段 Proposal 供人编辑，用户正式确认由原入口处理。\n")
+            "manual 窗口可生成或重写完整五字段 Proposal 供人编辑，用户正式确认由原入口处理。\n")
 
 
 def shared_reference_instructions(

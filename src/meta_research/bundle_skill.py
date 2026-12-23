@@ -1521,9 +1521,9 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
             "本回合按角色方法及 references/contract.md 的正式输出合同形成完整候选，"
             f"{_bundle_output_assembly_prompt()}"
-            "核对合同后返回 target_plan（派发首批 Target）或 replan_required（当前轮零 Target 科学重规划）；"
+            "核对合同后返回顶层平铺输出：action='propose_targets'（派发首批 8 键 Target）或 action='close_bundle'（零派单收口，填 brief_reports、notes 与可选 escalation）；"
             "是否委派只读审阅子智能体由本根按复杂度与风险自主判断。"
-            "区分工程问题与科学问题：工程问题尽量自行解决或求助，仅当确认属于科学前提/设计不可行时才走 replan_required。"
+            "区分工程问题与科学问题：工程问题尽量自行解决或求助，确需向上汇报科学前提或方案变动时通过 close_bundle 的 escalation 字段说明。"
             "保持本请求绑定的准确 FormalPlan 与当前反馈。\n"
             f"{lineage}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
@@ -1538,7 +1538,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             + f"provider_context_view={stage_context_json('bundle', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "bundle") +
-            "继续原 Bundle 根，处理本次反馈并按原合同返回 target_plan 或 replan_required。"
+            "继续原 Bundle 根，处理本次反馈并按原合同返回 action='propose_targets' 或 action='close_bundle'。"
             "仅在确实缺少材料时用 research_memory.stage_context.read 定向读取原冻结正文。\n"
             f"{lineage}\n{_provider_correction_prompt(request.provider_feedback)}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
@@ -1876,9 +1876,8 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             (f"{_bundle_skill_instructions()}\n\n" if request.native_session_ref is None else "") +
             (f"rg_overview={canonical_json(request.rg_overview)}\n" if request.native_session_ref is None and request.rg_overview is not None else "") +
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
-            "继续当前 Bundle 根，根据本次新结果与反馈三选一：继续派单（action='propose_targets'）、"
-            "已收齐结果准备封口（action='complete_bundle'，可令 strategy_update=null 并在 rationale 写清总结与后续线索，门后自动收口）、"
-            "或科学依据需改 Plan 时走 action='replan_required'。"
+            "继续当前 Bundle 根，根据本次新结果与反馈二选一：继续派单（action='propose_targets'）"
+            "或收口交 Reasoning（action='close_bundle'，填全量 brief_reports、notes 及可选 escalation；非空 escalation 属正常跨层报请而非失败）。"
             "known_current_targets 和 known_target_commits / target_commits 摘要卡保留已交付的紧凑成果；"
             "仅在确实缺失材料时用当前 context_pack_ref 定向补读。\n"
             + goal_section
@@ -2092,7 +2091,7 @@ def _provider_correction_prompt(feedback: dict[str, object] | None) -> str:
         return (
             "继续原 Bundle Root 的 native Session，根据当前冻结 Plan 和正式接纳的 Target 结果重新判断。"
             "原决定和实验结果保持原样；不要重复已完成的 Target。按照 Owner 反馈，"
-            "可使用 action='complete_bundle'（strategy_update=null、replan_basis=null，并在 rationale 写清总结）或提交非空 notes 完成正常收尾。\n"
+            "请提交 action='close_bundle'（补齐 brief_reports 与非空 notes，可选 escalation）完成正常收尾。\n"
             f"provider_correction_feedback={canonical_json(feedback)}"
             f"{extra_block}"
         )

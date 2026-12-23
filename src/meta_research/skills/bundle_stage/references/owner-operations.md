@@ -28,4 +28,4 @@
 | `outcome_unknown` | 若属本根发起且支持对账的 MCP 写调用，沿原 `effect_id` 调 `effects.reconcile` 纯只读对账（Target `dispatch` 等宿主协调状态改由重读 frontier/TargetRun 核实），明确前不重放。 |
 | `technical_blocker` / `idempotency_conflict` | 保留现场与冲突，不重复写入或伪造恢复。 |
 
-若核验确认已冻结 `FormalPlan`/`ContextPack` 与系统校验存在不兼容且修订候选无法解决，保留绑定与错误码发起 `human_request.open(request_kind="system_operation_help")`，**不得截断篡改 Plan 或把技术故障伪装成 `replan_required`**。外部 MCP 故障见[故障协作与恢复](../../external-mcp-recovery.md)：已启动且受影响的 Target 由其原根求助，未启动的高风险授权阻塞按第 2 步由 Bundle 根原样发起 `human_request.open`，Bundle 继续其余 ready 工作。
+若核验确认已冻结 `FormalPlan`/`ContextPack` 与系统校验存在不兼容且修订候选无法解决，保留绑定与错误码发起 `human_request.open(request_kind="system_operation_help")`，**不得截断篡改 Plan 或把技术故障伪装成科研 `escalation`**。外部 MCP 故障见[故障协作与恢复](../../external-mcp-recovery.md)：已启动且受影响的 Target 由其原根求助，未启动的高风险授权阻塞按第 2 步由 Bundle 根原样发起 `human_request.open`，Bundle 继续其余 ready 工作。

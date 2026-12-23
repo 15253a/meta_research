@@ -5,11 +5,16 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import sqlite3
+import threading
+import time
 import urllib.error
 import urllib.request
 from pydantic import ValidationError
 
 from meta_research.companion_writing import ContentModel, validate_content_endpoint
+from meta_research.owners.common import canonical_hash
 
 
 class ContentModelError(ValueError):
@@ -20,6 +25,119 @@ class ContentModelError(ValueError):
         super().__init__("content_model_call_failed")
         self.details = {"reason_code": reason_code, "category": category,
                         "message": message, "correction": correction, **context}
+
+
+class _OutputTruncatedError(Exception):
+    """Provider hit its max output token limit; partial text must not be returned as prose."""
+
+    def __init__(self, protocol: str) -> None:
+        super().__init__(protocol)
+        self.protocol = protocol
+
+
+class WritingBillableCallLedger:
+    """Minimal pre-send durable ledger preventing blind re-dispatch across retries/restarts."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+        self._lock = threading.Lock()
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self._path), timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _ensure_schema(self) -> None:
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS writing_billable_calls ("
+                    "call_ref TEXT PRIMARY KEY, "
+                    "scope_ref TEXT NOT NULL, "
+                    "target_key TEXT NOT NULL, "
+                    "request_hash TEXT NOT NULL, "
+                    "state TEXT NOT NULL CHECK (state IN ('in_flight', 'completed', 'completed_error', 'unknown', 'not_sent')), "
+                    "created_at REAL NOT NULL, "
+                    "updated_at REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_writing_billable_unresolved "
+                    "ON writing_billable_calls(scope_ref, target_key, request_hash) "
+                    "WHERE state IN ('in_flight', 'unknown')"
+                )
+            finally:
+                conn.close()
+
+    def begin_call(
+        self,
+        *,
+        scope_ref: str,
+        target_key: str,
+        request_hash: str,
+    ) -> tuple[bool, str]:
+        now = time.time()
+        call_ref = "writecall_" + secrets.token_hex(12)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT call_ref FROM writing_billable_calls "
+                    "WHERE scope_ref = ? AND target_key = ? AND request_hash = ? "
+                    "AND state IN ('in_flight', 'unknown') LIMIT 1",
+                    (scope_ref, target_key, request_hash),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("ROLLBACK")
+                    return False, str(existing[0])
+                conn.execute(
+                    "INSERT INTO writing_billable_calls "
+                    "(call_ref, scope_ref, target_key, request_hash, state, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'in_flight', ?, ?)",
+                    (call_ref, scope_ref, target_key, request_hash, now, now),
+                )
+                conn.execute("COMMIT")
+                return True, call_ref
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def finish_call(self, call_ref: str, state: str) -> None:
+        if state not in {"completed", "completed_error", "unknown", "not_sent"}:
+            raise ValueError(f"invalid_billable_call_state:{state}")
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE writing_billable_calls SET state = ?, updated_at = ? "
+                    "WHERE call_ref = ?",
+                    (state, now, call_ref),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -79,28 +197,117 @@ def _configuration(selection, env, credentials, quest_ref):
     return selected.endpoint, selected.model, selected.protocol, key, selected.instructions
 
 
+_CONTEXT_OVERFLOW_CODES = frozenset({
+    "context_length_exceeded",
+    "string_above_max_length",
+})
+_CONTEXT_OVERFLOW_PHRASES = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "prompt is too long",
+    "input length and max_tokens exceed",
+    "exceeds the context",
+    "too many tokens",
+    "request too large",
+)
+
+
+def _is_context_overflow_http_error(status_code: int, raw_body: bytes) -> bool:
+    if status_code == 413:
+        return True
+    if status_code not in {400, 422} or not raw_body:
+        return False
+    text_body = raw_body.decode("utf-8", errors="replace")
+    candidates: list[str] = []
+    try:
+        parsed = json.loads(text_body)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            code = err.get("code")
+            if isinstance(code, str) and code.strip().lower() in _CONTEXT_OVERFLOW_CODES:
+                return True
+            for k in ("code", "type", "message"):
+                v = err.get(k)
+                if isinstance(v, str):
+                    candidates.append(v.lower())
+        for k in ("code", "type", "message"):
+            v = parsed.get(k)
+            if isinstance(v, str):
+                candidates.append(v.lower())
+    else:
+        candidates.append(text_body.lower())
+    return any(phrase in item for item in candidates for phrase in _CONTEXT_OVERFLOW_PHRASES)
+
+
 def _response_text(value, protocol):
+    if not isinstance(value, dict):
+        raise ValueError()
     if protocol == "openai_chat_completions":
-        choice = value["choices"][0]
-        if choice.get("finish_reason") not in {None, "stop"} or choice["message"].get("refusal"):
+        choices = value.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ValueError()
-        return choice["message"]["content"]
+        choice = choices[0]
+        finish_reason = choice.get("finish_reason")
+        if finish_reason == "length":
+            raise _OutputTruncatedError(protocol)
+        message = choice.get("message")
+        if not isinstance(message, dict) or finish_reason not in {None, "stop"} or message.get("refusal"):
+            raise ValueError()
+        return message["content"]
     if protocol == "openai_responses":
-        if value.get("status") != "completed" or value.get("error"):
+        status = value.get("status")
+        if status == "incomplete":
+            incomplete_details = value.get("incomplete_details")
+            if isinstance(incomplete_details, dict) and incomplete_details.get("reason") == "max_output_tokens":
+                raise _OutputTruncatedError(protocol)
             raise ValueError()
-        blocks = [block for item in value["output"] if item.get("type") == "message" for block in item["content"]]
-        if any(block.get("type") != "output_text" for block in blocks):
+        if status != "completed" or value.get("error"):
             raise ValueError()
-        return "\n".join(block["text"] for block in blocks)
-    if value.get("stop_reason") != "end_turn":
+        output = value.get("output")
+        if not isinstance(output, list):
+            raise ValueError()
+        blocks = []
+        for item in output:
+            if not isinstance(item, dict):
+                raise ValueError()
+            if item.get("type") != "message":
+                continue
+            item_content = item.get("content")
+            if not isinstance(item_content, list):
+                raise ValueError()
+            for block in item_content:
+                if not isinstance(block, dict) or block.get("type") != "output_text" or not isinstance(block.get("text"), str):
+                    raise ValueError()
+                blocks.append(block["text"])
+        return "\n".join(blocks)
+    stop_reason = value.get("stop_reason")
+    if stop_reason == "max_tokens":
+        raise _OutputTruncatedError(protocol)
+    if stop_reason != "end_turn":
         raise ValueError()
-    if any(block.get("type") != "text" for block in value["content"]):
+    content_blocks = value.get("content")
+    if not isinstance(content_blocks, list):
         raise ValueError()
-    return "\n".join(block["text"] for block in value["content"])
+    texts = []
+    for block in content_blocks:
+        if not isinstance(block, dict):
+            raise ValueError()
+        block_type = block.get("type")
+        if block_type in {"thinking", "redacted_thinking"}:
+            continue
+        if block_type != "text" or not isinstance(block.get("text"), str):
+            raise ValueError()
+        texts.append(block["text"])
+    return "\n".join(texts)
 
 
 def generate(config_ref: str | dict, request: dict, *, environment=None, opener=None,
-             credentials=None, quest_ref=None) -> str:
+             credentials=None, quest_ref=None, billable_ledger: WritingBillableCallLedger | None = None,
+             scope_ref: str | None = None) -> str:
     env = os.environ if environment is None else environment
     opener = _open_content_model if opener is None else opener
     endpoint, model, protocol, key, instructions = _configuration(config_ref, env, credentials, quest_ref)
@@ -128,6 +335,27 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
     body = json.dumps(payload).encode("utf-8")
     if len(body) > 8 * 1024 * 1024:
         raise ValueError("content_model_request_too_large")
+    call_ref: str | None = None
+    if billable_ledger is not None:
+        target_key = canonical_hash({"endpoint": endpoint, "model": model, "protocol": protocol})
+        request_hash = canonical_hash({"payload": payload})
+        reserved, existing_or_new = billable_ledger.begin_call(
+            scope_ref=scope_ref or quest_ref or "global",
+            target_key=target_key,
+            request_hash=request_hash,
+        )
+        if not reserved:
+            raise ContentModelError(
+                "unknown_outcome_blocked",
+                "temporary_unavailable",
+                "An earlier billable content model call for this exact request has an unknown outcome; blind re-dispatch is blocked.",
+                "Outcome unknown: check the remote service or adjust the request before making a new call; keep existing draft output.",
+                outcome="unknown",
+                call_ref=existing_or_new,
+                effect_status="unknown",
+                recovery_owner="system",
+            )
+        call_ref = existing_or_new
     call = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
     try:
         with opener(call, timeout=180) as response:
@@ -137,9 +365,31 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
         result = _response_text(json.loads(raw), protocol)
         if not isinstance(result, str) or not result.strip() or key in result:
             raise ValueError()
+        if billable_ledger is not None and call_ref is not None:
+            billable_ledger.finish_call(call_ref, "completed")
         return result
+    except _OutputTruncatedError as truncated:
+        if billable_ledger is not None and call_ref is not None:
+            billable_ledger.finish_call(call_ref, "completed_error")
+        raise ContentModelError(
+            "output_truncated",
+            "output_limit",
+            "The selected provider truncated the response at its max output token limit; partial text was not returned.",
+            "Split the writing task into smaller sections or continue explicitly from the Companion session; keep existing draft output.",
+            protocol=truncated.protocol,
+            recovery_owner="agent",
+        ) from None
     except urllib.error.HTTPError as error:
-        error.close()
+        raw_error_body = b""
+        try:
+            raw_error_body = error.read(65536)
+        except OSError:
+            raw_error_body = b""
+        finally:
+            error.close()
+        is_unknown_http = error.code in {408, 504}
+        if billable_ledger is not None and call_ref is not None:
+            billable_ledger.finish_call(call_ref, "unknown" if is_unknown_http else "completed_error")
         if error.code == 401:
             raise ContentModelError("authentication_failed", "authorization",
                 "The provider rejected the configured credentials.",
@@ -156,10 +406,22 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
             reason, category, message, correction = ("rate_limited", "temporary_unavailable",
                 "The provider's rate or quota limit was reached.",
                 "Check rate/quota limits before another call; keep the draft and selected model.")
-        elif error.code in {408, 504}:
-            reason, category, message, correction = ("timeout", "temporary_unavailable",
+        elif is_unknown_http:
+            extra_unknown: dict[str, object] = {
+                "http_status": error.code,
+                "outcome": "unknown",
+                "effect_status": "unknown",
+                "recovery_owner": "system",
+            }
+            if call_ref is not None:
+                extra_unknown["call_ref"] = call_ref
+            raise ContentModelError(
+                "timeout",
+                "temporary_unavailable",
                 "The selected provider or its gateway timed out.",
-                "Outcome unknown: check the service before another call; keep existing output and model choice.")
+                "Outcome unknown: check the service before another call; keep existing output and model choice.",
+                **extra_unknown,
+            ) from None
         elif error.code >= 500:
             reason, category, message, correction = ("service_unavailable", "temporary_unavailable",
                 "The selected provider returned a server failure.",
@@ -172,6 +434,15 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
             reason, category, message, correction = ("configuration_rejected", "tool_contract",
                 "The endpoint, model, method or media type was rejected.",
                 "Ask the configuration owner to fix the selected endpoint/model contract; changing messages cannot fix it.")
+        elif _is_context_overflow_http_error(error.code, raw_error_body):
+            raise ContentModelError(
+                "context_overflow",
+                "submission",
+                "The submitted messages exceeded the selected model's input context window.",
+                "Condense or split the submitted messages into smaller sections from the Companion session before calling again; the system does not auto-trim prompts.",
+                http_status=error.code,
+                recovery_owner="agent",
+            ) from None
         elif error.code in {400, 413, 422}:
             reason, category, message, correction = ("request_rejected", "submission",
                 "The selected provider rejected the content request.",
@@ -182,15 +453,28 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
                 "Check the selected provider's documented status and configuration before deciding whether the submission can be corrected; preserve the current draft.")
         raise ContentModelError(reason, category, message, correction, http_status=error.code) from None
     except (urllib.error.URLError, OSError) as error:
+        if billable_ledger is not None and call_ref is not None:
+            billable_ledger.finish_call(call_ref, "unknown")
         timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+        extra_net: dict[str, object] = {
+            "outcome": "unknown",
+            "effect_status": "unknown",
+            "recovery_owner": "system",
+        }
+        if call_ref is not None:
+            extra_net["call_ref"] = call_ref
         raise ContentModelError("timeout" if timed_out else "unreachable", "temporary_unavailable",
             "The selected provider timed out." if timed_out else "The selected provider connection failed.",
             "The remote generation outcome is unknown. Check the connection/service before another call; preserve existing draft output and model choice.",
-            outcome="unknown") from None
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            **extra_net) from None
+    except ContentModelError:
+        raise
+    except (ValueError, KeyError, IndexError, TypeError):
+        if billable_ledger is not None and call_ref is not None:
+            billable_ledger.finish_call(call_ref, "completed_error")
         # Never include provider bodies, submitted messages or credentials.
         raise ContentModelError("invalid_response", "tool_contract",
-            "The selected provider did not return complete, nonempty text in the selected protocol (including refusal or truncated output).",
+            "The selected provider did not return complete, nonempty text in the selected protocol (including refusal or malformed response).",
             "Ask the configuration owner to check the selected endpoint's response contract; keep existing draft output.") from None
 
 
@@ -207,9 +491,19 @@ _PREFLIGHT_ERROR_DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def content_model_operation(agent_runtime, human_collaboration=None, credentials=None):
+def content_model_operation(agent_runtime, human_collaboration=None, credentials=None, *,
+                            billable_ledger: WritingBillableCallLedger | None = None):
     """The daemon retains credentials; the native assistant receives only text."""
     from meta_research.semantic_mcp import SemanticMcpError, SemanticOperation
+    resolved_ledger = (
+        billable_ledger
+        if billable_ledger is not None
+        else (
+            WritingBillableCallLedger(credentials.root.parent / "writing-billable-calls.sqlite3")
+            if credentials is not None and hasattr(credentials, "root")
+            else None
+        )
+    )
     def call(context, arguments):
         scope = agent_runtime.verify_root_agent_runtime_scope(root_kind=context.root_kind,
             run_ref=context.run_ref, attempt_ref=context.attempt_ref,
@@ -233,8 +527,14 @@ def content_model_operation(agent_runtime, human_collaboration=None, credentials
                 selection = expected
             if selection is None:
                 raise ValueError("content_model_configuration_invalid")
-            result = generate(selection, {"messages": arguments["messages"]},
-                credentials=credentials, quest_ref=scope.get("quest_ref"))
+            result = generate(
+                selection,
+                {"messages": arguments["messages"]},
+                credentials=credentials,
+                quest_ref=scope.get("quest_ref"),
+                billable_ledger=resolved_ledger,
+                scope_ref=f"{context.root_kind}:{context.root_session_ref}",
+            )
         except ValidationError:
             code = "content_model_configuration_invalid"
             raise SemanticMcpError(
@@ -335,9 +635,9 @@ def content_model_operation(agent_runtime, human_collaboration=None, credentials
         return None
 
     return SemanticOperation(semantic_operation_id="assistant.content.generate",
-        owning_module="agent_runtime", access_mode="read",
+        owning_module="agent_runtime", access_mode="read", external_billable=True,
         unavailable_reason=unavailable_reason,
-        description="调用用户选择的写作内容模型。普通Writing只传messages，沿本原生会话持久绑定的模型；研究内传config_ref或task_api的model对象。支持OpenAI Chat Completions、Responses和Anthropic Messages文本协议，地址须为完整端点；instructions为非秘密内容要求，不执行自定义代码/headers。仅发送本次所需授权材料，不附加目录或历史。凭据只由受限引用解析。失败按details.reason_code/correction处理，超时或结果未知先查服务和已有输出，不能盲重试或换模型。文本仍须核对修订并制作文件。",
+        description="安全转发至用户选择的外部写作模型（付费外调，发前记账防跨重启盲重发；跳过 Anthropic thinking 块）。普通 Writing 只传 messages，沿本原生会话持久绑定的模型；研究内传 config_ref 或 task_api 的 model 对象。支持 OpenAI Chat Completions、Responses 和 Anthropic Messages 协议。系统不做输入超窗自动精简重试，精准区分 context_overflow（输入超窗）、output_truncated（三协议输出截断，绝不把残文当正文返回）、普通 HTTP 400（request_rejected）与超时/未知（effect_status=unknown，不盲重发）；超窗或截断由 Companion 自主精简拆段或续写。文本仍须核对修订并落盘 deliverables/。",
         input_schema={"type": "object", "properties": {
             "config_ref": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
             "model": {"type": "object", "properties": {

@@ -761,8 +761,10 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
         target_node = next(n for n in nodes if n["kind"] == "target" and n["target_ref"] == handle.target_ref)
         tfacts = inline[target_node["node_key"]]
         effect_texts = [
-            next(m["value_text"] for m in row["metrics"] if m["key"] == "metric:effect")
-            for row in tfacts["metrics_rows"]
+            ev["metrics"]["metric:effect"]
+            for run in tfacts["runs"]
+            for ev in run.get("evaluations", [])
+            if "metric:effect" in ev.get("metrics", {})
         ]
         assert effect_texts == [
             "0.3340",
@@ -772,7 +774,7 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
             "0.4819",
             "0.12345678901234567890",
         ]
-        assert "0.4998" in (tfacts.get("research_note_excerpt") or "")
+        assert any("0.4998" in (n.get("excerpt") or "") for n in tfacts.get("research_notes") or [])
         blocker = tfacts.get("active_blocker", {})
         assert "hard_block" not in blocker
         assert blocker.get("state") == "failed"
@@ -824,7 +826,6 @@ def test_f7_recorder_medium_effort_fed_first_packet_and_skill_gates(tmp_path: Pa
             "summaries": [
                 {
                     "node_key": n["node_key"],
-                    "source_hash": n["source_hash"],
                     "summary": "已完成基线复现与窗口消融对照，AUR 从 0.3340 提升至 0.4998。",
                     "summary_kind": "tentative_finding" if n["kind"] == "target" else "process",
                     "milestone": n["kind"] == "target",

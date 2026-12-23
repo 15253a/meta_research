@@ -343,6 +343,63 @@ def _infer_terminal_card_state(
     required_changes: Sequence[str] | None,
     handoff_manifest_ref: str | None,
 ) -> tuple[str, dict[str, object] | None]:
+    if isinstance(terminal, Mapping):
+        tkind = str(terminal.get("kind") or "")
+        term_evidence = terminal.get("evidence_refs") if isinstance(terminal.get("evidence_refs"), list) else ()
+        term_changes = terminal.get("required_changes") if isinstance(terminal.get("required_changes"), list) else ()
+        if tkind in {"SemanticBarrier", "semantic_barrier"} or "route_dispositions" in terminal:
+            return (
+                "semantic_barrier",
+                _normalize_barrier(
+                    kind="semantic_barrier",
+                    origin="agent",
+                    reason=barrier_reason or (str(terminal["reason"]) if terminal.get("reason") is not None else None),
+                    attempted_work=attempted_work or (str(terminal["attempted_work"]) if terminal.get("attempted_work") is not None else None),
+                    evidence_refs=evidence_refs if evidence_refs is not None else [str(x) for x in term_evidence],
+                    required_changes=required_changes if required_changes is not None else [str(x) for x in term_changes],
+                    handoff_manifest_ref=handoff_manifest_ref,
+                ),
+            )
+        if tkind in {"TechnicalBlocker", "technical_blocker"} or "blocker_ref" in terminal:
+            origin = barrier_origin or (str(terminal["origin"]) if terminal.get("origin") else None) or "system"
+            return (
+                "technical_blocker",
+                _normalize_barrier(
+                    kind="technical_blocker",
+                    origin=origin,
+                    reason=barrier_reason or (str(terminal["reason"]) if terminal.get("reason") is not None else None),
+                    attempted_work=attempted_work or (str(terminal["attempted_work"]) if terminal.get("attempted_work") is not None else None),
+                    evidence_refs=evidence_refs if evidence_refs is not None else [str(x) for x in term_evidence],
+                    required_changes=required_changes if required_changes is not None else [str(x) for x in term_changes],
+                    handoff_manifest_ref=handoff_manifest_ref,
+                ),
+            )
+        if tkind == "UnlaunchedTargetCancellation":
+            return (
+                "cancelled",
+                _normalize_barrier(
+                    kind=str(terminal.get("barrier_kind") or barrier_kind or "dependency_cancelled"),
+                    origin="system",
+                    reason=barrier_reason or (str(terminal["reason"]) if terminal.get("reason") is not None else None),
+                    attempted_work=None,
+                    evidence_refs=None,
+                    required_changes=None,
+                    handoff_manifest_ref=None,
+                ),
+            )
+        if tkind in {"GoalWorkDisposition", "goal_work_disposition"} or "goal_work_intent_ref" in terminal:
+            return (
+                "cancelled",
+                _normalize_barrier(
+                    kind="goal_cancelled",
+                    origin="system",
+                    reason=barrier_reason or (str(terminal["reason"]) if terminal.get("reason") is not None else None),
+                    attempted_work=attempted_work,
+                    evidence_refs=evidence_refs,
+                    required_changes=required_changes,
+                    handoff_manifest_ref=handoff_manifest_ref,
+                ),
+            )
     if isinstance(terminal, SemanticBarrier):
         return (
             "semantic_barrier",
@@ -669,7 +726,7 @@ def project_target_outcome_card(
                 term = handoff_obj.get("terminal") if isinstance(handoff_obj, dict) else None
                 if isinstance(term, dict):
                     tkind = str(term.get("kind") or "")
-                    if tkind == "SemanticBarrier" or "route_dispositions" in term:
+                    if tkind in {"SemanticBarrier", "semantic_barrier"} or "route_dispositions" in term:
                         db_inferred_status = "semantic_barrier"
                         db_inferred_barrier_kind = "semantic_barrier"
                         db_inferred_barrier_origin = "agent"
@@ -686,17 +743,22 @@ def project_target_outcome_card(
                         db_inferred_barrier_origin = "system"
                         db_inferred_barrier_reason = term.get("reason")
                         db_handoff_ref = None
-                    elif tkind == "GoalWorkDisposition" or "goal_work_intent_ref" in term:
+                    elif tkind in {"GoalWorkDisposition", "goal_work_disposition"} or "goal_work_intent_ref" in term:
                         db_inferred_status = "cancelled"
                         db_inferred_barrier_kind = "goal_cancelled"
                         db_inferred_barrier_origin = "system"
                         db_inferred_barrier_reason = term.get("reason")
-                    elif tkind == "TechnicalBlocker" or "blocker_ref" in term:
+                    elif tkind in {"TechnicalBlocker", "technical_blocker"} or "blocker_ref" in term:
                         db_inferred_status = "technical_blocker"
                         db_inferred_barrier_kind = "technical_blocker"
                         db_inferred_barrier_origin = str(term.get("origin") or "system")
                         db_inferred_barrier_reason = term.get("reason")
+                        db_inferred_attempted_work = term.get("attempted_work")
                         db_handoff_ref = str(handoff_row.manifest_ref)
+                        if isinstance(term.get("evidence_refs"), list):
+                            db_inferred_evidence_refs = [str(x) for x in term["evidence_refs"]]
+                        if isinstance(term.get("required_changes"), list):
+                            db_inferred_required_changes = [str(x) for x in term["required_changes"]]
             if db_inferred_status is None:
                 lc = conn.execute(
                     text(

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.owners.common import OwnerConflict, deterministic_short_ref
 from meta_research.research_pagination import canonical_reader
 from meta_research.semantic_mcp import SemanticCallContext
 
@@ -14,8 +14,13 @@ def selected_material_path(memory, asset, workspace_root: Path, input_key: str, 
     """Reuse an exact exported input, refusing aliases and edited copies."""
     root = workspace_root.resolve()
     description = memory.describe_asset_export(asset.version_ref)
-    destination = (root / directory / canonical_hash({"request": input_key})
-                   / canonical_hash({"version_ref": asset.version_ref}) / description.file_name)
+    destination = (
+        root
+        / directory
+        / deterministic_short_ref("req", {"request": input_key})
+        / deterministic_short_ref("ver", {"version_ref": asset.version_ref})
+        / description.file_name
+    )
     if not destination.resolve().is_relative_to(root):
         raise OwnerConflict(error_prefix + "_path_invalid")
     if any(path.is_symlink() for path in (destination, *destination.parents) if path != root):
