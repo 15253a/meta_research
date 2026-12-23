@@ -349,10 +349,12 @@ def _default_effect_status_for_core(
             return EffectStatus.STALE
         return EffectStatus.REJECTED
     if isinstance(error, ProtocolViolation):
-        if error.code == "capability.unavailable":
-            return EffectStatus.REJECTED
+        if error.code == "capability.unavailable" or error.detail_kind == "output_truncated":
+            return EffectStatus.REJECTED if error.code == "capability.unavailable" else EffectStatus.NOT_STARTED
         return EffectStatus.UNKNOWN if effect else EffectStatus.NOT_STARTED
     if isinstance(error, InfrastructureFailure):
+        if error.detail_kind == "context_overflow":
+            return EffectStatus.NOT_STARTED
         if error.detail_kind in {"auth_failed", "channel_auth"}:
             return EffectStatus.REJECTED
         if error.detail_kind == "balance_exhausted":
@@ -414,6 +416,14 @@ def _adjudicate_4d(
 
     # 2. Protocol & capability violations
     if isinstance(error, ProtocolViolation):
+        if detail_kind == "output_truncated":
+            return (
+                ErrorDisposition.CALLER_FIX,
+                RecoveryOwner.AGENT,
+                NextAction.CORRECT_INPUT,
+                False,
+                False,
+            )
         if code == "capability.unavailable" and detail_kind in {"not_granted", "not_registered"}:
             return (
                 ErrorDisposition.HUMAN_INTERVENE,
@@ -441,6 +451,14 @@ def _adjudicate_4d(
     # 3. Infrastructure failures: auth/balance/disk_full/quota/resource-wide -> HUMAN_INTERVENE;
     #    transient/rate-limited/timeout/busy -> SYSTEM_RECOVER (never retry applied/cancelled/unknown).
     if isinstance(error, InfrastructureFailure):
+        if detail_kind == "context_overflow":
+            return (
+                ErrorDisposition.CALLER_FIX,
+                RecoveryOwner.AGENT,
+                NextAction.CORRECT_INPUT,
+                False,
+                False,
+            )
         if detail_kind in {"auth_failed", "balance_exhausted", "disk_full", "quota_exceeded"}:
             return (
                 ErrorDisposition.HUMAN_INTERVENE,

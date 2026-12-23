@@ -97,6 +97,96 @@ def _request(advancement_engine, agent_runtime, context):
         raise SemanticMcpError('semantic_call_scope_stale') from error
 
 
+def _strip_companion_note_hashes(note: dict[str, object]) -> dict[str, object]:
+    return {
+        k: v
+        for k, v in note.items()
+        if k not in {"source_bytes_sha256", "asset_content_hash", "asset_manifest_hash"}
+    }
+
+
+def _read_companion_research_notes(
+    agent_runtime,
+    research_memory,
+    human_collaboration,
+    context,
+    arguments,
+    *,
+    page_cache=None,
+):
+    from meta_research.research_content import _reading_quest
+
+    source = arguments.get('source')
+    if source not in {'research_notes', 'research_note_body'}:
+        raise SemanticMcpError('stage_context_source_invalid')
+    if arguments.get('context_pack_ref') is not None or arguments.get('predecessor_ref') is not None:
+        raise SemanticMcpError('stage_context_ref_unbound')
+    question_ref = arguments.get('question_ref')
+    source_quest_ref = arguments.get('source_quest_ref')
+    index_page = None
+    try:
+        quest_ref = _reading_quest(
+            agent_runtime,
+            context,
+            source_quest_ref=source_quest_ref,
+            human_collaboration=human_collaboration,
+        )
+        if source == 'research_notes':
+            raw_list = research_memory.query_question_research_notes(
+                quest_ref=quest_ref,
+                question_ref=question_ref,
+                offset=arguments.get('index_offset', 0),
+            )
+            value = {
+                **raw_list,
+                'items': [
+                    _strip_companion_note_hashes(item) if isinstance(item, dict) else item
+                    for item in raw_list.get('items', [])
+                ],
+            }
+            source_ref = question_ref or quest_ref
+            index_page = {key: raw_list[key] for key in ('offset', 'limit', 'next_offset')}
+            identity = None
+        else:
+            source_ref = arguments.get('source_ref')
+            if not isinstance(source_ref, str) or not source_ref:
+                raise SemanticMcpError('research_note_source_unbound')
+            raw_note = research_memory.read_question_research_note(
+                quest_ref=quest_ref,
+                question_ref=question_ref,
+                version_ref=source_ref,
+            )
+            ref_obj = raw_note.get('reference')
+            value = {
+                'reference': _strip_companion_note_hashes(ref_obj) if isinstance(ref_obj, dict) else ref_obj,
+                'body': raw_note.get('body'),
+            }
+            identity = ('companion_research_note', quest_ref, question_ref, source_ref)
+        page = context_read_page(
+            value,
+            path=arguments.get('path', []),
+            offset=arguments.get('offset', 0),
+            limit=int(arguments.get('limit', DEFAULT_BYTE_PAGE_LIMIT)),
+            cache=page_cache,
+            identity=identity,
+            source_ref=str(source_ref),
+        )
+        page.pop('content_hash', None)
+        page.pop('offset_unit', None)
+    except ContextReadError as error:
+        raise SemanticMcpError(error.code, error.details) from error
+    except ValueError as error:
+        raise SemanticMcpError(str(error)) from error
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+    return {
+        **page,
+        'source': source,
+        'source_ref': source_ref,
+        'index_page': index_page,
+    }
+
+
 def _read_stage_research_notes(advancement_engine, agent_runtime, research_memory, context, arguments, *, page_cache=None):
     source = arguments.get('source')
     if source not in {'research_notes', 'research_note_body'}:
@@ -230,13 +320,13 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
     page_cache = ExactContextPages()
     return (SemanticOperation(semantic_operation_id=STAGE_CONTEXT_OPERATION_ID,
         owning_module='research_memory',
-        description='Unified UTF-8 byte reader for the 8 frozen stage handoff aspects: 5 shared (context_pack, question, literature_records, scientific_outcome [6-field outcome + next_cycle/complete_quest transition], predecessor_closure) and 3 Bundle-only (bundle_initial_target_plan, bundle_target, bundle_target_commit). context_pack_ref is optional on authenticated stage channels. All sources use UTF-8 byte offsets (offset_unit="utf8_bytes", default 16384, max 65536).',
-        return_description='Returns exact frozen stage data in canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}) with content_hash; complete=true and next_offset=null on EOF/empty.',
+        description='Unified UTF-8 byte reader for the 8 frozen stage handoff aspects: 5 shared (context_pack, question, literature_records, scientific_outcome [6-field outcome + next_cycle/complete_quest transition], predecessor_closure) and 3 Bundle-only (bundle_initial_target_plan, bundle_target, bundle_target_commit). context_pack_ref is optional on authenticated stage channels. All sources use UTF-8 byte offsets (default 16384, max 65536).',
+        return_description='Returns exact frozen stage data in canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}); complete=true and next_offset=null on EOF/empty.',
         error_descriptions={
             'semantic_call_scope_stale': 'The current stage root, attempt or fence no longer matches the Owner; recover through the current authorized root.',
             'stage_context_ref_unbound': 'context_pack_ref must match this stage request\'s frozen context.',
             'stage_bundle_source_unbound': 'The exact source is not accepted within this Bundle graph and current stage scope.',
-            'stage_bundle_version_unbound': 'The source version hash does not match. Never substitute a newer version.',
+            'stage_bundle_version_unbound': 'The source version does not match the frozen handoff binding. Never substitute a newer version.',
             'stage_predecessor_source_unbound': 'The requested predecessor is not the exact accepted predecessor bound to this successor.',
         },
         input_schema={'type':'object','properties':{
@@ -249,7 +339,7 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
             'source_ref':{'type':'string','maxLength':256},
             'version_ref':{'type':'string','minLength':1,'maxLength':256},
             'path':{'type':'array','maxItems':16,'default':[],'items':{'type':'string','maxLength':256}},
-            'offset':{'type':'integer','minimum':0,'default':0,'description':'Offset in UTF-8 bytes (offset_unit="utf8_bytes").'},
+            'offset':{'type':'integer','minimum':0,'default':0,'description':'Offset in UTF-8 bytes.'},
             'limit':{'type':'integer','minimum':1,'maximum':MAX_BYTE_PAGE_LIMIT,'default':DEFAULT_BYTE_PAGE_LIMIT,'description':f'Chunk size in UTF-8 bytes (1..{MAX_BYTE_PAGE_LIMIT}, default {DEFAULT_BYTE_PAGE_LIMIT}).'},
         },
             'required':['source'],'additionalProperties':False},
@@ -257,22 +347,30 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
         handler=lambda context,arguments:read_stage_context(advancement_engine,agent_runtime,research_graph,research_memory,context,arguments,page_cache=page_cache,human_collaboration=human_collaboration)),
         SemanticOperation(semantic_operation_id='research_memory.research_notes.read',
             owning_module='research_memory',
-            description='Read bounded research-note summaries or an exact immutable note version. context_pack_ref is optional when bound to the current stage channel. Explanations do not replace formal metrics or input bindings.',
+            description='Read bounded research-note summaries or an exact immutable note version. Stage channels may omit context_pack_ref; Companion may filter by optional question_ref and read authorized cross-Quest notes via source_quest_ref (omitting question_ref searches the Quest scope). Explanations do not replace formal metrics or input bindings.',
             return_description='Returns canonical 8-key UTF-8 BytePageEnvelope (default 16384, max 65536; complete=true and next_offset=null at EOF/empty). Target calls omit context_pack_ref and predecessor_ref and read only this Target, its frozen upstream Targets and selected note versions. index_page.next_offset continues the version index via index_offset.',
             error_descriptions={
                 'semantic_call_scope_stale': 'The current root, attempt or fence no longer matches the Owner.',
                 'stage_context_ref_unbound': 'Stage context_pack_ref must match the frozen request.',
                 'research_note_predecessor_unbound': 'The requested predecessor is not bound to the current stage.',
+                'content_quest_not_authorized': 'The requested source_quest_ref is not currently authorized for this Companion read.',
             },
             input_schema={'type':'object','properties':{
                 'context_pack_ref':{'type':'string','minLength':1,'maxLength':256},
                 'source':{'type':'string','enum':['research_notes','research_note_body']},
                 'source_ref':{'type':'string','maxLength':256},
+                'question_ref':{'type':'string','minLength':1,'maxLength':256},
+                'source_quest_ref':{'type':'string','minLength':1,'maxLength':256},
                 'predecessor_ref':{'type':'string','minLength':1,'maxLength':256},
                 'path':{'type':'array','maxItems':16,'default':[],'items':{'type':'string','maxLength':256}},
                 'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1,'maximum':MAX_BYTE_PAGE_LIMIT,'default':DEFAULT_BYTE_PAGE_LIMIT},
                 'index_offset':{'type':'integer','minimum':0,'default':0}},
                 'required':['source'],'additionalProperties':False},
             output_schema={'type':'object'},
-            handler=lambda context,arguments:read_target_research_notes(agent_runtime,research_memory,context,arguments)
-                if context.root_kind == 'target' else _read_stage_research_notes(advancement_engine,agent_runtime,research_memory,context,arguments,page_cache=page_cache)))
+            handler=lambda context,arguments:(
+                read_target_research_notes(agent_runtime,research_memory,context,arguments)
+                if context.root_kind == 'target'
+                else _read_companion_research_notes(agent_runtime,research_memory,human_collaboration,context,arguments,page_cache=page_cache)
+                if context.root_kind == 'companion'
+                else _read_stage_research_notes(advancement_engine,agent_runtime,research_memory,context,arguments,page_cache=page_cache)
+            )))

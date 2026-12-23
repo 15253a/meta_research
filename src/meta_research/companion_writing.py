@@ -15,7 +15,7 @@ from meta_research.accepted_materials import selected_material_path
 class WritingMaterial(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version_ref: str = Field(min_length=1, max_length=128)
-    content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    content_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     role: Literal["source", "draft", "feedback", "document_template", "presentation_template", "dependency"]
 
 
@@ -90,7 +90,9 @@ def writing_message(request: WritingRequest, message: str, memory, *, science=No
     materials = []
     for selected in request.materials:
         asset = memory.query_asset_version(selected.version_ref)
-        if asset is None or asset.content_hash != selected.content_hash:
+        if asset is None or (
+            selected.content_hash is not None and asset.content_hash != selected.content_hash
+        ):
             raise OwnerConflict("writing_material_version_unavailable")
         memory.verify_asset_binding(asset_ref=asset.asset_ref,
             version_ref=asset.version_ref, content_hash=asset.content_hash,
@@ -99,9 +101,13 @@ def writing_message(request: WritingRequest, message: str, memory, *, science=No
             raise OwnerConflict("writing_workspace_unavailable")
         path = _selected_material_path(memory, asset, workspace_root,
             input_key or canonical_hash({"task": request.model_dump(), "message": message}))
-        materials.append({**selected.model_dump(), "asset_ref": asset.asset_ref,
-            "media_type": asset.media_type, "manifest_hash": asset.manifest_hash,
-            "path": str(path), "source_receipt": asset.receipt.as_public_dict()})
+        materials.append({
+            "version_ref": asset.version_ref,
+            "role": selected.role,
+            "asset_ref": asset.asset_ref,
+            "media_type": asset.media_type,
+            "path": str(path),
+        })
     task = request.model_dump()
     task["model"] = request.model.model_dump(exclude_none=True)
     task["materials"] = materials

@@ -29,13 +29,18 @@ def test_companion_explanation_contract_reaches_new_and_continued_turns(tmp_path
     first = adapter.reply(request)
     second = adapter.reply(replace(request, native_session_ref=first.native_session_ref,
         message="Explain the technical uncertainty and prepare guidance for this trial only."))
-    for _, prompt, _ in runner.calls:
+    for idx, (_, prompt, _) in enumerate(runner.calls):
         assert "对话说明默认面向不熟悉领域的用户" in prompt
         assert "技术追问再展开" in prompt
         assert "关键限制、准确来源和待确认全文" in prompt
-        assert "Keep the overall goal; change only the sampling interval." in prompt
-        assert "current_draft_revision=4" in prompt
-        assert "current_draft_hash=" + "a" * 64 in prompt
+        assert "current_draft_hash=" not in prompt
+        assert "a" * 64 not in prompt
+        if not conversation:
+            assert "current_draft_revision=4" in prompt
+        if idx == 0 or not conversation:
+            assert "Keep the overall goal; change only the sampling interval." in prompt
+        else:
+            assert "context_delta=" in prompt
     assert first.native_session_ref == second.native_session_ref == "reader-root"
     assert second.reply == output["reply"]
     assert second.agent_proposal is None

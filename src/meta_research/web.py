@@ -55,6 +55,7 @@ from meta_research.harness import (
     HarnessAdmissionError,
 )
 from meta_research.native_session_cleanup import _NATIVE_DELETE_BATCH_SECONDS
+from meta_research.billable_call_ledger import billable_ledger_health_status
 from meta_research.database import core_error_from_sqlite
 from meta_research.error_audit import RestrictedDiagnosticLog, audit_health_status
 from meta_research.error_contract import error_contract_from_core_error
@@ -1524,6 +1525,7 @@ def create_app(
             "revision": latest_status_revision,
             "checks": checks,
             "error_audit": audit_health_status(),
+            "billable_ledger": billable_ledger_health_status(),
         }
 
     runtime._worker_health_provider = worker_health_status

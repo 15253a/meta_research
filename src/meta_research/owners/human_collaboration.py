@@ -6,6 +6,7 @@ import json
 import base64
 import hashlib
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -1874,6 +1875,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             control_preview_resolver=self._resolve_control_preview,
             runtime_protection=runtime_protection,
             agent_runtime=agent_runtime,
+            rg_overview_builder=self._build_companion_rg_overview,
         )
         self._snapshot = SQLiteOwnerSnapshot(database, _SNAPSHOT)
         self._preview_refresh_lock = threading.Lock()
@@ -2579,12 +2581,31 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         guide["deliveries"] = self.query_guidance_deliveries(guide["constraint_ref"])
         guide["strength"] = guide["guidance"].get("strength", 3)
 
+    def _build_companion_rg_overview(
+        self,
+        *,
+        quest_ref: str,
+        current_question_ref: str | None = None,
+    ) -> dict[str, object]:
+        from meta_research.rg_overview import build_rg_overview
+
+        return build_rg_overview(
+            self._research_graph,
+            self._research_memory,
+            quest_ref=quest_ref,
+            current_question_ref=current_question_ref,
+            human_collaboration=self,
+            role="companion",
+        )
+
     def _companion_quest_context(
         self,
         *,
         scope_ref: str,
         quest_ref: str,
     ) -> dict[str, object]:
+        from meta_research.owners.quest_goals import resolve_effective_quest_goal
+
         quest = self._research_graph.query_quest_by_ref(quest_ref)
         if quest is None:
             raise OwnerConflict("companion_scope_stale")
@@ -2607,9 +2628,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 )
                 current_question = {
                     "question_ref": question.question_ref,
-                    "parent_question_ref": question.parent_question_ref,
                     "content_ref": question.content_ref,
-                    "content_hash": question.content_hash,
                     "lifecycle_status": lifecycle["status"],
                     "lifecycle_revision": lifecycle["revision"],
                     "title": content.get("title"),
@@ -2635,24 +2654,15 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     }
                     for target in graph.targets[:20]
                 ]
-        query_goal_revision = getattr(
-            self._research_graph, "query_current_quest_goal_revision", None
+        effective_goal = resolve_effective_quest_goal(
+            self._research_graph,
+            quest_ref,
+            fallback_draft=quest.draft,
         )
-        current_goal_revision = (
-            query_goal_revision(quest_ref) if callable(query_goal_revision) else None
-        )
-        current_goal_body = (
-            current_goal_revision.get("goal")
-            if isinstance(current_goal_revision, dict)
-            and isinstance(current_goal_revision.get("goal"), dict)
-            else None
-        )
-        goal_source = current_goal_body if current_goal_body is not None else quest.draft
-        goal_revision_ref = (
-            current_goal_revision.get("goal_revision_ref")
-            if current_goal_body is not None and isinstance(current_goal_revision, dict)
-            else None
-        )
+        managed_runs = [
+            _sanitize_companion_value(run)
+            for run in self._agent_runtime.query_managed_runs(quest_ref)[:20]
+        ]
         return {
             "schema_ref": "meta-research/companion-context/v1",
             "scope_ref": scope_ref,
@@ -2662,14 +2672,10 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "initialization_id": quest.initialization_id,
                 "quest_ref": quest.quest_ref,
                 "draft_revision": quest.draft_revision,
-                "draft_hash": quest.draft_hash,
-                "goal_revision_ref": goal_revision_ref,
-                "goal": goal_source.get("goal"),
-                "completion_criteria": goal_source.get("completion_criteria"),
-                "background_and_initial_direction": quest.draft.get(
-                    "background_and_initial_direction"
-                ),
-                "receipt_ref": quest.receipt.receipt_ref,
+                "goal_revision_ref": effective_goal["goal_revision_ref"],
+                "goal": effective_goal["goal"],
+                "completion_criteria": effective_goal["completion_criteria"],
+                "background": effective_goal["background"],
             },
             "current_question": current_question,
             "observed_at": time.time(),
@@ -2677,11 +2683,9 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "authorized_research_reader": {"operation_id": "research_graph.questions.page",
                 "arguments": {"entry_kind": "quests", "offset": 0, "limit": 20}},
             "activity": {
-                "foreground": foreground,
+                "foreground": _sanitize_companion_value(foreground),
                 "research_targets": research_targets,
-                "managed_runs": list(
-                    self._agent_runtime.query_managed_runs(quest_ref)[:20]
-                ),
+                "managed_runs": managed_runs,
             },
         }
 
@@ -2707,8 +2711,12 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 "scope_ref": scope_ref, "session_ref": session["session_ref"],
                 "native_session_generation": generation, "native_session_ref": native["native_session_ref"],
                 "turns": [turn for turn in session["turns"] if turn["native_session_generation"] == generation]}
-            history.append(self._root_workspaces.save_companion_conversation(
-                scope_ref, session["session_ref"], generation, document))
+            saved = self._root_workspaces.save_companion_conversation(
+                scope_ref, session["session_ref"], generation, document
+            )
+            history.append(
+                {k: v for k, v in saved.items() if k != "sha256"}
+            )
         return history
 
     def _resolve_companion_context_without_history(
@@ -13495,12 +13503,11 @@ def _companion_question_context(
         raise
     if not isinstance(content, dict):
         raise OwnerConflict("companion_question_view_context_stale")
-    exact_view_context = {
+    agent_view_context = {
         "kind": "question",
         "quest_ref": quest_ref,
         "question_ref": question_ref,
         "content_ref": content_ref,
-        "content_hash": content_hash,
         "lifecycle_revision": lifecycle_revision,
     }
     return {
@@ -13508,16 +13515,12 @@ def _companion_question_context(
         "scope_ref": scope_ref,
         "context_kind": "question",
         "quest_ref": quest_ref,
-        "view_context": exact_view_context,
+        "view_context": agent_view_context,
         "question": {
             "question_ref": question.question_ref,
             "quest_ref": question.quest_ref,
-            "parent_question_ref": question.parent_question_ref,
             "content_ref": question.content_ref,
-            "content_hash": question.content_hash,
             "schema_ref": question.schema_ref,
-            "question_receipt_ref": question.receipt.receipt_ref,
-            "content_receipt_ref": question.content_receipt.receipt_ref,
             "lifecycle_status": lifecycle["status"],
             "lifecycle_revision": lifecycle["revision"],
             "title": content.get("title"),
@@ -13526,14 +13529,64 @@ def _companion_question_context(
     }
 
 
+_COMPANION_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+_COMPANION_STRIP_KEYS = frozenset({
+    "content_hash",
+    "draft_hash",
+    "current_draft_hash",
+    "runtime_binding_hash",
+    "checkpoint_hash",
+    "sha256",
+    "manifest_hash",
+    "payload_hash",
+    "target_assertion_hash",
+    "work_hash",
+    "target_spec_hash",
+    "target_hash",
+    "policy_hash",
+    "resource_envelope_hash",
+    "scope_hash",
+    "receipt",
+    "receipt_ref",
+    "question_receipt_ref",
+    "content_receipt_ref",
+    "authorization_receipt_ref",
+    "source_receipt",
+    "unknown_statement",
+    "parent_question_ref",
+    "background_and_initial_direction",
+})
+
+
+def _sanitize_companion_value(value: object) -> object:
+    """Recursively remove 64-hex hashes, internal receipt objects, and retired keys from Agent-facing Companion context."""
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for k, v in value.items():
+            k_str = str(k)
+            if k_str in _COMPANION_STRIP_KEYS:
+                continue
+            if k_str.endswith("_hash") and isinstance(v, str) and _COMPANION_HEX64_RE.fullmatch(v):
+                continue
+            if isinstance(v, str) and _COMPANION_HEX64_RE.fullmatch(v):
+                continue
+            cleaned[k_str] = _sanitize_companion_value(v)
+        return cleaned
+    if isinstance(value, list):
+        return [_sanitize_companion_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_companion_value(item) for item in value]
+    return value
+
+
 def _companion_human_request_context(
     request: dict[str, object],
 ) -> dict[str, object]:
-    """Keep provider context exact, bounded, and limited to public Owner facts."""
+    """Keep provider context exact, bounded, and limited to public Owner facts without 64-hex or receipts."""
 
     responses = request.get("responses")
     waiters = request.get("direct_waiters")
-    return {
+    raw = {
         key: value
         for key, value in {
             "request_ref": request.get("request_ref"),
@@ -13558,6 +13611,7 @@ def _companion_human_request_context(
         }.items()
         if value is not None
     }
+    return cast(dict[str, object], _sanitize_companion_value(raw))
 
 
 def _validated_material_binding_dict(value: object) -> dict[str, object]:

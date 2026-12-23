@@ -5,26 +5,31 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
+from meta_research.errors import (
+    ContractViolation,
+    InfrastructureFailure,
+    ProtocolViolation,
+)
 from meta_research.writing_content import generate
 
 
-@pytest.mark.parametrize("fault, reason, category, correction", [
-    (401, "authentication_failed", "authorization", "credential"),
-    (403, "authorization_denied", "authorization", "permission"),
-    (429, "rate_limited", "temporary_unavailable", "limit"),
-    (503, "service_unavailable", "temporary_unavailable", "service"),
-    (302, "endpoint_redirect_rejected", "tool_contract", "endpoint"),
-    (400, "request_rejected", "submission", "messages"),
-    (404, "configuration_rejected", "tool_contract", "endpoint"),
-    (405, "configuration_rejected", "tool_contract", "endpoint"),
-    (408, "timeout", "temporary_unavailable", "unknown"),
-    (504, "timeout", "temporary_unavailable", "unknown"),
-    ("timeout", "timeout", "temporary_unavailable", "unknown"),
-    ("unreachable", "unreachable", "temporary_unavailable", "connection"),
-    ("bad_response", "invalid_response", "tool_contract", "response"),
+@pytest.mark.parametrize("fault, reason, expected_cls, expected_code, expected_effect_status", [
+    (401, "authentication_failed", InfrastructureFailure, "provider.failed", "rejected"),
+    (403, "authorization_denied", InfrastructureFailure, "provider.failed", "rejected"),
+    (429, "rate_limited", InfrastructureFailure, "resource.exhausted", "not_started"),
+    (503, "service_unavailable", InfrastructureFailure, "provider.failed", "not_started"),
+    (302, "endpoint_redirect_rejected", ProtocolViolation, "protocol.invalid", "not_started"),
+    (400, "request_rejected", ContractViolation, "input.invalid", None),
+    (404, "configuration_rejected", ProtocolViolation, "protocol.invalid", "not_started"),
+    (405, "configuration_rejected", ProtocolViolation, "protocol.invalid", "not_started"),
+    (408, "timeout", InfrastructureFailure, "provider.failed", "unknown"),
+    (504, "timeout", InfrastructureFailure, "provider.failed", "unknown"),
+    ("timeout", "timeout", InfrastructureFailure, "provider.failed", "unknown"),
+    ("unreachable", "unreachable", InfrastructureFailure, "provider.failed", "unknown"),
+    ("bad_response", "incomplete_response", InfrastructureFailure, "provider.failed", "unknown"),
 ])
 def test_content_model_failure_explains_the_blocker_without_exposing_provider_data(
-        tmp_path, fault, reason, category, correction):
+        tmp_path, fault, reason, expected_cls, expected_code, expected_effect_status):
     config = tmp_path / "private.json"
     config.write_text(json.dumps({"selected": {
         "endpoint": "https://model.example/completions", "model": "chosen",
@@ -42,15 +47,14 @@ def test_content_model_failure_explains_the_blocker_without_exposing_provider_da
         raise HTTPError(call.full_url, fault, "secret-key private-evidence", {},
                         BytesIO(b"secret-key private-evidence"))
 
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(expected_cls) as caught:
         generate("selected", request, environment=environment, opener=denied)
     error = caught.value
-    assert str(error) == "content_model_call_failed"
-    assert error.details["reason_code"] == reason
-    assert error.details["category"] == category
-    assert correction in error.details["correction"].lower()
-    assert "secret-key" not in json.dumps(error.details)
-    assert "private-evidence" not in json.dumps(error.details)
+    assert error.code == expected_code
+    assert error.effect_status == expected_effect_status
+    assert reason in (error.message or "")
+    assert "secret-key" not in str(error) + (error.message or "")
+    assert "private-evidence" not in str(error) + (error.message or "")
 
     def repaired(call, *, timeout):
         return BytesIO(b'{"choices":[{"message":{"content":"Revised paragraph."}}]}')

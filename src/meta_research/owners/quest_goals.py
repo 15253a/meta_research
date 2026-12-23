@@ -131,6 +131,49 @@ def _normalize_background(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def resolve_effective_quest_goal(
+    research_graph: object,
+    quest_ref: str,
+    *,
+    fallback_draft: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Single source of truth for current effective Quest Goal fields including ``background``."""
+    query_goal = getattr(research_graph, "query_current_quest_goal_revision", None)
+    goal_binding = query_goal(quest_ref) if callable(query_goal) else None
+    draft = fallback_draft if isinstance(fallback_draft, dict) else {}
+    if isinstance(goal_binding, dict):
+        raw_goal_doc = goal_binding.get("goal")
+        goal_doc = raw_goal_doc if isinstance(raw_goal_doc, dict) else draft
+        goal_revision_ref = (
+            goal_binding.get("goal_revision_ref")
+            if isinstance(raw_goal_doc, dict)
+            else None
+        )
+        if "background" in goal_binding:
+            background = _normalize_background(goal_binding.get("background"))
+        elif "background" in goal_doc:
+            background = _normalize_background(goal_doc.get("background"))
+        else:
+            background = _normalize_background(
+                goal_doc.get("background_and_initial_direction")
+            )
+    else:
+        goal_doc = draft
+        goal_revision_ref = None
+        if "background" in goal_doc:
+            background = _normalize_background(goal_doc.get("background"))
+        else:
+            background = _normalize_background(
+                goal_doc.get("background_and_initial_direction")
+            )
+    return {
+        "goal_revision_ref": goal_revision_ref,
+        "goal": goal_doc.get("goal"),
+        "completion_criteria": goal_doc.get("completion_criteria"),
+        "background": background,
+    }
+
+
 def initial_goal_binding(row) -> dict[str, object]:
     try:
         goal = decoded_object(row.goal_json)

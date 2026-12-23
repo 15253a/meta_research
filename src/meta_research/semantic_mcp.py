@@ -119,6 +119,7 @@ _MIGRATED_INPUT_INVALID_OPERATIONS: frozenset[str] = frozenset({
     "research_memory.assets.page",
     "research_memory.assets.lifecycle",
     "human_interaction.read",
+    "assistant.content.generate",
 })
 
 _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
@@ -268,6 +269,7 @@ class SemanticOperation:
     unavailable_reason: Callable[[SemanticCallContext], str | None] | None = None
     return_description: str = ""
     error_descriptions: dict[str, str] = field(default_factory=dict)
+    external_billable: bool = False
 
     def tool(self) -> dict[str, object]:
         return {
@@ -2066,6 +2068,7 @@ def _core_tool_error(
         reconcile_reader=reconcile_reader,
         scope_refs=scope_refs,
         native_type=native_type,
+        external_billable=bool(operation is not None and operation.external_billable),
     )
     _audit_best_effort(
         error_audit_store,
@@ -2118,6 +2121,7 @@ def _contract_tool_error(
         effect_id=effect_id,
         correlation_ref=(context.correlation_ref() if context is not None else None),
         reconcile_reader=reconcile_reader,
+        external_billable=bool(operation is not None and operation.external_billable),
     )
     _audit_best_effort(
         error_audit_store,

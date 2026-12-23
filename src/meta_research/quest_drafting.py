@@ -232,6 +232,8 @@ class IntentTurnRequest:
     creation_basis: dict[str, object] | None = None
     context: dict[str, object] | None = None
     literature_snapshot: dict[str, object] | None = None
+    rg_overview: dict[str, object] | None = None
+    is_initial_generation_turn: bool | None = None
 
 
 @dataclass(frozen=True)

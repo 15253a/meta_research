@@ -396,12 +396,13 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             page.pop("content_hash", None)
             page.pop("offset_unit", None)
             return {**page, "source_ref": source_ref}
-    if source_ref.startswith(("idea_content_", "plan_content_")):
-        table, method, field = (
-            ("rm_idea_outcome_contents", "query_idea_outcome_content", "outcome")
-            if source_ref.startswith("idea_content_")
-            else ("rm_plan_documents", "query_plan_document", "plan_document")
-        )
+    if source_ref.startswith(("idea_content_", "plan_content_", "reasoning_content_")):
+        if source_ref.startswith("idea_content_"):
+            table, method, field = ("rm_idea_outcome_contents", "query_idea_outcome_content", "outcome")
+        elif source_ref.startswith("plan_content_"):
+            table, method, field = ("rm_plan_documents", "query_plan_document", "plan_document")
+        else:
+            table, method, field = ("rm_reasoning_contents", "query_reasoning_content", "scientific_outcome")
         with memory._database.read_snapshot() as connection:
             row = connection.execute(
                 text(
@@ -513,7 +514,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             "correction": (
                 "source_ref has the form of a stage outcome identifier. "
                 "For an authorized Quest, use research_graph.question_history.read and copy "
-                "the stage reader's source_ref and version_ref together."
+                "the exact stage reader arguments."
             ),
         })
     if version_ref is None:
@@ -1879,7 +1880,7 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
             raise SemanticMcpError(error.code, error.details) from error
     operations=[SemanticOperation(semantic_operation_id="research_memory.content.read",owning_module="research_memory",
         description="Read an exact authorized source using its returned ReaderRef arguments ({"
-                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, Question, ScientificOutcome, idea_content_*, plan_content_*, treatment, human response/upload, creation_basis) allow omitting version_ref (Question auto-binds the latest accepted content version; idea_content_*/plan_content_* bind their exact immutable document without 64-hex version hashes); multi-version sources (TargetCommit, Dataset, Environment, Guidance, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; directory list limit > 25 is clamped to 25). Directory reads list single-layer direct children (subdirectories first with recursive size, then files); reuse entry_path to drill down. Managed directory subtrees within 256 MiB and 20,000 files return a read-only access_path for local search; if access_path is null with access_path_omitted_reason='subtree_exceeds_limit', narrow entry_path (e.g. 'src'). Single binary files are exempt from the 256 MiB directory cap and return a direct read-only access_path; unmaterialized managed plain-text single files return access_path=null; linked_local assets return custody='linked_local' with real host access_path directly and zero caching. Single-file assets accept entry_path omitted or matching the file's logical name.",
+                    "\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}). Unique immutable sources (AssetVersion, LiteratureSnapshot, Question, ScientificOutcome, idea_content_*, plan_content_*, reasoning_content_*, stage commit refs, treatment, human response/upload, creation_basis) allow omitting version_ref (Question auto-binds the latest accepted content version; idea_content_*/plan_content_*/reasoning_content_* and stage commits bind their exact immutable document without 64-hex version hashes); multi-version sources (TargetCommit, Dataset, Environment, Guidance, multi-judgment papers) require version_ref (for Dataset/Environment, version_ref identifies the bound RM asset). Companion may explicitly select source_quest_ref when current HC authority grants it. Default limit 16384 bytes (max 65536 bytes; directory list limit > 25 is clamped to 25). Directory reads list single-layer direct children (subdirectories first with recursive size, then files); reuse entry_path to drill down. Managed directory subtrees within 256 MiB and 20,000 files return a read-only access_path for local search; if access_path is null with access_path_omitted_reason='subtree_exceeds_limit', narrow entry_path (e.g. 'src'). Single binary files are exempt from the 256 MiB directory cap and return a direct read-only access_path; unmaterialized managed plain-text single files return access_path=null; linked_local assets return custody='linked_local' with real host access_path directly and zero caching. Single-file assets accept entry_path omitted or matching the file's logical name.",
         return_description="Text and JSON sources return the canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}; UTF-8 byte offsets, UTF-8 char boundary safe, complete=true and next_offset=null at EOF or empty). Binary files/uploads return {source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint} with a read-only in-place path and no base64. Directory pages return {source_ref, entry_path, kind: 'directory', subtree_bytes, access_path, access_path_omitted_reason?, custody?, items: [{kind: 'directory'|'file', path, size, access_path, reader}], total, offset, limit, next_offset}.",
         error_descriptions={
             "content_version_unbound": "This source requires an exact version_ref or the supplied version_ref does not match. Reopen the discovery/history ReaderRef and copy its exact arguments.",
