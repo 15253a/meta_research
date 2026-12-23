@@ -33,8 +33,7 @@ def test_cancel_resume_keeps_nonempty_plan_evidence_after_skipped_bundle(tmp_pat
         assert original_run is not None and original_run.primary_draft is None
         old_input = original.context_pack["plan_evidence_input"]
         assert old_input["kind"] == "accepted"
-        assert [leaf["role"] for leaf in old_input["evidence_reuse_closure"]] == [
-            "MetricResult", "CheckpointArtifact", "LogAsset", "AnalysisAsset"]
+        assert [leaf["role"] for leaf in old_input["evidence_reuse_closure"]] == ["asset_version"]
         before = engine.query_foreground(quest_ref)
         _stage_control(runtime, quest_ref, "cancel")
         closed = agent.query_managed_run(original_run.run_ref)

@@ -67,18 +67,19 @@ def test_stage_note_pointer_is_callable_without_stripping_display_arguments(tmp_
             context_pack_hash=request.context_pack_hash)
         assert view["section_delivery"]["accepted_formal_plan_binding"] == "complete"
         pointer = dict(view["research_notes_reader"])
-        operation = pointer.pop("operation")
+        operation = pointer["operation_id"]
+        arguments = dict(pointer["arguments"])
         gateway = _notes_gateway(runtime)
         channel = _channel(gateway, {
             key: getattr(run, key) for key in (
                 "run_ref", "attempt_ref", "root_session_ref", "fence_ref", "runtime_binding_hash")
         }, root_kind="bundle")
-        result = _call(gateway, channel, operation, pointer)
+        result = _call(gateway, channel, operation, arguments)
         assert result["isError"] is False, result
         catalog = json.loads(result["structuredContent"]["text"])
         assert catalog["summary_only"] is True
         assert catalog["items"] == []
-        malformed = _call(gateway, channel, operation, {**pointer, "summary_only": True})
+        malformed = _call(gateway, channel, operation, {**arguments, "summary_only": True})
         assert malformed["structuredContent"]["code"] == "semantic_input_schema_mismatch"
         assert malformed["structuredContent"]["details"]["requirement"] == "additionalProperties"
         assert "summary_only" not in malformed["structuredContent"]["details"]["expected"]
@@ -100,17 +101,18 @@ def test_target_note_pointer_uses_its_real_authorized_owner_handler(tmp_path):
         reading = runtime.target_run_authorities.research_graph.query_target_reading_context(
             target_ref=handle.target_ref, research_note_directory=tmp_path / "reading")
         pointer = dict(reading["research_notes_reader"])
-        operation = pointer.pop("operation")
+        operation = pointer["operation_id"]
+        arguments = dict(pointer["arguments"])
         gateway = _notes_gateway(runtime)
         channel = _channel(gateway, {
             "run_ref": handle.target_run_ref, "attempt_ref": handle.execution_attempt_ref,
             "root_session_ref": handle.root_session_ref, "fence_ref": handle.execution_fence_ref,
             "runtime_binding_hash": binding_hash,
         }, root_kind="target", operation_ids=(operation,))
-        result = _call(gateway, channel, operation, pointer)
+        result = _call(gateway, channel, operation, arguments)
         assert result["isError"] is False, result
         assert json.loads(result["structuredContent"]["text"])["items"] == []
-        malformed = _call(gateway, channel, operation, {**pointer, "summary_only": True})
+        malformed = _call(gateway, channel, operation, {**arguments, "summary_only": True})
         assert malformed["structuredContent"]["code"] == "semantic_input_schema_mismatch"
         assert malformed["structuredContent"]["details"]["requirement"] == "additionalProperties"
         assert "summary_only" not in malformed["structuredContent"]["details"]["expected"]

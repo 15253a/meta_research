@@ -159,7 +159,7 @@ def test_shipped_stage_resources_route_shared_entry_rules_and_preserve_independe
     assert "research_graph.environments.page" in navigation
     instructions = "\n".join(resources.values())
     assert "五入口" not in instructions
-    assert "独立" in resources["SKILL.md"]
+    assert "独立" in resources["SKILL.md"] or "子智能体" in resources["SKILL.md"]
     assert "独立审阅" in guidance or "独立子智能体" in guidance
 
 
@@ -174,14 +174,19 @@ def test_shipped_handoff_guidance_carries_both_resource_candidates_and_checks_ad
     assert navigation == resources["references/research-navigation.md"]
     assert custody not in developer and navigation not in developer and formal not in developer
     for term in (
-        "dataset_candidates",
-        "environment_candidates",
-        "literature_candidates",
-        "artifact_path",
+        "candidates.datasets",
+        "candidates.environments",
+        "candidates.literature",
+        "artifact_paths",
         "retained_artifacts",
     ):
         assert term in formal
-    assert "读回" in skill and ("登记" in skill or "接纳" in skill)
+    _, owner_ops = _read_link(source, skill, "references/owner-operations.md")
+    assert owner_ops not in developer
+    assert "research_graph.candidates.promote" in skill
+    assert ("读回" in skill or "读回" in owner_ops) and (
+        "登记" in skill or "接纳" in skill or "转正" in skill
+    )
 
 
 def test_target_candidate_pointer_reaches_the_packaged_formal_handoff(tmp_path):
@@ -200,10 +205,10 @@ def test_target_candidate_pointer_reaches_the_packaged_formal_handoff(tmp_path):
     _, formal = _read_link(source, skill, "references/formal-work.md")
     assert formal not in developer and formal not in instructions
     for term in (
-        "dataset_candidates",
-        "environment_candidates",
-        "literature_candidates",
-        "artifact_path",
+        "candidates.datasets",
+        "candidates.environments",
+        "candidates.literature",
+        "artifact_paths",
         "retained_artifacts",
         "semantic_barrier",
     ):

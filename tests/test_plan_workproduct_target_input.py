@@ -34,6 +34,7 @@ class _Plan(_MultiRunPlanSkill):
 
     def _document(self, request):
         document = super()._document(request)
+        uses = []
         if self.entry is not None:
             page, _ = self.page_reader(
                 quest_ref=request.context_pack["accepted_question_binding"]["quest_ref"],
@@ -43,43 +44,27 @@ class _Plan(_MultiRunPlanSkill):
                 if item["evidence_ref"] == self.entry["evidence_ref"])
             assert discovery["research_summary"]["metric_count"] == 0
             assert discovery["research_summary"]["metric_names"] == []
-            use = {"obligation_key": document["gap_set"][0], "evidence_ref": self.entry["evidence_ref"],
-                "supported_claim": "The earlier run produced the retained material needed for a new comparison.",
-                "support_boundary": "Work was executed; no evaluation or comparative conclusion is claimed.",
-                "contributing_idea_refs": [request.accepted_idea_set["candidates"][0]["candidate_key"]]}
-            document["coverage"][0]["evidence_uses"] = [use]
-            document["evidence_reuse_set"] = [use]
-            document["source_bindings"]["selected_evidence_bindings"] = [target_adoption_binding(self.entry)]
+            uses.append({
+                "evidence_ref": self.entry["target_commit_root_ref"],
+                "claim": "The earlier run produced the retained material needed for a new comparison.",
+            })
         if self.scientific_entry is not None:
-            document["source_bindings"]["selected_evidence_bindings"].append(self.scientific_entry)
+            uses.append({
+                "evidence_ref": self.scientific_entry["source_ref"],
+                "claim": "The prior scientific outcome frames the next comparison.",
+            })
             if self.explicit_reader_quest:
                 quest = request.context_pack["accepted_question_binding"]["quest_ref"]
                 channel = _channel(self.runtime, _context(request, "plan"))
-                selected = document["source_bindings"]["selected_evidence_bindings"]
-                for index, binding in enumerate(selected):
-                    reader = binding["reader"]
-                    args = {**reader["args"], "source_quest_ref": quest}
-                    page = _accepted(_call(self.runtime, channel, reader["operation"], **args))
-                    selected[index] = page["selected_evidence_binding"]
-                    assert selected[index]["reader"]["args"] == {**reader["args"], "source_quest_ref": quest}
-                self.scientific_entry = selected[-1]
-        document["evidence_accounting"] = [
-            {
-                "evidence_ref": binding["evidence_ref"],
-                "target_commit_ref": binding["source_binding"][
-                    "target_commit_root_ref"
-                ],
-                "status": "adopted",
-                "reason": "The retained TargetCommit supports the next comparison.",
-            }
-            for binding in document["source_bindings"].get(
-                "selected_evidence_bindings", []
-            )
-            if isinstance(binding, dict)
-            and isinstance(binding.get("source_binding"), dict)
-            and binding["source_binding"].get("target_commit_root_ref")
-        ]
-        return _with_derived_answer_contract_hash(document, request)
+                reader = self.scientific_entry["reader"]
+                args = {**reader["arguments"], "source_quest_ref": quest}
+                page = _accepted(_call(self.runtime, channel, reader["operation_id"], **args))
+                self.scientific_entry = page["selected_evidence_binding"]
+                assert self.scientific_entry["reader"]["arguments"] == args
+        if uses:
+            document["obligations"][0]["evidence_uses"] = uses
+            document["selected_evidence_bindings"] = []
+        return document
 
 
 class _Bundle(_CurrentBindingBundleSkill):
@@ -90,8 +75,10 @@ class _Bundle(_CurrentBindingBundleSkill):
     def _target_plan(self, request):
         result = super()._target_plan(request)
         if self.input_ref is not None:
-            result["initial_strategy_update"]["candidates"][0]["candidate"][
-                "direct_accepted_input_asset_refs"] = [self.input_ref]
+            cand = result["initial_strategy_update"]["candidates"][0]["candidate"]
+            cand["code_changed"] = True
+            cand["implementation_revision_ref"] = None
+            cand["direct_accepted_input_asset_refs"] = [self.input_ref]
         return result
 
     def generate_draft(self, request):
@@ -106,7 +93,7 @@ class _Reasoning(_MultiRunReasoningSkill):
             review_mode="advisory_unobserved", reviewer_agent_ref=None)
 
 
-@pytest.mark.parametrize("input_kind", ["evidence_ref", "asset_version_ref"])
+@pytest.mark.parametrize("input_kind", ["asset_ref", "asset_version_ref"])
 def test_protected_workproduct_and_scientific_outcome_feed_the_next_plan(tmp_path, input_kind):
     plan, bundle, reasoning = _Plan(), _Bundle(), _Reasoning(entry_stage="plan")
     runtime = fixtures.build_production_runtime(fixtures.prepare_data_root(tmp_path / "workproduct"),
@@ -134,10 +121,18 @@ def test_protected_workproduct_and_scientific_outcome_feed_the_next_plan(tmp_pat
         (workspace / "outputs/data").mkdir()
         (workspace / "outputs/data/work.txt").write_bytes(output)
         (workspace / "outputs/result.json").write_text(canonical_json({
-            "schema_ref": source_authority.measurement_contract.result_schema_ref,
-            "metrics": {}, "result_disposition": "uncertain",
-            "formal_runs": [{"run_key": "produced-material", "implementation_paths": ["implementation"],
-                "checkpoint_paths": [], "artifact_paths": ["outputs/data/work.txt"], "evaluations": []}]}))
+            "notes": "Executed one material-producing script; no evaluation was performed.",
+            "runs": [{
+                "run_key": "produced-material",
+                "status": "executed",
+                "summary": "Executed one material-producing script; no evaluation was performed.",
+                "implementation_paths": ["implementation"],
+                "checkpoint_paths": [],
+                "artifact_paths": ["outputs/data/work.txt"],
+                "evaluations": [],
+            }],
+            "retained_artifacts": [{"role": "data", "path": "outputs/data/work.txt"}],
+        }))
         workspace_ref, _ = runtime.target_run_authorities.agent_runtime.resolve_target_workspace(
             target_ref=handle.target_ref, target_run_ref=handle.target_run_ref,
             root_session_ref=handle.root_session_ref, attempt_ref=handle.execution_attempt_ref,
@@ -179,17 +174,19 @@ def test_protected_workproduct_and_scientific_outcome_feed_the_next_plan(tmp_pat
         assert exact["text"]
         adopted = exact["selected_evidence_binding"]
         assert adopted["source_kind"] == "TargetCommit"
-        assert adopted["reader"] == {"operation": "research_memory.content.read", "args": {
+        assert adopted["reader"] == {"operation_id": "research_memory.content.read", "arguments": {
             "source_ref": completed.target_commit_ref, "version_ref": evidence_version}}
         assert read_content(graph, runtime.owners.research_memory, quest_ref=quest["quest_ref"],
-                            **adopted["reader"]["args"])["selected_evidence_binding"] == adopted
+                            **adopted["reader"]["arguments"])["selected_evidence_binding"] == adopted
         for wrong_scope, wrong_version in (("foreign-quest", evidence_version),
                                             (quest["quest_ref"], "asset_version_missing")):
             with pytest.raises(OwnerConflict, match="content_version_unbound"):
                 read_content(graph, runtime.owners.research_memory, quest_ref=wrong_scope,
                              source_ref=completed.target_commit_ref, version_ref=wrong_version)
         plan.entry = entries[0]
-        bundle.input_ref = entries[0][input_kind]
+        bundle.input_ref = (
+            retained.binding.asset_ref if input_kind == "asset_ref" else retained.binding.version_ref
+        )
         _finish_stage(runtime, "reasoning")
         scientific_ref = reasoning._result_parts(reasoning.requests[0])[0]["outcome_ref"]
         scientific = read_content(graph, runtime.owners.research_memory, quest_ref=quest["quest_ref"],
@@ -209,23 +206,32 @@ def test_protected_workproduct_and_scientific_outcome_feed_the_next_plan(tmp_pat
                     break
         assert second_graph is not None
         accepted = request.accepted_formal_plan
-        assert plan.scientific_entry in accepted.plan_document["source_bindings"]["selected_evidence_bindings"]
+        selected_by_ref = {
+            item["canonical_ref"]: item
+            for item in accepted.plan_document["selected_evidence_bindings"]
+        }
+        assert completed.target_commit_ref in selected_by_ref
+        assert selected_by_ref[completed.target_commit_ref]["entity_kind"] == "target_commit"
+        assert scientific_ref in selected_by_ref
+        assert selected_by_ref[scientific_ref]["entity_kind"] == "reasoning_outcome"
         if plan.explicit_reader_quest:
-            for branch, field, value in (("args", "source_quest_ref", "another-quest"),
-                                         ("args", "limit", 64),
-                                         ("args", "version_ref", "another-version"),
+            for branch, field, value in (("arguments", "source_quest_ref", "another-quest"),
+                                         ("arguments", "limit", 64),
+                                         ("arguments", "version_ref", "another-version"),
                                          ("source_binding", "owner_acceptance_receipt_ref", "another-receipt")):
                 forged = deepcopy(plan.scientific_entry)
-                part = forged["reader"]["args"] if branch == "args" else forged[branch]
+                part = forged["reader"]["arguments"] if branch == "arguments" else forged[branch]
                 part[field] = value
                 with pytest.raises(OwnerConflict, match="plan_evidence_source_invalid"):
                     catalog.verify_plan_evidence_catalog(quest_ref=quest["quest_ref"], evidence_catalog=[forged],
                                                         expected_reference_revision=1)
-        assert accepted.plan_document["gap_set"] and accepted.plan_document["experiment_briefs"]
+        assert accepted.plan_document["gap_set"] and accepted.plan_document["work_briefs"]
         leaves = graph.resolve_plan_evidence_reuse_leaves(quest_ref=quest["quest_ref"], accepted_formal_plan=accepted)
-        assert len(leaves) == 1 and leaves[0].role == "WorkProduct"
-        assert leaves[0].target_commit_ref == completed.target_commit_ref
-        assert leaves[0].source_evaluation_attempt_ref is leaves[0].formal_measurement_acceptance_receipt is None
+        leaf_by_ref = {leaf.evidence_ref: leaf for leaf in leaves}
+        assert completed.target_commit_ref in leaf_by_ref and scientific_ref in leaf_by_ref
+        commit_leaf = leaf_by_ref[completed.target_commit_ref]
+        assert commit_leaf.role == "target_commit"
+        assert commit_leaf.source_evaluation_attempt_ref is commit_leaf.formal_measurement_acceptance_receipt is None
         target = second_graph.targets[0]
         graph.accept_formal_plan_content(formal_plan_ref=second_graph.formal_plan_ref,
             idempotency_key="workproduct-plan-content")
@@ -237,7 +243,7 @@ def test_protected_workproduct_and_scientific_outcome_feed_the_next_plan(tmp_pat
         expected_sources = {completed.target_commit_ref: (bundle.input_ref,)}
         assert authority.selected_evidence_target_commits(target.target_ref) == expected_sources
         assert authority.prepare_input_assets(target.target_ref) is True
-        source_asset = runtime.owners.research_memory.query_asset_version(entries[0]["asset_version_ref"]).as_binding()
+        source_asset = retained.binding
         projection = authority.query_input_asset_projection(target_ref=target.target_ref, asset_ref=source_asset.asset_ref)
         assert projection.asset == source_asset
         assert runtime.target_run_authorities.research_memory.query_input_asset(

@@ -52,7 +52,7 @@ def test_bundle_review_channel_discovers_only_its_grant_and_revocation_is_live(t
             assert contract["outputSchema"]["type"] == "object"
             invalid = call("tools.call", {"operation_id": "research_graph.datasets.page",
                                          "arguments": {"limit": 0}})
-            assert invalid["structuredContent"]["code"] == "semantic_input_schema_mismatch"
+            assert invalid["structuredContent"]["code"] == "input.invalid"
             assert call("tools.call", {"operation_id": "research_graph.datasets.page",
                                        "arguments": {"limit": 1}})["isError"] is False
 
@@ -140,7 +140,7 @@ def test_bundle_discovery_tracks_human_wait_and_same_root_resume(tmp_path):
                 "catalog_hash": first_page["catalog_hash"],
             })
             assert stale_page["isError"] is True
-            assert stale_page["structuredContent"]["code"] == "tool_catalog_changed"
+            assert stale_page["structuredContent"]["code"] == "precondition.failed"
             listed = client.post("/mcp", headers=headers, json={
                 "jsonrpc": "2.0", "id": 22, "method": "tools/list",
             })

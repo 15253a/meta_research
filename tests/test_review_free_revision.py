@@ -21,10 +21,22 @@ def test_finalization_accepts_root_revision_without_review_form(stage):
 from test_reasoning_contract import _scientific_outcome, _research_context
 from meta_research.reasoning_contract import validate_scientific_outcome
 
-@pytest.mark.parametrize("kind", [None, "AnalysisAsset", "LogAsset", "CheckpointArtifact", "ScientificOutcome"])
+@pytest.mark.parametrize("kind", [None, "asset_version", "target_commit", "literature_snapshot", "reasoning_outcome"])
 def test_scientific_adoption_depends_on_verified_source_not_material_category(kind):
     output = _scientific_outcome()
-    output["evidence"] = [] if kind is None else [{"kind": kind, "ref": "basis:exact", "finding": "supporting"}]
-    output["causal_interpretation"]["attribution_basis_refs"] = [] if kind is None else ["basis:exact"]
-    closure = [] if kind is None else [{"kind": kind, "ref": "basis:exact", "source_subject_ref": "source:1", "owner_acceptance_receipt_ref": "receipt:1"}]
-    assert validate_scientific_outcome(output, frozen_evidence_closure=closure, frozen_research_context=_research_context()) == canonical_hash(output)
+    output["key_findings"] = [] if kind is None else [
+        {"statement": f"Verified {kind} evidence supports the finding.", "evidence_refs": ["basis:exact"]}
+    ]
+    resolved_calls = []
+
+    def _resolver(ref: str, path: str) -> dict[str, str]:
+        resolved_calls.append((ref, path))
+        return {"entity_kind": kind, "canonical_ref": ref}
+
+    assert validate_scientific_outcome(
+        output,
+        frozen_evidence_closure=[],
+        frozen_research_context=_research_context(),
+        evidence_ref_resolver=_resolver,
+    ) == canonical_hash(output)
+    assert [ref for ref, _ in resolved_calls] == ([] if kind is None else ["basis:exact"])

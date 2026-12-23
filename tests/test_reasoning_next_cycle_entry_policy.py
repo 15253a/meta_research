@@ -9,15 +9,13 @@ from meta_research.owners.agent_runtime import SQLiteAgentRuntime
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.reasoning_contract import (
     ReasoningContractError,
-    assemble_reasoning_authoritative_metadata,
     validate_reasoning_stage_output,
 )
 from meta_research.reasoning_skill import (
     ReasoningSkillDraft,
     RecoverableReasoningSkillCandidateError,
-    _next_cycle_proposal_schema,
-    _reasoning_autonomous_checkpoint_schema,
     _typed_skip_basis_candidates,
+    _wire_transition_schema,
     validate_reasoning_skill_draft,
 )
 from test_reasoning_skill_adapter import _request, _stage_output
@@ -42,21 +40,24 @@ def _output(entry_stage):
 
 
 def _wire_proposal(entry_stage):
-    proposal = {
+    return {
+        "kind": "next_cycle",
         "cycle_focus": "Reassess the next research direction using the accepted evidence",
         "target_question_ref": "question:1",
         "entry_stage": entry_stage,
+        "reuse_idea_set_ref": (
+            "idea_outcome_48e40766007b43a381dacbaf1d906a92"
+            if entry_stage == "plan"
+            else None
+        ),
     }
-    if entry_stage == "plan":
-        proposal["reuse_idea_set_ref"] = "idea_outcome_48e40766007b43a381dacbaf1d906a92"
-    return proposal
 
 
 @pytest.mark.parametrize("entry_stage", ["idea", "plan", "reasoning"])
 def test_new_successor_schema_and_skill_allow_research_entries(entry_stage):
     request = _request()
     output = _output(entry_stage)
-    Draft202012Validator(_next_cycle_proposal_schema(request)).validate(
+    Draft202012Validator(_wire_transition_schema()).validate(
         _wire_proposal(entry_stage)
     )
     assert validate_reasoning_skill_draft(request, ReasoningSkillDraft(
@@ -65,21 +66,9 @@ def test_new_successor_schema_and_skill_allow_research_entries(entry_stage):
 
 
 def test_new_successor_schema_forbids_direct_bundle():
-    validator = Draft202012Validator(_next_cycle_proposal_schema(_request()))
+    validator = Draft202012Validator(_wire_transition_schema())
     assert not validator.is_valid(_wire_proposal("bundle"))
     assert not validator.is_valid(_output("bundle")["next_cycle_proposal"])
-
-
-def test_autonomous_scope_schema_has_only_allowed_research_entries():
-    variants = _reasoning_autonomous_checkpoint_schema(_request())[
-        "properties"]["autonomous_scope"]["anyOf"]
-    assert {item["properties"]["mode"]["const"] for item in variants} == {
-        "new", "decompose"
-    }
-    for item in variants:
-        assert item["properties"]["entry_stage"]["enum"] == [
-            "idea", "plan", "reasoning"
-        ]
 
 
 def test_skill_rejects_direct_bundle_as_recoverable_candidate():
@@ -89,53 +78,6 @@ def test_skill_rejects_direct_bundle_as_recoverable_candidate():
             draft=_output("bundle"), primary_session_ref="native:reasoning",
             adapter_kind="test"
         ))
-
-
-def test_successor_schema_enforces_typed_prefixes_without_blocking_cross_question_refs():
-    request = _request()
-    request.context_pack["accepted_idea_set_binding"] = {
-        "outcome_ref": "idea_outcome_48e40766007b43a381dacbaf1d906a92"
-    }
-    schema = _next_cycle_proposal_schema(request)
-    validator = Draft202012Validator(schema)
-    valid = _wire_proposal("plan")
-    assert validator.is_valid(valid)
-    cross_question = deepcopy(valid)
-    cross_question["target_question_ref"] = "question:other"
-    cross_question["reuse_idea_set_ref"] = (
-        "idea_outcome_other_question_prior_cycle"
-    )
-    assert validator.is_valid(cross_question)
-    invalid_commit = deepcopy(valid)
-    invalid_commit["reuse_idea_set_ref"] = (
-        "stage_commit_7cc9912b75374e7f9d24b788e0a1a24e"
-    )
-    assert not validator.is_valid(invalid_commit)
-    invalid_outcome = deepcopy(valid)
-    invalid_outcome["reuse_idea_set_ref"] = str(
-        _output("plan")["next_cycle_proposal"]["source_scientific_outcome_ref"]
-    )
-    assert not validator.is_valid(invalid_outcome)
-
-
-def test_successor_skill_rejects_stage_commit_without_candidates():
-    request = _request()
-    output = _output("plan")
-    output["next_cycle_proposal"]["typed_skip_basis_refs_by_stage"]["idea"] = [
-        "stage_commit_7cc9912b75374e7f9d24b788e0a1a24e"
-    ]
-    with pytest.raises(
-        RecoverableReasoningSkillCandidateError,
-        match="next_cycle_proposal_skip_basis_invalid",
-    ):
-        validate_reasoning_skill_draft(
-            request,
-            ReasoningSkillDraft(
-                draft=output,
-                primary_session_ref="native:reasoning",
-                adapter_kind="test",
-            ),
-        )
 
 
 def test_malformed_typed_skip_map_does_not_hide_binding_fallback():
@@ -148,126 +90,6 @@ def test_malformed_typed_skip_map_does_not_hide_binding_fallback():
         "idea": ["stage_commit_7cc9912b75374e7f9d24b788e0a1a24e"]
     }
     assert _typed_skip_basis_candidates(request) == {"idea": (idea_outcome_ref,)}
-
-
-def test_autonomous_checkpoint_skip_basis_matches_ae_source_outcome_contract():
-    request = _request()
-    idea_outcome_ref = "idea_outcome_48e40766007b43a381dacbaf1d906a92"
-    request.context_pack["accepted_idea_set_binding"] = {
-        "outcome_ref": idea_outcome_ref
-    }
-    request = replace(
-        request,
-        context_pack_hash=canonical_hash(request.context_pack),
-    )
-    variants = _reasoning_autonomous_checkpoint_schema(request)[
-        "properties"
-    ]["autonomous_scope"]["anyOf"]
-    new_variant = next(
-        item for item in variants if item["properties"]["mode"]["const"] == "new"
-    )
-    assert "typed_skip_basis_refs_by_stage" not in new_variant["properties"]
-    assert new_variant["properties"]["entry_stage"]["enum"] == [
-        "idea", "plan", "reasoning"
-    ]
-
-    from test_public_reasoning_autonomous_checkpoint import _checkpoint
-
-    checkpoint = _checkpoint(
-        type(
-            "Request",
-            (),
-            {
-                "request_ref": request.stage_request_ref,
-                "context_pack": request.context_pack,
-                "cycle_ref": request.cycle_ref,
-                "epoch": request.foreground_epoch,
-                "accepted_question": type(
-                    "Question", (), {
-                        "question_ref": request.question_ref,
-                        "quest_ref": request.quest_ref,
-                    }
-                )(),
-            },
-        )(),
-        question_title="A literature-informed follow-up",
-    )
-    outcome_ref = str(checkpoint["scientific_outcome"]["outcome_ref"])
-    checkpoint["autonomous_scope"]["entry_stage"] = "plan"
-    checkpoint["autonomous_scope"]["typed_skip_basis_refs_by_stage"] = {
-        "idea": [outcome_ref]
-    }
-    provider_outcome = checkpoint["scientific_outcome"]
-    provider_checkpoint = {
-        "schema_ref": checkpoint["schema_ref"],
-        "scientific_outcome": {
-            "outcome_ref": outcome_ref,
-            "disposition": provider_outcome["disposition"],
-            "claim": provider_outcome["claim"],
-            "evidence": provider_outcome["evidence"],
-            "missing_evidence": provider_outcome["missing_evidence"],
-            "uncertainty_basis": provider_outcome["uncertainty_basis"],
-            "support_scope": provider_outcome["support_scope"],
-            "limitations": provider_outcome["limitations"],
-            "causal_interpretation": {
-                "attribution_basis_refs": provider_outcome["causal_interpretation"]["attribution_basis_refs"],
-                "statement": provider_outcome["causal_interpretation"]["statement"],
-                "confounders": provider_outcome["causal_interpretation"]["confounders"],
-            },
-            "research_synthesis": {
-                "cycle": {"impact": provider_outcome["research_synthesis"]["cycle"]["impact"]},
-                "current_question": {"progress": provider_outcome["research_synthesis"]["current_question"]["progress"]},
-                "parent_questions": provider_outcome["research_synthesis"]["parent_questions"],
-                "quest": {"impact": provider_outcome["research_synthesis"]["quest"]["impact"]},
-            },
-            "notes": "",
-        },
-        "autonomous_scope": {
-            "mode": "new",
-            "question_blueprint": checkpoint["autonomous_scope"]["question_blueprint"],
-            "entry_stage": "plan",
-        },
-    }
-    Draft202012Validator(_reasoning_autonomous_checkpoint_schema(request)).validate(
-        provider_checkpoint
-    )
-    assembled = assemble_reasoning_authoritative_metadata(
-        provider_checkpoint,
-        frozen_research_context=request.context_pack["research_context"],
-        stage_run_request_ref=request.stage_request_ref,
-        foreground_epoch=request.foreground_epoch,
-    )
-    assert assembled["autonomous_scope"]["typed_skip_basis_refs_by_stage"] == {
-        "idea": [outcome_ref]
-    }
-    validate_reasoning_skill_draft(
-        request,
-        ReasoningSkillDraft(
-            draft=assembled,
-            primary_session_ref="native:reasoning",
-            adapter_kind="test",
-        ),
-    )
-    for bad_ref in (
-        "stage_commit_7cc9912b75374e7f9d24b788e0a1a24e",
-        idea_outcome_ref,
-    ):
-        invalid = deepcopy(checkpoint)
-        invalid["autonomous_scope"]["typed_skip_basis_refs_by_stage"]["idea"] = [
-            bad_ref
-        ]
-        with pytest.raises(
-            RecoverableReasoningSkillCandidateError,
-            match="autonomous_question_skip_basis_invalid",
-        ):
-            validate_reasoning_skill_draft(
-                request,
-                ReasoningSkillDraft(
-                    draft=invalid,
-                    primary_session_ref="native:reasoning",
-                    adapter_kind="test",
-                ),
-            )
 
 
 def test_reasoning_stage_worker_dispatches_continue_after_reasoning_rejection():

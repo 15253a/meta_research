@@ -48,17 +48,27 @@ def test_report_preparation_is_pure_and_acceptance_keeps_fresh_write_guard(
 
     monkeypatch.setattr(graph_owner, 'query_bundle_report_contract', contract_in_snapshot)
     original_write = database.write
+    original_fenced_write = database.fenced_write
     writes = []
 
     @contextmanager
-    def write_after_read_cut():
+    def write_after_read_cut(*args, **kwargs):
         assert database._read_cut.get() is None
         assert database._read_cache.get() is None
         writes.append(True)
-        with original_write() as connection:
+        with original_write(*args, **kwargs) as connection:
+            yield connection
+
+    @contextmanager
+    def fenced_write_after_read_cut(*args, **kwargs):
+        assert database._read_cut.get() is None
+        assert database._read_cache.get() is None
+        writes.append(True)
+        with original_fenced_write(*args, **kwargs) as connection:
             yield connection
 
     monkeypatch.setattr(database, 'write', write_after_read_cut)
+    monkeypatch.setattr(database, 'fenced_write', fenced_write_after_read_cut)
     candidate = owner.build_bundle_report_candidate(disposition='realized', **values)
     assert candidate == expected
     assert not writes and cuts

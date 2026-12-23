@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from meta_research.baseline_identity import resolve_baseline_method_identity
 from meta_research.formal_entities import (
-    _resolve_declared_variants, _variant_declaration, root_work_items,
+    _declared_method_content_conflict, _resolve_declared_variants, _variant_declaration, root_work_items,
 )
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.owners.research_graph import _get_or_create_target_measurement_identity
@@ -38,6 +38,18 @@ NEW_METHOD_FORWARD = {
     },
 }
 NEW_RECIPE = {"group_by": ["device_id", "month"], "missing_time_policy": "own-group"}
+NEW_METHOD_DESCRIPTION = "Check device/time group coverage without causal claims"
+NEW_METHOD_BASELINE = {
+    "key": NEW_METHOD_FORWARD["method_key"],
+    "version": NEW_METHOD_FORWARD["method_version"],
+    "description": NEW_METHOD_DESCRIPTION,
+}
+NEW_METHOD_REGISTERED_FORWARD = {
+    "method_key": NEW_METHOD_FORWARD["method_key"],
+    "method_version": NEW_METHOD_FORWARD["method_version"],
+    "method_contract": {"description": NEW_METHOD_DESCRIPTION},
+}
+CONFLICTING_DESCRIPTION = "Causal effect estimates and interval bounds"
 
 
 def _register_method(connection, forward, recipe, accepted_at=1.0):
@@ -67,12 +79,17 @@ def test_non_primary_run_can_use_a_variant_of_another_baseline(tmp_path):
                 {"seed": 7})
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        document["formal_runs"] = [
-            {"run_key": "primary-work", "evaluations": [{"attempt_key": "main", "metrics": metrics}]},
+        primary = document["runs"][0]
+        metrics = primary["evaluations"][0]["metrics"]
+        document["runs"] = [
+            {
+                "run_key": "primary-work",
+                "artifact_paths": primary.get("artifact_paths", ["logs/train.log"]),
+                "checkpoint_paths": primary.get("checkpoint_paths", []),
+                "evaluations": [{"status": "executed", "metrics": metrics}],
+            },
             {"run_key": "partner-work", "variant_ref": other_variant, "evaluations": []},
         ]
-        document["metrics"] = {}
         path.write_text(canonical_json(document))
 
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
@@ -93,15 +110,22 @@ def test_run_can_declare_a_new_method_at_completion(tmp_path):
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        document["formal_runs"] = [
-            {"run_key": "primary-work", "evaluations": [{"attempt_key": "main", "metrics": metrics}]},
-            {"run_key": "audit-work",
-             "baseline_forward_contract": NEW_METHOD_FORWARD,
-             "variant_recipe": NEW_RECIPE,
-             "evaluations": []},
+        primary = document["runs"][0]
+        metrics = primary["evaluations"][0]["metrics"]
+        document["runs"] = [
+            {
+                "run_key": "primary-work",
+                "artifact_paths": primary.get("artifact_paths", ["logs/train.log"]),
+                "checkpoint_paths": primary.get("checkpoint_paths", []),
+                "evaluations": [{"status": "executed", "metrics": metrics}],
+            },
+            {
+                "run_key": "audit-work",
+                "baseline": NEW_METHOD_BASELINE,
+                "variant": NEW_RECIPE,
+                "evaluations": [],
+            },
         ]
-        document["metrics"] = {}
         path.write_text(canonical_json(document))
 
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
@@ -139,14 +163,18 @@ def test_primary_run_may_declare_its_actual_variant_and_get_paired_evaluation(tm
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        document["formal_runs"] = [
-            {"run_key": "actual-primary",
-             "baseline_forward_contract": NEW_METHOD_FORWARD,
-             "variant_recipe": NEW_RECIPE,
-             "evaluations": [{"attempt_key": "main", "metrics": metrics}]},
+        primary = document["runs"][0]
+        metrics = primary["evaluations"][0]["metrics"]
+        document["runs"] = [
+            {
+                "run_key": "actual-primary",
+                "baseline": NEW_METHOD_BASELINE,
+                "variant": NEW_RECIPE,
+                "artifact_paths": primary.get("artifact_paths", ["logs/train.log"]),
+                "checkpoint_paths": primary.get("checkpoint_paths", []),
+                "evaluations": [{"status": "executed", "metrics": metrics}],
+            },
         ]
-        document["metrics"] = {}
         path.write_text(canonical_json(document))
 
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
@@ -183,20 +211,19 @@ def test_declaration_conflicts_with_explicit_variant_or_reused_run():
         payload={"measurement_ref": "m", "variant_run_ref": "run-primary",
                  "evaluation_attempt_ref": "attempt-primary", "metric_result_ref": "metric-primary"},
         identities={"variant_ref": "variant-1", "evaluation_ref": "evaluation-1"},
-        result_document={"metrics": {"quality": 1.0},
-                         "formal_runs": [run]},
+        result_document={"runs": [run]},
     )
     with pytest.raises(TargetContentIssue, match="target_formal_variant_declaration_invalid") as explicit_variant:
-        resolve({"run_key": "primary", "baseline_forward_contract": NEW_METHOD_FORWARD,
-                 "variant_recipe": NEW_RECIPE,
+        resolve({"run_key": "primary", "baseline": NEW_METHOD_BASELINE,
+                 "variant": NEW_RECIPE,
                  "variant_ref": "variant-1",
-                 "evaluations": [{"attempt_key": "a", "metrics": {"quality": 1.0}}]})
-    assert "$.formal_runs[0]" in explicit_variant.value.feedback
+                 "evaluations": [{"metrics": {"quality": 1.0}}]})
+    assert "runs[0]" in explicit_variant.value.feedback
     with pytest.raises(TargetContentIssue, match="target_formal_variant_declaration_invalid") as reused_run:
-        resolve({"run_key": "primary", "baseline_forward_contract": NEW_METHOD_FORWARD,
-                 "variant_recipe": NEW_RECIPE, "variant_run_ref": "run-existing",
+        resolve({"run_key": "primary", "baseline": NEW_METHOD_BASELINE,
+                 "variant": NEW_RECIPE, "variant_run_ref": "run-existing",
                  "evaluations": []})
-    assert "$.formal_runs[0]" in reused_run.value.feedback
+    assert "runs[0]" in reused_run.value.feedback
 
 
 def test_variant_declaration_path_tracks_formal_runs_index_across_multiple_evaluations():
@@ -204,47 +231,49 @@ def test_variant_declaration_path_tracks_formal_runs_index_across_multiple_evalu
                "evaluation_attempt_ref": "attempt-primary", "metric_result_ref": "metric-primary"}
     identities = {"variant_ref": "variant-1", "evaluation_ref": "evaluation-1"}
     multi_eval_doc = {
-        "metrics": {},
-        "formal_runs": [
+        "runs": [
             {"run_key": "primary", "evaluations": [
-                {"attempt_key": "eval-1", "metrics": {"quality": 1.0}},
-                {"attempt_key": "eval-2", "metrics": {"quality": 0.9}},
+                {"metrics": {"quality": 1.0}},
+                {"metrics": {"quality": 0.9}},
             ]},
             {"run_key": "audit-work",
-             "baseline_forward_contract": NEW_METHOD_FORWARD,
+             "baseline": NEW_METHOD_BASELINE,
+             "variant": "not-an-object",
              "evaluations": []},
         ],
     }
     with pytest.raises(TargetContentIssue, match="target_formal_variant_declaration_invalid") as expanded:
         root_work_items(payload=payload, identities=identities, result_document=multi_eval_doc)
-    assert "$.formal_runs[1]" in expanded.value.feedback
-    assert "$.formal_runs[2]" not in expanded.value.feedback
+    assert "runs[1]" in expanded.value.feedback
+    assert "runs[2]" not in expanded.value.feedback
 
     reordered_doc = {
-        "metrics": {},
-        "formal_runs": [
+        "runs": [
             {"run_key": "unassessed-first",
-             "baseline_forward_contract": NEW_METHOD_FORWARD,
+             "baseline": NEW_METHOD_BASELINE,
+             "variant": "not-an-object",
              "evaluations": []},
             {"run_key": "measured-second", "evaluations": [
-                {"attempt_key": "eval-1", "metrics": {"quality": 1.0}},
+                {"metrics": {"quality": 1.0}},
             ]},
         ],
     }
     with pytest.raises(TargetContentIssue, match="target_formal_variant_declaration_invalid") as reordered:
         root_work_items(payload=payload, identities=identities, result_document=reordered_doc)
-    assert "$.formal_runs[0]" in reordered.value.feedback
-    assert "$.formal_runs[1]" not in reordered.value.feedback
+    assert "runs[0]" in reordered.value.feedback
+    assert "runs[1]" not in reordered.value.feedback
 
 
 def test_declaration_requires_both_contract_and_recipe():
-    assert _variant_declaration({"run_key": "a"}) is None
-    with pytest.raises(TargetContentIssue, match="target_formal_variant_declaration_invalid") as missing_recipe:
-        _variant_declaration({"run_key": "a", "variant_recipe": NEW_RECIPE})
-    assert "baseline_forward_contract and variant_recipe" in missing_recipe.value.feedback
+    anchor = _variant_declaration({"run_key": "a"})
+    assert anchor is not None
+    assert anchor["forward"]["method_key"] == "target-anchor:target:a"
+    assert anchor["recipe"] == {"default": True}
     with pytest.raises(TargetContentIssue, match="target_formal_variant_declaration_invalid"):
-        _variant_declaration({"run_key": "a", "baseline_forward_contract": NEW_METHOD_FORWARD,
-                              "variant_recipe": {}})
+        _variant_declaration({"run_key": "a", "baseline": {}})
+    with pytest.raises(TargetContentIssue, match="target_formal_variant_declaration_invalid"):
+        _variant_declaration({"run_key": "a", "baseline": NEW_METHOD_BASELINE,
+                              "variant": "not-an-object"})
 
 
 def test_malformed_variant_declaration_returns_revision_feedback(tmp_path: Path):
@@ -254,15 +283,20 @@ def test_malformed_variant_declaration_returns_revision_feedback(tmp_path: Path)
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        document["formal_runs"] = [
-            {"run_key": "primary", "evaluations": [
-                {"attempt_key": "main", "metrics": metrics}]},
+        primary = document["runs"][0]
+        metrics = primary["evaluations"][0]["metrics"]
+        document["runs"] = [
+            {
+                "run_key": "primary",
+                "artifact_paths": primary.get("artifact_paths", ["logs/train.log"]),
+                "checkpoint_paths": primary.get("checkpoint_paths", []),
+                "evaluations": [{"status": "executed", "metrics": metrics}],
+            },
             {"run_key": "audit-work",
-             "baseline_forward_contract": NEW_METHOD_FORWARD,
+             "baseline": NEW_METHOD_BASELINE,
+             "variant": "not-an-object",
              "evaluations": []},
         ]
-        document["metrics"] = {}
         path.write_text(canonical_json(document))
 
         finalizer = TargetRunFinalizer(
@@ -274,11 +308,9 @@ def test_malformed_variant_declaration_returns_revision_feedback(tmp_path: Path)
         )
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
         assert rejected.status == "revision_required"
-        assert rejected.pending_code == "target_formal_variant_declaration_invalid"
-        assert rejected.rejection_issuer == "research_graph"
-        assert "$.formal_runs[1]" in rejected.rejection_feedback
-        assert "audit-work" in rejected.rejection_feedback
-        assert "variant_recipe" in rejected.rejection_feedback
+        assert rejected.pending_code == "input.invalid"
+        assert rejected.rejection_issuer == "research_memory"
+        assert "runs[1].variant" in rejected.rejection_feedback
         with runtime._database.read() as connection:
             assert connection.execute(
                 text("SELECT COUNT(*) FROM rg_target_root_measurements")
@@ -296,18 +328,23 @@ CONFLICTING_CONTRACT = {
 }
 
 
-def _declared_run(document, metrics, *, contract):
+def _declared_run(document, metrics, *, description):
     """Declare one extra named method run beside the authority's primary work."""
-    primary = next(run for run in document["formal_runs"]
+    primary = next(run for run in document["runs"]
                    if run["run_key"] == "primary")
-    primary = {**primary, "evaluations": [{"attempt_key": "main", "metrics": metrics}]}
-    document["formal_runs"] = [
+    primary = {**primary, "evaluations": [{"status": "executed", "metrics": metrics}]}
+    baseline = {
+        "key": NEW_METHOD_FORWARD["method_key"],
+        "version": NEW_METHOD_FORWARD["method_version"],
+    }
+    if description is not None:
+        baseline["description"] = description
+    document["runs"] = [
         primary,
         {"run_key": "audit-work",
-         "baseline_forward_contract": {**NEW_METHOD_FORWARD, "method_contract": contract},
-         "variant_recipe": NEW_RECIPE, "evaluations": []},
+         "baseline": baseline,
+         "variant": NEW_RECIPE, "evaluations": []},
     ]
-    document["metrics"] = {}
 
 
 def test_declared_method_content_conflict_becomes_revision_required_after_rm(
@@ -320,11 +357,11 @@ def test_declared_method_content_conflict_becomes_revision_required_after_rm(
     try:
         with runtime._database.write() as connection:
             registered_baseline, _variant = _register_method(
-                connection, NEW_METHOD_FORWARD, NEW_RECIPE)
+                connection, NEW_METHOD_REGISTERED_FORWARD, NEW_RECIPE)
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        _declared_run(document, metrics, contract=CONFLICTING_CONTRACT)
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        _declared_run(document, metrics, description=CONFLICTING_DESCRIPTION)
         path.write_text(canonical_json(document))
 
         finalizer = TargetRunFinalizer(
@@ -344,11 +381,11 @@ def test_declared_method_content_conflict_becomes_revision_required_after_rm(
         # The signed feedback itself carries the declared identity: the Owner
         # rejection records only this text, never the exception details.
         assert "audit-work" in rejected.rejection_feedback
-        assert "$.formal_runs[1]" in rejected.rejection_feedback
+        assert "runs[1]" in rejected.rejection_feedback
         assert "device_time_distribution_audit" in rejected.rejection_feedback
         assert "method_version '1'" in rejected.rejection_feedback
-        assert canonical_hash(NEW_METHOD_FORWARD["method_contract"]) in rejected.rejection_feedback
-        assert canonical_hash(CONFLICTING_CONTRACT) in rejected.rejection_feedback
+        assert canonical_hash(NEW_METHOD_REGISTERED_FORWARD["method_contract"]) in rejected.rejection_feedback
+        assert canonical_hash({"description": CONFLICTING_DESCRIPTION}) in rejected.rejection_feedback
         assert memory.query(rejected.manifest_ref) is not None
         completion = lifecycle.query_completion(handle.target_ref)
         assert completion is not None and completion.generation == 1
@@ -371,8 +408,7 @@ def test_declared_method_content_conflict_becomes_revision_required_after_rm(
 
         # The corrected successor reuses the same registered Baseline.
         corrected = json.loads(path.read_text())
-        corrected["formal_runs"][1]["baseline_forward_contract"]["method_contract"] = (
-            NEW_METHOD_FORWARD["method_contract"])
+        corrected["runs"][1]["baseline"]["description"] = NEW_METHOD_DESCRIPTION
         path.write_text(canonical_json(corrected))
         successor_evidence = _replace_completion_evidence(
             workspace, evidence,
@@ -411,14 +447,14 @@ def test_only_revisable_declaration_faults_are_target_content_issues(tmp_path):
         _root_finalizer_fixture(tmp_path)
     )
     items = [{"run_key": "audit-work", "reuse_variant_run": False, "variant_ref": None}]
-    document = {"formal_runs": [
+    document = {"runs": [
         {"run_key": "audit-work",
-         "baseline_forward_contract": {**NEW_METHOD_FORWARD, "method_contract": CONFLICTING_CONTRACT},
-         "variant_recipe": NEW_RECIPE, "evaluations": []},
+         "baseline": {**NEW_METHOD_BASELINE, "description": CONFLICTING_DESCRIPTION},
+         "variant": NEW_RECIPE, "evaluations": []},
     ]}
     try:
         with runtime._database.write() as connection:
-            _register_method(connection, NEW_METHOD_FORWARD, NEW_RECIPE)
+            _register_method(connection, NEW_METHOD_REGISTERED_FORWARD, NEW_RECIPE)
             with pytest.raises(OwnerConflict) as caught:
                 _resolve_declared_variants(
                     connection, items=items, result_document=document,
@@ -428,10 +464,10 @@ def test_only_revisable_declaration_faults_are_target_content_issues(tmp_path):
         assert not isinstance(caught.value, TargetContentIssue)
         assert caught.value.code == "baseline_method_version_content_conflict"
 
-        envelope_fault = {"formal_runs": [
+        envelope_fault = {"runs": [
             {"run_key": "audit-work",
-             "baseline_forward_contract": {**NEW_METHOD_FORWARD, "execution_binding": "x"},
-             "variant_recipe": NEW_RECIPE, "evaluations": []},
+             "baseline": {**NEW_METHOD_BASELINE, "execution_binding": "x"},
+             "variant": NEW_RECIPE, "evaluations": []},
         ]}
         with runtime._database.write() as connection:
             with pytest.raises(TargetContentIssue) as caught:
@@ -440,8 +476,8 @@ def test_only_revisable_declaration_faults_are_target_content_issues(tmp_path):
                     root={"target_ref": handle.target_ref}, accepted_at=2.0,
                     verify_only=False,
                 )
-        assert caught.value.code == "baseline_method_envelope_invalid"
-        assert "execution_binding" in caught.value.feedback
+        assert caught.value.code == "target_formal_variant_declaration_invalid"
+        assert "baseline_method_envelope_invalid" in caught.value.feedback
     finally:
         runtime.close()
 
@@ -452,14 +488,14 @@ def test_tampered_registry_hash_stays_owner_conflict_on_the_live_path(tmp_path):
         _root_finalizer_fixture(tmp_path)
     )
     items = [{"run_key": "audit-work", "reuse_variant_run": False, "variant_ref": None}]
-    document = {"formal_runs": [
+    document = {"runs": [
         {"run_key": "audit-work",
-         "baseline_forward_contract": {**NEW_METHOD_FORWARD, "method_contract": CONFLICTING_CONTRACT},
-         "variant_recipe": NEW_RECIPE, "evaluations": []},
+         "baseline": {**NEW_METHOD_BASELINE, "description": CONFLICTING_DESCRIPTION},
+         "variant": NEW_RECIPE, "evaluations": []},
     ]}
     try:
         with runtime._database.write() as connection:
-            _register_method(connection, NEW_METHOD_FORWARD, NEW_RECIPE)
+            _register_method(connection, NEW_METHOD_REGISTERED_FORWARD, NEW_RECIPE)
             connection.execute(text(
                 "UPDATE rg_baseline_method_versions SET method_contract_hash = :hash "
                 "WHERE method_key = :key"), {
@@ -478,48 +514,53 @@ def test_tampered_registry_hash_stays_owner_conflict_on_the_live_path(tmp_path):
 
 
 def test_baseline_ref_only_declaration_names_its_registered_method(tmp_path):
-    """A reference-only declaration reports the referenced method's exact identity."""
+    """A reference-only declaration resolves cleanly and conflict helper reports its registered identity."""
     runtime, _lifecycle, _memory, _authority, handle, _workspace, _evidence = (
         _root_finalizer_fixture(tmp_path)
     )
     items = [{"run_key": "audit-work", "reuse_variant_run": False, "variant_ref": None}]
-    document = {"formal_runs": [
-        {"run_key": "audit-work",
-         "baseline_forward_contract": {"baseline_ref": None,
-                                       "method_contract": CONFLICTING_CONTRACT},
-         "variant_recipe": NEW_RECIPE, "evaluations": []},
-    ]}
     try:
         with runtime._database.write() as connection:
-            baseline_ref, _variant = _register_method(connection, NEW_METHOD_FORWARD, NEW_RECIPE)
-            document["formal_runs"][0]["baseline_forward_contract"]["baseline_ref"] = baseline_ref
-            with pytest.raises(TargetContentIssue) as caught:
-                _resolve_declared_variants(
-                    connection, items=items, result_document=document,
-                    root={"target_ref": handle.target_ref}, accepted_at=1.0,
-                    verify_only=False,
-                )
-        assert caught.value.code == "baseline_method_version_content_conflict"
-        assert baseline_ref in caught.value.feedback
-        assert "method_key 'device_time_distribution_audit'" in caught.value.feedback
-        assert "method_version '1'" in caught.value.feedback
-        assert canonical_hash(NEW_METHOD_FORWARD["method_contract"]) in caught.value.feedback
-        assert canonical_hash(CONFLICTING_CONTRACT) in caught.value.feedback
+            baseline_ref, registered_variant = _register_method(connection, NEW_METHOD_FORWARD, NEW_RECIPE)
+            document = {"runs": [
+                {"run_key": "audit-work",
+                 "baseline": {"baseline_ref": baseline_ref},
+                 "variant": NEW_RECIPE, "evaluations": []},
+            ]}
+            _resolve_declared_variants(
+                connection, items=items, result_document=document,
+                root={"target_ref": handle.target_ref}, accepted_at=1.0,
+                verify_only=False,
+            )
+            assert items[0]["variant_ref"] == registered_variant
+            issue = _declared_method_content_conflict(
+                connection,
+                run_key="audit-work",
+                forward={"baseline_ref": baseline_ref, "method_contract": CONFLICTING_CONTRACT},
+                error=OwnerConflict("baseline_method_version_content_conflict"),
+                selector="runs[0]",
+            )
+        assert isinstance(issue, TargetContentIssue)
+        assert issue.code == "baseline_method_version_content_conflict"
+        assert baseline_ref in issue.feedback
+        assert "method_key 'device_time_distribution_audit'" in issue.feedback
+        assert "method_version '1'" in issue.feedback
+        assert canonical_hash(NEW_METHOD_FORWARD["method_contract"]) in issue.feedback
+        assert canonical_hash(CONFLICTING_CONTRACT) in issue.feedback
     finally:
         runtime.close()
 
 
 def test_missing_method_contract_is_a_durable_root_correction(tmp_path):
-    """A malformed method envelope is rejected and can be corrected in place."""
+    """A new named baseline missing description is rejected at RG and can be corrected in place."""
     runtime, lifecycle, memory, _authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        _declared_run(document, metrics, contract=None)
-        document["formal_runs"][1]["baseline_forward_contract"].pop("method_contract")
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        _declared_run(document, metrics, description=None)
         path.write_text(canonical_json(document))
 
         finalizer = TargetRunFinalizer(
@@ -545,8 +586,7 @@ def test_missing_method_contract_is_a_durable_root_correction(tmp_path):
             ).scalar_one() == 0
 
         corrected = json.loads(path.read_text())
-        corrected["formal_runs"][1]["baseline_forward_contract"]["method_contract"] = (
-            NEW_METHOD_FORWARD["method_contract"])
+        corrected["runs"][1]["baseline"]["description"] = NEW_METHOD_DESCRIPTION
         path.write_text(canonical_json(corrected))
         successor_evidence = _replace_completion_evidence(
             workspace, evidence,

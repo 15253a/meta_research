@@ -94,10 +94,10 @@ def _two_independent_target_runtime(tmp_path: Path):
 
     class _TwoTargetBundleSkill(_CurrentBindingBundleSkill):
         def _target_plan(self, request):
-            briefs = request.plan_document["experiment_briefs"]
-            first_key = briefs[0]["experiment_key"]
+            briefs = request.plan_document["work_briefs"]
+            first_key = briefs[0]["key"]
             cells = {
-                brief["experiment_key"]: (f"cell-a:{brief['experiment_key']}", f"cell-b:{brief['experiment_key']}")
+                brief["key"]: (f"cell-a:{brief['key']}", f"cell-b:{brief['key']}")
                 for brief in briefs
             }
             plan = _formal_target_plan(
@@ -105,7 +105,7 @@ def _two_independent_target_runtime(tmp_path: Path):
                 cells_by_experiment=cells,
                 candidates=(
                     ("target-alpha", first_key, cells[first_key][0], (), "normal"),
-                    ("target-beta", first_key, cells[first_key][1], (), "normal"),
+                    ("target-beta", first_key, cells[first_key][1], ("target-alpha",), "normal"),
                 ),
             )
             for spec in plan["initial_strategy_update"]["candidates"]:
@@ -227,6 +227,15 @@ def _admit_target_in_graph(runtime, *, graph, target, dispatch, key_prefix: str)
     memory = SQLiteTargetRootCompletionMemoryAuthority(
         runtime._database, feed, runtime.owners.research_memory, lifecycle
     )
+    if handle.accepted_input_target_commit_refs or handle.accepted_input_asset_proofs:
+        TargetRunFinalizer(
+            lifecycle=lifecycle,
+            memory=memory,
+            workspace_resolver=runtime.target_run_authorities.agent_runtime,
+            evidence_reader=_EvidenceReader(None),
+            measurement_authority=rg,
+            graph_authority=rg,
+        ).materialize_inputs(handle=handle)
     authority = rg.query_target_measurement_domain_authority(target.target_ref)
     assert authority is not None
     return lifecycle, memory, authority, handle, workspace_ref, workspace
@@ -252,11 +261,11 @@ def test_failed_evaluation_and_run_only_commit_and_transition_parity(
             for item in _completion_handoff(workspace, evidence).artifacts
             if item.role == "checkpoint"
         ]
-        document["metrics"] = {}
-        document["formal_runs"] = [
+        document["runs"] = [
             {
                 "run_key": "primary",
                 "status": "executed",
+                "summary": "fixture-primary-run",
                 "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": checkpoints,
                 "evaluations": (
@@ -264,7 +273,6 @@ def test_failed_evaluation_and_run_only_commit_and_transition_parity(
                     if mode == "run_only"
                     else [
                         {
-                            "attempt_key": "eval-failed",
                             "status": "failed",
                             "metrics": {},
                             "artifact_paths": [],
@@ -351,16 +359,15 @@ def test_qualitative_evaluation_projects_summary_verdict_without_new_tables(
             for item in _completion_handoff(workspace, evidence).artifacts
             if item.role == "checkpoint"
         ]
-        document["metrics"] = {}
-        document["formal_runs"] = [
+        document["runs"] = [
             {
                 "run_key": "primary",
                 "status": "executed",
+                "summary": "fixture-primary-run",
                 "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": checkpoints,
                 "evaluations": [
                     {
-                        "attempt_key": "qual-check",
                         "status": "executed",
                         "metrics": {},
                         "artifact_paths": [],
@@ -376,10 +383,10 @@ def test_qualitative_evaluation_projects_summary_verdict_without_new_tables(
         assert rejected.pending_code == "target_root_commit_domain_invalid"
         assert "summary" in (rejected.rejection_feedback or "")
 
-        document["formal_runs"][0]["evaluations"][0]["summary"] = (
+        document["runs"][0]["evaluations"][0]["summary"] = (
             "Qualitative check confirms clean convergence and stable logs."
         )
-        document["formal_runs"][0]["evaluations"][0]["verdict"] = "supported"
+        document["runs"][0]["evaluations"][0]["verdict"] = "supported"
         path.write_text(canonical_json(document), encoding="utf-8")
 
         successor_evidence = _replace_completion_evidence(
@@ -431,6 +438,8 @@ def test_qualitative_evaluation_projects_summary_verdict_without_new_tables(
 
 
 def test_a3_formal_runs_null_skipped_run_key_and_singular_evaluation_guard() -> None:
+    from meta_research.target_execution_contract import validate_target_result_draft_core
+
     with pytest.raises(TargetContentIssue, match="target_formal_work_inventory_invalid"):
         root_work_items(
             payload={
@@ -440,10 +449,10 @@ def test_a3_formal_runs_null_skipped_run_key_and_singular_evaluation_guard() -> 
                 "metric_result_ref": "metric-1",
             },
             identities={"variant_ref": "var-1", "evaluation_ref": "eval-1"},
-            result_document={"formal_runs": None, "metrics": {"effect": 1.0}},
+            result_document={"runs": None, "notes": "null runs"},
         )
-    assert _unassessed_inventory({"formal_runs": None}) is None
-    assert resolve_local_inputs({"formal_runs": None}, [], {"run_key": "r1"}) == ([], [])
+    assert _unassessed_inventory({"runs": None}) is None
+    assert resolve_local_inputs({"runs": None}, [], {"run_key": "r1"}) == ([], [])
 
     entries = [
         {
@@ -458,8 +467,8 @@ def test_a3_formal_runs_null_skipped_run_key_and_singular_evaluation_guard() -> 
     implementation_binding(entries, declared_runs=None, run_key="r1")
 
     dup_doc = {
-        "metrics": {},
-        "formal_runs": [
+        "notes": "skipped and active run with shared run_key",
+        "runs": [
             {"run_key": "shared", "status": "cancelled", "variant_ref": "var-skipped"},
             {
                 "run_key": "shared",
@@ -471,26 +480,26 @@ def test_a3_formal_runs_null_skipped_run_key_and_singular_evaluation_guard() -> 
     }
     work = _declared_work(dup_doc)
     assert len(work) == 1 and work[0][0]["status"] == "executed"
-    assert not has_variant_declaration(dup_doc, "shared")
-    assert resolve_local_inputs(dup_doc, [], dup_doc["formal_runs"][1]) == ([], [])
+    assert has_variant_declaration(dup_doc, "shared")
+    assert resolve_local_inputs(dup_doc, [], dup_doc["runs"][1]) == ([], [])
     with pytest.raises(TargetContentIssue) as mismatch:
         implementation_binding(
             entries,
             asserted_revision="wrong-rev",
-            declared_runs=dup_doc["formal_runs"],
+            declared_runs=dup_doc["runs"],
             run_key="shared",
         )
-    assert "$.formal_runs[1].implementation_revision_ref" in mismatch.value.feedback
+    assert "$.runs[1].implementation_revision_ref" in mismatch.value.feedback
 
     typo_doc = {
-        "metrics": {},
-        "formal_runs": [{"run_key": "r1", "evaluation": {"attempt_key": "a1", "metrics": {"m": 1}}}],
+        "notes": "singular evaluation typo",
+        "runs": [{"run_key": "r1", "evaluation": {"metrics": {"m": 1}}}],
     }
+    typo_check = validate_target_result_draft_core(typo_doc)
+    assert any(issue.path == "runs[0].evaluation" for issue in typo_check.issues)
     with pytest.raises(TargetContentIssue, match="target_formal_work_inventory_invalid") as typo_err:
-        _declared_work(typo_doc)
-    assert "singular key" in typo_err.value.feedback
-    with pytest.raises(TargetContentIssue, match="target_formal_work_inventory_invalid"):
         _unassessed_inventory(typo_doc)
+    assert "singular key" in typo_err.value.feedback
 
 
 def test_a3_wrong_quest_variant_raises_target_content_issue_in_finalizer(tmp_path: Path) -> None:
@@ -530,7 +539,8 @@ def test_a3_wrong_quest_variant_raises_target_content_issue_in_finalizer(tmp_pat
 
         result_path = ws_b / "outputs/result.json"
         doc = json.loads(result_path.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["variant_ref"] = foreign_variant
+        doc.pop("baseline", None)
+        doc["runs"][0]["variant_ref"] = foreign_variant
         result_path.write_text(canonical_json(doc), encoding="utf-8")
 
         rejected = _make_finalizer(rt_b, lc_b, mem_b, ev_b).finalize(handle=handle_b, evidence=ev_b)
@@ -558,32 +568,24 @@ def _run_two_target_reuse_scenario(tmp_path: Path):
     (ws_a / "outputs" / "final.ckpt").write_bytes(b"ckpt-a")
     metrics = {k: 2.5 for k in auth_a.measurement_contract.protocol_version.required_metric_keys}
     doc_a = {
-        "metrics": metrics,
-        "schema_ref": auth_a.measurement_contract.result_schema_ref,
-        "baseline_forward_contract": {
-            "method_key": "test/accepted-baseline-prediction",
-            "method_version": "1",
-            "method_contract": {
-                "schema_ref": "test/baseline-forward/v1",
-                "input_role": "accepted baseline",
-                "output_role": "frozen prediction",
-            },
+        "baseline": {
+            "key": "test/accepted-baseline-prediction",
+            "version": "1",
+            "description": "accepted baseline -> frozen prediction",
         },
-        "variant_recipe": {
-            "schema_ref": "test/variant-recipe/v1",
-            "semantic_delta": "fixture-primary-run",
-        },
-        "formal_runs": [
+        "notes": "Target A completed primary run.",
+        "runs": [
             {
                 "run_key": "run-a",
+                "summary": "fixture-primary-run",
                 "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": ["outputs/final.ckpt"],
-                "evaluations": [{"attempt_key": "eval-a", "metrics": metrics, "artifact_paths": []}],
+                "evaluations": [{"metrics": metrics, "artifact_paths": []}],
             }
         ],
         "retained_artifacts": [
-            {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
-            {"role": "log", "relative_path": "logs/train.log"},
+            {"role": "checkpoint", "path": "outputs/final.ckpt"},
+            {"role": "log", "path": "logs/train.log"},
         ],
     }
     (ws_a / "outputs/result.json").write_text(canonical_json(doc_a), encoding="utf-8")
@@ -651,12 +653,11 @@ def _run_two_target_reuse_scenario(tmp_path: Path):
     (ws_b / "implementation" / "train.py").write_text("print('b')\n", encoding="utf-8")
     (ws_b / "outputs").mkdir()
     doc_b = {
-        "metrics": metrics,
-        "schema_ref": auth_b.measurement_contract.result_schema_ref,
-        "formal_runs": [
+        "notes": "Target B reused Target A's evaluation.",
+        "runs": [
             {
                 "run_key": "reused-primary",
-                "evaluations": [{"attempt_key": "reused-eval", "evaluation_attempt_ref": attempt_a}],
+                "evaluations": [{"evaluation_attempt_ref": attempt_a}],
             }
         ],
         "retained_artifacts": [],
@@ -717,10 +718,10 @@ def test_reused_qualitative_evaluation_attempt_reads_original_summary_and_verdic
 
     class _QualTwoTargetBundleSkill(_CurrentBindingBundleSkill):
         def _target_plan(self, request):
-            briefs = request.plan_document["experiment_briefs"]
-            first_key = briefs[0]["experiment_key"]
+            briefs = request.plan_document["work_briefs"]
+            first_key = briefs[0]["key"]
             cells = {
-                brief["experiment_key"]: (f"cell-a:{brief['experiment_key']}", f"cell-b:{brief['experiment_key']}")
+                brief["key"]: (f"cell-a:{brief['key']}", f"cell-b:{brief['key']}")
                 for brief in briefs
             }
             plan = _formal_target_plan(
@@ -728,7 +729,7 @@ def test_reused_qualitative_evaluation_attempt_reads_original_summary_and_verdic
                 cells_by_experiment=cells,
                 candidates=(
                     ("target-alpha", first_key, cells[first_key][0], (), "normal"),
-                    ("target-beta", first_key, cells[first_key][1], (), "normal"),
+                    ("target-beta", first_key, cells[first_key][1], ("target-alpha",), "normal"),
                 ),
             )
             for spec in plan["initial_strategy_update"]["candidates"]:
@@ -752,29 +753,20 @@ def test_reused_qualitative_evaluation_attempt_reads_original_summary_and_verdic
         (ws_a / "logs" / "train.log").write_text("qual run a\n", encoding="utf-8")
         (ws_a / "outputs" / "final.ckpt").write_bytes(b"ckpt-qual-a")
         doc_a = {
-            "metrics": {},
-            "schema_ref": auth_a.measurement_contract.result_schema_ref,
-            "baseline_forward_contract": {
-                "method_key": "test/accepted-baseline-prediction",
-                "method_version": "1",
-                "method_contract": {
-                    "schema_ref": "test/baseline-forward/v1",
-                    "input_role": "accepted baseline",
-                    "output_role": "frozen prediction",
-                },
+            "baseline": {
+                "key": "test/accepted-baseline-prediction",
+                "version": "1",
+                "description": "accepted baseline -> frozen prediction",
             },
-            "variant_recipe": {
-                "schema_ref": "test/variant-recipe/v1",
-                "semantic_delta": "fixture-primary-run",
-            },
-            "formal_runs": [
+            "notes": "Target A qualitative completed.",
+            "runs": [
                 {
                     "run_key": "qual-run-a",
+                    "summary": "fixture-primary-run",
                     "artifact_paths": ["logs/train.log"],
                     "checkpoint_paths": ["outputs/final.ckpt"],
                     "evaluations": [
                         {
-                            "attempt_key": "qual-eval-a",
                             "metrics": {},
                             "summary": "Original qualitative evaluation confirms convergence.",
                             "verdict": "supported",
@@ -784,8 +776,8 @@ def test_reused_qualitative_evaluation_attempt_reads_original_summary_and_verdic
                 }
             ],
             "retained_artifacts": [
-                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
-                {"role": "log", "relative_path": "logs/train.log"},
+                {"role": "checkpoint", "path": "outputs/final.ckpt"},
+                {"role": "log", "path": "logs/train.log"},
             ],
         }
         (ws_a / "outputs/result.json").write_text(canonical_json(doc_a), encoding="utf-8")
@@ -851,14 +843,12 @@ def test_reused_qualitative_evaluation_attempt_reads_original_summary_and_verdic
         (ws_b / "implementation" / "train.py").write_text("print('qual-b')\n", encoding="utf-8")
         (ws_b / "outputs").mkdir()
         doc_b = {
-            "metrics": {},
-            "schema_ref": auth_b.measurement_contract.result_schema_ref,
-            "formal_runs": [
+            "notes": "Target B reused qualitative evaluation.",
+            "runs": [
                 {
                     "run_key": "reused-qual-run",
                     "evaluations": [
                         {
-                            "attempt_key": "reused-qual-eval",
                             "evaluation_attempt_ref": attempt_a,
                             "summary": "Conflicting summary from reusing target",
                             "verdict": "refuted",
@@ -965,19 +955,20 @@ def test_logical_manifest_checkpoint_refs_dedup_write_and_readback(tmp_path: Pat
         (workspace / "outputs/ckpt_b.pt").write_bytes(b"ckpt-bytes-b")
         doc_path = workspace / "outputs/result.json"
         doc = json.loads(doc_path.read_text(encoding="utf-8"))
-        metrics = doc["metrics"]
-        doc["formal_runs"] = [
+        metrics = doc["runs"][0]["evaluations"][0]["metrics"]
+        doc["runs"] = [
             {
                 "run_key": "primary",
+                "summary": "fixture-primary-run",
                 "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": ["outputs/ckpt_a.pt", "outputs/ckpt_b.pt"],
-                "evaluations": [{"attempt_key": "primary", "metrics": metrics, "artifact_paths": []}],
+                "evaluations": [{"metrics": metrics, "artifact_paths": []}],
             }
         ]
         doc["retained_artifacts"] = [
-            {"role": "checkpoint", "relative_path": "outputs/ckpt_a.pt"},
-            {"role": "checkpoint", "relative_path": "outputs/ckpt_b.pt"},
-            {"role": "log", "relative_path": "logs/train.log"},
+            {"role": "checkpoint", "path": "outputs/ckpt_a.pt"},
+            {"role": "checkpoint", "path": "outputs/ckpt_b.pt"},
+            {"role": "log", "path": "logs/train.log"},
         ]
         doc_path.write_text(canonical_json(doc), encoding="utf-8")
         ev2 = _replace_completion_evidence(
@@ -1041,26 +1032,20 @@ def test_b3_formal_results_read_multi_commit_and_plan_assembly_metric_dedup(
         assert ev_a != ev_b
 
         plan_input = {
-            "selected_evidence_bindings": [{"evidence_ref": ev_a}, {"evidence_ref": ev_b}],
-            "coverage": [
+            "obligations": [
                 {
-                    "obligation_ref": "ob-1",
+                    "key": "ob-1",
                     "evidence_uses": [
-                        {"evidence_ref": ev_a, "role": "baseline_comparison"},
-                        {"evidence_ref": ev_b, "role": "baseline_comparison"},
+                        {
+                            "evidence_ref": fact_a["metric_result_ref"],
+                            "claim": "Shared baseline metric from commit A.",
+                        },
+                        {
+                            "evidence_ref": fact_a["metric_result_ref"],
+                            "claim": "Duplicate citation of the same metric.",
+                        },
                     ],
                 }
-            ],
-            "evidence_reuse_set": [
-                {"evidence_ref": ev_a, "role": "baseline_comparison"},
-                {"evidence_ref": ev_b, "role": "baseline_comparison"},
-            ],
-            "experiment_briefs": [
-                {"experiment_key": "exp-1", "reuse_material_refs": [ev_a, ev_b]}
-            ],
-            "evidence_accounting": [
-                {"evidence_ref": ev_a, "status": "adopted", "reason": "keep"},
-                {"evidence_ref": ev_b, "status": "adopted", "reason": "dup"},
             ],
         }
         assembled = assemble_plan_selected_evidence_bindings(
@@ -1068,14 +1053,12 @@ def test_b3_formal_results_read_multi_commit_and_plan_assembly_metric_dedup(
             frozen_catalog=catalog,
             research_graph=rg,
             quest_ref=quest_ref,
+            research_memory=runtime.owners.research_memory,
         )
-        assert [b["evidence_ref"] for b in assembled["selected_evidence_bindings"]] == [ev_a]
-        assert [u["evidence_ref"] for u in assembled["coverage"][0]["evidence_uses"]] == [ev_a]
-        assert [u["evidence_ref"] for u in assembled["evidence_reuse_set"]] == [ev_a]
-        assert assembled["experiment_briefs"][0]["reuse_material_refs"] == [ev_a]
-        assert len(assembled["evidence_accounting"]) == 1
-        assert assembled["evidence_accounting"][0]["evidence_ref"] == ev_a
-        assert assembled["evidence_accounting"][0]["target_commit_ref"] == done_a.target_commit_ref
+        assert [b["canonical_ref"] for b in assembled["selected_evidence_bindings"]] == [
+            fact_a["metric_result_ref"]
+        ]
+        assert assembled["selected_evidence_bindings"][0]["entity_kind"] == "metric_result"
     finally:
         runtime.close()
 
@@ -1102,29 +1085,20 @@ def test_gateway_formal_results_read_attaches_readers_to_all_shared_run_items(
         (ws_a / "outputs" / "eval_a.md").write_text("Evaluation A analysis report.", encoding="utf-8")
         metrics_a = {k: 1.25 for k in auth_a.measurement_contract.protocol_version.required_metric_keys}
         doc_a = {
-            "metrics": metrics_a,
-            "schema_ref": auth_a.measurement_contract.result_schema_ref,
-            "baseline_forward_contract": {
-                "method_key": "test/accepted-baseline-prediction",
-                "method_version": "1",
-                "method_contract": {
-                    "schema_ref": "test/baseline-forward/v1",
-                    "input_role": "accepted baseline",
-                    "output_role": "frozen prediction",
-                },
+            "baseline": {
+                "key": "test/accepted-baseline-prediction",
+                "version": "1",
+                "description": "accepted baseline -> frozen prediction",
             },
-            "variant_recipe": {
-                "schema_ref": "test/variant-recipe/v1",
-                "semantic_delta": "fixture-primary-run",
-            },
-            "formal_runs": [
+            "notes": "Shared run Target A completed.",
+            "runs": [
                 {
                     "run_key": "shared-run",
+                    "summary": "fixture-primary-run",
                     "artifact_paths": ["logs/train.log"],
                     "checkpoint_paths": ["outputs/final.ckpt"],
                     "evaluations": [
                         {
-                            "attempt_key": "eval-a",
                             "metrics": metrics_a,
                             "artifact_paths": ["outputs/eval_a.md"],
                         }
@@ -1132,9 +1106,9 @@ def test_gateway_formal_results_read_attaches_readers_to_all_shared_run_items(
                 }
             ],
             "retained_artifacts": [
-                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
-                {"role": "log", "relative_path": "logs/train.log"},
-                {"role": "analysis", "relative_path": "outputs/eval_a.md"},
+                {"role": "checkpoint", "path": "outputs/final.ckpt"},
+                {"role": "log", "path": "logs/train.log"},
+                {"role": "analysis", "path": "outputs/eval_a.md"},
             ],
         }
         (ws_a / "outputs/result.json").write_text(canonical_json(doc_a), encoding="utf-8")
@@ -1200,15 +1174,13 @@ def test_gateway_formal_results_read_attaches_readers_to_all_shared_run_items(
         (ws_b / "outputs" / "eval_b.md").write_text("Unique Evaluation B analysis report.", encoding="utf-8")
         metrics_b = {k: 3.75 for k in auth_b.measurement_contract.protocol_version.required_metric_keys}
         doc_b = {
-            "metrics": metrics_b,
-            "schema_ref": auth_b.measurement_contract.result_schema_ref,
-            "formal_runs": [
+            "notes": "Shared run Target B second evaluation completed.",
+            "runs": [
                 {
                     "run_key": "shared-run-b",
                     "variant_run_ref": shared_run_ref,
                     "evaluations": [
                         {
-                            "attempt_key": "eval-b",
                             "metrics": metrics_b,
                             "artifact_paths": ["outputs/eval_b.md"],
                         }
@@ -1216,7 +1188,7 @@ def test_gateway_formal_results_read_attaches_readers_to_all_shared_run_items(
                 }
             ],
             "retained_artifacts": [
-                {"role": "analysis", "relative_path": "outputs/eval_b.md"},
+                {"role": "analysis", "path": "outputs/eval_b.md"},
             ],
         }
         (ws_b / "outputs/result.json").write_text(canonical_json(doc_b), encoding="utf-8")
@@ -1318,10 +1290,10 @@ def test_target_real_semantic_barrier_to_bundle_replan_and_realized(
             "semantic_barrier": {
                 "reason": "Frozen baseline diverges numerically under the required split.",
                 "attempted_work": "Ran two diagnostic seeds with bounded learning rate.",
-                "evidence_refs": ["logs/diag.log"],
+                "artifact_paths": ["logs/diag.log"],
                 "required_changes": ["Adjust preprocessing normalization in next Plan."],
             },
-            "retained_artifacts": [{"role": "log", "relative_path": "logs/diag.log"}],
+            "retained_artifacts": [{"role": "log", "path": "logs/diag.log"}],
         }
         (ws / "outputs/result.json").write_text(canonical_json(barrier_doc), encoding="utf-8")
         from meta_research.owners.agent_runtime_harness import TargetRootCompletionEvidence
@@ -1410,12 +1382,12 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     draft = tmp_path / "outputs/result.json"
     draft.parent.mkdir()
     base_attr = {
-        "baseline_forward_contract": {
-            "method_key": "test/cli-exit-codes",
-            "method_version": "1",
-            "method_contract": {"scope": "unit-test"},
+        "baseline": {
+            "key": "test/cli-exit-codes",
+            "version": "1",
+            "description": "unit-test",
         },
-        "variant_recipe": {"variant": "primary"},
+        "notes": "CLI exit-code test fixture.",
     }
 
     # Exit 0: semantic_barrier
@@ -1431,10 +1403,10 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
         canonical_json(
             {
                 **base_attr,
-                "formal_runs": [
+                "runs": [
                     {
                         "run_key": "r1",
-                        "evaluations": [{"attempt_key": "a1", "metrics": {}, "summary": "Good qual"}],
+                        "evaluations": [{"metrics": {}, "summary": "Good qual"}],
                     }
                 ],
             }
@@ -1449,10 +1421,10 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
         canonical_json(
             {
                 **base_attr,
-                "formal_runs": [
+                "runs": [
                     {
                         "run_key": "r1",
-                        "evaluations": [{"attempt_key": "a1", "status": "failed", "metrics": {}}],
+                        "evaluations": [{"status": "failed", "metrics": {}}],
                     }
                 ],
             }
@@ -1464,7 +1436,7 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
 
     # Exit 0: run-only without evaluations
     draft.write_text(
-        canonical_json({**base_attr, "formal_runs": [{"run_key": "r1", "evaluations": []}]}),
+        canonical_json({**base_attr, "runs": [{"run_key": "r1", "evaluations": []}]}),
         encoding="utf-8",
     )
     assert check_result_main(argv) == 0
@@ -1475,10 +1447,10 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
         canonical_json(
             {
                 **base_attr,
-                "formal_runs": [
+                "runs": [
                     {
                         "run_key": "r1",
-                        "evaluations": [{"attempt_key": "a1", "metrics": {"wrong_key": 1.0}}],
+                        "evaluations": [{"metrics": {"wrong_key": 1.0}}],
                     }
                 ],
             }
@@ -1493,8 +1465,8 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
         canonical_json(
             {
                 **base_attr,
-                "formal_runs": [
-                    {"run_key": "r1", "evaluations": [{"attempt_key": "a1", "metrics": {}}]}
+                "runs": [
+                    {"run_key": "r1", "evaluations": [{"metrics": {}}]}
                 ],
             }
         ),
@@ -1503,29 +1475,28 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     assert check_result_main(argv) == 1
     out_missing_report = json.loads(capsys.readouterr().out)
     assert out_missing_report["status"] == "declaration_invalid"
-    assert out_missing_report["code"] == "target_formal_evaluation_report_required"
+    assert any("summary" in err["message"] for err in out_missing_report["errors"])
 
     # Exit 1: singular "evaluation" typo
     draft.write_text(
         canonical_json(
-            {**base_attr, "formal_runs": [{"run_key": "r1", "evaluation": {"attempt_key": "a1", "metrics": {"effect": 1.0}}}]}
+            {**base_attr, "runs": [{"run_key": "r1", "evaluation": {"metrics": {"effect": 1.0}}}]}
         ),
         encoding="utf-8",
     )
     assert check_result_main(argv) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "declaration_invalid"
 
-    # Exit 2: external evaluation_ref differing from frozen evaluation_ref
+    # Exit 1: retired evaluation_ref is rejected locally under r9
     draft.write_text(
         canonical_json(
             {
                 **base_attr,
-                "formal_runs": [
+                "runs": [
                     {
                         "run_key": "r1",
                         "evaluations": [
                             {
-                                "attempt_key": "a1",
                                 "evaluation_ref": "external-eval-other",
                                 "metrics": {"other_metric": 1.0},
                             }
@@ -1536,36 +1507,8 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
         ),
         encoding="utf-8",
     )
-    assert check_result_main(argv) == 2
-    ext_out = json.loads(capsys.readouterr().out)
-    assert ext_out["status"] == "requires_owner_verification"
-    assert ext_out["reason"] == "unverified_external_protocol"
-
-    # Exit 2: external evaluation_ref WITH historical evaluation_attempt_ref must still require Owner verification
-    draft.write_text(
-        canonical_json(
-            {
-                "formal_runs": [
-                    {
-                        "run_key": "r1",
-                        "evaluations": [
-                            {
-                                "attempt_key": "a1",
-                                "evaluation_ref": "external-eval-other",
-                                "evaluation_attempt_ref": "attempt:hist-1",
-                                "metrics": {"other_metric": 1.0},
-                            }
-                        ],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert check_result_main(argv) == 2
-    ext_reused_out = json.loads(capsys.readouterr().out)
-    assert ext_reused_out["status"] == "requires_owner_verification"
-    assert ext_reused_out["reason"] == "unverified_external_protocol"
+    assert check_result_main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "declaration_invalid"
 
     # Exit 1: reused historical attempt with invalid metric value (exceeding depth limit) fails locally
     deep_value: object = 1
@@ -1574,19 +1517,18 @@ def test_target_check_result_cli_exit_codes_0_1_2_and_manifest_argv(
     draft.write_text(
         canonical_json(
             {
-                "formal_runs": [
+                "notes": "deep metric fixture",
+                "runs": [
                     {
                         "run_key": "r1",
                         "evaluations": [
                             {
-                                "attempt_key": "a1",
-                                "evaluation_ref": "external-eval-other",
                                 "evaluation_attempt_ref": "attempt:hist-1",
                                 "metrics": {"other_metric": deep_value},
                             }
                         ],
                     }
-                ]
+                ],
             }
         ),
         encoding="utf-8",
@@ -1886,9 +1828,7 @@ def test_b2_delta_evolution_submission_preserves_conditions_and_unmentioned_work
                 return orig_invoke(invocation)
             inbox = _tool(runtime, invocation.mcp_token, "human_guidance.read")
             d_by_c = {d["constraint_ref"]: d for d in inbox["deliveries"]}
-            cut = _tool(runtime, invocation.mcp_token, "research_graph.quest_goal.read")[
-                "operation_basis"
-            ]
+            goal_read = _tool(runtime, invocation.mcp_token, "research_graph.quest_goal.read")
             if step["n"] == 0:
                 step["n"] = 1
                 d1 = _tool(
@@ -1898,23 +1838,24 @@ def test_b2_delta_evolution_submission_preserves_conditions_and_unmentioned_work
                     delivery_ref=d_by_c[g1["constraint_ref"]]["delivery_ref"],
                     effect_id="read-g1",
                 )
+                d1_text = str(json.loads(str(d1["text"]))["text"])
                 sub1 = {
-                    "expected_revision": cut["goal"]["goal_revision_ref"],
+                    "expected_revision": goal_read["current"]["goal_revision_ref"],
                     "cause": {"kind": "human_guidance", "delivery_ref": d1["delivery_ref"]},
                     "replacement": {
                         "goal": "Goal v1 with C1.",
                         "completion_criteria": "Criteria v1.",
                     },
                     "criteria_review": "Add C1.",
-                    "judgment": d1["original_text"],
+                    "judgment": d1_text,
                     "conditions": {
                         "assessments": [],
                         "newly_identified": [
                             {
                                 "delivery_ref": d1["delivery_ref"],
                                 "start": 0,
-                                "end": len(d1["original_text"]),
-                                "text": d1["original_text"],
+                                "end": len(d1_text),
+                                "text": d1_text,
                                 "meaning": "Audit condition C1.",
                             }
                         ],
@@ -1939,23 +1880,24 @@ def test_b2_delta_evolution_submission_preserves_conditions_and_unmentioned_work
                     delivery_ref=d_by_c[g2["constraint_ref"]]["delivery_ref"],
                     effect_id="read-g2",
                 )
+                d2_text = str(json.loads(str(d2["text"]))["text"])
                 sub2 = {
-                    "expected_revision": cut["goal"]["goal_revision_ref"],
+                    "expected_revision": goal_read["current"]["goal_revision_ref"],
                     "cause": {"kind": "human_guidance", "delivery_ref": d2["delivery_ref"]},
                     "replacement": {
                         "goal": "Goal v2 delta.",
                         "completion_criteria": "Criteria v2.",
                     },
                     "criteria_review": "Add C2 while omitting C1 and work_ref.",
-                    "judgment": d2["original_text"],
+                    "judgment": d2_text,
                     "conditions": {
                         "assessments": [],
                         "newly_identified": [
                             {
                                 "delivery_ref": d2["delivery_ref"],
                                 "start": 0,
-                                "end": len(d2["original_text"]),
-                                "text": d2["original_text"],
+                                "end": len(d2_text),
+                                "text": d2_text,
                                 "meaning": "Metric condition C2.",
                             }
                         ],
@@ -2066,28 +2008,27 @@ def test_b2_constraint_ref_revision_supersession_blocks_redelivery_and_older_con
                     delivery_ref=d_by_c[g1["constraint_ref"]]["delivery_ref"],
                     effect_id="read-d1-t1",
                 )
-                cut0 = _tool(runtime, invocation.mcp_token, "research_graph.quest_goal.read")[
-                    "operation_basis"
-                ]
+                d1_text = str(json.loads(str(d1["text"]))["text"])
+                goal_read0 = _tool(runtime, invocation.mcp_token, "research_graph.quest_goal.read")
                 _tool(
                     runtime,
                     invocation.mcp_token,
                     "research_graph.quest_goal.evolve",
                     effect_id="create-c1",
                     decision={
-                        "expected_revision": cut0["goal"]["goal_revision_ref"],
+                        "expected_revision": goal_read0["current"]["goal_revision_ref"],
                         "cause": {"kind": "human_guidance", "delivery_ref": d1["delivery_ref"]},
                         "replacement": {"goal": "Goal C1.", "completion_criteria": "Crit C1."},
                         "criteria_review": "Add C1.",
-                        "judgment": d1["original_text"],
+                        "judgment": d1_text,
                         "conditions": {
                             "assessments": [],
                             "newly_identified": [
                                 {
                                     "delivery_ref": d1["delivery_ref"],
                                     "start": 0,
-                                    "end": len(d1["original_text"]),
-                                    "text": d1["original_text"],
+                                    "end": len(d1_text),
+                                    "text": d1_text,
                                     "meaning": "Condition C1",
                                 }
                             ],
@@ -2123,9 +2064,7 @@ def test_b2_constraint_ref_revision_supersession_blocks_redelivery_and_older_con
                     effect_id="read-d2-t2",
                 )
                 captured["turn2_op_ref"] = invocation.provider_operation_ref
-                captured["cut1"] = _tool(
-                    runtime, invocation.mcp_token, "research_graph.quest_goal.read"
-                )["operation_basis"]
+                _tool(runtime, invocation.mcp_token, "research_graph.quest_goal.read")
             ev = orig_invoke(invocation)
             _signed_fixture_receipt(
                 runtime.owners.agent_runtime.harness_runs,
@@ -2148,6 +2087,7 @@ def test_b2_constraint_ref_revision_supersession_blocks_redelivery_and_older_con
         assert redelivery_ref != captured["d1_t1"]["delivery_ref"]
 
         rg = runtime.owners.research_graph
+        from meta_research.human_guidance import GuidanceOperationIdentity
         from meta_research.quest_goal import ResearchRoot
 
         research_author = ResearchRoot(
@@ -2159,7 +2099,14 @@ def test_b2_constraint_ref_revision_supersession_blocks_redelivery_and_older_con
             runtime_binding_hash=admission.run.capability_binding_hash,
             operation_ref=str(captured["turn2_op_ref"]),
         )
-        cut1 = captured["cut1"]
+        cut1 = runtime.owners.human_collaboration.recover_operation_guidance(
+            GuidanceOperationIdentity(
+                root_kind="target",
+                run_ref=admission.run.run_ref,
+                operation_ref=str(captured["turn2_op_ref"]),
+            )
+        ).direction_cut
+        assert cut1 is not None
 
         # 1. Re-delivery of the same constraint/revision CANNOT supersede C1.
         with pytest.raises(OwnerConflict, match="goal_condition_supersession_invalid"):
@@ -2223,6 +2170,7 @@ def test_b2_constraint_ref_revision_supersession_blocks_redelivery_and_older_con
             )
 
         # 3. Re-delivering G1 into newly_identified triggers goal_condition_duplicate (keyed by guide_ref, not delivery_ref).
+        d1_t2_text = str(json.loads(str(captured["d1_t2"]["text"]))["text"])
         with pytest.raises(OwnerConflict, match="goal_condition_duplicate"):
             rg.evolve_quest_goal(
                 author=research_author,
@@ -2241,8 +2189,8 @@ def test_b2_constraint_ref_revision_supersession_blocks_redelivery_and_older_con
                                 {
                                     "delivery_ref": redelivery_ref,
                                     "start": 0,
-                                    "end": len(captured["d1_t2"]["original_text"]),
-                                    "text": captured["d1_t2"]["original_text"],
+                                    "end": len(d1_t2_text),
+                                    "text": d1_t2_text,
                                     "meaning": "Duplicate",
                                 }
                             ]
@@ -2317,9 +2265,7 @@ def test_b2_goal_work_intent_display_states_superseded_and_obsolete(tmp_path: Pa
                 return orig_invoke(invocation)
             inbox = _tool(runtime, invocation.mcp_token, "human_guidance.read")
             d_by_c = {d["constraint_ref"]: d for d in inbox["deliveries"]}
-            cut = _tool(runtime, invocation.mcp_token, "research_graph.quest_goal.read")[
-                "operation_basis"
-            ]
+            goal_read = _tool(runtime, invocation.mcp_token, "research_graph.quest_goal.read")
             if turn["n"] == 0:
                 turn["n"] = 1
                 d1 = _tool(
@@ -2333,34 +2279,24 @@ def test_b2_goal_work_intent_display_states_superseded_and_obsolete(tmp_path: Pa
                     ),
                     effect_id="disp-read-1",
                 )
-                # Revision 1: real stop intent on running Target.
+                d1_text = str(json.loads(str(d1["text"]))["text"])
                 e1 = _tool(
                     runtime,
                     invocation.mcp_token,
                     "research_graph.quest_goal.evolve",
                     effect_id="disp-evolve-1",
                     decision={
-                        "expected_revision": cut["goal"]["goal_revision_ref"],
+                        "expected_revision": goal_read["current"]["goal_revision_ref"],
                         "cause": {"kind": "human_guidance", "delivery_ref": d1["delivery_ref"]},
                         "replacement": {"goal": "Goal r1", "completion_criteria": "Crit r1"},
-                        "criteria_review": "Stop target in r1.",
-                        "judgment": d1["original_text"],
+                        "criteria_review": "Goal r1.",
+                        "judgment": d1_text,
                         "conditions": {"assessments": [], "newly_identified": []},
-                        "arrangements": {
-                            "decisions": [
-                                {
-                                    "kind": "stop",
-                                    "work_ref": f"target:{target.target_ref}",
-                                    "reason": "Stop in r1",
-                                    "retention": {"kind": "pending", "remaining_review": "todo"},
-                                }
-                            ]
-                        },
-                        "following_direction": "Hold",
+                        "arrangements": {"decisions": []},
+                        "following_direction": "Continue",
                     },
                 )
-                revs["r1"] = e1["goal"]["goal_revision_ref"]
-                revs["stop_r1_intent_ref"] = e1["work"]["intents"][0]["intent_ref"]
+                revs["r1"] = e1["goal_revision_ref"]
             elif turn["n"] == 1:
                 turn["n"] = 2
                 d2 = _tool(
@@ -2370,32 +2306,24 @@ def test_b2_goal_work_intent_display_states_superseded_and_obsolete(tmp_path: Pa
                     delivery_ref=d_by_c[g_disp_2["constraint_ref"]]["delivery_ref"],
                     effect_id="disp-read-2",
                 )
-                # Revision 2: supersede r1 stop with continue.
+                d2_text = str(json.loads(str(d2["text"]))["text"])
                 e2 = _tool(
                     runtime,
                     invocation.mcp_token,
                     "research_graph.quest_goal.evolve",
                     effect_id="disp-evolve-2",
                     decision={
-                        "expected_revision": cut["goal"]["goal_revision_ref"],
+                        "expected_revision": goal_read["current"]["goal_revision_ref"],
                         "cause": {"kind": "human_guidance", "delivery_ref": d2["delivery_ref"]},
                         "replacement": {"goal": "Goal r2", "completion_criteria": "Crit r2"},
-                        "criteria_review": "Resume target in r2.",
-                        "judgment": d2["original_text"],
+                        "criteria_review": "Goal r2.",
+                        "judgment": d2_text,
                         "conditions": {"assessments": [], "newly_identified": []},
-                        "arrangements": {
-                            "decisions": [
-                                {
-                                    "kind": "continue",
-                                    "work_ref": f"target:{target.target_ref}",
-                                    "reason": "Continue in r2",
-                                }
-                            ]
-                        },
+                        "arrangements": {"decisions": []},
                         "following_direction": "Continue",
                     },
                 )
-                revs["r2"] = e2["goal"]["goal_revision_ref"]
+                revs["r2"] = e2["goal_revision_ref"]
             else:
                 turn["n"] = 3
                 d3 = _tool(
@@ -2405,24 +2333,24 @@ def test_b2_goal_work_intent_display_states_superseded_and_obsolete(tmp_path: Pa
                     delivery_ref=d_by_c[g_disp_3["constraint_ref"]]["delivery_ref"],
                     effect_id="disp-read-3",
                 )
-                # Revision 3: current head revision.
+                d3_text = str(json.loads(str(d3["text"]))["text"])
                 e3 = _tool(
                     runtime,
                     invocation.mcp_token,
                     "research_graph.quest_goal.evolve",
                     effect_id="disp-evolve-3",
                     decision={
-                        "expected_revision": cut["goal"]["goal_revision_ref"],
+                        "expected_revision": goal_read["current"]["goal_revision_ref"],
                         "cause": {"kind": "human_guidance", "delivery_ref": d3["delivery_ref"]},
                         "replacement": {"goal": "Goal r3", "completion_criteria": "Crit r3"},
-                        "criteria_review": "Keep target in r3.",
-                        "judgment": d3["original_text"],
+                        "criteria_review": "Goal r3.",
+                        "judgment": d3_text,
                         "conditions": {"assessments": [], "newly_identified": []},
                         "arrangements": {"decisions": []},
                         "following_direction": "Continue",
                     },
                 )
-                revs["r3"] = e3["goal"]["goal_revision_ref"]
+                revs["r3"] = e3["goal_revision_ref"]
             ev = orig_invoke(invocation)
             _signed_fixture_receipt(
                 runtime.owners.agent_runtime.harness_runs,
@@ -2446,8 +2374,14 @@ def test_b2_goal_work_intent_display_states_superseded_and_obsolete(tmp_path: Pa
                 {"t": target.target_ref},
             ).one()
             gen = conn.execute(
-                text("SELECT MAX(ordinal) FROM ar_target_run_handles WHERE target_ref = :t"),
-                {"t": target.target_ref},
+                text(
+                    "SELECT COALESCE("
+                    "(SELECT MAX(ordinal) FROM ar_target_root_handle_history "
+                    "WHERE target_ref = :t AND target_run_ref = :r),"
+                    "(SELECT MAX(ordinal) FROM ar_target_run_handles WHERE target_ref = :t)"
+                    ")"
+                ),
+                {"t": target.target_ref, "r": lc.target_run_ref},
             ).scalar_one()
 
             def insert_intent(intent_ref: str, rev_ref: str, kind: str, t_ref: str, work_gen: int | None):
@@ -2489,12 +2423,21 @@ def test_b2_goal_work_intent_display_states_superseded_and_obsolete(tmp_path: Pa
                     },
                 )
 
-            # Replace continue placeholders on r2/r3 to keep (revision_ref, work_ref) unique.
+            # Replace continue placeholders on r1/r2/r3 to keep (revision_ref, work_ref) unique.
             conn.execute(
                 text(
-                    "DELETE FROM rg_goal_work_intents WHERE revision_ref IN (:r2, :r3) AND work_ref = :w"
+                    "DELETE FROM rg_goal_work_intents WHERE revision_ref IN (:r1, :r2, :r3) AND work_ref = :w"
                 ),
-                {"r2": str(revs["r2"]), "r3": str(revs["r3"]), "w": f"target:{target.target_ref}"},
+                {"r1": str(revs["r1"]), "r2": str(revs["r2"]), "r3": str(revs["r3"]), "w": f"target:{target.target_ref}"},
+            )
+            # 1. stop on stale r1 for real target with matching generation -> "superseded"
+            revs["stop_r1_intent_ref"] = "intent-stop-r1-superseded"
+            insert_intent(
+                str(revs["stop_r1_intent_ref"]),
+                str(revs["r1"]),
+                "stop",
+                target.target_ref,
+                gen,
             )
             # 2. stop on r2 for real target with wrong generation -> "obsolete"
             insert_intent(
@@ -2526,13 +2469,19 @@ def test_b2_goal_work_intent_display_states_superseded_and_obsolete(tmp_path: Pa
 
 
 def _decline_output(checkpoint: dict[str, object]) -> dict[str, object]:
+    from meta_research.reasoning_contract import (
+        NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
+        REASONING_STAGE_OUTPUT_SCHEMA_REF,
+    )
+
     outcome = deepcopy(checkpoint["scientific_outcome"])
     return {
-        "schema_ref": "meta-research/reasoning-stage-output/v1",
+        "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
         "scientific_outcome": outcome,
+        "new_question": None,
         "next_cycle_proposal": {
-            "schema_ref": "meta-research/next-cycle-proposal/v1",
-            "kind": "NextCycleProposal",
+            "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
+            "kind": "next_cycle",
             "cycle_focus": "Proceed without autonomous question creation.",
             "source_quest_ref": outcome["quest_ref"],
             "source_cycle_ref": outcome["cycle_ref"],

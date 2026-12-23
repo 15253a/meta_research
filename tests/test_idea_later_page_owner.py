@@ -35,7 +35,7 @@ class LaterPageIdea(_DeterministicIdeaSkill):
         assert self.selected_ref in refs and page['next_offset'] is None
         draft=super().generate_draft(request)
         value=deepcopy(draft.draft)
-        value['candidates'][0]['evidence_boundary']['accepted_evidence_refs']=[self.selected_ref]
+        value['candidates'][0]['evidence_refs']=[self.selected_ref]
         return replace(draft,draft=value)
 
 
@@ -65,7 +65,7 @@ def test_later_page_idea_is_accepted_and_old_binding_survives_new_evidence(tmp_p
         assert assets[0].version_ref not in request.context_pack['accepted_evidence_refs']
         submission=current['run']['submission_ref']
         content=runtime.owners.research_memory.query_idea_outcome_content(submission)
-        assert content.outcome['candidates'][0]['evidence_boundary']['accepted_evidence_refs']==[assets[0].version_ref]
+        assert content.outcome['candidates'][0]['evidence_refs']==[assets[0].version_ref]
         decision=runtime.owners.research_graph.query_idea_outcome_decision(submission)
         assert decision.decision=='accepted'
         original_hash=request.context_pack_hash
@@ -158,9 +158,10 @@ class _IdeaDiscoveryRunner(_SignedRunner):
         }})
         assert body["isError"] is False, body
         exact = body["structuredContent"]
-        assert exact["version_ref"] == exact["asset_binding"]["version_ref"] == self.selected_ref
+        assert exact["version_ref"] == self.selected_ref
+        assert "asset_binding" not in exact
+        assert "entry_hash" not in exact
         assert exact["text"] == '{"observation":0}'
-        assert exact["entry_hash"] == hashlib.sha256(exact["text"].encode()).hexdigest()
         assert exact["complete"] is True
         denied = rpc("tools/call", {"name": "research_memory.stage_context.read", "arguments": {
             "context_pack_ref": "unbound-context-pack", "source": "context_pack",
@@ -171,7 +172,7 @@ class _IdeaDiscoveryRunner(_SignedRunner):
         assert "context_pack_ref" in denied["structuredContent"]["details"]["message"]
         assert json.loads(denied["content"][0]["text"]) == denied["structuredContent"]
         draft = _DeterministicIdeaSkill().generate_draft(request).draft
-        draft["candidates"][0]["evidence_boundary"]["accepted_evidence_refs"] = [self.selected_ref]
+        draft["candidates"][0]["evidence_refs"] = [self.selected_ref]
         self.output = _provider_idea_message(draft)
         return super().__call__(argv, prompt, timeout, environment)
 
@@ -211,7 +212,7 @@ def test_idea_discovers_later_evidence_through_its_actual_resident_mcp_grant(tmp
         content = memory.query_idea_outcome_content(submission)
         decision = graph.query_idea_outcome_decision(submission)
         assert decision.decision == "accepted"
-        assert content.outcome["candidates"][0]["evidence_boundary"]["accepted_evidence_refs"] == [assets[0].version_ref]
+        assert content.outcome["candidates"][0]["evidence_refs"] == [assets[0].version_ref]
         add_evidence(runtime, quest["quest_ref"], 34)
         assert graph.query_idea_outcome_decision(submission) == decision
         assert memory.query_idea_outcome_content(submission) == content
@@ -223,7 +224,8 @@ def test_idea_discovers_later_evidence_through_its_actual_resident_mcp_grant(tmp
         assert status == 401
         # The root can find the schema and call it, and its first packet must
         # also name the exact tool/argument rather than an unexplained alias.
+        from test_public_guidance_delivery import _developer
         assert "research_memory.stage_context.read" in runner.calls[0][1]
-        assert "research_memory.content.read" in runner.calls[0][1]
+        assert "research_memory.content.read" in _developer(runner.calls[0][0])
     finally:
         runtime.close()

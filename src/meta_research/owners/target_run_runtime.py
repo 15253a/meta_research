@@ -9800,14 +9800,7 @@ class SQLiteTargetRunAgentAuthority:
             expected_cwd = (
                 None
                 if workspace is None or workspace_root is None
-                else str(
-                    (
-                        workspace_root
-                        / canonical_hash(
-                            {"workspace_ref": workspace.workspace_ref}
-                        )
-                    ).resolve()
-                )
+                else str(self.target_workspace_path(workspace.workspace_ref).resolve())
             )
             skill_path = (
                 Path(skill_path_value)

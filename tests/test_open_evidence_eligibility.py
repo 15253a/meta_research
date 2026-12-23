@@ -11,6 +11,7 @@ import json
 
 import pytest
 
+from meta_research.errors import ContractViolation
 from meta_research.owners.common import canonical_json
 from meta_research.reasoning_contract import (
     ReasoningContractError,
@@ -29,13 +30,16 @@ def _accept_unmeasured(tmp_path):
     runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     path = workspace / "outputs/result.json"
     document = json.loads(path.read_text())
-    document["formal_runs"] = [{
+    document["runs"] = [{
         "run_key": "analysis-work",
+        "status": "executed",
+        "summary": "Unmeasured distribution audit work product.",
         "artifact_paths": ["logs/train.log"],
         "evaluations": [],
     }]
-    document["metrics"] = {}
-    document["result_disposition"] = "uncertain"
+    document.pop("formal_runs", None)
+    document.pop("metrics", None)
+    document.pop("result_disposition", None)
     path.write_text(canonical_json(document))
     accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
     graph = runtime.owners.research_graph
@@ -107,7 +111,7 @@ def test_commit_ref_resolves_as_work_product_historical_evidence(tmp_path):
 def test_work_product_citation_satisfies_substantive_gate():
     outcome = _outcome_with_work_product()
     context = _research_context()
-    def resolver(ref):
+    def resolver(ref, path):
         if ref == "target-commit:work:1":
             return {
                 "kind": "WorkProduct",
@@ -115,24 +119,25 @@ def test_work_product_citation_satisfies_substantive_gate():
                 "source_subject_ref": "variant-run:1",
                 "owner_acceptance_receipt_ref": "receipt:commit:1",
             }
-        return None
+        raise ContractViolation("reference.invalid", path=path, message="Evidence reference is not valid or not accessible in this Quest.")
     assert validate_scientific_outcome(
         outcome,
         frozen_evidence_closure=[],
         frozen_research_context=context,
-        historical_resolver=resolver,
+        evidence_ref_resolver=resolver,
     )
     unresolved = dict(outcome)
-    unresolved["evidence"] = [
-        {"kind": "WorkProduct", "ref": "target-commit:missing:1", "finding": "supporting"}
+    unresolved["key_findings"] = [
+        {"statement": "Missing work product citation.", "evidence_refs": ["target-commit:missing:1"]}
     ]
-    with pytest.raises(ReasoningContractError, match="scientific_outcome_evidence_invalid"):
+    with pytest.raises(ContractViolation) as exc_info:
         validate_scientific_outcome(
             unresolved,
             frozen_evidence_closure=[],
             frozen_research_context=context,
-            historical_resolver=resolver,
+            evidence_ref_resolver=resolver,
         )
+    assert exc_info.value.code == "reference.invalid"
 
 
 def _quest_ref(runtime):
@@ -152,32 +157,27 @@ def _outcome_with_work_product() -> dict[str, object]:
         "quest_ref": "quest:1",
         "goal_revision_ref": "goal-revision:1",
         "foreground_epoch": 7,
-        "disposition": "affirmed",
-        "claim": "The distribution audit found device/time confounding.",
-        "evidence": [
-            {"kind": "WorkProduct", "ref": "target-commit:work:1", "finding": "supporting"}
+        "essence": "The distribution audit found device/time confounding.",
+        "key_findings": [
+            {
+                "statement": "The distribution audit found device/time confounding in the frozen sample metadata.",
+                "evidence_refs": ["target-commit:work:1"],
+            }
         ],
-        "missing_evidence": [],
-        "uncertainty_basis": [],
-        "support_scope": ["The audit covers the frozen sample metadata."],
-        "limitations": ["Descriptive only; no causal attribution."],
-        "causal_interpretation": {
-            "attribution_basis_refs": ["target-commit:work:1"],
-            "statement": "The audit observes imbalance without intervention.",
-            "confounders": ["Device and season remain confounded."],
-        },
-        "research_synthesis": {
-            "cycle": {"cycle_ref": "cycle:1",
-                      "impact": "One audit finding enters the Question history."},
-            "current_question": {"question_ref": "question:1",
-                                 "prior_accepted_outcome_refs": ["scientific-outcome:prior"],
-                                 "progress": "Confounding is now documented."},
-            "parent_questions": [{"question_ref": "question:parent", "impact": "material",
-                                  "statement": "Supports one parent branch."}],
-            "quest": {"quest_ref": "quest:1", "goal_revision_ref": "goal-revision:1",
-                      "graph_revision_ref": "graph-revision:1",
-                      "impact": "One milestone gains bounded observational support."},
-        },
+        "cruxes": [
+            {
+                "problem": "Device and season remain confounded.",
+                "why_critical": "Descriptive audit alone cannot isolate causal attribution.",
+            }
+        ],
+        "big_picture": "One milestone gains bounded observational support for the Quest goal.",
+        "reframing": None,
+        "question_impacts": [
+            {
+                "question_ref": "question:parent",
+                "statement": "Supports one parent branch with bounded observational context.",
+            }
+        ],
         "is_authoritative": False,
     }
 

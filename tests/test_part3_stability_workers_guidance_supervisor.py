@@ -1506,7 +1506,7 @@ def test_deepfetch_cross_upgrade_operation_scope_reconciliation(tmp_path: Path) 
     }
     _write_seg(seg1, "resume-1", "native-df-1", "completed", 0, PROTOTYPE_EMPTY_FINAL, post_scope)
 
-    result_doc, observed_native, _, _ = adapter._read_existing_turn(
+    result_doc, observed_native, _, _, _ = adapter._read_existing_turn(
         req,
         public_root=public_root,
         provider_job_ref=provider_job_ref,

@@ -24,25 +24,28 @@ def test_literature_owner_details_survive_and_original_channel_can_continue(tmp_
                           title='Available abstract', source='Publisher abstract', fulltext_status='missing')
         assert not registered['isError'], registered
         original = registered['structuredContent']['result']
-        graph = runtime.owners.research_graph
-        query = graph.query_literature
+        import meta_research.literature_operations as lit_ops
 
-        def reject_obsolete_reference(ref, *, quest_ref):
+        original_read = lit_ops.read_literature_paper
+
+        def reject_obsolete_reference(graph, memory, *, quest_ref, paper_id, **kwargs):
             # Controlled Owner fault carrying the production asset-lifecycle
             # diagnostic shape; subsequent reads use the real Owner.
-            if ref == 'obsolete-reference':
+            if paper_id == 'obsolete-reference':
                 raise OwnerConflict('asset_version_retired', {'version_ref': 'retired-version'})
-            return query(ref, quest_ref=quest_ref)
+            return original_read(graph, memory, quest_ref=quest_ref, paper_id=paper_id, **kwargs)
 
-        monkeypatch.setattr(graph, 'query_literature', reject_obsolete_reference)
-        rejected = call('read', literature_ref='obsolete-reference')
+        monkeypatch.setattr(lit_ops, 'read_literature_paper', reject_obsolete_reference)
+        rejected = call('read', paper_id='obsolete-reference')
         assert rejected['isError']
         assert rejected['structuredContent']['code'] == 'asset_version_retired'
         assert rejected['structuredContent']['details']['version_ref'] == 'retired-version'
         assert 'retired-version' in rejected['content'][0]['text']
-        continued = call('read', literature_ref=original['ref'])
+        continued = call('read', paper_id=original['paper_id'])
         assert not continued['isError'], continued
-        assert continued['structuredContent']['result'] == original
+        assert continued['structuredContent']['status'] == 'accepted'
+        assert continued['structuredContent']['result']['paper_id'] == original['paper_id']
+        assert continued['structuredContent']['result']['title'] == original['title']
         assert _call(
             runtime,
             channel,

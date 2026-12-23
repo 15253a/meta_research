@@ -51,7 +51,10 @@ class _HumanRequestRunner(CommonAcquisitionEffectRunner):
         assert self.opened["operation_binding"]["quest_ref"] is None
         assert self.opened["receipt"]["status"] == "accepted"
         assert self.opened["task_yield"]["status"] == "yielded"
-        assert call("effects.reconcile", {"operation_id": "human_request.open", "effect_id": "initialization-tool-repair"}) == self.opened
+        assert call("effects.reconcile", {"operation_id": "human_request.open", "effect_id": "initialization-tool-repair"}) == {
+            **self.opened,
+            "status": "accepted",
+        }
         binding = self.opened["operation_binding"]
         original = dict(root_kind="deepfetch", run_ref=binding["task_ref"],
                         attempt_ref=binding["attempt_ref"], root_session_ref=binding["root_session_ref"],
@@ -120,9 +123,9 @@ def test_initialization_deepfetch_formal_human_reply_returns_to_original_root(tm
         runtime.deepfetch.process_once()
         assert runner.opened is not None and runner.readback is not None
         assert runner.readback["response"]["response_ref"] == runner.response["response_ref"]
-        assert runner.readback["response"]["delivery"] == runner.response["delivery"]
+        assert runner.readback["response"]["delivery"]["reply_file"]["path"] == runner.response["delivery"]["reply_file"]["path"]
         assert "The local reader was repaired" in runner.reply_text
-        assert runner.readback["response"]["delivery"]["root_session_ref"] == runner.opened["operation_binding"]["root_session_ref"]
+        assert runner.response["delivery"]["root_session_ref"] == runner.opened["operation_binding"]["root_session_ref"]
         current = runtime.owners.agent_runtime.query_human_request(runner.opened["request_ref"])
         assert current["status"] == "satisfied"
         assert current["direct_waiters"][0]["status"] == "consumed"

@@ -57,8 +57,7 @@ def test_structured_measurements_survive_owner_commit_bundle_and_evidence_reuse(
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_bytes())
-        document["metrics"] = deepcopy(METRICS)
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = document["metrics"]
+        document["runs"][0]["evaluations"][0]["metrics"] = deepcopy(METRICS)
         raw = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode()
         result_path.write_bytes(raw)
         frozen_schema_hash = canonical_hash(authority.measurement_contract.result_schema.as_dict())
@@ -69,7 +68,7 @@ def test_structured_measurements_survive_owner_commit_bundle_and_evidence_reuse(
         accepted = finalizer.finalize(handle=handle, evidence=evidence)
         assert accepted.status == "completed", accepted
         manifest = memory.query(accepted.manifest_ref)
-        assert manifest.result_document.metrics == METRICS
+        assert manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"] == METRICS
         entry = next(item for item in manifest.entries if item.role == "result")
         stored = runtime.owners.research_memory.materialize_asset(entry.binding.version_ref).content
         assert stored == raw == result_path.read_bytes()
@@ -114,7 +113,14 @@ def test_structured_measurements_survive_owner_commit_bundle_and_evidence_reuse(
 
 
 def _document(value):
-    return {"schema_ref": "test/result/v1", "metrics": {"observation": value}, "result_disposition": "positive"}
+    return {
+        "notes": "Structured measurement.",
+        "runs": [{
+            "run_key": "primary",
+            "status": "executed",
+            "evaluations": [{"status": "executed", "metrics": {"observation": value}}],
+        }],
+    }
 
 
 @pytest.mark.parametrize("value", [None, True, False, 0, -(2**63), 2**64 - 1, 2**100, 1.5, "观" * 1667,
@@ -130,8 +136,9 @@ def test_json_measurements_preserve_scalar_boundaries_and_support_large_arrays(v
     {"nested": ["\ud800"]}])
 def test_non_json_or_unbounded_metric_leaves_remain_rejected(value):
     assert not valid_target_metric_value(value)
-    with pytest.raises(OwnerConflict, match="metrics_invalid"):
+    with pytest.raises(OwnerConflict, match="input\\.invalid") as raised:
         _decode_result_document_value(_document(value))
+    assert "declaration_error" in str(getattr(raised.value, "feedback", ""))
 
 
 def test_deep_or_recursive_metric_trees_are_rejected():
@@ -155,9 +162,9 @@ def test_initial_schema_allows_well_formed_evolved_structured_measurements(tmp_p
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_bytes())
-        document["metrics"] = deepcopy(METRICS)
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = document["metrics"]
-        document["metrics"]["patient_level_performance"][0]["f1"] = "not_estimable"
+        evolved = deepcopy(METRICS)
+        evolved["patient_level_performance"][0]["f1"] = "not_estimable"
+        document["runs"][0]["evaluations"][0]["metrics"] = evolved
         raw = json.dumps(document).encode()
         result_path.write_bytes(raw)
         schema_hash = canonical_hash(authority.measurement_contract.result_schema.as_dict())
@@ -167,13 +174,13 @@ def test_initial_schema_allows_well_formed_evolved_structured_measurements(tmp_p
             graph_authority=runtime.owners.research_graph).finalize(handle=handle, evidence=evidence)
         assert accepted.status == "completed"
         manifest = memory.query(accepted.manifest_ref)
-        assert manifest.result_document.metrics == document["metrics"]
+        assert manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"] == evolved
         result_entry = next(entry for entry in manifest.entries if entry.role == "result")
         assert runtime.owners.research_memory.materialize_asset(result_entry.binding.version_ref).content == raw
         graph = runtime.owners.research_graph
         commit = next(item for item in graph.query_target_commits(authority.graph_ref)
             if item.commit_ref == accepted.target_commit_ref)
-        assert target_commit_metric_result(commit)["metrics"] == document["metrics"]
+        assert target_commit_metric_result(commit)["metrics"] == evolved
         assert canonical_hash(graph.query_target_measurement_domain_authority(handle.target_ref).measurement_contract.result_schema.as_dict()) == schema_hash
     finally:
         runtime.close()

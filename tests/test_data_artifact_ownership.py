@@ -28,12 +28,15 @@ def test_data_products_require_an_explicit_actual_producer(tmp_path, multiple, e
         document_path = workspace / 'outputs/result.json'
         document = json.loads(document_path.read_text())
         checkpoints = [item.relative_path for item in _completion_handoff(workspace, evidence).artifacts if item.role == 'checkpoint']
-        document['formal_runs'] = [{'run_key': 'collection', 'checkpoint_paths': checkpoints,
-                                   'evaluations': [{'attempt_key': 'assessment', 'metrics': document['metrics']}]}]
+        metrics = document['runs'][0]['evaluations'][0]['metrics']
+        document['runs'] = [{'run_key': 'collection', 'status': 'executed', 'summary': 'collection',
+                             'checkpoint_paths': checkpoints,
+                             'evaluations': [{'status': 'executed', 'metrics': metrics}]}]
         if multiple:
-            document['formal_runs'].append({'run_key': 'other-work', 'checkpoint_paths': [], 'evaluations': []})
+            document['runs'].append({'run_key': 'other-work', 'status': 'executed', 'summary': 'other work',
+                                     'checkpoint_paths': [], 'evaluations': []})
         if explicit:
-            document['formal_runs'][0]['artifact_paths'] = [relative]
+            document['runs'][0]['artifact_paths'] = [relative]
         document_path.write_text(canonical_json(document))
         accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         facts = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
@@ -69,16 +72,19 @@ def test_data_role_migration_preserves_existing_roles_and_constraints(tmp_path):
     insert = 'INSERT INTO rg_experiment_asset_roles VALUES (' + ','.join(['?'] * len(values)) + ')'
     with sqlite3.connect(database) as connection:
         connection.execute(insert, values)
-        before = connection.execute('SELECT * FROM rg_experiment_asset_roles').fetchall()
+        columns = [row[1] for row in connection.execute('PRAGMA table_info(rg_experiment_asset_roles)').fetchall()]
+        col_list = ', '.join(columns)
+        before = connection.execute(f'SELECT {col_list} FROM rg_experiment_asset_roles').fetchall()
     upgrade_database(database)
     upgrade_database(database)
     with sqlite3.connect(database) as connection:
-        assert connection.execute('SELECT * FROM rg_experiment_asset_roles').fetchall() == before
+        assert connection.execute(f'SELECT {col_list} FROM rg_experiment_asset_roles').fetchall() == before
+        post_insert = f'INSERT INTO rg_experiment_asset_roles ({col_list}) VALUES (' + ','.join(['?'] * len(values)) + ')'
         data = list(values)
         data[0], data[3], data[11] = 'new-role', 'data_asset', 'new-receipt'
-        connection.execute(insert, data)
+        connection.execute(post_insert, data)
         invalid = data.copy()
         invalid[0], invalid[1], invalid[11] = 'invalid-role', 'quest', 'invalid-receipt'
         with pytest.raises(sqlite3.IntegrityError):
-            connection.execute(insert, invalid)
+            connection.execute(post_insert, invalid)
         assert connection.execute('PRAGMA foreign_key_check').fetchall() == []

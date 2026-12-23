@@ -5466,16 +5466,6 @@ async def _process_harness_conformance(
 
     health = ReconciliationHealth()
     while True:
-        if clear_target_due:
-            cleared_refs = tuple(clear_target_due)
-            clear_target_due.clear()
-            for cleared_ref in cleared_refs:
-                next_due.pop(cleared_ref, None)
-                no_progress_count.pop(cleared_ref, None)
-                target_upstream_streaks.pop(cleared_ref, None)
-                upstream_errors.pop(cleared_ref, None)
-                operation_errors.pop(cleared_ref, None)
-        db = getattr(runtime, "_database", None)
         try:
             advanced = await _await_monitored_worker_call(
                 lambda: runtime.harnesses.advance_full_conformance(

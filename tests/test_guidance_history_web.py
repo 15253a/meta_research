@@ -70,7 +70,7 @@ def test_guidance_pages_bind_query_and_keep_empty_states_distinct(tmp_path):
         assert first["items"][0]["ref"] != second.json()["items"][0]["ref"]
         changed = client.get("/api/v1/research-library/human", params={**continuation, "query": "other"})
         assert changed.status_code == 409
-        assert changed.json()["detail"]["code"] == "research_query_changed"
+        assert changed.json()["detail"]["code"] == "precondition.failed"
         hc.submit_human_guidance(quest_ref=quest, original_text="Additional uncertainty.",
                                  strength=3, idempotency_key="later")
         assert client.get("/api/v1/research-library/human", params=continuation).status_code == 409

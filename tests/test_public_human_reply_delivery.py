@@ -216,7 +216,19 @@ def test_pending_reply_is_private_and_crash_recovery_resumes_library_material(tm
         assert reconciled["resolution"]["reason_code"] == "workspace_material_delivery_verified"
         exact = _accepted(_call(runtime, _channel(runtime, context), "human_interaction.read",
                                request_ref=opened["request_ref"], response_ref=response["response_ref"], byte_limit=16384))
-        assert json.loads(exact["text"])["response"]["delivery"] == response["delivery"]
+        projected_delivery = json.loads(exact["text"])["response"]["delivery"]
+        assert "sha256" not in projected_delivery["reply_file"]
+        assert projected_delivery["reply_file"] == {
+            k: v for k, v in response["delivery"]["reply_file"].items() if k != "sha256"
+        }
+        assert all("sha256" not in item for item in projected_delivery["uploaded_files"])
+        assert projected_delivery["uploaded_files"] == [
+            {k: v for k, v in item.items() if k != "sha256"}
+            for item in response["delivery"]["uploaded_files"]
+        ]
+        assert projected_delivery["work_materials"] == [{"reference_ref": "M1", "material_key": "M1"}]
+        assert "root_session_ref" not in projected_delivery
+        assert "cycle_ref" not in projected_delivery
         assert _native_file(runtime, context, response["delivery"]["uploaded_files"][0]).read_text() == "Exact lawful fulltext.\n"
         assert response["delivery"]["root_session_ref"] == scope["root_session_ref"]
         assert runtime.owners.research_memory.query_snapshot() == before

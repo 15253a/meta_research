@@ -16,18 +16,27 @@ class _AssetGapPlan(fixtures._DeterministicPlanSkill):
 
     def _document(self, request):
         document = super()._document(request)
-        binding = self.runtime.owners.research_memory.query_asset_version(self.source_ref).as_binding()
-        entry = {"evidence_ref": self.source_ref, "source_kind": "AssetVersion", "source_ref": self.source_ref,
-            "source_binding": binding.as_dict(), "reader": {"operation": "research_memory.content.read",
-            "args": {"source_ref": self.source_ref, "version_ref": self.source_ref}}}
-        use = {"obligation_key": document["gap_set"][0], "evidence_ref": self.source_ref,
-            "supported_claim": "The supplied material fixes the observed input for a new comparison.",
-            "support_boundary": "Input observation only; comparative performance remains an open gap.",
-            "contributing_idea_refs": [request.accepted_idea_set["candidates"][0]["candidate_key"]]}
-        document["coverage"][0]["evidence_uses"] = [use]
-        document["evidence_reuse_set"] = [use]
-        document["source_bindings"]["selected_evidence_bindings"] = [entry]
-        return _with_derived_answer_contract_hash(document, request)
+        quest_ref = request.context_pack["accepted_question_binding"]["quest_ref"]
+        document["obligations"][0]["evidence_uses"] = [
+            {
+                "evidence_ref": self.source_ref,
+                "claim": "The supplied material fixes the observed input for a new comparison.",
+            }
+        ]
+        document["selected_evidence_bindings"] = [
+            {
+                "entity_kind": "asset_version",
+                "category": "empirical",
+                "canonical_ref": self.source_ref,
+                "quest_ref": quest_ref,
+                "reader": {
+                    "operation_id": "research_memory.content.read",
+                    "arguments": {"source_ref": self.source_ref},
+                },
+                "metadata": {},
+            }
+        ]
+        return document
 
 
 class _InputBundle(_CurrentBindingBundleSkill):
@@ -89,13 +98,13 @@ def _accepted_target(runtime, quest):
     assert accepted_graph is not None, runtime.bundle_stage.query_current()
     request = runtime.owners.advancement_engine.query_bundle_stage_request(quest["cycle_ref"])
     plan = request.accepted_formal_plan
-    assert plan.plan_document["gap_set"] and plan.plan_document["experiment_briefs"]
-    assert plan.plan_document["bundle_disposition"] == "experiments_required"
+    assert plan.plan_document["gap_set"] and plan.plan_document["work_briefs"]
+    assert plan.plan_document["bundle_disposition"] == "work_required"
     submission = runtime.plan_stage.query_current()["run"]["submission_ref"]
     assert runtime.owners.research_memory.query_plan_document(submission).plan_document == plan.plan_document
     leaves = graph.resolve_plan_evidence_reuse_leaves(
         quest_ref=quest["quest_ref"], accepted_formal_plan=plan)
-    assert len(leaves) == 1 and leaves[0].role == "AssetVersion"
+    assert len(leaves) == 1 and leaves[0].role == "asset_version"
     target = accepted_graph.targets[0]
     graph.accept_formal_plan_content(formal_plan_ref=accepted_graph.formal_plan_ref,
         idempotency_key="asset-plan-content")
@@ -114,7 +123,7 @@ def test_gap_plan_selected_asset_version_prepares_real_target_proofs_without_dri
         role = _origin(runtime, selected, quest["quest_ref"], "selected-origin")
         plan.source_ref = bundle.source_ref = selected.version_ref
         target, accepted = _accepted_target(runtime, quest)
-        assert accepted.plan_document["source_bindings"]["selected_evidence_bindings"][0]["source_ref"] == selected.version_ref
+        assert accepted.plan_document["selected_evidence_bindings"][0]["canonical_ref"] == selected.version_ref
         assert target.spec["candidate"]["direct_accepted_input_asset_refs"] == [selected.version_ref]
         newer = _asset(runtime, "newer-same-asset", asset_ref=selected.asset_ref)
         _origin(runtime, newer, quest["quest_ref"], "newer-origin")

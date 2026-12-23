@@ -129,8 +129,12 @@ def test_completion_handoff_requires_a_selected_implementation() -> None:
         if artifact["role"] != "implementation"
     ]
 
+    # Decoding allows non-code / barrier completions without implementation;
+    # explicit require_implementation=True still enforces its presence.
+    decoded = decode_target_completion_handoff(json.dumps(document))
+    assert all(artifact.role != "implementation" for artifact in decoded.artifacts)
     with pytest.raises(TargetCompletionHandoffError):
-        decode_target_completion_handoff(json.dumps(document))
+        validate_target_completion_handoff(decoded, require_implementation=True)
 
     document["artifacts"] = [
         {"role": "result", "relative_path": "outputs/other.json"}
@@ -231,6 +235,12 @@ def test_completion_handoff_rejects_untyped_roles_with_its_typed_error() -> None
 
 def test_completion_handoff_bounds_final_artifacts_and_text_fields() -> None:
     document = _handoff_document()
+    document["artifacts"] = []
+    with pytest.raises(TargetCompletionHandoffError):
+        decode_target_completion_handoff(json.dumps(document))
+
+    # Preserving >64 independently addressable producer paths is supported.
+    document = _handoff_document()
     document["artifacts"] = [
         {"role": "result", "relative_path": "outputs/metrics.json"},
         *(
@@ -238,8 +248,8 @@ def test_completion_handoff_bounds_final_artifacts_and_text_fields() -> None:
             for index in range(64)
         ),
     ]
-    with pytest.raises(TargetCompletionHandoffError):
-        decode_target_completion_handoff(json.dumps(document))
+    decoded = decode_target_completion_handoff(json.dumps(document))
+    assert len(decoded.artifacts) == 65
 
     for field, value in (
         ("target_ref", " target:root-owned"),

@@ -98,7 +98,8 @@ def test_human_input_pages_reuse_encoding_and_one_verified_owner_read(source, mo
         offset = page["next_offset"]
     assert len(pages) >= 2
     assert "研究材料" in "".join(chunks)
-    assert len({page["content_hash"] for page in pages}) == 1
+    assert all("content_hash" not in page for page in pages)
+    assert len({page["total_bytes"] for page in pages}) == 1
     assert len(encodings) == 1
     assert len(verifications) == 2 * len(pages)
 

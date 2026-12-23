@@ -374,7 +374,7 @@ def test_ad2_1_unified_direct_guidance_browser_upload_and_cuts_legacy_inputs(
         read_detail = runtime.owners.human_collaboration.read_research_guidance(
             first_item["constraint_ref"],
             quest_ref=quest_ref,
-            version_ref=first_item["content_reader"]["arguments"]["version_ref"],
+            revision=first_item["revision"],
         )
         assert read_detail["guidance"]["text"] == body["text"]
     finally:
@@ -456,13 +456,15 @@ def test_ad2_visible_to_agents_filtering_and_a4_guidance_paging_redline(
         agent_list = op.handler(ctx, {"entry_kind": "materials"})
         assert not any(item["reference_ref"] in {reference_ref, "M1"} for item in agent_list["items"])
 
-        with pytest.raises(SemanticMcpError) as read_err:
-            op.handler(ctx, {"entry_kind": "materials", "reference_ref": "M1"})
-        assert read_err.value.code == "material_not_visible"
+        from meta_research.errors import DomainRejected
 
-        with pytest.raises(OwnerConflict) as auth_err:
+        with pytest.raises(DomainRejected) as read_err:
+            op.handler(ctx, {"entry_kind": "materials", "reference_ref": "M1"})
+        assert read_err.value.code == "resource.not_found"
+
+        with pytest.raises(DomainRejected) as auth_err:
             runtime.owners.human_collaboration._authorize_material(hidden.json(), ctx)
-        assert auth_err.value.code == "material_not_visible"
+        assert auth_err.value.code == "resource.not_found"
 
         # creation_inputs.material_snapshot and rg_overview filter hidden material.
         class _StubHuman:
@@ -524,7 +526,7 @@ def test_ad2_visible_to_agents_filtering_and_a4_guidance_paging_redline(
         assert dir_guide.status_code == 201, dir_guide.text
         dir_ref = str(dir_guide.json()["work_materials"][0]["references"][0]["reference_ref"])
         op2, ctx2 = _human_interaction_op(runtime, quest_ref)
-        listed_dir = op2.handler(ctx2, {"entry_kind": "materials", "reference_ref": dir_ref})
+        listed_dir = op2.handler(ctx2, {"entry_kind": "materials", "reference_ref": "M2"})
         assert any(entry.get("path") == "protocol.txt" for entry in listed_dir.get("entries", []))
         with runtime._database.read() as connection:
             access_rows = connection.execute(

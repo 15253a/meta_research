@@ -78,8 +78,12 @@ def test_question_entry_reaches_idea_plan_and_bundle_exact_content(committed_tar
     assert item["question_ref"] == request.accepted_question.question_ref
     assert _exact_json(runtime, channel, item["reader"], quest, limit=97)
     history = _follow(runtime, channel, item["history_reader"])
-    stages = {stage["stage"]: stage for cycle in history["items"]
-              for stage in cycle["stages"] if stage.get("content_state") == "available"}
+    stages = {
+        stage["stage"]: stage
+        for cycle in history["items"]
+        for stage in _follow(runtime, channel, cycle["reader"])["stages"]
+        if stage.get("content_state") == "available"
+    }
     assert {"idea", "plan", "bundle"} <= set(stages)
     bodies = {}
     for name in ("idea", "plan", "bundle"):
@@ -88,8 +92,8 @@ def test_question_entry_reaches_idea_plan_and_bundle_exact_content(committed_tar
             basis = _exact_json(runtime, channel, stages[name]["basis_reader"], quest)
             if "content_reader" in basis:
                 assert _exact_json(runtime, channel, basis["content_reader"], quest)
-    assert bodies["bundle"]["closure"]["bundle_report_ref"] == report.report_ref
-    assert bodies["bundle"]["closure"]["bundle_report_hash"] == report.report_hash
+    assert bodies["bundle"]["bundle_report_ref"] == report.report_ref
+    assert bodies["bundle"]["formal_plan_ref"] == report.report.formal_plan_ref
     for name in ("plan", "bundle"):
         stage = stages[name]
         wrong = {**_arguments(stage["reader"]), "source_ref": stage["outcome_ref"]}

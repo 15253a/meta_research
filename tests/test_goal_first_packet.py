@@ -9,7 +9,7 @@ from meta_research.owners.common import canonical_hash
 from meta_research.reasoning_skill import CodexReasoningSkillAdapter
 from test_plan_skill_adapter import _fake_codex
 from test_reasoning_skill_adapter import (
-    _FullConformanceAuthority, _SequenceRunner, _request, _stage_output,
+    _FullConformanceAuthority, _SequenceRunner, _request, _wire_stage_output,
 )
 from meta_research.bundle_skill import CodexBundleSkillAdapter
 from meta_research.human_guidance import GuidanceOperationIdentity
@@ -19,7 +19,7 @@ from meta_research.runtime_conditions import read_runtime_conditions, save_runti
 from test_human_guidance_providers import (
     _adapter, _bundle_runtime, _reasoning_runtime, _confirm_direct_quest,
     _confirm_deepfetch_quest, _finish_idea_stage, _finish_plan_stage,
-    _BundleTransport,
+    _BundleTransport, _seals,
 )
 from test_human_guidance_continuations import _AutonomousTransport, _configure
 from test_public_autonomous_creation import (
@@ -40,7 +40,7 @@ def test_reasoning_first_provider_receives_complete_goal_without_expanding_histo
     context["research_context"]["quest_goal_revision"] = goal
     history = "非当前历史正文。" * 10000
     context["question_literature_input"]["notes"] = history
-    runner = _SequenceRunner([_stage_output()])
+    runner = _SequenceRunner([_wire_stage_output()])
     adapter = CodexReasoningSkillAdapter(
         tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")),
         process_runner=runner,
@@ -91,12 +91,27 @@ def test_first_stage_provider_receives_owner_frozen_goal_and_enduring_conditions
         # A deliberately non-scientific controlled response ends the probe;
         # assertions concern the real first request, not model success.
         prompt = runner.calls[0][1]
-        binding = runner.inboxes[0]["binding"]
+        binding = _seals(provider)[0]["guidance_binding"]
         cut = runtime.owners.human_collaboration.recover_operation_guidance(
             GuidanceOperationIdentity(**binding["identity"]))
-        expected = {"goal": cut.direction_cut["goal"],
-                    "conditions": cut.direction_cut["conditions"]}
-        assert "current_goal_and_conditions=" + canonical_json(expected) in prompt
+        from meta_research.context_presentation import _denoise_presentation_value
+        view = json.loads(next(
+            line.removeprefix("provider_context_view=")
+            for line in prompt.splitlines()
+            if line.startswith("provider_context_view=")
+        ))
+        delivered_goal = (
+            view.get("required_material", {}).get("quest_goal_revision")
+            or view["sections"]["quest_goal_revision"]
+        )
+        assert _denoise_presentation_value(delivered_goal) == _denoise_presentation_value(
+            cut.direction_cut["goal"]
+        )
+        expected_conditions = {
+            "goal_revision_ref": cut.direction_cut["goal"]["goal_revision_ref"],
+            "conditions": cut.direction_cut["conditions"],
+        }
+        assert "current_conditions=" + canonical_json(expected_conditions) in prompt
         assert condition_text in prompt
         assert canonical_json(cut.direction_cut["work"]) not in prompt
     finally:
@@ -111,7 +126,25 @@ class _ReplayPrimary:
 
 
 class _ReplayingBundle(_ReplayPrimary, _BundleTransport):
-    pass
+    def generate_draft(self, request):
+        draft = super().generate_draft(request)
+        draft.draft["initial_strategy_update"]["candidates"][0]["risk_class"] = "high"
+        return draft
+
+    def finalize_draft(self, request, draft):
+        from test_public_bundle_stage import _HighRiskBundleSkill
+        return _HighRiskBundleSkill().finalize_draft(request, draft)
+
+    def schedule_targets(self, request):
+        self.call(request, f"dispatch-{request.generation}")
+        from meta_research.bundle_skill import BundleDispatchResult
+        return BundleDispatchResult(
+            action="wait",
+            selected_target_refs=(),
+            rationale="Waiting for high-risk authorization.",
+            native_session_ref=request.native_session_ref,
+            adapter_kind="test_deterministic",
+        )
 
 
 class _ReplayingReasoning(_ReplayPrimary, _AutonomousTransport):
@@ -129,14 +162,22 @@ def test_direction_is_frozen_for_replay_and_not_reinjected_on_same_root(tmp_path
     runner.runtime = runtime
     _configure(runtime)
     try:
-        def update_conditions(inbox):
-            quest = inbox["binding"]["quest_ref"]
+        def update_conditions(_inbox):
+            from sqlalchemy import text
+            with runtime._database.read() as connection:
+                quest = connection.execute(text("SELECT quest_ref FROM rg_quests LIMIT 1")).scalar_one()
             original = read_runtime_conditions(root, quest)
             save_runtime_conditions(root, quest, text="Later condition: use device B only.",
                                     expected_revision=original["revision"])
         runner.after_first = update_conditions
         if stage == "bundle":
-            _ready_launch(runtime)
+            _confirm_direct_quest(runtime)
+            _finish_idea_stage(runtime)
+            _finish_plan_stage(runtime)
+            for _ in range(16):
+                if len(runner.calls) >= 2:
+                    break
+                runtime.bundle_stage.process_once()
         else:
             _, _, checkpoint = _reach_autonomous_checkpoint(runtime)
             _drive_autonomous_creation_ready(runtime, checkpoint, key="changed-runtime-conditions")

@@ -294,16 +294,25 @@ class _ThreeBlockPlanSkill:
 
 
 def test_migration_0099_plan_tables_constraints_and_partial_unique_index(tmp_path: Path) -> None:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
     db_path = tmp_path / "t06_migration.sqlite3"
     upgrade_database(db_path)
 
-    assert schema_head() == "0101_r9_t09_bundle_dispatch_and_closure"
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(repo_root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(repo_root / "src" / "meta_research" / "migrations"))
+    script = ScriptDirectory.from_config(cfg)
+    head = schema_head()
+    assert script.get_heads() == [head]
+    assert "0099_r9_t06_plan_contract_migration" in {rev.revision for rev in script.walk_revisions()}
 
     with sqlite3.connect(db_path) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         version = conn.execute("SELECT version_num FROM alembic_version").fetchall()
-        assert version == [("0101_r9_t09_bundle_dispatch_and_closure",)]
+        assert version == [(head,)]
 
         for table in ("rm_plan_documents", "rg_formal_plan_decisions"):
             cols = {row[1]: row for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -478,13 +487,26 @@ def test_no_viable_candidate_skips_plan_and_bundle_reaches_reasoning_and_survive
         foreground = runtime.owners.advancement_engine.query_active_foregrounds()
         assert foreground
         assert foreground[0]["stage"].lower() == "reasoning"
-        # Verify overview skeleton reads NoViableCandidate summary
+        # Verify overview skeleton reads NoViableCandidate summary via Branch 2 cycle detail reader
         cycles = discover_question_cycles(
             runtime.owners.research_graph,
             quest_ref=quest["quest_ref"],
             question_ref=quest["question_ref"],
         )
-        stage = next(s for s in cycles["items"][0]["stages"] if s["stage"] == "idea")
+        from meta_research.historical_research import question_history_operations
+        from test_dataset_effect_scope_recovery import _scope
+        from test_root_workspace import _external_context
+
+        qh_op = question_history_operations(
+            research_graph=runtime.owners.research_graph,
+            agent_runtime=runtime.owners.agent_runtime,
+            research_memory=runtime.owners.research_memory,
+        )
+        detail = qh_op.handler(
+            _external_context(_scope(runtime, quest_ref=quest["quest_ref"])),
+            {"question_ref": quest["question_ref"], "cycle_ref": cycles["items"][0]["cycle_ref"]},
+        )
+        stage = next(s for s in detail["stages"] if s["stage"] == "idea")
         assert stage["reader"]["operation_id"] == "research_memory.content.read"
         assert "version_ref" not in stage["reader"]["arguments"]
         content_ref = stage["reader"]["arguments"]["source_ref"]
@@ -533,15 +555,28 @@ def test_plan_empty_work_briefs_skips_bundle_to_reasoning_and_survives_restart(t
                 break
         assert len(plan_skill.requests) == 1
         assert plan_skill.requests[0].rg_overview is not None
-        assert "human_requests" in plan_skill.requests[0].rg_overview
-        assert "materials" in plan_skill.requests[0].rg_overview
+        assert "human_interaction" in plan_skill.requests[0].rg_overview
+        assert {"requests", "materials"} <= set(plan_skill.requests[0].rg_overview["human_interaction"])
 
         cycles = discover_question_cycles(
             runtime.owners.research_graph,
             quest_ref=quest["quest_ref"],
             question_ref=quest["question_ref"],
         )
-        stages = cycles["items"][0]["stages"]
+        from meta_research.historical_research import question_history_operations
+        from test_dataset_effect_scope_recovery import _scope
+        from test_root_workspace import _external_context
+
+        qh_op = question_history_operations(
+            research_graph=runtime.owners.research_graph,
+            agent_runtime=runtime.owners.agent_runtime,
+            research_memory=runtime.owners.research_memory,
+        )
+        detail = qh_op.handler(
+            _external_context(_scope(runtime, quest_ref=quest["quest_ref"])),
+            {"question_ref": quest["question_ref"], "cycle_ref": cycles["items"][0]["cycle_ref"]},
+        )
+        stages = detail["stages"]
         plan_stage_entry = next(s for s in stages if s["stage"] == "plan")
         assert plan_stage_entry["reader"]["operation_id"] == "research_memory.content.read"
         assert "version_ref" not in plan_stage_entry["reader"]["arguments"]

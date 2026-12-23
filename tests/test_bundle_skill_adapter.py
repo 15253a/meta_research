@@ -1001,68 +1001,40 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert "Bundle" in contract
     assert contract not in primary_prompt
     assert "installed_experiment_provider_catalog=" not in primary_prompt
-    assert "Provider transport envelope" in primary_prompt
-    assert "Provider transport encoding" in primary_prompt
     assert set(primary_schema) == {
         "type",
         "additionalProperties",
         "properties",
         "required",
     }
-    assert primary_schema["required"] == ["provider_output"]
-    provider_output_schema = primary_schema["properties"]["provider_output"]
-    assert len(provider_output_schema["anyOf"]) == 2
-    target_plan_branch = next(
-        branch
-        for branch in provider_output_schema["anyOf"]
-        if "target_plan" in branch["properties"]
-    )
-    replan_branch = next(
-        branch
-        for branch in provider_output_schema["anyOf"]
-        if "replan_required" in branch["properties"]
-    )
-    assert target_plan_branch["additionalProperties"] is False
-    assert target_plan_branch["required"] == ["target_plan"]
-    assert replan_branch["additionalProperties"] is False
-    assert replan_branch["required"] == ["replan_required"]
-    assert "target_plan" not in replan_branch["properties"]
-    assert "replan_required" not in target_plan_branch["properties"]
-    target_plan_schema = target_plan_branch["properties"]["target_plan"]
-    assert "targets" not in target_plan_schema["properties"]
-    assert "strategy_complete" not in target_plan_schema["properties"]
-    target_schema = target_plan_schema["properties"]["initial_strategy_update"][
-        "properties"
-    ]["candidates"]["items"]
-    assert "target_type" not in target_schema["properties"]
-    assert "risk_class" in target_schema["required"]
-    assert "candidate" in target_schema["properties"]
-    assert "measurement_contract" in target_schema["required"]
-    measurement_schema = target_schema["properties"]["measurement_contract"]
-    assert measurement_schema["additionalProperties"] is False
-    protocol_schema = measurement_schema["properties"]["protocol_version"]
-    assert protocol_schema["additionalProperties"] is False
-    assert protocol_schema["required"] == [
-        "evaluation_data",
-        "split",
-        "preprocessing",
-        "required_metrics",
-        "optional_metrics",
-        "internal_part_keys",
-        "aggregation",
-        "preregistered_stop_rules",
+    assert primary_schema["additionalProperties"] is False
+    assert primary_schema["required"] == [
+        "action",
+        "targets",
+        "brief_reports",
+        "notes",
+        "escalation",
     ]
-    assert protocol_schema["properties"]["required_metrics"]["items"][
-        "additionalProperties"
-    ] is False
-    candidate_core = target_schema["properties"]["candidate"]["properties"]
-    assert not {
-        "title",
-        "hypothesis",
-        "variant_parameter",
-        "sample_count",
-        "target_type",
-    } & set(candidate_core)
+    assert primary_schema["properties"]["action"]["enum"] == [
+        "propose_targets",
+        "close_bundle",
+    ]
+    targets_branches = primary_schema["properties"]["targets"]["anyOf"]
+    assert targets_branches[1] == {"type": "null"}
+    assert targets_branches[0]["minItems"] == 1
+    target_schema = targets_branches[0]["items"]
+    assert target_schema["additionalProperties"] is False
+    assert set(target_schema["required"]) == {
+        "label",
+        "brief_keys",
+        "depends_on",
+        "input_refs",
+        "reference_baseline_refs",
+        "risk_class",
+        "evaluation_protocol",
+        "guidance",
+    }
+    assert "target_type" not in target_schema["properties"]
     assert "execution" not in target_schema["properties"]
     assert "semantic_inputs" not in target_schema["properties"]
     assert "required_metrics" in contract
@@ -1085,12 +1057,11 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert "measurement_contract" in contract
     assert contract not in batch_prompt
     assert "installed_experiment_provider_catalog" not in batch_prompt
-    assert "targets" not in batch_schema["properties"]
-    strategy_branches = batch_schema["properties"]["strategy_update"]["anyOf"]
-    assert strategy_branches[1] == {"type": "null"}
-    assert strategy_branches[0]["properties"]["candidates"]["minItems"] == 0
-    batch_candidate_schema = strategy_branches[0]["properties"]["candidates"]["items"]
-    assert "measurement_contract" in batch_candidate_schema["required"]
+    assert batch_schema == primary_schema
+    batch_targets_branches = batch_schema["properties"]["targets"]["anyOf"]
+    assert batch_targets_branches[1] == {"type": "null"}
+    assert batch_targets_branches[0]["minItems"] == 1
+    assert "risk_class" in batch_targets_branches[0]["items"]["required"]
     oversized_target = {
         **batch_request.current_targets[0],
         "prompt_padding": "x" * BUNDLE_TARGET_BATCH_PROMPT_MAX_BYTES,
@@ -1389,18 +1360,47 @@ def test_domain_validator_preserves_legal_nested_empty_object() -> None:
 
 
 @pytest.mark.parametrize(
-    ("provider_wire_mode", "encoded_document"),
+    ("case_id", "bad_output", "expected_detail_code"),
     [
-        ("strict", '{"alpha":1e999}'),
-        ("strict", '{"alpha":-1e999}'),
-        ("envelope_only", None),
-        ("raw", None),
+        (
+            "empty-targets",
+            {
+                "action": "propose_targets",
+                "targets": [],
+                "brief_reports": None,
+                "notes": "empty",
+                "escalation": None,
+            },
+            "target_plan_targets_empty",
+        ),
+        (
+            "unknown-action",
+            {
+                "action": "unknown_action",
+                "targets": None,
+                "brief_reports": None,
+                "notes": "bad",
+                "escalation": None,
+            },
+            "codex_bundle_primary_invalid",
+        ),
+        (
+            "legacy-envelope",
+            {"provider_output": {"unexpected": True}},
+            "codex_bundle_primary_invalid",
+        ),
+        (
+            "unexpected-root",
+            {"unexpected_root_key": 1},
+            "codex_bundle_primary_invalid",
+        ),
     ],
 )
 def test_invalid_provider_transport_is_terminal_and_never_replayed(
     tmp_path: Path,
-    provider_wire_mode: str,
-    encoded_document: str | None,
+    case_id: str,
+    bad_output: dict[str, object],
+    expected_detail_code: str,
 ) -> None:
     plan = _plan_document()
     context = {
@@ -1416,20 +1416,11 @@ def test_invalid_provider_transport_is_terminal_and_never_replayed(
         },
     }
     context_hash = canonical_hash(context)
-    target_plan = _target_plan(plan, context_hash)
-    if encoded_document is not None:
-        target_plan["initial_strategy_update"]["candidates"][0][
-            "measurement_contract"
-        ]["evaluation_protocol_lineage"] = encoded_document
-    workspace = tmp_path / (
-        "bundle-transport-"
-        + provider_wire_mode
-        + ("-negative" if encoded_document and "-1e999" in encoded_document else "")
-    )
+    workspace = tmp_path / f"bundle-transport-{case_id}"
     executable = str(_fake_codex(tmp_path / "codex-bundle-transport"))
     runner = _SequenceRunner(
-        [{"target_plan": target_plan}],
-        provider_wire_mode=provider_wire_mode,
+        [bad_output],
+        provider_wire_mode="raw",
     )
     adapter = CodexBundleSkillAdapter(
         workspace,
@@ -1469,7 +1460,7 @@ def test_invalid_provider_transport_is_terminal_and_never_replayed(
         adapter.generate_draft(request)
     assert caught.value.recovery_checkpoint is not None
     assert caught.value.recovery_checkpoint["contract_failure_detail_code"] == (
-        "codex_bundle_primary_invalid"
+        expected_detail_code
     )
     assert len(runner.calls) == 1
 

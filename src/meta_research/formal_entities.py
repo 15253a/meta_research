@@ -944,16 +944,16 @@ def _resolve_declared_variants(connection, *, items, result_document, root, acce
             continue
         selected = declarations.get(run_key)
         declaration, selector, explicit_per_run = (
-            selected if selected is not None else (None, '$.formal_runs', False)
+            selected if selected is not None else (None, 'runs', False)
         )
         if declaration is None:
-            if item['variant_ref'] is None and not item['reuse_variant_run'] and not item['reuse_evaluation_attempt']:
+            if item['variant_ref'] is None and not item['reuse_variant_run'] and not item.get('reuse_evaluation_attempt'):
                 record_issue(
                     target_content_issue(
                         'target_formal_variant_declaration_invalid',
                         f"{selector} (Run {run_key!r}) has no Baseline/Variant attribution. "
-                        "Declare baseline_forward_contract (on this Run or at top-level of outputs/result.json) "
-                        "together with a nonempty variant_recipe, or supply an existing variant_ref or variant_run_ref. "
+                        "Declare baseline (on this Run or at top-level of outputs/result.json) "
+                        "with an optional variant object, or supply an existing variant_ref or variant_run_ref. "
                         "Preserve existing work and artifacts, update outputs/result.json, and finish another normal turn.",
                         verify_only=verify_only,
                     ),
@@ -967,7 +967,7 @@ def _resolve_declared_variants(connection, *, items, result_document, root, acce
                 target_content_issue(
                     'target_formal_variant_declaration_invalid',
                     f"{selector} (Run {run_key!r}) combines variant_run_ref reuse with an inline variant "
-                    "declaration (baseline_forward_contract/variant_recipe). Remove the inline declaration when reusing a VariantRun.",
+                    "declaration (baseline/variant). Remove the inline declaration when reusing a VariantRun.",
                     verify_only=verify_only,
                 ),
                 run_key,
@@ -1568,7 +1568,7 @@ def _register_root_entities_impl(connection, *, root, authority, manifest, compl
                     code,
                     f"Run {run_key!r}: variant_ref={item['variant_ref']!r} or evaluation_ref={item['evaluation_ref']!r} "
                     "does not resolve to a matching accepted RG definition. Use a registered Variant/Evaluation ref for this Quest "
-                    "or declare baseline_forward_contract/variant_recipe.",
+                    "or declare baseline/variant.",
                     verify_only=verify_only,
                 ))
                 definition = None
@@ -3030,7 +3030,7 @@ def verify_formal_variant_scope(connection, *, target_ref, variant_refs, verify_
             issue = target_content_issue(
                 'target_formal_variant_scope_invalid',
                 f'Declared variant_ref {ref!r} belongs to another Quest ({row.quest_ref!r}), not {quest!r}. '
-                'Select a Variant registered in the current Quest or declare baseline_forward_contract/variant_recipe.',
+                'Select a Variant registered in the current Quest or declare baseline/variant.',
                 verify_only=verify_only,
             )
             if issues is not None and not verify_only and isinstance(issue, TargetContentIssue):

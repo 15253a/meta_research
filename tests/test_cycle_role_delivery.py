@@ -78,7 +78,11 @@ class _RoleReadingRunner(_ReadingRunner):
 
 
 def test_plan_delivers_methods_and_discloses_contracts_then_resumes_with_science(tmp_path):
-    runner = _RoleReadingRunner(_SequenceRunner([{"plan": _plan()}, {"plan": _plan("Corrected device comparison")}]), "plan_stage")
+    def _plan_wire(goal: str = "比较跨设备形态召回。") -> dict[str, object]:
+        full = _plan(goal)
+        return {k: full[k] for k in ("rationale", "obligations", "work_briefs")}
+
+    runner = _RoleReadingRunner(_SequenceRunner([_plan_wire(), _plan_wire("Corrected device comparison")]), "plan_stage")
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     request = _request(runtime_binding=adapter.runtime_binding())
     first = adapter.generate_draft(request)
@@ -166,7 +170,8 @@ def test_bundle_rolling_dispatch_keeps_methods_and_delivers_current_frontier(tmp
         root_session_ref=request.root_session_ref, native_session_ref=first.primary_session_ref,
         runtime_binding=request.runtime_binding, inbox_checkpoint=request.inbox_checkpoint,
     ))
-    assert canonical_json(plan) in runner.calls[0][1]
+    expected_plan_view = {k: v for k, v in plan.items() if k != "schema_ref"}
+    assert canonical_json(expected_plan_view) in runner.calls[0][1]
     assert dispatch.native_session_ref == first.primary_session_ref
     assert dispatch.selected_target_refs == ("target:accepted-structure",)
     assert runner.calls[1][0][-3:] == ["resume", first.primary_session_ref, "-"]
@@ -176,25 +181,24 @@ def test_bundle_rolling_dispatch_keeps_methods_and_delivers_current_frontier(tmp
 
 def test_reasoning_methods_survive_completion_rejection_and_successor_resume(tmp_path):
     from meta_research.reasoning_skill import CodexReasoningSkillAdapter
-    from test_reasoning_skill_adapter import _request as reasoning_request, _stage_output, _SequenceRunner as ReasoningRunner, _FullConformanceAuthority, _autonomous_resume_fixture
+    from test_reasoning_skill_adapter import _request as reasoning_request, _wire_stage_output, _SequenceRunner as ReasoningRunner, _FullConformanceAuthority
     base = reasoning_request()
-    checkpoint, creation, review = _autonomous_resume_fixture(base)
-    runner = _RoleReadingRunner(ReasoningRunner([_stage_output(), review]), "reasoning_stage")
+    runner = _RoleReadingRunner(ReasoningRunner([_wire_stage_output(), _wire_stage_output()]), "reasoning_stage")
     adapter = CodexReasoningSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     authority = _FullConformanceAuthority()
     adapter.bind_full_conformance_authority(authority)
     adapter.configure_resident_mcp_endpoint("http://127.0.0.1:8765")
     request = replace(base, runtime_binding=adapter.runtime_binding())
     first = adapter.generate_draft(request)
-    resumed = adapter.resume_after_autonomous_creation(replace(request,
+    resumed = adapter.generate_draft(replace(request,
         native_session_ref=first.primary_session_ref,
         predecessor_candidate_ref="reasoning-candidate:rejected",
         owner_rejection_receipt_ref="receipt:reasoning-completion-rejected", owner_rejection_kind="completion",
-        owner_feedback=("修正 autonomous completion 的 transition 表达。",)), checkpoint, creation)
+        owner_feedback=("修正 completion 的 transition 表达。",)))
     assert resumed.primary_session_ref == first.primary_session_ref
     assert runner.calls[1][0][-3:] == ["resume", first.primary_session_ref, "-"]
-    assert "修正 autonomous completion 的 transition 表达" in runner.calls[1][1]
-    assert "question:autonomous:1" in runner.calls[1][1]
+    assert "修正 completion 的 transition 表达" in runner.calls[1][1]
+    assert f"stage_request_ref={request.stage_request_ref}" in runner.calls[1][1].splitlines()
     assert len(authority.issued) == len(authority.revoked) == 2
 
 

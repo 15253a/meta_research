@@ -22,14 +22,12 @@ def test_owner_work_publication_and_reasoning_only_cite_real_metrics(tmp_path, a
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
         evaluations = [] if assessment is None else [{
-            "attempt_key": "assessment", "status": assessment,
+            "status": assessment,
             **({"metrics": metrics} if assessment == "executed" else {}),
         }]
-        document["formal_runs"] = [{"run_key": "actual-work", "evaluations": evaluations}]
-        document["metrics"] = metrics if assessment == "executed" else {}
-        document["result_disposition"] = "uncertain"
+        document["runs"] = [{"run_key": "actual-work", "status": "executed", "evaluations": evaluations}]
         path.write_text(canonical_json(document))
         accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         graph = runtime.owners.research_graph

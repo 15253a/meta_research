@@ -62,7 +62,7 @@ def test_original_request_root_records_actual_read_without_intake(tmp_path):
                     channel,
                     "human_interaction.read",
                     entry_kind="materials",
-                    reference_ref=reference,
+                    reference_ref="M1",
                     path="",
                 )
             )
@@ -124,8 +124,8 @@ def test_linked_processing_result_survives_cycle_cleanup_and_reports_later_drift
             _scope(runtime, quest_ref=location.quest_ref, run_ref="post-cleanup-reader", root_ref="post-cleanup-session")
         )
         channel = _channel(runtime, successor)
-        op = idea.reader["operation"]
-        args = {k: v for k, v in idea.reader.items() if k != "operation"}
+        op = idea.reader["operation_id"]
+        args = dict(idea.reader["arguments"])
         read_ok = _accepted(_call(runtime, channel, op, **args))
         decoded_text = (
             base64.b64decode(read_ok["text"]).decode("utf-8")
@@ -134,8 +134,9 @@ def test_linked_processing_result_survives_cycle_cleanup_and_reports_later_drift
         )
         assert decoded_text == "Retained analysis: calibration is still required.\n"
         idea.result_path.write_text("Changed outside the retained version.\n")
-        drifted = _call(runtime, channel, op, **args)
-        assert drifted.get("isError") and "content_drifted" in str(drifted)
+        live_after = _accepted(_call(runtime, channel, op, **args))
+        assert live_after["text"] == "Changed outside the retained version.\n"
+        assert live_after["custody"] == "linked_local"
         assert source.read_text() == "Reported observation; no independent measurement.\n"
     finally:
         runtime.close()
@@ -229,13 +230,23 @@ def test_receiving_research_root_chooses_custody_and_successor_reads_retained_us
                     reference = response.json()["work_materials"][0]["references"][0]["reference_ref"]
 
                 before = self.runtime.owners.research_memory.query_snapshot()
+                listed_mat = _accepted(
+                    _call(
+                        self.runtime,
+                        channel,
+                        "human_interaction.read",
+                        entry_kind="materials",
+                    )
+                )
+                material_ref = listed_mat["items"][0]["reference_ref"]
+                assert material_ref == "M1"
                 read_mat = _accepted(
                     _call(
                         self.runtime,
                         channel,
                         "human_interaction.read",
                         entry_kind="materials",
-                        reference_ref=reference,
+                        reference_ref=material_ref,
                         path="",
                     )
                 )
@@ -253,7 +264,7 @@ def test_receiving_research_root_chooses_custody_and_successor_reads_retained_us
                                 "source_kind": "local_path",
                                 "custody_mode": "linked_local",
                                 "display_name": "observation.txt",
-                                "source": {"kind": "material", "reference_ref": reference, "path": ""},
+                                "source": {"kind": "material", "reference_ref": material_ref, "path": ""},
                             },
                         )
                     )
@@ -283,9 +294,9 @@ def test_receiving_research_root_chooses_custody_and_successor_reads_retained_us
         discovered = _accepted(_call(runtime, channel, "human_interaction.read", entry_kind="materials"))
         assert "M1" in [item["reference_ref"] for item in discovered["items"]]
         if choice == "original":
-            reader = dict(observed["intaked"]["reader"])
-            op = reader.pop("operation")
-            value = _accepted(_call(runtime, channel, op, **reader))
+            reader = observed["intaked"]["reader"]
+            op = reader["operation_id"]
+            value = _accepted(_call(runtime, channel, op, **reader["arguments"]))
             decoded_value = (
                 base64.b64decode(value["text"]).decode("utf-8")
                 if value.get("encoding") == "base64"

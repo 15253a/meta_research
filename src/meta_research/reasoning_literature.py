@@ -53,6 +53,23 @@ def cited_literature_refs(*documents):
     return refs
 
 
+def cited_v2_evidence_refs(*documents):
+    refs=set()
+    for document in documents:
+        if not isinstance(document,dict):
+            continue
+        outcome=document.get("scientific_outcome",document)
+        if not isinstance(outcome,dict) or not isinstance(outcome.get("key_findings"),list):
+            continue
+        for finding in outcome["key_findings"]:
+            if not isinstance(finding,dict) or not isinstance(finding.get("evidence_refs"),list):
+                continue
+            for ref in finding["evidence_refs"]:
+                if isinstance(ref,str) and ref:
+                    refs.add(ref)
+    return refs
+
+
 def reasoning_literature_leaves(context_pack, *, revision_reader=None,
         revision_verifier=None, cited_documents=None):
     revision=frozen_reasoning_literature(context_pack,revision_reader=revision_reader,
@@ -65,17 +82,25 @@ def reasoning_literature_leaves(context_pack, *, revision_reader=None,
     # Old immutable packs retain their old complete leaf closure. New packs
     # store only actual citations, including citations removed in review.
     pointer=context_pack["question_literature_input"]["binding"].get("kind")=="QuestionLiteratureReference"
-    selected=cited_literature_refs(*cited_documents) if pointer and cited_documents is not None else None
-    leaves=[]
     seen=set()
+    validated=[]
     for record in records:
         if not isinstance(record,dict) or not isinstance(record.get("ref"),str) or record["ref"] in seen:
             raise OwnerConflict("reasoning_literature_binding_invalid")
         seen.add(record["ref"])
+        validated.append(record)
+    if pointer and cited_documents is not None:
+        explicit_selected=cited_literature_refs(*cited_documents)
+        if not explicit_selected.issubset(seen):
+            raise OwnerConflict("scientific_outcome_evidence_invalid")
+        v2_selected=cited_v2_evidence_refs(*cited_documents)&seen
+        selected=explicit_selected|v2_selected
+    else:
+        selected=None
+    leaves=[]
+    for record in validated:
         if selected is None or record["ref"] in selected:
             leaves.append({"kind":"LiteratureRecord","ref":record["ref"],
                 "evidence_basis":record.get("evidence_basis"),
                 "evidence_basis_ref":record.get("evidence_basis_ref")})
-    if selected is not None and not selected.issubset(seen):
-        raise OwnerConflict("scientific_outcome_evidence_invalid")
     return leaves

@@ -53,8 +53,10 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
     args = dict(source_ref=version_ref, version_ref=version_ref, offset=0, limit=16384)
     page = _accepted(_call(gateway, channel, "research_memory.content.read", **args))
     assert page["text"] in {"36\n", "169\n"}
-    binding = page["asset_binding"]
-    assert binding == memory.query_asset_version(version_ref).as_binding().as_dict()
+    assert "asset_binding" not in page
+    assert "receipt" not in page
+    assert page["source_ref"] == version_ref
+    binding = memory.query_asset_version(version_ref).as_binding().as_dict()
     assert binding["receipt"]["subject_ref"] == version_ref
     assert binding["asset_ref"] == artifact["asset_ref"]
     assert binding["content_hash"] == artifact["content_hash"]
@@ -76,10 +78,12 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
         effect_id="exact-reference", dataset_ref=dataset["dataset_ref"],
         question_ref=own.question_ref, research_ref=refs["target"], purpose="Reuse the actual bounded observation"))
     assert reference["result"]["dataset_ref"] == dataset["dataset_ref"]
-    # Dataset source reads return the same binding and receipt, not a reconstructed claim.
+    # Dataset source reads return the exact content without exposing internal hashes or bindings.
     dataset_page = _accepted(_call(gateway, channel, "research_memory.content.read",
         **{**args, "source_ref": dataset["dataset_ref"]}))
-    assert dataset_page["asset_binding"] == binding
+    assert dataset_page["text"] == page["text"]
+    assert "asset_binding" not in dataset_page
+    assert "receipt" not in dataset_page
     foreign_scope = _scope(runtime, quest_ref=foreign.quest_ref,
         run_ref="foreign-product-handoff", root_ref="foreign-product-handoff-root", root_kind="idea")
     foreign_channel = _channel(gateway, foreign_scope)
@@ -104,4 +108,6 @@ def test_native_formal_product_read_register_reference_and_reconcile(accepted_re
     assert _accepted(_call(gateway, current, "effects.reconcile",
         operation_id="research_graph.datasets.reference",
         effect_id="exact-reference")) == reference
-    assert _accepted(_call(gateway, current, "research_memory.content.read", **args))["asset_binding"] == binding
+    replayed_page = _accepted(_call(gateway, current, "research_memory.content.read", **args))
+    assert replayed_page["text"] == page["text"]
+    assert "asset_binding" not in replayed_page

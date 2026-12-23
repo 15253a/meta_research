@@ -451,7 +451,7 @@ def test_3b_human_guidance_read_idempotent_by_delivery_ref_and_resolves_receipts
             assert read1 == read2
             assert read1["full_read"] is True
             assert read1["received"] is True
-            assert read1["receipt"]["kind"] == "guidance_read"
+            assert "receipt" not in read1 and read1["delivery_ref"] == delivery["delivery_ref"]
 
             # Undetermined assessment -> unread resolution MUST still fail closed until a fresh read observes it!
             base_fb = dict(
@@ -466,7 +466,19 @@ def test_3b_human_guidance_read_idempotent_by_delivery_ref_and_resolves_receipts
                 runtime, token, "human_guidance.feedback",
                 **base_fb, effect_id="fb-uncertain", goal_impact="undetermined",
             )
-            receipt_ref = uncertain["receipt"]["receipt_ref"]
+            assert uncertain["goal_impact"] == "undetermined"
+            from sqlalchemy import text as _sql_text
+
+            with runtime._database.read() as _conn:
+                raw_receipt = str(
+                    _conn.execute(
+                        _sql_text(
+                            "SELECT receipt_json FROM hc_guidance_effects "
+                            "WHERE kind = 'feedback' ORDER BY rowid DESC LIMIT 1"
+                        )
+                    ).scalar_one()
+                )
+            receipt_ref = str(json.loads(raw_receipt)["receipt"]["receipt_ref"])
             _tool_error(
                 runtime, token, "human_guidance.feedback", "guidance_resolution_unread",
                 **base_fb, effect_id="fb-resolve", goal_impact="none", resolves_receipts=[receipt_ref],
@@ -476,14 +488,18 @@ def test_3b_human_guidance_read_idempotent_by_delivery_ref_and_resolves_receipts
                 runtime, token, "human_guidance.read",
                 delivery_ref=delivery["delivery_ref"], effect_id="fresh-read-after-assessment",
             )
-            assert fresh_read["receipt"]["receipt_ref"] != read1["receipt"]["receipt_ref"]
             assert any(item["receipt_ref"] == receipt_ref for item in fresh_read["goal_assessments"])
             resolved = _tool(
                 runtime, token, "human_guidance.feedback",
                 **{**base_fb, "reasons": "复核后确认目标保持不变。"},
                 effect_id="fb-resolve", goal_impact="none", resolves_receipts=[receipt_ref],
             )
-            assert resolved["goal_update_pending"] is False
+            assert resolved == {
+                "status": "accepted",
+                "delivery_ref": delivery["delivery_ref"],
+                "disposition": "considered",
+                "goal_impact": "none",
+            }
             observed["done"] = True
             return original_invoke(invocation)
 
@@ -567,9 +583,9 @@ def test_4_materials_read_optional_obs_copy_toctou_minimal_feedback_and_creation
             split_runtime = _make(tmp_path / "mat-split")
             try:
                 split_runtime.root_workspaces.configure_creation_endpoint("http://testserver")
+                confirmed = _confirm_direct_quest(split_runtime)
                 with TestClient(create_app_for_test(split_runtime)) as split_client:
                     split_headers = _login(split_client, split_runtime)
-                    confirmed = _confirm_direct_quest(split_runtime)
                     quest_ref = confirmed["receipts"]["quest_goal"]["subject_ref"]
                     question_ref = confirmed["receipts"]["question_identity"]["subject_ref"]
                     human = split_runtime.owners.human_collaboration

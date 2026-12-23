@@ -147,8 +147,15 @@ def test_incomplete_scientific_replan_enters_reasoning_without_forcing_targets(t
 
 
 class _EarlyScientificRoot(_CurrentBindingBundleSkill):
-    _target_plan = _TwoTargetBundleSkill._target_plan
     _second_dependencies = _TwoTargetBundleSkill._second_dependencies
+
+    def _target_plan(self, request):
+        plan = _TwoTargetBundleSkill._target_plan(self, request)
+        # Mark the second planned Target high-risk so the frontier enters
+        # Bundle scheduling (rather than #09 deterministic auto-dispatch) and can
+        # decide replan_required without launching the remaining Target.
+        plan["initial_strategy_update"]["candidates"][1]["risk_class"] = "high"
+        return plan
 
     def schedule_targets(self, request):
         if request.state["target_commit_refs"]:

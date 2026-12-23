@@ -21,14 +21,15 @@ def _accepted_run_with_two_work_items(tmp_path):
     runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     path = workspace / "outputs/result.json"
     document = json.loads(path.read_text())
-    metrics = document["metrics"]
-    document["formal_runs"] = [
-        {"run_key": "measured-work", "checkpoint_paths": [artifact.relative_path
+    metrics = document["runs"][0]["evaluations"][0]["metrics"]
+    document["runs"] = [
+        {"run_key": "measured-work", "status": "executed", "summary": "measured work",
+         "checkpoint_paths": [artifact.relative_path
             for artifact in _completion_handoff(workspace, evidence).artifacts if artifact.role == "checkpoint"],
-         "evaluations": [{"attempt_key": "main", "metrics": metrics}]},
-        {"run_key": "audit-work", "artifact_paths": ["logs/train.log"], "evaluations": []},
+         "evaluations": [{"status": "executed", "metrics": metrics}]},
+        {"run_key": "audit-work", "status": "executed", "summary": "audit work",
+         "artifact_paths": ["logs/train.log"], "evaluations": []},
     ]
-    document["metrics"] = {}
     path.write_text(canonical_json(document))
     accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
     return runtime, authority, handle, accepted
@@ -38,6 +39,7 @@ def _role_row(runtime, subject_ref):
     with runtime._database.read() as connection:
         return connection.execute(text(
             "SELECT * FROM rg_experiment_asset_roles WHERE subject_ref = :ref "
+            "AND role != 'implementation_asset' "
             "ORDER BY role, ordinal LIMIT 1"), {"ref": subject_ref}).mappings().one()
 
 
@@ -138,14 +140,15 @@ def test_historical_acceptance_replay_tolerates_adjusted_attribution(tmp_path):
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        document["formal_runs"] = [
-            {"run_key": "measured-work", "checkpoint_paths": [artifact.relative_path
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [
+            {"run_key": "measured-work", "status": "executed", "summary": "measured work",
+             "checkpoint_paths": [artifact.relative_path
                 for artifact in _completion_handoff(workspace, evidence).artifacts if artifact.role == "checkpoint"],
-             "evaluations": [{"attempt_key": "main", "metrics": metrics}]},
-            {"run_key": "audit-work", "artifact_paths": ["logs/train.log"], "evaluations": []},
+             "evaluations": [{"status": "executed", "metrics": metrics}]},
+            {"run_key": "audit-work", "status": "executed", "summary": "audit work",
+             "artifact_paths": ["logs/train.log"], "evaluations": []},
         ]
-        document["metrics"] = {}
         path.write_text(canonical_json(document))
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         graph = runtime.owners.research_graph
@@ -399,16 +402,15 @@ def test_reuse_reconciles_after_artifact_moved_away(tmp_path):
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        document["formal_runs"] = [
-            {"run_key": "measured-work",
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [
+            {"run_key": "measured-work", "status": "executed", "summary": "measured work",
              "checkpoint_paths": [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                                   if artifact.role == "checkpoint"],
-             "evaluations": [{"attempt_key": "main", "metrics": metrics}]},
-            {"run_key": "audit-work", "evaluations": [],
-             "artifact_paths": ["logs/train.log"]},
+             "evaluations": [{"status": "executed", "metrics": metrics}]},
+            {"run_key": "audit-work", "status": "executed", "summary": "audit work",
+             "evaluations": [], "artifact_paths": ["logs/train.log"]},
         ]
-        document["metrics"] = {}
         path.write_text(canonical_json(document))
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         graph = runtime.owners.research_graph

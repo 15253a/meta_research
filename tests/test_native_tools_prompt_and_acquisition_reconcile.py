@@ -88,7 +88,7 @@ def test_system_prompts_and_skills_clarify_native_shell_and_network_boundaries()
 
     first_creation_skill = (SKILLS_ROOT / "first_creation/SKILL.md").read_text(encoding="utf-8")
     assert "Shell" in first_creation_skill
-    assert 'web_search="disabled"' in first_creation_skill
+    assert 'web_search="live"' in first_creation_skill
 
     recorder_skill = (SKILLS_ROOT / "research-recorder/SKILL.md").read_text(encoding="utf-8")
     assert "无本地文件或 Shell 工具的只读角色" in recorder_skill

@@ -19,7 +19,7 @@ from unittest.mock import patch
 from meta_research import context_presentation, idea_skill, resource_preparation
 from meta_research.plan_skill import CodexPlanSkillAdapter
 from meta_research.owners.common import canonical_json
-from test_plan_skill_adapter import _fake_codex, _plan, _request, _SequenceRunner
+from test_plan_skill_adapter import _fake_codex, _request, _SequenceRunner, _wire_plan
 
 
 class _ReadCounter:
@@ -57,7 +57,7 @@ class _HashCounter:
 def measure_plan_preparation(directory: Path, level: int):
     """Observe binding -> generate without substituting either preparation."""
     directory.mkdir(parents=True)
-    runner = _SequenceRunner([{"plan": _plan()}])
+    runner = _SequenceRunner([_wire_plan()])
     adapter = CodexPlanSkillAdapter(directory / "provider",
         executable=str(_fake_codex(directory / "codex")), process_runner=runner)
     package_root = Path(idea_skill.__file__).resolve().parent

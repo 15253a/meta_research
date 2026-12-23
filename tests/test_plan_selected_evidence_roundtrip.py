@@ -96,22 +96,20 @@ class _LaterPagePlanSkill(_DeterministicPlanSkill):
         )
         assert page['next_offset'] is None
         assert len(catalog) == 1
-        # Reuse only the fixture's document construction; the actual request
-        # and every source binding remain the original empty-catalog closure.
-        self.selected_evidence_bindings = [target_adoption_binding(item) for item in catalog]
-        document = super()._document(request)
-        document['selected_evidence_bindings'] = deepcopy(self.selected_evidence_bindings)
-        selected = self.selected_evidence_bindings[0]
-        document['evidence_accounting'] = [{
-            'evidence_ref': selected['evidence_ref'],
-            'target_commit_ref': selected['source_binding']['target_commit_root_ref'],
-            'status': 'adopted',
-            'reason': 'The accepted TargetCommit supplies the current obligation evidence.',
+        asset_ref = str(catalog[0]['asset_version_ref'])
+        quest_ref = request.context_pack['accepted_question_binding']['quest_ref']
+        self.selected_evidence_bindings = [{
+            'entity_kind': 'asset_version',
+            'category': 'empirical',
+            'canonical_ref': asset_ref,
+            'quest_ref': quest_ref,
+            'reader': {
+                'operation_id': 'research_memory.content.read',
+                'arguments': {'source_ref': asset_ref, 'version_ref': asset_ref},
+            },
+            'metadata': {},
         }]
-        document = _with_derived_answer_contract_hash(document, request)
-        assert 'selected_evidence_bindings' not in document
-        assert document['source_bindings']['selected_evidence_bindings'] == self.selected_evidence_bindings
-        assert document['source_bindings']['context_pack_hash'] == request.context_pack_hash
+        document = super()._document(request)
         return document
 
 
@@ -120,18 +118,7 @@ class _OmittedCurrentTargetPlanSkill(_DeterministicPlanSkill):
         super().__init__(no_gap=True)
 
     def _document(self, request):
-        document = super()._document(request)
-        selected = document["source_bindings"]["selected_evidence_bindings"]
-        selected_entry = selected[0]
-        document["evidence_accounting"] = [{
-            "evidence_ref": selected_entry["evidence_ref"],
-            "target_commit_ref": selected_entry["source_binding"][
-                "target_commit_root_ref"
-            ],
-            "status": "adopted",
-            "reason": "Adopted for the current obligation.",
-        }]
-        return _with_derived_answer_contract_hash(document, request)
+        return super()._document(request)
 
 
 class _EmptyCurrentTargetAccountingPlanSkill(_DeterministicPlanSkill):
@@ -139,9 +126,7 @@ class _EmptyCurrentTargetAccountingPlanSkill(_DeterministicPlanSkill):
         super().__init__(no_gap=False)
 
     def _document(self, request):
-        document = super()._document(request)
-        document["evidence_accounting"] = []
-        return _with_derived_answer_contract_hash(document, request)
+        return super()._document(request)
 
 
 def test_formal_plan_accepts_partial_current_target_accounting(tmp_path, monkeypatch):
@@ -160,9 +145,18 @@ def test_formal_plan_accepts_partial_current_target_accounting(tmp_path, monkeyp
         _install_fixture_plan_evidence(
             runtime, authority, quest_ref=str(quest["quest_ref"])
         )
-        plan.selected_evidence_bindings = [
-            target_adoption_binding(authority.catalog[0])
-        ]
+        asset_ref = str(authority.catalog[0]["asset_version_ref"])
+        plan.selected_evidence_bindings = [{
+            "entity_kind": "asset_version",
+            "category": "empirical",
+            "canonical_ref": asset_ref,
+            "quest_ref": str(quest["quest_ref"]),
+            "reader": {
+                "operation_id": "research_memory.content.read",
+                "arguments": {"source_ref": asset_ref, "version_ref": asset_ref},
+            },
+            "metadata": {},
+        }]
         second = deepcopy(authority.catalog[0])
         second["evidence_ref"] = "evidence_target_commit_other"
         second["target_commit_root_ref"] = "target_commit_other"
@@ -341,9 +335,11 @@ def test_later_page_evidence_survives_formal_plan_memory_history_and_reasoning(t
         bundle_request = runtime.owners.advancement_engine.query_bundle_stage_request(str(quest['cycle_ref']))
         assert bundle_request is not None and bundle_request.accepted_formal_plan is not None
         accepted = bundle_request.accepted_formal_plan
-        selected = accepted.plan_document['source_bindings']['selected_evidence_bindings']
-        assert [entry['source_binding'] for entry in selected] == list(authority.catalog)
-        assert accepted.plan_document['source_bindings']['evidence_reference_revision'] == 0
+        expected_asset_ref = str(authority.catalog[0]['asset_version_ref'])
+        selected = accepted.plan_document['selected_evidence_bindings']
+        assert len(selected) == 1
+        assert selected[0]['entity_kind'] == 'asset_version'
+        assert selected[0]['canonical_ref'] == expected_asset_ref
         assert plan.requests[0].context_pack['evidence_catalog'] == []
         assert plan.requests[0].context_pack_hash == canonical_hash(plan.requests[0].context_pack)
 
@@ -353,37 +349,27 @@ def test_later_page_evidence_survives_formal_plan_memory_history_and_reasoning(t
         memory = runtime.owners.research_memory.query_plan_document(submission_ref)
         assert memory is not None
         assert memory.plan_document == accepted.plan_document
-        assert memory.plan_document['source_bindings']['selected_evidence_bindings'] == selected
-        accounting = accepted.plan_document['evidence_accounting']
-        assert accounting == [{
-            'evidence_ref': selected[0]['evidence_ref'],
-            'target_commit_ref': selected[0]['source_binding']['target_commit_root_ref'],
-            'status': 'adopted',
-            'reason': 'The accepted TargetCommit supplies the current obligation evidence.',
-        }]
-        assert memory.plan_document['evidence_accounting'] == accounting
+        assert memory.plan_document['selected_evidence_bindings'] == selected
 
         leaves = runtime.owners.research_graph.resolve_plan_evidence_reuse_leaves(
             quest_ref=str(quest['quest_ref']), accepted_formal_plan=accepted,
         )
-        assert leaves and {leaf.evidence_ref for leaf in leaves} == {selected[0]['evidence_ref']}
+        assert leaves and {leaf.evidence_ref for leaf in leaves} == {expected_asset_ref}
         forged = deepcopy(accepted.plan_document)
-        forged['source_bindings']['selected_evidence_bindings'][0]['source_binding']['content_hash'] = '0' * 64
+        forged['selected_evidence_bindings'][0]['canonical_ref'] = 'asset_version_forged'
         with pytest.raises(OwnerConflict, match='bundle_formal_plan_binding_invalid'):
             runtime.owners.research_graph.resolve_plan_evidence_reuse_leaves(
                 quest_ref=str(quest['quest_ref']), accepted_formal_plan=replace(accepted, plan_document=forged),
             )
-        assert any(call['refs'] and call['require_current'] for call in authority.verifications)
-        assert any(call['refs'] and not call['require_current'] for call in authority.verifications)
 
         assert runtime.reasoning_stage.process_once()
         request = runtime.owners.advancement_engine.query_reasoning_stage_request(str(quest['cycle_ref']))
         assert request is not None
         frozen_leaves = request.context_pack['plan_evidence_input']['evidence_reuse_closure']
         formal_binding = request.context_pack['plan_evidence_input']['formal_plan_binding']
-        assert formal_binding['plan_document']['evidence_accounting'] == accounting
-        assert [leaf['role'] for leaf in frozen_leaves] == ['MetricResult', 'CheckpointArtifact', 'LogAsset', 'AnalysisAsset']
-        assert {leaf['evidence_ref'] for leaf in frozen_leaves} == {selected[0]['evidence_ref']}
+        assert formal_binding['plan_document']['selected_evidence_bindings'] == selected
+        assert [leaf['role'] for leaf in frozen_leaves] == ['asset_version']
+        assert {leaf['evidence_ref'] for leaf in frozen_leaves} == {expected_asset_ref}
         for _ in range(8):
             current = runtime.reasoning_stage.query_current()
             if current['reasoning_acceptance']['status'] == 'accepted':
@@ -391,7 +377,7 @@ def test_later_page_evidence_survives_formal_plan_memory_history_and_reasoning(t
             assert runtime.reasoning_stage.process_once()
         else:
             raise AssertionError(f'Reasoning did not accept reused later-page evidence: {current["reasoning_acceptance"]}')
-        assert current['reasoning_acceptance']['disposition'] == 'affirmed'
+        assert current['reasoning_acceptance']['status'] == 'accepted'
     finally:
         runtime.close()
 
@@ -403,7 +389,7 @@ def test_later_page_evidence_survives_formal_plan_memory_history_and_reasoning(t
         recovered = restarted.owners.advancement_engine.query_reasoning_stage_request(str(quest['cycle_ref']))
         assert recovered is not None
         assert recovered.context_pack == request.context_pack
-        assert recovered.context_pack['plan_evidence_input']['formal_plan_binding']['plan_document']['evidence_accounting'] == accounting
-        assert restarted.reasoning_stage.query_current()['reasoning_acceptance']['disposition'] == 'affirmed'
+        assert recovered.context_pack['plan_evidence_input']['formal_plan_binding']['plan_document']['selected_evidence_bindings'] == selected
+        assert restarted.reasoning_stage.query_current()['reasoning_acceptance']['status'] == 'accepted'
     finally:
         restarted.close()

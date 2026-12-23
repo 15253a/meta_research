@@ -82,8 +82,8 @@ def test_appended_context_reads_exact_accepted_proposal_content(context_owner):
     result = owner.query_target_research_context(target_ref="target-1")
     assert result["bundle_notes"] == "Accepted audit handoff"
     assert result["bundle_notes_source_ref"] == "proposal-1"
-    assert result["bundle_notes_source_hash"] == canonical_hash(proposal)
-    assert result["bundle_notes_text_hash"] == hashlib.sha256(b"Accepted audit handoff").hexdigest()
+    assert "bundle_notes_source_hash" not in result
+    assert "bundle_notes_text_hash" not in result
     assert result["work_briefs"][0]["key"] == "audit"
     assert result["obligations"] == [{"key": "split"}]
 
@@ -95,8 +95,8 @@ def test_initial_context_retains_initial_notes(context_owner):
     result = owner.query_target_research_context(target_ref="target-1")
     assert result["bundle_notes"] == "Initial handoff"
     assert result["bundle_notes_source_ref"] == "initial-submission"
-    assert result["bundle_notes_source_hash"] == "b" * 64
-    assert result["bundle_notes_text_hash"] == hashlib.sha256(b"Initial handoff").hexdigest()
+    assert "bundle_notes_source_hash" not in result
+    assert "bundle_notes_text_hash" not in result
 
 
 def test_appended_context_without_notes_retains_initial_notes(context_owner):
@@ -119,7 +119,7 @@ def test_appended_context_inherits_last_nonempty_accepted_notes_within_its_cut(c
     result = owner.query_target_research_context(target_ref="target-1")
     assert result["bundle_notes"] == "prior accepted caveat"
     assert result["bundle_notes_source_ref"] == "proposal-prior"
-    assert result["bundle_notes_text_hash"] == hashlib.sha256(b"prior accepted caveat").hexdigest()
+    assert "bundle_notes_text_hash" not in result
 
 
 @pytest.mark.parametrize("damage", [

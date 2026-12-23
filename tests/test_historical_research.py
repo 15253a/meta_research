@@ -147,11 +147,30 @@ def test_historical_bundle_reads_ae_closure_and_rejects_drift(committed_targets)
     quest = request.accepted_question.quest_ref
     page = discover_question_cycles(owners.research_graph, quest_ref=quest,
                                     question_ref=request.accepted_question.question_ref)
-    item = next(stage for cycle in page["items"] for stage in cycle["stages"] if stage["stage"] == "bundle")
+    from types import SimpleNamespace
+    from meta_research.semantic_mcp import SemanticMcpGateway
+    op = question_history_operations(
+        research_graph=owners.research_graph,
+        agent_runtime=SimpleNamespace(verify_root_agent_runtime_scope=lambda **_k: {"quest_ref": quest}),
+        research_memory=owners.research_memory,
+    )
+    gw = SemanticMcpGateway((op,))
+    ch, _ = gw.issue_channel(
+        run_ref="r1", attempt_ref="a1", root_session_ref="s1", fence_ref="f1",
+        capability_binding_hash="a" * 64, root_kind="idea", phase="primary",
+        operation_ids=(QUESTION_HISTORY_OPERATION_ID,),
+    )
+    cycle_ref = page["items"][0]["cycle_ref"]
+    _, resp = gw.dispatch(ch.token, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": QUESTION_HISTORY_OPERATION_ID,
+        "arguments": {"question_ref": request.accepted_question.question_ref, "cycle_ref": cycle_ref},
+    }})
+    detail = resp["result"]["structuredContent"]
+    item = next(stage for stage in detail["stages"] if stage["stage"] == "bundle")
     result = read_historical_stage_content(owners.research_memory, quest_ref=quest, **item["reader"]["arguments"])
-    assert result["closure"]["bundle_report_ref"] == accepted.report_ref
-    assert result["closure"]["bundle_report"] == projection_plain_value(accepted.report)
-    assert result["closure"]["bundle_report_hash"] == accepted.report_hash
+    assert result["bundle_report_ref"] == accepted.report_ref
+    assert result["formal_plan_ref"] == accepted.report.formal_plan_ref
+    assert result["notes"] == accepted.report.notes
     import json
     chunks, offset = [], 0
     while True:
@@ -161,7 +180,7 @@ def test_historical_bundle_reads_ae_closure_and_rejects_drift(committed_targets)
         if accurate["next_offset"] is None:
             break
         offset = accurate["next_offset"]
-    assert json.loads("".join(chunks))["closure"]["bundle_report_ref"] == accepted.report_ref
+    assert json.loads("".join(chunks))["bundle_report_ref"] == accepted.report_ref
     with pytest.raises(OwnerConflict, match="content_source_unbound"):
         read_historical_stage_content(owners.research_memory, quest_ref="foreign", **item["reader"]["arguments"])
     with pytest.raises(OwnerConflict, match="content_version_unbound"):

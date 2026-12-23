@@ -971,13 +971,23 @@ class SemanticMcpGateway:
                 if inner_effect_id is not None and inner_effect_id != effect_id:
                     return None
             schema = operation.output_schema
-            props = schema.get("properties") if isinstance(schema, dict) else None
-            required_fields = (
-                set(schema.get("required", ())) if isinstance(schema, dict) else set()
+            branch_schemas: list[dict[str, object]] = (
+                [schema] if isinstance(schema, dict) else []
             )
-            expects_result_envelope = (
-                "result" in required_fields
-                or (isinstance(props, dict) and "result" in props)
+            if isinstance(schema, dict):
+                for kw in ("oneOf", "anyOf"):
+                    branches = schema.get(kw)
+                    if isinstance(branches, list):
+                        branch_schemas.extend(
+                            branch for branch in branches if isinstance(branch, dict)
+                        )
+            expects_result_envelope = any(
+                "result" in set(branch.get("required", ()))
+                or (
+                    isinstance(branch.get("properties"), dict)
+                    and "result" in branch["properties"]
+                )
+                for branch in branch_schemas
             )
             candidates: list[dict[str, object]] = []
             # 1. If the operation returns an unwrapped record (schema does not define a
@@ -997,25 +1007,33 @@ class SemanticMcpGateway:
                     top_candidate["status"] = batch_status
                 if _schema_problem(top_candidate, schema) is None:
                     candidates.append(top_candidate)
-                elif rec_status == "accepted" and isinstance(props, dict):
-                    status_schema = props.get("status")
-                    status_const = (
-                        status_schema.get("const")
-                        if isinstance(status_schema, dict)
-                        else None
-                    )
-                    if not isinstance(status_const, str) and isinstance(status_schema, dict):
-                        status_enum = status_schema.get("enum")
+                elif rec_status == "accepted":
+                    seen_status_consts: set[str] = set()
+                    for branch in branch_schemas:
+                        branch_props = branch.get("properties")
+                        if not isinstance(branch_props, dict):
+                            continue
+                        status_schema = branch_props.get("status")
+                        if not isinstance(status_schema, dict):
+                            continue
+                        status_const = status_schema.get("const")
+                        if not isinstance(status_const, str):
+                            status_enum = status_schema.get("enum")
+                            if (
+                                isinstance(status_enum, (list, tuple))
+                                and len(status_enum) == 1
+                                and isinstance(status_enum[0], str)
+                            ):
+                                status_const = status_enum[0]
                         if (
-                            isinstance(status_enum, (list, tuple))
-                            and len(status_enum) == 1
-                            and isinstance(status_enum[0], str)
+                            isinstance(status_const, str)
+                            and status_const not in seen_status_consts
                         ):
-                            status_const = status_enum[0]
-                    if isinstance(status_const, str):
-                        restored = {**top_candidate, "status": status_const}
-                        if _schema_problem(restored, schema) is None:
-                            candidates.append(restored)
+                            seen_status_consts.add(status_const)
+                            restored = {**top_candidate, "status": status_const}
+                            if _schema_problem(restored, schema) is None:
+                                candidates.append(restored)
+                                break
             if not candidates:
                 return None
             chosen = candidates[0]

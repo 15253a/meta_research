@@ -35,7 +35,8 @@ def test_guidance_first_delivery_and_changes_preserve_original_text_without_repe
         "quest-calibration", "snapshot", "a" * 64), "request", (delivery,))
     first = guidance_prompt(cut, include_body=True)
     assert first.count(guide["guidance"]["text"]) == 1
-    assert guide["guidance"]["work_materials"]["files"][0]["path"] in first
+    assert guide["guidance"]["work_materials"]["files"][0]["path"] not in first
+    assert "Device identity" in first
     assert "snapshot" not in first and "assistant_understanding" not in first
     assert '"scope_confirmation":"legacy_unconfirmed"' in first
     renewed = replace(cut, deliveries=(replace(delivery, delivery_ref="delivery-2"),))

@@ -265,7 +265,7 @@ def test_companion_reads_another_authorized_quests_accepted_formal_lineage(tmp_p
         assert reader["arguments"]["source_quest_ref"] == source_quest
         code = _accepted(_call(runtime, channel, reader["operation_id"], **reader["arguments"]))
         assert "content_hash" not in implementation
-        assert code["kind"] == "directory" and any(e["path"] == "calculate.py" for e in code["entries"])
+        assert code["kind"] == "directory" and any(e["kind"] == "file" and e["path"] == "calculate.py" for e in code["items"])
         missing = _accepted(_call(runtime, channel, "research_graph.target_formal_results.read",
             target_ref=handle.target_ref))
         assert missing == {"status": "not_found", "result": None}

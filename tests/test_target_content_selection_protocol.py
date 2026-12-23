@@ -35,18 +35,20 @@ def test_parent_and_file_scopes_share_one_capture_even_when_live_child_changes(t
     try:
         path = workspace / 'outputs/result.json'
         document = json.loads(path.read_text())
-        document['formal_runs'][0]['implementation_paths'] = ['implementation']
+        document['runs'][0]['implementation_paths'] = ['implementation']
         data = workspace / 'outputs/data'
         data.mkdir()
         (data / 'one.txt').write_text('one')
         (data / 'two.txt').write_text('two')
-        document['formal_runs'][0]['artifact_paths'].extend(
+        document['runs'][0]['artifact_paths'].extend(
             ['outputs/data', 'outputs/data/one.txt', 'outputs/data/two.txt'])
-        document['formal_runs'].append({'run_key': 'file-method', 'implementation_paths': ['implementation/train.py'],
+        document['runs'].append({'run_key': 'file-method', 'status': 'executed',
+            'implementation_paths': ['implementation/train.py'],
             'artifact_paths': [], 'checkpoint_paths': [], 'evaluations': []})
-        document['environment_candidates'] = [{'artifact_path': 'implementation/train.py',
-            'name': 'Training code', 'purpose': 'Reuse the exact adopted code'},
-            {'artifact_path': 'outputs/data/one.txt', 'name': 'One resource', 'purpose': 'Reuse one produced file'}]
+        document['candidates'] = {'environments': [
+            {'path': 'implementation/train.py', 'summary': 'Reuse the exact adopted code'},
+            {'path': 'outputs/data/one.txt', 'summary': 'Reuse one produced file'},
+        ]}
         path.write_text(canonical_json(document))
         original = module._freeze_artifact
         captured = []
@@ -78,14 +80,16 @@ def test_parent_and_file_scopes_share_one_capture_even_when_live_child_changes(t
         graph = runtime.owners.research_graph
         facts = graph.query_target_formal_results(handle.target_ref)
         primary = next(item for item in facts if item['run_key'] == 'primary')
-        assert len([role for role in primary['run_artifacts'] if role['role'] == 'data_asset']) == 1
+        data_roles = [role for role in primary['run_artifacts'] if role['role'] == 'data_asset']
+        assert len({role['version_ref'] for role in data_roles}) == 1
+        assert {role['selection_path'] for role in data_roles} == {None, 'one.txt', 'two.txt'}
         scopes = primary['variant_run']['inputs']['produced_selections']
         assert {scope['artifact_path'] for scope in scopes} >= {
             'outputs/data', 'outputs/data/one.txt', 'outputs/data/two.txt'}
         quest_ref = runtime.target_run_authorities.agent_runtime.query_target_workspace_quest_ref(handle)
         handoff = graph.query_target_result_handoff(handle.target_ref, quest_ref=quest_ref)
         candidates = handoff['resource_candidates']['environment_candidates']
-        resource = next(item for item in candidates if item['artifact_path'] == 'outputs/data/one.txt')
+        resource = next(item for item in candidates if item['path'] == 'outputs/data/one.txt')
         assert resource['producers']
         assert {producer['subject_ref'] for producer in resource['producers']} == {primary['variant_run_ref']}
         assert finalizer.finalize(handle=handle, evidence=evidence) == result
@@ -104,10 +108,10 @@ def test_invalid_declaration_is_persisted_before_any_freeze_or_intake(tmp_path, 
         else:
             document = json.loads(original)
             if bad == 'path':
-                document['formal_runs'][0]['implementation_paths'] = ['implementation/../outside']
+                document['runs'][0]['implementation_paths'] = ['implementation/../outside']
             else:
                 document['retained_artifacts'].append({
-                    'relative_path': 'implementation/train.py', 'role': 'analysis'})
+                    'path': 'implementation/train.py', 'role': 'analysis'})
             path.write_text(canonical_json(document))
         finalizer = _finalizer(runtime, lifecycle, memory, evidence,
                                graph_authority=runtime.owners.research_graph)
@@ -121,7 +125,8 @@ def test_invalid_declaration_is_persisted_before_any_freeze_or_intake(tmp_path, 
         completion = lifecycle.query_completion(handle.target_ref)
         assert all(getattr(completion, name) is None for name in (
             'implementation_revision_ref', 'implementation_tree_hash', 'result_document_hash', 'artifact_snapshot_hash'))
-        assert '$' in completion.candidate_rejection_feedback
+        expected_marker = {'json': '$', 'path': 'implementation_paths', 'retained': 'retained_artifacts'}[bad]
+        assert expected_marker in completion.candidate_rejection_feedback
         path.write_text(original)
         assert finalizer.finalize(handle=handle, evidence=evidence) == result
         assert lifecycle.query_completion(handle.target_ref) == completion
@@ -172,7 +177,7 @@ def test_local_inputs_keep_child_and_whole_asset_scopes_in_run_contract():
     consumer = {'run_key': 'use', 'local_inputs': [
         {'producer_run_key': 'produce', 'artifact_path': entry['declared_relative_path']}
         for entry in entries]}
-    document = {'formal_runs': [
+    document = {'runs': [
         {'run_key': 'produce', 'artifact_paths': [entry['declared_relative_path'] for entry in entries]}, consumer]}
     refs, selections = resolve_local_inputs(document, entries, consumer)
     assert len(set(refs)) == 3 and all(ref.startswith('content_selection_') for ref in refs[:2])

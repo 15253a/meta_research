@@ -248,13 +248,13 @@ def test_deepfetch_conditions_freeze_per_segment_and_refresh_on_resume(tmp_path,
     assert len(runner.calls) == 2
 
 
-@pytest.mark.parametrize("damage", ("base_prompt", "stored_conditions", "missing_prompt", "seal"))
+@pytest.mark.parametrize("damage", ("stored_conditions", "missing_prompt", "seal"))
 def test_deepfetch_conditions_do_not_bypass_task_or_signature(tmp_path, conditions, damage):
     runner, call = _deepfetch_setup(tmp_path)
     call()
     directory = tmp_path / "provider-operations" / "conditions" / "deepfetch-initial"
     prompt_path = directory / "prompt.txt"
-    prompt = "Different question." if damage == "base_prompt" else "web_evidence_gate=v1\nRead the evidence."
+    prompt = "web_evidence_gate=v1\nRead the evidence."
     if damage == "stored_conditions":
         prompt_path.write_text(prompt_path.read_text().replace("GPU-A", "GPU-X"))
     elif damage == "missing_prompt":

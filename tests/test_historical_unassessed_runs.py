@@ -4,7 +4,9 @@ import json
 import pytest
 from sqlalchemy import event, text
 
-from meta_research.formal_entities import _ensure_input, _ref, _register_run_checkpoints
+from meta_research.formal_entities import (
+    _ensure_input, _ref, _register_run_checkpoints, _variant_declaration,
+)
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.run_only_registration import _source_inputs
 from meta_research.target_run_finalizer import TargetRunFinalizer
@@ -19,10 +21,9 @@ def _historical_run(runtime, lifecycle, memory, handle, workspace, evidence):
     path, document = _declare(workspace, evidence)
     checkpoint = 'outputs/historical.ckpt'
     (workspace / checkpoint).write_bytes(b'actual historical checkpoint')
-    document['retained_artifacts'].append({'role': 'checkpoint', 'relative_path': checkpoint})
-    document['formal_runs'] = document['formal_runs'][:1]
-    document['formal_runs'][0]['checkpoint_paths'] = [checkpoint]
-    document['metrics'] = {}
+    document.setdefault('retained_artifacts', []).append({'role': 'checkpoint', 'path': checkpoint})
+    document['runs'] = document['runs'][:1]
+    document['runs'][0]['checkpoint_paths'] = [checkpoint]
     path.write_text(canonical_json(document))
     graph = runtime.owners.research_graph
     finalized = TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
@@ -34,17 +35,26 @@ def _historical_run(runtime, lifecycle, memory, handle, workspace, evidence):
     manifest = memory.query_for_completion(completion.completion_ref)
     target, authority, _, _ = graph._target_root_domain_context(
         completion=completion, manifest=manifest, result_document=manifest.result_document)
-    run = document['formal_runs'][0]
+    run = document['runs'][0]
     run_ref = _ref('variant_run', completion.completion_ref, run['run_key'])
     binding_ref = _ref('variant_input', run_ref)
     inputs = _source_inputs(completion, manifest, target, authority, run,
                            source_owner=graph, legacy_input_selection=True)
     assert 'input_selection_recorded' not in inputs
+    declaration = _variant_declaration(
+        run,
+        default_forward=document.get('baseline'),
+        default_recipe=None,
+        target_label=target.target_key,
+        target_ref=target.target_ref,
+        verify_only=True,
+    )
+    assert declaration is not None
     with runtime._database.write() as connection:
         _baseline_ref, variant_ref = _register_method(
             connection,
-            document['baseline_forward_contract'],
-            document['variant_recipe'],
+            declaration['forward'],
+            declaration['recipe'],
             accepted_at=completion.accepted_at,
         )
         def insert(table, _key, values):

@@ -39,11 +39,11 @@ def _report_work(workspace, evidence, *, report=True, status='executed', artifac
             *_completion_handoff(workspace, evidence).artifacts, TargetCompletionArtifact(role='analysis', relative_path=report_path))))
     document_path = workspace / 'outputs/result.json'
     document = json.loads(document_path.read_text())
-    document['metrics'] = {}
-    attempt = {'attempt_key': 'material-inspection', 'status': status, 'metrics': {}}
+    r9_status = 'not_executed' if status in {'blocked', 'cancelled'} else status
+    attempt = {'status': r9_status, 'metrics': {}}
     if artifact_paths is not None:
         attempt['artifact_paths'] = artifact_paths
-    document['formal_runs'] = [{'run_key': 'material-collection',
+    document['runs'] = [{'run_key': 'material-collection',
         'checkpoint_paths': [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                              if artifact.role == 'checkpoint'],
         'artifact_paths': ['logs/train.log'], 'evaluations': [attempt]}]
@@ -141,29 +141,29 @@ def test_report_does_not_waive_declared_required_metrics(tmp_path):
         runtime.close()
 
 
-@pytest.mark.parametrize('status', ['blocked', 'failed'])
+@pytest.mark.parametrize('status', ['not_executed', 'failed'])
 def test_report_file_does_not_turn_unperformed_or_failed_assessment_into_result(tmp_path, monkeypatch, status):
     _report_protocol(monkeypatch)
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         evidence, report_path = _report_work(workspace, evidence, status=status,
             artifact_paths=['outputs/analysis/evaluation/report.md'] if status == 'failed' else None)
-        if status == 'blocked':
+        if status == 'not_executed':
             # The retained report belongs to the work that actually happened;
             # an unperformed Evaluation cannot own a report artifact.
             result_path = workspace / 'outputs/result.json'
             document = json.loads(result_path.read_text())
-            document['formal_runs'][0]['artifact_paths'] = [report_path]
+            document['runs'][0]['artifact_paths'] = [report_path]
             result_path.write_text(canonical_json(document))
         accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         assert accepted.target_commit_ref
         fact, = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
         report = next(entry for entry in manifest.entries if entry.declared_relative_path == report_path)
         assert runtime.owners.research_memory.materialize_asset(report.binding.version_ref).content == (workspace / report_path).read_bytes()
-        owner_artifacts = fact['run_artifacts' if status == 'blocked' else 'evaluation_artifacts']
+        owner_artifacts = fact['run_artifacts' if status == 'not_executed' else 'evaluation_artifacts']
         assert report.binding.version_ref in {item['version_ref'] for item in owner_artifacts}
         assert fact['metric_result'] is None
-        assert (fact['evaluation_attempt'] is None) == (status == 'blocked')
+        assert (fact['evaluation_attempt'] is None) == (status == 'not_executed')
         if status == 'failed':
             assert fact['evaluation_attempt']['status'] == 'failed'
         with runtime._database.read() as connection:

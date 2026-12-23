@@ -97,7 +97,6 @@ def _install_accepted_target_commit(
         "evaluation_attempt_ref": evaluation_attempt_ref,
         "target_spec_hash": target.spec_hash,
         "closure_hash": closure_hash,
-        "result_disposition": "positive",
     }
     values = {
         **bindings,
@@ -120,10 +119,10 @@ def _install_accepted_target_commit(
         connection.execute(
             "INSERT INTO rg_target_commits (commit_ref, target_ref, "
             "target_run_ref, evaluation_attempt_ref, target_spec_hash, "
-            "closure_json, closure_hash, result_disposition, receipt_ref, "
+            "closure_json, closure_hash, receipt_ref, "
             "receipt_hash, committed_at) VALUES (:commit_ref, :target_ref, "
             ":target_run_ref, :evaluation_attempt_ref, :target_spec_hash, "
-            ":closure_json, :closure_hash, :result_disposition, :receipt_ref, "
+            ":closure_json, :closure_hash, :receipt_ref, "
             ":receipt_hash, 1.0)",
             values,
         )
@@ -302,7 +301,7 @@ def test_owner_verifier_rejects_before_rg_creates_any_target_row(
         else:
             raise AssertionError("forged source receipt reached RG Target creation")
         assert rejection is not None
-        assert rejection.reason_code == "target_candidate_owner_proof_unverified"
+        assert rejection.reason_code == "target_candidate_implementation_revision_unverified"
         assert any(
             "target_candidate_implementation_revision_unverified" in line
             for line in rejection.feedback

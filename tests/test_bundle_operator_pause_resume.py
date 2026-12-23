@@ -31,10 +31,27 @@ class _SupervisedBundle(CodexBundleSkillAdapter):
 
     def generate_draft(self, request):
         self.requests.append(request)
-        draft = _DeterministicBundleSkill().generate_draft(request)
-        schema = _compile_codex_output_schema(bundle_skill._target_plan_envelope_schema(request))
-        wire = _provider_wire_value({"target_plan": draft.draft}, schema)
-        (self.fixture_root / "next-output.json").write_text(json.dumps(wire["provider_output"]))
+        briefs = request.plan_document.get("work_briefs") or request.plan_document.get("experiment_briefs") or []
+        brief_keys = [str(brief.get("key") or brief.get("experiment_key")) for brief in briefs]
+        wire = {
+            "action": "propose_targets",
+            "targets": [
+                {
+                    "label": "target-1",
+                    "brief_keys": brief_keys[:1],
+                    "depends_on": [],
+                    "input_refs": [],
+                    "reference_baseline_refs": [],
+                    "risk_class": "normal",
+                    "evaluation_protocol": "Report exact validation metrics and qualitative observations.",
+                    "guidance": "Execute initial target covering the frozen work brief.",
+                }
+            ],
+            "brief_reports": None,
+            "notes": "Propose initial target for operator pause/resume verification.",
+            "escalation": None,
+        }
+        (self.fixture_root / "next-output.json").write_text(json.dumps(wire))
         return super().generate_draft(request)
 
 

@@ -7,7 +7,7 @@ import pytest
 from meta_research.reasoning_skill import CodexReasoningSkillAdapter
 from meta_research.owners.common import canonical_hash
 from test_reasoning_skill_adapter import (
-    _FullConformanceAuthority, _SequenceRunner, _fake_codex, _request, _stage_output,
+    _FullConformanceAuthority, _SequenceRunner, _fake_codex, _request, _wire_stage_output,
 )
 
 
@@ -20,7 +20,7 @@ def test_reasoning_first_packet_delivers_question_then_resumes_with_only_delta(t
         "background": "" if empty_supplements else "背景" * 5000 + "背景尾部",
         "scope_and_constraints": ("Only the frozen cohort" + " " + "" if empty_supplements else "约束" * 5000 + "不得推广到新群体").strip(),
     }
-    runner = _SequenceRunner([_stage_output(), _stage_output()])
+    runner = _SequenceRunner([_wire_stage_output(), _wire_stage_output()])
     adapter = CodexReasoningSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     adapter.bind_full_conformance_authority(_FullConformanceAuthority())
     adapter.configure_resident_mcp_endpoint("http://semantic-mcp.invalid")

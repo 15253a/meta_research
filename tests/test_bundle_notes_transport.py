@@ -47,7 +47,7 @@ def test_notes_remain_subject_to_complete_document_byte_budget(tmp_path):
         "formal_strategy_update_byte_budget_exceeded"
     )
     assert isinstance(caught.value.__cause__, ValueError)
-    assert caught.value.__cause__.__notes__ == ["FormalStrategyUpdate exceeds byte budget"]
+    assert caught.value.__cause__.diagnostic == "FormalStrategyUpdate exceeds byte budget"
     assert len(runner.calls) == 1
 
 

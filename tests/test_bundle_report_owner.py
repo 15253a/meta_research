@@ -455,7 +455,6 @@ def test_bundle_report_rejects_handoff_subset_when_rg_has_sibling_commit(
                     ),
                     "target_spec_hash": target.spec_hash,
                     "closure_hash": closure_hash,
-                    "result_disposition": "positive",
                 }
                 receipt_hash = _receipt_hash(
                     TARGET_COMMIT_RECEIPT_KIND,
@@ -465,9 +464,9 @@ def test_bundle_report_rejects_handoff_subset_when_rg_has_sibling_commit(
                 connection.execute(
                     "INSERT INTO rg_target_commits (commit_ref, target_ref, "
                     "target_run_ref, evaluation_attempt_ref, target_spec_hash, "
-                    "closure_json, closure_hash, result_disposition, receipt_ref, "
+                    "closure_json, closure_hash, receipt_ref, "
                     "receipt_hash, committed_at) VALUES (?, ?, ?, ?, ?, ?, ?, "
-                    "'positive', ?, ?, 22.0)",
+                    "?, ?, 22.0)",
                     (
                         measurement.target_commit_ref,
                         target.target_ref,
@@ -638,7 +637,6 @@ def test_bundle_report_rejects_legacy_or_non_exact_target_commit_closure(
                 "evaluation_attempt_ref": measurement.evaluation_attempt_ref,
                 "target_spec_hash": target.spec_hash,
                 "closure_hash": closure_hash,
-                "result_disposition": "positive",
             }
             receipt_hash = _receipt_hash(
                 TARGET_COMMIT_RECEIPT_KIND,
@@ -657,9 +655,9 @@ def test_bundle_report_rejects_legacy_or_non_exact_target_commit_closure(
                 connection.execute(
                     "INSERT INTO rg_target_commits (commit_ref, target_ref, "
                     "target_run_ref, evaluation_attempt_ref, target_spec_hash, "
-                    "closure_json, closure_hash, result_disposition, receipt_ref, "
+                    "closure_json, closure_hash, receipt_ref, "
                     "receipt_hash, committed_at) VALUES (?, ?, ?, ?, ?, ?, ?, "
-                    "'positive', ?, ?, 22.0)",
+                    "?, ?, 22.0)",
                     (
                         measurement.target_commit_ref,
                         target.target_ref,

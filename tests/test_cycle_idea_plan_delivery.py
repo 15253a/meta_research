@@ -7,7 +7,7 @@ import re
 import pytest
 
 from test_public_guidance_delivery import _developer
-from test_plan_skill_adapter import _fake_codex, _request, _plan, _SequenceRunner
+from test_plan_skill_adapter import _fake_codex, _request, _plan, _wire_plan, _SequenceRunner
 from meta_research.owners.common import canonical_hash
 from meta_research.plan_skill import CodexPlanSkillAdapter
 
@@ -39,7 +39,7 @@ class RoleReadingRunner:
 
 
 def test_plan_reads_role_contracts_on_demand_and_preserves_revision_input(tmp_path):
-    runner = RoleReadingRunner(_SequenceRunner([{"plan": _plan()}, {"plan": _plan("Revised gap rationale")}]),
+    runner = RoleReadingRunner(_SequenceRunner([_wire_plan(_plan()), _wire_plan(_plan("Revised gap rationale"))]),
         "plan_stage", ("references/contract.md", "references/owner-operations.md"))
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     request = _request(runtime_binding=adapter.runtime_binding())
@@ -86,7 +86,7 @@ def test_first_packet_omits_runtime_manifest_but_binds_the_signed_request(tmp_pa
         runner = IdeaRunner([{"outcome": _idea_set()}])
     else:
         adapter_type, make_request = CodexPlanSkillAdapter, _request
-        runner = _SequenceRunner([{"plan": _plan()}])
+        runner = _SequenceRunner([_wire_plan(_plan())])
     provider = tmp_path / "provider"
     adapter = adapter_type(provider, executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     binding = adapter.runtime_binding()

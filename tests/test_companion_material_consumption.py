@@ -42,7 +42,7 @@ def test_quest_companion_reads_original_request_materials_without_rebinding_or_f
             assert read["text"] == "Original observation: 17 degrees."
             denied = _call(self.runtime, channel, "human_interaction.read",
                 entry_kind="materials", reference_ref=self.foreign_reference)
-            assert denied["structuredContent"]["code"] == "material_not_visible"
+            assert denied["structuredContent"]["code"] == "resource.not_found"
             self.observed = read
             return super().reply(request)
 

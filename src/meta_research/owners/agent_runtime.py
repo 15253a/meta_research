@@ -3767,7 +3767,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
             # Re-enter the operation issuer. A racing receipt settlement simply
             # removes this root from the next inventory; it never becomes work.
             operation = self.harness_runs.latest_operation(run_ref)
-            if (self.harness_runs.target_run_failed(run_ref)
+            if (self.harness_runs.target_run_reconcilable(run_ref)
                     and operation is not None and (operation.status == "unknown_outcome"
                         or operation.status == "failed" and operation.outcome_code == "provider_terminal_reconciled")):
                 result.append(target_ref)
@@ -11122,6 +11122,8 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 "WHERE r.run_ref=:run_ref AND r.replacement_attempt_ref=:feedback_attempt_ref "
                 "AND r.reason_code='provider_result_correction' "
                 "AND c.attempt_ref=:attempt_ref AND c.fence_ref=:fence_ref "
+                "AND CASE WHEN json_valid(s.checkpoint_json) THEN "
+                "json_extract(s.checkpoint_json, '$.action') END = 'provider_result_correction' "
                 "ORDER BY s.created_at DESC LIMIT 1"
             ), {"run_ref": run_ref, "attempt_ref": attempt_ref, "fence_ref": fence_ref,
                 "feedback_attempt_ref": feedback_attempt_ref}).first()
@@ -21901,8 +21903,15 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                         dict[str, object], item["human_request_command"]
                     )
                     arguments = cast(dict[str, object], command["arguments"])
-                    wrapper = cast(dict[str, object], arguments["condition"])
-                    if wrapper.get("root") != expected_root:
+                    invalid_high_risk = (
+                        cast(dict[str, object], arguments["condition"]).get("root") != expected_root
+                        if "condition" in arguments
+                        else (
+                            arguments.get("request_kind") != "capability_authorization"
+                            or arguments.get("target_ref") != item.get("target_ref")
+                        )
+                    )
+                    if invalid_high_risk:
                         raise OwnerConflict("bundle_dispatch_frontier_invalid")
                 expected_generation = int(
                     connection.execute(
@@ -24807,7 +24816,7 @@ def _reasoning_checkpoint_rejection_lineage(
                 payload_hash=retired.decision_receipt_hash,
             )
         if replacement.reason_code not in {
-            "root_completion_rejected", "runtime_fence_replaced",
+            "root_completion_rejected", "runtime_fence_replaced", "operator_stopped_resume",
             "provider_result_correction", "human_request_resume_after_restart",
         }:
             return None, None
@@ -27019,6 +27028,7 @@ _TARGET_FRONTIER_STAGE_REPLACEMENT_REASONS = frozenset(
         "provider_result_correction",
         "root_completion_rejected",
         "runtime_fence_replaced",
+        "operator_stopped_resume",
     }
 )
 
@@ -32045,7 +32055,7 @@ def _resumed_bundle_checkpoint(connection, control):
             {"ref": ancestor.attempt_ref, "run": run.run_ref}).first()
         if link is None:
             break
-        if link.reason_code != "runtime_fence_replaced":
+        if link.reason_code not in {"runtime_fence_replaced", "operator_stopped_resume"}:
             return None
         previous = connection.execute(text("SELECT * FROM ar_stage_attempts WHERE attempt_ref=:ref"),
             {"ref": link.retired_attempt_ref}).one()

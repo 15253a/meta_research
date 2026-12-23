@@ -1169,25 +1169,21 @@ def read_historical_stage_content(memory, *, quest_ref, source_ref, version_ref=
                 or request.accepted_question.question_ref != cycle.question_ref
             ):
                 raise OwnerConflict("content_drifted")
-        if row.stage == "bundle" and row.disposition == "completed" and commit.closure is None:
-            raise OwnerConflict("content_unavailable")
         if row.stage == "bundle":
-            if not row.outcome_ref:
-                raise OwnerConflict("content_unavailable")
-            report_row = connection.execute(
-                text("SELECT report_ref, formal_plan_ref, report_json FROM ar_bundle_reports WHERE report_ref = :ref"),
-                {"ref": row.outcome_ref},
-            ).first()
-            if report_row is None:
+            report_row = (
+                connection.execute(
+                    text("SELECT report_ref, formal_plan_ref, report_json FROM ar_bundle_reports WHERE report_ref = :ref"),
+                    {"ref": row.outcome_ref},
+                ).first()
+                if row.outcome_ref and not (row.disposition == "completed" and commit.closure is None)
+                else None
+            )
+            raw_report = safe_json_dict(report_row.report_json) if report_row is not None else None
+            required_keys = ("formal_plan_ref", "target_outcomes", "brief_reports", "notes", "escalation")
+            if not raw_report or any(k not in raw_report for k in required_keys):
                 raise OwnerConflict("content_unavailable")
             from meta_research.bundle_protocol import BundleProtocolError, build_bundle_report_6
 
-            raw_report = safe_json_dict(report_row.report_json)
-            if not raw_report:
-                raise OwnerConflict("content_unavailable")
-            for required_key in ("formal_plan_ref", "target_outcomes", "brief_reports", "notes", "escalation"):
-                if required_key not in raw_report:
-                    raise OwnerConflict("content_unavailable")
             try:
                 return build_bundle_report_6(
                     bundle_report_ref=str(report_row.report_ref),

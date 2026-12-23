@@ -49,15 +49,18 @@ class _CompleteAfterRecovery(_SignedCeilingRunner):
         metrics = {key: float(completed.stdout.strip()) for key in
                    authority.measurement_contract.protocol_version.required_metric_keys}
         document = {
-            "schema_ref": authority.measurement_contract.result_schema_ref,
-            "result_disposition": "positive", "metrics": metrics,
-            "formal_runs": [{"run_key": "issue296-recovered-calculation",
+            "runs": [{
+                "run_key": "issue296-recovered-calculation",
+                "status": "executed",
+                "summary": "Controlled resumed calculation completed.",
                 "artifact_paths": ["logs/evaluate.log"],
                 "checkpoint_paths": ["outputs/final.ckpt"],
-                "evaluations": [{"attempt_key": "continued", "metrics": metrics, "artifact_paths": []}]}],
+                "evaluations": [{"status": "executed", "metrics": metrics}],
+            }],
             "retained_artifacts": [
-                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
-                {"role": "log", "relative_path": "logs/evaluate.log"}],
+                {"role": "checkpoint", "path": "outputs/final.ckpt"},
+                {"role": "log", "path": "logs/evaluate.log"}],
+            "notes": "Controlled resumed calculation completed.",
         }
         self.result_bytes = canonical_json(document).encode()
         (root / "outputs/result.json").write_bytes(self.result_bytes)

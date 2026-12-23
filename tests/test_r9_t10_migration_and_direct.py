@@ -52,14 +52,23 @@ def _h(ch: str) -> str:
 
 
 def test_migration_0103_single_head_and_foreign_keys(tmp_path: Path) -> None:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
     db_path = tmp_path / "fresh.sqlite3"
-    assert schema_head() == EXPECTED_HEAD
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(repo_root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(repo_root / "src" / "meta_research" / "migrations"))
+    script = ScriptDirectory.from_config(cfg)
+    head = schema_head()
+    assert script.get_heads() == [head]
+    assert EXPECTED_HEAD in {rev.revision for rev in script.walk_revisions()}
     _upgrade_to_revision(db_path, "head")
 
     db = Database(db_path)
     with db.read() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
-        assert version == [(EXPECTED_HEAD,)]
+        assert version == [(head,)]
         fk_violations = list(conn.exec_driver_sql("PRAGMA foreign_key_check"))
         assert fk_violations == []
 

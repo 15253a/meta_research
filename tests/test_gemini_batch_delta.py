@@ -356,12 +356,18 @@ def test_missing_completion_reader_reconstructs_without_repeating_contract(tmp_p
     assert "completion_contract" not in view
     assert "semantic_delta" not in view["responsibility_index"]["experiments"][0]
     fallback=view["completion_contract_reconstruction"]
-    briefs={b["experiment_key"]: b for b in request.plan_document["experiment_briefs"]}
+    briefs={b["key"]: b for b in request.plan_document["work_briefs"]}
     experiments=[]
     for indexed in view["responsibility_index"]["experiments"]:
         brief=briefs[indexed["experiment_key"]]
-        experiments.append({"brief":{**indexed,"semantic_delta":brief["semantic_delta"]},
-            "semantic_inputs":{k:brief[k] for k in ("experiment_key","goal","characteristics","boundary_constraints","semantic_delta")}})
+        experiments.append({"brief":{**indexed,"semantic_delta":brief["design_and_constraints"]},
+            "semantic_inputs":{
+                "experiment_key": brief["key"],
+                "goal": brief["goal"],
+                "characteristics": brief["design_and_constraints"],
+                "boundary_constraints": brief["design_and_constraints"],
+                "semantic_delta": brief["design_and_constraints"],
+            }})
     expected = request.initial_target_plan["completion_contract"]
     assert fallback["schema_ref"] == expected["schema_ref"]
     assert fallback["plan_document_hash"] == expected["plan_document_hash"]

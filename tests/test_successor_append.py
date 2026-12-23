@@ -55,7 +55,7 @@ def successor_proposal(tmp_path):
         assert run.execution is not None
         checkpoint = runtime.bundle_stage._drain_bundle_inbox(run)
         plan = current['stage_run_request']['accepted_formal_plan_binding']['plan_document']
-        key = plan['experiment_briefs'][1]['experiment_key']
+        key = plan['work_briefs'][1]['key']
         spec = _formal_candidate(completion_document=graph.target_plan['completion_contract'], label='successor-followup', experiment_key=key, cell=f'measurement:{key}', depends_on=())
         proposal = runtime.owners.agent_runtime.record_bundle_target_proposal(
             run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref,

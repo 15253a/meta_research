@@ -179,6 +179,9 @@ def test_canonical_json_object_transport_is_schema_constrained_and_decoded() -> 
     assert _decode_codex_provider_output(
         {"document": '{"alpha":{}}'}, raw_schema
     ) == {"document": {"alpha": {}}}
+    assert _decode_codex_provider_output(
+        {"document": '{"alpha": 1}'}, raw_schema
+    ) == {"document": {"alpha": 1}}
 
 
 @pytest.mark.parametrize(
@@ -187,7 +190,6 @@ def test_canonical_json_object_transport_is_schema_constrained_and_decoded() -> 
         '{"alpha":1,"alpha":2}',
         "[]",
         "{}",
-        '{"alpha": 1}',
         '{"alpha":{"beta":{"gamma":{"delta":{"epsilon":1}}}}}',
         '{"alpha":[1,2,3,4,5]}',
         '{"alpha":"0123456789abcdefg"}',

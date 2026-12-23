@@ -39,6 +39,7 @@ from meta_research.acquisition import (
 from meta_research.bundle_contract import (
     target_execution_assertion,
     target_execution_authorization_requirement,
+    target_execution_help_context,
 )
 from meta_research.bundle_protocol import (
     BundleProtocolError,
@@ -1805,6 +1806,13 @@ def _open_q3_slim_capability_authorization(
         target_spec_hash=target_spec_hash,
         risk_class="high",
     )
+    help_context = target_execution_help_context(spec)
+    if reason_text:
+        help_context = {
+            **help_context,
+            "problem": reason_text[:4000],
+            "impact": reason_text[:4000],
+        }
     target_assertion: dict[str, object] = {
         "schema_ref": "meta-research/root-agent-human-request-target/v1",
         "root": {
@@ -1816,14 +1824,8 @@ def _open_q3_slim_capability_authorization(
             "waiter_generation": generation,
         },
         "condition": target_condition,
+        "help_context": help_context,
     }
-    if reason_text:
-        target_assertion["help_context"] = {
-            "background": str(spec.get("guidance") or spec.get("label") or target_ref)[:4000],
-            "problem": reason_text[:4000],
-            "requested_delivery": f"Approve or decline execution of high-risk Target {target_ref}.",
-            "impact": reason_text[:4000],
-        }
     required_authorization = target_execution_authorization_requirement(
         quest_ref=quest_ref,
         stage_request_ref=stage_request_ref,

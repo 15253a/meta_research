@@ -27,6 +27,7 @@ LATE_NOTE = "实施后备注：新发现缺失访谈记录；保留不一致案�
 
 
 def _context_sections(prompt, context_hash, *, complete_sections):
+    del context_hash
     lines = [line for line in prompt.splitlines() if line.startswith("provider_context_view=")]
     assert len(lines) == 1
     view = json.loads(lines[0].split("=", 1)[1])
@@ -35,8 +36,8 @@ def _context_sections(prompt, context_hash, *, complete_sections):
     assert set(view["section_delivery"].values()) <= {"complete", "preview", "omitted"}
     for section in complete_sections:
         assert view["section_delivery"][section] == "complete"
-    assert view["source_context_pack_hash"] == context_hash
-    assert view["reader"]["operation"] == "research_memory.stage_context.read"
+    assert "source_context_pack_hash" not in view
+    assert view["reader"]["operation_id"] == "research_memory.stage_context.read"
     return view["sections"]
 
 
@@ -46,6 +47,7 @@ def _preview_rows(value):
 
 def test_compact_idea_is_accepted_and_notes_are_not_rewritten():
     old = idea_fixtures._idea_set()
+    old.pop("notes", None)
     old_hash = canonical_hash(old)
     assert validate_idea_outcome(old, question_ref="question:1", context_pack_ref="context-pack:1", accepted_evidence_refs={"asset:accepted-1"}) == old_hash
     compact = deepcopy(old)
@@ -63,7 +65,7 @@ def test_idea_method_notes_distinguish_material_candidates_and_successors():
     outcome["notes"] = "方法备注：核对访谈样本与现场观察记录。"
     first = outcome["candidates"][0]
     first["rationale"] = "用参与式观察检验口述材料与现场行为是否一致。"
-    second = {**deepcopy(first), "candidate_key": "archival-comparison", "rationale": "用历史档案比较检验回忆偏差；核对同期独立记录。"}
+    second = {**deepcopy(first), "key": "archival-comparison", "rationale": "用历史档案比较检验回忆偏差；核对同期独立记录。"}
     outcome["candidates"].append(second)
     validate_idea_outcome(outcome, question_ref=None, context_pack_ref=None, accepted_evidence_refs=None)
     before = material_outcome_hash(outcome)
@@ -77,26 +79,18 @@ def test_idea_method_notes_distinguish_material_candidates_and_successors():
 
 def test_blank_idea_notes_equal_absence_without_changing_legacy_material_hash():
     legacy = idea_fixtures._idea_set()
+    legacy.pop("notes", None)
     before = material_outcome_hash(legacy)
     empty = deepcopy(legacy)
     empty["notes"] = " \n\t"
-    for candidate in empty["candidates"]:
-        candidate["notes"] = ""
     assert material_outcome_hash(empty) == before
     assert "notes" not in legacy
 
 
 def test_actual_plan_provider_accepts_compact_output_and_passes_idea_notes(tmp_path):
-    plan = deepcopy(plan_fixtures._plan())
-    plan["notes"] = NOTE
-    omitted = ("evidence_reuse_set", "gap_set", "idea_trace", "bundle_disposition", "source_bindings")
-    for field in omitted:
-        plan.pop(field)
-    plan["selected_evidence_bindings"] = []
-    plan["answer_contract"].pop("answer_contract_hash", None)
-    runner = plan_fixtures._SequenceRunner([
-        {"plan": plan}, { "final_plan": plan, },
-    ])
+    wire_plan = plan_fixtures._wire_plan()
+    omitted = ("evidence_reuse_set", "gap_set", "idea_trace", "bundle_disposition", "source_bindings", "selected_evidence_bindings")
+    runner = plan_fixtures._SequenceRunner([wire_plan])
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(plan_fixtures._fake_codex(tmp_path / "codex")), process_runner=runner)
     idea = deepcopy(plan_fixtures._IDEA_SET)
     idea["notes"] = NOTE
@@ -106,24 +100,21 @@ def test_actual_plan_provider_accepts_compact_output_and_passes_idea_notes(tmp_p
     request = plan_fixtures._request(runtime_binding=adapter.runtime_binding(), accepted_idea_set=idea, context_pack=context, context_pack_hash=canonical_hash(context))
     result = adapter.execute(request)
     validate_plan_skill_result(request, result)
-    assert result.final_plan["notes"] == NOTE
-    assert result.final_plan["evidence_reuse_set"] == []
-    assert result.final_plan["source_bindings"]["selected_evidence_bindings"] == []
-    assert result.final_plan["gap_set"] == [row["obligation_key"] for row in plan["coverage"]]
-    for _, prompt, schema in runner.calls:
-        assert canonical_json(idea) in prompt
-        output_key = "plan" if "plan" in schema["properties"] else "final_plan"
-        properties = schema["properties"][output_key]["properties"]
-        assert "notes" in properties
-        assert not set(omitted) & set(properties)
+    assert result.final_plan["selected_evidence_bindings"] == []
+    assert result.final_plan["gap_set"] == [row["key"] for row in wire_plan["obligations"] if row["status"] == "gap"]
+    assert result.final_plan["bundle_disposition"] == "work_required"
+    assert len(runner.calls) == 1
+    _, prompt, schema = runner.calls[0]
+    assert canonical_json(idea) in prompt
+    properties = schema["properties"]
+    assert set(properties) == {"rationale", "obligations", "work_briefs"}
+    assert not set(omitted) & set(properties)
 
 
 def _reasoning_prompt(tmp_path, notes):
     tmp_path.mkdir(parents=True, exist_ok=True)
-    output = reasoning_fixtures._stage_output()
-    output["scientific_outcome"]["notes"] = NOTE
-    review = {"schema_ref": reasoning_fixtures.REASONING_REVIEW_SCHEMA_REF,  "final_output": output, }
-    runner = reasoning_fixtures._SequenceRunner([output, review])
+    output = reasoning_fixtures._wire_stage_output()
+    runner = reasoning_fixtures._SequenceRunner([output])
     adapter = CodexReasoningSkillAdapter(tmp_path / "provider", executable=str(reasoning_fixtures._fake_codex(tmp_path / "codex")), process_runner=runner)
     adapter.bind_full_conformance_authority(reasoning_fixtures._FullConformanceAuthority())
     adapter.configure_resident_mcp_endpoint("http://127.0.0.1:8765")
@@ -133,7 +124,7 @@ def _reasoning_prompt(tmp_path, notes):
     request = replace(request, runtime_binding=adapter.runtime_binding(), context_pack=context, context_pack_hash=canonical_hash(context))
     draft = adapter.generate_draft(request)
     result = adapter.finalize_draft(replace(request, native_session_ref=draft.primary_session_ref), draft)
-    assert result.scientific_outcome["notes"] == NOTE
+    assert result.scientific_outcome["essence"] == output["outcome"]["essence"]
     sections = _context_sections(runner.calls[0][1], request.context_pack_hash,
         complete_sections=("upstream_stage_closure",))
     assert _preview_rows(sections["upstream_stage_closure"])[-1]["closure"] == {
@@ -150,7 +141,7 @@ def test_accepted_reasoning_notes_reach_next_idea_provider(tmp_path, monkeypatch
     database, memory, _, graph, receipts = reasoning_owners._owners(tmp_path)
     original = memory.accept_reasoning_content
     def accept_with_notes(**values):
-        values["outcome"]["scientific_outcome"]["notes"] = NOTE
+        values["outcome"]["scientific_outcome"]["big_picture"] = NOTE
         values["reviewed_draft"] = deepcopy(values["outcome"])
         values["review"] = reasoning_owners._review(values["outcome"])
         return original(**values)
@@ -160,10 +151,10 @@ def test_accepted_reasoning_notes_reach_next_idea_provider(tmp_path, monkeypatch
         accepted = graph.decide_reasoning_outcome(content=content)
         assert accepted.decision == "accepted"
         closure = receipts.query_reasoning_transition_binding(accepted.outcome_ref, accepted.receipt)
-        assert closure["notes"] == NOTE
+        assert closure["scientific_summary"]["big_picture"] == NOTE
         assert closure["scientific_outcome_hash"] == content.outcome_hash
         outcome = idea_fixtures._idea_set()
-        runner = idea_fixtures._SequenceRunner([{"outcome": outcome}, idea_fixtures._review_turn_output()])
+        runner = idea_fixtures._SequenceRunner([idea_fixtures._provider_idea_message(outcome)])
         adapter = CodexIdeaSkillAdapter(tmp_path / "idea-provider",
             executable=str(idea_fixtures._fake_codex_executable(tmp_path / "codex", read_all_input=True)),
             process_runner=runner)
@@ -175,7 +166,7 @@ def test_accepted_reasoning_notes_reach_next_idea_provider(tmp_path, monkeypatch
             complete_sections=("prior_accepted_bindings",))
         prior = _preview_rows(sections["prior_accepted_bindings"])[0]
         assert prior["outcome_ref"] == accepted.outcome_ref
-        assert prior["closure"]["notes"] == NOTE
+        assert prior["closure"]["scientific_summary"]["big_picture"] == NOTE
     finally:
         database.close()
 

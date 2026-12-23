@@ -135,7 +135,8 @@ def test_native_input_arrives_during_active_turn_and_uncertain_send_is_not_repla
     delivered = capture["prompt"]
     (tmp_path / "human-guidance-provider-input.txt").write_text(delivered, encoding="utf-8")
     assert delivered.count("Keep the exact calibration condition.") == 1
-    assert "human-inputs/calibration.csv" in delivered
+    assert "human-inputs/calibration.csv" not in delivered
+    assert "Device identity" in delivered
     assert "calibration-delivery" in delivered
     for internal in ("internal-snapshot", "internal-supplement", "prepared_at", "assistant_understanding"):
         assert internal not in delivered
@@ -329,7 +330,7 @@ for line in sys.stdin:
             if not generated:
                 # A structurally valid unresolved-evidence candidate is rejected by RG
                 # with asset_quest_scope_invalid; real same-root correction resumes the old native id.
-                candidate.draft['candidates'][0]['evidence_boundary']['accepted_evidence_refs'] = ['asset_version:nonexistent']
+                candidate.draft['candidates'][0]['evidence_refs'] = ['asset_version:nonexistent']
             server.with_suffix('.payload').write_text(json.dumps(_provider_idea_message(candidate.draft)))
             try:
                 result = super().generate_draft(request)

@@ -394,7 +394,8 @@ def test_internal_conformance_rejects_retired_provider_fields(tmp_path, field):
                 json={"codex_model_ref": CODEX_MODEL_REF,
                       "codex_auth_profile_ref": "harness-profile:codex-default", field: "retired"})
             assert response.status_code == 422
-            assert any(item["loc"][-1] == field and item["type"] == "extra_forbidden" for item in response.json()["detail"])
+            assert response.json()["detail"] == {"code": "input.invalid", "message": "Extra inputs are not permitted."}
+            assert field not in response.text
             assert runtime.harnesses.query_status()["conformance"]["conformance_ref"] is None
     finally:
         runtime.close()

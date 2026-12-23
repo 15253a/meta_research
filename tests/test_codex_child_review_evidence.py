@@ -84,7 +84,7 @@ def test_advisory_review_still_rejects_changed_native_root_session() -> None:
 def test_advisory_review_still_validates_evidence_in_both_materials(field: str) -> None:
     result = _result()
     altered = deepcopy(getattr(result, field))
-    altered["candidates"][0]["evidence_boundary"]["accepted_evidence_refs"] = [
+    altered["candidates"][0]["evidence_refs"] = [
         "asset:unaccepted"
     ]
 

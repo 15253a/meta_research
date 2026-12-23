@@ -48,10 +48,7 @@ def test_bundle_initial_and_rejection_keep_methods_resident_and_references_reada
 
     def runner(argv, prompt, timeout, environment=None):
         observed.append(_read_role(argv, prompt, "bundle_stage", "# Bundle：组织实际研究", ("references/contract.md", "references/owner-operations.md")))
-        denoised_plan = canonical_json({
-            **plan,
-            "answer_contract": {k: v for k, v in plan["answer_contract"].items() if k != "answer_contract_hash"},
-        })
+        denoised_plan = canonical_json({k: v for k, v in plan.items() if k != "schema_ref"})
         assert (denoised_plan in prompt) == (len(observed) == 1)
         return delegate(argv, prompt, timeout, environment)
 

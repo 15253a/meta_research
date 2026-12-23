@@ -48,17 +48,19 @@ class _CountingAutonomousReasoningSkill(_AutonomousReasoningSkill):
         super().__init__()
         self.resume_calls = 0
 
-    def resume_after_autonomous_creation(
+    def decide_after_deepfetch(
         self,
         request,
         checkpoint: dict[str, object],
-        creation_result: dict[str, object],
+        facts: dict[str, object],
+        summary: object,
     ):
         self.resume_calls += 1
-        return super().resume_after_autonomous_creation(
+        return super().decide_after_deepfetch(
             request,
             checkpoint,
-            creation_result,
+            facts,
+            summary,
         )
 
 
@@ -100,19 +102,40 @@ class _ReviewCeilingReasoningSkill(_CountingReasoningSkill):
 
 
 class _AutonomousCeilingReasoningSkill(_CountingAutonomousReasoningSkill):
-    def resume_after_autonomous_creation(
+    def decide_after_deepfetch(
         self,
         request,
         checkpoint: dict[str, object],
-        creation_result: dict[str, object],
+        facts: dict[str, object],
+        summary: object,
     ):
-        del checkpoint, creation_result
+        del checkpoint, facts, summary
         self.resume_job_ref = request.job_ref
         self.resume_calls += 1
         raise ReasoningSkillUnavailable(
             "codex_operation_timeout",
             recovery_checkpoint=_signed_ceiling_evidence("timeout"),
         )
+
+
+def _drive_autonomous_deepfetch_ready(runtime, checkpoint, *, key: str) -> dict[str, object]:
+    runtime.autonomous_creation.start(
+        reasoning_checkpoint_ref=str(checkpoint["checkpoint_ref"]),
+        source_scientific_outcome_ref=str(
+            checkpoint["scientific_outcome"]["outcome_ref"]
+        ),
+        idempotency_key=key,
+    )
+    for _step in range(40):
+        view = runtime.autonomous_creation.query(str(checkpoint["checkpoint_ref"]))
+        assert view is not None
+        if view["status"] == "awaiting_reasoning_decision":
+            return view
+        if view["deepfetch"]["status"] == "queued":
+            assert runtime.deepfetch.process_once()
+        else:
+            assert runtime.autonomous_creation.process_once()
+    raise AssertionError("Autonomous creation did not reach awaiting_reasoning_decision")
 
 
 def _reach_reasoning_run(runtime) -> dict[str, object]:
@@ -206,7 +229,7 @@ def test_reasoning_autonomous_resume_waits_on_typed_protection_before_call(
         _quest, _view, checkpoint = _reach_autonomous_checkpoint(runtime)
         checkpoint_ref = str(checkpoint["checkpoint_ref"])
 
-        _drive_autonomous_creation_ready(runtime, checkpoint, key="protection-ready")
+        _drive_autonomous_deepfetch_ready(runtime, checkpoint, key="protection-ready")
 
         def blocked_provider_unit(**_values) -> None:
             raise OwnerConflict("power_inhibitor_acquisition_failed")
@@ -334,7 +357,7 @@ def test_reasoning_autonomous_resume_records_hard_ceiling_without_safe_ack(
         assert run is not None
         checkpoint_ref = str(checkpoint["checkpoint_ref"])
 
-        _drive_autonomous_creation_ready(runtime, checkpoint, key="protection-ready")
+        _drive_autonomous_deepfetch_ready(runtime, checkpoint, key="protection-ready")
         recorded: list[dict[str, object]] = []
         safe_acks: list[dict[str, object]] = []
         monkeypatch.setattr(

@@ -30,17 +30,21 @@ def test_unassessed_cross_target_reuse_is_queryable_without_duplicating_executio
         run = runtime.owners.agent_runtime.query_bundle_stage_run(request_ref)
         decisions = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
         previous = decisions[-1]
-        checkpoint = runtime.bundle_stage._drain_bundle_inbox(run)
-        decision = runtime.owners.agent_runtime.record_bundle_dispatch_decision(
-            run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref,
-            native_session_ref=run.native_session_ref, graph_ref=graph.graph_ref,
-            generation=previous.generation + 1,
-            frontier=tuple(item for item in previous.frontier if item['target_ref'] == second.target_ref),
-            state=runtime.bundle_stage._dispatch_state(graph, (), run=run), action='dispatch',
-            selected_target_refs=(second.target_ref,), rationale='Assess an existing execution in a second independent Target.',
-            inbox_checkpoint=checkpoint, idempotency_key='cross-target-reuse-dispatch')
-        graph_owner.accept_target_candidate_projection(target_ref=second.target_ref,
-            idempotency_key='accept-target-root-candidate-projection:second')
+        if second.target_ref in previous.selected_target_refs:
+            decision = previous
+        else:
+            checkpoint = runtime.bundle_stage._drain_bundle_inbox(run)
+            decision = runtime.owners.agent_runtime.record_bundle_dispatch_decision(
+                run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref,
+                native_session_ref=run.native_session_ref, graph_ref=graph.graph_ref,
+                generation=previous.generation + 1,
+                frontier=tuple(item for item in previous.frontier if item['target_ref'] == second.target_ref),
+                state=runtime.bundle_stage._dispatch_state(graph, (), run=run), action='dispatch',
+                selected_target_refs=(second.target_ref,), rationale='Assess an existing execution in a second independent Target.',
+                inbox_checkpoint=checkpoint, idempotency_key='cross-target-reuse-dispatch')
+        if graph_owner.query_target_candidate_projection(target_ref=second.target_ref) is None:
+            graph_owner.accept_target_candidate_projection(target_ref=second.target_ref,
+                idempotency_key='accept-target-root-candidate-projection:second')
         request = graph_owner.query_target_launch_request(second.target_ref)
         # Reuse the established fixture's normal Owner admission sequence;
         # only its test-specific command keys need a second-Target namespace.
@@ -65,15 +69,15 @@ def test_unassessed_cross_target_reuse_is_queryable_without_duplicating_executio
         result_path = second_workspace / 'outputs/result.json'
         document = json.loads(result_path.read_text())
         old = original[0]
-        document['formal_runs'] = [{
-            'run_key': 'reused-only', 'variant_run_ref': old['variant_run_ref'],
+        metrics = document['runs'][0]['evaluations'][0]['metrics']
+        document['runs'] = [{
+            'run_key': 'reused-only', 'status': 'executed', 'summary': 'reused execution',
+            'variant_run_ref': old['variant_run_ref'],
             'input_refs': old['variant_run']['inputs']['input_refs'],
-            'checkpoint_paths': [], 'evaluations': [{'attempt_key': 'pending', 'status': 'blocked'}],
+            'checkpoint_paths': [], 'evaluations': [{'status': 'not_executed'}],
         }]
         if evaluate:
-            document['formal_runs'][0]['evaluations'] = [{'attempt_key': 'later-assessment', 'metrics': document['metrics']}]
-        else:
-            document['metrics'] = {}
+            document['runs'][0]['evaluations'] = [{'status': 'executed', 'metrics': metrics}]
         result_path.write_text(canonical_json(document))
         finalizer = _finalizer(runtime, second_lifecycle, second_memory, second_evidence)
         reused = finalizer.finalize(handle=second_handle, evidence=second_evidence)

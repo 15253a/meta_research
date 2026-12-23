@@ -89,7 +89,7 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
         shutil.rmtree(local_implementation)
         content = _accepted(call, reader["operation_id"], **reader["arguments"])
         assert content["kind"] == "directory"
-        assert any(entry["path"] == "train.py" for entry in content["entries"])
+        assert any(entry["path"] == "train.py" for entry in content["items"])
         file_content = _accepted(call, reader["operation_id"], **reader["arguments"], entry_path="train.py")
         assert file_content["text"] == "print('train')\n"
 
@@ -145,7 +145,7 @@ def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
             for item in implementations:
                 assert "content_hash" not in item
                 content = _accepted(call, item["reader"]["operation_id"], **item["reader"]["arguments"])
-                assert any(entry["path"] == "calculate.py" for entry in content["entries"])
+                assert any(entry["path"] == "calculate.py" for entry in content["items"])
                 file_content = _accepted(call, item["reader"]["operation_id"], **item["reader"]["arguments"], entry_path="calculate.py")
                 assert file_content["text"]
         assert len(set(revisions.values())) == 3

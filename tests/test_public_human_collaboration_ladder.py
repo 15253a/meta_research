@@ -1861,7 +1861,7 @@ def test_companion_unknown_outcome_keeps_hold_and_spool_without_blind_replay(
         )
         expected_job_ref = queued["interaction_ref"]
 
-        assert human.process_drafting_once()
+        assert not human.process_drafting_once()
         assert external_calls == [expected_job_ref]
         pending = human.query_companion(scope_ref)["turns"][-1]
         assert pending["assistant_status"] == "processing"
@@ -1887,8 +1887,14 @@ def test_companion_unknown_outcome_keeps_hold_and_spool_without_blind_replay(
     )
     restarted.configure_resident_mcp_endpoint("http://127.0.0.1:8766")
     try:
+        from sqlalchemy import text as sa_text
         human = restarted.owners.human_collaboration
-        assert human.process_drafting_once()
+        with restarted._database.write() as _conn:
+            _conn.execute(
+                sa_text("UPDATE hc_companion_turns SET next_retry_at = 0 WHERE interaction_ref = :ref"),
+                {"ref": expected_job_ref},
+            )
+        assert not human.process_drafting_once()
         assert external_calls == [expected_job_ref]
         pending = human.query_companion(scope_ref)["turns"][-1]
         assert pending["assistant_status"] == "processing"
@@ -2019,7 +2025,8 @@ def test_owner_atomically_converts_exact_proposal_to_soft_constraint(
         assert converted["proposal"]["authoritative_effect"] is False
         constraint = converted["soft_constraint"]
         assert constraint["scope_ref"] == scope_ref
-        assert constraint["guidance"] == proposal_value
+        assert constraint["guidance"] == {k: v for k, v in proposal_value.items() if k != "work_materials"}
+        assert "work_materials" not in constraint["guidance"]
         assert constraint["status"] == "active"
         assert constraint["source_proposal_ref"] == proposal["proposal_ref"]
 

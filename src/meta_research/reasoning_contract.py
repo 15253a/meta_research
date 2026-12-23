@@ -267,8 +267,10 @@ def validate_candidate_completion_fields(
 
 
 def material_reasoning_outcome_hash(output: dict[str, object]) -> str:
-    """Hash Reasoning output cleanly (no volatile research_time_basis)."""
+    """Hash Reasoning output cleanly (normalizing omitted vs null new_question)."""
 
+    if "new_question" in output and output["new_question"] is None:
+        return canonical_hash({k: v for k, v in output.items() if k != "new_question"})
     return canonical_hash(output)
 
 

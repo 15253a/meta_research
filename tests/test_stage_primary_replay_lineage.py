@@ -137,29 +137,21 @@ def test_idea_stage_crash_recovery_replays_sealed_spool_and_commits(tmp_path: Pa
 
     def make_output(_prompt, _schema):
         return {
-            "outcome": {
-                "kind": "NoViableCandidate",
-                "payload": {
-                    "question_ref": captured["question_ref"],
-                    "context_pack_ref": captured["context_pack_ref"],
-                    "exploration_scope": "比较当前证据支持的结构保持机制。",
-                    "candidate_families_considered": [
-                        {
-                            "family": "跨增强结构一致性",
-                            "why_not_viable": "当前证据没有可识别稀有形态的代理信号。",
-                            "evidence_refs": [],
-                        }
-                    ],
-                    "evidence_boundary": {
-                        "accepted_evidence_refs": [],
-                        "supported": "Accepted Question 仅固定了低照度场景。",
-                        "inferred": "现有代理目标不足以支持负责的候选。",
-                        "unknown": "补充形态标注后能否形成候选仍未知。",
-                    },
-                    "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
-                    "why_plan_cannot_proceed": "当前没有可冻结为实验承诺的机制。",
-                },
-            }
+            "kind": "NoViableCandidate",
+            "candidates": None,
+            "recommendation": None,
+            "no_viable": {
+                "summary": "当前没有可冻结为实验承诺的机制。",
+                "considered": [
+                    {
+                        "approach": "跨增强结构一致性",
+                        "why_unviable": "当前证据没有可识别稀有形态的代理信号。",
+                    }
+                ],
+                "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
+                "evidence_refs": [],
+            },
+            "notes": "",
         }
 
     runner = _IdeaSequenceRunner(make_output)
@@ -644,6 +636,7 @@ class _CrashOnRollingBundleAdapter(CodexBundleSkillAdapter):
         allow_dispatch: bool,
         allow_batch: bool,
         crash_on: str | None,
+        risk_class: str = "normal",
         **kwargs,
     ) -> None:
         super().__init__(*args, process_runner=runner, **kwargs)
@@ -652,26 +645,54 @@ class _CrashOnRollingBundleAdapter(CodexBundleSkillAdapter):
         self._allow_dispatch = allow_dispatch
         self._allow_batch = allow_batch
         self._crash_on = crash_on
+        self._risk_class = risk_class
 
     def generate_draft(self, request):
-        from test_public_bundle_stage import _DeterministicBundleSkill
-
         if self._allow_primary:
             self._allow_primary = False
+            briefs = request.plan_document.get("work_briefs") or []
+            brief_key = str(briefs[0]["key"]) if briefs else "brief_primary"
             self._queued_runner.push(
-                {"target_plan": _DeterministicBundleSkill().generate_draft(request).draft}
+                {
+                    "action": "propose_targets",
+                    "targets": [
+                        {
+                            "label": "target_a",
+                            "brief_keys": [brief_key],
+                            "depends_on": [],
+                            "input_refs": [],
+                            "reference_baseline_refs": [],
+                            "risk_class": self._risk_class,
+                            "evaluation_protocol": "Verify primary metrics on held-out split.",
+                            "guidance": "Execute primary benchmark experiment.",
+                        }
+                    ],
+                    "brief_reports": None,
+                    "notes": "Initial single-target execution batch.",
+                    "escalation": None,
+                }
             )
         return super().generate_draft(request)
 
     def schedule_targets(self, request):
         if self._allow_dispatch:
             self._allow_dispatch = False
-            selected = () if not request.frontier else (str(request.frontier[-1]["target_ref"]),)
+            ready = [
+                str(item["target_ref"])
+                for item in request.frontier
+                if item.get("dispatch_allowed", True) is not False
+            ]
+            selected = (ready[-1],) if ready else ()
             self._queued_runner.push(
                 {
                     "action": "dispatch" if selected else "wait",
                     "selected_target_refs": list(selected),
-                    "rationale": "Select the highest-priority durable frontier item.",
+                    "replan_basis": None,
+                    "rationale": (
+                        "Select the highest-priority durable frontier item."
+                        if selected
+                        else "Wait for high-risk authorization before dispatching."
+                    ),
                 }
             )
         result = super().schedule_targets(request)
@@ -681,20 +702,25 @@ class _CrashOnRollingBundleAdapter(CodexBundleSkillAdapter):
         return result
 
     def propose_target_batch(self, request):
-        from meta_research.bundle_target_contract import FORMAL_STRATEGY_UPDATE_SCHEMA_REF
-
         if self._allow_batch:
             self._allow_batch = False
+            briefs = request.plan_document.get("work_briefs") or []
+            reports = [
+                {
+                    "brief_key": str(item["key"]),
+                    "execution": "full",
+                    "note": "Completed by committed target.",
+                }
+                for item in briefs
+                if isinstance(item, dict) and item.get("key")
+            ] or [{"brief_key": "brief_primary", "execution": "full", "note": "Completed."}]
             self._queued_runner.push(
                 {
-                    "strategy_update": {
-                        "schema_ref": FORMAL_STRATEGY_UPDATE_SCHEMA_REF,
-                        "revision": request.base_generation + 2,
-                        "candidates": [],
-                        "requires_accepted_labels": [],
-                        "strategy_complete": True,
-                    },
-                    "rationale": "The frozen FormalPlan is fully covered by committed Targets.",
+                    "action": "close_bundle",
+                    "targets": None,
+                    "brief_reports": reports,
+                    "notes": "The frozen FormalPlan is fully covered by committed Targets.",
+                    "escalation": None,
                 }
             )
         result = super().propose_target_batch(request)
@@ -724,6 +750,7 @@ def test_bundle_rolling_dispatch_crash_replays_via_real_owner_and_commits_dispat
             allow_dispatch=allow_dispatch,
             allow_batch=False,
             crash_on=crash_on,
+            risk_class="high",
         )
         rt = _bundle_runtime(data_root_path, bundle_skill_provider=adapter)
         rt.configure_resident_mcp_endpoint(f"http://127.0.0.1:{port}")
@@ -813,7 +840,7 @@ def test_bundle_rolling_dispatch_crash_replays_via_real_owner_and_commits_dispat
 
         decisions = restarted.owners.agent_runtime.query_bundle_dispatch_decisions(run_after.run_ref)
         assert len(decisions) == 1
-        assert decisions[0].action == "dispatch"
+        assert decisions[0].action == "wait"
         assert decisions[0].attempt_ref == run_after.attempt_ref
         assert decisions[0].fence_ref == run_after.fence_ref
         assert len(runner.calls) == 2
@@ -872,7 +899,7 @@ def test_bundle_rolling_target_batch_crash_replays_via_real_owner_and_commits_bu
         assert run_before is not None
         decisions = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run_before.run_ref)
         assert len(decisions) == 1
-        assert len(runner.calls) == 2
+        assert len(runner.calls) == 1
 
         graph = runtime.owners.research_graph.query_target_graph(req_ref)
         assert graph is not None and len(graph.targets) == 1
@@ -910,7 +937,7 @@ def test_bundle_rolling_target_batch_crash_replays_via_real_owner_and_commits_bu
         with pytest.raises(_SimulatedCrashAfterRollingSpool):
             for _ in range(8):
                 assert runtime.bundle_stage.process_once()
-        assert len(runner.calls) == 3
+        assert len(runner.calls) == 2
 
         batch_unit_ref = _rolling_provider_unit_ref(
             operation_ref=run_before.primary_invocation.operation_ref,
@@ -974,6 +1001,6 @@ def test_bundle_rolling_target_batch_crash_replays_via_real_owner_and_commits_bu
         assert proposals[0].fence_ref == run_after.fence_ref
         final_graph = restarted.owners.research_graph.query_target_graph(req_ref)
         assert final_graph is not None and final_graph.strategy_complete is True
-        assert len(runner.calls) == 3
+        assert len(runner.calls) == 2
     finally:
         restarted.close()

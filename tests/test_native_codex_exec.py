@@ -137,7 +137,9 @@ def test_strict_exec_cannot_promote_nonexact_or_effectful_failure(tmp_path, beha
         assert failed.value.code == 'codex_operation_timeout'
         _, key = ensure_transport_key(tmp_path / 'provider')
         receipt_path, = (tmp_path / 'provider').rglob('supervisor-exit.json')
-        assert read_transport_envelope(receipt_path, key)['returncode'] == -15
+        receipt = read_transport_envelope(receipt_path, key)
+        assert receipt['termination_reason'] == 'timeout'
+        assert receipt['returncode'] in (-15, 70)
 
 
 def test_strict_exec_preserves_normal_stdout_policy_and_supervisor_result_fifo(tmp_path):

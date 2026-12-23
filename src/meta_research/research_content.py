@@ -506,6 +506,16 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 "evidence_basis": record["evidence_basis"],
                 "citation_source": citation_source,
             }
+    if re.fullmatch(r"(?:bundle_report|formal_plan)_(?:[0-9a-z]{12}|[0-9a-f]{32})", source_ref):
+        raise OwnerConflict("content_source_unbound", {
+            "recovery_owner": "agent",
+            "field_path": ["source_ref"],
+            "correction": (
+                "source_ref has the form of a stage outcome identifier. "
+                "For an authorized Quest, use research_graph.question_history.read and copy "
+                "the stage reader's source_ref and version_ref together."
+            ),
+        })
     if version_ref is None:
         with memory._database.read_snapshot() as connection:
             commit_row = connection.execute(
@@ -522,16 +532,6 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         reader_source_quest_ref=reader_source_quest_ref)
     if value is not None:
         return {**_strip_page_hex_noise(exact_page(value, version_token=version_ref or source_ref)), "source_ref": source_ref}
-    if re.fullmatch(r"(?:bundle_report|formal_plan)_(?:[0-9a-z]{12}|[0-9a-f]{32})", source_ref):
-        raise OwnerConflict("content_source_unbound", {
-            "recovery_owner": "agent",
-            "field_path": ["source_ref"],
-            "correction": (
-                "source_ref has the form of a stage outcome identifier. "
-                "For an authorized Quest, use research_graph.question_history.read and copy "
-                "the stage reader's source_ref and version_ref together."
-            ),
-        })
     raise OwnerConflict("content_source_unbound")
 
 

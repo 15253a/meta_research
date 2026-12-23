@@ -115,24 +115,24 @@ def test_formal_run_uses_only_exact_admitted_input_version(tmp_path, assessed, u
             verified_target_input_asset_refs(graph, target_ref="target_not_admitted", proofs=proofs)
         metrics = {key: 1.0 for key in authority.measurement_contract.protocol_version.required_metric_keys}
         input_ref = newer.version_ref if use_newer else selected.version_ref
-        document = {"schema_ref": authority.measurement_contract.result_schema_ref,
-            "baseline_forward_contract": {
-                "method_key": "test/accepted-baseline-prediction",
-                "method_version": "1",
-                "method_contract": {
-                    "schema_ref": "test/baseline-forward/v1",
-                    "input_role": "accepted baseline",
-                    "output_role": "frozen prediction",
-                },
+        document = {
+            "baseline": {
+                "key": "test/accepted-baseline-prediction",
+                "version": "1",
+                "description": "accepted baseline -> frozen prediction",
             },
-            "variant_recipe": {
-                "schema_ref": "test/variant-recipe/v1",
-                "semantic_delta": "fixture-primary-run",
-            },
-            "metrics": metrics if assessed else {}, "result_disposition": "positive" if assessed else "uncertain",
-            "formal_runs": [{"run_key": "consume-original", "implementation_paths": ["implementation"],
-                "input_refs": [input_ref], "checkpoint_paths": [], "artifact_paths": [],
-                "evaluations": [{"attempt_key": "check-original", "metrics": metrics}] if assessed else []}]}
+            "notes": "Consumed the selected original asset version in one actual run.",
+            "runs": [{
+                "run_key": "consume-original",
+                "status": "executed",
+                "summary": "fixture-primary-run",
+                "implementation_paths": ["implementation"],
+                "input_refs": [input_ref],
+                "checkpoint_paths": [],
+                "artifact_paths": [],
+                "evaluations": [{"status": "executed", "metrics": metrics}] if assessed else [],
+            }],
+        }
         (workspace / "outputs/result.json").write_text(canonical_json(document))
         finalizer = TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
             workspace_resolver=runtime.target_run_authorities.agent_runtime,
@@ -152,7 +152,7 @@ def test_formal_run_uses_only_exact_admitted_input_version(tmp_path, assessed, u
             assert original.handle == handle
             assert lifecycle.query(handle.target_ref).status == "running"
             assert lifecycle.query(handle.target_ref).completion_ref is None
-            assert memory.query(rejected.manifest_ref).result_document.as_dict()["formal_runs"][0]["input_refs"] == [newer.version_ref]
+            assert memory.query(rejected.manifest_ref).result_document.as_dict()["runs"][0]["input_refs"] == [newer.version_ref]
             assert finalizer.finalize(handle=handle, evidence=evidence) == rejected
             with runtime._database.read() as connection:
                 for table in ("rg_variant_runs", "rg_evaluation_attempts", "rg_metric_results",
@@ -175,14 +175,14 @@ def test_formal_run_uses_only_exact_admitted_input_version(tmp_path, assessed, u
         assert finalizer.finalize(handle=handle, evidence=evidence) == completed
         assert graph.query_target_formal_results(handle.target_ref) == facts
         manifest = memory.query(completed.manifest_ref)
-        assert manifest.result_document.as_dict()["formal_runs"][0]["input_refs"] == [selected.version_ref]
+        assert manifest.result_document.as_dict()["runs"][0]["input_refs"] == [selected.version_ref]
         # The run-preservation adapter shares the same verified version source.
         # Feed it the real AR/RM completion objects, without substituting an Owner.
         from meta_research.run_only_registration import _source_inputs
         completion = lifecycle.query_completion(handle.target_ref)
         target = next(item for item in graph.query_target_graph(authority.stage_request_ref).targets
             if item.target_ref == handle.target_ref)
-        run = manifest.result_document.as_dict()["formal_runs"][0]
+        run = manifest.result_document.as_dict()["runs"][0]
         preserved = _source_inputs(completion, manifest, target, authority, run, source_owner=graph)
         assert preserved["input_refs"] == [selected.version_ref]
         with pytest.raises(OwnerConflict, match="target_formal_input_reference_invalid"):

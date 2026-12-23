@@ -40,11 +40,9 @@ class _GenericPlan(_DeterministicPlanSkill):
             latest=page['items'][0]['responses'][-1]
             ref=latest['response_ref'];reader={'source_ref':ref,'version_ref':canonical_hash(latest)}
         elif self.kind=='LiteratureSnapshot':
-            page=discover_literature(graph,memory,quest_ref=quest)
-            df_reader=page['items'][0].get('deepfetch_reader',page['items'][0]['reader'])
-            ref=df_reader['arguments']['version_ref']
-            revision=memory.query_question_literature_revision_ref(question_ref=page['items'][0]['question_ref'],revision_ref=ref)
-            ref=revision['literature_snapshot_ref']
+            page=discover_literature(graph,memory,quest_ref=quest,entry_kind='snapshots')
+            item=page['items'][0]
+            ref=item['snapshot_ref']
             assert 'obligations' in _plan_document_schema(request)['properties']
             reader={'source_ref':ref,'version_ref':ref}
         else:
@@ -133,15 +131,13 @@ def test_initial_snapshot_requires_verified_question_adoption(tmp_path):
     try:
         quest=_confirm_deepfetch_quest(runtime)
         memory=runtime.owners.research_memory;graph=runtime.owners.research_graph
-        record=discover_literature(graph,memory,quest_ref=quest['quest_ref'])['items'][0]
-        df_reader=record.get('deepfetch_reader',record['reader'])
-        revision=memory.query_question_literature_revision_ref(question_ref=record['question_ref'],revision_ref=df_reader['arguments']['version_ref'])
-        ref=revision['literature_snapshot_ref']
+        record=discover_literature(graph,memory,quest_ref=quest['quest_ref'],entry_kind='snapshots')['items'][0]
+        ref=record['snapshot_ref']
         assert memory.query_literature_snapshot(ref).quest_ref is None
         assert graph.resolve_reasoning_historical_evidence_leaf(quest_ref=quest['quest_ref'],ref=ref)['kind']=='LiteratureSnapshot'
         assert graph.resolve_reasoning_historical_evidence_leaf(quest_ref='foreign-quest',ref=ref) is None
         with memory._database.write() as connection:
-            connection.execute(text("UPDATE rm_question_literature_revisions SET receipt_hash=:bad WHERE revision_ref=:ref"),{'bad':'0'*64,'ref':revision['revision_ref']})
+            connection.execute(text("UPDATE rm_question_literature_revisions SET receipt_hash=:bad WHERE quest_ref=:quest AND source_snapshot_ref=:ref"),{'bad':'0'*64,'quest':quest['quest_ref'],'ref':ref})
         with pytest.raises(OwnerConflict):
             graph.resolve_reasoning_historical_evidence_leaf(quest_ref=quest['quest_ref'],ref=ref)
     finally:

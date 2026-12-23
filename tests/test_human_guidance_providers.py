@@ -185,16 +185,6 @@ class _ReasoningTransport(CodexReasoningSkillAdapter):
     def generate_draft(self, request):
         native = self.call(request, "primary")
         draft = _DeterministicReasoningSkill().generate_draft(request)
-        next_cycle = draft.draft.get("next_cycle_proposal")
-        if (
-            request.research_time_budget_revision not in (None, "unknown")
-            and isinstance(next_cycle, dict)
-            and "research_time_basis" not in next_cycle
-        ):
-            next_cycle["research_time_basis"] = {
-                "decision": "continue",
-                "decision_rationale": "Remaining budget supports the next bounded cycle.",
-            }
         return replace(draft, primary_session_ref=native)
 
     def finalize_draft(self, request, draft):
@@ -258,7 +248,29 @@ def test_actual_idea_and_plan_transport_freeze_independent_stage_responsibility(
 
 
 def test_actual_bundle_transport_binds_rolling_dispatch_separately(tmp_path):
-    provider, runner = _adapter(_BundleTransport, tmp_path)
+    class _HighRiskBundleTransport(_BundleTransport):
+        def generate_draft(self, request):
+            draft = super().generate_draft(request)
+            target = draft.draft["initial_strategy_update"]["candidates"][0]
+            target["risk_class"] = "high"
+            return draft
+
+        def finalize_draft(self, request, draft):
+            from test_public_bundle_stage import _HighRiskBundleSkill
+            return _HighRiskBundleSkill().finalize_draft(request, draft)
+
+        def schedule_targets(self, request):
+            self.call(request, f"dispatch-{request.generation}")
+            from meta_research.bundle_skill import BundleDispatchResult
+            return BundleDispatchResult(
+                action="wait",
+                selected_target_refs=(),
+                rationale="Waiting for high-risk authorization.",
+                native_session_ref=request.native_session_ref,
+                adapter_kind="test_deterministic",
+            )
+
+    provider, runner = _adapter(_HighRiskBundleTransport, tmp_path)
     runtime = _bundle_runtime(tmp_path / "runtime", bundle_skill_provider=provider)
     runner.runtime = runtime
     runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8999")

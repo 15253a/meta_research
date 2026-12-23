@@ -440,7 +440,7 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         result_path = workspace / "outputs" / "result.json"
         doc = json.loads(result_path.read_text(encoding="utf-8"))
         doc.setdefault("retained_artifacts", []).append(
-            {"role": "analysis", "relative_path": "outputs/analysis"}
+            {"role": "analysis", "path": "outputs/analysis"}
         )
         result_path.write_text(canonical_json(doc), encoding="utf-8")
         _commit, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
@@ -564,37 +564,50 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
 
         client = _web_client(runtime)
 
-        # 1. Ordinary literature Web readers (cards + judgments + reading notes + missing).
+        # 1. Ordinary literature Web readers (paper_id cards + 3 drawers: selections/judgments/notes + missing).
         lit_page = client.get(
             "/api/v1/research-library/literature", params={"quest_ref": quest_ref}
         )
         assert lit_page.status_code == 200, lit_page.text
-        by_record = {item["record_ref"]: item for item in lit_page.json()["items"]}
+        by_record = {item["paper_id"]: item for item in lit_page.json()["items"]}
 
         obtained_card = by_record["doi:10.5555/ord-obtained"]
-        assert obtained_card["reader"]["operation_id"] == "research_memory.content.read"
-        assert obtained_card["reader"]["arguments"]["source_ref"] == pdf_binding.version_ref
-        assert obtained_card["reader"]["arguments"]["version_ref"] == pdf_binding.version_ref
+        assert obtained_card["fulltext_status"] == "obtained"
+        assert obtained_card["reader"] == {
+            "operation_id": "research_graph.literature.read",
+            "arguments": {"paper_id": "doi:10.5555/ord-obtained"},
+        }
+        sel_drawer = client.get(
+            "/api/v1/research-library/literature",
+            params={"quest_ref": quest_ref, "paper_id": "doi:10.5555/ord-obtained", "section": "selections"},
+        )
+        assert sel_drawer.status_code == 200, sel_drawer.text
+        sel_item = sel_drawer.json()["items"][0]
+        assert sel_item["reader"]["operation_id"] == "research_memory.content.read"
+        assert sel_item["reader"]["arguments"]["source_ref"] == pdf_binding.version_ref
+        assert sel_item["reader"]["arguments"]["version_ref"] == pdf_binding.version_ref
         pdf_resp = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **obtained_card["reader"]["arguments"]},
+            params={"quest_ref": quest_ref, **sel_item["reader"]["arguments"]},
         )
         assert pdf_resp.status_code == 200, pdf_resp.text
         assert pdf_resp.json()["text"] is None and pdf_resp.json()["media_type"] == "application/pdf"
         pdf_dl = client.get(
             "/api/v1/research-content/download",
-            params={"quest_ref": quest_ref, **obtained_card["reader"]["arguments"]},
+            params={"quest_ref": quest_ref, **sel_item["reader"]["arguments"]},
         )
         assert pdf_dl.status_code == 200 and b"Exact ordinary paper body" in pdf_dl.content
 
-        assert len(obtained_card["judgments"]) == 1
-        judgment = obtained_card["judgments"][0]
+        judg_drawer = client.get(
+            "/api/v1/research-library/literature",
+            params={"quest_ref": quest_ref, "paper_id": "doi:10.5555/ord-obtained", "section": "judgments"},
+        )
+        assert judg_drawer.status_code == 200, judg_drawer.text
+        assert len(judg_drawer.json()["items"]) == 1
+        judgment = judg_drawer.json()["items"][0]
         assert judgment["reader"] == {
             "operation_id": "research_memory.content.read",
-            "arguments": {
-                "source_ref": lit_usage["ref"],
-                "version_ref": lit_usage["payload_hash"],
-            },
+            "arguments": {"source_ref": lit_usage["ref"]},
         }
         j_resp = client.get(
             "/api/v1/research-content",
@@ -602,25 +615,30 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         )
         assert j_resp.status_code == 200, j_resp.text
         assert "Confirmed key bound" in j_resp.json()["text"]
-        assert len(judgment["readers"]) == 1
+
+        notes_drawer = client.get(
+            "/api/v1/research-library/literature",
+            params={"quest_ref": quest_ref, "paper_id": "doi:10.5555/ord-obtained", "section": "notes"},
+        )
+        assert notes_drawer.status_code == 200, notes_drawer.text
+        assert len(notes_drawer.json()["items"]) == 1
+        note_item = notes_drawer.json()["items"][0]
         note_resp = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **judgment["readers"][0]["arguments"]},
+            params={"quest_ref": quest_ref, **note_item["reader"]["arguments"]},
         )
         assert note_resp.status_code == 200, note_resp.text
         assert "Verified ordinary reading note body" in note_resp.json()["text"]
 
         missing_card = by_record["doi:10.5555/ord-missing"]
+        assert missing_card["fulltext_status"] == "missing"
         assert missing_card["reader"] == {
-            "operation_id": "research_memory.content.read",
-            "arguments": {
-                "source_ref": missing_lit["ref"],
-                "version_ref": missing_lit["payload_hash"],
-            },
+            "operation_id": "research_graph.literature.read",
+            "arguments": {"paper_id": "doi:10.5555/ord-missing"},
         }
         miss_resp = client.get(
             "/api/v1/research-content",
-            params={"quest_ref": quest_ref, **missing_card["reader"]["arguments"]},
+            params={"quest_ref": quest_ref, "source_ref": missing_lit["ref"]},
         )
         assert miss_resp.status_code == 200, miss_resp.text
         assert "Ordinary Missing Paper" in miss_resp.json()["text"]
@@ -629,7 +647,7 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         assert (
             client.get(
                 "/api/v1/research-content",
-                params={"quest_ref": foreign.quest_ref, **missing_card["reader"]["arguments"]},
+                params={"quest_ref": foreign.quest_ref, "source_ref": missing_lit["ref"]},
             ).status_code
             == 409
         )
@@ -648,9 +666,14 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         )
         assert ds_vers.status_code == 200, ds_vers.text
         dv_card = next(item for item in ds_vers.json()["items"] if item["dataset_ref"] == dv["dataset_ref"])
-        assert {r["arguments"].get("selection_path") for r in dv_card["readers"]} == {"one", "two", None}
-        assert len(dv_card["readers"]) == 3
-        assert dv_card["reader"] == dv_card["readers"][0]
+        assert {r["reader"]["arguments"].get("selection_path") for r in dv_card["selection_readers"]} == {"one", "two", None}
+        assert len(dv_card["selection_readers"]) == 3
+        ds_sel_drawer = client.get(
+            "/api/v1/research-library/datasets",
+            params={"quest_ref": quest_ref, "dataset_ref": dv["dataset_ref"], "section": "selections"},
+        )
+        assert ds_sel_drawer.status_code == 200, ds_sel_drawer.text
+        assert {item["reader"]["arguments"].get("selection_path") for item in ds_sel_drawer.json()["items"]} == {"one", "two", None}
 
         # Explicit selection_path="" must select the root (path=None) selection.
         root_dir = client.get(
@@ -664,8 +687,8 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
         )
         assert root_dir.status_code == 200, root_dir.text
         assert root_dir.json()["kind"] == "directory"
-        assert {"one/part.txt", "two/part.txt"} <= {
-            e["path"] for e in root_dir.json()["entries"]
+        assert {"one", "two"} <= {
+            e["path"] for e in root_dir.json()["items"] if e["kind"] == "directory"
         }
 
         # Omitted selection_path returns kind="selections" with callable per-selection readers.
@@ -704,7 +727,13 @@ def test_web_ui_ordinary_literature_and_multi_selection_reads(tmp_path: Path) ->
             for i in env_page.json()["items"]
             if i["environment_ref"] == env["environment_ref"]
         )
-        assert [r["arguments"].get("selection_path") for r in env_card["readers"]] == ["one", "two"]
+        assert [r["reader"]["arguments"].get("selection_path") for r in env_card["selection_readers"]] == ["one", "two"]
+        env_sel_drawer = client.get(
+            "/api/v1/research-library/environments",
+            params={"quest_ref": quest_ref, "environment_ref": env["environment_ref"], "section": "selections"},
+        )
+        assert env_sel_drawer.status_code == 200, env_sel_drawer.text
+        assert [item["reader"]["arguments"].get("selection_path") for item in env_sel_drawer.json()["items"]] == ["one", "two"]
         env_sel = client.get(
             "/api/v1/research-content",
             params={

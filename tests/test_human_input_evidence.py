@@ -185,68 +185,81 @@ def _human_input_leaf(ref="human_response_1"):
 
 
 def test_human_input_citation_satisfies_substantive_gate():
+    from meta_research.errors import ContractViolation
+
     outcome = _outcome_with_human_input()
     context = _research_context()
 
-    def resolver(ref):
-        return _human_input_leaf(ref) if ref == "human_response_1" else None
+    def resolver(ref, path):
+        if ref != "human_response_1":
+            raise ContractViolation(
+                "reference.invalid",
+                path=path,
+                message="Evidence reference was not found in this Quest.",
+            )
+        return _human_input_leaf(ref)
 
     assert validate_scientific_outcome(
         outcome,
         frozen_evidence_closure=[],
         frozen_research_context=context,
-        historical_resolver=resolver,
-    )
-    # A frozen closure leaf with the same exact shape carries the gate too.
-    assert validate_scientific_outcome(
-        outcome,
-        frozen_evidence_closure=[_human_input_leaf()],
-        frozen_research_context=context,
+        evidence_ref_resolver=resolver,
     )
     unresolved = dict(outcome)
-    unresolved["evidence"] = [
+    unresolved["key_findings"] = [
         {
-            "kind": "HumanInput",
-            "ref": "human_response_missing",
-            "finding": "supporting",
+            "statement": "Unresolved expert finding.",
+            "evidence_refs": ["human_response_missing"],
         }
     ]
-    with pytest.raises(
-        ReasoningContractError, match="scientific_outcome_evidence_invalid"
-    ):
+    with pytest.raises(ContractViolation) as caught:
         validate_scientific_outcome(
             unresolved,
             frozen_evidence_closure=[],
             frozen_research_context=context,
-            historical_resolver=resolver,
+            evidence_ref_resolver=resolver,
         )
+    assert caught.value.code == "reference.invalid"
 
 
-def test_human_input_leaf_shape_is_exact():
-    outcome = _outcome_with_human_input()
-    context = _research_context()
-    leaf = _human_input_leaf()
-    for mutated in (
-        dict(leaf, ref="human_response_2"),
-        dict(leaf, response_ref="human_response_2"),
-        dict(leaf, content_hash=""),
-        dict(leaf, request_ref=""),
-        dict(leaf, owner_acceptance_receipt_ref=""),
-        {k: v for k, v in leaf.items() if k != "content_hash"},
-        dict(leaf, source_evaluation_attempt_ref="evaluation-attempt:1"),
-        dict(
-            leaf,
-            formal_measurement_acceptance_receipt_ref="receipt:metric:1",
-        ),
-    ):
-        with pytest.raises(
-            ReasoningContractError, match="reasoning_evidence_closure_invalid"
+def test_human_input_leaf_shape_is_exact(tmp_path):
+    from meta_research.errors import ContractViolation
+    from meta_research.evidence_resolution import resolve_quest_evidence_ref
+
+    runtime, graph, request, response = _answered_request(tmp_path)
+    try:
+        resolved = resolve_quest_evidence_ref(
+            QUEST_REF,
+            response["response_ref"],
+            research_graph=graph,
+            research_memory=runtime.owners.research_memory,
+            human_collaboration=runtime.owners.human_collaboration,
+        )
+        assert resolved.entity_kind == "human_response"
+        assert resolved.category == "human_and_material"
+        assert resolved.canonical_ref == response["response_ref"]
+        assert resolved.reader["operation_id"] == "human_interaction.read"
+        assert resolved.reader["arguments"]["entry_kind"] == "responses"
+        assert resolved.reader["arguments"]["request_ref"] == request["request_ref"]
+        assert resolved.reader["arguments"]["response_ref"] == response["response_ref"]
+        assert resolved.metadata["request_ref"] == request["request_ref"]
+        for bad_quest, bad_ref in (
+            (QUEST_REF, "human_response_does_not_exist"),
+            (QUEST_REF, ""),
+            (QUEST_REF, f" {response['response_ref']} "),
+            ("quest:human-input:other", response["response_ref"]),
         ):
-            validate_scientific_outcome(
-                outcome,
-                frozen_evidence_closure=[mutated],
-                frozen_research_context=context,
-            )
+            with pytest.raises(ContractViolation) as caught:
+                resolve_quest_evidence_ref(
+                    bad_quest,
+                    bad_ref,
+                    research_graph=graph,
+                    research_memory=runtime.owners.research_memory,
+                    human_collaboration=runtime.owners.human_collaboration,
+                )
+            assert caught.value.code == "reference.invalid"
+    finally:
+        runtime.close()
 
 
 def _quest_ref(runtime):
@@ -263,11 +276,16 @@ def _accept_root_commit(tmp_path, *, unmeasured):
     if unmeasured:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        document["formal_runs"] = [
-            {"run_key": "analysis-work", "evaluations": []}
+        document["runs"] = [
+            {
+                "run_key": "analysis-work",
+                "status": "executed",
+                "summary": "Unmeasured analysis work.",
+                "artifact_paths": ["logs/train.log"],
+                "checkpoint_paths": document["runs"][0]["checkpoint_paths"],
+                "evaluations": [],
+            }
         ]
-        document["metrics"] = {}
-        document["result_disposition"] = "uncertain"
         path.write_text(canonical_json(document))
     accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
     graph = runtime.owners.research_graph
@@ -362,58 +380,27 @@ def _outcome_with_human_input():
         "quest_ref": "quest:1",
         "goal_revision_ref": "goal-revision:1",
         "foreground_epoch": 7,
-        "disposition": "affirmed",
-        "claim": "The expert audit flags device and season confounding risk.",
-        "evidence": [
+        "essence": "The expert audit flags device and season confounding risk.",
+        "key_findings": [
             {
-                "kind": "HumanInput",
-                "ref": "human_response_1",
-                "finding": "supporting",
+                "statement": "The expert observes a seasonal intake risk covering the frozen intake period.",
+                "evidence_refs": ["human_response_1"],
             }
         ],
-        "missing_evidence": [],
-        "uncertainty_basis": [],
-        "support_scope": [
-            "The expert opinion covers the frozen intake period."
+        "cruxes": [
+            {
+                "problem": "Device and season remain confounded without intake logs.",
+                "why_critical": "Professional judgement alone does not establish causal attribution.",
+            }
         ],
-        "limitations": [
-            "Professional judgement; no causal attribution by itself."
+        "big_picture": "One milestone gains expert-informed support pending intake log verification.",
+        "reframing": None,
+        "question_impacts": [
+            {
+                "question_ref": "question:parent",
+                "statement": "Supports one parent branch.",
+            }
         ],
-        "causal_interpretation": {
-            "attribution_basis_refs": ["human_response_1"],
-            "statement": "The expert observes a seasonal intake risk.",
-            "confounders": ["Device and season remain confounded."],
-        },
-        "research_synthesis": {
-            "cycle": {
-                "cycle_ref": "cycle:1",
-                "impact": (
-                    "One expert finding enters the Question history."
-                ),
-            },
-            "current_question": {
-                "question_ref": "question:1",
-                "prior_accepted_outcome_refs": [
-                    "scientific-outcome:prior"
-                ],
-                "progress": "Seasonal intake risk is documented.",
-            },
-            "parent_questions": [
-                {
-                    "question_ref": "question:parent",
-                    "impact": "material",
-                    "statement": "Supports one parent branch.",
-                }
-            ],
-            "quest": {
-                "quest_ref": "quest:1",
-                "goal_revision_ref": "goal-revision:1",
-                "graph_revision_ref": "graph-revision:1",
-                "impact": (
-                    "One milestone gains expert-informed support."
-                ),
-            },
-        },
         "is_authoritative": False,
     }
 

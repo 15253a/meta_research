@@ -69,7 +69,7 @@ def test_cross_quest_readers_and_discovery_recheck_confirmed_human_revocation(tm
             assert denied["isError"] and denied["structuredContent"]["code"] == "content_quest_not_authorized"
         stale = _call(runtime, channel, "research_graph.questions.page", entry_kind="quests", limit=1,
             offset=1, query_revision=original_page["query_revision"])
-        assert stale["isError"] and stale["structuredContent"]["code"] == "research_query_changed"
+        assert stale["isError"] and stale["structuredContent"]["code"] == "precondition.failed"
         current_page = _accepted(_call(runtime, channel, "research_graph.questions.page", entry_kind="quests"))
         assert {item["quest_ref"] for item in current_page["items"]} == {current}
         _accepted(_call(runtime, channel, "research_graph.questions.page"))

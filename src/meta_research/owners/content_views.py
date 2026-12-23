@@ -20,8 +20,8 @@ import shutil
 import stat
 import time
 
+from meta_research.errors import ContractViolation
 from meta_research.owners.common import (
-    OwnerConflict,
     deterministic_short_ref,
     is_safe_workspace_dirname,
 )
@@ -44,17 +44,25 @@ def _subtree_suffix(kind: str, entry_path: str) -> str:
     return deterministic_short_ref("sub", {"kind": kind, "entry_path": entry_path}).split("_", 1)[1]
 
 
+def _require_safe_view_key(key: str) -> None:
+    if not is_safe_workspace_dirname(key):
+        raise ContractViolation(
+            "input.invalid",
+            path="content_view_key",
+            message="Content view key is invalid.",
+            legacy_code="content_view_key_invalid",
+        )
+
+
 def view_key_for_directory(base_short_ref: str, entry_path: str | None) -> str:
-    if not is_safe_workspace_dirname(base_short_ref):
-        raise OwnerConflict("content_view_key_invalid")
+    _require_safe_view_key(base_short_ref)
     if entry_path is None:
         return base_short_ref
     return f"{base_short_ref}__{_subtree_suffix('directory', entry_path)}"
 
 
 def view_key_for_file(base_short_ref: str, entry_path: str | None) -> str:
-    if not is_safe_workspace_dirname(base_short_ref):
-        raise OwnerConflict("content_view_key_invalid")
+    _require_safe_view_key(base_short_ref)
     if entry_path is None:
         return base_short_ref
     return f"{base_short_ref}__{_subtree_suffix('file', entry_path)}"
@@ -154,8 +162,7 @@ class ContentViewCache:
         directories: Sequence[str],
         subtree_bytes: int,
     ) -> Path:
-        if not is_safe_workspace_dirname(view_key):
-            raise OwnerConflict("content_view_key_invalid")
+        _require_safe_view_key(view_key)
         created = False
         fd, lock_path = self._open_lock(view_key)
         try:
@@ -199,8 +206,7 @@ class ContentViewCache:
         file_size: int,
         allow_hardlink: bool = True,
     ) -> Path:
-        if not is_safe_workspace_dirname(view_key):
-            raise OwnerConflict("content_view_key_invalid")
+        _require_safe_view_key(view_key)
         safe_name = PurePosixPath(filename).name
         if not safe_name or safe_name in {".", ".."} or "/" in safe_name or "\\" in safe_name:
             safe_name = "content.bin"

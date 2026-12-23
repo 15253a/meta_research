@@ -39,20 +39,15 @@ def read_exact(runtime, quest_ref, reference):
 class LargePlan(_DeterministicPlanSkill):
     def _document(self, request):
         document = super()._document(request)
-        original = document["answer_contract"]["obligations"][0]
+        original = document["obligations"][0]
         keys = [f"comparison-{index}" for index in range(40)]
-        document["answer_contract"]["obligations"] = [{**deepcopy(original),
-            "obligation_key": key, "statement": "Exact research commitment. " * 300,
-            "minimum_support": "Exact support condition. " * 300} for key in keys]
-        contract = document["answer_contract"]
-        contract["answer_contract_hash"] = canonical_hash({
-            key: value for key, value in contract.items() if key != "answer_contract_hash"})
-        document["coverage"] = [{**deepcopy(document["coverage"][0]),
-            "obligation_key": key} for key in keys]
+        document["obligations"] = [{**deepcopy(original),
+            "key": key, "statement": "Exact research commitment. " * 300,
+            "minimum_support": "Exact support condition. " * 300,
+            "status": "gap", "evidence_uses": [],
+            "gap_reason": "Needs comparative run."} for key in keys]
         document["gap_set"] = keys
-        document["experiment_briefs"][0]["gap_obligation_keys"] = keys
-        document["idea_trace"][0]["obligation_roles"] = [
-            {"obligation_key": key, "role": "experiment_lens"} for key in keys]
+        document["work_briefs"][0]["obligation_keys"] = keys
         return document
 
 
@@ -81,7 +76,7 @@ def test_large_accepted_plan_queues_writing_and_exact_reader_keeps_full_document
         assert datetime.fromisoformat(basis["basis_observed_at"]).utcoffset() == timezone.utc.utcoffset(None)
         assert len(turn["message"]) < 256 * 1024
         assert "content" not in artifact
-        assert artifact["scientific_fields"]["coverage"] == accepted["content"]["coverage"]
+        assert artifact["scientific_fields"]["gap_set"] == accepted["content"]["gap_set"]
         assert read_exact(runtime, quest["quest_ref"], artifact["reader"]) == accepted["content"]
         # An enqueue replay must not reconstruct the basis from newer research.
         def changed_context(*args, **kwargs):
@@ -98,15 +93,25 @@ def test_large_accepted_plan_queues_writing_and_exact_reader_keeps_full_document
 class NegativeReasoning(CurrentReasoningSkill):
     def _result_parts(self, request):
         outcome, successor = super()._result_parts(request)
-        outcome["disposition"] = "denied"
-        outcome["claim"] = "The selected result contradicts the proposed effect."
-        outcome["evidence"][0]["finding"] = "negative"
-        outcome["limitations"] = ["Only the selected experimental conditions are supported."]
-        outcome["uncertainty_basis"] = ["No independent replication is available."]
+        outcome["essence"] = "The selected result contradicts the proposed effect."
+        outcome["key_findings"] = [
+            {
+                "statement": "Negative evidence under the selected experimental conditions.",
+                "evidence_refs": list(outcome["key_findings"][0]["evidence_refs"]),
+            }
+        ]
+        outcome["cruxes"] = [
+            {
+                "problem": "No independent replication is available.",
+                "why_critical": "Determines whether the contradiction generalizes.",
+            }
+        ]
+        outcome["big_picture"] = "Only the selected experimental conditions are supported."
         # Accepted scientific text has no 256 KiB rejection threshold. Keep a
         # large semantic field whole behind its reader, without slicing prose.
-        outcome["causal_interpretation"]["confounders"] = [
-            f"Condition {index}: " + "Detailed scientific condition. " * 300 for index in range(40)]
+        outcome["reframing"] = " ".join(
+            f"Condition {index}: " + "Detailed scientific condition. " * 300 for index in range(40)
+        )
         return outcome, successor
 
 
@@ -128,9 +133,9 @@ def test_scientific_claim_negative_evidence_and_limits_stay_exact_with_large_def
         assert len(canonical_json(original)) > 256 * 1024
         context = reader(runtime).writing_context(quest["quest_ref"])
         selected = next(item for item in context["scientific_artifacts"] if item["stage"] == "reasoning")
-        for field in ("claim", "disposition", "evidence", "limitations", "uncertainty_basis", "research_synthesis"):
+        for field in ("essence", "key_findings", "cruxes", "big_picture", "question_impacts"):
             assert selected["scientific_fields"][field] == original[field]
-        assert selected["deferred_fields"] == ["causal_interpretation"]
+        assert selected["deferred_fields"] == ["reframing"]
         assert "成稿前" in context["instruction"]
         assert read_exact(runtime, quest["quest_ref"], selected["reader"]) == original
         turn = runtime.owners.human_collaboration.send_companion_message("quest:" + quest["quest_ref"],

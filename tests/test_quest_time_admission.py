@@ -86,24 +86,32 @@ def test_budget_deviation_does_not_reject_dispatch_or_force_correction(tmp_path,
         _finish_plan_stage(runtime)
         _observe_deviation(ae, now, unknown=unknown)
         ar = runtime.owners.agent_runtime
+        run_ref = None
+        decisions = ()
         for _ in range(20):
             runtime.bundle_stage.process_once()
-            if provider.requests:
-                break
-        assert len(provider.requests) == 1
-        first = provider.requests[0]
-        decisions = ar.query_bundle_dispatch_decisions(first.run_ref)
+            current = runtime.bundle_stage.query_current()
+            req = current.get("stage_run_request") if isinstance(current, dict) else None
+            if isinstance(req, dict) and req.get("request_ref"):
+                stage_run = ar.query_bundle_stage_run(req["request_ref"])
+                if stage_run is not None:
+                    run_ref = stage_run.run_ref
+                    decisions = ar.query_bundle_dispatch_decisions(run_ref)
+                    if decisions:
+                        break
+        assert run_ref is not None
+        assert provider.requests == []
         assert len(decisions) == 1 and decisions[0].action == "dispatch"
         assert provider.rejections == []
-        assert first.state["research_time_constraint"] == {
+        assert decisions[0].state["research_time_constraint"] == {
             "budget_revision": ae.query_research_time(quest)["budget_revision"],
             "policy": "advisory",
         }
         assert runtime.bundle_stage.process_once()
         selected, = decisions[0].selected_target_refs
         assert ar.query_target_launch_ack(selected) is not None
-        assert len(provider.requests) == 1
-        assert ar.query_bundle_dispatch_decisions(first.run_ref) == decisions
+        assert provider.requests == []
+        assert ar.query_bundle_dispatch_decisions(run_ref) == decisions
     finally:
         runtime.close()
 
@@ -121,14 +129,22 @@ def test_crossing_planning_budget_keeps_recorded_dispatch_and_admits_once(tmp_pa
         _set_total(runtime, quest, 60)
         _finish_idea_stage(runtime)
         _finish_plan_stage(runtime)
+        ar = runtime.owners.agent_runtime
+        run_ref = None
+        original = ()
         for _ in range(20):
             runtime.bundle_stage.process_once()
-            if provider.requests:
-                break
-        assert len(provider.requests) == 1
-        first = provider.requests[0]
-        ar = runtime.owners.agent_runtime
-        original = ar.query_bundle_dispatch_decisions(first.run_ref)
+            current = runtime.bundle_stage.query_current()
+            req = current.get("stage_run_request") if isinstance(current, dict) else None
+            if isinstance(req, dict) and req.get("request_ref"):
+                stage_run = ar.query_bundle_stage_run(req["request_ref"])
+                if stage_run is not None:
+                    run_ref = stage_run.run_ref
+                    original = ar.query_bundle_dispatch_decisions(run_ref)
+                    if original:
+                        break
+        assert run_ref is not None
+        assert provider.requests == []
         assert len(original) == 1 and original[0].action == "dispatch"
         selected, = original[0].selected_target_refs
         if boundary == "before-admission":
@@ -144,8 +160,8 @@ def test_crossing_planning_budget_keeps_recorded_dispatch_and_admits_once(tmp_pa
         assert runtime.bundle_stage.process_once()
         admitted = ar.query_target_launch_ack(selected)
         assert admitted is not None
-        assert len(provider.requests) == 1
-        assert ar.query_bundle_dispatch_decisions(first.run_ref) == original
+        assert provider.requests == []
+        assert ar.query_bundle_dispatch_decisions(run_ref) == original
         assert not runtime.bundle_stage.process_once()
         assert ar.query_target_launch_ack(selected) == admitted
         assert ae.query_research_time(quest)["overrun_seconds"] == 1

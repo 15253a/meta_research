@@ -75,7 +75,7 @@ def test_environment_children_reach_real_target_handle_and_only_selected_readonl
                                       {"ref": handle.target_ref}).scalar_one() == 1
         result_path = workspace / "outputs/result.json"
         result = json.loads(result_path.read_text())
-        result["formal_runs"][0]["input_refs"] = list(skill.input_refs)
+        result["runs"][0]["input_refs"] = list(skill.input_refs)
         result_path.write_text(json.dumps(result))
         from meta_research.target_run_finalizer import TargetRunFinalizer
         completed = TargetRunFinalizer(lifecycle=lifecycle, memory=completion_memory,

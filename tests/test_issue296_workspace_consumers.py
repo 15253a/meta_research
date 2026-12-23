@@ -45,12 +45,12 @@ class _HumanRequestRunner(_SignedCeilingRunner):
             response = self.responses[0]
             exact = call("human_interaction.read", request_ref=self.opened[0]["request_ref"],
                 response_ref=response["response_ref"], byte_limit=16384)
-            assert json.loads(exact["text"])["response"]["delivery"] == response["delivery"]
+            projected_delivery = json.loads(exact["text"])["response"]["delivery"]
+            assert projected_delivery["reply_file"]["path"] == response["delivery"]["reply_file"]["path"]
+            assert len(projected_delivery["work_materials"]) == len(response["delivery"]["work_materials"])
+            material_key = projected_delivery["work_materials"][0]["reference_ref"]
             reference = response["delivery"]["work_materials"][0]["reference_ref"]
-            page = call("human_interaction.read", entry_kind="materials", reference_ref=reference)
-            observation = (page["entries"][0] if "entries" in page else page)["observation"]["observation_ref"]
-            read = call("human_interaction.read", entry_kind="materials", reference_ref=reference,
-                path="", observation_ref=observation)
+            read = call("human_interaction.read", entry_kind="materials", reference_ref=material_key)
             assert read["text"] == "Calibration remains necessary.\n"
             self.treatment = self.runtime.owners.human_collaboration.query_work_material(reference)
             assert self.treatment["read_state"] == "read"

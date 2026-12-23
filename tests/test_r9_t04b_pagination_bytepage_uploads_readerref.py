@@ -316,11 +316,21 @@ def test_04b_exact_reads_catalog_and_http_library_readers(tmp_path):
             _assert_canonical_reader(ver["reader"], "research_memory.content.read")
             assert "changes" not in ver
 
-        # 3. Unique immutable source omits version_ref cleanly; multi-version source rejects missing version_ref
+        # 3. Unique immutable sources (AssetVersion & Question) omit version_ref cleanly; multi-asset Dataset rejects missing version_ref
         unique_read = _accepted(_call(runtime, channel, "research_memory.content.read", source_ref=a1.version_ref))
         assert unique_read["text"] == "v1 content" and unique_read["complete"] is True
         q_reader_args = q_page["items"][0]["reader"]["arguments"]
-        rejected = _call(runtime, channel, "research_memory.content.read", source_ref=q_reader_args["source_ref"])
+        q_omitted = _accepted(_call(runtime, channel, "research_memory.content.read", source_ref=q_reader_args["source_ref"]))
+        assert q_omitted["complete"] is True
+        ds = runtime.owners.research_graph.register_dataset(
+            quest_ref=quest_ref,
+            semantic_key="ds-04b",
+            name="ds-04b",
+            meaning="Multi-asset container for version_ref requirement check.",
+            selections=[{"version_ref": a1.version_ref}],
+            idempotency_key="ds-04b",
+        )
+        rejected = _call(runtime, channel, "research_memory.content.read", source_ref=ds["dataset_ref"])
         assert rejected.get("isError") is True or rejected.get("structuredContent", {}).get("status") == "rejected"
         q_read = _accepted(_call(runtime, channel, "research_memory.content.read", **q_reader_args))
         assert q_read["complete"] is True

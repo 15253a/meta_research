@@ -78,17 +78,24 @@ def test_non_code_method_preserves_target_hierarchy_and_qualitative_result(metho
     assert measurement.protocol_version.required_metric_keys == ("support",)
 
     document = {
-        "schema_ref": measurement.result_schema_ref,
-        "metrics": {"support": "unresolved"},
-        "result_disposition": "uncertain",
-        "observations": ["The two included sources disagree about the key event."],
+        "notes": "The two included sources disagree about the key event.",
+        "runs": [{
+            "run_key": "comparison",
+            "status": "executed",
+            "summary": method,
+            "evaluations": [{
+                "status": "executed",
+                "metrics": {"support": "unresolved"},
+                "summary": "The two included sources disagree about the key event.",
+            }],
+        }],
     }
     result = _decode_result_document_bytes(canonical_json(document).encode())
     _validate_target_result_schema(schema=measurement.result_schema.as_dict(), result_content=result.as_dict())
-    assert result.metrics["support"] == "unresolved"
-    assert result.as_dict()["observations"] == document["observations"]
+    assert result.as_dict()["runs"][0]["evaluations"][0]["metrics"]["support"] == "unresolved"
+    assert result.as_dict()["notes"] == document["notes"]
     invalid = deepcopy(document)
-    invalid["metrics"]["support"] = float("nan")
+    invalid["runs"][0]["evaluations"][0]["metrics"]["support"] = float("nan")
     with pytest.raises(OwnerConflict):
         _validate_target_result_schema(schema=measurement.result_schema.as_dict(), result_content=invalid)
 
@@ -147,23 +154,26 @@ def test_native_target_owner_accepts_and_replays_qualitative_evidence(tmp_path: 
         (workspace / "implementation" / "method.md").write_text("Compare the frozen archives and record contradictions.", encoding="utf-8")
         (workspace / "logs" / "train.log").unlink()
         document = {
-            "schema_ref": authority.measurement_contract.result_schema_ref,
-            "baseline_forward_contract": {
-                "method_key": "archival_comparison",
-                "method_version": "1",
-                "method_contract": {
-                    "method": "archival comparison",
-                    "input_meaning": "frozen source observations and assumptions",
-                    "output_meaning": "bounded, inspectable support for the stated claim",
+            "baseline": {
+                "key": "archival_comparison",
+                "version": "1",
+                "description": "archival comparison of frozen source observations",
+            },
+            "notes": "The two archives record incompatible dates for the same event.",
+            "runs": [{
+                "run_key": "archival",
+                "status": "executed",
+                "summary": "apply the stated method to each included source",
+                "variant": {
+                    "procedure": "apply the stated method to each included source",
+                    "evidence_record": "record supporting and contrary observations",
                 },
-            },
-            "variant_recipe": {
-                "procedure": "apply the stated method to each included source",
-                "evidence_record": "record supporting and contrary observations",
-            },
-            "metrics": {"support": "unresolved"},
-            "result_disposition": "uncertain",
-            "observations": ["The two archives record incompatible dates for the same event."],
+                "evaluations": [{
+                    "status": "executed",
+                    "metrics": {"support": "unresolved"},
+                    "summary": "The two archives record incompatible dates for the same event.",
+                }],
+            }],
         }
         (workspace / "outputs" / "result.json").write_text(canonical_json(document), encoding="utf-8")
         evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(
@@ -195,6 +205,6 @@ def test_native_target_owner_accepts_and_replays_qualitative_evidence(tmp_path: 
         assert closure.metric_values == ("unresolved",)
         assert closure.checkpoint_artifact_refs == ()
         assert closure.variant_run_ref and closure.evaluation_attempt_ref
-        assert manifest.result_document.as_dict()["observations"] == document["observations"]
+        assert manifest.result_document.as_dict()["notes"] == document["notes"]
     finally:
         runtime.close()

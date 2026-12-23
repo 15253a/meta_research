@@ -122,15 +122,27 @@ def test_reasoning_scientific_acceptance_retains_origin_only_exact_basis(
     )
     import meta_research.owners.research_memory as memory_module
 
+    from copy import deepcopy
+
     class SourceSkill(SummarySkill):
         source_ref = None
 
-        def decide_after_deepfetch(self, *args):
-            decision = super().decide_after_deepfetch(*args)
-            decision["final_output"]["scientific_outcome"]["evidence"].append(
-                {"kind": "AssetVersion", "ref": self.source_ref, "finding": "context"}
+        def decide_after_deepfetch(self, request, checkpoint, facts, summary):
+            super().decide_after_deepfetch(request, checkpoint, facts, summary)
+            revised = deepcopy(checkpoint)
+            revised["scientific_outcome"]["essence"] = (
+                "The proposed initial direction is not justified."
             )
-            return decision
+            revised["scientific_outcome"]["key_findings"].append(
+                {
+                    "statement": "Context asset supports follow-up.",
+                    "evidence_refs": [self.source_ref],
+                }
+            )
+            revised["autonomous_scope"]["question_blueprint"]["title"] = (
+                "Revised after reading the accepted summary"
+            )
+            return {"action": "create", "final_output": revised}
 
     skill = SourceSkill("create")
     runtime = runtime_at(tmp_path / timing, skill)
@@ -195,10 +207,9 @@ def test_reasoning_scientific_acceptance_retains_origin_only_exact_basis(
                     break
             assert candidate is not None
             assert {
-                "kind": "AssetVersion",
-                "ref": basis.version_ref,
-                "finding": "context",
-            } in candidate.scientific_outcome["evidence"]
+                "statement": "Context asset supports follow-up.",
+                "evidence_refs": [basis.version_ref],
+            } in candidate.scientific_outcome["key_findings"]
             assert accept(**calls[-1]) == candidate
             with pytest.raises(OwnerConflict) as blocked:
                 retire(assets, graph, basis, "retire-reasoning-basis")
@@ -227,9 +238,12 @@ def test_two_actual_productions_keep_retirement_blocked_after_role_correction(tm
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        document["formal_runs"] = [
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [
             {
                 "run_key": "first",
+                "status": "executed",
+                "summary": "first run",
                 "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": [
                     artifact.relative_path
@@ -237,11 +251,13 @@ def test_two_actual_productions_keep_retirement_blocked_after_role_correction(tm
                     if artifact.role == "checkpoint"
                 ],
                 "evaluations": [
-                    {"attempt_key": "assessment", "metrics": document["metrics"]}
+                    {"status": "executed", "metrics": metrics}
                 ],
             },
             {
                 "run_key": "second",
+                "status": "executed",
+                "summary": "second run",
                 "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": [],
                 "evaluations": [],

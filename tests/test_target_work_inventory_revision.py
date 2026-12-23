@@ -11,23 +11,18 @@ from meta_research.target_run_runtime_contract import TargetCompletionArtifact
 from test_target_root_finalizer import _EvidenceReader, _root_finalizer_fixture
 
 
-@pytest.mark.parametrize("field_path, invalid, expected_field, empty_summary", [
-    (("formal_runs", 0, "evaluations"), {"attempt_key": "primary"}, "$.formal_runs[0].evaluations", False),
-    (("formal_runs",), {}, "$.formal_runs", False),
-    (("formal_runs", 0), [], "$.formal_runs[0]", False),
-    (("formal_runs", 0, "run_key"), "", "$.formal_runs[0].run_key", False),
-    (("formal_runs", 0, "status"), {}, "$.formal_runs[0].status", False),
-    (("formal_runs", 0, "implementation_revision_ref"), 42,
-     "$.formal_runs[0].implementation_revision_ref", False),
-    (("formal_runs", 0, "evaluations", 0), [], "$.formal_runs[0].evaluations[0]", False),
-    (("formal_runs", 0, "evaluations", 0, "attempt_key"), "",
-     "$.formal_runs[0].evaluations[0].attempt_key", False),
-    (("formal_runs", 0, "evaluations", 0, "status"), [], "$.formal_runs[0].evaluations[0].status", False),
-    (("formal_runs", 0, "evaluations", 0, "metrics"), [], "$.formal_runs[0].evaluations[0].metrics", False),
-    pytest.param(("formal_runs", 0, "evaluations"), {"attempt_key": "primary"},
-                 "$.formal_runs[0].evaluations", True, id="empty-summary-metrics"),
+@pytest.mark.parametrize("field_path, invalid, expected_field", [
+    (("runs", 0, "evaluations"), {"status": "executed"}, "runs[0].evaluations"),
+    (("runs",), {}, "runs"),
+    (("runs", 0), [], "runs[0]"),
+    (("runs", 0, "run_key"), "", "runs[0].run_key"),
+    (("runs", 0, "status"), {}, "runs[0].status"),
+    (("runs", 0, "implementation_paths"), 42, "runs[0].implementation_paths"),
+    (("runs", 0, "evaluations", 0), [], "runs[0].evaluations[0]"),
+    (("runs", 0, "evaluations", 0, "status"), [], "runs[0].evaluations[0].status"),
+    (("runs", 0, "evaluations", 0, "metrics"), [], "runs[0].evaluations[0].metrics"),
 ])
-def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, field_path, invalid, expected_field, empty_summary):
+def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, field_path, invalid, expected_field):
     runtime, lifecycle, memory, _authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         path = workspace / "outputs/result.json"
@@ -39,9 +34,7 @@ def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, fiel
                 artifacts=_completion_handoff(workspace, evidence).artifacts + (
                     TargetCompletionArtifact(role="checkpoint", relative_path="outputs/final.ckpt"),)))
             document = json.loads(path.read_text(encoding="utf-8"))
-        document["formal_runs"][0]["checkpoint_paths"] = ["outputs/final.ckpt"]
-        if empty_summary:
-            document["metrics"] = {}
+        document["runs"][0]["checkpoint_paths"] = ["outputs/final.ckpt"]
         original_document = json.loads(canonical_json(document))
         selected = document
         for key in field_path[:-1]:
@@ -57,7 +50,7 @@ def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, fiel
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
 
         assert rejected.status == "revision_required"
-        assert rejected.pending_code == "target_formal_work_inventory_invalid"
+        assert rejected.pending_code == "input.invalid"
         assert rejected.rejection_issuer == "research_memory"
         assert expected_field in rejected.rejection_feedback
         assert rejected.target_commit_ref is None
@@ -99,7 +92,7 @@ def test_invalid_work_inventory_is_revised_without_repeating_work(tmp_path, fiel
         assert runtime.owners.research_memory.materialize_asset(accepted_state.binding.version_ref).content == checkpoint_bytes
         facts = graph.query_target_formal_results(handle.target_ref)
         assert len(facts) == 1
-        assert facts[0]["metric_result"]["metrics"] == document["formal_runs"][0]["evaluations"][0]["metrics"]
+        assert facts[0]["metric_result"]["metrics"] == document["runs"][0]["evaluations"][0]["metrics"]
         assert revising.finalize(handle=handle, evidence=successor) == completed
     finally:
         runtime.close()

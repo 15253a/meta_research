@@ -216,13 +216,18 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
             'quest_ref':quest['quest_ref'],'question_ref':quest['question_ref']})
         assert history.status_code==200,history.text
         item=next(item for item in history.json()['items'] if item['source_ref']==first_commit.outcome_ref)
-        assert item['summary'] and item['reader']['arguments']['version_ref']==item['source_ref']
+        assert item['summary'] and item['reader']['arguments']['source_ref']==item['source_ref']
         outcome_body=client.get('/api/v1/research-content',params={'quest_ref':quest['quest_ref'],**item['reader']['arguments']})
         assert outcome_body.status_code==200,outcome_body.text
         assert 'essence' in outcome_body.json()['text']
+        from meta_research.research_content import read_literature_paper
         library=discover_literature(graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'])
-        shared=next(item for item in library['items'] if {j['question_ref'] for j in item['judgments']} >= {quest['question_ref'],sibling.question_ref})
-        for judgment in shared['judgments']:
+        shared=next(item for item in library['items'] if item['question_count']>=2)
+        paper_detail=read_literature_paper(
+            graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'],
+            paper_id=shared['paper_id'],section='judgments')['result']
+        assert {j['question_ref'] for j in paper_detail['items']} >= {quest['question_ref'],sibling.question_ref}
+        for judgment in paper_detail['items']:
             readers=judgment.get('readers') or (
                 [judgment['reader']] if judgment.get('reader',{}).get('operation_id')=='research_memory.content.read' else []
             )
@@ -241,7 +246,7 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
             'manifest_ref':manifest.manifest_ref,'accepted_outcomes':[first_commit.outcome_ref,second_commit.outcome_ref],
             'plan_selected_source':source,'dataset_ref':version['dataset_ref'],
             'environment_ref':environment['environment_ref'],'history_api_readback':True,
-            'shared_literature_ref':shared['record_ref'],'counts':counts,'stage_commits':{
+            'shared_literature_ref':shared['paper_id'],'counts':counts,'stage_commits':{
                 'first_plan':first_plan['stage_commit'],'first_bundle':first_bundle['stage_commit'],
                 'first_reasoning':first_reasoning['stage_commit'],'second_plan':second_plan['stage_commit'],
                 'second_bundle':second_bundle['stage_commit'],'second_reasoning':second_reasoning['stage_commit']}}

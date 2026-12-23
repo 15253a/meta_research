@@ -69,7 +69,7 @@ def test_bundle_first_provider_request_delivers_all_six_frozen_question_fields(t
         k: v for k, v in request.context_pack["accepted_question_binding"].items()
         if k != "content_hash"
     }
-    assert view["reader"]["context_pack_ref"] == request.context_pack_ref
+    assert view["reader"]["arguments"]["context_pack_ref"] == request.context_pack_ref
 
 
 def test_bundle_rejection_resumes_original_root_without_repeating_question_or_plan(tmp_path):

@@ -24,9 +24,11 @@ TABLES = ('rg_variant_runs', 'rg_evaluation_attempts', 'rg_metric_results',
 def _setup(tmp_path):
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     document = json.loads((workspace / 'outputs/result.json').read_text())
-    document['formal_runs'] = [{'run_key': 'main_neural_fold_0_seed_20260929',
-        'artifact_paths': [DATA, 'logs/train.log'], 'checkpoint_paths': [DATA],
-        'evaluations': [{'attempt_key': 'held-out-assessment', 'metrics': document['metrics']}]}]
+    metrics = document['runs'][0]['evaluations'][0]['metrics']
+    document['runs'] = [{'run_key': 'main_neural_fold_0_seed_20260929', 'status': 'executed',
+        'summary': 'main neural fold 0', 'artifact_paths': [DATA, 'logs/train.log'],
+        'checkpoint_paths': [DATA],
+        'evaluations': [{'status': 'executed', 'metrics': metrics}]}]
     (workspace / DATA).parent.mkdir(parents=True)
     (workspace / DATA).write_bytes(CONTENT)
     (workspace / 'outputs/result.json').write_text(canonical_json(document))
@@ -87,8 +89,8 @@ def test_frozen_data_checkpoint_returns_revision_and_same_run_can_complete(tmp_p
             (workspace / DATA).parent.rmdir()
             (workspace / 'outputs/data/modma-neural').rmdir()
             (workspace / 'outputs/data').rmdir()
-        document['formal_runs'][0]['checkpoint_paths'] = [STATE]
-        document['formal_runs'][0]['artifact_paths'] = ([DATA] if retain_data_copy else []) + ['logs/train.log']
+        document['runs'][0]['checkpoint_paths'] = [STATE]
+        document['runs'][0]['artifact_paths'] = ([DATA] if retain_data_copy else []) + ['logs/train.log']
         (workspace / 'outputs/result.json').write_text(canonical_json(document))
         successor = replace(evidence, operation_ref='checkpoint-corrected-turn',
             operation_generation=evidence.operation_generation + 1, evidence_ref='checkpoint-corrected-evidence',
@@ -104,7 +106,10 @@ def test_frozen_data_checkpoint_returns_revision_and_same_run_can_complete(tmp_p
         assert state.role == 'checkpoint'
         assert runtime.owners.research_memory.materialize_asset(state.binding.version_ref).content == CONTENT
         assert memory.query(frozen.manifest_ref) == frozen
-        assert accepted.result_document.metrics == frozen.result_document.metrics
+        assert (
+            accepted.result_document.as_dict()['runs'][0]['evaluations'][0]['metrics']
+            == frozen.result_document.as_dict()['runs'][0]['evaluations'][0]['metrics']
+        )
         facts = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
         assert facts[0]['evaluation_attempt']['inputs']['checkpoint_refs'] == [state.binding.version_ref]
         # Accepted history depends on immutable assets, not the later live file.
@@ -122,10 +127,11 @@ def test_evaluation_cannot_select_another_runs_checkpoint(tmp_path):
         for path in (STATE, other):
             (workspace / path).parent.mkdir(parents=True, exist_ok=True)
             (workspace / path).write_bytes(path.encode())
-        run = document['formal_runs'][0]
+        run = document['runs'][0]
         run['checkpoint_paths'] = [STATE]
         run['evaluations'][0]['checkpoint_paths'] = [other]
-        document['formal_runs'].append({'run_key': 'other-training', 'checkpoint_paths': [other], 'evaluations': []})
+        document['runs'].append({'run_key': 'other-training', 'status': 'executed',
+            'summary': 'other training', 'checkpoint_paths': [other], 'evaluations': []})
         (workspace / 'outputs/result.json').write_text(canonical_json(document))
         before = _counts(runtime)
         result = TargetRunFinalizer(**kwargs, graph_authority=runtime.owners.research_graph).finalize(handle=handle, evidence=evidence)

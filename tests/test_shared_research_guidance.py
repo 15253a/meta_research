@@ -7,11 +7,11 @@ import pytest
 
 from meta_research.plan_skill import CodexPlanSkillAdapter, PlanSkillUnavailable
 from meta_research.root_capabilities import root_capability_profile
-from test_plan_skill_adapter import _fake_codex, _plan, _request, _SequenceRunner
+from test_plan_skill_adapter import _fake_codex, _request, _SequenceRunner, _wire_plan
 
 
 def test_shared_reference_change_accepts_previously_bound_plan_while_rejecting_model_drift(tmp_path, monkeypatch):
-    runner = _SequenceRunner([{"plan": _plan()}])
+    runner = _SequenceRunner([_wire_plan()])
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     request = _request(runtime_binding=adapter.runtime_binding())
     target_profile = root_capability_profile("target").digest

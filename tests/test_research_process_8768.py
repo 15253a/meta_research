@@ -94,8 +94,9 @@ def test_prior_handoff_visible_at_any_stage_and_full_note_stays_exact(stage):
         handoff = view["current_handoff_notes"][0]
         assert handoff["notes"]["text"].startswith("继续原因")
         assert handoff["notes"]["truncated"]
-        assert handoff["reader"]["source"] == "predecessor_closure"
-        assert handoff["reader"]["source_ref"] == "old-commit"
+        assert handoff["reader"]["operation_id"] == "research_memory.stage_context.read"
+        assert handoff["reader"]["arguments"]["source"] == "predecessor_closure"
+        assert handoff["reader"]["arguments"]["source_ref"] == "old-commit"
     assert view["human_guidance_reader"]["operation_id"] == "human_interaction.read"
     assert len(canonical_json(view).encode()) <= CONTEXT_VIEW_MAX_BYTES
     assert canonical_hash(pack) == original
@@ -110,7 +111,11 @@ def test_oversized_predecessor_excerpts_keep_bounded_view_and_exact_reader():
     assert len(canonical_json(view).encode()) <= CONTEXT_VIEW_MAX_BYTES
     assert all(note["notes"]["truncated"] and note["scientific_summary"]["truncated"]
                for note in view["current_handoff_notes"])
-    assert all(note["reader"]["source"] == "predecessor_closure" for note in view["current_handoff_notes"])
+    assert all(
+        note["reader"]["operation_id"] == "research_memory.stage_context.read"
+        and note["reader"]["arguments"]["source"] == "predecessor_closure"
+        for note in view["current_handoff_notes"]
+    )
     assert canonical_hash(pack) == original
 
 
@@ -126,7 +131,7 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
 
         def _result_parts(self, request):
             outcome, transition = super()._result_parts(request)
-            outcome["notes"] = f"总体问题未解决；保留失败观察，先检验局部机制；遵循 {self.human_response_ref}。"
+            outcome["big_picture"] = f"总体问题未解决；保留失败观察，先检验局部机制；遵循 {self.human_response_ref}。"
             return outcome, transition
 
         def finalize_draft(self, request, draft):
@@ -186,7 +191,7 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
         handoff = ae.query_reasoning_successor_context(successor["cycle_ref"])
         pack = handoff["idea_context_pack"]
         assert pack["schema_ref"].endswith("/v4")
-        assert response["response_ref"] in pack["prior_accepted_bindings"][0]["handoff_notes"]["text"]
+        assert response["response_ref"] in pack["prior_accepted_bindings"][0]["scientific_summary"]["big_picture"]
         from meta_research.idea_contract import validate_idea_context_pack
         validate_idea_context_pack(pack, cycle_ref=successor["cycle_ref"],
                                   accepted_question_binding=pack["accepted_question_binding"])

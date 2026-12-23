@@ -40,10 +40,11 @@ def _retention_fixture(tmp_path, monkeypatch, policy, count):
     evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=tuple(artifacts)))
     result = workspace / 'outputs/result.json'
     document = json.loads(result.read_text())
-    document['formal_runs'] = [{'run_key': 'selected-state-run', 'checkpoint_paths': paths,
-        'evaluations': [{'attempt_key': 'selected-state-assessment', 'metrics': document['metrics'],
+    metrics = document['runs'][0]['evaluations'][0]['metrics']
+    document['runs'] = [{'run_key': 'selected-state-run', 'status': 'executed',
+        'summary': 'selected state run', 'checkpoint_paths': paths,
+        'evaluations': [{'status': 'executed', 'metrics': metrics,
                          'checkpoint_paths': paths[-1:]}]}]
-    document['metrics'] = {}
     result.write_text(canonical_json(document))
     return runtime, lifecycle, memory, handle, workspace, evidence, paths
 
@@ -79,7 +80,7 @@ def test_evaluation_cannot_claim_a_published_state_excluded_from_its_run(tmp_pat
     try:
         result = workspace / 'outputs/result.json'
         document = json.loads(result.read_text())
-        document['formal_runs'][0]['checkpoint_paths'] = paths[:1]
+        document['runs'][0]['checkpoint_paths'] = paths[:1]
         result.write_text(canonical_json(document))
         rejected, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         assert isinstance(rejected, TargetRootOwnerRejection)

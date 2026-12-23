@@ -18,4 +18,5 @@
 
 - 当前仅约束 `result_document_bytes` / `result_canonical_bytes`（256 KiB）与 `scientific_tree_depth`；`artifact_bytes` 与 `artifact_set_bytes` 为 `null`（RM 流式保存大型文件与目录）。
 - 非 `outputs/result.json` 的 `0o400` 只读硬链被 Finalizer 放行，支持大代码仓 `cp -al` 复用；`outputs/result.json` 必须保持 `st_nlink == 1`。
+- 挂载目录可见性、只读原件保护与 3 轮工作区物理回收规则见[材料与保管](../../references/materials-and-custody.md)。
 - 确需人类提供权限、现实操作或外部资源时，先完成独立可推进部分，再调 `human_request.open` 并立即结束本回合交回等待。

@@ -22,6 +22,13 @@ class _ReplanningGraphBundleSkill(_NonDispatchingBundleSkill):
     def __init__(self):
         super().__init__("replan_required")
 
+    def _target_plan(self, request):
+        plan = super()._target_plan(request)
+        # High-risk frontier enters schedule_targets under #09 instead of
+        # deterministically auto-dispatching ready normal targets.
+        plan["initial_strategy_update"]["candidates"][0]["risk_class"] = "high"
+        return plan
+
     def generate_draft(self, request):
         draft = super().generate_draft(request)
         return replace(draft, primary_session_ref=request.native_session_ref or

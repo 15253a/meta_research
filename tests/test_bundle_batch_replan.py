@@ -180,9 +180,8 @@ def test_real_batch_adapter_seals_and_replays_typed_synthesis(tmp_path):
     assert calls.read_text().splitlines() == ["called"]
 
     schema = json.loads(schema_copy.read_text())
-    schema = schema.get("properties", {}).get("provider_output", schema)
     assert schema["additionalProperties"] is False
-    assert "replan_basis" in schema["required"]
+    assert set(schema["required"]) == {"action", "targets", "brief_reports", "notes", "escalation"}
     restarted = adapter()
     assert restarted.propose_target_batch(request) == result
     assert calls.read_text().splitlines() == ["called"]
@@ -194,15 +193,28 @@ def test_real_batch_adapter_seals_and_replays_typed_synthesis(tmp_path):
 def test_nullable_batch_contract_roundtrips_strict_wire_documents():
     from meta_research.bundle_skill import _target_batch_schema, _schema_template_request
     from meta_research.idea_skill import _compile_codex_output_schema, _decode_codex_provider_output
-    from test_bundle_output_assembly import _compact
-    from test_bundle_skill_adapter import _plan_document, _provider_wire_value, _target_plan
+    from test_bundle_skill_adapter import _provider_wire_value
 
     schema = _target_batch_schema(_schema_template_request())
-    strategy = _compact({"target_plan": _target_plan(_plan_document(), "a" * 64)})["target_plan"]["initial_strategy_update"]
-    strategy.update(strategy_complete=True, notes="")
-    output = {"action": "propose_targets", "strategy_update": strategy,
-              "replan_basis": None, "rationale": "The next candidate addresses an unfinished cell."}
+    output = {
+        "action": "propose_targets",
+        "targets": [
+            {
+                "label": "target-1",
+                "brief_keys": ["experiment:structure"],
+                "depends_on": [],
+                "input_refs": [],
+                "reference_baseline_refs": [],
+                "risk_class": "normal",
+                "evaluation_protocol": "Report exact validation metrics.",
+                "guidance": "Execute target covering experiment:structure.",
+            }
+        ],
+        "brief_reports": None,
+        "notes": "The next candidate addresses an unfinished brief.",
+        "escalation": None,
+    }
     wire = _provider_wire_value(output, _compile_codex_output_schema(schema))
-    assert wire["replan_basis"] is None
-    assert isinstance(wire["strategy_update"]["candidates"][0]["measurement_contract"]["evaluation_protocol_lineage"], str)
+    assert wire["brief_reports"] is None
+    assert wire["escalation"] is None
     assert _decode_codex_provider_output(wire, schema) == output

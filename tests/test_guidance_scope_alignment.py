@@ -1,6 +1,7 @@
 from __future__ import annotations
 from copy import deepcopy
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -81,10 +82,11 @@ def test_confirmed_strict_target_guidance_applies_only_to_its_work_and_needs_no_
                 prompt="按本工作适用指导继续。", mcp_base_url="http://127.0.0.1:8999").status == "executed"
         applicable = observed[admissions[0].run.run_ref]
         background = observed[admissions[1].run.run_ref]
-        assert applicable["exact"]["original_text"] == confirmed["guidance"]["text"]
+        assert json.loads(applicable["exact"]["text"])["text"] == confirmed["guidance"]["text"]
         assert applicable["exact"]["semantic_scope"] == scope
         assert applicable["delivery"]["needs_treatment"] is True
-        assert applicable["feedback"]["goal_update_pending"] is False
+        assert set(applicable["feedback"]) == {"status", "delivery_ref", "disposition", "goal_impact"}
+        assert applicable["feedback"]["goal_impact"] == "none"
         assert background["delivery"]["applies_to_work"] is False
         assert background["delivery"]["needs_treatment"] is False
         delivered = runtime.owners.human_collaboration.query_guidance_deliveries(confirmed["constraint_ref"])
@@ -180,7 +182,7 @@ def test_missing_global_goal_impact_remains_unresolved_instead_of_assuming_no_ch
                     continuing_work="继续有价值比较。", reasons="目前没有实际目标影响结论。", disposition="deferred")
                 receipt = _tool(runtime, invocation.mcp_token, "human_guidance.feedback", **command)
                 assert receipt["goal_impact"] == "undetermined"
-                assert receipt["goal_update_pending"] is True
+                assert set(receipt) == {"status", "delivery_ref", "disposition", "goal_impact"}
                 assert _tool(runtime, invocation.mcp_token, "human_guidance.feedback", **command) == receipt
                 observed.update(receipt)
             return original_invoke(invocation)
@@ -201,7 +203,7 @@ def test_named_actual_assessment_resolves_uncertainty_without_an_empty_goal_revi
     runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8999")
     try:
         quest_ref, admissions, _ = _two_admitted_roots(runtime)
-        _confirm_guidance(runtime, quest_ref, {"kind": "quest", "quest_ref": quest_ref},
+        confirmed = _confirm_guidance(runtime, quest_ref, {"kind": "quest", "quest_ref": quest_ref},
             strength=2, text="参考校准建议，先判断是否影响整体目标。")
         graph = runtime.owners.research_graph
         original_goal = graph.query_current_quest_goal_revision(quest_ref)
@@ -229,7 +231,12 @@ def test_named_actual_assessment_resolves_uncertainty_without_an_empty_goal_revi
                 observed["uncertain"] = _tool(runtime, token, "human_guidance.feedback", **uncertain_command)
                 assert graph.query_quest_goal_view(quest_ref)["guidance_alignment"][0]["status"] == "pending"
             if is_first == same_root:
-                receipt_ref = observed["uncertain"]["receipt"]["receipt_ref"]
+                deliveries = runtime.owners.human_collaboration.query_guidance_deliveries(confirmed["constraint_ref"])
+                uncertain_row = next(
+                    item for item in deliveries
+                    if item["treatment"] is not None and item["treatment"]["goal_impact"] == "undetermined"
+                )
+                receipt_ref = uncertain_row["treatment"]["receipt"]["receipt_ref"]
                 resolved_command = {**feedback, "effect_id": "resolve-impact", "goal_impact": "none",
                     "reasons": "实际比较后确认现有整体目标及完成标准保持。", "resolves_receipts": [receipt_ref]}
                 if same_root:
@@ -242,13 +249,18 @@ def test_named_actual_assessment_resolves_uncertainty_without_an_empty_goal_revi
                 assert assessment["receipt_ref"] == receipt_ref
                 assert assessment["goal_impact"] == "undetermined"
                 if same_root:
-                    required_ref = observed["requires_evolution"]["receipt"]["receipt_ref"]
+                    required_ref = next(
+                        item["receipt_ref"]
+                        for item in assessed_read["goal_assessments"]
+                        if item["goal_impact"] == "requires_evolution"
+                    )
                     _tool_error(runtime, token, "human_guidance.feedback", "guidance_resolution_invalid",
                         **{**resolved_command, "resolves_receipts": [required_ref]})
                     _tool_error(runtime, token, "human_guidance.feedback", "guidance_resolution_stale",
-                        **{**resolved_command, "resolves_receipts": [first_read["guide_ref"]["receipt_ref"]]})
+                        **{**resolved_command, "resolves_receipts": [confirmed["receipt"]["receipt_ref"]]})
                 resolved = _tool(runtime, token, "human_guidance.feedback", **resolved_command)
-                assert resolved["goal_update_pending"] is False
+                assert resolved["goal_impact"] == "none"
+                assert set(resolved) == {"status", "delivery_ref", "disposition", "goal_impact"}
                 assert _tool(runtime, token, "human_guidance.feedback", **resolved_command) == resolved
                 _tool_error(runtime, token, "human_guidance.feedback", "guidance_resolution_stale",
                     **{**resolved_command, "effect_id": "stale-resolution"})
@@ -318,8 +330,11 @@ def test_local_guidance_cannot_authorize_global_change_but_accepted_evidence_rem
         adapter.invoke = invoke
         runtime.harnesses.run_or_resume_target_root(admissions[0].run.request_ref,
             prompt="尊重局部范围，并独立判断已接纳研究证据。", mcp_base_url="http://127.0.0.1:8999")
-        assert observed["goal"]["cause"]["kind"] == "evidence"
-        assert observed["goal"]["sequence"] == 1
+        assert observed["status"] == "accepted"
+        assert observed["sequence"] == 1
+        current_goal = runtime.owners.research_graph.query_current_quest_goal_revision(quest_ref)
+        assert current_goal["cause"]["kind"] == "evidence"
+        assert current_goal["sequence"] == 1
     finally:
         runtime.close()
 

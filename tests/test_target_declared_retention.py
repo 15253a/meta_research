@@ -28,16 +28,18 @@ def test_agent_retains_file_directory_and_collection_with_declared_purposes(tmp_
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
         document = json.loads((workspace / "outputs/result.json").read_text())
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
         document["retained_artifacts"] = [
-            {"relative_path": "materials/cohort", "role": "data"},
-            {"relative_path": "fieldnotes/observation.md", "role": "analysis"},
-            {"relative_path": "outputs/data/saved-state.bin", "role": "checkpoint"},
+            {"path": "materials/cohort", "role": "data"},
+            {"path": "fieldnotes/observation.md", "role": "analysis"},
+            {"path": "outputs/data/saved-state.bin", "role": "checkpoint"},
         ]
-        document["formal_runs"] = [{
+        document["runs"] = [{
             "run_key": "cohort-observation",
+            "status": "executed",
             "artifact_paths": ["materials/cohort", "fieldnotes/observation.md", "logs/train.log"],
             "checkpoint_paths": ["outputs/data/saved-state.bin"],
-            "evaluations": [{"attempt_key": "assessment", "metrics": document["metrics"]}],
+            "evaluations": [{"status": "executed", "metrics": metrics}],
         }]
         (workspace / "outputs/result.json").write_text(canonical_json(document), encoding="utf-8")
         workspace_ref, _ = runtime.target_run_authorities.agent_runtime.resolve_target_workspace(

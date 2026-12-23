@@ -271,6 +271,29 @@ def _seed_admitted_launch(path: Path, request: TargetLaunchRequest, handle) -> N
     with sqlite3.connect(path) as connection:
         connection.execute("PRAGMA foreign_keys=OFF")
         connection.execute(
+            "INSERT INTO rg_target_graphs (graph_ref, request_ref, run_ref, "
+            "attempt_ref, fence_ref, submission_ref, cycle_ref, quest_ref, "
+            "formal_plan_ref, plan_content_ref, plan_document_hash, "
+            "context_pack_ref, context_pack_hash, target_plan_json, "
+            "target_plan_hash, execution_receipt_ref, execution_receipt_hash, "
+            "receipt_ref, receipt_hash, accepted_at) VALUES "
+            "(?, ?, ?, ?, ?, 'bundle-sub-1', 'cycle-1', 'quest-1', "
+            "'formal-plan-1', 'plan-content-1', ?, 'context-1', ?, '{}', ?, "
+            "'exec-receipt-1', ?, 'graph-receipt-1', ?, 1.0)",
+            (
+                graph_ref,
+                stage_request_ref,
+                run_ref,
+                attempt_ref,
+                fence_ref,
+                "a" * 64,
+                "2" * 64,
+                canonical_hash({}),
+                "b" * 64,
+                "c" * 64,
+            ),
+        )
+        connection.execute(
             "INSERT INTO rg_targets (target_ref, graph_ref, target_key, ordinal, "
             "spec_json, spec_hash, dependency_refs_json, dependency_refs_hash, "
             "receipt_ref, receipt_hash, accepted_at, append_ref) VALUES "

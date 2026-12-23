@@ -30,7 +30,7 @@ class _SourceIdea(_MultiRunIdeaSkill):
         if self.source_ref is None:
             return draft
         outcome = deepcopy(draft.draft)
-        outcome['candidates'][0]['evidence_boundary']['accepted_evidence_refs'] = [self.source_ref]
+        outcome['candidates'][0]['evidence_refs'] = [self.source_ref]
         return replace(draft, draft=outcome)
 
 
@@ -55,10 +55,18 @@ def test_successor_idea_accepts_committed_target_asset_without_evidence_role(tmp
         (workspace / 'outputs/data').mkdir()
         (workspace / 'outputs/data/observation.txt').write_text('Uncertain retained observation.\n')
         (workspace / 'outputs/result.json').write_text(canonical_json({
-            'schema_ref': authority.measurement_contract.result_schema_ref,
-            'metrics': {}, 'result_disposition': 'uncertain',
-            'formal_runs': [{'run_key': 'retained-observation', 'implementation_paths': ['implementation'],
-                'checkpoint_paths': [], 'artifact_paths': ['outputs/data/observation.txt'], 'evaluations': []}]}))
+            'notes': 'Retained an observation; no evaluation or comparative claim.',
+            'runs': [{
+                'run_key': 'retained-observation',
+                'status': 'executed',
+                'summary': 'Retained an observation; no evaluation or comparative claim.',
+                'implementation_paths': ['implementation'],
+                'checkpoint_paths': [],
+                'artifact_paths': ['outputs/data/observation.txt'],
+                'evaluations': [],
+            }],
+            'retained_artifacts': [{'role': 'data', 'path': 'outputs/data/observation.txt'}],
+        }))
         workspace_ref, _ = runtime.target_run_authorities.agent_runtime.resolve_target_workspace(
             target_ref=handle.target_ref, target_run_ref=handle.target_run_ref,
             root_session_ref=handle.root_session_ref, attempt_ref=handle.execution_attempt_ref,
@@ -145,8 +153,8 @@ def test_idea_rejects_assets_without_current_quest_origin(tmp_path, monkeypatch,
                 if rejected is not None:
                     break
         assert rejected is not None and rejected.decision == 'rejected'
-        assert rejected.reason_code == 'asset_quest_scope_invalid'
-        assert 'exact' in ' '.join(rejected.feedback)
+        assert rejected.reason_code == 'reference.invalid'
+        assert 'reference.invalid' in ' '.join(rejected.feedback)
         assert graph.query_idea_outcome_decision(rejected.submission_ref) == rejected
         with runtime._database.read() as connection:
             assert connection.execute(text("SELECT COUNT(*) FROM rg_idea_outcome_decisions WHERE quest_ref=:quest AND decision='accepted'"), {'quest': quest['quest_ref']}).scalar_one() == 0
@@ -174,6 +182,6 @@ def test_idea_rejects_assets_without_current_quest_origin(tmp_path, monkeypatch,
         assert correction.owner_feedback == rejected.feedback
         assert graph.query_idea_outcome_decision(resumed.execution.submission_ref).decision == 'accepted'
         assert graph.query_idea_outcome_decision(original.execution.submission_ref) == rejected
-        assert original.execution.outcome['candidates'][0]['evidence_boundary']['accepted_evidence_refs'] != [corrected_source.version_ref]
+        assert original.execution.outcome['candidates'][0]['evidence_refs'] != [corrected_source.version_ref]
     finally:
         runtime.close()

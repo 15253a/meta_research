@@ -79,13 +79,12 @@ def parse_selection_inputs(values, *, min_items: int = 0, max_items: int = 256):
         if isinstance(value, ContentSelection):
             parsed.append(value)
             continue
-        if not isinstance(value, dict):
-            raise OwnerConflict("resource_selections_invalid")
-        if "version_ref" not in value or not set(value).issubset({"version_ref", "path"}):
-            raise OwnerConflict("resource_selections_invalid")
-        version_ref = value["version_ref"]
+        version_ref = value.get("version_ref") if isinstance(value, dict) else None
         if (
-            not isinstance(version_ref, str)
+            not isinstance(value, dict)
+            or "version_ref" not in value
+            or not set(value).issubset({"version_ref", "path"})
+            or not isinstance(version_ref, str)
             or not version_ref.strip()
             or version_ref != version_ref.strip()
             or "\x00" in version_ref
@@ -161,10 +160,10 @@ def resource_selections(values, *, asset_bindings=None):
         selections[(binding.version_ref, selection.path)] = selection
     bindings = [parents[key] for key in sorted(parents)]
     if asset_bindings is not None:
-        if not isinstance(asset_bindings, (list, tuple)):
-            raise OwnerConflict("resource_selection_parent_conflict")
-        supplied = [dataset_asset_binding(value) for value in asset_bindings]
-        if sorted(supplied, key=lambda item: item.version_ref) != bindings:
+        if (
+            not isinstance(asset_bindings, (list, tuple))
+            or sorted((dataset_asset_binding(value) for value in asset_bindings), key=lambda item: item.version_ref) != bindings
+        ):
             raise OwnerConflict("resource_selection_parent_conflict")
     ordered = sorted(selections.values(), key=lambda item: (item.asset_binding.version_ref, item.path or ""))
     return ordered, bindings

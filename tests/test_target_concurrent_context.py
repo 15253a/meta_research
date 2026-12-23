@@ -116,8 +116,8 @@ def test_target_context_pins_real_read_cut_while_another_owner_accepts_new_gener
         assert actual == expected
         assert actual["bundle_notes"] == "ADMITTED: retain failed controls and unmeasured limits."
         assert actual["bundle_notes_source_ref"] == first.proposal_ref
-        assert actual["bundle_notes_source_hash"] == canonical_hash(first.proposal)
-        assert actual["bundle_notes_text_hash"] == hashlib.sha256(actual["bundle_notes"].encode()).hexdigest()
+        assert "bundle_notes_source_hash" not in actual
+        assert "bundle_notes_text_hash" not in actual
         assert owner.query_target_reading_context(target_ref=target.target_ref,
             research_note_directory=reading_directory) == expected
         assert database._read_cut.get() is None

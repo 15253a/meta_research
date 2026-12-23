@@ -40,9 +40,9 @@ def test_host_preserves_explicit_parent_log_directory(tmp_path, declaration):
     (tmp_path / 'logs').mkdir()
     for i in range(11):
         (tmp_path / f'logs/audit-{i}.log').write_text(f'completed {i}\n')
-    run = {'run_key': 'audit', 'evaluations': [{'attempt_key': 'check', 'metrics': {}}]}
+    run = {'run_key': 'audit', 'evaluations': [{'status': 'executed', 'metrics': {}}]}
     (run if declaration == 'run' else run['evaluations'][0])['artifact_paths'] = ['logs']
-    handoff = _discover(tmp_path, {'metrics': {}, 'formal_runs': [run]})
+    handoff = _discover(tmp_path, {'notes': 'Explicit parent log directory.', 'runs': [run]})
     assert [a.relative_path for a in handoff.artifacts if a.role == 'log'] == ['logs']
 
 
@@ -51,8 +51,8 @@ def test_host_preserves_explicit_nested_evaluation_file_and_siblings(tmp_path):
     base.mkdir(parents=True)
     (base / 'report.json').write_text('{"observed": 1}')
     (base / 'other.txt').write_text('retained sibling')
-    document = {'metrics': {}, 'formal_runs': [{'run_key': 'run', 'evaluations': [
-        {'attempt_key': 'assessment', 'metrics': {}, 'artifact_paths': ['outputs/analysis/evaluation/report.json']}
+    document = {'notes': 'Nested evaluation report.', 'runs': [{'run_key': 'run', 'evaluations': [
+        {'status': 'executed', 'metrics': {}, 'artifact_paths': ['outputs/analysis/evaluation/report.json']}
     ]}]}
     handoff = _discover(tmp_path, document)
     assert {a.relative_path for a in handoff.artifacts if a.role == 'analysis'} == {
@@ -62,8 +62,8 @@ def test_host_preserves_explicit_nested_evaluation_file_and_siblings(tmp_path):
 def test_explicit_parent_and_child_are_both_exact_assets_without_new_semantic_restriction(tmp_path):
     (tmp_path / 'logs').mkdir()
     (tmp_path / 'logs/train.log').write_text('train completed')
-    document = {'metrics': {}, 'formal_runs': [{'run_key': 'run', 'artifact_paths': ['logs'],
-        'evaluations': [{'attempt_key': 'assessment', 'metrics': {}, 'artifact_paths': ['logs/train.log']}]}]}
+    document = {'notes': 'Explicit parent and child.', 'runs': [{'run_key': 'run', 'artifact_paths': ['logs'],
+        'evaluations': [{'status': 'executed', 'metrics': {}, 'artifact_paths': ['logs/train.log']}]}]}
     handoff = _discover(tmp_path, document)
     assert {a.relative_path for a in handoff.artifacts if a.role == 'log'} == {'logs', 'logs/train.log'}
 
@@ -73,10 +73,11 @@ def test_frozen_split_logs_reject_recoverably_and_same_run_accepts_exact_parent(
     try:
         path = workspace / 'outputs/result.json'
         document = json.loads(path.read_text())
-        document['formal_runs'] = [{'run_key': 'audit', 'artifact_paths': ['logs'],
+        metrics = document['runs'][0]['evaluations'][0]['metrics']
+        document['runs'] = [{'run_key': 'audit', 'artifact_paths': ['logs'],
             'checkpoint_paths': [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                                  if artifact.role == 'checkpoint'],
-            'evaluations': [{'attempt_key': 'check', 'metrics': document['metrics']}]}]
+            'evaluations': [{'status': 'executed', 'metrics': metrics}]}]
         path.write_text(canonical_json(document))
         kwargs = dict(lifecycle=lifecycle, memory=memory,
             workspace_resolver=runtime.target_run_authorities.agent_runtime,
@@ -116,7 +117,7 @@ def test_frozen_split_logs_reject_recoverably_and_same_run_accepts_exact_parent(
         assert memory.query(frozen_result.manifest_ref) == frozen
         accepted = memory.query(completed.manifest_ref)
         assert any(e.declared_relative_path == 'logs' for e in accepted.entries)
-        assert accepted.result_document.as_dict()['formal_runs'] == document['formal_runs']
+        assert accepted.result_document.as_dict()['runs'] == document['runs']
         with runtime._database.read() as db:
             assert db.execute(text("SELECT COUNT(*) FROM rg_experiment_asset_roles WHERE role='log_asset'")).scalar_one() == 1
     finally:
@@ -125,7 +126,7 @@ def test_frozen_split_logs_reject_recoverably_and_same_run_accepts_exact_parent(
 
 @pytest.mark.parametrize('path', ['logs/missing.log', 'logs/../private.txt', '/tmp/private.txt', 'implementation'])
 def test_unbound_unsafe_or_wrong_role_is_rejected_with_actionable_feedback(path):
-    document = {'metrics': {}, 'formal_runs': [{'run_key': 'audit', 'artifact_paths': [path]}]}
+    document = {'notes': 'Boundary test.', 'runs': [{'run_key': 'audit', 'artifact_paths': [path], 'evaluations': []}]}
     entries = [{'role': 'log', 'declared_relative_path': 'logs/train.log'},
                {'role': 'implementation', 'declared_relative_path': 'implementation'}]
     with pytest.raises(OwnerConflict) as failure:
@@ -138,9 +139,10 @@ def test_file_as_intermediate_directory_gets_signed_revision_feedback(tmp_path):
     runtime, lifecycle, memory, _authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         document = json.loads((workspace / 'outputs/result.json').read_text())
+        metrics = document['runs'][0]['evaluations'][0]['metrics']
         invalid_path = 'logs/train.log/not-a-directory'
-        document['formal_runs'] = [{'run_key': 'audit', 'artifact_paths': [invalid_path],
-            'evaluations': [{'attempt_key': 'check', 'metrics': document['metrics']}]}]
+        document['runs'] = [{'run_key': 'audit', 'artifact_paths': [invalid_path],
+            'evaluations': [{'status': 'executed', 'metrics': metrics}]}]
         (workspace / 'outputs/result.json').write_text(canonical_json(document))
         checkpoint = workspace / 'outputs/final.ckpt'
         if checkpoint.exists():
@@ -183,16 +185,16 @@ def test_verify_retained_products_allows_declared_target_analysis_but_keeps_cand
     # Undeclared analysis fails without Run attribution.
     with pytest.raises(OwnerConflict) as undeclared_err:
         verify_retained_products({
-            'formal_runs': [base_run],
-            'retained_artifacts': [{'relative_path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
+            'runs': [base_run],
+            'retained_artifacts': [{'path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
         }, entries)
     assert undeclared_err.value.code == 'target_root_commit_domain_invalid'
 
     # Declared Target-level analysis file passes without Run attribution once undeclared file is absent.
     entries_clean = [entries[0], entries[2]]
     verify_retained_products({
-        'formal_runs': [base_run],
-        'retained_artifacts': [{'relative_path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
+        'runs': [base_run],
+        'retained_artifacts': [{'path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
     }, entries_clean)
 
     # A mixed analysis directory declared in retained_artifacts is NOT exempt without Run/Evaluation attribution.
@@ -202,19 +204,19 @@ def test_verify_retained_products_allows_declared_target_analysis_but_keeps_cand
     ]
     with pytest.raises(OwnerConflict) as dir_err:
         verify_retained_products({
-            'formal_runs': [base_run],
-            'retained_artifacts': [{'relative_path': 'outputs/analysis', 'role': 'analysis'}],
+            'runs': [base_run],
+            'retained_artifacts': [{'path': 'outputs/analysis', 'role': 'analysis'}],
         }, mixed_dir_entries)
     assert dir_err.value.code == 'target_root_commit_domain_invalid'
 
     # Literature/Dataset candidates referencing an analysis path still require Run/Evaluation ownership.
     with pytest.raises(OwnerConflict) as cand_err:
         verify_retained_products({
-            'formal_runs': [base_run],
-            'retained_artifacts': [{'relative_path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
-            'literature_candidates': [{
+            'runs': [base_run],
+            'retained_artifacts': [{'path': 'outputs/analysis/reading-notes.md', 'role': 'analysis'}],
+            'candidates': {'literature': [{
                 'title': 'Paper', 'source': 'arXiv:1', 'fulltext_status': 'obtained',
-                'artifact_path': 'outputs/analysis/reading-notes.md', 'reading_summary': 'Summary.',
-            }],
+                'path': 'outputs/analysis/reading-notes.md', 'summary': 'Summary.',
+            }]},
         }, entries_clean)
     assert cand_err.value.code == 'target_root_commit_domain_invalid'

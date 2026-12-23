@@ -128,8 +128,9 @@ def test_gateway_real_linked_original_rejects_drift_and_unaccepted_source(tmp_pa
         assert not registered["isError"],registered
         assert intake("research_memory.content.read",source_ref=version_ref,version_ref=version_ref)["structuredContent"]["text"] == "Original paper"
         before=path.stat();path.write_bytes(b"Modified paper");os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
-        drift = intake("research_memory.content.read",source_ref=version_ref,version_ref=version_ref)
-        assert drift["isError"] and "drift" in str(drift)
+        live = intake("research_memory.content.read",source_ref=version_ref,version_ref=version_ref)
+        assert not live["isError"] and live["structuredContent"]["text"] == "Modified paper"
+        assert live["structuredContent"]["custody"] == "linked_local"
         rejected = call("register",**{**args,"effect_id":"forged","selections":[{"version_ref": "asset_version_nonexistent"}]})
         assert rejected["isError"],rejected
         assert call("register",effect_id="no-file",record_ref="doi:absent",title="Absent",source="Publisher",fulltext_status="obtained")["isError"]

@@ -70,12 +70,10 @@ class _CorrectingParentSkill:
         output = final_output(_checkpoint(stage_request, question_title="A bounded continuation"))
         output["next_cycle_proposal"].update(entry_stage="idea", typed_skip_basis_refs_by_stage={})
         if self.malformed_phase == "primary" and self.malformed is None:
-            parent_ref = output["scientific_outcome"]["research_synthesis"]["parent_questions"][0]["question_ref"]
-            output["scientific_outcome"]["research_synthesis"]["parent_questions"].append({
-                "question_ref": parent_ref,
-                "impact": "unknown",
-                "statement": "Duplicate parent entry.",
-            })
+            output["scientific_outcome"]["question_impacts"] = [{
+                "question_ref": request.question_ref,
+                "statement": "Self-impact on the current question must be rejected.",
+            }]
             self.malformed = deepcopy(output)
         return ReasoningSkillDraft(
             draft=output, primary_session_ref=request.native_session_ref or "native:diagnostic",
@@ -86,12 +84,10 @@ class _CorrectingParentSkill:
         self.calls.append(("local", request))
         output = deepcopy(draft.draft)
         if self.malformed_phase == "local" and self.malformed is None:
-            parent_ref = output["scientific_outcome"]["research_synthesis"]["parent_questions"][0]["question_ref"]
-            output["scientific_outcome"]["research_synthesis"]["parent_questions"].append({
-                "question_ref": parent_ref,
-                "impact": "unknown",
-                "statement": "Duplicate parent entry.",
-            })
+            output["scientific_outcome"]["question_impacts"] = [{
+                "question_ref": request.question_ref,
+                "statement": "Self-impact on the current question must be rejected.",
+            }]
             self.malformed = deepcopy(output)
         return ReasoningSkillResult(
             reviewed_draft=draft.draft, scientific_outcome=output["scientific_outcome"],
@@ -117,10 +113,10 @@ def test_missing_parent_feedback_survives_real_rejection_restart_and_delivery(tm
                 break
         rejection = original.completion_rejection
         assert rejection is not None
-        assert rejection.detail_code == "scientific_outcome_authoritative_metadata_conflict"
+        assert rejection.detail_code == "input.invalid"
         feedback = " ".join(rejection.feedback)
-        assert "repeats a registered parent" in feedback
-        assert "parent_questions[" in feedback
+        assert "question_impacts must exclude the current question" in feedback
+        assert "question_impacts[0].question_ref" in feedback
         assert rejection.candidate_hash == canonical_hash(rejection.candidate)
         stored_candidate = rejection.candidate["result"]
         rejected_outcome = stored_candidate["draft"]["scientific_outcome"] if phase == "primary" else stored_candidate["scientific_outcome"]
@@ -148,7 +144,10 @@ def test_missing_parent_feedback_survives_real_rejection_restart_and_delivery(tm
             assert delivered.native_session_ref == "native:diagnostic"
             assert delivered.owner_feedback == rejection.feedback
             assert delivered.root_session_ref == root
-        assert set(parent["question_ref"] for parent in current.execution.outcome["scientific_outcome"]["research_synthesis"]["parent_questions"]) == set(parents)
+        assert all(
+            item["question_ref"] != request.accepted_question.question_ref
+            for item in current.execution.outcome["scientific_outcome"]["question_impacts"]
+        )
         assert runtime.owners.agent_runtime.query_stage_completion_rejection(rejection.attempt_ref) == rejection
     finally:
         runtime.close()
@@ -167,31 +166,12 @@ class _CorrectingContinuationSkill(SummarySkill):
         result = super().decide_after_deepfetch(request, checkpoint, facts, summary)
         if self.phase == "summary-decision" and self.invalid_returned < self.invalid_limit:
             self.invalid_returned += 1
-            parents = result["final_output"]["scientific_outcome"]["research_synthesis"]["parent_questions"]
-            parents.append({
-                "question_ref": parents[0]["question_ref"],
-                "impact": "unknown",
-                "statement": "Duplicate parent entry.",
-            })
-        return result
-
-    def resume_after_autonomous_creation(self, request, checkpoint, creation_result):
-        self.requests.append(("creation-final", request))
-        result = super().resume_after_autonomous_creation(request, checkpoint, creation_result)
-        if self.phase == "creation-final" and self.invalid_returned < self.invalid_limit:
-            self.invalid_returned += 1
-            outcome = deepcopy(result.scientific_outcome)
-            parents = outcome["research_synthesis"]["parent_questions"]
-            parents.append({
-                "question_ref": parents[0]["question_ref"],
-                "impact": "unknown",
-                "statement": "Duplicate parent entry.",
-            })
-            return replace(result, scientific_outcome=outcome)
+            result = deepcopy(result)
+            result["revised_question"]["title"] = ""
         return result
 
 
-@pytest.mark.parametrize("phase", ["summary-decision", "creation-final"])
+@pytest.mark.parametrize("phase", ["summary-decision"])
 @pytest.mark.parametrize("rejection_count", [1, 2])
 def test_continuation_diagnostic_is_durable_and_delivered_after_restart(tmp_path, phase, rejection_count):
     path = tmp_path / phase
@@ -228,10 +208,10 @@ def test_continuation_diagnostic_is_durable_and_delivered_after_restart(tmp_path
                 break
         assert len(records) == rejection_count, runtime.reasoning_stage.transient_error
         rejection = records[-1]
-        assert rejection["detail_code"] == "scientific_outcome_authoritative_metadata_conflict"
+        assert rejection["detail_code"] == "input.invalid"
         feedback = " ".join(rejection["feedback"])
-        assert "repeats a registered parent" in feedback
-        assert "parent_questions[" in feedback
+        assert "revised_question.title" in feedback
+        assert "title must be a non-empty string" in feedback
         assert rejection["native_session_ref"] == "native:summary"
         assert rejection["candidate_hash"] == canonical_hash(rejection["candidate"])
         runtime.close()
@@ -259,12 +239,23 @@ def test_continuation_diagnostic_is_durable_and_delivered_after_restart(tmp_path
 class _CorrectingLargeMetadataSkill(_CorrectingParentSkill):
     def __init__(self):
         super().__init__("metadata")
-        self.supplied_cycle_ref = "x" * 140000
+        self.supplied_key = "x" * 140000
 
     def generate_draft(self, request):
         draft = super().generate_draft(request)
         if self.malformed is None:
-            draft.draft["scientific_outcome"]["cycle_ref"] = self.supplied_cycle_ref
+            draft.draft["new_question"] = {
+                "question": {
+                    "title": "Oversized diagnostic test",
+                    "objective": "Verify oversized diagnostics survive durable rejection.",
+                    "completion_criteria": "Full diagnostic reaches the same native session.",
+                    "background": "",
+                    "scope_and_constraints": "",
+                    self.supplied_key: "unexpected",
+                },
+                "why_separate": "Separate diagnostic verification.",
+                "acquisition_mode": "direct",
+            }
             self.malformed = deepcopy(draft.draft)
         return draft
 
@@ -283,10 +274,10 @@ def test_oversized_diagnostic_uses_durable_candidate_and_reaches_same_session(tm
                 break
         rejection = run.completion_rejection
         assert rejection is not None
-        assert rejection.detail_code == "scientific_outcome_authoritative_metadata_conflict"
+        assert rejection.detail_code == "input.invalid"
         assert len(rejection.feedback) <= 32
         assert all(len(item) <= 4096 for item in rejection.feedback)
-        assert provider.supplied_cycle_ref in " ".join(rejection.candidate["diagnostic_feedback"])
+        assert provider.supplied_key in " ".join(rejection.candidate["diagnostic_feedback"])
         assert rejection.candidate["result"]["draft"] == provider.malformed
         assert rejection.candidate_hash == canonical_hash(rejection.candidate)
         runtime.close()
@@ -302,8 +293,8 @@ def test_oversized_diagnostic_uses_durable_candidate_and_reaches_same_session(tm
         for delivered in corrected:
             assert delivered.native_session_ref == rejection.native_session_ref
             assert delivered.root_session_ref == rejection.root_session_ref
-            assert provider.supplied_cycle_ref in " ".join(delivered.owner_feedback)
-            assert f"expected={cycle_ref}" in " ".join(delivered.owner_feedback)
+            assert provider.supplied_key in " ".join(delivered.owner_feedback)
+            assert "unexpected question keys" in " ".join(delivered.owner_feedback)
         assert runtime.owners.agent_runtime.query_stage_completion_rejection(rejection.attempt_ref) == rejection
     finally:
         runtime.close()

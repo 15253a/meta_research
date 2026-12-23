@@ -192,7 +192,14 @@ def _resolve_run_variant_declarations(connection, *, runs, target, default_forwa
     from meta_research.formal_entities import _lookup_declared_baseline
     for run in runs:
         if run.get("variant_run_ref") and not run.get("variant_ref"):
-            _variant_declaration(run, default_forward=default_forward, default_recipe=default_recipe, verify_only=True)
+            _variant_declaration(
+                run,
+                default_forward=default_forward,
+                default_recipe=default_recipe,
+                verify_only=True,
+                target_label=target.target_key,
+                target_ref=target.target_ref,
+            )
             reused_row = connection.execute(text(
                 "SELECT variant_ref FROM rg_variant_runs WHERE variant_run_ref=:ref"),
                 {"ref": run["variant_run_ref"]}).first()
@@ -200,7 +207,14 @@ def _resolve_run_variant_declarations(connection, *, runs, target, default_forwa
                 raise OwnerConflict("target_formal_reused_run_invalid")
             run["variant_ref"] = str(reused_row[0])
             continue
-        declaration = _variant_declaration(run, default_forward=default_forward, default_recipe=default_recipe, verify_only=True)
+        declaration = _variant_declaration(
+            run,
+            default_forward=default_forward,
+            default_recipe=default_recipe,
+            verify_only=True,
+            target_label=target.target_key,
+            target_ref=target.target_ref,
+        )
         if declaration is None:
             continue
         if run.get("variant_ref") or run.get("variant_run_ref"):
@@ -246,8 +260,8 @@ def _verify_runs(connection, *, completion, manifest, target, authority, runs, s
         {run['run_key']: run.get('checkpoint_paths') for run in runs
          if not run.get('variant_run_ref')}, entries, require_explicit=False)
     raw_doc = manifest.result_document.as_dict()
-    default_forward = raw_doc.get("baseline_forward_contract")
-    default_recipe = raw_doc.get("variant_recipe")
+    default_forward = raw_doc.get("baseline")
+    default_recipe = None
     _resolve_run_variant_declarations(
         connection, runs=runs, target=target,
         default_forward=default_forward, default_recipe=default_recipe,
@@ -257,7 +271,7 @@ def _verify_runs(connection, *, completion, manifest, target, authority, runs, s
             raise target_content_issue(
                 "target_formal_variant_declaration_invalid",
                 f"Run {run['run_key']!r} has no Baseline/Variant attribution. Declare "
-                "baseline_forward_contract (per-run or top-level) with a nonempty variant_recipe, "
+                "baseline (per-run or top-level) with an optional variant object, "
                 "or supply an existing variant_ref or variant_run_ref.",
                 verify_only=True,
             )

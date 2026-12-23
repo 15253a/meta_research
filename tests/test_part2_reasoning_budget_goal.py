@@ -6,10 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from alembic import command
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import text
 
-from migration_support import schema_head
 import test_bundle_input_drift_recovery as bundle_drift_fixtures
 import test_bundle_skill_adapter as bundle_adapter_fixtures
 import test_idea_skill_contract as idea_fixtures
@@ -19,13 +17,10 @@ import test_quest_goal_completion_race as goal_race_fixtures
 import test_quest_research_time as time_fixtures
 import test_reasoning_skill_adapter as reasoning_fixtures
 from meta_research.bundle_skill import (
-    BundleDispatchRequest,
     BundleSkillRequest,
-    BundleTargetBatchRequest,
     CodexBundleSkillAdapter,
 )
-from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillDraft, IdeaSkillRequest, IdeaSkillResult
-from meta_research.migration import upgrade_database
+from meta_research.idea_skill import CodexIdeaSkillAdapter
 from meta_research.owners.advancement_engine import create_advancement_engine_receipt_verifier
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.owners.research_memory import AssetIntakeRequest
@@ -36,21 +31,16 @@ from meta_research.reasoning_contract import (
     NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
     REASONING_STAGE_OUTPUT_SCHEMA_REF,
     SCIENTIFIC_OUTCOME_SCHEMA_REF,
-    ReasoningContractError,
-    validate_reasoning_stage_output,
+    material_reasoning_outcome_hash,
 )
 from meta_research.reasoning_skill import (
-    RESEARCH_TIME_BUDGET_UNKNOWN,
     CodexReasoningSkillAdapter,
     ReasoningAutonomousCheckpointResult,
     ReasoningSkillDraft,
     ReasoningSkillRequest,
     ReasoningSkillResult,
     RecoverableReasoningSkillCandidateError,
-    _reasoning_autonomous_checkpoint_schema,
-    _reasoning_stage_output_schema,
     _typed_skip_basis_candidates,
-    validate_reasoning_autonomous_resume_result,
     validate_reasoning_deepfetch_decision,
     validate_reasoning_skill_draft,
     validate_reasoning_skill_result,
@@ -58,11 +48,8 @@ from meta_research.reasoning_skill import (
 from test_public_bundle_stage import _ReplanBundleSkill
 from test_public_advancement_runtime_control import _confirmed_control, _execute_control
 from test_public_autonomous_creation import (
-    _CHECKPOINT_SCHEMA_REF,
     _AutonomousReasoningSkill,
-    _drive_autonomous_creation_ready,
     _drive_until,
-    _outcome_analysis,
     _reach_autonomous_checkpoint,
 )
 from test_public_manual_question_lifecycle import _confirm_waived_manual_question
@@ -86,52 +73,8 @@ from test_public_reasoning_stage import (
     _finish_plan_and_bundle,
     _force_question_switch,
     _reasoning_runtime,
-    _research_synthesis,
     _tick_reasoning,
 )
-
-
-class _RecoveringAutonomousReasoningSkill(_AutonomousReasoningSkill):
-    def __init__(self) -> None:
-        super().__init__(entry_stage="idea")
-        self.generate_calls = 0
-        self.resume_requests: list[ReasoningSkillRequest] = []
-
-    def generate_draft(self, request: ReasoningSkillRequest) -> ReasoningSkillDraft:
-        self.generate_calls += 1
-        if request.owner_feedback:
-            raise AssertionError("Attempt 2 must resume autonomous checkpoint, not regenerate draft")
-        return super().generate_draft(request)
-
-    def resume_after_autonomous_creation(
-        self,
-        request: ReasoningSkillRequest,
-        checkpoint: dict[str, object],
-        creation_result: dict[str, object],
-    ) -> ReasoningSkillResult:
-        self.resume_requests.append(request)
-        if not request.owner_feedback:
-            self.entry_stage = "idea"
-            base = super().resume_after_autonomous_creation(request, checkpoint, creation_result)
-            bad_proposal = deepcopy(base.next_cycle_proposal)
-            assert bad_proposal is not None
-            bad_proposal["entry_stage"] = "plan"
-            bad_proposal["typed_skip_basis_refs_by_stage"] = {
-                "idea": ["idea_outcome_missing_from_target"]
-            }
-            bad_result = replace(base, next_cycle_proposal=bad_proposal)
-            self.final_results[-1] = bad_result
-            return bad_result
-
-        assert request.native_session_ref == "reasoning-autonomous-primary-1"
-        assert request.owner_rejection_kind == "domain"
-        assert request.predecessor_candidate_ref is not None
-        assert request.owner_rejection_receipt_ref is not None
-        assert request.predecessor_material_outcome_hash is not None
-        assert any("reasoning_next_cycle_plan_basis_unavailable" in item for item in request.owner_feedback)
-
-        self.entry_stage = "idea"
-        return super().resume_after_autonomous_creation(request, checkpoint, creation_result)
 
 
 class _DecliningAutonomousSkill(_AutonomousReasoningSkill):
@@ -204,17 +147,27 @@ class _DecliningAutonomousSkill(_AutonomousReasoningSkill):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "affirmed",
-            "claim": "Declined autonomous creation continues on the existing Question.",
-            "evidence": [{"kind": "LiteratureRecord", "ref": lit_ref, "finding": "supporting"}],
-            "missing_evidence": [],
-            "uncertainty_basis": [],
-            **_outcome_analysis(request, [lit_ref]),
+            "essence": "Declined autonomous creation continues on the existing Question.",
+            "key_findings": [
+                {
+                    "statement": "Declined autonomous creation continues on the existing Question.",
+                    "evidence_refs": [lit_ref],
+                }
+            ],
+            "cruxes": [
+                {
+                    "problem": "Follow-up autonomous question was declined after DeepFetch review.",
+                    "why_critical": "Determines the next-cycle focus on the current Question.",
+                }
+            ],
+            "big_picture": "Continue refining the current Question after declining DeepFetch creation.",
+            "reframing": None,
+            "question_impacts": [],
             "is_authoritative": False,
         }
         next_cycle = {
             "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-            "kind": "NextCycleProposal",
+            "kind": "next_cycle",
             "cycle_focus": "Continue with revised Question entry.",
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
@@ -231,6 +184,7 @@ class _DecliningAutonomousSkill(_AutonomousReasoningSkill):
         return {
             "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
             "scientific_outcome": outcome,
+            "new_question": None,
             "next_cycle_proposal": next_cycle,
             "candidate_completion": None,
         }
@@ -243,51 +197,6 @@ class _DecliningAutonomousSkill(_AutonomousReasoningSkill):
             typed_skip={"idea": ["idea_outcome_missing_from_target"]},
         )
         return {"action": "decline", "final_output": bad_output}
-
-
-def test_autonomous_creation_route_rejection_recovers_on_attempt2_with_staged_receipts(
-    tmp_path: Path,
-) -> None:
-    skill = _RecoveringAutonomousReasoningSkill()
-    runtime = _reasoning_runtime(tmp_path / "fix1a-create-recover", reasoning_skill=skill)
-    try:
-        quest, view, checkpoint = _reach_autonomous_checkpoint(runtime)
-        request_ref = str(view["stage_run_request"]["request_ref"])
-        quest_ref = str(quest["quest_ref"])
-        ready = _drive_autonomous_creation_ready(runtime, checkpoint, key="fix1a-create")
-        anchor = ready["question_anchor"]
-        assert isinstance(anchor, dict)
-
-        for _ in range(20):
-            current = runtime.reasoning_stage.query_current()
-            if current["stage_commit"] is not None:
-                break
-            assert runtime.reasoning_stage.process_once(), runtime.reasoning_stage.transient_error
-        else:
-            raise AssertionError("Reasoning Attempt 2 after autonomous creation route rejection did not commit")
-
-        assert skill.generate_calls == 1
-        assert len(skill.resume_requests) == 2
-        run = runtime.owners.agent_runtime.query_reasoning_stage_run(request_ref)
-        assert run is not None and run.execution is not None
-        assert run.attempt_generation == 2
-        assert run.autonomous_checkpoint is not None
-        assert run.execution.reviewed_draft == run.autonomous_checkpoint.checkpoint
-
-        accepted_content = runtime.owners.research_memory.query_reasoning_content(
-            run.execution.submission_ref
-        )
-        assert accepted_content is not None
-        assert accepted_content.scientific_candidate_content_receipt is not None
-        assert accepted_content.scientific_candidate_domain_receipt is not None
-
-        foreground = runtime.owners.advancement_engine.query_foreground(quest_ref)
-        assert foreground is not None
-        assert foreground["cycle_ref"] != quest["cycle_ref"]
-        assert foreground["question_ref"] == anchor["question_ref"]
-        assert foreground["stage"] == "idea"
-    finally:
-        runtime.close()
 
 
 def test_declined_autonomous_creation_route_rejection_revises_normally_on_attempt2(
@@ -360,7 +269,6 @@ def test_declined_autonomous_creation_route_rejection_revises_normally_on_attemp
 def test_unchanged_resubmission_after_rg_rejection_is_caught_at_skill_layer() -> None:
     base_request = reasoning_fixtures._request()
     output = reasoning_fixtures._stage_output()
-    output["next_cycle_proposal"].pop("research_time_basis", None)  # type: ignore[union-attr]
     rejected_request = replace(
         base_request,
         native_session_ref="provider-session:1",
@@ -368,7 +276,7 @@ def test_unchanged_resubmission_after_rg_rejection_is_caught_at_skill_layer() ->
         owner_rejection_receipt_ref="rg_reasoning_decision_receipt:1",
         owner_rejection_kind="domain",
         owner_feedback=("Revise target route before resubmission.",),
-        predecessor_material_outcome_hash=canonical_hash(output),
+        predecessor_material_outcome_hash=material_reasoning_outcome_hash(output),
     )
 
     draft = ReasoningSkillDraft(draft=output, primary_session_ref="provider-session:1", adapter_kind="test")
@@ -393,56 +301,6 @@ def test_unchanged_resubmission_after_rg_rejection_is_caught_at_skill_layer() ->
             rejected_request,
             {"action": "decline", "final_output": output},
             {"status": "succeeded", "snapshot_ref": "snapshot:1"},
-        )
-
-    checkpoint = {
-        "schema_ref": _CHECKPOINT_SCHEMA_REF,
-        "scientific_outcome": deepcopy(output["scientific_outcome"]),
-        "autonomous_scope": {
-            "schema_ref": "meta-research/autonomous-question-scope/v1",
-            "kind": "AutonomousQuestionScope",
-            "creation_mode": "AutonomousCreation",
-            "mode": "new",
-            "source_quest_ref": base_request.quest_ref,
-            "source_cycle_ref": base_request.cycle_ref,
-            "source_reasoning_stage_run_request_ref": base_request.stage_request_ref,
-            "source_scientific_outcome_ref": output["scientific_outcome"]["outcome_ref"],
-            "source_question_ref": base_request.question_ref,
-            "source_foreground_epoch": base_request.foreground_epoch,
-            "question_blueprint": {
-                "title": "Follow-up autonomous question",
-                "objective": "Which mechanism holds under perturbation?",
-                "completion_criteria": "Comparative evidence boundary.",
-                "background": "",
-                "scope_and_constraints": "Frozen benchmark split.",
-            },
-            "parent_question_ref": None,
-            "decomposition_basis_refs": [],
-            "entry_stage": "idea",
-            "typed_skip_basis_refs_by_stage": {},
-            "is_authoritative": False,
-        },
-    }
-    creation_result = {
-        "question_anchor": {"question_ref": "question:auto-1", "ref": "question:auto-1"},
-        "graph_presence_fact": {
-            "question_ref": "question:auto-1",
-            "value": "present",
-            "is_current": True,
-            "graph_revision_ref": "graph-rev:2",
-        },
-        "question_research_state_fact": {
-            "question_ref": "question:auto-1",
-            "value": "open",
-            "is_current": True,
-            "graph_revision_ref": "graph-rev:2",
-        },
-        "scientific_outcome": output["scientific_outcome"],
-    }
-    resume_result = replace(skill_result, reviewed_draft=checkpoint)
-    with pytest.raises(RecoverableReasoningSkillCandidateError, match="owner_feedback_revision_not_material"):
-        validate_reasoning_autonomous_resume_result(
-            rejected_request, checkpoint, creation_result, resume_result
         )
 
     revised_output = deepcopy(output)
@@ -600,7 +458,6 @@ def test_pruned_target_and_selection_fact_errors_recover_via_rg_rejection_while_
                 "stage_run_request_ref": req_ref,
                 "cycle_ref": "cycle:missing-source",
             }
-            sci_out["research_synthesis"]["cycle"]["cycle_ref"] = "cycle:missing-source"
             prop = {
                 **deepcopy(invalid_facts_content.transition),
                 "source_cycle_ref": "cycle:missing-source",
@@ -793,9 +650,8 @@ def test_reasoning_prompts_forbid_bundle_and_clarify_autonomous_scope(tmp_path: 
 
     assert _typed_skip_basis_candidates(request) == {"idea": ("idea_outcome_valid_1",)}
 
-    output = deepcopy(reasoning_fixtures._stage_output())
-    review = {"schema_ref": reasoning_fixtures.REASONING_REVIEW_SCHEMA_REF, "final_output": output}
-    runner = reasoning_fixtures._SequenceRunner([output, review])
+    wire_output = deepcopy(reasoning_fixtures._wire_stage_output())
+    runner = reasoning_fixtures._SequenceRunner([wire_output])
     adapter = CodexReasoningSkillAdapter(
         tmp_path / "provider",
         executable=str(reasoning_fixtures._fake_codex(tmp_path / "codex")),
@@ -807,63 +663,15 @@ def test_reasoning_prompts_forbid_bundle_and_clarify_autonomous_scope(tmp_path: 
     adapter.generate_draft(bound_request)
 
     prompt = runner.calls[0][1]
-    assert "只能进入 idea、plan 或 reasoning，不能直接进入 bundle" in prompt
+    assert "禁止直接进入 bundle" in prompt
     assert "formal_plan_" not in prompt.split("provider_context_view=", 1)[0]
-    assert "AutonomousQuestionScope" in prompt
-    assert "NextCycleProposal" in prompt
+    assert "new_question" in prompt
+    assert "next_cycle" in prompt
 
 
-def test_research_time_budget_unknown_and_stale_are_nonblocking_and_clock_rollback_ordered(
+def test_research_time_budget_clock_rollback_ordered_across_restart(
     tmp_path: Path, monkeypatch
 ) -> None:
-    output = reasoning_fixtures._stage_output()
-    base_req = reasoning_fixtures._request()
-
-    stale_req = replace(base_req, research_time_budget_revision="1" * 64)
-    validate_reasoning_skill_draft(
-        stale_req,
-        ReasoningSkillDraft(draft=output, primary_session_ref="provider-session:1", adapter_kind="test"),
-    )
-
-    unknown_req = replace(base_req, research_time_budget_revision=RESEARCH_TIME_BUDGET_UNKNOWN)
-    validate_reasoning_skill_draft(
-        unknown_req,
-        ReasoningSkillDraft(draft=output, primary_session_ref="provider-session:1", adapter_kind="test"),
-    )
-
-    missing_basis = deepcopy(output)
-    missing_basis["next_cycle_proposal"].pop("research_time_basis", None)  # type: ignore[union-attr]
-    validate_reasoning_skill_draft(
-        unknown_req,
-        ReasoningSkillDraft(draft=missing_basis, primary_session_ref="provider-session:1", adapter_kind="test"),
-    )
-    output_schema = _reasoning_stage_output_schema(unknown_req)
-    for variant in output_schema["anyOf"]:
-        transition_key = (
-            "next_cycle_proposal"
-            if variant["properties"]["candidate_completion"].get("type") == "null"
-            else "candidate_completion"
-        )
-        transition_schema = variant["properties"][transition_key]
-        for transition in transition_schema.get("anyOf", [transition_schema]):
-            assert "research_time_basis" not in transition["properties"]
-            assert "research_time_basis" not in transition["required"]
-    for scope in _reasoning_autonomous_checkpoint_schema(unknown_req)["properties"]["autonomous_scope"]["anyOf"]:
-        assert "research_time_basis" not in scope["properties"]
-        assert "research_time_basis" not in scope["required"]
-
-    with pytest.raises(ReasoningContractError, match="reasoning_research_time_basis_invalid"):
-        validate_reasoning_skill_draft(
-            stale_req,
-            ReasoningSkillDraft(draft=missing_basis, primary_session_ref="provider-session:1", adapter_kind="test"),
-        )
-
-    validate_reasoning_deepfetch_decision(
-        unknown_req,
-        {"action": "decline", "final_output": output},
-        {"status": "succeeded", "snapshot_ref": "snapshot:1"},
-    )
-
     now = [2000.0]
     monkeypatch.setattr("time.time", lambda: now[0])
     root = prepare_data_root(tmp_path / "clock-rollback")
@@ -891,27 +699,6 @@ def test_research_time_budget_unknown_and_stale_are_nonblocking_and_clock_rollba
         if second is not None:
             second.close()
         first.close()
-
-    contract_output = deepcopy(output)
-    contract_output["next_cycle_proposal"]["research_time_basis"] = {
-        "schema_ref": "meta-research/research-time-basis/v1",
-        "quest_ref": contract_output["scientific_outcome"]["quest_ref"],
-        "budget_revision": after_restart["budget_revision"],
-        "observed_at": after_restart["observed_at"],
-        "status": after_restart["status"],
-        "accuracy": after_restart["accuracy"],
-        "used_seconds": after_restart["used_seconds"],
-        "remaining_seconds": after_restart["remaining_seconds"],
-        "overrun_seconds": after_restart["overrun_seconds"],
-        "unknown_intervals": after_restart["unknown_intervals"],
-        "decision": "continue",
-        "decision_rationale": "Clock regressed across restart; proceed with unknown interval flagged.",
-    }
-    validate_reasoning_stage_output(
-        contract_output,
-        frozen_evidence_closure=list(base_req.frozen_evidence_closure),
-        frozen_research_context=base_req.context_pack["research_context"],  # type: ignore[arg-type]
-    )
 
 
 def _evolve_goal_on_active_stage(
@@ -1258,8 +1045,8 @@ def test_stage_and_bundle_prompts_deduplicate_goal_guidance_and_unchanged_goal_j
     idea_adapter.generate_draft(idea_req_2)
     assert "research_graph.quest_goal.evolve" not in idea_runner.calls[1][1]
 
-    plan_doc = plan_fixtures._plan()
-    plan_runner = plan_fixtures._SequenceRunner([{"plan": deepcopy(plan_doc)}, {"plan": deepcopy(plan_doc)}])
+    plan_doc = plan_fixtures._wire_plan()
+    plan_runner = plan_fixtures._SequenceRunner([deepcopy(plan_doc), deepcopy(plan_doc)])
     plan_adapter = CodexPlanSkillAdapter(
         tmp_path / "plan-provider",
         executable=str(plan_fixtures._fake_codex(tmp_path / "plan-codex")),
@@ -1440,7 +1227,7 @@ def test_stage_and_bundle_prompts_deduplicate_goal_guidance_and_unchanged_goal_j
     assert "quest_goal_revision" not in prompt_b2.split("batch_context=", 1)[1]
     assert "goal_revision_ref" not in prompt_b2.split("batch_context=", 1)[1]
 
-    r_out = deepcopy(reasoning_fixtures._stage_output())
+    r_out = deepcopy(reasoning_fixtures._wire_stage_output())
     r_runner = reasoning_fixtures._SequenceRunner([r_out, deepcopy(r_out)])
     r_adapter = CodexReasoningSkillAdapter(
         tmp_path / "reasoning-goal-provider",
@@ -1472,97 +1259,4 @@ def test_stage_and_bundle_prompts_deduplicate_goal_guidance_and_unchanged_goal_j
     assert "goal_revision_ref" not in r_runner.calls[1][1]
     assert r_req_1.goal_revision_ref not in r_runner.calls[1][1]
     assert "research_graph.quest_goal.evolve" not in r_runner.calls[1][1]
-
-
-def test_migration_0090_preserves_reasoning_rows_and_enforces_cross_request_outcome_uniqueness(
-    tmp_path: Path, monkeypatch
-) -> None:
-    upgrade = command.upgrade
-    root = tmp_path / "mig-0090"
-    with monkeypatch.context() as previous_schema:
-        previous_schema.setattr(
-            command,
-            "upgrade",
-            lambda config, _revision: upgrade(config, "0089_bundle_dispatch_batch"),
-        )
-        database, memory, _rm_receipts, graph, _rg_receipts = reasoning_owners._owners(root)
-        try:
-            first_content = reasoning_owners._accept_real_root_next_cycle_content(
-                memory,
-                graph,
-                submission_ref="sub:mig-0090-1",
-                outcome_ref="outcome:mig-0090-shared",
-            )
-            first_decision = graph.decide_reasoning_outcome(content=first_content)
-            assert first_decision.decision == "accepted"
-            db_path = database.path
-        finally:
-            database.close()
-
-    def _snapshot() -> dict[str, object]:
-        engine = create_engine(f"sqlite:///{db_path}", future=True)
-        try:
-            inspector = inspect(engine)
-            tables = (
-                "rm_reasoning_contents",
-                "rg_reasoning_outcome_decisions",
-            )
-            with engine.connect() as connection:
-                return {
-                    "revision": connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one(),
-                    "foreign_key_errors": connection.exec_driver_sql("PRAGMA foreign_key_check").all(),
-                    "rows": {
-                        name: [tuple(row) for row in connection.execute(text(f"SELECT * FROM {name}"))]
-                        for name in tables
-                    },
-                    "foreign_keys": sorted(
-                        (tuple(item["constrained_columns"]), item["referred_table"], tuple(item["referred_columns"]))
-                        for item in inspector.get_foreign_keys("rm_reasoning_contents")
-                    ),
-                    "checks": {
-                        item["sqltext"]
-                        for item in inspector.get_check_constraints("rm_reasoning_contents")
-                    },
-                    "unique": {
-                        tuple(item["column_names"])
-                        for item in inspector.get_unique_constraints("rm_reasoning_contents")
-                    },
-                    "indexes": inspector.get_indexes("rm_reasoning_contents"),
-                }
-        finally:
-            engine.dispose()
-
-    before = _snapshot()
-    assert before["revision"] == "0089_bundle_dispatch_batch"
-    assert before["foreign_key_errors"] == []
-    assert len(before["rows"]["rm_reasoning_contents"]) == 1
-    assert len(before["rows"]["rg_reasoning_outcome_decisions"]) == 1
-    assert ("scientific_outcome_ref",) in before["unique"]
-
-    upgrade_database(db_path)
-    upgrade_database(db_path)
-    after = _snapshot()
-
-    assert after["revision"] == schema_head()
-    assert after["foreign_key_errors"] == []
-    assert after["rows"] == before["rows"]
-    assert after["foreign_keys"] == before["foreign_keys"]
-    assert after["checks"] == before["checks"]
-    assert after["unique"] == before["unique"] - {("scientific_outcome_ref",)}
-    assert any(
-        item["column_names"] == ["scientific_outcome_ref"] and not item["unique"]
-        for item in after["indexes"]
-    )
-
-    database2, memory2, _rm2, graph2, _rg2 = reasoning_owners._owners(root)
-    try:
-        with pytest.raises(OwnerConflict, match="reasoning_scientific_outcome_ref_conflict"):
-            reasoning_owners._accept_real_root_next_cycle_content(
-                memory2,
-                graph2,
-                submission_ref="sub:mig-0090-cross-request",
-                outcome_ref="outcome:mig-0090-shared",
-            )
-    finally:
-        database2.close()
 

@@ -100,9 +100,9 @@ def test_notes_free_real_admitted_launch_reaches_bound_target_root_prompt(
             "subject_ref": launch.request.target_spec_binding.subject_ref,
             "content_hash_ref": launch.request.target_spec_binding.content_hash_ref}
         assert research["bundle_notes"] == ""
-        assert research["bundle_notes_text_hash"] == hashlib.sha256(b"").hexdigest()
+        assert "bundle_notes_text_hash" not in research
         assert research["bundle_notes_source_ref"] == graph.submission_ref
-        assert research["bundle_notes_source_hash"] == graph.target_plan_hash
+        assert "bundle_notes_source_hash" not in research
         assert material["execution_contract"]["measurement_contract"]
 
         original = runtime.target_run_authorities.research_graph.query_target_research_context(

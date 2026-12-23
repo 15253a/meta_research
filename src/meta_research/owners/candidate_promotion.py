@@ -597,6 +597,17 @@ class ResearchCandidatePromotionMixin:
                                 "candidate_promote_literature_binding_missing",
                                 details=_precondition_details(candidate_id=cid, commit_ref=commit_ref),
                             )
+                        if lit_selections:
+                            norm_lit_sels, norm_lit_bindings = resource_selections(lit_selections)
+                            verify_resource_selections(
+                                self._asset_verifier,
+                                [item.as_dict() for item in norm_lit_sels],
+                                asset_bindings=[
+                                    item.as_dict()
+                                    for item in sorted(norm_lit_bindings, key=lambda b: b.version_ref)
+                                ],
+                                current=True,
+                            )
                         with self._database.read() as connection:
                             for raw_binding in asset_bindings:
                                 parsed_binding = dataset_asset_binding(raw_binding)

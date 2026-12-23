@@ -30,7 +30,8 @@ def test_alembic_single_linear_head_is_0101() -> None:
     cfg.set_main_option("script_location", str(REPO_ROOT / "src" / "meta_research" / "migrations"))
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0101_r9_t09_bundle_dispatch_and_closure"]
+    assert len(heads) == 1
+    assert "0101_r9_t09_bundle_dispatch_and_closure" in {rev.revision for rev in script.walk_revisions()}
 
 
 def test_migration_0101_four_part_schema_constraints(tmp_path: Path) -> None:

@@ -1133,97 +1133,15 @@ def _verify_bundle_high_risk_coordination(
     ):
         raise OwnerConflict("bundle_dispatch_frontier_invalid")
     command = item.get("human_request_command")
-    if not isinstance(command, dict) or set(command) != {
-        "semantic_operation_id",
-        "reconciliation_operation_id",
-        "arguments",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    arguments = command.get("arguments")
-    if not isinstance(arguments, dict) or set(arguments) != {
-        "effect_id",
-        "request_kind",
-        "obligation",
-        "condition",
-        "acceptance_conditions",
-        "required_authorization",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    wrapper = arguments.get("condition")
-    if not isinstance(wrapper, dict) or set(wrapper) - {"help_context"} != {
-        "schema_ref",
-        "root",
-        "condition",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    root = wrapper.get("root")
-    if not isinstance(root, dict) or set(root) != {
-        "run_kind",
-        "run_ref",
-        "attempt_ref",
-        "root_session_ref",
-        "fence_ref",
-        "waiter_generation",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    generation = root.get("waiter_generation")
-    if (
-        root.get("run_kind") != "bundle_stage"
-        or root.get("run_ref") != run_ref
-        or any(
-            not isinstance(root.get(key), str) or not root.get(key)
-            for key in ("attempt_ref", "root_session_ref", "fence_ref")
-        )
-        or not isinstance(generation, int)
-        or isinstance(generation, bool)
-        or generation < 1
-    ):
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    assertion = target_execution_assertion(
-        quest_ref=graph.quest_ref,
-        stage_request_ref=graph.request_ref,
-        graph_ref=graph.graph_ref,
-        target_ref=target.target_ref,
-        target_spec_hash=projection_digest,
-        risk_class="high",
-    )
-    requirement = target_execution_authorization_requirement(
-        quest_ref=graph.quest_ref,
-        stage_request_ref=graph.request_ref,
-        graph_ref=graph.graph_ref,
-        target_ref=target.target_ref,
-        target_spec_hash=projection_digest,
-    )
-    expected_wrapper = {
-        "schema_ref": "meta-research/root-agent-human-request-target/v1",
-        "root": root,
-        "condition": assertion,
-    }
-    if "help_context" in wrapper:
-        expected_wrapper["help_context"] = target_execution_help_context(target.spec)
     expected_command = {
         "semantic_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
         "reconciliation_operation_id": "effects.reconcile",
         "arguments": {
-            "effect_id": "target-authorization-"
-            + canonical_hash(
-                {
-                    "run_ref": run_ref,
-                    "attempt_ref": root["attempt_ref"],
-                    "target_ref": target.target_ref,
-                    "condition": assertion,
-                }
-            )[:64],
             "request_kind": "capability_authorization",
-            "obligation": _TARGET_AUTHORIZATION_OBLIGATION,
-            "condition": expected_wrapper,
-            "acceptance_conditions": list(
-                _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS
-            ),
-            "required_authorization": requirement,
+            "target_ref": target.target_ref,
         },
     }
-    if wrapper != expected_wrapper or command != expected_command or item != {
+    if command != expected_command or item != {
         **base,
         "dispatch_allowed": False,
         "human_request_ref": request_ref,
@@ -18219,9 +18137,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     },
                     identities=identities,
                     work=work,
-                    declared_runs=result_content.get("formal_runs"),
-                    default_forward=result_content.get("baseline_forward_contract"),
-                    default_recipe=result_content.get("variant_recipe"),
+                    declared_runs=result_content.get("runs"),
+                    default_forward=result_content.get("baseline"),
+                    default_recipe=None,
                     issues=all_issues,
                 )
                 invalid_ordinals = _hydrate_reused_work_items(
@@ -18329,7 +18247,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                 f"Run {items[0]['run_key']!r}: variant_ref={items[0]['variant_ref']!r} or "
                                 f"evaluation_ref={actual_primary_evaluation_ref!r} does not resolve to a "
                                 "matching accepted RG definition. Use a registered Variant/Evaluation ref for "
-                                "this Quest or declare baseline_forward_contract/variant_recipe.",
+                                "this Quest or declare baseline/variant.",
                             )
                         )
                     else:
@@ -19360,12 +19278,15 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     AND p.plan_document_hash = d.plan_document_hash
                 JOIN rg_question_lifecycle shared ON shared.question_ref = d.question_ref
                     AND shared.quest_ref = d.quest_ref
-                JOIN json_each(p.plan_document_json, '$.source_bindings.selected_evidence_bindings') adopted
+                JOIN json_each(p.plan_document_json, '$.selected_evidence_bindings') adopted
                 WHERE d.quest_ref = g.quest_ref AND d.decision = 'accepted'
                     AND shared.status = 'active'
-                    AND json_extract(adopted.value, '$.source_kind') = 'TargetCommit'
-                    AND json_extract(adopted.value, '$.source_binding.asset_version_ref') = r.version_ref
-                    AND json_extract(adopted.value, '$.source_binding.target_commit_root_ref') = c.commit_ref
+                    AND (
+                        (json_extract(adopted.value, '$.entity_kind') = 'target_commit'
+                         AND json_extract(adopted.value, '$.canonical_ref') = c.commit_ref)
+                        OR (json_extract(adopted.value, '$.entity_kind') = 'asset_version'
+                            AND json_extract(adopted.value, '$.canonical_ref') = r.version_ref)
+                    )
             ))""")
         base = """ FROM rg_target_commits c
             JOIN rg_targets t ON t.target_ref = c.target_ref
@@ -23135,9 +23056,9 @@ def _target_root_commit_material(
                 payload=measurement_payload,
                 identities=authority.identities.as_public_dict(),
                 work=work,
-                declared_runs=result_content.get("formal_runs"),
-                default_forward=result_content.get("baseline_forward_contract"),
-                default_recipe=result_content.get("variant_recipe"),
+                declared_runs=result_content.get("runs"),
+                default_forward=result_content.get("baseline"),
+                default_recipe=None,
             )
         )
         metrics = items[0]["metrics"] or {}

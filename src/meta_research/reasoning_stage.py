@@ -48,6 +48,7 @@ from meta_research.reasoning_contract import (
     SCIENTIFIC_OUTCOME_CONTENT_FIELDS,
     ReasoningContractError,
     assemble_reasoning_authoritative_metadata,
+    bind_autonomous_checkpoint_outcome_ref,
     completion_milestone_basis_refs,
     current_target_evidence_leaves,
     plan_evidence_reuse_leaves,
@@ -1970,11 +1971,14 @@ def _normalize_deepfetch_decision_record(
             "transition": transition,
         }
     if isinstance(raw_decision.get("final_output"), dict):
+        assembled = _assemble_provider_document(
+            request, cast(dict[str, object], raw_decision["final_output"])
+        )
+        if raw_decision.get("action") == "create":
+            assembled = bind_autonomous_checkpoint_outcome_ref(assembled, checkpoint)
         return {
             **raw_decision,
-            "final_output": _assemble_provider_document(
-                request, cast(dict[str, object], raw_decision["final_output"])
-            ),
+            "final_output": assembled,
         }
     return dict(raw_decision)
 

@@ -145,6 +145,9 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                 "research_memory.assets.lifecycle", version_ref=first["version_ref"]
             )["structuredContent"]
             assert state["revision"] == 1
+            basis_binding = runtime.owners.research_memory.query_asset_version(
+                basis["version_ref"]
+            ).as_binding().as_dict()
             correction = {
                 "kind": "correction",
                 "predecessor_version_ref": first["version_ref"],
@@ -152,18 +155,7 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                 "explanation": "Corrects only the transcription; comparison needs recheck.",
                 "error": "Wrong unit",
                 "scope": "Instrument transcription",
-                "evidence_bindings": [
-                    {
-                        k: basis[k]
-                        for k in (
-                            "asset_ref",
-                            "version_ref",
-                            "content_hash",
-                            "manifest_hash",
-                            "receipt",
-                        )
-                    }
-                ],
+                "evidence_bindings": [basis_binding],
                 "impact": [
                     {
                         "work_ref": "comparison",
@@ -194,7 +186,8 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
             detail = client.get(
                 "/api/v1/research-assets/" + first["version_ref"]
             ).json()
-            assert detail["lifecycle"]["changes"] == lifecycle["changes"]
+            from meta_research.asset_lifecycle_operations import _public_lifecycle_changes
+            assert _public_lifecycle_changes(detail["lifecycle"]["changes"]) == lifecycle["changes"]
             for asset, literal in ((first, "wrong unit\n"), (second, "right unit\n")):
                 page = call(
                     "research_memory.content.read",
@@ -264,7 +257,7 @@ def test_http_and_semantic_share_exact_correction_and_retirement_contract(tmp_pa
                 version_ref=disposable["version_ref"],
             )["structuredContent"]
             assert retired_detail["versions"][0]["state"] == "retired"
-            assert retired_detail["changes"][-1] == fact
+            assert retired_detail["changes"][-1] == _public_lifecycle_changes([fact])[0]
             assert (
                 call(
                     "research_memory.content.read",
@@ -329,15 +322,21 @@ def test_http_and_semantic_require_and_preserve_a_no_affected_work_assessment(tm
 
         first = intake("unused-draft", "unused draft: 1000 g\n")
         basis = intake("calibration", "instrument sheet: 1000 mg\n")
+        basis_binding = runtime.owners.research_memory.query_asset_version(
+            basis["version_ref"]
+        ).as_binding().as_dict()
         change = {
             "kind": "correction", "predecessor_version_ref": first["version_ref"],
             "expected_revision": 1, "explanation": "Corrects the unused draft unit.",
             "error": "Milligrams were transcribed as grams.", "scope": "Unused draft.",
-            "evidence_bindings": [{
-                key: basis[key] for key in (
-                    "asset_ref", "version_ref", "content_hash", "manifest_hash", "receipt"
-                )
-            }],
+            "evidence_bindings": [basis_binding],
+            "impact": [],
+        }
+        semantic_change = {
+            "kind": "correction", "predecessor_version_ref": first["version_ref"],
+            "expected_revision": 1, "explanation": "Corrects the unused draft unit.",
+            "error": "Milligrams were transcribed as grams.", "scope": "Unused draft.",
+            "evidence_version_refs": [basis["version_ref"]],
             "impact": [],
         }
         body = {
@@ -356,13 +355,12 @@ def test_http_and_semantic_require_and_preserve_a_no_affected_work_assessment(tm
                 == "asset_change_no_affected_work_explanation_required"
             )
             denied = call(
-                "research_memory.assets.intake", effect_id="no-assessment", intake=body
+                "research_memory.assets.intake",
+                effect_id="no-assessment",
+                intake={**body, "change": semantic_change},
             )
             assert denied["isError"]
-            assert (
-                denied["structuredContent"]["code"]
-                == "semantic_input_schema_mismatch"
-            )
+            assert denied["structuredContent"]["code"] == "semantic_input_schema_mismatch"
             assessment = "Checked the Quest inventory and this unused draft; no accepted work uses this observation."
             change["no_affected_work_explanation"] = assessment
             accepted = client.post(
@@ -379,11 +377,15 @@ def test_http_and_semantic_require_and_preserve_a_no_affected_work_assessment(tm
             fact = detail["lifecycle"]["changes"][-1]
             assert fact["impact"] == []
             assert fact["no_affected_work_explanation"] == assessment
-            change = {key: value for key, value in change.items() if key != "impact"}
-            change.update(predecessor_version_ref=second["version_ref"], expected_revision=2)
+            semantic_change = {key: value for key, value in semantic_change.items() if key != "impact"}
+            semantic_change.update(
+                predecessor_version_ref=second["version_ref"],
+                expected_revision=2,
+                no_affected_work_explanation=assessment,
+            )
             arguments = {
                 "effect_id": "semantic-checked-assessment",
-                "intake": {**body, "text": "unused draft: 1 g\n", "change": change},
+                "intake": {**body, "text": "unused draft: 1 g\n", "change": semantic_change},
             }
             third = call("research_memory.assets.intake", **arguments)
             assert not third["isError"], third
@@ -451,7 +453,7 @@ def test_semantic_asset_discovery_uses_one_filtered_page(tmp_path):
             if result["next_offset"] is None:
                 break
             offset = result["next_offset"]
-        assert refs == [asset["asset_ref"] for asset in reversed(assets)]
+        assert refs == sorted(asset["asset_ref"] for asset in assets)
     finally:
         runtime.close()
 
@@ -511,7 +513,11 @@ def test_legacy_asset_page_labels_unselected_without_inferring_current(tmp_path)
             "structuredContent"
         ]["items"][0]
         assert item["asset"]["version_ref"] == asset.version_ref
-        assert item["asset"]["receipt"] == asset.as_public_dict()["receipt"]
+        assert "receipt" not in item["asset"]
+        assert (
+            migrated.owners.research_memory.query_asset_version(asset.version_ref).as_public_dict()["receipt"]
+            == asset.as_public_dict()["receipt"]
+        )
         assert item["asset"]["lifecycle_state"] == "unselected"
         assert item["lifecycle"]["current_version_ref"] is None
         assert item["lifecycle"]["state"] == "unselected"
