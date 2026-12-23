@@ -2872,6 +2872,151 @@ class SQLiteTargetRunGraphAuthority:
                 result["research_notes"] = notes
         return result
 
+    def _target_quest_ref(self, target_ref: str) -> str | None:
+        with self._database.read() as connection:
+            value = connection.execute(
+                text(
+                    "SELECT g.quest_ref FROM rg_targets t JOIN rg_target_graphs g "
+                    "ON g.graph_ref = t.graph_ref WHERE t.target_ref = :ref"
+                ),
+                {"ref": target_ref},
+            ).scalar_one_or_none()
+        return str(value) if isinstance(value, str) and value else None
+
+    def _resolve_non_asset_and_resource_inputs(
+        self,
+        refs: tuple[str, ...],
+        *,
+        quest_ref: str | None,
+        require_material_visible: bool = True,
+    ) -> tuple[
+        dict[str, tuple[tuple[str, AcceptedAssetBinding], ...]],
+        set[str],
+        list[dict[str, object]],
+        set[str],
+    ]:
+        """Resolve dataset_*, environment_*, M1/M2 work materials, and standalone target_commit_* inputs."""
+        if not refs or not quest_ref:
+            return {}, set(), [], set()
+        from meta_research.content_selection import ContentSelection
+        from meta_research.resource_selections import content_selection_ref
+        from meta_research.work_materials import MATERIAL_KEY_RE, resolve_quest_material_ref
+
+        if not any(
+            ref.startswith(("dataset_", "environment_", "target_commit_"))
+            or MATERIAL_KEY_RE.fullmatch(ref)
+            for ref in refs
+        ):
+            return {}, set(), [], set()
+
+        expanded_selections: dict[str, tuple[tuple[str, AcceptedAssetBinding], ...]] = {}
+        verified_commit_refs: set[str] = set()
+        passthrough_entries: list[dict[str, object]] = []
+        verified_passthrough_refs: set[str] = set()
+
+        for ref in refs:
+            if ref.startswith("dataset_"):
+                query_ds = getattr(self._domain_reader, "query_dataset", None)
+                if not callable(query_ds):
+                    continue
+                record = query_ds(ref, quest_ref=quest_ref, include_lineage_views=False)
+                if not isinstance(record, dict):
+                    continue
+                pairs: list[tuple[str, AcceptedAssetBinding]] = []
+                for raw_sel in record.get("selections") or ():
+                    sel = ContentSelection.from_dict(raw_sel)
+                    pairs.append((content_selection_ref(sel), sel.asset_binding))
+                if pairs:
+                    expanded_selections[ref] = tuple(pairs)
+            elif ref.startswith("environment_"):
+                query_env = getattr(self._domain_reader, "query_environment", None)
+                if not callable(query_env):
+                    continue
+                record = query_env(ref, quest_ref=quest_ref, include_lineage_views=False)
+                if not isinstance(record, dict):
+                    continue
+                raw_sels = record.get("selections") or ()
+                if raw_sels:
+                    pairs = []
+                    for raw_sel in raw_sels:
+                        sel = ContentSelection.from_dict(raw_sel)
+                        pairs.append((content_selection_ref(sel), sel.asset_binding))
+                    expanded_selections[ref] = tuple(pairs)
+                else:
+                    verified_passthrough_refs.add(ref)
+                    passthrough_entries.append(
+                        {
+                            "kind": "environment_metadata",
+                            "source_refs": [ref],
+                            "environment_ref": ref,
+                            "name": record.get("name"),
+                            "meaning": record.get("meaning"),
+                            "environment_spec": record.get("environment_spec"),
+                        }
+                    )
+            elif MATERIAL_KEY_RE.fullmatch(ref):
+                with self._database.read() as connection:
+                    entry = resolve_quest_material_ref(
+                        connection,
+                        quest_ref,
+                        ref,
+                        require_visible=require_material_visible,
+                        allow_internal=False,
+                    )
+                if entry is None:
+                    continue
+                raw_path = entry.selection.get("absolute_path") or entry.selection.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                resolved_path = Path(raw_path.strip()).resolve()
+                if not resolved_path.exists():
+                    continue
+                verified_passthrough_refs.add(ref)
+                passthrough_entries.append(
+                    {
+                        "kind": "work_material_passthrough",
+                        "source_refs": [ref],
+                        "material_key": ref,
+                        "access_path": str(resolved_path),
+                        "read_only": True,
+                        "artifact_kind": entry.selection.get("kind"),
+                        "description": entry.description,
+                    }
+                )
+            elif ref.startswith("target_commit_"):
+                query_commits = getattr(self._domain_reader, "query_target_commits_for_quest", None)
+                if not callable(query_commits):
+                    continue
+                found = query_commits(quest_ref, target_commit_refs=(ref,))
+                if found:
+                    verified_commit_refs.add(ref)
+
+        return (
+            expanded_selections,
+            verified_commit_refs,
+            passthrough_entries,
+            verified_passthrough_refs,
+        )
+
+    def query_target_passthrough_inputs(self, target_ref: str) -> tuple[dict[str, object], ...]:
+        """Project verified non-asset inputs (0-file environments and mounted M1/M2 materials)."""
+        refs = self._declared_input_asset_refs(target_ref)
+        if not refs:
+            return ()
+        from meta_research.work_materials import MATERIAL_KEY_RE
+
+        if not any(ref.startswith("environment_") or MATERIAL_KEY_RE.fullmatch(ref) for ref in refs):
+            return ()
+        quest_ref = self._target_quest_ref(target_ref)
+        _expanded, _commits, passthrough_entries, _verified = (
+            self._resolve_non_asset_and_resource_inputs(
+                refs,
+                quest_ref=quest_ref,
+                require_material_visible=False,
+            )
+        )
+        return tuple(passthrough_entries)
+
     def resolve_input_asset_ref(self, *, target_ref: str, input_ref: str) -> str:
         """Translate a selected frozen evidence ref without creating proofs."""
         return self.resolve_input_asset_refs(
@@ -2882,12 +3027,44 @@ class SQLiteTargetRunGraphAuthority:
         self, *, target_ref: str, input_refs: tuple[str, ...]
     ) -> tuple[str, ...]:
         """Resolve one input set with a single read of its dependency bindings."""
+        asset_refs, _commit_refs = self.resolve_launch_inputs(
+            target_ref=target_ref,
+            input_refs=input_refs,
+        )
+        return asset_refs
+
+    def resolve_launch_inputs(
+        self, *, target_ref: str, input_refs: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Resolve declared inputs into physical asset/selection refs and standalone TargetCommit refs."""
         refs, inputs = self._selected_input_assets(target_ref)
+        quest_ref = self._target_quest_ref(target_ref)
+        expanded_selections, verified_commit_refs, _passthrough, verified_passthrough_refs = (
+            self._resolve_non_asset_and_resource_inputs(
+                refs,
+                quest_ref=quest_ref,
+                require_material_visible=True,
+            )
+        )
         declared = set(refs)
-        resolved = []
+        resolved: list[str] = []
+        extra_commits: list[str] = []
         for input_ref in input_refs:
             if input_ref not in declared:
                 raise OwnerConflict("target_input_reference_not_declared")
+            if input_ref in expanded_selections:
+                for sel_ref, asset_binding in expanded_selections[input_ref]:
+                    self._verify_input_asset_version(
+                        target_ref=target_ref,
+                        selected=_SelectedTargetInput(asset_binding, quest_ref or ""),
+                    )
+                    resolved.append(sel_ref)
+                continue
+            if input_ref in verified_commit_refs:
+                extra_commits.append(input_ref)
+                continue
+            if input_ref in verified_passthrough_refs:
+                continue
             selected = inputs.get(input_ref)
             if selected is not None:
                 self._verify_input_asset_version(target_ref=target_ref, selected=selected)
@@ -2898,10 +3075,14 @@ class SQLiteTargetRunGraphAuthority:
                 raise OwnerConflict("target_input_asset_version_not_selected")
             else:
                 resolved.append(input_ref)
-        return tuple(resolved)
+        return tuple(resolved), tuple(extra_commits)
 
     def _verify_input_asset_version(
-        self, *, target_ref: str, selected: _SelectedTargetInput
+        self,
+        *,
+        target_ref: str,
+        selected: _SelectedTargetInput,
+        pending_asset: AcceptedAssetBinding | None = None,
     ) -> AcceptedTargetInputAssetProjection | None:
         asset, role = selected.asset, selected.role
         current = self.query_input_asset_projection(target_ref=target_ref, asset_ref=asset.asset_ref)
@@ -2912,7 +3093,10 @@ class SQLiteTargetRunGraphAuthority:
                 raise OwnerConflict("target_input_evidence_version_conflict")
         else:
             rm_current = self._memory.query_input_asset(target_ref=target_ref, asset_ref=asset.asset_ref)
-            if rm_current is not None and rm_current[0] != asset:
+            if (
+                (pending_asset is not None and pending_asset != asset)
+                or (rm_current is not None and rm_current[0] != asset)
+            ):
                 raise OwnerConflict("target_input_evidence_version_conflict")
         return current
 
@@ -2936,8 +3120,33 @@ class SQLiteTargetRunGraphAuthority:
                 idempotency_key="target-dependency-input-rg:" + identity)
             dependency_progress = True
         refs, inputs = self._selected_input_assets(target_ref)
+        quest_ref_resolved = quest_ref or self._target_quest_ref(target_ref)
+        expanded_selections, verified_commit_refs, _passthrough, verified_passthrough_refs = (
+            self._resolve_non_asset_and_resource_inputs(
+                refs,
+                quest_ref=quest_ref_resolved,
+                require_material_visible=True,
+            )
+        )
         pending: dict[str, _SelectedTargetInput] = {}
         for ref in refs:
+            if ref in expanded_selections:
+                for _sel_ref, asset_binding in expanded_selections[ref]:
+                    selected_item = _SelectedTargetInput(asset_binding, quest_ref_resolved or "")
+                    prior_pending = pending.get(asset_binding.asset_ref)
+                    if (
+                        self._verify_input_asset_version(
+                            target_ref=target_ref,
+                            selected=selected_item,
+                            pending_asset=None if prior_pending is None else prior_pending.asset,
+                        )
+                        is not None
+                    ):
+                        continue
+                    pending[asset_binding.asset_ref] = selected_item
+                continue
+            if ref in verified_commit_refs or ref in verified_passthrough_refs:
+                continue
             selected = inputs.get(ref)
             if selected is None:
                 if ref.startswith("evidence_"):
@@ -2987,15 +3196,30 @@ class SQLiteTargetRunGraphAuthority:
             spec = json.loads(row.spec_json)
             candidate = spec.get("candidate", {})
             direct_refs = candidate.get("direct_accepted_input_asset_refs", ())
-            if not any(isinstance(ref, str) and ref.startswith(("evidence_", "asset_version_")) for ref in direct_refs):
+            if not any(
+                isinstance(ref, str)
+                and ref.startswith(("evidence_", "asset_version_", "dataset_", "environment_"))
+                for ref in direct_refs
+            ):
                 return {}
         refs, inputs = self._selected_input_assets(target_ref)
+        expanded_selections, _commits, _passthrough, _verified = (
+            self._resolve_non_asset_and_resource_inputs(
+                refs,
+                quest_ref=self._target_quest_ref(target_ref),
+                require_material_visible=False,
+            )
+        )
         grouped: dict[str, list[str]] = {}
         for ref in refs:
+            if ref in expanded_selections:
+                for sel_ref, _asset_binding in expanded_selections[ref]:
+                    grouped.setdefault(sel_ref, []).append(ref)
+                continue
             selected = inputs.get(ref)
             asset_ref = ref if selected is None or ref.startswith("content_selection_") else selected.asset.asset_ref
             grouped.setdefault(asset_ref, []).append(ref)
-        return {asset_ref: tuple(sorted(values)) for asset_ref, values in grouped.items()
+        return {asset_ref: tuple(sorted(set(values))) for asset_ref, values in grouped.items()
             if any(value != asset_ref for value in values)}
 
     def accept_input_asset_role(
@@ -4958,6 +5182,11 @@ class SQLiteTargetRunAgentAuthority:
                     "media_type": description.media_type,
                 }
             )
+        passthrough_reader = getattr(
+            getattr(self, "_graph", None), "query_target_passthrough_inputs", None
+        )
+        if callable(passthrough_reader):
+            entries.extend(passthrough_reader(handle.target_ref))
         commit_sources = self.target_input_commit_sources(handle)
         for commit_ordinal, accepted in enumerate(
             accepted_target_commit_inputs, start=1

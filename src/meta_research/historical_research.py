@@ -1169,7 +1169,7 @@ def read_historical_stage_content(memory, *, quest_ref, source_ref, version_ref=
                 or request.accepted_question.question_ref != cycle.question_ref
             ):
                 raise OwnerConflict("content_drifted")
-        if row.stage == "bundle":
+        if row.stage == "bundle" and row.disposition == "completed":
             report_row = (
                 connection.execute(
                     text("SELECT report_ref, formal_plan_ref, report_json FROM ar_bundle_reports WHERE report_ref = :ref"),

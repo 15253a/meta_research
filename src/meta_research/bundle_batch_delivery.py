@@ -69,14 +69,33 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
                                                   request.job_ref, operation.name)
         output = _decode_codex_provider_output(_unwrap_codex_root_output(output, schema), schema)
         action = output.get("action", "propose_targets")
+        rationale = output.get("rationale") or output.get("notes")
+        raw_strategy = output.get("strategy_update")
+        close_briefs = None
+        close_escalation = None
+        if action == "close_bundle" and raw_strategy is None:
+            raw_briefs = output.get("brief_reports")
+            if isinstance(raw_briefs, list):
+                close_briefs = [
+                    {
+                        "brief_key": str(item["brief_key"]).strip(),
+                        "execution": str(item["execution"]),
+                        "note": str(item.get("note", "")),
+                    }
+                    for item in raw_briefs
+                    if isinstance(item, dict) and isinstance(item.get("brief_key"), str)
+                ]
+            close_escalation = output.get("escalation")
         try:
             strategy = assemble_target_batch_strategy_update(
                 action,
-                output.get("strategy_update"),
-                output.get("rationale"),
+                raw_strategy,
+                rationale,
                 request.plan_document,
                 revision=fields["base_generation"] + 2,
                 replan_basis=output.get("replan_basis"),
+                brief_reports=close_briefs,
+                escalation=close_escalation,
             )
         except BundleTargetContractError:
             return None

@@ -9189,7 +9189,7 @@ class SQLiteAdvancementEngine(
                         bundle_report_receipt=committed.outcome_receipt,
                         closure_output=expected_closure,
                     )
-                    if accepted.report.disposition not in {"realized", "replan_required"}:
+                    if accepted.report.disposition not in {"closed", "realized", "replan_required"}:
                         raise OwnerConflict("bundle_report_completion_disposition_invalid")
                     if committed.closure != expected_closure:
                         raise OwnerConflict("bundle_stage_closure_invalid")

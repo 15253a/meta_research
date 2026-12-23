@@ -383,9 +383,11 @@ def test_declared_method_content_conflict_becomes_revision_required_after_rm(
         assert "audit-work" in rejected.rejection_feedback
         assert "runs[1]" in rejected.rejection_feedback
         assert "device_time_distribution_audit" in rejected.rejection_feedback
-        assert "method_version '1'" in rejected.rejection_feedback
-        assert canonical_hash(NEW_METHOD_REGISTERED_FORWARD["method_contract"]) in rejected.rejection_feedback
-        assert canonical_hash({"description": CONFLICTING_DESCRIPTION}) in rejected.rejection_feedback
+        assert "version '1'" in rejected.rejection_feedback
+        assert canonical_hash(NEW_METHOD_REGISTERED_FORWARD["method_contract"]) not in rejected.rejection_feedback
+        assert canonical_hash({"description": CONFLICTING_DESCRIPTION}) not in rejected.rejection_feedback
+        assert "baseline_ref" in rejected.rejection_feedback
+        assert "method_contract" not in rejected.rejection_feedback
         assert memory.query(rejected.manifest_ref) is not None
         completion = lifecycle.query_completion(handle.target_ref)
         assert completion is not None and completion.generation == 1
@@ -543,10 +545,11 @@ def test_baseline_ref_only_declaration_names_its_registered_method(tmp_path):
         assert isinstance(issue, TargetContentIssue)
         assert issue.code == "baseline_method_version_content_conflict"
         assert baseline_ref in issue.feedback
-        assert "method_key 'device_time_distribution_audit'" in issue.feedback
-        assert "method_version '1'" in issue.feedback
-        assert canonical_hash(NEW_METHOD_FORWARD["method_contract"]) in issue.feedback
-        assert canonical_hash(CONFLICTING_CONTRACT) in issue.feedback
+        assert "key 'device_time_distribution_audit'" in issue.feedback
+        assert "version '1'" in issue.feedback
+        assert canonical_hash(NEW_METHOD_FORWARD["method_contract"]) not in issue.feedback
+        assert canonical_hash(CONFLICTING_CONTRACT) not in issue.feedback
+        assert "method_contract" not in issue.feedback
     finally:
         runtime.close()
 

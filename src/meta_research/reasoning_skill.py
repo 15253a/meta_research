@@ -625,9 +625,21 @@ def _validate_request(request: ReasoningSkillRequest) -> None:
         raise ReasoningContractError("accepted_question_content_mismatch")
     if not isinstance(request.frozen_evidence_closure, tuple):
         raise ReasoningContractError("reasoning_evidence_closure_invalid")
+    lit_refs = {
+        item.get("ref")
+        for item in request.frozen_evidence_closure
+        if isinstance(item, dict)
+        and item.get("kind") == "LiteratureRecord"
+        and isinstance(item.get("ref"), str)
+    }
     reused_leaves = plan_evidence_reuse_leaves(request.context_pack)
     if any(
         leaf not in request.frozen_evidence_closure
+        and not (
+            isinstance(leaf, dict)
+            and leaf.get("kind") == "paper"
+            and leaf.get("ref") in lit_refs
+        )
         for leaf in reused_leaves
     ):
         raise ReasoningContractError("reasoning_plan_evidence_closure_invalid")

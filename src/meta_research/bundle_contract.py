@@ -149,6 +149,20 @@ def target_execution_authorization_requirement(
     }
 
 
+_TARGET_EXECUTION_HELP_BACKGROUND_MAX_BYTES = 16384
+_TARGET_EXECUTION_HELP_TRUNCATION_SUFFIX = "\n…（已截断，完整设计见当前 FormalPlan）"
+
+
+def _bound_utf8_with_suffix(text: str, *, max_bytes: int, suffix: str) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    budget = max(0, max_bytes - len(suffix_bytes))
+    head = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return head + suffix
+
+
 def target_execution_help_context(spec: dict[str, object]) -> dict[str, object]:
     """Describe the accepted work and the risk check that requested permission."""
     descriptions = []
@@ -156,15 +170,35 @@ def target_execution_help_context(spec: dict[str, object]) -> dict[str, object]:
     if isinstance(semantic_inputs, list):
         for semantic in semantic_inputs:
             if isinstance(semantic, dict):
+                goal = semantic.get("goal")
+                if isinstance(goal, str) and goal.strip():
+                    descriptions.append(f"实验目的：{goal}")
+                detail_pairs: list[tuple[str, str]] = []
                 for key, label in (
-                    ("goal", "实验目的"), ("characteristics", "实验内容"),
-                    ("boundary_constraints", "约束"), ("semantic_delta", "计划变化"),
+                    ("characteristics", "实验内容"),
+                    ("boundary_constraints", "约束"),
+                    ("semantic_delta", "计划变化"),
                 ):
                     value = semantic.get(key)
                     if isinstance(value, str) and value.strip():
-                        descriptions.append(f"{label}：{value}")
+                        detail_pairs.append((label, value))
+                if detail_pairs:
+                    unique_values = list(dict.fromkeys(v for _, v in detail_pairs))
+                    if len(unique_values) == 1 and len(detail_pairs) > 1:
+                        descriptions.append(f"设计与约束：{unique_values[0]}")
+                    else:
+                        seen_values: set[str] = set()
+                        for label, value in detail_pairs:
+                            if value not in seen_values:
+                                descriptions.append(f"{label}：{value}")
+                                seen_values.add(value)
+    background = _bound_utf8_with_suffix(
+        "当前工作来自已接受的研究计划。\n" + "\n".join(descriptions),
+        max_bytes=_TARGET_EXECUTION_HELP_BACKGROUND_MAX_BYTES,
+        suffix=_TARGET_EXECUTION_HELP_TRUNCATION_SUFFIX,
+    )
     return {
-        "background": "当前工作来自已接受的研究计划。\n" + "\n".join(descriptions),
+        "background": background,
         "attempted_work": [{
             "action": "核对已接受计划中的实验目的、约束与执行风险。",
             "result": "当前工作被标记为高风险，执行前需要这一精确工作的单次授权。",
@@ -485,6 +519,11 @@ def validate_target_graph_append_proposal(
         or not isinstance(update, dict)
     ):
         raise BundleContractError("target_graph_append_proposal_invalid")
+    optional_update_keys = (
+        ({"notes"} if "notes" in update else set())
+        | ({"brief_reports"} if "brief_reports" in update else set())
+        | ({"escalation"} if "escalation" in update else set())
+    )
     _exact_keys(
         update,
         {
@@ -493,11 +532,26 @@ def validate_target_graph_append_proposal(
             "candidates",
             "requires_accepted_labels",
             "strategy_complete",
-        } | ({"notes"} if "notes" in update else set()),
+        } | optional_update_keys,
         "target_graph_append_proposal_invalid",
     )
     if "notes" in update and not isinstance(update["notes"], str):
         raise BundleContractError("target_graph_append_proposal_invalid")
+    if "brief_reports" in update:
+        raw_briefs = update["brief_reports"]
+        if (
+            update.get("strategy_complete") is not True
+            or not isinstance(raw_briefs, list)
+            or any(not isinstance(item, dict) for item in raw_briefs)
+        ):
+            raise BundleContractError("target_graph_append_proposal_invalid")
+    if "escalation" in update:
+        raw_esc = update["escalation"]
+        if (
+            update.get("strategy_complete") is not True
+            or (raw_esc is not None and not isinstance(raw_esc, dict))
+        ):
+            raise BundleContractError("target_graph_append_proposal_invalid")
     revision = update.get("revision")
     candidates = update.get("candidates")
     required = update.get("requires_accepted_labels")
@@ -521,12 +575,34 @@ def validate_target_graph_append_proposal(
 
 
 def material_target_plan_hash(target_plan: dict[str, object]) -> str:
-    """Hash only a closed formal v3 envelope.
+    """Hash only a closed formal v3 envelope or normalized zero-dispatch close_bundle.
 
     Full Plan-semantic validation happens at admission, where the accepted
     PlanDocument is available.  This storage hook still rejects legacy or
     open-shaped documents rather than assigning them a formal outcome hash.
     """
+
+    if isinstance(target_plan, dict) and target_plan.get("action") == "close_bundle":
+        _exact_keys(
+            target_plan,
+            {"action", "targets", "brief_reports", "notes", "escalation"},
+            "target_plan_invalid",
+        )
+        raw_targets = target_plan.get("targets")
+        raw_briefs = target_plan.get("brief_reports")
+        raw_notes = target_plan.get("notes")
+        raw_escalation = target_plan.get("escalation")
+        if (
+            raw_targets != []
+            or not isinstance(raw_briefs, list)
+            or any(not isinstance(item, dict) for item in raw_briefs)
+            or not isinstance(raw_notes, str)
+            or (raw_escalation is not None and not isinstance(raw_escalation, dict))
+            or len(canonical_json(target_plan).encode("utf-8"))
+            > MAX_BUNDLE_TARGET_PLAN_BYTES
+        ):
+            raise BundleContractError("target_plan_invalid")
+        return canonical_hash(target_plan)
 
     if "notes" in target_plan and not isinstance(target_plan["notes"], str):
         raise BundleContractError("target_plan_notes_invalid")

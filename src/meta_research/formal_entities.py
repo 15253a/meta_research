@@ -593,25 +593,23 @@ def _declared_method_content_conflict(connection, *, run_key, forward, error, se
         'changed_keys': changed_keys,
     })
     declared = ', '.join(part for part in (
-        f'method_key {method_key!r}' if method_key is not None else None,
-        f'method_version {method_version!r}' if method_version is not None else None,
+        f'key {method_key!r}' if method_key is not None else None,
+        f'version {method_version!r}' if method_version is not None else None,
         f'baseline_ref {forward["baseline_ref"]!r}' if 'baseline_ref' in forward else None,
     ) if part is not None)
     if row is not None and method_key is None:
-        declared += (f', registered as method_key {row.method_key!r} '
-                     f'method_version {row.method_version!r}')
+        declared += (f', registered as key {row.method_key!r} '
+                     f'version {row.method_version!r}')
     max_len = 3800
-    submitted_clause = f" Submitted hash: {submitted or 'unavailable'}."
     fix_options = (
-        " Fix options: (1) If keeping the same method semantics, omit method_contract when reusing "
-        "this (method_key, method_version) (or select its registered baseline_ref / exact registered "
-        "method_contract); (2) If method semantics actually changed, declare a new method_version "
-        "(e.g. v2)."
+        " Fix options: (1) If reusing the same baseline semantics, pass its registered baseline_ref "
+        "(or omit description / match the registered description verbatim); "
+        "(2) If baseline semantics actually changed, declare a new version (e.g. v2)."
     )
-    reserved_tail = submitted_clause + fix_options
+    reserved_tail = fix_options
     prefix = (
-        f"{selector} (Run {run_key!r}) declares {declared}, a method version that is "
-        f"already registered with different immutable semantics. "
+        f"{selector} (Run {run_key!r}) declares baseline {declared}, which is "
+        f"already registered with a different immutable description. "
         f"{BASELINE_METHOD_REJECTION_FEEDBACK[error.code]}"
     )
     max_prefix_len = max(0, max_len - len(reserved_tail) - 400)
@@ -619,10 +617,10 @@ def _declared_method_content_conflict(connection, *, run_key, forward, error, se
         prefix = _bound_feedback(prefix, max_len=max_prefix_len)
     middle_budget = max(0, max_len - len(prefix) - len(reserved_tail))
     diff_raw = (
-        ' Diff vs registered method_contract: ' + '; '.join(diff_parts) + '.'
+        ' Diff vs registered baseline description: ' + '; '.join(diff_parts) + '.'
         if diff_parts else ''
     )
-    reg_header = f" Registered method_contract (hash={registered or 'unavailable'}): "
+    reg_header = " Registered baseline description: "
     reg_footer = "."
     reg_raw = reg_header + registered_preview + reg_footer
     if len(diff_raw) + len(reg_raw) <= middle_budget:

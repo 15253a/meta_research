@@ -90,10 +90,28 @@ def reasoning_literature_leaves(context_pack, *, revision_reader=None,
         seen.add(record["ref"])
         validated.append(record)
     if pointer and cited_documents is not None:
+        from meta_research.evidence_resolution import _normalize_paper_id, _paper_id_matches
+
         explicit_selected=cited_literature_refs(*cited_documents)
         if not explicit_selected.issubset(seen):
             raise OwnerConflict("scientific_outcome_evidence_invalid")
-        v2_selected=cited_v2_evidence_refs(*cited_documents)&seen
+        v2_selected=set()
+        for raw_ref in cited_v2_evidence_refs(*cited_documents):
+            if raw_ref in seen:
+                v2_selected.add(raw_ref)
+                continue
+            target_norm=_normalize_paper_id(raw_ref)
+            caller_has_version="@" in target_norm and not target_norm.lower().startswith("http")
+            matches=[]
+            for stored in seen:
+                priority=_paper_id_matches(stored, target_norm, caller_has_version=caller_has_version)
+                if priority is not None:
+                    matches.append((priority, stored))
+            if matches:
+                best_priority=min(p for p, _ in matches)
+                best=[stored for p, stored in matches if p == best_priority]
+                if len(best) == 1:
+                    v2_selected.add(best[0])
         selected=explicit_selected|v2_selected
     else:
         selected=None

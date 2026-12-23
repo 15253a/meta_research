@@ -922,7 +922,7 @@ def validate_closed_bundle_projection(
                     raise BundleProtocolError(
                         f"{name} field {item.name} has a non-canonical schema type"
                     )
-                # These fields copy accepted Plan prose or bounded replan synthesis.
+                # These fields copy accepted Plan prose, closing notes, or bounded replan synthesis.
                 inherited_plan_text = (
                     type(item_value) is ExperimentBrief and item.name == "semantic_delta"
                 ) or (
@@ -930,7 +930,11 @@ def validate_closed_bundle_projection(
                 ) or (
                     type(item_value) is BundleReplanBasis
                 ) or (
-                    type(item_value) is BundleReport and item.name == "semantic_change_required"
+                    type(item_value) is BundleReport and item.name in {"semantic_change_required", "notes"}
+                ) or (
+                    type(item_value) is BundleBriefReport and item.name == "note"
+                ) or (
+                    type(item_value) is BundleEscalation and item.name in {"reason", "details"}
                 ) or (
                     type(item_value) is BundleReportTargetOutcome and item.name == "summary"
                 ) or (

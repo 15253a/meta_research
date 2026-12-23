@@ -171,6 +171,43 @@ def assemble_bundle_target_spec_8_to_candidate(spec_8, plan_document):
     }
 
 
+def validate_bundle_escalation(raw_escalation):
+    """Validate optional r9 #09 escalation object (`{kind, reason, details}`)."""
+    if raw_escalation is None:
+        return None
+    if (
+        not isinstance(raw_escalation, dict)
+        or not set(raw_escalation).issubset({"kind", "reason", "details"})
+    ):
+        raise BundleTargetContractError(
+            "bundle_close_escalation_invalid",
+            code="bundle_close_escalation_invalid",
+            detail_path="escalation",
+            diagnostic="escalation must be null or an object with keys kind, reason, details.",
+        )
+    kind = raw_escalation.get("kind")
+    reason = raw_escalation.get("reason")
+    details = raw_escalation.get("details", "")
+    if (
+        not isinstance(kind, str)
+        or not kind.strip()
+        or not isinstance(reason, str)
+        or not reason.strip()
+        or not isinstance(details, str)
+    ):
+        raise BundleTargetContractError(
+            "bundle_close_escalation_invalid",
+            code="bundle_close_escalation_invalid",
+            detail_path="escalation",
+            diagnostic="escalation requires non-empty string kind and reason, and string details.",
+        )
+    return {
+        "kind": kind.strip(),
+        "reason": reason.strip(),
+        "details": details,
+    }
+
+
 def assemble_target_batch_strategy_update(
     action,
     strategy_update,
@@ -179,10 +216,21 @@ def assemble_target_batch_strategy_update(
     *,
     revision=None,
     replan_basis=None,
+    brief_reports=None,
+    escalation=None,
 ):
     """Assemble wire `target-batch` strategy_update, deterministically mapping `close_bundle` / `complete_bundle`."""
     if action in {"complete_bundle", "close_bundle"}:
-        if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > 1000:
+        is_close_bundle = action == "close_bundle"
+        max_len = 4000 if is_close_bundle else 1000
+        if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > max_len:
+            if is_close_bundle:
+                raise BundleTargetContractError(
+                    "bundle_close_bundle_notes_invalid",
+                    code="bundle_close_bundle_notes_invalid",
+                    detail_path="notes",
+                    diagnostic="action='close_bundle' requires non-empty notes (1..4000 chars).",
+                )
             raise BundleTargetContractError(
                 "bundle_complete_bundle_rationale_invalid",
                 code="bundle_complete_bundle_rationale_invalid",
@@ -194,14 +242,14 @@ def assemble_target_batch_strategy_update(
                 "bundle_complete_bundle_replan_basis_not_null",
                 code="bundle_complete_bundle_replan_basis_not_null",
                 detail_path="replan_basis",
-                diagnostic="action='complete_bundle' requires replan_basis to be null.",
+                diagnostic=f"action='{action}' requires replan_basis to be null.",
             )
         if strategy_update is not None and not isinstance(strategy_update, dict):
             raise BundleTargetContractError(
                 "formal_strategy_update_invalid",
                 code="formal_strategy_update_invalid",
                 detail_path="strategy_update",
-                diagnostic="strategy_update must be null or an object when action='complete_bundle'.",
+                diagnostic=f"strategy_update must be null or an object when action='{action}'.",
             )
         raw_candidates = [] if strategy_update is None else strategy_update.get("candidates", [])
         if raw_candidates:
@@ -210,7 +258,7 @@ def assemble_target_batch_strategy_update(
                 code="bundle_complete_bundle_candidates_not_empty",
                 detail_path="strategy_update.candidates",
                 diagnostic=(
-                    "action='complete_bundle' closes the bundle and cannot propose new targets; "
+                    f"action='{action}' closes the bundle and cannot propose new targets; "
                     "use action='propose_targets' to add targets or leave strategy_update null."
                 ),
             )
@@ -228,12 +276,27 @@ def assemble_target_batch_strategy_update(
                 detail_path="strategy_update.requires_accepted_labels",
                 diagnostic="requires_accepted_labels must be a list of strings.",
             )
+        effective_briefs = (
+            brief_reports
+            if brief_reports is not None
+            else (strategy_update.get("brief_reports") if isinstance(strategy_update, dict) else None)
+        )
+        raw_escalation = (
+            escalation
+            if escalation is not None
+            else (strategy_update.get("escalation") if isinstance(strategy_update, dict) else None)
+        )
+        validated_escalation = validate_bundle_escalation(raw_escalation)
         synthesized = {
             "candidates": [],
             "requires_accepted_labels": list(raw_labels),
             "strategy_complete": True,
             "notes": closing_notes,
         }
+        if effective_briefs is not None:
+            synthesized["brief_reports"] = [dict(item) for item in effective_briefs]
+        if validated_escalation is not None:
+            synthesized["escalation"] = validated_escalation
         return assemble_strategy_update(synthesized, plan_document, revision=revision)
     if action == "propose_targets":
         return assemble_strategy_update(strategy_update, plan_document, revision=revision)
@@ -278,7 +341,7 @@ def assemble_bundle_primary(
         result["brief_reports"] = validated_briefs
         result["targets"] = []
         result["notes"] = str(result.get("notes") or "")
-        result.setdefault("escalation", None)
+        result["escalation"] = validate_bundle_escalation(result.get("escalation"))
         return result
     if result.get("action") == "propose_targets" and isinstance(result.get("targets"), list):
         raw_targets = result["targets"]

@@ -327,8 +327,11 @@ def recover_rejected_target_batch(
                 "requires_accepted_labels": [],
                 "strategy_complete": False,
             }
+        validated_briefs: list[dict[str, str]] | None = None
+        raw_escalation = output.get("escalation") if action == "close_bundle" else None
         if action == "close_bundle" and strategy_update is None:
             from meta_research.bundle_protocol import BundleProtocolError, validate_brief_reports
+            from meta_research.bundle_skill import _effective_executed_brief_keys
 
             raw_briefs = output.get("brief_reports") or []
             plan_brief_keys = [
@@ -336,18 +339,13 @@ def recover_rejected_target_batch(
                 for b in (original.plan_document.get("work_briefs") or ())
                 if isinstance(b, dict) and isinstance(b.get("key"), str)
             ]
-            executed_keys = {
-                str(k)
-                for t in original.current_targets
-                if isinstance(t, dict)
-                for k in (
-                    (t.get("spec") or {}).get("brief_keys")
-                    or ((t.get("spec") or {}).get("candidate") or {}).get("experiment_keys")
-                    or ()
-                )
-            }
+            executed_keys = (
+                set(request.executed_brief_keys)
+                if original.executed_brief_keys is None and request.executed_brief_keys is not None
+                else _effective_executed_brief_keys(original)
+            )
             try:
-                validate_brief_reports(
+                validated_briefs = validate_brief_reports(
                     plan_brief_keys=plan_brief_keys,
                     brief_reports=raw_briefs,
                     executed_brief_keys=executed_keys,
@@ -373,6 +371,8 @@ def recover_rejected_target_batch(
                 original.plan_document,
                 revision=original.base_generation + 2,
                 replan_basis=replan_basis,
+                brief_reports=validated_briefs,
+                escalation=raw_escalation,
             )
     except BundleTargetContractError as error:
         _correction(

@@ -431,29 +431,9 @@ class BundleStageWorker:
                     return True
                 accepted_report = self._agent_runtime.query_bundle_run_report(run.run_ref)
                 if accepted_report is None:
-                    from meta_research.bundle_protocol import BundleBriefReport, BundleEscalation
-
-                    raw_briefs = execution.outcome.get("brief_reports") or ()
-                    brief_objs = tuple(
-                        BundleBriefReport(
-                            brief_key=str(item["brief_key"]),
-                            execution=str(item["execution"]),
-                            note=str(item.get("note") or ""),
-                        )
-                        for item in raw_briefs
-                        if isinstance(item, dict)
+                    brief_objs, closing_notes, esc_obj = self._extract_closing_report_fields(
+                        execution.outcome
                     )
-                    raw_esc = execution.outcome.get("escalation")
-                    esc_obj = (
-                        BundleEscalation(
-                            kind=str(raw_esc["kind"]),
-                            reason=str(raw_esc["reason"]),
-                            details=str(raw_esc.get("details") or ""),
-                        )
-                        if isinstance(raw_esc, dict)
-                        else None
-                    )
-                    closing_notes = str(execution.outcome.get("notes") or "")
                     candidate = self._agent_runtime.build_bundle_report_candidate(
                         run_ref=run.run_ref,
                         attempt_ref=run.attempt_ref,
@@ -774,6 +754,7 @@ class BundleStageWorker:
                         if run.native_session_ref is None
                         else None
                     ),
+                    executed_brief_keys=self._executed_brief_keys(graph, commits),
                 )
                 if not self._runtime_binding_is_current(run):
                     return False
@@ -797,7 +778,7 @@ class BundleStageWorker:
                         result = provider.propose_target_batch(batch_request)
                         validate_bundle_target_batch_result(batch_request, result)
                         self._validate_replan_remaining_work(graph, result.action)
-                        if result.action in {"propose_targets", "complete_bundle"} and synthesis_pending:
+                        if result.action in {"propose_targets", "close_bundle", "complete_bundle"} and synthesis_pending:
                             notes = result.strategy_update.get("notes")
                             if not isinstance(notes, str) or not notes.strip():
                                 raise BundleSkillContractError("bundle_completion_synthesis_missing")
@@ -1603,7 +1584,7 @@ class BundleStageWorker:
                     if self._agent_runtime.query_target_launch_ack(target.target_ref) is not None:
                         self._observation = BundleObservation("waiting", "bundle_replan_waiting_for_target_terminal")
                         return False
-                if disposition != "blocked":
+                if disposition not in {"blocked", "closed"}:
                     disposition = "replan_required"
         elif (
             disposition == "replan_required"
@@ -1622,6 +1603,20 @@ class BundleStageWorker:
             disposition = "realized"
         if disposition is None:
             return None
+        closing_proposals = self._agent_runtime.query_bundle_target_proposals(run.run_ref)
+        closing_proposal = next(
+            (
+                proposal
+                for proposal in reversed(closing_proposals)
+                if proposal.graph_ref == graph.graph_ref
+                and isinstance(proposal.strategy_update, dict)
+                and proposal.strategy_update.get("strategy_complete") is True
+            ),
+            None,
+        )
+        brief_objs, closing_notes, esc_obj = self._extract_closing_report_fields(
+            closing_proposal.strategy_update if closing_proposal is not None else None
+        )
         try:
             candidate = self._agent_runtime.build_bundle_report_candidate(
                 run_ref=run.run_ref,
@@ -1632,6 +1627,9 @@ class BundleStageWorker:
                 formal_plan_projection_receipt=formal_plan_projection_receipt,
                 target_graph_ref=graph.graph_ref,
                 target_graph_receipt=graph.head_receipt,
+                brief_reports=brief_objs,
+                notes=closing_notes,
+                escalation=esc_obj,
             )
         except OwnerConflict as error:
             if error.code in {
@@ -1749,20 +1747,99 @@ class BundleStageWorker:
             return None
         if not getattr(graph, "strategy_complete", True):
             return None
-        if any(type(terminal) is SemanticBarrier for terminal in terminals):
-            return "replan_required"
-        if any(type(terminal) is GoalWorkDisposition for terminal in terminals):
-            return "replan_required"
         if any(
             type(terminal) in {TechnicalBlocker, UnlaunchedTargetCancellation}
             for terminal in terminals
         ):
             return "closed"
+        if any(type(terminal) is SemanticBarrier for terminal in terminals):
+            return "replan_required"
+        if any(type(terminal) is GoalWorkDisposition for terminal in terminals):
+            return "replan_required"
         if terminals and not unlaunched_refs and all(
             type(terminal) is AcceptedMeasurementClosure for terminal in terminals
         ):
             return "realized"
         return "closed"
+
+    @staticmethod
+    def _extract_closing_report_fields(
+        payload: dict[str, object] | None,
+    ) -> tuple[tuple[object, ...], str, object | None]:
+        if not isinstance(payload, dict):
+            return (), "", None
+        from meta_research.bundle_protocol import BundleBriefReport, BundleEscalation
+
+        raw_briefs = payload.get("brief_reports") or ()
+        brief_objs = tuple(
+            BundleBriefReport(
+                brief_key=str(item["brief_key"]),
+                execution=str(item["execution"]),
+                note=str(item.get("note") or ""),
+            )
+            for item in raw_briefs
+            if isinstance(item, dict)
+            and isinstance(item.get("brief_key"), str)
+            and isinstance(item.get("execution"), str)
+        )
+        raw_esc = payload.get("escalation")
+        esc_obj = (
+            BundleEscalation(
+                kind=str(raw_esc["kind"]),
+                reason=str(raw_esc["reason"]),
+                details=str(raw_esc.get("details") or ""),
+            )
+            if isinstance(raw_esc, dict)
+            and isinstance(raw_esc.get("kind"), str)
+            and isinstance(raw_esc.get("reason"), str)
+            else None
+        )
+        closing_notes = str(payload.get("notes") or "")
+        return brief_objs, closing_notes, esc_obj
+
+    def _executed_brief_keys(
+        self,
+        graph: AcceptedTargetGraph,
+        commits: tuple[object, ...],
+    ) -> tuple[str, ...]:
+        committed_target_refs = {
+            getattr(commit, "target_ref", None) for commit in commits
+        }
+        executed: set[str] = set()
+        for target in graph.targets:
+            notice = self._agent_runtime.query_target_work_notice(target.target_ref)
+            unlaunched = False
+            if notice is not None:
+                handoff = self._agent_runtime.read_target_run_handoff(
+                    notice.handoff_manifest_ref
+                )
+                if (
+                    type(handoff.terminal) is UnlaunchedTargetCancellation
+                    or (
+                        type(handoff.terminal) is GoalWorkDisposition
+                        and handoff.terminal.disposition == "not_started"
+                    )
+                ):
+                    unlaunched = True
+            if unlaunched:
+                continue
+            was_launched = (
+                target.target_ref in committed_target_refs
+                or self._agent_runtime.query_target_frontier_entry(target.target_ref) is not None
+                or self._agent_runtime.query_target_launch_ack(target.target_ref) is not None
+            )
+            if not was_launched:
+                continue
+            spec = target.spec if isinstance(target.spec, dict) else {}
+            keys = (
+                spec.get("brief_keys")
+                or (spec.get("candidate") or {}).get("experiment_keys")
+                or ()
+            )
+            for key in keys:
+                if isinstance(key, str) and key:
+                    executed.add(key)
+        return tuple(sorted(executed))
 
     def _consume_bundle_report(
         self,
@@ -2949,7 +3026,9 @@ class BundleStageWorker:
                     bundle_report.formal_plan_projection_digest
                 ),
                 "formal_plan_projection_receipt": (
-                    bundle_report.formal_plan_projection_receipt.as_public_dict()
+                    None
+                    if bundle_report.formal_plan_projection_receipt is None
+                    else bundle_report.formal_plan_projection_receipt.as_public_dict()
                 ),
                 "target_graph_ref": bundle_report.target_graph_ref,
                 "target_graph_generation": (
@@ -4095,10 +4174,13 @@ def _public_commit(commit: StageCommit) -> dict[str, object]:
     if commit.stage != "bundle" or commit.closure is None:
         raise OwnerConflict("bundle_stage_commit_invalid")
     if commit.outcome_kind == "bundle_report":
-        report = commit.closure.get("bundle_report")
-        if not isinstance(report, dict):
-            raise OwnerConflict("bundle_stage_commit_invalid")
-        target_commit_refs = report.get("accepted_target_commit_refs")
+        if commit.closure.get("zero_dispatch") is True:
+            target_commit_refs = []
+        else:
+            report = commit.closure.get("bundle_report")
+            if not isinstance(report, dict):
+                raise OwnerConflict("bundle_stage_commit_invalid")
+            target_commit_refs = report.get("accepted_target_commit_refs")
     else:
         target_commit_refs = commit.closure.get("target_commit_refs")
     if not isinstance(target_commit_refs, list):

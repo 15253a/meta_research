@@ -23100,7 +23100,7 @@ class SQLiteAgentRuntime(HumanRequestOwnerMixin, GuidanceRuntimeMixin):
                 report_ref=outcome_ref,
                 receipt=receipt,
             )
-            if accepted.report.disposition not in {"realized", "replan_required"}:
+            if accepted.report.disposition not in {"closed", "realized", "replan_required"}:
                 raise OwnerConflict("bundle_report_completion_disposition_invalid")
             if (
                 accepted.request_ref != request_ref
@@ -23795,7 +23795,7 @@ class SQLiteAgentRuntimeReceiptVerifier:
                     payload_hash=report_row.receipt_hash,
                 ),
             )
-            if accepted_report.report.disposition not in {"realized", "replan_required"}:
+            if accepted_report.report.disposition not in {"closed", "realized", "replan_required"}:
                 raise OwnerConflict("bundle_report_completion_disposition_invalid")
         elif run.stage == "bundle":
             # Legacy graph-based completions remain readable only until a new

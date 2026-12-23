@@ -450,6 +450,7 @@ class BundleTargetBatchRequest:
     replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_inbox_checkpoints: tuple[dict[str, object], ...] = ()
     rg_overview: dict[str, object] | None = None
+    executed_brief_keys: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -605,7 +606,7 @@ def validate_bundle_target_batch_result(
         or result.action not in {"propose_targets", "close_bundle", "complete_bundle", "replan_required"}
         or not isinstance(result.rationale, str)
         or not result.rationale.strip()
-        or len(result.rationale) > 1000
+        or len(result.rationale) > (4000 if result.action == "close_bundle" else 1000)
     ):
         raise BundleSkillContractError("bundle_target_batch_invalid")
     validate_target_plan(
@@ -1531,7 +1532,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"formal_plan_ref={request.formal_plan_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
             + goal_guidance + "\n"
-            f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
+            f"inbox_checkpoint={canonical_json(_prompt_inbox_checkpoint(request.inbox_checkpoint))}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             + STAGE_CONTEXT_DELIVERY_GUIDANCE
             + f"provider_context_view={stage_context_json('bundle', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
@@ -1541,7 +1542,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             "仅在确实缺少材料时用 research_memory.stage_context.read 定向读取原冻结正文。\n"
             f"{lineage}\n{_provider_correction_prompt(request.provider_feedback)}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
+            f"inbox_checkpoint={canonical_json(_prompt_inbox_checkpoint(request.inbox_checkpoint))}\n"
         )
         schema = _target_plan_envelope_schema(request)
         recovered = self._recover_replaced_stage_operation(
@@ -1721,7 +1722,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             + f"stage_request_ref={request.stage_request_ref}\n"
             f"graph_ref={request.graph_ref}\n"
             f"generation={request.generation}\n"
-            f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
+            f"inbox_checkpoint={canonical_json(_prompt_inbox_checkpoint(request.inbox_checkpoint))}\n"
             f"frontier={canonical_json(frontier)}\n"
             f"state={canonical_json(request.state)}"
         )
@@ -1857,6 +1858,10 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             verified_delivery_baseline=baseline)
         reading_context = continue_batch_reading_context(
             reading_context, self._delivered_bundle_records(request, operation_name))
+        if isinstance(reading_context.get("inbox_checkpoint"), dict):
+            reading_context["inbox_checkpoint"] = _prompt_inbox_checkpoint(
+                reading_context["inbox_checkpoint"]
+            )
         reading_context.pop("goal_revision_ref", None)
         reading_context.pop("quest_goal_revision", None)
         position = _rolling_position_prompt(request)
@@ -1942,6 +1947,8 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 "requires_accepted_labels": [],
                 "strategy_complete": False,
             }
+        validated_briefs: list[dict[str, str]] | None = None
+        raw_escalation = output.get("escalation") if action == "close_bundle" else None
         if action == "close_bundle" and strategy_update is None:
             raw_briefs = output.get("brief_reports") or []
             from meta_research.bundle_protocol import BundleProtocolError, validate_brief_reports
@@ -1951,18 +1958,9 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 for b in (request.plan_document.get("work_briefs") or ())
                 if isinstance(b, dict) and isinstance(b.get("key"), str)
             ]
-            executed_keys = {
-                str(k)
-                for t in request.current_targets
-                if isinstance(t, dict)
-                for k in (
-                    (t.get("spec") or {}).get("brief_keys")
-                    or ((t.get("spec") or {}).get("candidate") or {}).get("experiment_keys")
-                    or ()
-                )
-            }
+            executed_keys = _effective_executed_brief_keys(request)
             try:
-                validate_brief_reports(
+                validated_briefs = validate_brief_reports(
                     plan_brief_keys=plan_brief_keys,
                     brief_reports=raw_briefs,
                     executed_brief_keys=executed_keys,
@@ -2010,6 +2008,8 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                     request.plan_document,
                     revision=request.base_generation + 2,
                     replan_basis=replan_basis,
+                    brief_reports=validated_briefs,
+                    escalation=raw_escalation,
                 )
         except BundleTargetContractError as error:
             raise self._sealed_result_failure(
@@ -2045,6 +2045,32 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 rejected_candidate=output,
             ) from error
         return result
+
+
+def _prompt_inbox_checkpoint(checkpoint: dict[str, object]) -> dict[str, object]:
+    """Project only human/agent-readable cursor fields into prompts (no 64-hex digests)."""
+    return {
+        key: checkpoint[key]
+        for key in ("checkpoint_ref", "checkpoint_revision", "cursor", "generation", "closed")
+        if key in checkpoint
+    }
+
+
+def _effective_executed_brief_keys(request: BundleTargetBatchRequest) -> set[str]:
+    """Return brief keys with at least one actually launched Target (excluding unlaunched cancellations)."""
+    if request.executed_brief_keys is not None:
+        return set(request.executed_brief_keys)
+    return {
+        str(k)
+        for t in request.current_targets
+        if isinstance(t, dict)
+        and t.get("status") not in {"cancelled_unlaunched", "unlaunched_cancelled", "not_started"}
+        for k in (
+            (t.get("spec") or {}).get("brief_keys")
+            or ((t.get("spec") or {}).get("candidate") or {}).get("experiment_keys")
+            or ()
+        )
+    }
 
 
 def _bundle_output_assembly_prompt() -> str:

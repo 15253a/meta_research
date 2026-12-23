@@ -6210,26 +6210,41 @@ class SQLiteResearchGraphReceiptVerifier:
         if source_input_refs and proof_reader is None:
             raise OwnerConflict("target_launch_asset_proof_verifier_unavailable")
         resolved_input_refs: tuple[str, ...] = ()
+        extra_commit_refs: tuple[str, ...] = ()
+        used_launch_resolver = False
         if source_input_refs and proof_reader is not None:
-            batch_resolver = getattr(proof_reader, "resolve_input_asset_refs", None)
-            if callable(batch_resolver):
-                # Resolve the shared dependency/Plan context once for this set.
-                resolved_input_refs = batch_resolver(
+            launch_resolver = getattr(proof_reader, "resolve_launch_inputs", None)
+            if callable(launch_resolver):
+                used_launch_resolver = True
+                resolved_input_refs, extra_commit_refs = launch_resolver(
                     target_ref=target_ref, input_refs=source_input_refs
                 )
             else:
-                resolved_input_refs = tuple(
-                    proof_reader.resolve_input_asset_ref(
-                        target_ref=target_ref, input_ref=input_ref
+                batch_resolver = getattr(proof_reader, "resolve_input_asset_refs", None)
+                if callable(batch_resolver):
+                    # Resolve the shared dependency/Plan context once for this set.
+                    resolved_input_refs = batch_resolver(
+                        target_ref=target_ref, input_refs=source_input_refs
                     )
-                    for input_ref in source_input_refs
-                )
+                else:
+                    resolved_input_refs = tuple(
+                        proof_reader.resolve_input_asset_ref(
+                            target_ref=target_ref, input_ref=input_ref
+                        )
+                        for input_ref in source_input_refs
+                    )
         if (
             not isinstance(resolved_input_refs, tuple)
-            or len(resolved_input_refs) != len(source_input_refs)
+            or not isinstance(extra_commit_refs, tuple)
+            or (not used_launch_resolver and len(resolved_input_refs) != len(source_input_refs))
             or any(not isinstance(ref, str) or not ref for ref in resolved_input_refs)
+            or any(not isinstance(ref, str) or not ref for ref in extra_commit_refs)
         ):
             raise OwnerConflict("target_launch_asset_refs_invalid")
+        if extra_commit_refs:
+            upstream_commit_refs = tuple(
+                sorted(set(upstream_commit_refs) | set(extra_commit_refs))
+            )
         # All original references are verified above. An evidence reference
         # and its exact asset share one physical input, with both source names
         # retained by the input manifest.

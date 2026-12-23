@@ -989,10 +989,18 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     primary_argv, primary_prompt, primary_schema = runner.calls[0]
     dispatch_argv, dispatch_prompt, dispatch_schema = runner.calls[1]
     batch_argv, batch_prompt, batch_schema = runner.calls[2]
-    serialized_checkpoint = canonical_json(request.inbox_checkpoint)
+    serialized_checkpoint = canonical_json(
+        {
+            k: request.inbox_checkpoint[k]
+            for k in ("checkpoint_ref", "checkpoint_revision", "cursor", "generation", "closed")
+            if k in request.inbox_checkpoint
+        }
+    )
     assert primary_argv[:2] == [str(tmp_path / "codex"), "exec"]
     assert CODEX_ROOT_REASONING_PRESET_CONFIG in primary_argv
     assert f"inbox_checkpoint={serialized_checkpoint}" in primary_prompt
+    assert request.inbox_checkpoint["checkpoint_hash"] not in primary_prompt
+    assert request.inbox_checkpoint["batch_hash"] not in primary_prompt
     role_source = Path(next(line.removeprefix("Role skill source: ")
         for line in primary_prompt.splitlines() if line.startswith("Role skill source: ")))
     contract = (role_source.parent / "references" / "contract.md").read_text(encoding="utf-8")
@@ -1042,6 +1050,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert dispatch.native_session_ref == result.primary_session_ref
     assert dispatch_argv[-3:] == ["resume", "codex-bundle-primary:1", "-"]
     assert f"inbox_checkpoint={serialized_checkpoint}" in dispatch_prompt
+    assert request.inbox_checkpoint["checkpoint_hash"] not in dispatch_prompt
     assert "durable frontier" in dispatch_prompt
     selected_target_schema = dispatch_schema["properties"]["selected_target_refs"]
     assert selected_target_schema["type"] == "array"
@@ -1051,8 +1060,15 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert batch.native_session_ref == result.primary_session_ref
     assert batch_argv[-3:] == ["resume", "codex-bundle-primary:1", "-"]
     assert canonical_json(
-        {"inbox_checkpoint": request.inbox_checkpoint}
+        {
+            "inbox_checkpoint": {
+                k: request.inbox_checkpoint[k]
+                for k in ("checkpoint_ref", "checkpoint_revision", "cursor", "generation", "closed")
+                if k in request.inbox_checkpoint
+            }
+        }
     )[1:-1] in batch_prompt
+    assert request.inbox_checkpoint["checkpoint_hash"] not in batch_prompt
     assert "Target" in contract
     assert "measurement_contract" in contract
     assert contract not in batch_prompt

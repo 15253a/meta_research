@@ -29,6 +29,8 @@ from meta_research.bundle_protocol import (
     BUNDLE_PROJECTION_STRING_MAX_UTF8_BYTES,
     BUNDLE_ROOT_MAX_NODES,
     BUNDLE_ROOT_MAX_SERIALIZED_BYTES,
+    BundleBriefReport,
+    BundleEscalation,
     BundleProtocolError,
     ExperimentBrief,
     HeldFixedBinding,
@@ -333,6 +335,8 @@ class FormalStrategyUpdate:
     candidates: tuple[FormalTargetCandidate, ...]
     schema_ref: str = FORMAL_STRATEGY_UPDATE_SCHEMA_REF
     notes: str | None = None
+    brief_reports: tuple[BundleBriefReport, ...] | None = None
+    escalation: BundleEscalation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -800,6 +804,54 @@ def formal_target_candidate_to_dict(
     return value
 
 
+def _parse_strategy_brief_reports(
+    raw: object,
+) -> tuple[BundleBriefReport, ...]:
+    if type(raw) is not list:
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    parsed: list[BundleBriefReport] = []
+    for item in raw:
+        if type(item) is not dict or set(item) != {"brief_key", "execution", "note"}:
+            raise BundleTargetContractError("formal_strategy_update_invalid")
+        brief_key = item["brief_key"]
+        execution = item["execution"]
+        note = item["note"]
+        if (
+            type(brief_key) is not str
+            or not brief_key.strip()
+            or execution not in {"full", "partial", "none"}
+            or type(note) is not str
+        ):
+            raise BundleTargetContractError("formal_strategy_update_invalid")
+        parsed.append(
+            BundleBriefReport(
+                brief_key=brief_key.strip(),
+                execution=str(execution),
+                note=note,
+            )
+        )
+    return tuple(parsed)
+
+
+def _parse_strategy_escalation(raw: object) -> BundleEscalation | None:
+    if raw is None:
+        return None
+    if type(raw) is not dict or not set(raw).issubset({"kind", "reason", "details"}):
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    kind = raw.get("kind")
+    reason = raw.get("reason")
+    details = raw.get("details", "")
+    if (
+        type(kind) is not str
+        or not kind.strip()
+        or type(reason) is not str
+        or not reason.strip()
+        or type(details) is not str
+    ):
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    return BundleEscalation(kind=kind.strip(), reason=reason.strip(), details=details)
+
+
 def strategy_update_from_dict(
     value: object,
     *,
@@ -807,7 +859,8 @@ def strategy_update_from_dict(
 ) -> FormalStrategyUpdate:
     document = _exact_object(value, "formal_strategy_update_invalid")
     required = {"schema_ref", "revision", "candidates", "requires_accepted_labels", "strategy_complete"}
-    if set(document) not in (required, required | {"notes"}):
+    optional = {"notes", "brief_reports", "escalation"}
+    if not required <= set(document) or not set(document) <= (required | optional):
         raise BundleTargetContractError("formal_strategy_update_invalid")
     if "notes" in document and type(document["notes"]) is not str:
         raise BundleTargetContractError("formal_strategy_update_notes_invalid")
@@ -815,6 +868,18 @@ def strategy_update_from_dict(
         raise BundleTargetContractError("formal_strategy_update_schema_invalid")
     revision = _positive_int(document["revision"], "strategy revision")
     complete = _exact_bool(document["strategy_complete"], "strategy complete")
+    if not complete and ("brief_reports" in document or "escalation" in document):
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    parsed_brief_reports = (
+        _parse_strategy_brief_reports(document["brief_reports"])
+        if "brief_reports" in document
+        else None
+    )
+    parsed_escalation = (
+        _parse_strategy_escalation(document["escalation"])
+        if "escalation" in document
+        else None
+    )
     parsed_candidates = []
     items = _object_list(document["candidates"], "formal_strategy_update_invalid")
     for index, item in enumerate(items):
@@ -838,9 +903,17 @@ def strategy_update_from_dict(
         strategy_complete=complete,
     )
     _validate_projection(update, "StrategyUpdate")
-    result = FormalStrategyUpdate(update=update, candidates=candidates, notes=document.get("notes"))
+    result = FormalStrategyUpdate(
+        update=update,
+        candidates=candidates,
+        notes=document.get("notes"),
+        brief_reports=parsed_brief_reports,
+        escalation=parsed_escalation,
+    )
     _validate_json_root(
-        value, "FormalStrategyUpdate", free_text_fields=frozenset({"notes"}),
+        value,
+        "FormalStrategyUpdate",
+        free_text_fields=frozenset({"notes", "brief_reports", "escalation"}),
         plan_projection=True,
     )
     return result
@@ -866,8 +939,25 @@ def strategy_update_to_dict(
     }
     if update.notes is not None:
         value["notes"] = update.notes
+    if update.brief_reports is not None:
+        value["brief_reports"] = [
+            {
+                "brief_key": item.brief_key,
+                "execution": item.execution,
+                "note": item.note,
+            }
+            for item in update.brief_reports
+        ]
+    if update.escalation is not None:
+        value["escalation"] = {
+            "kind": update.escalation.kind,
+            "reason": update.escalation.reason,
+            "details": update.escalation.details,
+        }
     _validate_json_root(
-        value, "FormalStrategyUpdate", free_text_fields=frozenset({"notes"}),
+        value,
+        "FormalStrategyUpdate",
+        free_text_fields=frozenset({"notes", "brief_reports", "escalation"}),
         plan_projection=True,
     )
     return value
