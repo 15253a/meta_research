@@ -10,9 +10,9 @@ RG 通过 **Question、Baseline、Literature、Environment、Dataset、Human Int
 | :--- | :--- | :--- | :--- |
 | **Question**（问题树与历程） | **系统自动维护** | **0 个**（纯只读） | 建题/变更由 **系统**落账；跨题影响与转向判断记录在 Reasoning 交接中。 |
 | **Baseline**（方法与实验事实） | **系统自动维护** | **0 个**（纯只读） | Target 交卷由 **Finalizer + RG（系统）** 自动建 `TargetCommit/Run/Evaluation/Baseline`。 |
-| **Datasets**（数据集柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **被作用物**：被剥离并固化的静态观测集合。查重、多父同型血缘（`source_dataset_refs`）与用途归 **上游 4 阶段**；Target 仅交 `dataset_candidates`。 |
-| **Environments**（环境柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **作用场**：执行前提、物理/虚拟规律、外部接入渠道或有状态交互载体。复现价值、多父同型血缘（`source_environment_refs`）与绑定归 **上游 4 阶段**；Target 仅交 `environment_candidates`。 |
-| **Literature**（文献柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | 查重、来源与阅读结论归 **上游 4 阶段**；Target 仅交 `literature_candidates`。 |
+| **Datasets**（数据集柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **被作用物**：被剥离并固化的静态观测集合。查重、多父同型血缘（`source_dataset_refs`）与用途归 **上游 4 阶段**；Target 仅交 `candidates.datasets[]`。 |
+| **Environments**（环境柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **作用场**：执行前提、物理/虚拟规律、外部接入渠道或有状态交互载体。复现价值、多父同型血缘（`source_environment_refs`）与绑定归 **上游 4 阶段**；Target 仅交 `candidates.environments[]`。 |
+| **Literature**（文献柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | 查重、来源与阅读结论归 **上游 4 阶段**；Target 仅交 `candidates.literature[]`。 |
 | **Human Interact**（协作与材料） | **系统自动维护** | 仅 3 协作口（`human_request.open`、`human_guidance.read/feedback`） | 上传/挂载、指导、答复与交付卡由 **系统**自动落账并全 Quest 只读（除非用户设不可见）。 |
 
 ### 首轮 `rg_overview` 地图语义（`<= 3,072 B` 永不折叠/淘汰）

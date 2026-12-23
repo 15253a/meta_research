@@ -49,6 +49,9 @@ _RETIRED_TOKENS = (
     "asset_binding",
     "formal_runs",
     "required_metrics",
+    "dataset_candidates",
+    "environment_candidates",
+    "literature_candidates",
     "39 项",
     "Question 六字段",
     "accepted_question 六字段",
@@ -57,7 +60,9 @@ _RETIRED_TOKENS = (
 )
 
 
-def _call_ok(gateway, token, operation_id: str, args: dict) -> dict:
+def _call_ok(gateway, token, operation_id: str, args: dict, *, counter: list[str] | None = None) -> dict:
+    if counter is not None:
+        counter.append(operation_id)
     status, payload = gateway.dispatch(
         token.token,
         {
@@ -75,11 +80,13 @@ def _call_ok(gateway, token, operation_id: str, args: dict) -> dict:
     return body
 
 
-def _follow(gateway, token, reader: dict, extra_args: dict | None = None) -> dict:
+def _follow(
+    gateway, token, reader: dict, extra_args: dict | None = None, *, counter: list[str] | None = None
+) -> dict:
     args = dict(reader["arguments"])
     if extra_args:
         args.update(extra_args)
-    return _call_ok(gateway, token, reader["operation_id"], args)
+    return _call_ok(gateway, token, reader["operation_id"], args, counter=counter)
 
 
 # ---------------------------------------------------------------------------
@@ -234,70 +241,95 @@ def test_cold_start_scenarios_1_2_3_5_6_from_rg_overview_zero_input_invalid(
         assert ov_idea["status"] == "ready"
         assert len(canonical_json(ov_idea).encode("utf-8")) <= RG_OVERVIEW_MAX_BYTES
 
-        # --- Scenario 1: Single-question cross-Cycle comparison (2 steps, 0 input.invalid) ---
-        q_page = _follow(gateway, idea_token, ov_idea["questions"]["next_reader"])
+        # --- Scenario 1: Single-question cross-Cycle comparison (<= 2 MCP steps, 0 input.invalid) ---
+        s1_steps: list[str] = []
+        q_page = _follow(gateway, idea_token, ov_idea["questions"]["next_reader"], counter=s1_steps)
         q1_card = next(item for item in q_page["items"] if item["ref"] == question1)
-        cycles_view = _follow(gateway, idea_token, q1_card["history_reader"])
+        cycles_view = _follow(gateway, idea_token, q1_card["history_reader"], counter=s1_steps)
         assert cycles_view["section"] == "cycles"
         assert len(cycles_view["items"]) == 2
+        assert len(s1_steps) <= 2, s1_steps
 
-        # --- Scenario 2: Cross-layer search & paginate > 3 hits (2 steps, 0 input.invalid) ---
+        # --- Scenario 2: Cross-layer search & paginate > 3 hits (<= 2 MCP steps, 0 input.invalid) ---
+        s2_steps: list[str] = []
         search_page = _follow(
-            gateway, idea_token, ov_idea["questions"]["next_reader"], extra_args={"query": "alpha-calibration"}
+            gateway,
+            idea_token,
+            ov_idea["questions"]["next_reader"],
+            extra_args={"query": "alpha-calibration"},
+            counter=s2_steps,
         )
         q1_hit_card = next(item for item in search_page["items"] if item["ref"] == question1)
         assert q1_hit_card["matched_hit_count"] >= 4
         assert len(q1_hit_card["matched_hits"]) == 3
         assert q1_hit_card.get("more_hits_reader") is not None
-        hits_page = _follow(gateway, idea_token, q1_hit_card["more_hits_reader"])
+        hits_page = _follow(gateway, idea_token, q1_hit_card["more_hits_reader"], counter=s2_steps)
         assert hits_page["section"] == "hits"
         assert hits_page["total"] >= 4
         assert len(hits_page["items"]) >= 1
+        assert len(s2_steps) <= 2, s2_steps
 
-        # --- Scenario 3: Cross-cycle lookup of barrier Target (2 steps, 0 input.invalid) ---
-        bar_targets = _call_ok(
+        # --- Scenario 3: Cross-cycle lookup of barrier Target starting from rg_overview (<= 3 MCP steps) ---
+        s3_steps: list[str] = []
+        s3_q_page = _follow(gateway, idea_token, ov_idea["questions"]["next_reader"], counter=s3_steps)
+        discovered_q_card = s3_q_page["items"][0]
+        bar_targets = _follow(
             gateway,
             idea_token,
-            "research_graph.question_history.read",
-            {"question_ref": question1, "section": "targets", "status": "semantic_barrier"},
+            discovered_q_card["history_reader"],
+            extra_args={"section": "targets", "status": "semantic_barrier"},
+            counter=s3_steps,
         )
         assert len(bar_targets["items"]) == 1
         bar_card = bar_targets["items"][0]
         assert bar_card["status"] == "semantic_barrier"
         assert bar_card["barrier"]["handoff_reader"]["operation_id"] == "research_memory.content.read"
-        bar_doc = _follow(gateway, idea_token, bar_card["barrier"]["handoff_reader"])
+        bar_doc = _follow(gateway, idea_token, bar_card["barrier"]["handoff_reader"], counter=s3_steps)
         parsed_bar = json.loads(bar_doc["text"])
         assert parsed_bar["status"] == "semantic_barrier"
         assert "handle_history" not in parsed_bar
+        assert len(s3_steps) <= 3, s3_steps
 
-        # --- Scenario 5: Post-GC content.read(entry_path) subtree access_path (2 steps, 0 input.invalid) ---
+        # --- Scenario 5: Post-GC content.read(entry_path) starting from assets.page (<= 3 MCP steps, no hardcoded ref!) ---
         with monkeypatch.context() as patch:
             patch.setattr(cv_module, "CONTENT_VIEW_MAX_BYTES", 1024)
-            root_dir = _call_ok(gateway, idea_token, "research_memory.content.read", {"source_ref": dir_version_ref})
+            s5_steps: list[str] = []
+            assets_page = _call_ok(
+                gateway,
+                idea_token,
+                "research_memory.assets.page",
+                {"query": "post_gc_repo"},
+                counter=s5_steps,
+            )
+            repo_card = next(i for i in assets_page["items"] if i.get("label") == "post_gc_repo")
+            root_dir = _follow(gateway, idea_token, repo_card["reader"], counter=s5_steps)
             assert root_dir["kind"] == "directory"
             assert root_dir["access_path"] is None
             assert root_dir["access_path_omitted_reason"] == "subtree_exceeds_limit"
             src_item = next(i for i in root_dir["items"] if i["path"] == "src")
-            src_dir = _follow(gateway, idea_token, src_item["reader"])
+            src_dir = _follow(gateway, idea_token, src_item["reader"], counter=s5_steps)
             assert src_dir["kind"] == "directory"
             assert src_dir["access_path"] is not None
             assert (Path(src_dir["access_path"]) / "helper.py").read_text(encoding="utf-8") == "def compute(): return 42\n"
+            assert len(s5_steps) <= 3, s5_steps
 
-        # --- Scenario 6: Companion cross-Quest search (3 steps from rg_overview, 0 input.invalid) ---
+        # --- Scenario 6: Companion cross-Quest search starting from rg_overview (<= 3 MCP steps, 0 input.invalid) ---
         comp_token = _issue_full_read_channel(
             gateway, runtime, quest_ref=quest1, run_ref="cold-companion", root_kind="companion"
         )
         ov_comp = build_rg_overview(graph, quest_ref=quest1, role="companion")
         assert ov_comp["status"] == "ready"
         assert ov_comp.get("quests_reader") is not None
-        quests_page = _follow(gateway, comp_token, ov_comp["quests_reader"])
+        s6_steps: list[str] = []
+        quests_page = _follow(gateway, comp_token, ov_comp["quests_reader"], counter=s6_steps)
         q2_quest_card = next(item for item in quests_page["items"] if item["ref"] == quest2)
-        q2_questions = _follow(gateway, comp_token, q2_quest_card["reader"])
+        q2_questions = _follow(gateway, comp_token, q2_quest_card["reader"], counter=s6_steps)
         q2_q_card = next(item for item in q2_questions["items"] if item["ref"] == question2)
         assert q2_q_card["history_reader"]["arguments"]["source_quest_ref"] == quest2
-        q2_history = _follow(gateway, comp_token, q2_q_card["history_reader"])
+        q2_history = _follow(gateway, comp_token, q2_q_card["history_reader"], counter=s6_steps)
         assert q2_history["status"] == "accepted"
         assert q2_history["question"]["quest_ref"] == quest2
+        assert len(s6_steps) <= 3, s6_steps
     finally:
         runtime.close()
 
@@ -331,29 +363,28 @@ def test_cold_start_scenario_4_baseline_to_implementation_source_code(tmp_path: 
 
         ov = build_rg_overview(graph, quest_ref=quest_ref, role="idea")
         assert ov["baselines"]["count"] >= 1
+        s4_steps: list[str] = []
         # Step 1: rg_overview -> baselines.page
-        b_page = _follow(gateway, token, ov["baselines"]["next_reader"])
+        b_page = _follow(gateway, token, ov["baselines"]["next_reader"], counter=s4_steps)
         assert b_page["items"]
         b_card = b_page["items"][0]
         # Step 2: baselines.read(section="artifacts") -> find implementation artifact reader
-        b_art = _follow(gateway, token, b_card["reader"], extra_args={"section": "artifacts"})
+        b_art = _follow(gateway, token, b_card["reader"], extra_args={"section": "artifacts"}, counter=s4_steps)
         art_items = b_art["result"]["reusable_entities"]["items"]
         impl_item = next(
             (i for i in art_items if i.get("role") == "implementation" or i.get("kind") == "implementation"),
             art_items[0],
         )
-        # Step 3: follow reader -> research_memory.content.read -> read implementation/algo.py!
-        impl_root = _follow(gateway, token, impl_item["reader"])
+        # Step 3: follow reader -> research_memory.content.read -> read implementation/algo.py directly via access_path!
+        impl_root = _follow(gateway, token, impl_item["reader"], counter=s4_steps)
         if impl_root.get("kind") == "directory":
-            algo_entry = next(
-                (i for i in impl_root["items"] if i["path"].endswith("algo.py")),
-                None,
-            )
-            assert algo_entry is not None, impl_root["items"]
-            algo_file = _follow(gateway, token, algo_entry["reader"])
-            assert "cold-start-ok" in (algo_file.get("text") or "")
+            assert impl_root.get("access_path") is not None, impl_root
+            algo_path = Path(impl_root["access_path"]) / "algo.py"
+            assert algo_path.is_file()
+            assert "cold-start-ok" in algo_path.read_text(encoding="utf-8")
         else:
             assert "cold-start-ok" in (impl_root.get("text") or "")
+        assert len(s4_steps) <= 3, s4_steps
     finally:
         runtime.close()
 
@@ -420,5 +451,17 @@ def test_skills_and_tool_descriptions_zero_retired_terms_and_zero_prior_hints(tm
         assert "词法关键词检索" in all_ops["research_graph.questions.page"].description
         assert "Appetite" in all_ops["advancement_engine.research_time.read"].description
         assert "An observation is not a new Budgets" not in all_ops["advancement_engine.research_time.read"].description
+
+        # 4. Razor #12: Validate Gate C `bundle_close` (zero-dispatch + non-null escalation) against live Bundle schema!
+        from jsonschema import Draft202012Validator
+        from meta_research import bundle_skill
+
+        contract_text = (SKILLS_ROOT / "bundle_stage/references/contract.md").read_text(encoding="utf-8")
+        m_close = re.search(r"<!--\s*gate-c:\s*bundle_close\s*-->\s*```json\s*([\s\S]*?)```", contract_text)
+        assert m_close is not None, "Missing <!-- gate-c: bundle_close --> example in bundle contract.md"
+        close_doc = json.loads(m_close.group(1))
+        Draft202012Validator(bundle_skill._bundle_action_schema()).validate(close_doc)
+        assert close_doc["action"] == "close_bundle" and close_doc["targets"] is None
+        assert close_doc["escalation"] is not None
     finally:
         runtime.close()

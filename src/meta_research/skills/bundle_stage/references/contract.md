@@ -10,7 +10,7 @@ FormalPlan 中 `work_briefs=[]` 时由 AE 核验并跳过 Bundle 直交 Reasonin
 
 首轮（`primary`）与后续批次（`target-batch`）统一返回**顶层平铺 5 键对象**（严禁外层包装 `provider_output`）：`{action, targets, brief_reports, notes, escalation}`：
 - **`action="propose_targets"`**：提交非空 `targets[]`（1..N 项 8 键 `TargetSpec`），`brief_reports: null`、`notes` 非空、`escalation: null`。
-- **`action="close_bundle"`**：无在途 Target 时收口（支持零派单收口），`targets: []`、`brief_reports` 必填且覆盖 FormalPlan 全部 `work_briefs`（每项 `{brief_key, execution: "completed"|"partial"|"not_executed", note}`）、`notes` 非空、`escalation` 必填（无跨层报请填 `null`；确需向上汇报科学前提变化、预算或计划外发现时填 `{reason, evidence_refs, suggested_changes}`，**非空 `escalation` 属正常跨层沟通，不判为失败**）。
+- **`action="close_bundle"`**：无在途 Target 时收口（支持零派单收口），`targets: null`、`brief_reports` 必填且覆盖 FormalPlan 全部 `work_briefs`（每项 `{brief_key, execution: "full"|"partial"|"none", note}`）、`notes` 非空、`escalation` 必填（无跨层报请填 `null`；确需向上汇报科学前提变化、预算或计划外发现时填 `{kind, reason, details}`，**非空 `escalation` 属正常跨层沟通，不判为失败**）。
 
 每个 `TargetSpec` 固定 8 键（不再预登记 Baseline/Variant/Evaluation，不手抄代码指纹或 64 位哈希）：
 - `label`：当前 Bundle 内唯一语义标签；
@@ -20,7 +20,7 @@ FormalPlan 中 `work_briefs=[]` 时由 AE 核验并跳过 Bundle 直交 Reasonin
 - `reference_baseline_refs[]`：可选已有 `baseline_ref` 列表（去重，最多 32 项；无推荐填 `[]`），系统自动展开摘要卡与只读 reader 放入 `research_context.reference_baselines`；
 - `risk_class`：必填 `"normal" | "high"`（已授权本地实施、GPU、长耗时、合规数据与大产物为 `normal`；未批准破坏性修改、受限外传、扩权、外部费用或越界为 `high`）；
 - `evaluation_protocol`：本 Target 的定量或定性评测协议说明（允许纯定性无指标评价；所有领域 JSON 不得为 `{}`，仅递归禁 5 个系统路由键：`adapter_kind`、`container_image`、`execution_payload`、`provider_registry`、`runtime_binding`）；
-- `guidance`：可选软引导（字符串或 `null`，原样透传给 Target，不约束其按实测灵活拆分多 Run 对照）。
+- `guidance`：非空引导说明字符串（`minLength: 1`，不可为 `null`；原样透传给 Target 作软引导，不约束其按实测灵活拆分多 Run 对照）。
 
 ## 方法骨架、调度与 6 字段 `BundleReport`
 
@@ -49,5 +49,26 @@ FormalPlan 中 `work_briefs=[]` 时由 AE 核验并跳过 Bundle 直交 Reasonin
   "brief_reports": null,
   "notes": "Dispatch one initial target covering __experiment__.",
   "escalation": null
+}
+```
+
+<!-- gate-c: bundle_close -->
+```json
+{
+  "action": "close_bundle",
+  "targets": null,
+  "brief_reports": [
+    {
+      "brief_key": "__experiment__",
+      "execution": "none",
+      "note": "Zero-dispatch closure after confirming premise blocker with upstream evidence."
+    }
+  ],
+  "notes": "Closing bundle cleanly for Reasoning reassessment without dispatching invalid work.",
+  "escalation": {
+    "kind": "scientific_premise",
+    "reason": "Upstream dataset lacks required labels for this protocol.",
+    "details": "Escalating to Reasoning for next-cycle pivot; not a technical failure."
+  }
 }
 ```

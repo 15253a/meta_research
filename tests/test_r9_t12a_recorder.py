@@ -559,3 +559,139 @@ def test_recorder_provider_drops_source_hash_gap_ok_is_latest_epoch_false_skips_
     queried = store.query("quest_1")
     assert queried["nodes"][0]["status"] == "ready"
     assert queried["nodes"][0]["summarized_source_hash"] == "c" * 64
+
+
+# ---------------------------------------------------------------------------
+# 4. Razor #9, #10, #11: Frozen-cut alignment, Recorder-only ReaderRefs, and
+#    target:<ref> goal_work_intent matching (do_not_start vs pending stop)
+# ---------------------------------------------------------------------------
+
+
+def test_recorder_frozen_cut_no_post_scan_leak_authorized_readers_and_prefixed_goal_intents(tmp_path):
+    from test_formal_run_snapshots import _scenario
+    from test_stage_resource_handoff import _accept
+
+    runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path / "rec-razor-9-10-11")
+    try:
+        bundle_req = runtime.bundle_stage.query_current()["stage_run_request"]
+        graph = runtime.owners.research_graph.query_target_graph(bundle_req["request_ref"])
+        quest_ref = graph.quest_ref
+
+        reader = TimelineSummarySourceReader(runtime)
+        # Scan BEFORE target commits: frozen node has ONLY "target" source (no "result" yet).
+        pre_commit_nodes = reader.read(quest_ref)
+        pre_target_node = next(
+            n for n in pre_commit_nodes if n["kind"] == "target" and n["target_ref"] == handle.target_ref
+        )
+        assert not any(s["binding"]["kind"] == "result" for s in pre_target_node["sources"])
+
+        # Now commit the target in live DB BEFORE calling inline_research_facts on the frozen pre-commit batch!
+        _accept(runtime, lifecycle, memory, handle, evidence, finalizer)
+
+        # #9: Frozen pre-commit target node MUST NOT pull newer post-scan commit metrics!
+        pre_facts = reader.inline_research_facts(quest_ref, [pre_target_node])
+        pre_tf = pre_facts[pre_target_node["node_key"]]
+        assert pre_tf["status"] != "committed"
+        assert pre_tf.get("runs") == []
+        # #10: ReaderRef on pre-commit card MUST use recorder_sources.read (never research_graph.*)!
+        if "detail_reader" in pre_tf:
+            assert pre_tf["detail_reader"]["operation_id"] == "recorder_sources.read"
+            assert pre_tf["detail_reader"]["arguments"]["node_key"] == pre_target_node["node_key"]
+
+        # #11: Seed a do_not_start intent (work_ref="target:<ref>") AND a pending stop intent (no handoff yet)!
+        t_dns = new_ref("target")
+        t_stop = new_ref("target")
+        rev_ref = new_ref("goal_rev")
+        intent_dns = new_ref("goal_intent")
+        intent_stop = new_ref("goal_intent")
+        zero_h = canonical_hash({})
+        with runtime._database.fenced_write() as conn:
+            for idx, (tref, tkey) in enumerate([(t_dns, "dns-target"), (t_stop, "stop-pending-target")], start=2):
+                conn.execute(
+                    text(
+                        "INSERT INTO rg_targets (target_ref, graph_ref, target_key, ordinal, spec_json, spec_hash, "
+                        "dependency_refs_json, dependency_refs_hash, receipt_ref, receipt_hash, accepted_at, append_ref) "
+                        "SELECT :tref, graph_ref, :tkey, :ord, spec_json, spec_hash, "
+                        "'[]', :dh, :rec, :zh, accepted_at + :ord, append_ref "
+                        "FROM rg_targets WHERE target_ref = :orig"
+                    ),
+                    {
+                        "tref": tref,
+                        "tkey": tkey,
+                        "ord": idx,
+                        "dh": canonical_hash([]),
+                        "rec": new_ref("receipt"),
+                        "zh": zero_h,
+                        "orig": handle.target_ref,
+                    },
+                )
+            existing_rev = conn.execute(
+                text("SELECT revision_ref FROM rg_quest_goal_revisions WHERE quest_ref = :q LIMIT 1"),
+                {"q": quest_ref},
+            ).scalar_one_or_none()
+            if existing_rev is None:
+                conn.execute(
+                    text(
+                        "INSERT INTO rg_quest_goal_revisions "
+                        "(revision_ref, quest_ref, parent_ref, sequence, decision_json, decision_hash, "
+                        " author_json, author_hash, cause_json, cause_hash, "
+                        " receipt_ref, receipt_json, receipt_hash, accepted_at) "
+                        "VALUES (:rev, :q, 'goal_rev_initial', 1, '{}', :zh, '{}', :zh, '{}', :zh, :rec, '{}', :zh, 50.0)"
+                    ),
+                    {"rev": rev_ref, "q": quest_ref, "zh": zero_h, "rec": new_ref("receipt")},
+                )
+            else:
+                rev_ref = str(existing_rev)
+            for iref, tref, dkind in (
+                (intent_dns, t_dns, "do_not_start"),
+                (intent_stop, t_stop, "stop"),
+            ):
+                work_doc = {"work_ref": f"target:{tref}", "target_ref": tref}
+                dec = {"decision_kind": dkind, "target_ref": tref}
+                conn.execute(
+                    text(
+                        "INSERT INTO rg_goal_work_intents "
+                        "(intent_ref, revision_ref, work_ref, decision_kind, work_json, work_hash, "
+                        " decision_json, decision_hash, created_at) "
+                        "VALUES (:iref, :rev, :wref, :dk, :wj, :wh, :dj, :dh, 60.0)"
+                    ),
+                    {
+                        "iref": iref,
+                        "rev": rev_ref,
+                        "wref": f"target:{tref}",
+                        "dk": dkind,
+                        "wj": canonical_json(work_doc),
+                        "wh": canonical_hash(work_doc),
+                        "dj": canonical_json(dec),
+                        "dh": canonical_hash(dec),
+                    },
+                )
+
+        post_nodes = reader.read(quest_ref)
+        post_target_node = next(
+            n for n in post_nodes if n["kind"] == "target" and n["target_ref"] == handle.target_ref
+        )
+        dns_node = next(n for n in post_nodes if n["kind"] == "target" and n["target_ref"] == t_dns)
+        stop_node = next(n for n in post_nodes if n["kind"] == "target" and n["target_ref"] == t_stop)
+
+        # #11: do_not_start matches target:<ref> and reads cleanly; pending stop without handoff is NOT mislabeled!
+        assert any(s["ref"] == intent_dns and s["binding"]["kind"] == "goal_disposition" for s in dns_node["sources"])
+        assert not any(s["ref"] == intent_stop for s in stop_node["sources"])
+        dns_doc = reader.read_source(quest_ref, dns_node, intent_dns)
+        assert dns_doc["status"] == "cancelled"
+        assert dns_doc["decision_kind"] == "do_not_start"
+
+        # #10: All ReaderRefs across post-commit facts & read_source strictly stay within recorder_sources.read!
+        post_facts = reader.inline_research_facts(quest_ref, post_nodes)
+        serialized_facts = json.dumps(post_facts, ensure_ascii=False)
+        assert "research_graph.target_formal_results.read" not in serialized_facts
+        assert "research_memory.content.read" not in serialized_facts
+        assert post_facts[post_target_node["node_key"]]["detail_reader"]["operation_id"] == "recorder_sources.read"
+        assert post_facts[dns_node["node_key"]]["status"] == "cancelled"
+        assert post_facts[stop_node["node_key"]]["status"] != "cancelled"
+
+        commit_ref = next(s["ref"] for s in post_target_node["sources"] if s["binding"]["kind"] == "result")
+        commit_doc = reader.read_source(quest_ref, post_target_node, commit_ref)
+        assert "research_graph.target_formal_results.read" not in json.dumps(commit_doc, ensure_ascii=False)
+    finally:
+        runtime.close()

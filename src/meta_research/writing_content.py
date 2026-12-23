@@ -1,6 +1,7 @@
 """Invoke the selected text protocol. Companion owns research and file delivery."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
@@ -360,8 +361,19 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
     try:
         with opener(call, timeout=180) as response:
             raw = response.read(8 * 1024 * 1024 + 1)
+            remaining_len = getattr(response, "length", None)
+            headers_obj = getattr(response, "headers", None)
+            declared_len = headers_obj.get("Content-Length") if hasattr(headers_obj, "get") else None
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError()
+        if isinstance(remaining_len, int) and remaining_len > 0:
+            raise http.client.IncompleteRead(raw, remaining_len)
+        if (
+            isinstance(declared_len, str)
+            and declared_len.strip().isdigit()
+            and len(raw) < int(declared_len.strip())
+        ):
+            raise http.client.IncompleteRead(raw, int(declared_len.strip()) - len(raw))
         result = _response_text(json.loads(raw), protocol)
         if not isinstance(result, str) or not result.strip() or key in result:
             raise ValueError()
@@ -452,7 +464,7 @@ def generate(config_ref: str | dict, request: dict, *, environment=None, opener=
                 "The provider rejected the call; its HTTP status does not establish a repairable submission error.",
                 "Check the selected provider's documented status and configuration before deciding whether the submission can be corrected; preserve the current draft.")
         raise ContentModelError(reason, category, message, correction, http_status=error.code) from None
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         if billable_ledger is not None and call_ref is not None:
             billable_ledger.finish_call(call_ref, "unknown")
         timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
@@ -527,13 +539,18 @@ def content_model_operation(agent_runtime, human_collaboration=None, credentials
                 selection = expected
             if selection is None:
                 raise ValueError("content_model_configuration_invalid")
+            ledger_scope = (
+                f"target:{scope.get('target_ref') or context.run_ref}"
+                if context.root_kind == "target"
+                else f"{context.root_kind}:{context.root_session_ref}"
+            )
             result = generate(
                 selection,
                 {"messages": arguments["messages"]},
                 credentials=credentials,
                 quest_ref=scope.get("quest_ref"),
                 billable_ledger=resolved_ledger,
-                scope_ref=f"{context.root_kind}:{context.root_session_ref}",
+                scope_ref=ledger_scope,
             )
         except ValidationError:
             code = "content_model_configuration_invalid"

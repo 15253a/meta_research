@@ -6,8 +6,10 @@ from __future__ import annotations
 from dataclasses import replace
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import re
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -699,7 +701,7 @@ def test_writing_content_precall_billable_ledger_blocks_blind_replay_across_rest
 
     class _FakeAR:
         def verify_root_agent_runtime_scope(self, **_kwargs):
-            return {"quest_ref": "quest_123"}
+            return {"quest_ref": "quest_123", "target_ref": "target_123"}
 
     op = content_model_operation(_FakeAR(), billable_ledger=ledger1)
     assert op.external_billable is True
@@ -760,3 +762,308 @@ def test_writing_content_precall_billable_ledger_blocks_blind_replay_across_rest
     assert err2["structuredContent"]["details"]["owner"] == "system"
     assert "reconcile_reader" not in err2["structuredContent"]["details"]
     assert len(calls) == 1, "Restart MUST NOT blindly re-dispatch an unresolved billable call!"
+
+
+
+# ---------------------------------------------------------------------------
+# 5. Razor #1 & #2: Target replacement-session anti-replay & mid-stream HTTP
+#    truncation / IncompleteRead -> unknown (NEVER completed_error)
+# ---------------------------------------------------------------------------
+
+
+def test_razor_1_target_generation_replacement_blocks_duplicate_billable_call(tmp_path, monkeypatch):
+    from meta_research.semantic_mcp import SemanticMcpGateway
+    from meta_research.writing_content import WritingBillableCallLedger, content_model_operation
+
+    ledger = WritingBillableCallLedger(tmp_path / "target-billable.sqlite3")
+    calls = []
+
+    def _timeout_opener(req, *, timeout):
+        calls.append(req.full_url)
+        raise TimeoutError("simulated timeout")
+
+    stub_ar = SimpleNamespace(
+        verify_root_agent_runtime_scope=lambda **kw: {
+            "quest_ref": "quest_t1",
+            "target_ref": "target_stable_01",
+            "run_ref": "run_stable_01",
+        }
+    )
+    op = content_model_operation(stub_ar, billable_ledger=ledger)
+    monkeypatch.setattr("meta_research.writing_content._open_content_model", _timeout_opener)
+    env = _env_with_model(tmp_path, protocol="openai_chat_completions")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    gw = SemanticMcpGateway((op,))
+    # Generation 1 (root_session_ref = "sess_gen_1") times out -> unknown in ledger under target_stable_01!
+    ch1, _ = gw.issue_channel(
+        run_ref="run_stable_01", attempt_ref="att_1", root_session_ref="sess_gen_1",
+        fence_ref="f_1", capability_binding_hash="a" * 64,
+        operation_ids=("assistant.content.generate",), root_kind="target", phase="target",
+    )
+    _, r1 = gw.dispatch(ch1.token, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "assistant.content.generate", "arguments": {
+            "config_ref": "selected", "messages": [{"role": "user", "content": "Draft section 1"}],
+        }},
+    })
+    assert r1["result"]["isError"] is True
+    assert len(calls) == 1
+
+    # Generation 2 replaces root_session_ref ("sess_gen_2") for the SAME target_ref -> MUST block replay!
+    ch2, _ = gw.issue_channel(
+        run_ref="run_stable_01", attempt_ref="att_2", root_session_ref="sess_gen_2",
+        fence_ref="f_2", capability_binding_hash="a" * 64,
+        operation_ids=("assistant.content.generate",), root_kind="target", phase="target",
+    )
+    _, r2 = gw.dispatch(ch2.token, {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "assistant.content.generate", "arguments": {
+            "config_ref": "selected", "messages": [{"role": "user", "content": "Draft section 1"}],
+        }},
+    })
+    assert r2["result"]["isError"] is True
+    assert r2["result"]["structuredContent"]["details"]["effect_status"] == "unknown"
+    assert len(calls) == 1, "Target generation replacement MUST NOT re-dispatch an unknown billable call!"
+
+
+def test_razor_2_midstream_http_200_truncation_and_incomplete_read_mark_unknown(tmp_path):
+    import http.client
+    from meta_research.writing_content import ContentModelError, WritingBillableCallLedger, generate
+
+    cfg = {
+        "kind": "task_api",
+        "endpoint": "https://api.example.com/v1/chat/completions",
+        "model": "gpt-test",
+        "protocol": "openai_chat_completions",
+        "api_key_ref": "writing-key-1",
+    }
+    creds_path = tmp_path / "creds.json"
+    creds_path.write_text(
+        json.dumps(
+            {
+                "writing-key-1": {
+                    "endpoints": ["https://api.example.com/v1/chat/completions"],
+                    "api_key_env": "TEST_WRITING_KEY_2",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        "META_RESEARCH_CONTENT_CREDENTIALS": str(creds_path),
+        "TEST_WRITING_KEY_2": "sk-secret-123",
+    }
+    ledger = WritingBillableCallLedger(tmp_path / "trunc-billable.sqlite3")
+
+    class _ShortReadResp:
+        length = 42
+        headers = {"Content-Length": "100"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _limit):
+            return b'{"choices":[{"message":{"content":"half'
+
+    calls_a = []
+    with pytest.raises(ContentModelError) as exc1:
+        generate(
+            cfg,
+            {"messages": [{"role": "user", "content": "Case A short read"}]},
+            environment=env,
+            opener=lambda req, *, timeout: (calls_a.append(1), _ShortReadResp())[1],
+            billable_ledger=ledger,
+            scope_ref="companion:sess-a",
+        )
+    assert exc1.value.details.get("outcome") == "unknown"
+    assert exc1.value.details.get("call_ref")
+    # Immediate replay MUST be blocked (NOT completed_error)!
+    with pytest.raises(ContentModelError) as exc1b:
+        generate(
+            cfg,
+            {"messages": [{"role": "user", "content": "Case A short read"}]},
+            environment=env,
+            opener=lambda req, *, timeout: (calls_a.append(1), _ShortReadResp())[1],
+            billable_ledger=ledger,
+            scope_ref="companion:sess-a",
+        )
+    assert exc1b.value.details["reason_code"] == "unknown_outcome_blocked"
+    assert len(calls_a) == 1
+
+    # Chunked http.client.IncompleteRead MUST ALSO land in unknown!
+    calls_b = []
+
+    def _raise_incomplete(req, *, timeout):
+        calls_b.append(1)
+        raise http.client.IncompleteRead(b'{"partial":', 50)
+
+    with pytest.raises(ContentModelError) as exc2:
+        generate(
+            cfg,
+            {"messages": [{"role": "user", "content": "Case B incomplete read"}]},
+            environment=env,
+            opener=_raise_incomplete,
+            billable_ledger=ledger,
+            scope_ref="companion:sess-b",
+        )
+    assert exc2.value.details.get("outcome") == "unknown"
+    assert len(calls_b) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Razor #4, #5, #6, #7, #8: Large Goal context limit, Writing whole-request
+#    budget + target interleaving + real Cycle status/skipped/continuations +
+#    NoViableCandidate preservation + 64-hex stripping on managed_runs/history
+# ---------------------------------------------------------------------------
+
+
+def test_razor_4_5_6_7_8_companion_context_and_writing_l1_l2_invariants(tmp_path):
+    from meta_research.owners.human_collaboration_ladder import _document
+    from meta_research.research_overview import ResearchOverviewReader
+
+    # #4: System-generated Companion context > 64 KiB (large Chinese evolved Goal) succeeds at 256 KiB cap!
+    large_goal_ctx = {
+        "schema_ref": "meta-research/companion-context/v1",
+        "quest": {
+            "goal": "目" * 6000,
+            "completion_criteria": "标" * 6000,
+            "background": "背" * 11000,
+        },
+    }
+    assert len(json.dumps(large_goal_ctx, ensure_ascii=False).encode("utf-8")) > 64 * 1024
+    assert _document(large_goal_ctx, "companion_context_invalid", max_bytes=256 * 1024)["quest"]["goal"] == "目" * 6000
+
+    # #7: _writing_artifact preserves NoViableCandidate `no_viable` and `notes`!
+    nv_commit = SimpleNamespace(commit_ref="stage_commit_nv", receipt=SimpleNamespace(payload_hash="a" * 64))
+    nv_art = ResearchOverviewReader._writing_artifact(
+        {
+            "stage": "idea",
+            "status": "accepted",
+            "source": {"content_ref": "idea_content_nv1", "content_hash": "b" * 64},
+            "content": {
+                "kind": "NoViableCandidate",
+                "candidates": [],
+                "recommendation": None,
+                "no_viable": {
+                    "summary": "Dataset lacks ground-truth annotations required for supervised evaluation.",
+                    "considered": [{"route": "Route A", "why_ruled_out": "No labels"}],
+                    "overturn_conditions": ["Verified labels provided"],
+                    "evidence_refs": ["asset_version_lbl1"],
+                },
+                "notes": "Recommend human clarification before re-planning.",
+            },
+        },
+        nv_commit,
+    )
+    assert "no_viable" in nv_art["scientific_fields"]
+    assert nv_art["scientific_fields"]["no_viable"]["summary"].startswith("Dataset lacks")
+    assert nv_art["scientific_fields"]["notes"] == "Recommend human clarification before re-planning."
+    assert nv_art["deferred_fields"] == []
+
+    # #5 & #6: Real Cycle status/skipped separation, per-Question continuation_readers,
+    # and interleaved Target metrics NOT crowded out by old historical prose!
+    big_prose = "H" * 14000
+    focus_q = "question_focus"
+    other_q = "question_other"
+    # 25 cycles for focus_q + 25 cycles for other_q (> 40 dir limit -> triggers continuation_readers!)
+    fake_history = []
+    for i in range(1, 26):
+        fake_history.append(
+            SimpleNamespace(
+                cycle_ref=f"cycle_other_{i}",
+                question_ref=other_q,
+                status="completed",
+                stage="reasoning",
+                requests=[SimpleNamespace(request_ref=f"req_o_{i}")],
+                commits=[
+                    SimpleNamespace(stage="idea", disposition="completed", request_ref=f"req_o_{i}", commit_ref=f"cm_oi_{i}"),
+                    SimpleNamespace(stage="bundle", disposition="skipped", request_ref=f"req_o_{i}", commit_ref=f"cm_ob_{i}"),
+                ],
+            )
+        )
+    for i in range(1, 26):
+        fake_history.append(
+            SimpleNamespace(
+                cycle_ref=f"cycle_focus_{i}",
+                question_ref=focus_q,
+                status="completed",
+                stage="reasoning",
+                requests=[SimpleNamespace(request_ref=f"req_f_{i}")],
+                commits=[
+                    SimpleNamespace(stage="idea", disposition="completed", request_ref=f"req_f_{i}", commit_ref=f"cm_fi_{i}"),
+                    SimpleNamespace(stage="bundle", disposition="skipped", request_ref=f"req_f_{i}", commit_ref=f"cm_fb_{i}"),
+                ],
+            )
+        )
+
+    fake_rg = SimpleNamespace(
+        _database=None,
+        query_quest_by_ref=lambda q: SimpleNamespace(
+            quest_ref=q, draft={"goal": "G", "completion_criteria": "C", "background": "B"}
+        ),
+    )
+    fake_ae = SimpleNamespace(
+        query_foreground=lambda q: {"question_ref": focus_q},
+        query_quest_stage_history_display=lambda q: fake_history,
+    )
+    ov_reader = ResearchOverviewReader(fake_rg, fake_ae, None, None)
+    ov_reader._writing_questions_l1 = lambda q, counts: [
+        {
+            "question_ref": qref, "status": "active", "title": qref, "objective": "obj",
+            "completion_criteria": "cc", "background": "", "scope_and_constraints": "",
+            "cycle_count": counts[qref],
+            "history_reader": {"operation_id": "research_graph.question_history.read", "arguments": {"question_ref": qref}},
+            "research_notes_reader": {"operation_id": "research_memory.research_notes.read", "arguments": {"source": "research_notes", "question_ref": qref}},
+        }
+        for qref in (focus_q, other_q)
+    ]
+    ov_reader._artifact = lambda q, c, req, cm: (
+        {
+            "stage": cm.stage,
+            "status": "accepted",
+            "source": {"content_ref": f"idea_content_{cm.commit_ref}"},
+            "content": {"kind": "IdeaSet", "candidates": [{"title": big_prose}], "notes": big_prose},
+        }
+        if cm.stage == "idea"
+        else None
+    )
+    ov_reader._writing_target_cards_by_cycle = lambda q: {
+        "cycle_focus_25": [{"target_ref": "target_latest_focus", "status": "committed", "runs": [{"metrics": {"acc": "0.9500"}}]}]
+    }
+
+    ctx = ov_reader._writing_context("quest_1", question_ref=focus_q)
+    # #6: skipped bundle is NOT listed in stages_accepted; continuation_readers carry callable per-Question offset!
+    first_dir = ctx["cycles"]["items"][0]
+    assert first_dir["status"] == "completed"
+    assert first_dir["current_stage"] == "reasoning"
+    assert "bundle" not in first_dir["stages_accepted"]
+    assert first_dir["stages_skipped"] == ["bundle"]
+    assert ctx["cycles"]["next_offset"] is None  # multi-Question -> no broken global offset!
+    assert len(ctx["cycles"]["continuation_readers"]) == 1
+    cont = ctx["cycles"]["continuation_readers"][0]
+    assert cont["question_ref"] == focus_q and cont["shown"] == 15 and cont["total"] == 25
+    assert cont["reader"]["arguments"]["offset"] == 15
+    # #5: Focus Question's latest Target raw metrics MUST survive despite 50 cycles of huge prose!
+    assert len(ctx["target_outcomes"]) == 1
+    assert ctx["target_outcomes"][0]["runs"][0]["metrics"]["acc"] == "0.9500"
+    assert len(json.dumps(ctx, ensure_ascii=False).encode("utf-8")) < 200 * 1024
+
+    # #8: Companion context strips runtime_binding_hash from managed_runs and sha256 from prior_conversations!
+    from meta_research.owners.human_collaboration import SQLiteHumanCollaboration
+
+    hc = SQLiteHumanCollaboration.__new__(SQLiteHumanCollaboration)
+    hc._resolve_companion_context_without_history = lambda scope, view=None: {
+        "schema_ref": "meta-research/companion-context/v1",
+        "scope_ref": scope,
+        "activity": {"managed_runs": [{"run_ref": "r1"}]},
+    }
+    hc._export_companion_histories = lambda scope: [
+        {"generation": 1, "path": "/tmp/hist-1.md", "sha256": "f" * 64}
+    ]
+    resolved_ctx = hc._resolve_companion_context("quest:q1")
+    assert "sha256" not in resolved_ctx["prior_conversations"][0]
+    assert "f" * 64 not in json.dumps(resolved_ctx)

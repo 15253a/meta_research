@@ -43,7 +43,7 @@ Idea、Plan、Bundle、Reasoning 的论证与判断沿阶段正式输出和 `Sta
 
 ### Target 过程中积累的资源
 
-Target 沿[正式工作交接](../target-execution/references/formal-work.md)提交产物、6 角色 `retained_artifacts` 及 `dataset_candidates`、`environment_candidates`、`literature_candidates`。正式接纳后由 Bundle（若 Bundle 不再运行则由 Reasoning）读回并按研究价值登记进 RG，同时读回核实；外部文献保留外部出版来源与阅读笔记绑定分离，不把外部论文算作本 Target 原创。
+Target 沿[正式工作交接](../target-execution/references/formal-work.md)提交产物、6 角色 `retained_artifacts` 及 `candidates`（`datasets[]`、`environments[]`、`literature[]`）。正式接纳后由 Bundle（若 Bundle 不再运行则由 Reasoning）读回并按研究价值登记进 RG，同时读回核实；外部文献保留外部出版来源与阅读笔记绑定分离，不把外部论文算作本 Target 原创。
 
 ## 交接与工作区收尾
 

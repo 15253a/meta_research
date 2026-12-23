@@ -415,79 +415,25 @@ class ResearchOverviewReader(AcceptedResearchReader):
         for cycle in all_history:
             cycle_counts[cycle.question_ref] += 1
 
-        # L1: All Questions of this Quest (5 fields) + bounded Cycle directory + exact Readers.
-        questions_l1 = self._writing_questions_l1(quest_ref, cycle_counts)
-        cycle_dir_items: list[dict[str, Any]] = []
-        ordinal_by_q: dict[str, int] = defaultdict(int)
-        for cycle in all_history:
-            ordinal_by_q[cycle.question_ref] += 1
-            cycle_dir_items.append({
-                "cycle_ref": cycle.cycle_ref,
-                "question_ref": cycle.question_ref,
-                "ordinal": ordinal_by_q[cycle.question_ref],
-                "status": getattr(cycle, "status", None),
-                "current_stage": getattr(cycle, "stage", None),
-                "stages_accepted": [commit.stage for commit in cycle.commits],
-                "reader": canonical_reader(
-                    "research_graph.question_history.read",
-                    {"question_ref": cycle.question_ref, "cycle_ref": cycle.cycle_ref},
-                ),
-            })
-        dir_limit = self._WRITING_CYCLE_DIRECTORY_LIMIT
-        cycles_directory = {
-            "total": len(cycle_dir_items),
-            "offset": 0,
-            "limit": dir_limit,
-            "next_offset": dir_limit if len(cycle_dir_items) > dir_limit else None,
-            "items": cycle_dir_items[:dir_limit],
-        }
+        # Batch-load authoritative cycle status & current stage from ae_cycles (single SQL).
+        cycle_meta: dict[str, tuple[str | None, str | None]] = {}
+        db = getattr(self._research_graph, "_database", None)
+        if db is not None and all_history:
+            with db.read() as connection:
+                has_ae_cycles = connection.execute(
+                    text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ae_cycles'")
+                ).first()
+                if has_ae_cycles is not None:
+                    for row in connection.execute(
+                        text("SELECT cycle_ref, status, stage FROM ae_cycles WHERE quest_ref = :quest"),
+                        {"quest": quest_ref},
+                    ).all():
+                        cycle_meta[str(row.cycle_ref)] = (
+                            str(row.status) if row.status is not None else None,
+                            str(row.stage) if row.stage is not None else None,
+                        )
 
-        # L2: Relevance-ordered multi-Question, multi-Cycle artifacts + Target raw metrics
-        # under one full-request UTF-8 byte budget (no 1-question / 2-cycle hard cap).
-        focus_cycles = [c for c in reversed(all_history) if question_ref is not None and c.question_ref == question_ref]
-        other_cycles = [c for c in reversed(all_history) if question_ref is None or c.question_ref != question_ref]
-        ordered_cycles = focus_cycles + other_cycles
-
-        remaining_l2_bytes = self._WRITING_L2_BUDGET_BYTES
-        artifacts: list[dict[str, Any]] = []
-        artifacts_omitted_count = 0
-        for cycle in ordered_cycles:
-            requests = {request.request_ref: request for request in cycle.requests}
-            commits = {commit.stage: commit for commit in cycle.commits}
-            for stage in ("reasoning", "bundle", "plan", "idea"):
-                commit = commits.get(stage)
-                if commit is None:
-                    continue
-                artifact = self._artifact(quest_ref, cycle, requests.get(commit.request_ref), commit)
-                if artifact is None:
-                    continue
-                projected = self._writing_artifact(
-                    artifact,
-                    commit,
-                    max_bytes=min(self._WRITING_ARTIFACT_CAP_BYTES, max(0, remaining_l2_bytes)),
-                )
-                projected["question_ref"] = cycle.question_ref
-                projected["cycle_ref"] = cycle.cycle_ref
-                entry_bytes = len(canonical_json(projected).encode("utf-8"))
-                if remaining_l2_bytes >= entry_bytes or not artifacts:
-                    artifacts.append(projected)
-                    remaining_l2_bytes = max(0, remaining_l2_bytes - entry_bytes)
-                else:
-                    artifacts_omitted_count += 1
-
-        targets_by_cycle = self._writing_target_cards_by_cycle(quest_ref)
-        all_target_cards: list[dict[str, Any]] = []
-        for cycle in ordered_cycles:
-            all_target_cards.extend(targets_by_cycle.get(cycle.cycle_ref, ()))
-        target_outcomes: list[dict[str, Any]] = []
-        for card in all_target_cards:
-            card_bytes = len(canonical_json(card).encode("utf-8"))
-            if remaining_l2_bytes >= card_bytes:
-                target_outcomes.append(card)
-                remaining_l2_bytes -= card_bytes
-            else:
-                break
-
+        # Resolve Goal & readers first so the unified whole-request budget accounts for L1 + Goal + directory!
         query_goal = getattr(self._research_graph, "query_current_quest_goal_revision", None)
         goal_binding = query_goal(quest_ref) if callable(query_goal) else None
         goal_doc = (
@@ -516,6 +462,181 @@ class ResearchOverviewReader(AcceptedResearchReader):
             "human_interaction": canonical_reader("human_interaction.read", {"entry_kind": "requests", "offset": 0, "limit": 20}),
             "research_notes": canonical_reader("research_memory.research_notes.read", {"source": "research_notes", "index_offset": 0}),
         }
+
+        # L1: All Questions of this Quest (5 fields, bounded within whole-request safety quota)
+        # + Cycle directory with real status/stage, completed vs skipped separation, and callable per-Question continuations.
+        all_questions_l1 = self._writing_questions_l1(quest_ref, cycle_counts)
+        total_budget_bytes = 180 * 1024
+        l1_questions_cap = 96 * 1024
+        questions_l1: list[dict[str, Any]] = []
+        questions_truncated = False
+        if all_questions_l1:
+            ordered_q = (
+                [q for q in all_questions_l1 if q["question_ref"] == question_ref]
+                + [q for q in all_questions_l1 if q["question_ref"] != question_ref]
+            )
+            used_q_bytes = 0
+            for q_item in ordered_q:
+                q_bytes = len(canonical_json(q_item).encode("utf-8"))
+                if not questions_l1 or used_q_bytes + q_bytes <= l1_questions_cap:
+                    questions_l1.append(q_item)
+                    used_q_bytes += q_bytes
+                else:
+                    compact_q = {
+                        "question_ref": q_item["question_ref"],
+                        "status": q_item["status"],
+                        "title": q_item["title"][:200],
+                        "objective": q_item["objective"][:200],
+                        "completion_criteria": q_item["completion_criteria"][:200],
+                        "background": "",
+                        "scope_and_constraints": "",
+                        "cycle_count": q_item["cycle_count"],
+                        "truncated": True,
+                        "history_reader": q_item["history_reader"],
+                        "research_notes_reader": q_item["research_notes_reader"],
+                    }
+                    cq_bytes = len(canonical_json(compact_q).encode("utf-8"))
+                    if used_q_bytes + cq_bytes <= l1_questions_cap:
+                        questions_l1.append(compact_q)
+                        used_q_bytes += cq_bytes
+                    questions_truncated = True
+
+        cycle_dir_items: list[dict[str, Any]] = []
+        ordinal_by_q: dict[str, int] = defaultdict(int)
+        for cycle in all_history:
+            ordinal_by_q[cycle.question_ref] += 1
+            meta_status, meta_stage = cycle_meta.get(
+                cycle.cycle_ref,
+                (getattr(cycle, "status", None), getattr(cycle, "stage", None)),
+            )
+            stages_accepted = [
+                commit.stage
+                for commit in cycle.commits
+                if getattr(commit, "disposition", None) != "skipped"
+            ]
+            stages_skipped = [
+                commit.stage
+                for commit in cycle.commits
+                if getattr(commit, "disposition", None) == "skipped"
+            ]
+            cycle_dir_items.append({
+                "cycle_ref": cycle.cycle_ref,
+                "question_ref": cycle.question_ref,
+                "ordinal": ordinal_by_q[cycle.question_ref],
+                "status": meta_status,
+                "current_stage": meta_stage,
+                "stages_accepted": stages_accepted,
+                **({"stages_skipped": stages_skipped} if stages_skipped else {}),
+                "reader": canonical_reader(
+                    "research_graph.question_history.read",
+                    {"question_ref": cycle.question_ref, "cycle_ref": cycle.cycle_ref},
+                ),
+            })
+        dir_limit = self._WRITING_CYCLE_DIRECTORY_LIMIT
+        shown_dir_items = cycle_dir_items[:dir_limit]
+        shown_by_q: dict[str, int] = defaultdict(int)
+        for item in shown_dir_items:
+            shown_by_q[str(item["question_ref"])] += 1
+        continuation_readers: list[dict[str, Any]] = []
+        for q_ref_key, q_total in cycle_counts.items():
+            q_shown = shown_by_q.get(q_ref_key, 0)
+            if q_shown < q_total:
+                continuation_readers.append({
+                    "question_ref": q_ref_key,
+                    "shown": q_shown,
+                    "total": q_total,
+                    "reader": canonical_reader(
+                        "research_graph.question_history.read",
+                        {"question_ref": q_ref_key, "section": "cycles", "offset": q_shown, "limit": 20},
+                    ),
+                })
+        single_q_next_offset = (
+            continuation_readers[0]["shown"]
+            if len(cycle_counts) == 1 and len(continuation_readers) == 1
+            else None
+        )
+        cycles_directory = {
+            "total": len(cycle_dir_items),
+            "offset": 0,
+            "limit": dir_limit,
+            "next_offset": single_q_next_offset,
+            "continuation_readers": continuation_readers,
+            "items": shown_dir_items,
+        }
+
+        instruction = (
+            "L1 列出本 Quest 全部 Question 五字段与 Cycle 目录，L2 在全请求总字节预算内按相关性联合装载 "
+            "Idea/Plan/Bundle/Target 原始指标/Reasoning 六字段，L3 经 reader（含 research_memory.research_notes.read）按需下钻。"
+            "scientific_fields 是原文完整字段，deferred_fields 或被预算省略项尚未展开，成稿前沿 reader 读取所需内容，"
+            "不能把未展开解释为没有反证或限制。保持实际结论、数值尾零与适用范围；未完成日志不当作已完成结果。"
+        )
+        base_envelope_bytes = len(
+            canonical_json({
+                "quest_ref": quest_ref,
+                "question_ref": question_ref,
+                "basis_observed_at": basis_observed_at,
+                "goal": goal_doc.get("goal"),
+                "completion_criteria": goal_doc.get("completion_criteria"),
+                "background": goal_background,
+                "goal_revision_ref": goal_revision_ref,
+                "questions": questions_l1,
+                "cycles": cycles_directory,
+                "readers": readers,
+                "instruction": instruction,
+            }).encode("utf-8")
+        )
+
+        # L2: Unified whole-request budget; interleave stage prose AND Target outcome cards
+        # per Cycle (focus Question latest-first, Reasoning + Target metrics prioritized over older prose).
+        focus_cycles = [c for c in reversed(all_history) if question_ref is not None and c.question_ref == question_ref]
+        other_cycles = [c for c in reversed(all_history) if question_ref is None or c.question_ref != question_ref]
+        ordered_cycles = focus_cycles + other_cycles
+        targets_by_cycle = self._writing_target_cards_by_cycle(quest_ref)
+        all_target_cards_count = sum(len(targets_by_cycle.get(c.cycle_ref, ())) for c in ordered_cycles)
+
+        remaining_l2_bytes = min(
+            self._WRITING_L2_BUDGET_BYTES,
+            max(0, total_budget_bytes - base_envelope_bytes),
+        )
+        artifacts: list[dict[str, Any]] = []
+        artifacts_omitted_count = 0
+        target_outcomes: list[dict[str, Any]] = []
+
+        def _append_stage_artifact(cycle, stage: str, requests: dict, commits: dict) -> None:
+            nonlocal remaining_l2_bytes, artifacts_omitted_count
+            commit = commits.get(stage)
+            if commit is None:
+                return
+            artifact = self._artifact(quest_ref, cycle, requests.get(commit.request_ref), commit)
+            if artifact is None:
+                return
+            projected = self._writing_artifact(
+                artifact,
+                commit,
+                max_bytes=min(self._WRITING_ARTIFACT_CAP_BYTES, max(0, remaining_l2_bytes)),
+            )
+            projected["question_ref"] = cycle.question_ref
+            projected["cycle_ref"] = cycle.cycle_ref
+            entry_bytes = len(canonical_json(projected).encode("utf-8"))
+            if remaining_l2_bytes >= entry_bytes or (not artifacts and remaining_l2_bytes > 0):
+                artifacts.append(projected)
+                remaining_l2_bytes = max(0, remaining_l2_bytes - entry_bytes)
+            else:
+                artifacts_omitted_count += 1
+
+        for cycle in ordered_cycles:
+            requests = {request.request_ref: request for request in cycle.requests}
+            commits = {commit.stage: commit for commit in cycle.commits}
+            # Prioritize this cycle's Reasoning judgment & Target raw metrics before Plan/Idea/Bundle prose!
+            _append_stage_artifact(cycle, "reasoning", requests, commits)
+            for card in targets_by_cycle.get(cycle.cycle_ref, ()):
+                card_bytes = len(canonical_json(card).encode("utf-8"))
+                if remaining_l2_bytes >= card_bytes:
+                    target_outcomes.append(card)
+                    remaining_l2_bytes -= card_bytes
+            for stage in ("bundle", "plan", "idea"):
+                _append_stage_artifact(cycle, stage, requests, commits)
+
         return {
             "quest_ref": quest_ref,
             "question_ref": question_ref,
@@ -525,24 +646,21 @@ class ResearchOverviewReader(AcceptedResearchReader):
             "background": goal_background,
             "goal_revision_ref": goal_revision_ref,
             "questions": questions_l1,
+            "questions_total": len(all_questions_l1),
+            "questions_truncated": questions_truncated,
             "cycles": cycles_directory,
             "readers": readers,
             "scientific_artifacts": artifacts,
             "scientific_artifacts_omitted_count": artifacts_omitted_count,
             "target_outcomes": target_outcomes,
-            "target_outcomes_total": len(all_target_cards),
-            "target_outcomes_truncated": len(target_outcomes) < len(all_target_cards),
+            "target_outcomes_total": all_target_cards_count,
+            "target_outcomes_truncated": len(target_outcomes) < all_target_cards_count,
             "availability": (
                 "accepted_scientific_content"
                 if any(artifact["status"] == "accepted" for artifact in artifacts) or bool(target_outcomes)
                 else "no_accepted_scientific_result"
             ),
-            "instruction": (
-                "L1 列出本 Quest 全部 Question 五字段与 Cycle 目录，L2 在总字节预算内按相关性装载 "
-                "Idea/Plan/Bundle/Target 原始指标/Reasoning 六字段，L3 经 reader（含 research_memory.research_notes.read）按需下钻。"
-                "scientific_fields 是原文完整字段，deferred_fields 或被预算省略项尚未展开，成稿前沿 reader 读取所需内容，"
-                "不能把未展开解释为没有反证或限制。保持实际结论、数值尾零与适用范围；未完成日志不当作已完成结果。"
-            ),
+            "instruction": instruction,
         }
 
     @staticmethod
@@ -565,7 +683,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
         }
         result["reader"] = canonical_reader("research_memory.content.read", reader_args)
         fields = {
-            "idea": ("kind", "candidates", "recommendation", "reason", "evidence_refs"),
+            "idea": ("kind", "candidates", "recommendation", "no_viable", "notes"),
             "plan": ("bundle_disposition", "rationale", "obligations", "work_briefs", "gap_set"),
             "bundle": (
                 "formal_plan_ref",

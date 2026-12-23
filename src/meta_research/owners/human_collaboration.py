@@ -2679,9 +2679,12 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             "activity": {
                 "foreground": foreground,
                 "research_targets": research_targets,
-                "managed_runs": list(
-                    self._agent_runtime.query_managed_runs(quest_ref)[:20]
-                ),
+                "managed_runs": [
+                    {k: v for k, v in run.items() if k != "runtime_binding_hash"}
+                    if isinstance(run, dict)
+                    else run
+                    for run in self._agent_runtime.query_managed_runs(quest_ref)[:20]
+                ],
             },
         }
 
@@ -2689,7 +2692,12 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         self, scope_ref: str, view_context: dict[str, object] | None = None,
     ) -> dict[str, object]:
         context = self._resolve_companion_context_without_history(scope_ref, view_context)
-        history = self._export_companion_histories(scope_ref)
+        history = [
+            {k: v for k, v in item.items() if k != "sha256"}
+            if isinstance(item, dict)
+            else item
+            for item in self._export_companion_histories(scope_ref)
+        ]
         return context if not history else {**context, "prior_conversations": history}
 
     def _export_companion_histories(self, scope_ref: str) -> list[dict[str, object]]:
