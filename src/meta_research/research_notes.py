@@ -295,7 +295,7 @@ def query_target_input_research_notes(database, memory, *, quest_ref, target_ref
             {"quest": quest_ref, "targets": json.dumps(sources),
              "versions": json.dumps(list(input_version_refs)), "version": version_ref,
              "offset": 0 if version_ref is not None else offset}).all()
-    if version_ref is not None and len(rows) != 1:
+    if version_ref is not None and not rows:
         raise OwnerConflict("research_note_source_unbound")
     notes = []
     for row in rows[:12]:
@@ -303,6 +303,8 @@ def query_target_input_research_notes(database, memory, *, quest_ref, target_ref
         if len(exact) != 1:
             raise OwnerConflict("research_note_source_invalid")
         notes.append(exact[0])
+        if version_ref is not None:
+            break
     if version_ref is not None:
         return {"reference": notes[0], "body": read_note_body(memory, notes[0])}
     return {"summary_only": True, "offset": offset, "limit": 12,

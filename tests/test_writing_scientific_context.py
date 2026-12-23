@@ -70,7 +70,9 @@ def test_large_accepted_plan_queues_writing_and_exact_reader_keeps_full_document
             "large-plan-writing", writing_request={"requirements": "Write an outline.", "task_scope": "outline"})
         assert turn["assistant_status"] == "queued"
         task, _ = json.JSONDecoder().raw_decode(turn["message"].split("写作任务（普通助手会话）：\n", 1)[1])
-        artifact = task["scientific_context"]["scientific_artifacts"][0]
+        artifact = next(
+            item for item in task["scientific_context"]["scientific_artifacts"] if item["stage"] == "plan"
+        )
         basis = task["scientific_context"]
         assert task["materials"] == []  # Manual selection is optional.
         assert datetime.fromisoformat(basis["basis_observed_at"]).utcoffset() == timezone.utc.utcoffset(None)
@@ -162,4 +164,4 @@ def test_large_protocol_valid_bundle_does_not_inline_execution_provenance():
     assert len(message) < 256 * 1024
     assert "provenance" not in message
     assert artifact["scientific_fields"]["metric_result_refs"] == ["metric"]
-    assert artifact["reader"]["arguments"] == {"source_ref": "bundle-commit", "version_ref": "a" * 64}
+    assert artifact["reader"]["arguments"] == {"source_ref": "bundle-commit"}

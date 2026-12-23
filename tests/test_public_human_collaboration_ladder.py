@@ -744,16 +744,14 @@ def test_companion_binds_an_exact_current_question_view_context_into_the_agent_t
         assert current_context["scope_ref"] == scope_ref
         assert current_context["context_kind"] == "question"
         assert current_context["quest_ref"] == question.quest_ref
-        assert current_context["view_context"] == view_context
+        assert current_context["view_context"] == {
+            k: v for k, v in view_context.items() if k != "content_hash"
+        }
         assert current_context["question"] == {
             "question_ref": question.question_ref,
             "quest_ref": question.quest_ref,
-            "parent_question_ref": None,
             "content_ref": question.content_ref,
-            "content_hash": question.content_hash,
             "schema_ref": question.schema_ref,
-            "question_receipt_ref": question.receipt.receipt_ref,
-            "content_receipt_ref": question.content_receipt.receipt_ref,
             "lifecycle_status": "active",
             "lifecycle_revision": lifecycle["revision"],
             "title": "A bounded question",
@@ -985,7 +983,9 @@ def test_companion_question_view_context_survives_restart_before_drafting(
 
         assert restarted.owners.human_collaboration.process_drafting_once()
         [request] = restarted_provider.intent_requests
-        assert request.draft["current_context"]["view_context"] == view_context
+        assert request.draft["current_context"]["view_context"] == {
+            k: v for k, v in view_context.items() if k != "content_hash"
+        }
         [completed] = restarted.owners.human_collaboration.query_companion(
             scope_ref
         )["turns"]

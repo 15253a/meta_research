@@ -8,6 +8,12 @@ from threading import Thread
 import pytest
 
 from meta_research.companion_writing import WritingRequest, writing_message
+from meta_research.errors import (
+    ContractViolation,
+    DomainRejected,
+    InfrastructureFailure,
+    ProtocolViolation,
+)
 from meta_research.writing_content import generate
 
 
@@ -131,46 +137,58 @@ def test_existing_explicit_http_endpoint_contract_is_preserved(tmp_path, kind):
     assert calls == [url]
 
 
-@pytest.mark.parametrize("status, reason", [(401, "authentication_failed"),
-    (403, "authorization_denied"), (429, "rate_limited"), (503, "service_unavailable"),
-    (408, "timeout"), (504, "timeout"), (302, "endpoint_redirect_rejected")])
-def test_task_http_failure_is_distinguishable_safe_and_not_retried(tmp_path, status, reason):
+@pytest.mark.parametrize("status, reason, expected_cls, expected_code", [
+    (401, "authentication_failed", InfrastructureFailure, "provider.failed"),
+    (403, "authorization_denied", InfrastructureFailure, "provider.failed"),
+    (429, "rate_limited", InfrastructureFailure, "resource.exhausted"),
+    (503, "service_unavailable", InfrastructureFailure, "provider.failed"),
+    (408, "timeout", InfrastructureFailure, "provider.failed"),
+    (504, "timeout", InfrastructureFailure, "provider.failed"),
+    (302, "endpoint_redirect_rejected", ProtocolViolation, "protocol.invalid"),
+])
+def test_task_http_failure_is_distinguishable_safe_and_not_retried(tmp_path, status, reason, expected_cls, expected_code):
     with observed_endpoint(b"private-test-key private-evidence", status=status) as (url, calls):
-        with pytest.raises(ValueError, match="content_model_call_failed") as caught:
+        with pytest.raises(expected_cls) as caught:
             generate(task_selection(url), {"messages": [{"role": "user", "content": "private-evidence"}]},
                 environment=restricted_environment(tmp_path, url))
     assert len(calls) == 1
-    details = caught.value.details
-    assert details["reason_code"] == reason
-    assert details["http_status"] == status
-    assert details["correction"]
-    assert "private-test-key" not in str(caught.value) + json.dumps(details)
-    assert "private-evidence" not in str(caught.value) + json.dumps(details)
+    err = caught.value
+    assert err.code == expected_code
+    assert err.http_status == status
+    assert reason in (err.message or "")
+    assert "private-test-key" not in str(err) + (err.message or "")
+    assert "private-evidence" not in str(err) + (err.message or "")
 
 
-@pytest.mark.parametrize("protocol, response", [
-    ("openai_chat_completions", b"not-json private-test-key"),
-    ("openai_chat_completions", {"choices": []}),
-    ("openai_chat_completions", {"choices": [{"finish_reason": "length", "message": {"content": "Truncated evidence"}}]}),
-    ("openai_chat_completions", {"choices": [{"message": {"content": "Refused", "refusal": "private-evidence"}}]}),
-    ("openai_responses", {"status": "incomplete", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Partial"}]}]}),
-    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "private-evidence"}]}]}),
-    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": " "}]}]}),
-    ("anthropic_messages", {"stop_reason": "max_tokens", "content": [{"type": "text", "text": "Partial"}]}),
-    ("anthropic_messages", {"stop_reason": "end_turn", "content": [{"type": "tool_use", "name": "unrequested-tool"}]}),
-    ("anthropic_messages", {"stop_reason": "end_turn", "content": []}),
-    ("anthropic_messages", {"stop_reason": "end_turn", "content": [None]}),
+@pytest.mark.parametrize("protocol, response, expected_cls, expected_reason", [
+    ("openai_chat_completions", b"not-json private-test-key", InfrastructureFailure, "incomplete_response"),
+    ("openai_chat_completions", {"choices": []}, ProtocolViolation, "invalid_response"),
+    ("openai_chat_completions", {"choices": [{"finish_reason": "length", "message": {"content": "Truncated evidence"}}]}, ProtocolViolation, "output_truncated"),
+    ("openai_chat_completions", {"choices": [{"message": {"content": "Refused", "refusal": "private-evidence"}}]}, ProtocolViolation, "invalid_response"),
+    ("openai_responses", {"status": "incomplete", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Partial"}]}]}, ProtocolViolation, "invalid_response"),
+    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "private-evidence"}]}]}, ProtocolViolation, "invalid_response"),
+    ("openai_responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": " "}]}]}, ProtocolViolation, "invalid_response"),
+    ("anthropic_messages", {"stop_reason": "max_tokens", "content": [{"type": "text", "text": "Partial"}]}, ProtocolViolation, "output_truncated"),
+    ("anthropic_messages", {"stop_reason": "end_turn", "content": [{"type": "tool_use", "name": "unrequested-tool"}]}, ProtocolViolation, "invalid_response"),
+    ("anthropic_messages", {"stop_reason": "end_turn", "content": []}, ProtocolViolation, "invalid_response"),
+    ("anthropic_messages", {"stop_reason": "end_turn", "content": [None]}, ProtocolViolation, "invalid_response"),
 ])
-def test_task_refusal_partial_and_bad_protocol_response_never_becomes_delivered_text(tmp_path, protocol, response):
+def test_task_refusal_partial_and_bad_protocol_response_never_becomes_delivered_text(tmp_path, protocol, response, expected_cls, expected_reason):
     with observed_endpoint(response) as (url, calls):
-        with pytest.raises(ValueError, match="content_model_call_failed") as caught:
+        with pytest.raises(expected_cls) as caught:
             generate(task_selection(url, protocol), {"messages": [{"role": "user", "content": "private-evidence"}]},
                 environment=restricted_environment(tmp_path, url))
     assert len(calls) == 1
-    assert caught.value.details["reason_code"] == "invalid_response"
-    assert caught.value.details["category"] == "tool_contract"
-    assert "private-test-key" not in json.dumps(caught.value.details)
-    assert "private-evidence" not in json.dumps(caught.value.details)
+    err = caught.value
+    assert expected_reason in (err.message or "")
+    if expected_reason == "output_truncated":
+        assert err.detail_kind == "output_truncated"
+    elif expected_reason == "incomplete_response":
+        assert err.effect_status == "unknown"
+    assert "private-test-key" not in (err.message or "")
+    assert "private-evidence" not in (err.message or "")
+    assert "Truncated evidence" not in (err.message or "")
+    assert "Partial" not in (err.message or "")
 
 
 @pytest.mark.parametrize("changed", [{"endpoint": "https://unselected.example/write"},
@@ -179,10 +197,12 @@ def test_restricted_credential_cannot_leave_its_exact_destination_model_or_quest
     with observed_endpoint({}) as (url, calls):
         selection = task_selection(url)
         selection.update({key: value for key, value in changed.items() if key != "quest_ref"})
-        with pytest.raises(ValueError, match="content_model_credential_scope_denied"):
+        with pytest.raises(DomainRejected) as caught:
             generate(selection, {"messages": [{"role": "user", "content": "selected evidence"}]},
                 environment=restricted_environment(tmp_path, url, models=["chosen"], quest_refs=["quest-one"]),
                 quest_ref=changed.get("quest_ref", "quest-one"))
+        assert caught.value.code == "access.denied"
+        assert "credential_scope_denied" in (caught.value.message or "")
     assert calls == []
 
 
@@ -197,8 +217,11 @@ def test_missing_task_credential_fails_before_call_and_keeps_selection(tmp_path,
             selection["api_key_ref"] = "not-configured"
         else:
             env.pop("WRITER_KEY")
-        with pytest.raises(ValueError, match="content_model_credential_unavailable"):
+        with pytest.raises(InfrastructureFailure) as caught:
             generate(selection, {"messages": [{"role": "user", "content": "selected evidence"}]}, environment=env)
+        assert caught.value.code == "provider.failed"
+        assert caught.value.detail_kind == "auth_failed"
+        assert "credential_unavailable" in (caught.value.message or "")
     assert calls == []
     assert selection["model"] == "chosen"
 
@@ -270,7 +293,8 @@ def test_http_task_selection_private_credential_and_actual_mcp_survive_restart_a
                         model={**{key: value for key, value in chosen.items() if value is not None}, "model": "unselected-model"},
                     messages=[{"role": "user", "content": "Only selected evidence."}])
                 assert mismatch.get("isError")
-                assert "content_model_selection_mismatch" in str(mismatch)
+                assert mismatch["structuredContent"]["code"] == "precondition.failed"
+                assert "selection_mismatch" in mismatch["structuredContent"]["message"]
                 result = _accepted(_call(self.runtime, channel, "assistant.content.generate",
                     messages=[{"role": "user", "content": "Only selected evidence."}]))
                 self.observations.append(result)

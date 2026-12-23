@@ -84,6 +84,7 @@ _HARD_COMMAND_KINDS = {
     "research_control",
 }
 _MAX_PENDING_COMPANION_TURNS = 64
+COMPANION_CONTEXT_MAX_BYTES = 256 * 1024
 
 
 class ExternalRootTaskScopeOwner(Protocol):
@@ -277,6 +278,7 @@ class SQLiteHumanCollaborationLadder:
         | None = None,
         runtime_protection: RuntimeProtection | None = None,
         agent_runtime: ExternalRootTaskScopeOwner | None = None,
+        rg_overview_builder: Callable[..., dict[str, object]] | None = None,
     ) -> None:
         self._database = database
         self._feed = feed
@@ -285,6 +287,7 @@ class SQLiteHumanCollaborationLadder:
         self._control_preview_resolver = control_preview_resolver
         self._runtime_protection = runtime_protection
         self._agent_runtime = agent_runtime
+        self._rg_overview_builder = rg_overview_builder
         with self._database.write() as connection:
             recovered = connection.execute(
                 text(
@@ -512,7 +515,11 @@ class SQLiteHumanCollaborationLadder:
                 )
             resolved = self._context_resolver(scope_ref, view_context)
             _reject_secret_content(
-                _document(resolved, "companion_context_invalid")
+                _document(
+                    resolved,
+                    "companion_context_invalid",
+                    max_bytes=COMPANION_CONTEXT_MAX_BYTES,
+                )
             )
         display_message = message if writing_request is not None else None
         if writing_request is not None:
@@ -751,7 +758,11 @@ class SQLiteHumanCollaborationLadder:
                 }
             else:
                 context = self._context_resolver(row.scope_ref, view_context)
-            context = _document(context, "companion_context_invalid")
+            context = _document(
+                context,
+                "companion_context_invalid",
+                max_bytes=COMPANION_CONTEXT_MAX_BYTES,
+            )
             _reject_secret_content(context)
             quest_ref = context.get("quest_ref")
             runtime_binding = getattr(
@@ -799,6 +810,41 @@ class SQLiteHumanCollaborationLadder:
                     provider_job_ref = _companion_continuation_job_ref(
                         str(row.interaction_ref), control_revision
                     )
+            native_ref = row.native_session_ref or row.generation_native_session_ref
+            with self._database.read() as connection:
+                has_completed_in_gen = (
+                    connection.execute(
+                        text(
+                            "SELECT 1 FROM hc_companion_turns "
+                            "WHERE session_ref = :session_ref "
+                            "AND native_session_generation = :generation "
+                            "AND assistant_status = 'completed' LIMIT 1"
+                        ),
+                        {
+                            "session_ref": row.session_ref,
+                            "generation": int(row.native_session_generation),
+                        },
+                    ).first()
+                    is not None
+                )
+            is_initial_turn = (native_ref is None) or (not has_completed_in_gen)
+            rg_overview: dict[str, object] | None = None
+            if (
+                is_initial_turn
+                and isinstance(quest_ref, str)
+                and quest_ref
+                and self._rg_overview_builder is not None
+            ):
+                cur_q = context.get("current_question")
+                cur_q_ref = (
+                    cur_q.get("question_ref")
+                    if isinstance(cur_q, dict) and isinstance(cur_q.get("question_ref"), str)
+                    else None
+                )
+                rg_overview = self._rg_overview_builder(
+                    quest_ref=quest_ref,
+                    current_question_ref=cur_q_ref,
+                )
             draft = {
                 "interaction_kind": "conversation",
                 "scope_ref": row.scope_ref,
@@ -813,12 +859,14 @@ class SQLiteHumanCollaborationLadder:
                 draft_hash=canonical_hash(draft),
                 draft=draft,
                 message=row.message,
-                native_session_ref=row.native_session_ref or row.generation_native_session_ref,
+                native_session_ref=native_ref,
                 job_ref=provider_job_ref,
                 root_runtime_scope=root_runtime_scope,
                 creation_context_kind="companion_conversation",
                 creation_context_ref=str(row.scope_ref),
                 root_session_ref=str(row.session_ref),
+                rg_overview=rg_overview,
+                is_initial_generation_turn=is_initial_turn,
             )
             result = self._drafting_provider.reply(request)
             reply = _text(
@@ -3621,12 +3669,14 @@ def _text(value: object, code: str, maximum: int) -> str:
     return value.strip()
 
 
-def _document(value: object, code: str) -> dict[str, object]:
+def _document(
+    value: object, code: str, *, max_bytes: int = 64 * 1024
+) -> dict[str, object]:
     if not isinstance(value, dict) or not value:
         raise OwnerConflict(code)
     try:
         encoded = canonical_json(value)
-        if len(encoded.encode("utf-8")) > 64 * 1024:
+        if len(encoded.encode("utf-8")) > max_bytes:
             raise ValueError("too large")
         return cast(dict[str, object], json.loads(encoded))
     except (TypeError, ValueError) as error:

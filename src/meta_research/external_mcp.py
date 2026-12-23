@@ -20,6 +20,9 @@ from jsonschema import Draft202012Validator, ValidationError, SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from meta_research.billable_call_ledger import (
+    ExternalBillableCallLedger as _ExternalBillableCallLedger,
+)
 from meta_research.external_mcp_client import ExternalMcpClient, ExternalMcpClientError
 from meta_research.error_contract import (
     EffectStatus,
@@ -434,125 +437,6 @@ class _ExternalGrant:
     scope_ref: str | None = None
 
 
-class _ExternalBillableCallLedger:
-    """Minimal durable pre-send ledger preventing blind re-dispatch of unresolved billable calls.
-
-    Persists ``{call_ref, scope_ref, request_hash, state}`` before invoking an upstream
-    external MCP tool. Only ``in_flight`` and ``unknown`` rows block blind re-dispatch across
-    retries or process restarts; ``completed``, ``completed_error``, and ``not_sent`` rows do not block fresh calls.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._path = Path(path)
-        self._lock = threading.Lock()
-        self._ensure_schema()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._path), timeout=5.0, isolation_level=None)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.execute("PRAGMA busy_timeout=5000")
-        except BaseException:
-            conn.close()
-            raise
-        return conn
-
-    def _ensure_schema(self) -> None:
-        with self._lock:
-            self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            conn = self._connect()
-            try:
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS external_billable_calls ("
-                    "call_ref TEXT PRIMARY KEY, "
-                    "scope_ref TEXT NOT NULL, "
-                    "service_id TEXT NOT NULL, "
-                    "tool_name TEXT NOT NULL, "
-                    "request_hash TEXT NOT NULL, "
-                    "state TEXT NOT NULL CHECK (state IN ('in_flight', 'completed', 'completed_error', 'unknown', 'not_sent')), "
-                    "created_at REAL NOT NULL, "
-                    "updated_at REAL NOT NULL)"
-                )
-                conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_external_billable_unresolved "
-                    "ON external_billable_calls(scope_ref, service_id, tool_name, request_hash) "
-                    "WHERE state IN ('in_flight', 'unknown')"
-                )
-            finally:
-                conn.close()
-
-    def begin_call(
-        self,
-        *,
-        scope_ref: str,
-        service_id: str,
-        tool_name: str,
-        request_hash: str,
-    ) -> tuple[bool, str]:
-        """Atomically reserve an in-flight call record before sending to upstream.
-
-        Returns ``(True, call_ref)`` if newly reserved and safe to send, or
-        ``(False, existing_call_ref)`` if an earlier unresolved (``in_flight`` or
-        ``unknown``) billable call already exists for this scope & request.
-        """
-        now = time.time()
-        call_ref = "extcall_" + secrets.token_hex(12)
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                existing = conn.execute(
-                    "SELECT call_ref FROM external_billable_calls "
-                    "WHERE scope_ref = ? AND service_id = ? AND tool_name = ? "
-                    "AND request_hash = ? AND state IN ('in_flight', 'unknown') "
-                    "LIMIT 1",
-                    (scope_ref, service_id, tool_name, request_hash),
-                ).fetchone()
-                if existing is not None:
-                    conn.execute("ROLLBACK")
-                    return False, str(existing[0])
-                conn.execute(
-                    "INSERT INTO external_billable_calls "
-                    "(call_ref, scope_ref, service_id, tool_name, request_hash, state, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'in_flight', ?, ?)",
-                    (call_ref, scope_ref, service_id, tool_name, request_hash, now, now),
-                )
-                conn.execute("COMMIT")
-                return True, call_ref
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
-            finally:
-                conn.close()
-
-    def finish_call(self, call_ref: str, state: str) -> None:
-        if state not in {"completed", "completed_error", "unknown", "not_sent"}:
-            raise ValueError(f"invalid_billable_call_state:{state}")
-        now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE external_billable_calls SET state = ?, updated_at = ? "
-                    "WHERE call_ref = ?",
-                    (state, now, call_ref),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
-            finally:
-                conn.close()
-
-
 def parse_connection(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ExternalMcpError("external_mcp_connection_invalid")
@@ -732,6 +616,10 @@ class ExternalMcpRuntime:
         self._grants: dict[str, _ExternalGrant] = {}
         self._endpoint: str | None = None
         self._scope_authority = None
+
+    @property
+    def billable_ledger(self) -> _ExternalBillableCallLedger:
+        return self._billable_ledger
 
     def configure_endpoint(self, base_url: str) -> None:
         self._endpoint = base_url.rstrip("/") + "/mcp/external"

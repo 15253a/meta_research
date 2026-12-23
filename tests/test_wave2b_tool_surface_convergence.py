@@ -1063,7 +1063,7 @@ def test_6_live_production_gateway_role_counts_owner_checks_and_companion_all_co
                     assert "research_graph.question_relations.read" not in ids
                     assert "research_memory.assets.page" in ids
                     assert "research_memory.stage_context.read" not in ids
-                    assert "research_memory.research_notes.read" not in ids
+                    assert "research_memory.research_notes.read" in ids
                     all_items = []
                     all_off = 0
                     while True:

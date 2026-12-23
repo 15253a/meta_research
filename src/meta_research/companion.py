@@ -21,7 +21,12 @@ from meta_research.idea_skill import (
     _read_operation_invocation,
     _file_sha256,
 )
-from meta_research.owners.common import OwnerConflict, canonical_hash
+from meta_research.owners.common import (
+    OwnerConflict,
+    canonical_hash,
+    deterministic_short_ref,
+)
+from meta_research.system_prompt import read_output_language
 from meta_research.provider_supervisor import (
     ProviderSupervisorError,
     read_transport_key_for_operation,
@@ -111,7 +116,13 @@ class CodexCompanionAdapter(
     """
 
     _root_agent_kind = "companion"
-    _reconciliation_operation_names = ("companion-turn", "proposal-fork", "initialization-understanding", "first-question-synthesis")
+    _reconciliation_operation_names = (
+        "companion-turn",
+        "companion-turn-repair",
+        "proposal-fork",
+        "initialization-understanding",
+        "first-question-synthesis",
+    )
 
     def __init__(
         self,
@@ -649,7 +660,7 @@ class CodexCompanionAdapter(
             return "companion_proposal_fork_result_invalid"
         if operation_name == "initialization-understanding":
             return "companion_initialization_understanding_invalid"
-        if operation_name == "companion-turn":
+        if operation_name in {"companion-turn", "companion-turn-repair"}:
             return "companion_turn_result_invalid"
         raise IdeaSkillUnavailable("codex_operation_spool_invalid")
 
@@ -674,43 +685,45 @@ class CodexCompanionAdapter(
 
     def observe_reply(self, job_ref: str) -> str:
         """Read only this job's verified Companion turn spool, never other turns."""
-        directory = (
+        job_root = (
             self._workspace
             / "provider-operations"
             / canonical_hash({"job_ref": job_ref})
-            / "companion-turn"
         )
-        try:
-            with (directory / "invocation.json").open("rb") as stream:
-                encoded = stream.read(64 * 1024 + 1)
-            if len(encoded) > 64 * 1024:
-                return ""
-            envelope = json.loads(encoded)
-            invocation = (
-                envelope.get("payload") if isinstance(envelope, dict) else None
-            )
-            if (
-                not isinstance(invocation, dict)
-                or invocation.get("job_ref") != job_ref
-                or invocation.get("operation_name") != "companion-turn"
+        for op_name in ("companion-turn-repair", "companion-turn"):
+            directory = job_root / op_name
+            try:
+                with (directory / "invocation.json").open("rb") as stream:
+                    encoded = stream.read(64 * 1024 + 1)
+                if len(encoded) > 64 * 1024:
+                    continue
+                envelope = json.loads(encoded)
+                invocation = (
+                    envelope.get("payload") if isinstance(envelope, dict) else None
+                )
+                if (
+                    not isinstance(invocation, dict)
+                    or invocation.get("job_ref") != job_ref
+                    or invocation.get("operation_name") != op_name
+                ):
+                    continue
+                _key_path, key = read_transport_key_for_operation(directory)
+                _read_operation_invocation(
+                    directory / "invocation.json",
+                    key=key,
+                    expected_base={
+                        name: value
+                        for name, value in invocation.items()
+                        if name != "transport_mode"
+                    },
+                )
+            except (
+                OSError, ValueError, TypeError, IdeaSkillUnavailable,
+                ProviderSupervisorError,
             ):
-                return ""
-            _key_path, key = read_transport_key_for_operation(directory)
-            _read_operation_invocation(
-                directory / "invocation.json",
-                key=key,
-                expected_base={
-                    name: value
-                    for name, value in invocation.items()
-                    if name != "transport_mode"
-                },
-            )
-        except (
-            OSError, ValueError, TypeError, IdeaSkillUnavailable,
-            ProviderSupervisorError,
-        ):
-            return ""
-        return read_chat_reply(directory / "stdout.jsonl")
+                continue
+            return read_chat_reply(directory / "stdout.jsonl")
+        return ""
 
     def understand_initialization(self, request: InitializationUnderstandingRequest) -> InitializationUnderstandingResult:
         instructions = first_creation_instructions()
@@ -933,6 +946,195 @@ class CodexCompanionAdapter(
             raise DraftingUnavailable(error.code) from error
 
 
+    def _companion_delta_baseline_path(self, scope_ref: str, native_session_ref: str) -> Path:
+        slug = deterministic_short_ref(
+            "cdelta",
+            {"scope_ref": scope_ref, "native_session_ref": native_session_ref},
+        )
+        return self._workspace / "companion-turn-deltas" / f"{slug}.json"
+
+    @staticmethod
+    def _companion_context_signatures(draft: dict[str, object]) -> dict[str, str | None]:
+        ctx = draft.get("current_context")
+        ctx_dict = ctx if isinstance(ctx, dict) else {}
+        quest = ctx_dict.get("quest")
+        quest_sig = (
+            canonical_hash(
+                {
+                    "quest_ref": quest.get("quest_ref"),
+                    "goal_revision_ref": quest.get("goal_revision_ref"),
+                    "goal": quest.get("goal"),
+                    "completion_criteria": quest.get("completion_criteria"),
+                    "background": quest.get("background"),
+                }
+            )
+            if isinstance(quest, dict)
+            else None
+        )
+        return {
+            "quest_sig": quest_sig,
+            "current_question_sig": (
+                canonical_hash(ctx_dict.get("current_question"))
+                if ctx_dict.get("current_question") is not None
+                else None
+            ),
+            "activity_sig": (
+                canonical_hash(ctx_dict.get("activity"))
+                if ctx_dict.get("activity") is not None
+                else None
+            ),
+            "open_human_requests_sig": (
+                canonical_hash(ctx_dict.get("open_human_requests"))
+                if ctx_dict.get("open_human_requests") is not None
+                else None
+            ),
+            "selected_guidance_sig": (
+                canonical_hash(draft.get("selected_guidance"))
+                if draft.get("selected_guidance") is not None
+                else None
+            ),
+        }
+
+    def _read_companion_delta_baseline(
+        self, scope_ref: str, native_session_ref: str | None
+    ) -> dict[str, object] | None:
+        if not isinstance(native_session_ref, str) or not native_session_ref:
+            return None
+        path = self._companion_delta_baseline_path(scope_ref, native_session_ref)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_companion_delta_baseline(
+        self, scope_ref: str, native_session_ref: str, draft: dict[str, object]
+    ) -> None:
+        path = self._companion_delta_baseline_path(scope_ref, native_session_ref)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            payload = self._companion_context_signatures(draft)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(_canonical_json(payload), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def _build_companion_followup_delta(
+        self,
+        request: IntentTurnRequest,
+        baseline: dict[str, object] | None,
+    ) -> dict[str, object]:
+        draft = request.draft if isinstance(request.draft, dict) else {}
+        ctx = draft.get("current_context")
+        ctx_dict = ctx if isinstance(ctx, dict) else {}
+        sigs = self._companion_context_signatures(draft)
+        delta: dict[str, object] = {
+            "scope_ref": draft.get("scope_ref", request.initialization_id),
+            "mode": "delta",
+        }
+        if isinstance(ctx_dict.get("context_kind"), str):
+            delta["context_kind"] = ctx_dict["context_kind"]
+        if isinstance(ctx_dict.get("quest_ref"), str):
+            delta["quest_ref"] = ctx_dict["quest_ref"]
+        for turn_key in ("view_context", "question", "human_request"):
+            if ctx_dict.get(turn_key) is not None:
+                delta[turn_key] = ctx_dict[turn_key]
+        quest = ctx_dict.get("quest")
+        if isinstance(quest, dict):
+            if baseline is not None and baseline.get("quest_sig") != sigs["quest_sig"]:
+                delta["quest"] = quest
+            else:
+                delta["quest"] = {
+                    "quest_ref": quest.get("quest_ref"),
+                    "goal_revision_ref": quest.get("goal_revision_ref"),
+                    "unchanged": True,
+                }
+        for field_name, sig_key in (
+            ("current_question", "current_question_sig"),
+            ("activity", "activity_sig"),
+            ("open_human_requests", "open_human_requests_sig"),
+        ):
+            val = ctx_dict.get(field_name)
+            if val is not None and baseline is not None and baseline.get(sig_key) != sigs[sig_key]:
+                delta[field_name] = val
+        if (
+            draft.get("selected_guidance") is not None
+            and (baseline is None or baseline.get("selected_guidance_sig") != sigs["selected_guidance_sig"])
+        ):
+            delta["selected_guidance"] = draft["selected_guidance"]
+        extra = {
+            k: v
+            for k, v in draft.items()
+            if k
+            not in {
+                "interaction_kind",
+                "scope_ref",
+                "authoritative_effect",
+                "current_context",
+                "native_session_generation",
+                "selected_guidance",
+            }
+        }
+        if extra:
+            delta["extra"] = extra
+        return delta
+
+    def _resolve_first_turn_rg_overview(
+        self, request: IntentTurnRequest
+    ) -> dict[str, object] | None:
+        if request.rg_overview is not None:
+            return request.rg_overview
+        ctx = request.draft.get("current_context") if isinstance(request.draft, dict) else None
+        if not isinstance(ctx, dict):
+            return None
+        quest_ref = ctx.get("quest_ref")
+        if not isinstance(quest_ref, str) or not quest_ref:
+            return None
+        rg = getattr(self._workspaces, "_rg", None)
+        if rg is None:
+            return None
+        from meta_research.rg_overview import build_rg_overview
+
+        cur_q = ctx.get("current_question")
+        cur_q_ref = (
+            cur_q.get("question_ref")
+            if isinstance(cur_q, dict) and isinstance(cur_q.get("question_ref"), str)
+            else None
+        )
+        return build_rg_overview(
+            rg,
+            quest_ref=quest_ref,
+            current_question_ref=cur_q_ref,
+            role="companion",
+        )
+
+    def _build_reply_overflow_repair_prompt(
+        self,
+        *,
+        actual_length: int,
+        reply_schema: dict[str, object],
+        output_directory: str = "deliverables",
+    ) -> str:
+        lang = read_output_language(self._workspace)
+        if lang == "en":
+            instruction = (
+                f"Your previous reply was {actual_length} characters, which exceeds the "
+                f"{INTENT_REPLY_MAX_LENGTH}-character chat reply limit. "
+                f"Write the full long draft, outline, or detailed material to a file under `{output_directory}/` "
+                "(no dot-prefixed path segments, <= 64 MiB per file, never modify `writing-inputs/` in place), "
+                f"and return a valid JSON response matching the exact schema with a concise summary and the "
+                f"deliverable file path(s) in `reply` (<= {INTENT_REPLY_MAX_LENGTH} characters)."
+            )
+        else:
+            instruction = (
+                f"你上一条回复共 {actual_length} 字，超过了聊天回复 {INTENT_REPLY_MAX_LENGTH} 字上限。"
+                f"请将长稿、长提纲或完整细目写入 `{output_directory}/` 目录下的文件"
+                "（路径不含 `.` 开头分段、单文件 <= 64 MiB、不得原地修改 `writing-inputs/`），"
+                f"并按精确输出 schema 在 `reply` 中返回简洁摘要与交付文件路径（严格 <= {INTENT_REPLY_MAX_LENGTH} 字）。"
+            )
+        return instruction + "\ndrafting_response_schema=" + _canonical_json(reply_schema)
+
     def reply(self, request: IntentTurnRequest) -> IntentTurnResult:
         companion = (
             request.creation_context_kind != "manual_question_creation"
@@ -941,6 +1143,11 @@ class CodexCompanionAdapter(
         is_manual_proposal = (
             request.creation_context_kind == "manual_question_creation"
             and bool(request.draft.get("generate_proposal"))
+        )
+        is_initial_turn = (
+            request.is_initial_generation_turn
+            if request.is_initial_generation_turn is not None
+            else (request.native_session_ref is None)
         )
         if request.creation_context_kind == "manual_question_creation":
             if is_manual_proposal:
@@ -991,8 +1198,34 @@ class CodexCompanionAdapter(
                 + "\n\n"
                 + context_identity
                 + f"current_draft_revision={request.draft_revision}\n"
-                f"current_draft_hash={request.draft_hash}\n"
                 f"current_draft={_canonical_json(request.draft)}\n"
+                f"user_message={request.message}"
+            )
+        elif companion and not is_initial_turn:
+            baseline = self._read_companion_delta_baseline(
+                request.initialization_id, request.native_session_ref
+            )
+            delta = self._build_companion_followup_delta(request, baseline)
+            prompt = (
+                "继续当前 Companion 会话。对话说明默认面向不熟悉领域的用户，直接连贯回答当前问题；"
+                "必要术语简短解释，技术追问再展开。保留关键限制、准确来源和待确认全文，"
+                "缺资料时说明不知道的部分。"
+                + CHAT_REPLY_PROGRESS_INSTRUCTION
+                + "\n\n"
+                + context_identity
+                + f"context_delta={_canonical_json(delta)}\n"
+                f"user_message={request.message}"
+            )
+        elif companion:
+            prompt = (
+                role_instruction
+                + "对话说明默认面向不熟悉领域的用户，直接连贯回答当前问题；"
+                "必要术语简短解释，技术追问再展开。保留关键限制、准确来源和待确认全文，"
+                "缺资料时说明不知道的部分。"
+                + CHAT_REPLY_PROGRESS_INSTRUCTION
+                + "\n\n"
+                + context_identity
+                + f"current_draft={_canonical_json(request.draft)}\n"
                 f"user_message={request.message}"
             )
         else:
@@ -1005,15 +1238,17 @@ class CodexCompanionAdapter(
                 + "\n\n"
                 + context_identity
                 + f"current_draft_revision={request.draft_revision}\n"
-                f"current_draft_hash={request.draft_hash}\n"
                 f"current_draft={_canonical_json(request.draft)}\n"
                 f"user_message={request.message}"
             )
         reply_guidance_keys: tuple[str, ...] | None = None
         if companion:
-            source = Path(__file__).parent / "skills" / "companion-work.md"
-            prompt += "\n\nCompanion role source: " + str(source.resolve())
-            if request.native_session_ref is None:
+            if is_initial_turn:
+                first_turn_overview = self._resolve_first_turn_rg_overview(request)
+                if first_turn_overview is not None:
+                    prompt += "\n\nrg_overview=" + _canonical_json(first_turn_overview)
+                source = Path(__file__).parent / "skills" / "companion-work.md"
+                prompt += "\n\nCompanion role source: " + str(source.resolve())
                 prompt += "\n<!-- bundled resource: companion-work.md -->\n" + source.read_text(encoding="utf-8")
         else:
             instructions = first_creation_instructions()
@@ -1207,6 +1442,53 @@ class CodexCompanionAdapter(
         if request.inputs is not None and request.literature_snapshot is not None:
             expected_keys.add("revision")
         if (
+            companion
+            and set(raw) == expected_keys
+            and isinstance(reply, str)
+            and len(reply.strip()) > INTENT_REPLY_MAX_LENGTH
+            and isinstance(native_session_ref, str)
+            and native_session_ref
+        ):
+            repair_prompt = self._build_reply_overflow_repair_prompt(
+                actual_length=len(reply.strip()),
+                reply_schema=reply_schema,
+            )
+            if request.job_ref is not None:
+                repair_prompt = preserve_existing_reply_prompt(
+                    repair_prompt,
+                    invocation_path=(
+                        self._workspace / "provider-operations"
+                        / canonical_hash({"job_ref": request.job_ref})
+                        / "companion-turn-repair" / "invocation.json"
+                    ),
+                    job_ref=request.job_ref,
+                    hash_prompt=canonical_hash,
+                    operation_name="companion-turn-repair",
+                )
+            try:
+                raw, native_session_ref, _stdout = (
+                    self._invoke_optional_root_task_operation(
+                        operation_name="companion-turn-repair",
+                        prompt=repair_prompt,
+                        schema=reply_schema,
+                        native_session_ref=native_session_ref,
+                        job_ref=request.job_ref,
+                        workspace_binding=(
+                            self._creation_workspace(request)
+                            if getattr(request, "root_runtime_scope", None) is None
+                            else None
+                        ),
+                        root_runtime_scope=getattr(
+                            request, "root_runtime_scope", None
+                        ),
+                    )
+                )
+            except IdeaSkillUnavailable as error:
+                raise DraftingUnavailable(
+                    error.code, native_session_ref=error.native_session_ref or native_session_ref
+                ) from error
+            reply = raw.get("reply")
+        if (
             set(raw) != expected_keys
             or not isinstance(reply, str)
             or not reply.strip()
@@ -1243,6 +1525,10 @@ class CodexCompanionAdapter(
                 "codex_agent_proposal_invalid",
                 native_session_ref=native_session_ref,
             ) from error
+        if companion and isinstance(native_session_ref, str) and native_session_ref:
+            self._write_companion_delta_baseline(
+                request.initialization_id, native_session_ref, request.draft
+            )
         return IntentTurnResult(
             reply=reply.strip(),
             native_session_ref=native_session_ref,

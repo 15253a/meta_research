@@ -83,6 +83,7 @@ KNOWN_DETAIL_KINDS = frozenset({
     "auth_failed",
     "balance_exhausted",
     "context_overflow",
+    "output_truncated",
     "transient_5xx",
     "timeout",
     "channel_auth",

@@ -229,6 +229,7 @@ ROOT_ROLE_OPERATION_DELTAS: dict[RootAgentKind, tuple[str, ...]] = {
     "companion": (
         "assistant.content.generate",
         "research_memory.creation_basis.read",
+        "research_memory.research_notes.read",
         *(
             op
             for op in _RESEARCH_GRAPH_READ_OPERATION_IDS

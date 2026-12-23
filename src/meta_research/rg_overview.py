@@ -17,6 +17,12 @@ _GUIDE_SURFACES = (
     "datasets/environments/literature为已转正资产柜;"
     "human_interaction含求助/指导/回复/材料"
 )
+_COMPANION_GUIDE_SURFACES = (
+    "Goal见current_context.quest;"
+    "questions(研究主线与Cycle/Target进度)与baselines(方法/Run/指标/产物)双视角正交;"
+    "datasets/environments/literature为已转正资产柜;"
+    "human_interaction含求助/指导/回复/材料(materials限本Quest)"
+)
 _GUIDE_FLOW = (
     "词法检索.page(query,非向量)→详情.read(section)→原文content.read;"
     "按next_reader原样调用tools.call"
@@ -30,6 +36,9 @@ _ENTRY_FOR = {
     "literature": "文献: 论文与DeepFetch快照、结构化判断、选区与笔记(未转正候选L1..在Target详情查)",
     "human_interaction": "人机协作: 授权/加时/求助、正式指导、答复与可见挂载材料(M1..)",
 }
+_COMPANION_HUMAN_INTERACTION_FOR = (
+    "人机协作: 授权/加时/求助、正式指导、答复与可见挂载材料(M1..，materials限本Quest)"
+)
 
 _STATIC_NEXT_READERS: dict[str, dict[str, object]] = {
     "questions": {"operation_id": "research_graph.questions.page", "arguments": {"offset": 0, "limit": 20}},
@@ -83,7 +92,7 @@ def _assemble_overview(
         "quest_ref": quest_ref,
         "current_question_ref": current_question_ref,
         "guide": {
-            "surfaces": _GUIDE_SURFACES,
+            "surfaces": _COMPANION_GUIDE_SURFACES if role == "companion" else _GUIDE_SURFACES,
             "flow": _GUIDE_FLOW,
         },
         "questions": {
@@ -120,7 +129,7 @@ def _assemble_overview(
             "open_requests": counts["open_requests"],
             "guidance": counts["guidance"],
             "materials": counts["materials"],
-            "for": _ENTRY_FOR["human_interaction"],
+            "for": _COMPANION_HUMAN_INTERACTION_FOR if role == "companion" else _ENTRY_FOR["human_interaction"],
             "next_reader": dict(_STATIC_NEXT_READERS["human_interaction"]),
         },
     }

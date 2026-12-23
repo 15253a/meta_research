@@ -375,7 +375,10 @@ class RootWorkspaces:
     def _save_conversation(self, binding: WorkspaceBinding, generation: int,
                            document: dict[str, object]) -> dict[str, object]:
         root = binding.directory
-        filename = f"{canonical_hash(binding.location.root_session_ref)}-native-session-{generation}.json"
+        session_slug = deterministic_short_ref(
+            "session", {"root_session_ref": binding.location.root_session_ref}
+        )
+        filename = f"{session_slug}-native-session-{generation}.json"
         path = "companion-history/" + filename
         content = canonical_json(document).encode("utf-8")
         temporary = ".conversation-" + secrets.token_hex(16)

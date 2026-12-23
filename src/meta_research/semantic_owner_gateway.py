@@ -264,6 +264,7 @@ def create_semantic_owner_gateway(
     search_sources=None,
     recorder_channels=None,
     writing_credentials=None,
+    billable_ledger=None,
     error_audit_store: ErrorAuditStore | None = None,
     diagnostic_log: RestrictedDiagnosticLog | None = None,
 ) -> SemanticMcpGateway:
@@ -392,7 +393,14 @@ def create_semantic_owner_gateway(
         )
     )
     from meta_research.writing_content import content_model_operation
-    operations.append(content_model_operation(agent_runtime, human_collaboration, writing_credentials))
+    operations.append(
+        content_model_operation(
+            agent_runtime,
+            human_collaboration,
+            writing_credentials,
+            billable_ledger=billable_ledger,
+        )
+    )
     if recorder_channels is not None:
         operations.append(recorder_channels.operation)
     return SemanticMcpGateway(

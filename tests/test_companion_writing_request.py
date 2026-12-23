@@ -4,6 +4,7 @@ from io import BytesIO
 import pytest
 
 from meta_research.companion_writing import WritingRequest, writing_message
+from meta_research.errors import ContractViolation, InfrastructureFailure, ProtocolViolation
 from meta_research.writing_content import generate
 from meta_research.owners.common import OwnerConflict
 from meta_research.root_capabilities import root_operation_catalog
@@ -58,8 +59,10 @@ def test_selected_model_receives_only_explicit_material_and_never_falls_back(tmp
     def failed(request, timeout):
         calls.append(request)
         raise OSError("provider unavailable")
-    with pytest.raises(ValueError, match="content_model_call_failed"):
+    with pytest.raises(InfrastructureFailure) as caught:
         generate("selected", request, environment=env, opener=failed)
+    assert caught.value.code == "provider.failed"
+    assert "unreachable" in (caught.value.message or "")
     assert len(calls) == 2
 
 
@@ -102,10 +105,13 @@ def test_configured_model_does_not_follow_redirects(tmp_path, status):
             config.write_text(json.dumps({"selected": {
                 "endpoint": f"http://127.0.0.1:{server.server_port}/configured",
                 "model": "chosen", "api_key_env": "PRIVATE_TEST_KEY"}}))
-            with pytest.raises(ValueError, match="^content_model_call_failed$"):
+            with pytest.raises(ProtocolViolation) as caught:
                 generate("selected", {"messages": [{"role": "user", "content": "selected"}]},
                     environment={"META_RESEARCH_CONTENT_MODELS": str(config),
                         "PRIVATE_TEST_KEY": "private-test-key"})
+            assert caught.value.code == "protocol.invalid"
+            assert caught.value.http_status == status
+            assert "endpoint_redirect_rejected" in (caught.value.message or "")
             assert received == [("/configured", "Bearer private-test-key")]
         finally:
             server.shutdown()
@@ -179,13 +185,14 @@ def test_configured_model_is_callable_through_the_actual_assistant_grant(tmp_pat
         failure = _call(runtime, channel, "assistant.content.generate",
             config_ref="selected", messages=messages)
         assert failure["isError"] is True
-        assert "content_model_configuration_unavailable" in str(failure)
-        assert failure["structuredContent"]["details"]["reason_code"] == "content_model_configuration_unavailable"
-        assert failure["structuredContent"]["details"]["correction"]
-        explanation = failure["structuredContent"]["details"]["message"]
-        assert "config_ref" in explanation
-        assert "configuration owner" in explanation
-        assert explanation in failure["content"][0]["text"]
+        env_fail = failure["structuredContent"]
+        assert env_fail["code"] == "capability.unavailable"
+        assert env_fail["owner"] == "system"
+        assert env_fail["effect_status"] == "not_applied"
+        assert "details" not in env_fail and "correction" not in env_fail
+        assert "configuration_unavailable" in env_fail["message"]
+        assert "config_ref" in env_fail["message"]
+        assert env_fail["message"] in failure["content"][0]["text"]
         assert len(provider["calls"]) == 1
         config.write_text(configured_models)
         restored = _accepted(_call(runtime, channel, "assistant.content.generate",
@@ -196,12 +203,13 @@ def test_configured_model_is_callable_through_the_actual_assistant_grant(tmp_pat
         unavailable = _call(runtime, channel, "assistant.content.generate",
             config_ref="selected", messages=messages)
         assert unavailable["isError"] is True
-        assert "content_model_call_failed" in str(unavailable)
-        details = unavailable["structuredContent"]["details"]
-        assert details["reason_code"] == "service_unavailable"
-        assert details["category"] == "system"
-        assert details["message"] in unavailable["content"][0]["text"]
-        assert details["correction"] in unavailable["content"][0]["text"]
+        env_503 = unavailable["structuredContent"]
+        assert env_503["code"] == "provider.failed"
+        assert env_503["owner"] == "system"
+        assert env_503["effect_status"] == "not_applied"
+        assert "details" not in env_503 and "correction" not in env_503
+        assert "service_unavailable" in env_503["message"]
+        assert env_503["message"] in unavailable["content"][0]["text"]
         assert len(provider["calls"]) == 3  # No silent model retry or fallback.
         assert "test-private-key" not in str(reply) + str(failure)
         assert "test-private-key" not in str(unavailable)
@@ -265,6 +273,10 @@ def test_target_hides_content_generate_without_actual_credentials_and_preflight_
         "params": {"name": "assistant.content.generate", "arguments": {"messages": [{"role": "user", "content": "hi"}]}},
     })
     assert status == 200 and resp["result"]["isError"] is True
-    details = resp["result"]["structuredContent"]["details"]
-    assert details["reason_code"] == "content_model_configuration_invalid"
-    assert details["correction"]
+    env_err = resp["result"]["structuredContent"]
+    assert env_err["code"] == "input.invalid"
+    assert env_err["owner"] == "agent"
+    assert env_err["effect_status"] == "not_applied"
+    assert env_err["path"] == "config_ref"
+    assert "configuration_invalid" in env_err["message"]
+    assert "details" not in env_err and "correction" not in env_err

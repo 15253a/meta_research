@@ -306,6 +306,7 @@ def _normalize_barrier(
     attempted_work: str | None = None,
     evidence_refs: Sequence[str] | None = None,
     required_changes: Sequence[str] | None = None,
+    diagnostics_summary: str | None = None,
     handoff_manifest_ref: str | None = None,
 ) -> dict[str, object]:
     if kind not in BARRIER_KINDS:
@@ -320,6 +321,9 @@ def _normalize_barrier(
     trimmed_work = _trim_text(attempted_work, 1200)
     if trimmed_work is not None:
         barrier["attempted_work"] = trimmed_work
+    trimmed_diag = _trim_text(diagnostics_summary, 1200)
+    if trimmed_diag is not None:
+        barrier["diagnostics_summary"] = trimmed_diag
     if evidence_refs:
         barrier["evidence_refs"] = [str(ref) for ref in evidence_refs if isinstance(ref, str) and ref]
     if required_changes:
@@ -328,6 +332,113 @@ def _normalize_barrier(
     if reader is not None:
         barrier["handoff_reader"] = reader
     return barrier
+
+
+def _field(obj: object, key: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _str_list_or_none(raw: object) -> list[str] | None:
+    if isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw if isinstance(x, str) and x]
+    return None
+
+
+def _extract_terminal_mapping(
+    term: Mapping[str, object],
+    *,
+    default_handoff_ref: str | None = None,
+) -> dict[str, object] | None:
+    """Parse a Mapping/dict terminal record supporting both PascalCase and snake_case kinds."""
+    raw_kind = str(term.get("kind") or term.get("status") or "").strip().lower()
+    nested_barrier = term.get("barrier") if isinstance(term.get("barrier"), Mapping) else None
+
+    def _pick(key: str, *aliases: str) -> Any:
+        for name in (key, *aliases):
+            val = term.get(name)
+            if val is not None:
+                return val
+            if nested_barrier is not None and nested_barrier.get(name) is not None:
+                return nested_barrier.get(name)
+        return None
+
+    if raw_kind in {"semanticbarrier", "semantic_barrier"} or "route_dispositions" in term:
+        return {
+            "status": "semantic_barrier",
+            "barrier_kind": "semantic_barrier",
+            "barrier_origin": "agent",
+            "barrier_reason": _pick("reason"),
+            "attempted_work": _pick("attempted_work"),
+            "evidence_refs": _str_list_or_none(_pick("evidence_refs")),
+            "required_changes": _str_list_or_none(_pick("required_changes")),
+            "diagnostics_summary": _pick("diagnostics_summary", "diagnostics"),
+            "handoff_manifest_ref": default_handoff_ref,
+        }
+    if raw_kind in {"technicalblocker", "technical_blocker"} or "blocker_ref" in term:
+        raw_origin = _pick("origin")
+        origin = str(raw_origin) if isinstance(raw_origin, str) and raw_origin in BARRIER_ORIGINS else "system"
+        return {
+            "status": "technical_blocker",
+            "barrier_kind": "technical_blocker",
+            "barrier_origin": origin,
+            "barrier_reason": _pick("reason"),
+            "attempted_work": _pick("attempted_work"),
+            "evidence_refs": _str_list_or_none(_pick("evidence_refs")),
+            "required_changes": _str_list_or_none(_pick("required_changes")),
+            "diagnostics_summary": _pick("diagnostics_summary", "diagnostics", "diagnostic_summary"),
+            "handoff_manifest_ref": default_handoff_ref,
+        }
+    if raw_kind in {"unlaunchedtargetcancellation", "unlaunched_target_cancellation"}:
+        raw_bkind = str(_pick("barrier_kind") or "dependency_cancelled")
+        bkind = raw_bkind if raw_bkind in BARRIER_KINDS else "dependency_cancelled"
+        return {
+            "status": "cancelled",
+            "barrier_kind": bkind,
+            "barrier_origin": "system",
+            "barrier_reason": _pick("reason"),
+            "attempted_work": None,
+            "evidence_refs": None,
+            "required_changes": None,
+            "diagnostics_summary": None,
+            "handoff_manifest_ref": None,
+        }
+    if raw_kind in {"goalworkdisposition", "goal_work_disposition", "goal_cancelled"} or "goal_work_intent_ref" in term:
+        return {
+            "status": "cancelled",
+            "barrier_kind": "goal_cancelled",
+            "barrier_origin": "system",
+            "barrier_reason": _pick("reason"),
+            "attempted_work": _pick("attempted_work"),
+            "evidence_refs": _str_list_or_none(_pick("evidence_refs")),
+            "required_changes": _str_list_or_none(_pick("required_changes")),
+            "diagnostics_summary": _pick("diagnostics_summary", "diagnostics"),
+            "handoff_manifest_ref": default_handoff_ref,
+        }
+    if raw_kind == "cancelled":
+        raw_bkind = str(_pick("barrier_kind", "kind") if nested_barrier is not None else (_pick("barrier_kind") or "goal_cancelled"))
+        bkind = raw_bkind if raw_bkind in BARRIER_KINDS else "goal_cancelled"
+        raw_origin = _pick("origin")
+        origin = str(raw_origin) if isinstance(raw_origin, str) and raw_origin in BARRIER_ORIGINS else "system"
+        return {
+            "status": "cancelled",
+            "barrier_kind": bkind,
+            "barrier_origin": origin,
+            "barrier_reason": _pick("reason"),
+            "attempted_work": _pick("attempted_work"),
+            "evidence_refs": _str_list_or_none(_pick("evidence_refs")),
+            "required_changes": _str_list_or_none(_pick("required_changes")),
+            "diagnostics_summary": _pick("diagnostics_summary", "diagnostics"),
+            "handoff_manifest_ref": None if bkind in {"authorization_declined", "dependency_cancelled"} else default_handoff_ref,
+        }
+    if raw_kind in {"acceptedmeasurementclosure", "accepted_measurement_closure", "committed", "target_commit"} or "target_commit_ref" in term:
+        cref = term.get("target_commit_ref") or term.get("commit_ref")
+        return {
+            "status": "committed",
+            "commit_ref": str(cref) if isinstance(cref, str) and cref else None,
+        }
+    return None
 
 
 def _infer_terminal_card_state(
@@ -341,8 +452,32 @@ def _infer_terminal_card_state(
     attempted_work: str | None,
     evidence_refs: Sequence[str] | None,
     required_changes: Sequence[str] | None,
+    diagnostics_summary: str | None = None,
     handoff_manifest_ref: str | None,
 ) -> tuple[str, dict[str, object] | None]:
+    if isinstance(terminal, Mapping):
+        parsed = _extract_terminal_mapping(terminal, default_handoff_ref=handoff_manifest_ref)
+        if parsed is not None:
+            parsed_status = str(parsed["status"])
+            if parsed_status == "committed":
+                return "committed", None
+            return (
+                parsed_status,
+                _normalize_barrier(
+                    kind=barrier_kind or str(parsed["barrier_kind"]),
+                    origin=barrier_origin or str(parsed["barrier_origin"]),
+                    reason=barrier_reason or (str(parsed["barrier_reason"]) if parsed.get("barrier_reason") is not None else None),
+                    attempted_work=attempted_work if attempted_work is not None else (
+                        str(parsed["attempted_work"]) if parsed.get("attempted_work") is not None else None
+                    ),
+                    evidence_refs=evidence_refs if evidence_refs is not None else parsed.get("evidence_refs"),
+                    required_changes=required_changes if required_changes is not None else parsed.get("required_changes"),
+                    diagnostics_summary=diagnostics_summary if diagnostics_summary is not None else (
+                        str(parsed["diagnostics_summary"]) if parsed.get("diagnostics_summary") is not None else None
+                    ),
+                    handoff_manifest_ref=parsed.get("handoff_manifest_ref"),
+                ),
+            )
     if isinstance(terminal, SemanticBarrier):
         return (
             "semantic_barrier",
@@ -353,6 +488,7 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work or terminal.attempted_work,
                 evidence_refs=evidence_refs if evidence_refs is not None else terminal.evidence_refs,
                 required_changes=required_changes if required_changes is not None else terminal.required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -367,6 +503,7 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work or getattr(terminal, "attempted_work", None),
                 evidence_refs=evidence_refs if evidence_refs is not None else getattr(terminal, "evidence_refs", ()),
                 required_changes=required_changes if required_changes is not None else getattr(terminal, "required_changes", ()),
+                diagnostics_summary=diagnostics_summary or getattr(terminal, "diagnostics_summary", None),
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -394,6 +531,7 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work,
                 evidence_refs=evidence_refs,
                 required_changes=required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -409,6 +547,7 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work,
                 evidence_refs=evidence_refs,
                 required_changes=required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -422,10 +561,11 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work,
                 evidence_refs=evidence_refs,
                 required_changes=required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
-    if raw_status == "goal_disposition":
+    if raw_status in {"goal_disposition", "goal_work_disposition"}:
         return (
             "cancelled",
             _normalize_barrier(
@@ -435,6 +575,7 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work,
                 evidence_refs=evidence_refs,
                 required_changes=required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -448,6 +589,7 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work,
                 evidence_refs=evidence_refs,
                 required_changes=required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -461,10 +603,11 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work,
                 evidence_refs=evidence_refs,
                 required_changes=required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
-    if raw_status == "technical_blocker" or barrier_kind == "technical_blocker":
+    if raw_status in {"technical_blocker", "failed"} or barrier_kind == "technical_blocker":
         return (
             "technical_blocker",
             _normalize_barrier(
@@ -474,6 +617,7 @@ def _infer_terminal_card_state(
                 attempted_work=attempted_work,
                 evidence_refs=evidence_refs,
                 required_changes=required_changes,
+                diagnostics_summary=diagnostics_summary,
                 handoff_manifest_ref=handoff_manifest_ref,
             ),
         )
@@ -481,7 +625,7 @@ def _infer_terminal_card_state(
         return "running", None
     if raw_status in _PENDING_ALIASES:
         return "pending", None
-    if raw_status == "committed" or commit_ref is not None:
+    if raw_status in {"committed", "target_commit"} or commit_ref is not None:
         return "committed", None
     return "pending", None
 
@@ -512,28 +656,43 @@ def project_target_outcome_card(
     effective_max_runs = budget.default_max_runs if max_runs is None else max(0, int(max_runs))
 
     if commit is not None:
-        commit_target = getattr(commit, "target_ref", None)
+        commit_target = _field(commit, "target_ref")
         if isinstance(commit_target, str) and commit_target and commit_target != target_ref:
             raise ValueError("target_outcome_card_target_mismatch")
-        commit_obj_ref = getattr(commit, "commit_ref", None)
+        commit_obj_ref = _field(commit, "commit_ref") or _field(commit, "target_commit_ref")
         if commit_ref is not None and isinstance(commit_obj_ref, str) and commit_obj_ref and commit_ref != commit_obj_ref:
             raise ValueError("target_outcome_card_target_mismatch")
     if terminal is not None:
-        terminal_target = getattr(terminal, "target_ref", None)
+        terminal_target = _field(terminal, "target_ref")
         if isinstance(terminal_target, str) and terminal_target and terminal_target != target_ref:
             raise ValueError("target_outcome_card_target_mismatch")
 
     explicit_commit_ref = commit_ref
     resolved_commit_ref = commit_ref or (
-        getattr(commit, "commit_ref", None) if commit is not None else None
+        (_field(commit, "commit_ref") or _field(commit, "target_commit_ref"))
+        if commit is not None
+        else None
     )
+    if resolved_commit_ref is None and isinstance(terminal, Mapping):
+        term_commit = terminal.get("target_commit_ref") or terminal.get("commit_ref")
+        if isinstance(term_commit, str) and term_commit:
+            resolved_commit_ref = term_commit
     resolved_label = label
     resolved_brief_keys: list[str] = list(brief_keys) if brief_keys is not None else []
     formal_runs: list[dict[str, object]] = []
     result_document: dict[str, object] | None = None
     raw_result_document_json: str | None = None
     raw_research_notes: list[dict[str, object]] = []
-    fallback_commit = commit
+    fallback_commit = (
+        SimpleNamespace(
+            commit_ref=str(_field(commit, "commit_ref") or _field(commit, "target_commit_ref") or ""),
+            target_ref=target_ref,
+            evaluation_attempt_ref=_field(commit, "evaluation_attempt_ref"),
+            closure=_field(commit, "closure"),
+        )
+        if isinstance(commit, Mapping)
+        else commit
+    )
     raw_closure_json: str | None = None
     db_inferred_status: str | None = None
     db_inferred_barrier_kind: str | None = None
@@ -542,6 +701,7 @@ def project_target_outcome_card(
     db_inferred_attempted_work: str | None = None
     db_inferred_evidence_refs: list[str] | None = None
     db_inferred_required_changes: list[str] | None = None
+    db_inferred_diagnostics_summary: str | None = None
     db_handoff_ref = handoff_manifest_ref
 
     def _load_db(conn: Any) -> None:
@@ -550,7 +710,8 @@ def project_target_outcome_card(
         nonlocal fallback_commit, raw_closure_json
         nonlocal db_inferred_status, db_inferred_barrier_kind, db_inferred_barrier_origin
         nonlocal db_inferred_barrier_reason, db_inferred_attempted_work
-        nonlocal db_inferred_evidence_refs, db_inferred_required_changes, db_handoff_ref
+        nonlocal db_inferred_evidence_refs, db_inferred_required_changes
+        nonlocal db_inferred_diagnostics_summary, db_handoff_ref
         from meta_research.research_notes import manifest_research_notes
 
         target_row = conn.execute(
@@ -667,41 +828,42 @@ def project_target_outcome_card(
                 except (TypeError, ValueError):
                     handoff_obj = {}
                 term = handoff_obj.get("terminal") if isinstance(handoff_obj, dict) else None
-                if isinstance(term, dict):
-                    tkind = str(term.get("kind") or "")
-                    if tkind == "SemanticBarrier" or "route_dispositions" in term:
-                        db_inferred_status = "semantic_barrier"
-                        db_inferred_barrier_kind = "semantic_barrier"
-                        db_inferred_barrier_origin = "agent"
-                        db_inferred_barrier_reason = term.get("reason")
-                        db_inferred_attempted_work = term.get("attempted_work")
-                        db_handoff_ref = str(handoff_row.manifest_ref)
-                        if isinstance(term.get("evidence_refs"), list):
-                            db_inferred_evidence_refs = [str(x) for x in term["evidence_refs"]]
-                        if isinstance(term.get("required_changes"), list):
-                            db_inferred_required_changes = [str(x) for x in term["required_changes"]]
-                    elif tkind == "UnlaunchedTargetCancellation":
-                        db_inferred_status = "cancelled"
-                        db_inferred_barrier_kind = str(term.get("barrier_kind") or "dependency_cancelled")
-                        db_inferred_barrier_origin = "system"
-                        db_inferred_barrier_reason = term.get("reason")
-                        db_handoff_ref = None
-                    elif tkind == "GoalWorkDisposition" or "goal_work_intent_ref" in term:
-                        db_inferred_status = "cancelled"
-                        db_inferred_barrier_kind = "goal_cancelled"
-                        db_inferred_barrier_origin = "system"
-                        db_inferred_barrier_reason = term.get("reason")
-                    elif tkind == "TechnicalBlocker" or "blocker_ref" in term:
-                        db_inferred_status = "technical_blocker"
-                        db_inferred_barrier_kind = "technical_blocker"
-                        db_inferred_barrier_origin = str(term.get("origin") or "system")
-                        db_inferred_barrier_reason = term.get("reason")
-                        db_handoff_ref = str(handoff_row.manifest_ref)
+                if isinstance(term, Mapping):
+                    parsed_term = _extract_terminal_mapping(
+                        term, default_handoff_ref=str(handoff_row.manifest_ref)
+                    )
+                    if parsed_term is not None:
+                        db_inferred_status = str(parsed_term["status"])
+                        if db_inferred_status == "committed":
+                            if resolved_commit_ref is None and parsed_term.get("commit_ref"):
+                                resolved_commit_ref = str(parsed_term["commit_ref"])
+                        else:
+                            db_inferred_barrier_kind = str(parsed_term["barrier_kind"])
+                            db_inferred_barrier_origin = str(parsed_term["barrier_origin"])
+                            db_inferred_barrier_reason = (
+                                str(parsed_term["barrier_reason"])
+                                if parsed_term.get("barrier_reason") is not None
+                                else None
+                            )
+                            db_inferred_attempted_work = (
+                                str(parsed_term["attempted_work"])
+                                if parsed_term.get("attempted_work") is not None
+                                else None
+                            )
+                            db_inferred_evidence_refs = parsed_term.get("evidence_refs")
+                            db_inferred_required_changes = parsed_term.get("required_changes")
+                            db_inferred_diagnostics_summary = (
+                                str(parsed_term["diagnostics_summary"])
+                                if parsed_term.get("diagnostics_summary") is not None
+                                else None
+                            )
+                            db_handoff_ref = parsed_term.get("handoff_manifest_ref")
             if db_inferred_status is None:
                 lc = conn.execute(
                     text(
                         "SELECT status FROM ar_target_root_lifecycles "
-                        "WHERE target_ref = :target_ref"
+                        "WHERE target_ref = :target_ref "
+                        "ORDER BY created_at DESC, lifecycle_ref DESC LIMIT 1"
                     ),
                     {"target_ref": target_ref},
                 ).first()
@@ -772,6 +934,7 @@ def project_target_outcome_card(
         attempted_work=attempted_work if attempted_work is not None else db_inferred_attempted_work,
         evidence_refs=evidence_refs if evidence_refs is not None else db_inferred_evidence_refs,
         required_changes=required_changes if required_changes is not None else db_inferred_required_changes,
+        diagnostics_summary=db_inferred_diagnostics_summary,
         handoff_manifest_ref=db_handoff_ref,
     )
 
