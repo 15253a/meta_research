@@ -97,6 +97,32 @@ def _empty_stage_summary(node: dict, language: str) -> dict:
     }
 
 
+def _human_guidance_materials(node: dict) -> dict[str, set[str]]:
+    result: dict[str, set[str]] = {}
+    for source in node.get("sources") or ():
+        binding = source.get("binding") or {}
+        if binding.get("kind") != "human_guidance":
+            continue
+        ref = source.get("ref")
+        if not isinstance(ref, str) or not ref:
+            continue
+        result[ref] = {
+            str(m)
+            for m in (binding.get("material_refs") or ())
+            if isinstance(m, str) and m
+        }
+    return result
+
+
+def _material_visibility_contracted(old_node: dict, new_node: dict) -> bool:
+    old_mats = _human_guidance_materials(old_node)
+    new_mats = _human_guidance_materials(new_node)
+    for ref, prev in old_mats.items():
+        if prev and not prev.issubset(new_mats.get(ref, set())):
+            return True
+    return False
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -122,7 +148,13 @@ class TimelineSummaryStore:
                             session_call_count INTEGER NOT NULL DEFAULT 0,
                             scan_interval_seconds INTEGER NOT NULL DEFAULT 300,
                             next_scan_at REAL NOT NULL DEFAULT 0,
-                            scan_decision_observed_at REAL NOT NULL DEFAULT -1
+                            scan_decision_observed_at REAL NOT NULL DEFAULT -1,
+                            wake_pending INTEGER NOT NULL DEFAULT 0,
+                            privacy_epoch INTEGER NOT NULL DEFAULT 0
+                        );
+                        CREATE TABLE IF NOT EXISTS meta (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL
                         );
                         CREATE TABLE IF NOT EXISTS nodes (
                             quest_ref TEXT NOT NULL, node_key TEXT NOT NULL,
@@ -144,6 +176,13 @@ class TimelineSummaryStore:
                         CREATE UNIQUE INDEX IF NOT EXISTS one_active_job_per_quest
                             ON jobs(quest_ref) WHERE status='active';
                     """)
+                    quest_cols = {
+                        row["name"] for row in db.execute("PRAGMA table_info(quests)").fetchall()
+                    }
+                    if "wake_pending" not in quest_cols:
+                        db.execute("ALTER TABLE quests ADD COLUMN wake_pending INTEGER NOT NULL DEFAULT 0")
+                    if "privacy_epoch" not in quest_cols:
+                        db.execute("ALTER TABLE quests ADD COLUMN privacy_epoch INTEGER NOT NULL DEFAULT 0")
                     self._initialized = True
                 db.execute('BEGIN IMMEDIATE')
                 yield db
@@ -160,6 +199,7 @@ class TimelineSummaryStore:
             previous = {row['node_key']: row for row in db.execute(
                 "SELECT * FROM nodes WHERE quest_ref=?", (quest_ref,))}
             changed = False
+            any_visibility_contracted = False
             seen = set()
             for node in nodes:
                 key = node['node_key']
@@ -167,10 +207,16 @@ class TimelineSummaryStore:
                     raise ValueError("timeline_summary_duplicate_node")
                 seen.add(key)
                 old = previous.get(key)
+                old_parsed = None
+                visibility_contracted = False
                 if old is None or old['source_hash'] != node['source_hash'] or not old['active']:
-                    prior = {} if old is None else {
-                        source['ref']: source for source in json.loads(old['node_json'])['sources']}
+                    old_parsed = None if old is None else json.loads(old['node_json'])
+                    prior = {} if old_parsed is None else {
+                        source['ref']: source for source in old_parsed['sources']}
                     incoming = {source['ref']: source for source in node['sources']}
+                    if old_parsed is not None and _material_visibility_contracted(old_parsed, node):
+                        visibility_contracted = True
+                        any_visibility_contracted = True
                     node = {**node, 'changes': {
                         'changed_source_refs': [ref for ref, source in incoming.items() if prior.get(ref) != source],
                         'removed_source_refs': [ref for ref in prior if ref not in incoming],
@@ -202,6 +248,17 @@ class TimelineSummaryStore:
                             (node['source_hash'], next_rev, _json(node), empty_text,
                              node['source_hash'], next_rev, _json(_empty_stage_sources(node)),
                              now, quest_ref, key))
+                    elif visibility_contracted:
+                        # Hidden material contraction: clear prior summary & bump
+                        # summary_source_revision to block stale in-flight writes while
+                        # letting the fresh next_rev job publish cleanly.
+                        db.execute("""UPDATE nodes SET source_hash=?,source_revision=?,
+                            node_json=?,summary=NULL,summary_kind='process',milestone=0,
+                            summary_source_hash=NULL,summary_source_revision=?,
+                            summary_sources_json='[]',updated_at=NULL,
+                            status='pending',retry_at=0,failures=0,active=1
+                            WHERE quest_ref=? AND node_key=?""",
+                            (node['source_hash'], next_rev, _json(node), next_rev, quest_ref, key))
                     else:
                         db.execute("""UPDATE nodes SET source_hash=?,source_revision=?,
                             node_json=?,status='pending',retry_at=0,failures=0,active=1
@@ -212,6 +269,27 @@ class TimelineSummaryStore:
                 if key not in seen and old['active']:
                     db.execute("UPDATE nodes SET active=0 WHERE quest_ref=? AND node_key=?", (quest_ref, key))
                     changed = True
+            if any_visibility_contracted:
+                # Reset native session and retire queued/failed retries so no hidden
+                # material memory or stale previous_summary survives across calls.
+                db.execute(
+                    "UPDATE quests SET native_session_ref=NULL, session_call_count=0, "
+                    "privacy_epoch=privacy_epoch+1 WHERE quest_ref=?",
+                    (quest_ref,),
+                )
+                for job in db.execute(
+                    "SELECT job_ref, request_json FROM jobs WHERE quest_ref=? "
+                    "AND status IN ('failed','queued') AND request_json!='{}'",
+                    (quest_ref,),
+                ).fetchall():
+                    requested = json.loads(job['request_json']).get('nodes', [])
+                    db.execute("UPDATE jobs SET request_json='{}' WHERE job_ref=?", (job['job_ref'],))
+                    for item in requested:
+                        db.execute(
+                            "UPDATE nodes SET status='pending', retry_at=0 "
+                            "WHERE quest_ref=? AND node_key=? AND status='failed' AND active=1",
+                            (quest_ref, item['node_key']),
+                        )
             if changed:
                 self._retire_superseded(db, quest_ref)
             db.execute("UPDATE quests SET observed_at=? WHERE quest_ref=?", (now, quest_ref))
@@ -274,7 +352,8 @@ class TimelineSummaryStore:
             quest = db.execute('SELECT * FROM quests WHERE quest_ref=?', (quest_ref,)).fetchone()
             native = self._next_native(db, quest_ref)
             request = {'nodes': selected, 'native_session_ref': native,
-                       'observed_at': quest['observed_at'], 'output_language': language}
+                       'observed_at': quest['observed_at'], 'output_language': language,
+                       'privacy_epoch': int(quest['privacy_epoch'])}
             from meta_research.owners.common import random_base36
             job_ref = 'timeline-summary-' + random_base36()
             db.execute("INSERT INTO jobs(job_ref,quest_ref,request_json,status,created_at) VALUES (?,?,?,'active',?)",
@@ -315,9 +394,20 @@ class TimelineSummaryStore:
             db.execute("UPDATE jobs SET retry_at=? WHERE job_ref=? AND status='active'", (until, job['job_ref']))
 
     def scan_schedule(self, quest_ref: str) -> tuple[float, int]:
+        due, interval, _ = self.scan_state(quest_ref)
+        return (due, interval)
+
+    def scan_state(self, quest_ref: str) -> tuple[float, int, bool]:
         with self._write() as db:
-            row = db.execute('SELECT next_scan_at,scan_interval_seconds FROM quests WHERE quest_ref=?', (quest_ref,)).fetchone()
-            return (row['next_scan_at'], row['scan_interval_seconds'] or DEFAULT_SCAN_SECONDS) if row else (0, DEFAULT_SCAN_SECONDS)
+            row = db.execute(
+                'SELECT next_scan_at,scan_interval_seconds,wake_pending FROM quests WHERE quest_ref=?',
+                (quest_ref,),
+            ).fetchone()
+            return (
+                (row['next_scan_at'], row['scan_interval_seconds'] or DEFAULT_SCAN_SECONDS, bool(row['wake_pending']))
+                if row
+                else (0, DEFAULT_SCAN_SECONDS, False)
+            )
 
     def schedule_scan(self, quest_ref: str, now: float, seconds: float | None = None) -> float:
         with self._write() as db:
@@ -335,8 +425,36 @@ class TimelineSummaryStore:
             target = now + max(0.0, float(delay_seconds))
             existing = row['next_scan_at'] if row is not None else 0.0
             deadline = target if existing <= 0 else min(existing, target)
-            db.execute('UPDATE quests SET next_scan_at=? WHERE quest_ref=?', (deadline, quest_ref))
+            db.execute('UPDATE quests SET next_scan_at=?, wake_pending=1 WHERE quest_ref=?', (deadline, quest_ref))
             return deadline
+
+    def clear_wake(self, quest_ref: str, *, min_next_scan_at: float | None = None) -> None:
+        with self._write() as db:
+            if min_next_scan_at is None:
+                db.execute('UPDATE quests SET wake_pending=0 WHERE quest_ref=?', (quest_ref,))
+            else:
+                db.execute(
+                    'UPDATE quests SET wake_pending=0 WHERE quest_ref=? AND next_scan_at>=?',
+                    (quest_ref, min_next_scan_at),
+                )
+
+    def get_last_feed_revision(self) -> int | None:
+        with self._write() as db:
+            row = db.execute("SELECT value FROM meta WHERE key='last_feed_revision'").fetchone()
+            if row is None:
+                return None
+            try:
+                return int(row['value'])
+            except (TypeError, ValueError):
+                return None
+
+    def set_last_feed_revision(self, revision: int) -> None:
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO meta(key, value) VALUES ('last_feed_revision', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(int(revision)),),
+            )
 
     def publish(self, job: dict, summaries: list[dict], native_session_ref: str | None, now: float,
                 *, failures: dict | None = None, consumed_model_call: bool = True):
@@ -375,7 +493,9 @@ class TimelineSummaryStore:
             existing_deadline = quest['next_scan_at'] if quest['next_scan_at'] > 0 else fallback
             deadline = min(existing_deadline, fallback) if existing_deadline > now else fallback
             decision_cut = observation if same_cut else quest['scan_decision_observed_at']
-            if consumed_model_call:
+            current_privacy_epoch = int(quest['privacy_epoch'])
+            privacy_superseded = int(job.get('privacy_epoch', 0)) < current_privacy_epoch
+            if consumed_model_call and not privacy_superseded:
                 self._record_call(db, job['quest_ref'], native_session_ref)
             db.execute('''UPDATE quests SET scan_interval_seconds=?,next_scan_at=?,
                 scan_decision_observed_at=? WHERE quest_ref=?''',
@@ -383,7 +503,7 @@ class TimelineSummaryStore:
             # Settle the original provider operation before scheduling corrections.
             # Distinct operation IDs keep its durable spool recoverable until this
             # transaction commits, even if the process stops before spool cleanup.
-            recorded_native = native_session_ref if consumed_model_call else None
+            recorded_native = native_session_ref if (consumed_model_call and not privacy_superseded) else None
             db.execute("UPDATE jobs SET status=?,error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
                        ('failed' if failures else 'completed',
                         'timeline_summary_output_invalid' if failures else None, recorded_native, job['job_ref']))
@@ -414,13 +534,15 @@ class TimelineSummaryStore:
                            (count, retry_at, job['quest_ref'], key))
                 retry_nodes.append({**node, 'retry_feedback': feedback})
             if retry_nodes:
-                request = {'nodes': retry_nodes, 'native_session_ref': native_session_ref,
-                           'observed_at': job['observed_at'], 'output_language': job['output_language']}
+                retry_native = None if privacy_superseded else native_session_ref
+                request = {'nodes': retry_nodes, 'native_session_ref': retry_native,
+                           'observed_at': job['observed_at'], 'output_language': job['output_language'],
+                           'privacy_epoch': current_privacy_epoch}
                 from meta_research.owners.common import random_base36
                 db.execute("""INSERT INTO jobs(job_ref,quest_ref,request_json,status,created_at,error_code,retry_at,native_session_ref)
                     VALUES (?,?,?,'queued',?,?,?,?)""",
                     ('timeline-summary-' + random_base36(), job['quest_ref'], _json(request), now,
-                     retry_codes[0], min_retry_at, native_session_ref))
+                     retry_codes[0], min_retry_at, retry_native))
             self._bump(db, job['quest_ref'])
 
     def fail(self, job: dict, code: str, now: float, native_session_ref: str | None = None, *, terminal: bool = False):
@@ -428,6 +550,9 @@ class TimelineSummaryStore:
             state = db.execute("SELECT status FROM jobs WHERE job_ref=?", (job['job_ref'],)).fetchone()
             if state is None or state['status'] != 'active':
                 return
+            quest = db.execute("SELECT privacy_epoch FROM quests WHERE quest_ref=?", (job['quest_ref'],)).fetchone()
+            current_privacy_epoch = int(quest['privacy_epoch']) if quest is not None else 0
+            privacy_superseded = int(job.get('privacy_epoch', 0)) < current_privacy_epoch
             retry_at = now + DEFAULT_SCAN_SECONDS
             retryable_nodes = []
             for node in job['nodes']:
@@ -446,30 +571,36 @@ class TimelineSummaryStore:
                     WHERE quest_ref=? AND node_key=?""",
                     (failures, retry_at, job['quest_ref'], node['node_key']))
                 retryable_nodes.append(node)
-            if terminal:
-                native_session_ref = native_session_ref or job['native_session_ref']
-                self._record_call(db, job['quest_ref'], native_session_ref)
+            if privacy_superseded:
+                effective_native = None
+            elif terminal:
+                effective_native = native_session_ref or job['native_session_ref']
+                self._record_call(db, job['quest_ref'], effective_native)
             elif native_session_ref:
+                effective_native = native_session_ref
                 db.execute("UPDATE quests SET native_session_ref=? WHERE quest_ref=?", (native_session_ref, job['quest_ref']))
+            else:
+                effective_native = job['native_session_ref']
             request = {
                 'nodes': retryable_nodes,
-                'native_session_ref': native_session_ref if native_session_ref else job['native_session_ref'],
+                'native_session_ref': effective_native,
                 'observed_at': job['observed_at'],
                 'output_language': job['output_language'],
+                'privacy_epoch': current_privacy_epoch,
             }
             if not retryable_nodes:
                 db.execute("UPDATE jobs SET status='failed',error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
-                           (code, native_session_ref, job['job_ref']))
+                           (code, effective_native, job['job_ref']))
             elif terminal:
                 # Keep an immutable terminal operation if spool cleanup fails.
                 # The next call retains this basis under a fresh operation ID.
                 db.execute("UPDATE jobs SET status='failed',error_code=?,request_json='{}',native_session_ref=? WHERE job_ref=?",
-                           (code, native_session_ref, job['job_ref']))
+                           (code, effective_native, job['job_ref']))
                 from meta_research.owners.common import random_base36
                 db.execute("""INSERT INTO jobs(job_ref,quest_ref,request_json,status,created_at,error_code,retry_at,native_session_ref)
                     VALUES (?,?,?,'queued',?,?,?,?)""",
                     ('timeline-summary-' + random_base36(), job['quest_ref'], _json(request), now,
-                     code, retry_at, native_session_ref))
+                     code, retry_at, effective_native))
             else:
                 db.execute("""UPDATE jobs SET status='failed',error_code=?,request_json=?,retry_at=?,
                            native_session_ref=? WHERE job_ref=?""",
@@ -532,17 +663,22 @@ class TimelineSummaryService:
 
     def _observe(self, quest_ref: str, now: float):
         # Reserve the next scan before I/O, so a failed post-generation read
-        # cannot turn a publication retry into repeated source scans.
+        # cannot turn a publication retry into repeated source scans. Keep any
+        # persisted wake_pending until sync succeeds so crashes/transient errors
+        # never lose a paused-Quest refresh.
         reserved = self.store.schedule_scan(quest_ref, now)
         with self._scan_lock:
             self._next_scan[quest_ref] = reserved
-            self._woken_quests.discard(quest_ref)
         nodes = self.reader.read(quest_ref)
         language = self._language()
         version = {'language': language, 'prompt': self._prompt_version()}
         for node in nodes:
             node['source_hash'] = canonical_hash({'source': node['source_hash'], **version})
         changed = self.store.sync(quest_ref, nodes, now, language=language)
+        with self._scan_lock:
+            if self._next_scan.get(quest_ref) == reserved:
+                self._woken_quests.discard(quest_ref)
+                self.store.clear_wake(quest_ref, min_next_scan_at=reserved)
         return changed
 
     def _finish(self, job: dict):
@@ -559,13 +695,17 @@ class TimelineSummaryService:
         watcher = getattr(self.reader, 'milestone_quests_since', None)
         if not callable(watcher):
             return
+        if self._last_feed_revision is None:
+            self._last_feed_revision = self.store.get_last_feed_revision()
         try:
             latest_rev, quests = watcher(self._last_feed_revision)
         except Exception:
             return
-        self._last_feed_revision = latest_rev
         for quest_ref in quests:
             self.notify_milestone(quest_ref)
+        if isinstance(latest_rev, int):
+            self._last_feed_revision = latest_rev
+            self.store.set_last_feed_revision(latest_rev)
 
     def process_once(self) -> bool:
         from meta_research.timeline_summary_provider import TimelineSummaryBatchError
@@ -579,7 +719,10 @@ class TimelineSummaryService:
             for quest_ref in self.reader.quest_refs():
                 with self._scan_lock:
                     if quest_ref not in self._next_scan:
-                        self._next_scan[quest_ref] = self.store.scan_schedule(quest_ref)[0]
+                        due, _, persisted_wake = self.store.scan_state(quest_ref)
+                        self._next_scan[quest_ref] = due
+                        if persisted_wake:
+                            self._woken_quests.add(quest_ref)
                     due_at = self._next_scan[quest_ref]
                     woken = quest_ref in self._woken_quests
                 if due_at <= now:

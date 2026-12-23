@@ -26,6 +26,7 @@ import base64
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 
@@ -1411,3 +1412,686 @@ def test_research_recorder_skill_aligned_with_t12a2_contract():
     assert "brief_reports" in body and "escalation" in body
     assert "不等于失败" in body or "非失败" in body or "绝不" in body
     assert "is_latest_epoch" in body
+
+
+# ---------------------------------------------------------------------------
+# 7. Razor Adjudicator Bucket-1 regressions (#1, #3, #4, #5, #6, #7)
+# ---------------------------------------------------------------------------
+
+
+def test_razor_f1_hide_material_purges_summary_and_session_blocks_inflight_restore(tmp_path: Path):
+    """Hiding a material clears prior summary & native session and blocks in-flight jobs from restoring either,
+    while normal non-privacy research progress preserves previous_summary and native session."""
+    store = TimelineSummaryStore(tmp_path / "f1-privacy.sqlite3")
+
+    def _cycle_node(mat_refs: list[str], extra_rev: int = 1) -> dict:
+        sources = [
+            {
+                "ref": "cycle-1",
+                "label": "本轮研究重点",
+                "binding": {"kind": "cycle", "cycle_ref": "cycle-1", "question_ref": "q-1", "ordinal": 1},
+            },
+            {
+                "ref": "constraint-1",
+                "label": "人类确认指导与材料",
+                "binding": {
+                    "kind": "human_guidance",
+                    "constraint_ref": "constraint-1",
+                    "revision": extra_rev,
+                    "guidance_hash": "1" * 64,
+                    "material_refs": list(mat_refs),
+                },
+            },
+        ]
+        return {
+            "node_key": "cycle:cycle-1",
+            "kind": "cycle",
+            "quest_ref": "quest-1",
+            "question_ref": "q-1",
+            "cycle_ref": "cycle-1",
+            "source_hash": canonical_hash({"mats": mat_refs, "rev": extra_rev}),
+            "sources": sources,
+        }
+
+    # Initial sync with M1 & M2 visible; publish summary mentioning M2 under native session "sess-with-m2"
+    store.sync("quest-1", [_cycle_node(["M1", "M2"], extra_rev=1)], now=100.0)
+    job1 = store.claim(100.0, "zh")
+    assert job1 is not None
+    store.publish(
+        job1,
+        [
+            {
+                "node_key": "cycle:cycle-1",
+                "source_hash": job1["nodes"][0]["source_hash"],
+                "summary": "依据 M1 和机密材料 M2 完成初步核查。",
+                "summary_kind": "process",
+                "milestone": False,
+                "source_refs": ["cycle-1", "constraint-1"],
+            }
+        ],
+        "sess-with-m2",
+        now=101.0,
+    )
+
+    # Normal non-privacy update (e.g., guidance revision bump with same/expanded materials) preserves summary & session
+    store.sync("quest-1", [_cycle_node(["M1", "M2"], extra_rev=2)], now=110.0)
+    inflight_job = store.claim(110.0, "zh")
+    assert inflight_job is not None
+    assert inflight_job["native_session_ref"] == "sess-with-m2"
+    assert inflight_job["nodes"][0]["previous_summary"] == "依据 M1 和机密材料 M2 完成初步核查。"
+
+    # While inflight_job is running, user hides M2 -> material_refs contracts ["M1", "M2"] -> ["M1"]
+    store.sync("quest-1", [_cycle_node(["M1"], extra_rev=2)], now=120.0)
+
+    # Immediately purged: summary is NULL, native session cleared, privacy_epoch incremented
+    after_hide = store.query("quest-1")["nodes"][0]
+    assert after_hide["summary"] is None
+    assert after_hide["status"] == "pending"
+    with sqlite3.connect(store.path) as db:
+        db.row_factory = sqlite3.Row
+        qrow = db.execute(
+            "SELECT native_session_ref, session_call_count, privacy_epoch FROM quests WHERE quest_ref='quest-1'"
+        ).fetchone()
+        assert qrow["native_session_ref"] is None
+        assert qrow["session_call_count"] == 0
+        assert qrow["privacy_epoch"] == 1
+
+    # Stale inflight_job finishes and attempts to publish old summary & old native session -> MUST BE BLOCKED!
+    store.publish(
+        inflight_job,
+        [
+            {
+                "node_key": "cycle:cycle-1",
+                "source_hash": inflight_job["nodes"][0]["source_hash"],
+                "summary": "旧批次残留机密材料 M2 摘要。",
+                "summary_kind": "process",
+                "milestone": False,
+                "source_refs": ["cycle-1", "constraint-1"],
+            }
+        ],
+        "sess-with-m2",
+        now=125.0,
+    )
+    after_stale = store.query("quest-1")["nodes"][0]
+    assert after_stale["summary"] is None, "Stale in-flight job must not restore hidden material summary!"
+    assert after_stale["status"] == "pending"
+    with sqlite3.connect(store.path) as db:
+        db.row_factory = sqlite3.Row
+        qrow = db.execute(
+            "SELECT native_session_ref, session_call_count FROM quests WHERE quest_ref='quest-1'"
+        ).fetchone()
+        assert qrow["native_session_ref"] is None, "Stale in-flight job must not resurrect poisoned native session!"
+        assert qrow["session_call_count"] == 0
+
+    # Fresh job starts cleanly with no native_session_ref and no previous_summary, and publishes cleanly
+    fresh_job = store.claim(130.0, "zh")
+    assert fresh_job is not None
+    assert fresh_job["native_session_ref"] is None
+    assert fresh_job["nodes"][0]["previous_summary"] is None
+    store.publish(
+        fresh_job,
+        [
+            {
+                "node_key": "cycle:cycle-1",
+                "source_hash": fresh_job["nodes"][0]["source_hash"],
+                "summary": "依据当前可见材料 M1 整理进展。",
+                "summary_kind": "process",
+                "milestone": False,
+                "source_refs": ["cycle-1", "constraint-1"],
+            }
+        ],
+        "sess-clean-new",
+        now=135.0,
+    )
+    final_node = store.query("quest-1")["nodes"][0]
+    assert final_node["status"] == "ready"
+    assert final_node["summary"] == "依据当前可见材料 M1 整理进展。"
+    with sqlite3.connect(store.path) as db:
+        db.row_factory = sqlite3.Row
+        qrow = db.execute("SELECT native_session_ref, session_call_count FROM quests WHERE quest_ref='quest-1'").fetchone()
+        assert qrow["native_session_ref"] == "sess-clean-new"
+        assert qrow["session_call_count"] == 1
+
+
+def test_razor_f3_paused_quest_visibility_toggle_survives_restart_before_poll_and_during_delay(tmp_path: Path):
+    """Hiding material on a paused Quest survives daemon restarts both before feed poll and during wake delay."""
+    runtime = _runtime(
+        tmp_path / "f3-rt",
+        idea_skill=_DeterministicIdeaSkill(),
+        plan_skill=_DeterministicPlanSkill(no_gap=False),
+    )
+    try:
+        quest_a = _create_named_quest(runtime, "f3-paused").quest_ref
+        mat_dir = tmp_path / "f3-mats"
+        mat_dir.mkdir()
+        m1_file = mat_dir / "protocol_v1.txt"
+        m1_file.write_text("Protocol v1.\n", encoding="utf-8")
+
+        hc = runtime.owners.human_collaboration
+        sel_m1 = runtime.root_workspaces.server_files.inspect(str(m1_file.resolve()))
+        guidance = hc.submit_human_guidance(
+            quest_ref=quest_a,
+            original_text="Check protocol v1.",
+            strength=3,
+            idempotency_key="f3-guide-1",
+            work_materials={
+                "receiver": hc.material_receiver("quest", quest_a),
+                "selections": [sel_m1],
+                "description": "Protocol v1 material",
+            },
+            semantic_scope={"kind": "quest", "quest_ref": quest_a},
+        )
+        constraint_ref = guidance["constraint_ref"]
+        ref_m1 = hc.query_quest_work_materials(quest_a)[0]["reference_ref"]
+
+        reader = TimelineSummarySourceReader(runtime)
+        store_path = tmp_path / "f3-recorder" / "summaries.sqlite3"
+        now = [100.0]
+
+        class _StubProvider:
+            def reconcile_job(self, job_ref):
+                return "absent"
+
+            def summarize(self, *, quest_ref, nodes, native_session_ref, job_ref, output_language="zh", observed_at=0.0):
+                return (
+                    [
+                        {
+                            "node_key": n["node_key"],
+                            "source_hash": n["source_hash"],
+                            "summary": f"摘要 {n['node_key']}",
+                            "summary_kind": "process",
+                            "milestone": False,
+                            "source_refs": [n["sources"][0]["ref"]],
+                        }
+                        for n in nodes
+                    ],
+                    "sess-f3-1",
+                )
+
+            def finish_job(self, job_ref):
+                pass
+
+        # 1) Initial run scans Quest A, summarizes it, and persists last_feed_revision
+        svc1 = TimelineSummaryService(TimelineSummaryStore(store_path), reader, _StubProvider, clock=lambda: now[0])
+        assert svc1.process_once() is True
+        assert TimelineSummaryStore(store_path).get_last_feed_revision() is not None
+
+        # Suspend Quest A so is_quest_active(quest_a) is False
+        with runtime._database.write() as conn:
+            conn.execute(
+                text("UPDATE ae_foreground_heads SET status='suspended' WHERE quest_ref=:q"),
+                {"q": quest_a},
+            )
+        assert reader.is_quest_active(quest_a) is False
+
+        # 2) Hide M1 while recorder daemon is stopped (before poll!)
+        hc.set_work_material_visibility(ref_m1, visible_to_agents=False)
+
+        # Restart #1 at t=120.0: polls durable_feed from persisted last_feed_revision, schedules wake at t=130.0
+        now[0] = 120.0
+        svc2 = TimelineSummaryService(TimelineSummaryStore(store_path), reader, _StubProvider, clock=lambda: now[0])
+        svc2.process_once()
+        due_at, _, wake_pending = TimelineSummaryStore(store_path).scan_state(quest_a)
+        assert wake_pending is True
+        assert due_at == pytest.approx(130.0)
+
+        # 3) Restart #2 DURING the 10s delay window, then wake at t=135.0 (> due_at=130.0)
+        now[0] = 135.0
+        svc3 = TimelineSummaryService(TimelineSummaryStore(store_path), reader, _StubProvider, clock=lambda: now[0])
+        assert svc3.process_once() is True
+
+        # Verify paused Quest A WAS refreshed, M1 removed from binding, and wake_pending cleared!
+        _, _, wake_after = TimelineSummaryStore(store_path).scan_state(quest_a)
+        assert wake_after is False
+        with sqlite3.connect(store_path) as db:
+            db.row_factory = sqlite3.Row
+            cycle_row = db.execute(
+                "SELECT node_json FROM nodes WHERE quest_ref=? AND node_key LIKE 'cycle:%'",
+                (quest_a,),
+            ).fetchone()
+            cycle_parsed = json.loads(cycle_row["node_json"])
+            guide_src = next(s for s in cycle_parsed["sources"] if s["ref"] == constraint_ref)
+            assert guide_src["binding"]["material_refs"] == []
+    finally:
+        runtime.close()
+
+
+def test_razor_f4_frozen_reasoning_strips_post_scan_human_completion_decision(tmp_path: Path):
+    """Post-scan hc_quest_completion_contexts decision must not leak into frozen Reasoning inline facts or read_source."""
+    from test_public_quest_completion import (
+        _accepted_candidate,
+        _completion_runtime,
+        _finish_reasoning_stage,
+        _tick_completion,
+    )
+
+    runtime = _completion_runtime(tmp_path / "f4-rt")
+    try:
+        quest, _accepted, decision, binding = _accepted_candidate(runtime)
+        quest_ref = str(quest["quest_ref"])
+        _finish_reasoning_stage(runtime)
+
+        reader = TimelineSummarySourceReader(runtime)
+        # Scan BEFORE any human completion decision exists
+        frozen_nodes = reader.read(quest_ref)
+        reasoning_node = next(n for n in frozen_nodes if n["kind"] == "stage" and n["stage"] == "reasoning")
+        cycle_node = next(n for n in frozen_nodes if n["kind"] == "cycle")
+        reasoning_art_ref = next(
+            s["ref"]
+            for s in reasoning_node["sources"]
+            if (s.get("binding") or {}).get("kind") == "artifact" and (s.get("binding") or {}).get("stage") == "reasoning"
+        )
+
+        # NOW human confirms completion AFTER scan!
+        runtime.quest_completion.start(
+            source_outcome_ref=str(decision.outcome_ref),
+            candidate_completion_ref=str(binding["transition_ref"]),
+            idempotency_key="f4-comp-start",
+        )
+        previewed = _tick_completion(runtime, "human_collaboration")
+        preview = previewed["human_confirmation"]["preview"]
+        runtime.owners.human_collaboration.decide_quest_completion(
+            preview_ref=str(preview["ref"]),
+            preview_hash=str(preview["hash"]),
+            decision="confirmed",
+            idempotency_key="f4-comp-confirm",
+        )
+
+        # Frozen Reasoning inline_research_facts & read_source MUST NOT expose post-scan human_decision!
+        facts = reader.inline_research_facts(quest_ref, frozen_nodes)
+        r_facts = facts[reasoning_node["node_key"]]["reasoning"]
+        c_facts = facts[cycle_node["node_key"]]["reasoning"]
+        assert "human_decision" not in r_facts
+        assert "human_decision" not in c_facts
+
+        art_detail = reader.read_source(quest_ref, reasoning_node, reasoning_art_ref)
+        assert "human_decision" not in (art_detail.get("transition") or {})
+    finally:
+        runtime.close()
+
+
+def test_razor_f5_rejected_completion_context_uses_foreground_epoch_for_reassessment_pending(tmp_path: Path):
+    """Rejected completion context storing authoritative `foreground_epoch` marks epoch N pending
+    and clears `reassessment_pending` once epoch N+1 Reasoning commits, allowing accepted_conclusion."""
+    from meta_research.composition import build_production_runtime
+    from meta_research.paths import prepare_data_root
+    from meta_research.reasoning_skill import ReasoningSkillDraft
+    from test_public_quest_completion import (
+        _CandidateCompletionReasoningSkill,
+        _DeterministicDraftingAdapter,
+        _DeterministicProbe,
+        _NoViableIdeaSkill,
+        _accepted_candidate,
+        _finish_reasoning_stage,
+        _tick_completion,
+    )
+
+    class _PerEpochCompletionReasoningSkill(_CandidateCompletionReasoningSkill):
+        def generate_draft(self, request):
+            self._freeze_primary_guidance(request)
+            return ReasoningSkillDraft(
+                draft=self._output(request),
+                primary_session_ref=request.native_session_ref
+                or f"completion-reasoning-primary-e{request.foreground_epoch}",
+                adapter_kind="test_deterministic",
+            )
+
+    drafting = _DeterministicDraftingAdapter()
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "f5-rt"),
+        proposal_drafter=drafting,
+        intent_drafting_provider=drafting,
+        host_compute_probe=_DeterministicProbe(),
+        idea_skill_provider=_NoViableIdeaSkill(),
+        reasoning_skill_provider=_PerEpochCompletionReasoningSkill(),
+    )
+    try:
+        quest, _accepted, decision, binding = _accepted_candidate(runtime)
+        quest_ref = str(quest["quest_ref"])
+        _finish_reasoning_stage(runtime)
+
+        # Reject epoch-N completion via real HC owner (writes authoritative `foreground_epoch` into source_json)
+        runtime.quest_completion.start(
+            source_outcome_ref=str(decision.outcome_ref),
+            candidate_completion_ref=str(binding["transition_ref"]),
+            idempotency_key="f5-comp-start",
+        )
+        previewed = _tick_completion(runtime, "human_collaboration")
+        preview = previewed["human_confirmation"]["preview"]
+        runtime.owners.human_collaboration.decide_quest_completion(
+            preview_ref=str(preview["ref"]),
+            preview_hash=str(preview["hash"]),
+            decision="rejected",
+            idempotency_key="f5-comp-reject",
+        )
+        assert runtime.quest_completion.process_once() is True
+
+        # Sanity-check the real DB row uses `foreground_epoch` and NOT `epoch`
+        with runtime._database.read() as conn:
+            src_json = conn.execute(
+                text("SELECT source_json FROM hc_quest_completion_contexts WHERE quest_ref=:q"),
+                {"q": quest_ref},
+            ).scalar_one()
+        src_obj = json.loads(src_json)
+        assert isinstance(src_obj.get("foreground_epoch"), int)
+        assert "epoch" not in src_obj
+
+        reader = TimelineSummarySourceReader(runtime)
+        # Before epoch N+1 commits: reassessment_pending MUST be True
+        nodes_pending = reader.read(quest_ref)
+        r_pending = next(n for n in nodes_pending if n["kind"] == "stage" and n["stage"] == "reasoning")
+        assert r_pending.get("reassessment_pending") is True
+
+        # Now commit epoch N+1 Reasoning on the same cycle via real Owners!
+        for _ in range(15):
+            view = runtime.reasoning_stage.query_current()
+            if view["stage_commit"] is not None:
+                break
+            assert runtime.reasoning_stage.process_once()
+        else:
+            raise AssertionError("Epoch N+1 Reasoning did not commit")
+
+        # After epoch N+1 commits: reassessment_pending MUST clear to False and latest artifact allows accepted_conclusion!
+        nodes_reassessed = reader.read(quest_ref)
+        r_reassessed = next(n for n in nodes_reassessed if n["kind"] == "stage" and n["stage"] == "reasoning")
+        assert r_reassessed.get("reassessment_pending") is not True
+        r_artifacts = [
+            s for s in r_reassessed["sources"]
+            if (s.get("binding") or {}).get("kind") == "artifact" and (s.get("binding") or {}).get("stage") == "reasoning"
+        ]
+        assert len(r_artifacts) >= 2
+        latest_art = r_artifacts[-1]
+        assert latest_art["binding"]["is_latest_epoch"] is True
+        assert latest_art["binding"]["reassessment_pending"] is False
+
+        # Provider MUST accept summary_kind="accepted_conclusion" citing latest epoch N+1 artifact!
+        ok_runner = _HashlessRecorderRunner(
+            {
+                "summaries": [
+                    {
+                        "node_key": r_reassessed["node_key"],
+                        "summary": "经人类驳回重评后，最新纪元形成正式比较结论。",
+                        "summary_kind": "accepted_conclusion",
+                        "milestone": True,
+                        "source_refs": [latest_art["ref"]],
+                    }
+                ]
+            }
+        )
+        rows, _ = CodexTimelineSummaryAdapter(
+            tmp_path / "f5-prov", process_runner=ok_runner, channels=ok_runner.channels
+        ).summarize(
+            quest_ref=quest_ref,
+            nodes=[r_reassessed],
+            native_session_ref=None,
+            job_ref="job-f5-ok",
+            observed_at=100.0,
+        )
+        assert rows[0]["summary_kind"] == "accepted_conclusion"
+    finally:
+        runtime.close()
+
+
+def test_razor_f6_plan_bundle_reasoning_honest_projection_and_truncation_markers(tmp_path: Path):
+    """Plan/Bundle preserve all legal 25+ items without silent drop at 16/24; >64 and Reasoning >6 targets expose totals & flags."""
+    from meta_research.timeline_summary_sources import (
+        _extract_frozen_bundle_facts,
+        _extract_frozen_plan_facts,
+    )
+
+    plan_25 = _extract_frozen_plan_facts(
+        {
+            "status": "accepted",
+            "content": {
+                "rationale": "Full 25-brief plan.",
+                "obligations": [
+                    {"key": f"O{i}", "statement": f"Obligation {i}", "status": "covered"} for i in range(1, 26)
+                ],
+                "work_briefs": [
+                    {"key": f"W{i}", "goal": f"Goal {i}", "obligation_keys": [f"O{i}"]} for i in range(1, 26)
+                ],
+                "bundle_disposition": "work_required",
+            },
+        }
+    )
+    assert len(plan_25["obligations"]) == 25
+    assert len(plan_25["work_briefs"]) == 25
+    assert plan_25["work_briefs"][-1]["key"] == "W25"
+    assert "work_briefs_truncated" not in plan_25
+
+    plan_reader = {"operation_id": READ_SOURCE, "arguments": {"node_key": "stage:c1:plan", "source_ref": "plan-art-1"}}
+    plan_70 = _extract_frozen_plan_facts(
+        {
+            "status": "accepted",
+            "content": {
+                "rationale": "Oversized 70-brief plan.",
+                "obligations": [
+                    {"key": f"O{i}", "statement": f"Obligation {i}", "status": "covered"} for i in range(1, 71)
+                ],
+                "work_briefs": [
+                    {"key": f"W{i}", "goal": f"Goal {i}", "obligation_keys": [f"O{i}"]} for i in range(1, 71)
+                ],
+                "bundle_disposition": "work_required",
+            },
+        },
+        reader=plan_reader,
+    )
+    assert len(plan_70["obligations"]) == 64
+    assert plan_70["obligations_total"] == 70
+    assert plan_70["obligations_truncated"] is True
+    assert len(plan_70["work_briefs"]) == 64
+    assert plan_70["work_briefs_total"] == 70
+    assert plan_70["work_briefs_truncated"] is True
+    assert plan_70["detail_reader"] == plan_reader
+
+    bundle_25 = _extract_frozen_bundle_facts(
+        {
+            "status": "accepted",
+            "content": {
+                "disposition": "completed",
+                "formal_plan_ref": "plan-1",
+                "brief_reports": [
+                    {"brief_key": f"W{i}", "execution": "completed", "note": "ok"} for i in range(1, 25)
+                ]
+                + [{"brief_key": "W25", "execution": "not_executed", "note": "Critical control skipped due to missing calibration."}],
+                "notes": "24 completed, W25 unexecuted.",
+                "escalation": None,
+            },
+        }
+    )
+    assert len(bundle_25["brief_reports"]) == 25
+    assert bundle_25["brief_reports"][-1]["brief_key"] == "W25"
+    assert bundle_25["brief_reports"][-1]["execution"] == "not_executed"
+    assert "brief_reports_truncated" not in bundle_25
+
+    bundle_reader = {"operation_id": READ_SOURCE, "arguments": {"node_key": "stage:c1:bundle", "source_ref": "bundle-art-1"}}
+    bundle_70 = _extract_frozen_bundle_facts(
+        {
+            "status": "accepted",
+            "content": {
+                "disposition": "completed",
+                "formal_plan_ref": "plan-1",
+                "brief_reports": [
+                    {"brief_key": f"W{i}", "execution": "completed", "note": "ok"} for i in range(1, 71)
+                ],
+                "notes": "70 briefs.",
+                "escalation": None,
+            },
+        },
+        reader=bundle_reader,
+    )
+    assert len(bundle_70["brief_reports"]) == 64
+    assert bundle_70["brief_reports_total"] == 70
+    assert bundle_70["brief_reports_truncated"] is True
+    assert bundle_70["detail_reader"] == bundle_reader
+
+    # Real SQLite runtime with 8 targets -> stage:reasoning MUST expose targets_total=8 & targets_truncated=True!
+    from test_r8_batch_d_regressions import _r8_exact_raw_bytes_normal_finalization
+
+    runtime, handle, _manifest, _commit = _r8_exact_raw_bytes_normal_finalization(tmp_path / "f6-rt")
+    try:
+        with runtime._database.write() as conn:
+            t_info = conn.execute(
+                text(
+                    "SELECT g.quest_ref, g.cycle_ref, g.graph_ref "
+                    "FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "WHERE t.target_ref = :tref"
+                ),
+                {"tref": handle.target_ref},
+            ).first()
+            quest_ref, cycle_ref, graph_ref = str(t_info.quest_ref), str(t_info.cycle_ref), str(t_info.graph_ref)
+            max_ord = int(
+                conn.execute(
+                    text("SELECT COALESCE(MAX(ordinal), 0) FROM rg_targets WHERE graph_ref = :g"),
+                    {"g": graph_ref},
+                ).scalar_one()
+            )
+            for idx in range(1, 8):
+                _seed_target_with_graph(
+                    conn,
+                    graph_ref=graph_ref,
+                    target_ref=f"t_extra_{idx}",
+                    target_key=f"extra_case_{idx}",
+                    ordinal=max_ord + idx,
+                )
+
+        reader = TimelineSummarySourceReader(runtime)
+        nodes = reader.read(quest_ref)
+        facts = reader.inline_research_facts(quest_ref, nodes)
+        r_facts = facts[f"stage:{cycle_ref}:reasoning"]
+        assert len(r_facts["targets"]) == 6
+        assert r_facts["targets_total"] == 8
+        assert r_facts["targets_truncated"] is True
+    finally:
+        runtime.close()
+
+
+def test_razor_f7_terminal_target_read_source_never_leaks_64hex_hashes_or_internal_receipts(tmp_path: Path):
+    """read_source on TechnicalBlocker, GoalWorkDisposition, and SemanticBarrier handoffs emits zero 64-hex hashes or internal receipts."""
+    from test_r8_batch_d_regressions import _r8_exact_raw_bytes_normal_finalization
+
+    runtime, handle, _manifest, _commit = _r8_exact_raw_bytes_normal_finalization(tmp_path / "f7-rt")
+    hex64_re = re.compile(r"\b[0-9a-fA-F]{64}\b")
+    try:
+        with runtime._database.write() as conn:
+            t_info = conn.execute(
+                text(
+                    "SELECT g.quest_ref, g.cycle_ref, g.graph_ref "
+                    "FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "WHERE t.target_ref = :tref"
+                ),
+                {"tref": handle.target_ref},
+            ).first()
+            quest_ref, cycle_ref, graph_ref = str(t_info.quest_ref), str(t_info.cycle_ref), str(t_info.graph_ref)
+            max_ord = int(
+                conn.execute(
+                    text("SELECT COALESCE(MAX(ordinal), 0) FROM rg_targets WHERE graph_ref = :g"),
+                    {"g": graph_ref},
+                ).scalar_one()
+            )
+            for idx, (tref, tkey) in enumerate(
+                [("t_f7_tech", "f7_tech"), ("t_f7_disp", "f7_disp"), ("t_f7_sem", "f7_sem")], start=1
+            ):
+                _seed_target_with_graph(
+                    conn, graph_ref=graph_ref, target_ref=tref, target_key=tkey, ordinal=max_ord + idx
+                )
+
+            _seed_handoff(
+                conn,
+                manifest_ref="hm_f7_tech",
+                target_ref="t_f7_tech",
+                terminal_obj={
+                    **projection_plain_value(
+                        TechnicalBlocker(
+                            target_ref="t_f7_tech",
+                            target_run_ref="trun_f7_tech",
+                            execution_attempt_ref="att_f7_tech",
+                            execution_fence_ref="fence_f7_tech",
+                            blocker_ref="blk_f7",
+                            blocker_receipt=ReceiptProof(
+                                receipt_ref="rcpt_blk_f7",
+                                subject_ref="blk_f7",
+                                verified=True,
+                                currentness_known=True,
+                                current=True,
+                            ),
+                            reason="GPU driver reset mid-run.",
+                            recovery_ready=False,
+                            origin="system",
+                            attempted_work="Running step 100.",
+                        )
+                    ),
+                    "kind": "technical_blocker",
+                    "asset_manifest_sha256": "a" * 64,
+                },
+            )
+            _seed_handoff(
+                conn,
+                manifest_ref="hm_f7_disp",
+                target_ref="t_f7_disp",
+                terminal_obj={
+                    "kind": "goal_work_disposition",
+                    "target_ref": "t_f7_disp",
+                    "goal_work_intent_ref": "intent_f7_1",
+                    "decision_kind": "stop",
+                    "reason": "Stopped cleanly after goal evolution.",
+                    "goal_revision_receipt_ref": "rcpt_grev_f7",
+                    "goal_revision_receipt_hash": "b" * 64,
+                    "external_reconciliations": [{"receipt": "rcpt_ext_f7", "hash": "c" * 64}],
+                },
+            )
+            _seed_handoff(
+                conn,
+                manifest_ref="hm_f7_sem",
+                target_ref="t_f7_sem",
+                terminal_obj=SemanticBarrier(
+                    target_ref="t_f7_sem",
+                    target_run_ref="trun_f7_sem",
+                    execution_attempt_ref="att_f7_sem",
+                    execution_fence_ref="fence_f7_sem",
+                    experiment_keys=("W1",),
+                    reason="Control cohort violates independence.",
+                    route_dispositions=(
+                        RouteDisposition(
+                            disposition_ref="rd_f7",
+                            route_ref="route_f7",
+                            experiment_keys=("W1",),
+                            outcome="blocked",
+                            required_changes=("Use stratified split.",),
+                            evidence_refs=("ev_f7",),
+                        ),
+                    ),
+                    attempted_work="Evaluated independence diagnostics.",
+                    evidence_refs=("ev_f7",),
+                    required_changes=("Use stratified split.",),
+                ),
+                semantic_barrier_fact_ref="sb_f7",
+            )
+
+        reader = TimelineSummarySourceReader(runtime)
+        nodes = reader.read(quest_ref)
+        for tref, sref in [("t_f7_tech", "hm_f7_tech"), ("t_f7_disp", "hm_f7_disp"), ("t_f7_sem", "hm_f7_sem")]:
+            node = next(n for n in nodes if n["node_key"] == f"target:{cycle_ref}:{tref}")
+            detail = reader.read_source(quest_ref, node, sref)
+            serialized = json.dumps(detail, ensure_ascii=False)
+            assert not hex64_re.search(serialized), f"Leaked 64-hex hash in {tref}: {serialized}"
+            assert "terminal" not in detail
+            assert "goal_work_disposition" not in detail
+            assert "blocker_receipt" not in serialized
+            assert "asset_manifest_sha256" not in serialized
+            assert "goal_revision_receipt_hash" not in serialized
+            assert "goal_revision_receipt_ref" not in serialized
+            assert "external_reconciliations" not in serialized
+            assert detail["outcome_card"]["target_ref"] == tref
+            if tref == "t_f7_sem":
+                assert detail["route_dispositions"] == [
+                    {
+                        "route_ref": "route_f7",
+                        "experiment_keys": ["W1"],
+                        "outcome": "blocked",
+                        "required_changes": ["Use stratified split."],
+                        "evidence_refs": ["ev_f7"],
+                    }
+                ]
+    finally:
+        runtime.close()

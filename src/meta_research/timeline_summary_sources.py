@@ -159,25 +159,22 @@ def _classify_handoff_terminal(term: object, semantic_barrier_fact_ref: object =
     return "unknown"
 
 
-def _extract_frozen_idea_facts(artifact: dict | None) -> dict | None:
+def _extract_frozen_idea_facts(artifact: dict | None, *, reader: dict | None = None) -> dict | None:
     if not isinstance(artifact, dict) or artifact.get("status") != "accepted":
         return None
     content = artifact.get("content")
     if not isinstance(content, dict):
         return None
     candidates = []
-    raw_candidates = content.get("candidates")
-    if isinstance(raw_candidates, list):
-        for idx, item in enumerate(raw_candidates[:12], start=1):
-            if not isinstance(item, dict):
-                continue
-            key = str(item.get("key") or f"C{idx}")
-            candidates.append({
-                "key": key,
-                "direction": _trim_text(item.get("direction"), 160) or key,
-                "rationale": _trim_text(item.get("rationale"), 240),
-                "unknowns": _trim_text(item.get("unknowns"), 240) or "",
-            })
+    raw_candidates = [item for item in (content.get("candidates") or []) if isinstance(item, dict)] if isinstance(content.get("candidates"), list) else []
+    for idx, item in enumerate(raw_candidates[:12], start=1):
+        key = str(item.get("key") or f"C{idx}")
+        candidates.append({
+            "key": key,
+            "direction": _trim_text(item.get("direction"), 160) or key,
+            "rationale": _trim_text(item.get("rationale"), 240),
+            "unknowns": _trim_text(item.get("unknowns"), 240) or "",
+        })
     no_viable = None
     raw_nv = content.get("no_viable")
     if isinstance(raw_nv, dict):
@@ -193,25 +190,34 @@ def _extract_frozen_idea_facts(artifact: dict | None) -> dict | None:
             "summary": _trim_text(raw_nv.get("summary"), 260) or "",
             "considered": considered,
         }
-    return {
+    out: dict = {
         "kind": content.get("kind"),
         "candidates": candidates,
         "recommendation": _trim_text(content.get("recommendation"), 260),
         "no_viable": no_viable,
     }
+    if len(raw_candidates) > len(candidates):
+        out["candidates_total"] = len(raw_candidates)
+        out["candidates_truncated"] = True
+        if reader is not None:
+            out["detail_reader"] = reader
+    return out
 
 
-def _extract_frozen_plan_facts(artifact: dict | None) -> dict | None:
+def _extract_frozen_plan_facts(artifact: dict | None, *, reader: dict | None = None) -> dict | None:
     """Project 3-block PlanDocument (`rationale`, `obligations`, `work_briefs`, `bundle_disposition`)."""
     if not isinstance(artifact, dict) or artifact.get("status") != "accepted":
         return None
     content = artifact.get("content")
     if not isinstance(content, dict):
         return None
+    raw_obligations = (
+        [item for item in content.get("obligations") if isinstance(item, dict)]
+        if isinstance(content.get("obligations"), list)
+        else []
+    )
     obligations = []
-    for item in (content.get("obligations") if isinstance(content.get("obligations"), list) else [])[:16]:
-        if not isinstance(item, dict):
-            continue
+    for item in raw_obligations[:64]:
         ob = {
             "key": str(item.get("key") or ""),
             "statement": _trim_text(item.get("statement"), 200) or "",
@@ -221,12 +227,13 @@ def _extract_frozen_plan_facts(artifact: dict | None) -> dict | None:
         if gap_reason is not None:
             ob["gap_reason"] = gap_reason
         obligations.append(ob)
+    raw_briefs = (
+        [item for item in content.get("work_briefs") if isinstance(item, dict)]
+        if isinstance(content.get("work_briefs"), list)
+        else []
+    )
     briefs = []
-    for idx, item in enumerate(
-        (content.get("work_briefs") if isinstance(content.get("work_briefs"), list) else [])[:16], start=1
-    ):
-        if not isinstance(item, dict):
-            continue
+    for idx, item in enumerate(raw_briefs[:64], start=1):
         brief_key = str(item.get("key") or f"W{idx}")
         brief_entry = {
             "key": brief_key,
@@ -241,15 +248,27 @@ def _extract_frozen_plan_facts(artifact: dict | None) -> dict | None:
             brief_entry["idea_refs"] = idea_refs
         briefs.append(brief_entry)
     disp = content.get("bundle_disposition")
-    return {
+    out: dict = {
         "rationale": _trim_text(content.get("rationale"), 260),
         "obligations": obligations,
         "work_briefs": briefs,
         "bundle_disposition": str(disp) if isinstance(disp, str) and disp else None,
     }
+    truncated = False
+    if len(raw_obligations) > len(obligations):
+        out["obligations_total"] = len(raw_obligations)
+        out["obligations_truncated"] = True
+        truncated = True
+    if len(raw_briefs) > len(briefs):
+        out["work_briefs_total"] = len(raw_briefs)
+        out["work_briefs_truncated"] = True
+        truncated = True
+    if truncated and reader is not None:
+        out["detail_reader"] = reader
+    return out
 
 
-def _extract_frozen_bundle_facts(artifact: dict | None) -> dict | None:
+def _extract_frozen_bundle_facts(artifact: dict | None, *, reader: dict | None = None) -> dict | None:
     """Project BundleReport (`brief_reports`, `notes`, `escalation` {kind, reason, details}).
 
     NEVER treats `escalation != null` as a failure.
@@ -268,17 +287,19 @@ def _extract_frozen_bundle_facts(artifact: dict | None) -> dict | None:
     content = artifact.get("content")
     if not isinstance(content, dict):
         return None
-    brief_reports = []
-    raw_reports = content.get("brief_reports")
-    if isinstance(raw_reports, list):
-        for item in raw_reports[:24]:
-            if not isinstance(item, dict):
-                continue
-            brief_reports.append({
-                "brief_key": str(item.get("brief_key") or ""),
-                "execution": str(item.get("execution") or ""),
-                "note": _trim_text(item.get("note"), 240) or "",
-            })
+    raw_reports = (
+        [item for item in content.get("brief_reports") if isinstance(item, dict)]
+        if isinstance(content.get("brief_reports"), list)
+        else []
+    )
+    brief_reports = [
+        {
+            "brief_key": str(item.get("brief_key") or ""),
+            "execution": str(item.get("execution") or ""),
+            "note": _trim_text(item.get("note"), 240) or "",
+        }
+        for item in raw_reports[:64]
+    ]
     escalation = None
     raw_esc = content.get("escalation")
     if isinstance(raw_esc, dict):
@@ -294,42 +315,44 @@ def _extract_frozen_bundle_facts(artifact: dict | None) -> dict | None:
         "notes": _trim_text(content.get("notes"), 600) or "",
         "escalation": escalation,
     }
+    if len(raw_reports) > len(brief_reports):
+        out["brief_reports_total"] = len(raw_reports)
+        out["brief_reports_truncated"] = True
+        if reader is not None:
+            out["detail_reader"] = reader
     return out
 
 
-def _extract_frozen_reasoning_facts(artifact: dict | None) -> dict | None:
+def _extract_frozen_reasoning_facts(artifact: dict | None, *, reader: dict | None = None) -> dict | None:
     """Project 6-field ScientificOutcome (`essence`, `key_findings`, `cruxes`, `big_picture`, `reframing`, `question_impacts`)."""
     if not isinstance(artifact, dict) or artifact.get("status") != "accepted":
         return None
     content = artifact.get("content")
     if not isinstance(content, dict):
         return None
-    raw_kf = content.get("key_findings") if isinstance(content.get("key_findings"), list) else []
+    raw_kf = [item for item in content.get("key_findings") if isinstance(item, dict)] if isinstance(content.get("key_findings"), list) else []
     key_findings = [
         {
             "statement": _trim_text(item.get("statement"), 240) or "",
             "evidence_refs": [str(r) for r in (item.get("evidence_refs") or [])[:6] if isinstance(r, str)],
         }
         for item in raw_kf[:8]
-        if isinstance(item, dict)
     ]
-    raw_cruxes = content.get("cruxes") if isinstance(content.get("cruxes"), list) else []
+    raw_cruxes = [item for item in content.get("cruxes") if isinstance(item, dict)] if isinstance(content.get("cruxes"), list) else []
     cruxes = [
         {
             "problem": _trim_text(item.get("problem"), 200) or "",
             "why_critical": _trim_text(item.get("why_critical"), 200) or "",
         }
         for item in raw_cruxes[:5]
-        if isinstance(item, dict)
     ]
-    raw_impacts = content.get("question_impacts") if isinstance(content.get("question_impacts"), list) else []
+    raw_impacts = [item for item in content.get("question_impacts") if isinstance(item, dict)] if isinstance(content.get("question_impacts"), list) else []
     question_impacts = [
         {
             "question_ref": str(item.get("question_ref") or ""),
             "statement": _trim_text(item.get("statement"), 200) or "",
         }
         for item in raw_impacts[:6]
-        if isinstance(item, dict)
     ]
     transition = artifact.get("transition") if isinstance(artifact.get("transition"), dict) else {}
     t_kind = transition.get("transition_kind") or transition.get("kind")
@@ -346,8 +369,19 @@ def _extract_frozen_reasoning_facts(artifact: dict | None) -> dict | None:
         "transition_kind": t_kind_str,
         "transition_label": _TRANSITION_KIND_LABELS.get(t_kind_str, t_kind_str) if t_kind_str else None,
     }
-    if isinstance(transition.get("human_decision"), dict):
-        out["human_decision"] = transition["human_decision"]
+    truncated = False
+    if len(raw_kf) > len(key_findings):
+        out["key_findings_truncated"] = True
+        truncated = True
+    if len(raw_cruxes) > len(cruxes):
+        out["cruxes_truncated"] = True
+        truncated = True
+    if len(raw_impacts) > len(question_impacts):
+        out["question_impacts_total"] = len(raw_impacts)
+        out["question_impacts_truncated"] = True
+        truncated = True
+    if truncated and reader is not None:
+        out["detail_reader"] = reader
     return out
 
 
@@ -1143,9 +1177,9 @@ class TimelineSummarySourceReader:
                 artifact_cache[cache_key] = art
                 return art
 
-            def _latest_node_artifact(node_sources: list[dict], stage_name: str) -> dict | None:
+            def _latest_node_artifact_with_ref(node_sources: list[dict], stage_name: str) -> tuple[dict | None, str | None]:
                 matching = [
-                    s["binding"]
+                    (s.get("ref"), s["binding"])
                     for s in node_sources
                     if isinstance(s, dict)
                     and isinstance(s.get("binding"), dict)
@@ -1153,8 +1187,21 @@ class TimelineSummarySourceReader:
                     and s["binding"].get("stage") == stage_name
                 ]
                 if not matching:
+                    return None, None
+                ref, binding = matching[-1]
+                return _read_frozen_artifact(binding), (ref if isinstance(ref, str) else None)
+
+            def _binding_reader(node_key: str, binding: dict | None, allowed_refs: set[str]) -> dict | None:
+                if not isinstance(binding, dict):
                     return None
-                return _read_frozen_artifact(matching[-1])
+                candidate = (
+                    binding.get("outcome_ref")
+                    if binding.get("disposition") == "completed" or binding.get("commit_ref") is None
+                    else binding.get("commit_ref")
+                )
+                if isinstance(candidate, str) and candidate in allowed_refs:
+                    return _recorder_reader(node_key, candidate)
+                return None
 
             facts_by_key: dict[str, dict] = {}
             for node in nodes:
@@ -1215,13 +1262,22 @@ class TimelineSummarySourceReader:
                     entry: dict = {}
                     if id_binding.get("ordinal") is not None:
                         entry["ordinal"] = id_binding["ordinal"]
-                    idea_facts = _extract_frozen_idea_facts(_read_frozen_artifact(frozen_cut.get("idea_artifact")))
+                    idea_facts = _extract_frozen_idea_facts(
+                        _read_frozen_artifact(frozen_cut.get("idea_artifact")),
+                        reader=_binding_reader(key, frozen_cut.get("idea_artifact"), allowed_refs),
+                    )
                     if idea_facts is not None:
                         entry["idea"] = idea_facts
-                    plan_facts = _extract_frozen_plan_facts(_read_frozen_artifact(frozen_cut.get("plan_artifact")))
+                    plan_facts = _extract_frozen_plan_facts(
+                        _read_frozen_artifact(frozen_cut.get("plan_artifact")),
+                        reader=_binding_reader(key, frozen_cut.get("plan_artifact"), allowed_refs),
+                    )
                     if plan_facts is not None:
                         entry["plan"] = plan_facts
-                    bundle_facts = _extract_frozen_bundle_facts(_read_frozen_artifact(frozen_cut.get("bundle_artifact")))
+                    bundle_facts = _extract_frozen_bundle_facts(
+                        _read_frozen_artifact(frozen_cut.get("bundle_artifact")),
+                        reader=_binding_reader(key, frozen_cut.get("bundle_artifact"), allowed_refs),
+                    )
                     if bundle_facts is not None:
                         entry["bundle"] = bundle_facts
                     raw_targets = frozen_cut.get("targets") if isinstance(frozen_cut.get("targets"), list) else []
@@ -1242,7 +1298,9 @@ class TimelineSummarySourceReader:
                     if targets_total > len(projected_targets):
                         entry["targets_total"] = targets_total
                         entry["targets_truncated"] = True
-                    reasoning_facts = _extract_frozen_reasoning_facts(_latest_node_artifact(node_sources, "reasoning"))
+                    r_art, r_ref = _latest_node_artifact_with_ref(node_sources, "reasoning")
+                    r_reader = _recorder_reader(key, r_ref) if r_ref and r_ref in allowed_refs else None
+                    reasoning_facts = _extract_frozen_reasoning_facts(r_art, reader=r_reader)
                     if reasoning_facts is not None:
                         entry["reasoning"] = reasoning_facts
                     if is_fg_cycle and runtime_blocker:
@@ -1262,15 +1320,21 @@ class TimelineSummarySourceReader:
                         frozen_cut = {}
                     entry = {}
                     if stage == "idea":
-                        idea_facts = _extract_frozen_idea_facts(_latest_node_artifact(node_sources, "idea"))
+                        art, art_ref = _latest_node_artifact_with_ref(node_sources, "idea")
+                        art_reader = _recorder_reader(key, art_ref) if art_ref and art_ref in allowed_refs else None
+                        idea_facts = _extract_frozen_idea_facts(art, reader=art_reader)
                         if idea_facts is not None:
                             entry["idea"] = idea_facts
                     elif stage == "plan":
-                        plan_facts = _extract_frozen_plan_facts(_latest_node_artifact(node_sources, "plan"))
+                        art, art_ref = _latest_node_artifact_with_ref(node_sources, "plan")
+                        art_reader = _recorder_reader(key, art_ref) if art_ref and art_ref in allowed_refs else None
+                        plan_facts = _extract_frozen_plan_facts(art, reader=art_reader)
                         if plan_facts is not None:
                             entry["plan"] = plan_facts
                     elif stage == "bundle":
-                        bundle_facts = _extract_frozen_bundle_facts(_latest_node_artifact(node_sources, "bundle"))
+                        art, art_ref = _latest_node_artifact_with_ref(node_sources, "bundle")
+                        art_reader = _recorder_reader(key, art_ref) if art_ref and art_ref in allowed_refs else None
+                        bundle_facts = _extract_frozen_bundle_facts(art, reader=art_reader)
                         if bundle_facts is not None:
                             entry["bundle"] = bundle_facts
                         raw_targets = frozen_cut.get("targets") if isinstance(frozen_cut.get("targets"), list) else []
@@ -1291,14 +1355,29 @@ class TimelineSummarySourceReader:
                         if targets_total > len(projected_targets):
                             entry["targets_total"] = targets_total
                             entry["targets_truncated"] = True
+                            if art_reader is not None:
+                                entry["targets_reader"] = art_reader
                         plan_facts = _extract_frozen_plan_facts(_read_frozen_artifact(frozen_cut.get("plan_artifact")))
                         if plan_facts is not None and plan_facts.get("work_briefs"):
-                            entry["plan_work_briefs"] = plan_facts["work_briefs"][:6]
+                            all_briefs = plan_facts["work_briefs"]
+                            entry["plan_work_briefs"] = all_briefs[:6]
+                            total_briefs = int(plan_facts.get("work_briefs_total", len(all_briefs)))
+                            if total_briefs > len(entry["plan_work_briefs"]):
+                                entry["plan_work_briefs_total"] = total_briefs
+                                entry["plan_work_briefs_truncated"] = True
+                                plan_reader = _binding_reader(key, frozen_cut.get("plan_artifact"), allowed_refs)
+                                if plan_reader is not None:
+                                    entry["plan_work_briefs_reader"] = plan_reader
                     elif stage == "reasoning":
-                        reasoning_facts = _extract_frozen_reasoning_facts(_latest_node_artifact(node_sources, "reasoning"))
+                        art, art_ref = _latest_node_artifact_with_ref(node_sources, "reasoning")
+                        art_reader = _recorder_reader(key, art_ref) if art_ref and art_ref in allowed_refs else None
+                        reasoning_facts = _extract_frozen_reasoning_facts(art, reader=art_reader)
                         if reasoning_facts is not None:
                             entry["reasoning"] = reasoning_facts
-                        bundle_facts = _extract_frozen_bundle_facts(_read_frozen_artifact(frozen_cut.get("bundle_artifact")))
+                        bundle_facts = _extract_frozen_bundle_facts(
+                            _read_frozen_artifact(frozen_cut.get("bundle_artifact")),
+                            reader=_binding_reader(key, frozen_cut.get("bundle_artifact"), allowed_refs),
+                        )
                         if bundle_facts is not None:
                             entry["bundle"] = bundle_facts
                         raw_targets = frozen_cut.get("targets") if isinstance(frozen_cut.get("targets"), list) else []
@@ -1315,6 +1394,13 @@ class TimelineSummarySourceReader:
                         ]
                         if projected_targets:
                             entry["targets"] = projected_targets
+                        targets_total = int(frozen_cut.get("targets_total", len(raw_targets)))
+                        if targets_total > len(projected_targets):
+                            entry["targets_total"] = targets_total
+                            entry["targets_truncated"] = True
+                            bundle_reader = _binding_reader(key, frozen_cut.get("bundle_artifact"), allowed_refs)
+                            if bundle_reader is not None:
+                                entry["targets_reader"] = bundle_reader
                     if is_fg_cycle and runtime_blocker and str(fg.get("stage") or "").lower() == stage:
                         entry["active_blocker"] = runtime_blocker
                     if entry:
@@ -1635,6 +1721,11 @@ class TimelineSummarySourceReader:
             b.get("report_hash") and artifact["source"]["content_hash"] != b["report_hash"]
         ):
             raise OwnerConflict("timeline_stage_artifact_drift")
+        if isinstance(artifact.get("transition"), dict) and "human_decision" in artifact["transition"]:
+            # Strip live human completion decisions attached by overview._artifact;
+            # Recorder reads completion decisions strictly from scan-frozen bindings.
+            transition = {k: v for k, v in artifact["transition"].items() if k != "human_decision"}
+            artifact = {**artifact, "transition": transition}
         return artifact
 
     def _read_target(self, quest, node, source_ref, b, db):
@@ -1717,12 +1808,22 @@ class TimelineSummarySourceReader:
                     target_source_ref=source_ref,
                     handoff_source_ref=b["handoff_manifest_ref"],
                 )
-                return {
+                payload: dict = {
                     "target_ref": target,
                     "handoff_manifest_ref": b["handoff_manifest_ref"],
                     "outcome_card": card,
-                    "terminal": term,
                 }
+                if isinstance(term, dict) and isinstance(term.get("route_dispositions"), list):
+                    payload["route_dispositions"] = [
+                        {
+                            k: item[k]
+                            for k in ("route_ref", "experiment_keys", "outcome", "required_changes", "evidence_refs")
+                            if k in item
+                        }
+                        for item in term["route_dispositions"]
+                        if isinstance(item, dict)
+                    ]
+                return payload
             card = _sanitize_recorder_card(
                 project_target_outcome_card(
                     rg,
@@ -1770,12 +1871,14 @@ class TimelineSummarySourceReader:
                     target_source_ref=source_ref,
                     handoff_source_ref=b["handoff_manifest_ref"],
                 )
-                return {
+                payload = {
                     "target_ref": target,
                     "handoff_manifest_ref": b["handoff_manifest_ref"],
                     "outcome_card": card,
-                    "goal_work_disposition": term,
                 }
+                if isinstance(term, dict) and isinstance(term.get("decision_kind"), str):
+                    payload["decision_kind"] = term["decision_kind"]
+                return payload
             intent = db.execute(
                 text(
                     "SELECT decision_kind, decision_json, decision_hash FROM rg_goal_work_intents "
@@ -1801,11 +1904,16 @@ class TimelineSummarySourceReader:
                 allowed_source_refs=allowed_refs,
                 target_source_ref=source_ref,
             )
+            clean_decision = (
+                {k: decision[k] for k in ("kind", "reason", "work") if k in decision}
+                if isinstance(decision, dict)
+                else {}
+            )
             return {
                 "target_ref": target,
                 "intent_ref": b["intent_ref"],
                 "decision_kind": intent.decision_kind,
-                "decision": decision,
+                "decision": clean_decision,
                 "outcome_card": card,
             }
         if b["kind"] == "cancelled":
@@ -1839,7 +1947,6 @@ class TimelineSummarySourceReader:
                     "target_ref": target,
                     "handoff_manifest_ref": b["handoff_manifest_ref"],
                     "outcome_card": card,
-                    "terminal": term,
                 }
             bkind = b.get("barrier_kind") or "goal_cancelled"
             card = _sanitize_recorder_card(
@@ -1968,9 +2075,11 @@ def _artifact_bindings(db, quest, foreground=None):
         except (TypeError, ValueError):
             src = {}
         c_ref = src.get("cycle_ref")
-        r_epoch = src.get("epoch")
+        r_epoch = src.get("foreground_epoch")
+        if type(r_epoch) is not int:
+            r_epoch = src.get("epoch")
         if isinstance(c_ref, str) and c_ref in max_reasoning_epoch:
-            if not isinstance(r_epoch, int) or max_reasoning_epoch[c_ref] <= r_epoch:
+            if type(r_epoch) is not int or max_reasoning_epoch[c_ref] <= r_epoch:
                 reassessment_cycles.add(c_ref)
     for row in rows:
         ref = row["outcome_ref"] if row["disposition"] == "completed" else row["commit_ref"]
