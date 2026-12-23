@@ -1042,7 +1042,7 @@ class CodexCompanionAdapter(
                 delta[turn_key] = ctx_dict[turn_key]
         quest = ctx_dict.get("quest")
         if isinstance(quest, dict):
-            if baseline is not None and baseline.get("quest_sig") != sigs["quest_sig"]:
+            if baseline is None or baseline.get("quest_sig") != sigs["quest_sig"]:
                 delta["quest"] = quest
             else:
                 delta["quest"] = {
@@ -1056,7 +1056,7 @@ class CodexCompanionAdapter(
             ("open_human_requests", "open_human_requests_sig"),
         ):
             val = ctx_dict.get(field_name)
-            if val is not None and baseline is not None and baseline.get(sig_key) != sigs[sig_key]:
+            if val is not None and (baseline is None or baseline.get(sig_key) != sigs[sig_key]):
                 delta[field_name] = val
         if (
             draft.get("selected_guidance") is not None

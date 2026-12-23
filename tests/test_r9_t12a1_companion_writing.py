@@ -1459,7 +1459,7 @@ def _setup_target_writing_gateway(tmp_path: Path):
     return runtime, call_gen1, _rotate_session
 
 
-@pytest.mark.parametrize("failure_mode", ["truncated_json_eof", "incomplete_read"])
+@pytest.mark.parametrize("failure_mode", ["truncated_json_eof", "truncated_utf8_multibyte_eof", "incomplete_read"])
 def test_writing_content_shared_billable_ledger_eof_unknown_blocks_across_rotation_and_unblocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
 ) -> None:
@@ -1486,6 +1486,9 @@ def test_writing_content_shared_billable_ledger_eof_unknown_blocks_across_rotati
             def read(self, _n):
                 if failure_mode == "incomplete_read":
                     raise IncompleteRead(b'{"type":"message"', 100)
+                if failure_mode == "truncated_utf8_multibyte_eof":
+                    # Cut mid-way through a 3-byte Chinese UTF-8 sequence (\xe4\xb8\xad = '中')
+                    return b'{"type":"message","content":[{"type":"text","text":"\xe4\xb8'
                 return b'{"type":"message","content":[{"type":"text","text":"half'
 
         def _opener(req, *, timeout):
@@ -1506,6 +1509,11 @@ def test_writing_content_shared_billable_ledger_eof_unknown_blocks_across_rotati
         assert env1["effect_status"] == "unknown"
         assert "reconcile_reader" not in env1
         assert calls["count"] == 1
+        # F4: First unknown response MUST already carry the extcall_* verification handle!
+        m1 = re.search(r"(extcall_[0-9a-f]{24})", env1["message"])
+        assert m1 is not None, f"Expected extcall_ ref on FIRST unknown response: {env1}"
+        assert "verified_unresolved_call_ref" in env1["message"]
+        first_call_ref = m1.group(1)
 
         # Rotate Target attempt_ref / root_session_ref / fence_ref -> SAME logical scope target:{target_ref} MUST stay blocked!
         call_gen2 = rotate_session()
@@ -1516,11 +1524,10 @@ def test_writing_content_shared_billable_ledger_eof_unknown_blocks_across_rotati
         assert "reconcile_reader" not in env2
         assert calls["count"] == 1, "Blind re-dispatch occurred after Target rotation!"
 
-        m = re.search(r"(extcall_[0-9a-f]{24})", env2["message"])
-        assert m is not None, f"Expected extcall_ ref in unknown message: {env2}"
-        unresolved_call_ref = m.group(1)
+        m2 = re.search(r"(extcall_[0-9a-f]{24})", env2["message"])
+        assert m2 is not None and m2.group(1) == first_call_ref
 
-        r3 = call_gen2({**args, "verified_unresolved_call_ref": unresolved_call_ref})
+        r3 = call_gen2({**args, "verified_unresolved_call_ref": first_call_ref})
         assert not r3.get("isError"), r3
         assert r3["structuredContent"]["content"] == "Recovered cleanly after verification."
         assert calls["count"] == 2
@@ -1716,5 +1723,158 @@ def test_writing_content_three_protocol_errors_zero_unmapped_zero_correction_and
         assert "research_memory.research_notes.read" in companion_md
         assert "rg_overview" in companion_md
         assert "context_overflow" in writing_md and "output_truncated" in writing_md
+    finally:
+        runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Codex Review Bucket-1 Regressions (F2: L2 100-cycle shell cap; F3: missing delta baseline)
+# ---------------------------------------------------------------------------
+
+def test_writing_l2_strictly_bounds_hundreds_of_accepted_stage_artifacts_within_256k_limit(
+    tmp_path: Path,
+) -> None:
+    """F2 regression: many real accepted Cycles whose unbudgeted artifact shells alone exceed 96 KiB
+    must stay strictly within L2's 96 KiB UTF-8 budget, report omitted counts + continuation_readers,
+    and pass the unchanged 256 Ki-char Writing admission limit end-to-end.
+    """
+    from meta_research.research_overview import ResearchOverviewReader
+
+    class _MultiCycleIdeaSkill(_DeterministicIdeaSkill):
+        def generate_draft(self, request):
+            draft = super().generate_draft(request)
+            return replace(
+                draft,
+                primary_session_ref=request.native_session_ref or f"idea-sess-{request.stage_request_ref}",
+            )
+
+    class _VerboseTransitionReasoningSkill(CurrentReasoningSkill):
+        def generate_draft(self, request):
+            draft = super().generate_draft(request)
+            return replace(
+                draft,
+                primary_session_ref=request.native_session_ref or f"reasoning-sess-{request.stage_request_ref}",
+            )
+
+        def _result_parts(self, request):
+            outcome, transition = super()._result_parts(request)
+            transition = dict(transition)
+            transition["cycle_focus"] = (
+                f"Long-horizon synthesis focus for {request.stage_request_ref}: "
+                + ("evaluate cross-cohort invariance and calibration drift under shift. " * 220)
+            )
+            return outcome, transition
+
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "l2-longrun-cycles"),
+        proposal_drafter=SnapshotAwareProposalDrafter(),
+        intent_drafting_provider=_DeterministicDraftingAdapter(),
+        host_compute_probe=DeterministicProbe(),
+        deepfetch_provider=DeterministicDeepFetchProvider(),
+        acquisition_provider=RecordingAcquisitionProvider(),
+        idea_skill_provider=_MultiCycleIdeaSkill(no_viable=True),
+        plan_skill_provider=_DeterministicPlanSkill(no_gap=False),
+        reasoning_skill_provider=_VerboseTransitionReasoningSkill(),
+    )
+    try:
+        quest = _confirm_deepfetch_quest(runtime)
+        quest_ref = quest["quest_ref"]
+        # Run 8 real Cycles (16 real accepted idea+reasoning artifacts; >120 KiB of shells alone)
+        for _ in range(8):
+            _finish_idea_stage(runtime)
+            for _step in range(14):
+                cur = _tick_reasoning(runtime)
+                if cur["stage_commit"] is not None:
+                    break
+
+        ctx = reader(runtime).writing_context(quest_ref)
+        l2_bytes = (
+            len(canonical_json(ctx["scientific_artifacts"]).encode("utf-8"))
+            + len(canonical_json(ctx["target_outcomes"]).encode("utf-8"))
+        )
+        assert l2_bytes <= ResearchOverviewReader._WRITING_L2_BUDGET_BYTES, (
+            f"L2 exceeded 96 KiB budget: {l2_bytes}"
+        )
+        assert ctx["scientific_artifacts_omitted_count"] > 0
+        assert len(ctx["scientific_artifacts"]) < 16
+        assert ctx["availability"] == "accepted_scientific_content"
+        assert ctx["continuation_readers"], "Expected continuation_readers when L2 omits older artifacts"
+
+        # Real end-to-end Companion Writing admission must pass unchanged 256 Ki-char ceiling!
+        turn = runtime.owners.human_collaboration.send_companion_message(
+            f"quest:{quest_ref}",
+            "Synthesize the multi-cycle research trajectory.",
+            "long-quest-writing-admission",
+            writing_request={"requirements": "Synthesize all 8 cycles."},
+        )
+        assert turn["assistant_status"] == "queued"
+        assert len(turn["message"]) <= 256 * 1024
+    finally:
+        runtime.close()
+
+
+def test_companion_followup_missing_delta_baseline_sends_revised_goal_instead_of_unchanged(
+    tmp_path: Path,
+) -> None:
+    """F3 regression: if the persisted delta baseline file is missing before a follow-up turn,
+    Companion must honestly re-send the current Goal/background (never lying unchanged=True),
+    then resume deduplication once the baseline is rewritten.
+    """
+    runner = _JobControlledRunner(
+        [
+            {"reply": "Turn 1 acknowledged.", "agent_proposal": None},
+            {"reply": "Turn 2 read revised goal.", "agent_proposal": None},
+            {"reply": "Turn 3 deduplicated again.", "agent_proposal": None},
+        ],
+        thread_id="sess-delta-loss-1",
+    )
+    provider_root = tmp_path / "provider-delta-loss"
+    adapter = CodexCompanionAdapter(provider_root, process_runner=runner)
+    runtime, quest_ref, _question_ref, author, asset = _setup_goal_evolution_fixture(
+        tmp_path / "missing-delta-baseline", companion_adapter=adapter
+    )
+    runtime.configure_resident_mcp_endpoint("http://127.0.0.1:18769")
+    try:
+        hc = runtime.owners.human_collaboration
+
+        # Turn 1 completes and persists delta baseline
+        hc.send_companion_message(f"quest:{quest_ref}", "Turn 1 hello.", "delta-loss-t1")
+        assert hc.process_drafting_once()
+        delta_dir = provider_root / "companion-turn-deltas"
+        baseline_files = list(delta_dir.glob("*.json"))
+        assert len(baseline_files) == 1
+
+        # Simulate missing/lost baseline file AND user revising the Quest Goal + background
+        for bf in baseline_files:
+            bf.unlink()
+        revised_goal_text = "Revised goal after baseline loss: measure phase-transition sharpness."
+        revised_bg_text = "Revised background after baseline loss: cohort B replaced cohort A."
+        _evolve_goal(
+            runtime,
+            quest_ref,
+            author,
+            asset,
+            replacement={
+                "goal": revised_goal_text,
+                "completion_criteria": "Verify transition sharpness across 3 cohorts.",
+                "background": revised_bg_text,
+            },
+            effect_id="delta-loss-goal-rev",
+        )
+
+        # Turn 2: missing baseline -> MUST honestly include revised goal & background, NOT unchanged:true!
+        hc.send_companion_message(f"quest:{quest_ref}", "Turn 2 check goal.", "delta-loss-t2")
+        assert hc.process_drafting_once()
+        t2_prompt = runner.calls[1][1]
+        assert revised_goal_text in t2_prompt
+        assert revised_bg_text in t2_prompt
+        assert '"unchanged":true' not in t2_prompt
+
+        # Turn 3: baseline was re-written at end of Turn 2 -> unchanged Goal deduplicates again!
+        hc.send_companion_message(f"quest:{quest_ref}", "Turn 3 quick question.", "delta-loss-t3")
+        assert hc.process_drafting_once()
+        t3_prompt = runner.calls[2][1]
+        assert '"unchanged":true' in t3_prompt
+        assert revised_goal_text not in t3_prompt
     finally:
         runtime.close()

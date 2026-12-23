@@ -479,13 +479,14 @@ class ResearchOverviewReader(AcceptedResearchReader):
         *,
         focus_question_ref: str | None,
         budget_box: list[int],
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], int]:
         from meta_research.target_outcome_card import project_target_outcome_card
 
         db = getattr(self._research_graph, "_database", None)
         if db is None:
-            return []
+            return [], 0
         cards: list[dict[str, Any]] = []
+        omitted = 0
         with db.read_snapshot() as conn:
             tables = {
                 str(r[0])
@@ -494,7 +495,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
                 ).all()
             }
             if not ({"rg_targets", "rg_target_graphs", "ae_stage_run_requests"} <= tables):
-                return []
+                return [], 0
             rows = conn.execute(
                 text(
                     "SELECT t.target_ref, g.cycle_ref, r.question_ref "
@@ -517,11 +518,13 @@ class ResearchOverviewReader(AcceptedResearchReader):
                     status=None,
                     connection=conn,
                 )
-                size = self._utf8_json_bytes(card)
+                size = self._utf8_json_bytes(card) + (1 if cards else 0)
                 if size <= budget_box[0]:
                     cards.append(card)
                     budget_box[0] -= size
-        return cards
+                else:
+                    omitted += 1
+        return cards, omitted
 
     def _writing_context(self, quest_ref: str, *, question_ref=None):
         from meta_research.owners.quest_goals import resolve_effective_quest_goal
@@ -571,15 +574,20 @@ class ResearchOverviewReader(AcceptedResearchReader):
 
         budget_box = [self._WRITING_L2_BUDGET_BYTES]
         artifacts_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        omitted_artifacts_count = 0
 
-        # Tier 1a: Reasoning 6 fields first
+        # Tier 1a: Reasoning 6 fields first (charging full serialized artifact shell + fields)
         for stage, cycle, commit, artifact in raw_stage_entries:
             if stage == "reasoning":
-                artifacts_by_key[(cycle.cycle_ref, stage)] = self._writing_artifact(
-                    artifact, commit, budget_box=budget_box
+                projected = self._writing_artifact(
+                    artifact, commit, budget_box=budget_box, enforce_shell_budget=True
                 )
+                if projected is not None:
+                    artifacts_by_key[(cycle.cycle_ref, stage)] = projected
+                else:
+                    omitted_artifacts_count += 1
         # Tier 1b: TargetOutcomeCards (4+2 states + verbatim trailing-zero metrics)
-        target_outcomes = self._writing_target_cards(
+        target_outcomes, omitted_targets_count = self._writing_target_cards(
             quest_ref,
             focus_question_ref=question_ref,
             budget_box=budget_box,
@@ -588,9 +596,13 @@ class ResearchOverviewReader(AcceptedResearchReader):
         for tier_stage in ("idea", "bundle", "plan"):
             for stage, cycle, commit, artifact in raw_stage_entries:
                 if stage == tier_stage:
-                    artifacts_by_key[(cycle.cycle_ref, stage)] = self._writing_artifact(
-                        artifact, commit, budget_box=budget_box
+                    projected = self._writing_artifact(
+                        artifact, commit, budget_box=budget_box, enforce_shell_budget=True
                     )
+                    if projected is not None:
+                        artifacts_by_key[(cycle.cycle_ref, stage)] = projected
+                    else:
+                        omitted_artifacts_count += 1
 
         # Preserve natural cycle order for output readability
         artifacts = [
@@ -598,6 +610,14 @@ class ResearchOverviewReader(AcceptedResearchReader):
             for stage, cycle, _commit, _artifact in raw_stage_entries
             if (cycle.cycle_ref, stage) in artifacts_by_key
         ]
+
+        if (omitted_artifacts_count > 0 or omitted_targets_count > 0) and not continuation_readers:
+            continuation_readers = [
+                canonical_reader(
+                    "research_graph.questions.page",
+                    {"entry_kind": "questions", "offset": 0, "limit": 20},
+                )
+            ]
 
         effective_goal = resolve_effective_quest_goal(
             self._research_graph,
@@ -616,14 +636,16 @@ class ResearchOverviewReader(AcceptedResearchReader):
             "questions_truncated": questions_truncated,
             "continuation_readers": continuation_readers,
             "target_outcomes": target_outcomes,
+            "target_outcomes_omitted_count": omitted_targets_count,
             "scientific_artifacts": artifacts,
+            "scientific_artifacts_omitted_count": omitted_artifacts_count,
             "research_notes_reader": canonical_reader(
                 "research_memory.research_notes.read",
                 {"source": "research_notes", "offset": 0, "limit": 16384},
             ),
             "availability": (
                 "accepted_scientific_content"
-                if any(artifact["status"] == "accepted" for artifact in artifacts)
+                if raw_stage_entries
                 else "no_accepted_scientific_result"
             ),
             "instruction": (
@@ -634,7 +656,13 @@ class ResearchOverviewReader(AcceptedResearchReader):
         }
 
     @staticmethod
-    def _writing_artifact(artifact, commit, *, budget_box: list[int] | None = None):
+    def _writing_artifact(
+        artifact,
+        commit,
+        *,
+        budget_box: list[int] | None = None,
+        enforce_shell_budget: bool = False,
+    ):
         result = {
             key: value
             for key, value in artifact.items()
@@ -644,6 +672,11 @@ class ResearchOverviewReader(AcceptedResearchReader):
         result["source"] = ResearchOverviewReader._clean_writing_source(source)
         content = artifact.get("content")
         if content is None:
+            if enforce_shell_budget and budget_box is not None:
+                shell_bytes = len(canonical_json(result).encode("utf-8")) + 1
+                if shell_bytes > budget_box[0]:
+                    return None
+                budget_box[0] -= shell_bytes
             return result
         from meta_research.research_pagination import canonical_reader
 
@@ -695,15 +728,33 @@ class ResearchOverviewReader(AcceptedResearchReader):
         # A display budget never rejects an accepted scientific record or cuts prose/JSON.
         # Oversized semantic fields remain whole in the exact reader.
         shared_box = budget_box if budget_box is not None else [16 * 1024]
+        if enforce_shell_budget:
+            present_fields = [field for field in fields if field in content]
+            min_shell_bytes = len(
+                canonical_json({**result, "deferred_fields": present_fields}).encode("utf-8")
+            ) + 1
+            if min_shell_bytes > shared_box[0]:
+                return None
+            shared_box[0] -= min_shell_bytes
         for field in fields:
             if field not in content:
                 continue
-            size = len(canonical_json(content[field]).encode("utf-8"))
-            if size <= shared_box[0]:
-                result["scientific_fields"][field] = content[field]
-                shared_box[0] -= size
+            field_bytes = len(canonical_json(content[field]).encode("utf-8"))
+            if enforce_shell_budget:
+                entry_cost = len(canonical_json(field).encode("utf-8")) + 2 + field_bytes
+                defer_cost = len(canonical_json(field).encode("utf-8")) + 1
+                extra_cost = max(0, entry_cost - defer_cost)
+                if extra_cost <= shared_box[0]:
+                    result["scientific_fields"][field] = content[field]
+                    shared_box[0] -= extra_cost
+                else:
+                    result["deferred_fields"].append(field)
             else:
-                result["deferred_fields"].append(field)
+                if field_bytes <= shared_box[0]:
+                    result["scientific_fields"][field] = content[field]
+                    shared_box[0] -= field_bytes
+                else:
+                    result["deferred_fields"].append(field)
         return result
 
     def query(self, quest_ref: str) -> dict[str, Any]:

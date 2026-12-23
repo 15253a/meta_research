@@ -458,16 +458,14 @@ def generate(
         )
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        # Chunked transfer EOF mid-JSON is an indeterminate transport truncation, never a safe retry.
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # Chunked transfer EOF mid-JSON or mid-UTF-8 multibyte character is an indeterminate transport truncation, never a safe retry.
         raise InfrastructureFailure(
             "provider.failed",
             detail_kind="timeout",
             effect_status="unknown",
             message="incomplete_response: provider JSON response truncated before EOF; external generation outcome is unknown.",
         ) from None
-    except UnicodeDecodeError:
-        raise _invalid_response_error() from None
 
     result = _response_text(parsed, protocol)
     if not isinstance(result, str) or not result.strip() or key in result:
@@ -651,11 +649,19 @@ def content_model_operation(
                 quest_ref=scope.get("quest_ref"),
             )
         except Exception as error:
-            if getattr(error, "effect_status", None) == "unknown" or not isinstance(
+            is_core = isinstance(
                 error,
                 (ContractViolation, DomainRejected, ProtocolViolation, InfrastructureFailure),
-            ):
+            )
+            if getattr(error, "effect_status", None) == "unknown" or not is_core:
                 _best_effort_finish_ledger(resolved_ledger, call_ref, "unknown")
+                if is_core and call_ref is not None:
+                    base_msg = (getattr(error, "message", None) or str(error)).rstrip()
+                    if call_ref not in base_msg:
+                        error.message = (
+                            f"{base_msg} Unresolved billable call_ref={call_ref}; verify provider records "
+                            f"and existing draft before retrying with verified_unresolved_call_ref='{call_ref}'."
+                        )
             else:
                 _best_effort_finish_ledger(resolved_ledger, call_ref, "completed_error")
             raise
@@ -673,12 +679,18 @@ def content_model_operation(
             )
         except OwnerConflict:
             _best_effort_finish_ledger(resolved_ledger, call_ref, "unknown")
+            handle_note = (
+                f" Unresolved billable call_ref={call_ref}; verify provider records "
+                f"and existing draft before retrying with verified_unresolved_call_ref='{call_ref}'."
+                if call_ref is not None
+                else ""
+            )
             raise DomainRejected(
                 "fence.stale",
                 effect_status="unknown",
                 message=(
                     "fence_stale_after_send: task fence rotated while provider responded; "
-                    "external effect is unknown and output was withheld."
+                    f"external effect is unknown and output was withheld.{handle_note}"
                 ),
             ) from None
 
